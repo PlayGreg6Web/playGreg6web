@@ -24,6 +24,24 @@
   const PASS_KIND_COMPUTE = 2;
   const PASS_KIND_COPY = 3;
   const PASS_KINDS = Object.freeze(['unknown', 'render', 'compute']);
+  const PREINTERNED_RENDER_PASS_NAMES = Object.freeze(
+    Array.from({ length: DEFAULT_MAX_PASSES_PER_FRAME }, (_, i) => `render_${i}`)
+  );
+  const PREINTERNED_COMPUTE_PASS_NAMES = Object.freeze(
+    Array.from({ length: DEFAULT_MAX_PASSES_PER_FRAME }, (_, i) => `compute_${i}`)
+  );
+  const PREINTERNED_DEFAULT_PASS_NAMES = Object.freeze(
+    Array.from({ length: DEFAULT_MAX_PASSES_PER_FRAME }, (_, i) => `pass_${i}`)
+  );
+  function getInternedPassName(kind, index) {
+    const idx = typeof index === 'number' && Number.isFinite(index) ? Math.trunc(index) : -1;
+    const isCompute = kind === 'compute' || kind === PASS_KIND_COMPUTE;
+    const table = isCompute ? PREINTERNED_COMPUTE_PASS_NAMES : PREINTERNED_RENDER_PASS_NAMES;
+    if (idx >= 0 && idx < table.length) {
+      return table[idx];
+    }
+    return `${isCompute ? 'compute' : 'render'}_${idx}`;
+  }
   const GPU_TIME_MAX_KEYS = 1024;
   const GPU_TIME_SUPPORT = Object.freeze({
     UNKNOWN: 'unknown',
@@ -795,11 +813,30 @@
       this._querySlotRecycles = 0;
       this._querySlotWraps = 0;
 
-      // Pre-allocated default pass names so unlabeled passes never allocate template strings.
-      this._defaultPassNames = new Array(this._maxPassesPerFrame);
-      for (let i = 0; i < this._maxPassesPerFrame; i += 1) {
-        this._defaultPassNames[i] = `pass_${i}`;
+      // Pre-allocated default and typed pass names so passes never allocate template strings.
+      if (this._maxPassesPerFrame <= DEFAULT_MAX_PASSES_PER_FRAME) {
+        this._defaultPassNames = PREINTERNED_DEFAULT_PASS_NAMES;
+        this._renderPassNames = PREINTERNED_RENDER_PASS_NAMES;
+        this._computePassNames = PREINTERNED_COMPUTE_PASS_NAMES;
+      } else {
+        this._defaultPassNames = new Array(this._maxPassesPerFrame);
+        this._renderPassNames = new Array(this._maxPassesPerFrame);
+        this._computePassNames = new Array(this._maxPassesPerFrame);
+        for (let i = 0; i < this._maxPassesPerFrame; i += 1) {
+          this._defaultPassNames[i] =
+            i < PREINTERNED_DEFAULT_PASS_NAMES.length ? PREINTERNED_DEFAULT_PASS_NAMES[i] : `pass_${i}`;
+          this._renderPassNames[i] =
+            i < PREINTERNED_RENDER_PASS_NAMES.length ? PREINTERNED_RENDER_PASS_NAMES[i] : `render_${i}`;
+          this._computePassNames[i] =
+            i < PREINTERNED_COMPUTE_PASS_NAMES.length ? PREINTERNED_COMPUTE_PASS_NAMES[i] : `compute_${i}`;
+        }
       }
+      this._sampleStride =
+        opts.sampleStride !== undefined
+          ? normalizeBoundedPositiveInt(opts.sampleStride, 1, 100000, 'sampleStride')
+          : 1;
+      this._beginFrameCount = 0;
+      this._frameSampleActive = true;
 
       // Pre-allocated per-frame pass recording storage (zero hot-path allocations).
       this._framePassNames = new Array(this._maxPassesPerFrame);
@@ -1120,6 +1157,8 @@
       this._queryCursor = 0;
       this._activePassDepth = 0;
       this._activeQueryRingSlice = 0;
+      this._beginFrameCount = 0;
+      this._frameSampleActive = true;
 
       if (hasTimestampQueryFeature(this._device)) {
         this._initGpuResources(this._device);
@@ -1193,6 +1232,51 @@
 
     get rejectedListeners() {
       return this._rejectedListeners;
+    }
+
+    get sampleStride() {
+      return this._sampleStride;
+    }
+
+    get isSamplingFrame() {
+      return this._frameSampleActive;
+    }
+
+    /**
+     * Zero-alloc O(1) predicate indicating whether the timer has a free pass slot
+     * in the current frame without overflowing query or CPU pass capacity.
+     *
+     * @returns {boolean}
+     */
+    hasSlot() {
+      if (this._destroyed || !this._frameSampleActive) {
+        return false;
+      }
+      if (this._supported) {
+        return (
+          !this._deviceLost &&
+          this._querySet !== null &&
+          this._queryCursor + 2 <= this._maxQueries
+        );
+      }
+      return (
+        this._activePassDepth < this._maxPassesPerFrame &&
+        this._cpuFramePassCount + this._activePassDepth < this._maxPassesPerFrame
+      );
+    }
+
+    hasCapacity() {
+      return this.hasSlot();
+    }
+
+    getPassLabel(kind, index) {
+      const idx = typeof index === 'number' && Number.isFinite(index) ? Math.trunc(index) : -1;
+      const isCompute = kind === 'compute' || kind === PASS_KIND_COMPUTE;
+      const table = isCompute ? this._computePassNames : this._renderPassNames;
+      if (idx >= 0 && idx < table.length) {
+        return table[idx];
+      }
+      return `${isCompute ? 'compute' : 'render'}_${idx}`;
     }
 
     /**
@@ -1402,6 +1486,9 @@
       if (this._destroyed) {
         return;
       }
+      const frameIdx = this._beginFrameCount;
+      this._beginFrameCount = frameIdx + 1;
+      this._frameSampleActive = this._sampleStride <= 1 || frameIdx % this._sampleStride === 0;
       if (this._supported) {
         this._framePassCount = 0;
         this._lostFramePassAttempts = 0;
@@ -1452,7 +1539,7 @@
      * @returns {{ querySet: GPUQuerySet, beginningOfPassWriteIndex: number, endOfPassWriteIndex: number } | undefined}
      */
     beginPass(label, kind, shaderHash) {
-      if (this._destroyed) {
+      if (this._destroyed || !this._frameSampleActive) {
         return undefined;
       }
 
@@ -1563,7 +1650,7 @@
      * @returns {{ querySet: GPUQuerySet, beginningOfPassWriteIndex: number, endOfPassWriteIndex: number } | undefined}
      */
     getPassTimestampWrites(passName, kind, shaderHash) {
-      if (!this._supported || this._destroyed) {
+      if (!this._supported || this._destroyed || !this._frameSampleActive) {
         return undefined;
       }
       if (this._deviceLost) {
@@ -2528,6 +2615,8 @@
       this._frameTotalWriteIdx = 0;
       this._frameTotalWindowCount = 0;
       this._frameSeq = 0;
+      this._beginFrameCount = 0;
+      this._frameSampleActive = true;
       this._cpuFrameOpen = false;
       this._cpuFrameSeq = 0;
       this._cpuFrameTotalMs = 0;
@@ -2883,6 +2972,9 @@
     MAX_GPU_TIME_KEYS,
     TIMESTAMP_BYTE_SIZE,
     PASS_KINDS,
+    PREINTERNED_RENDER_PASS_NAMES,
+    PREINTERNED_COMPUTE_PASS_NAMES,
+    getInternedPassName,
     GPU_TIME_MAX_KEYS,
     GPU_TIME_SUPPORT,
     BUFFER_USAGE,

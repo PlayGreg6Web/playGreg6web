@@ -984,9 +984,9 @@ test('W377 end-to-end app_bootstrap -> loader.js (VM) -> AudioMixerWorker -> Aud
     assert.equal(app.audioEngine.state, 'running');
     assert.equal(audioWorker.realMixer.outputState, OUTPUT_STATES.ACTIVE);
 
-    // Guest produces 1024 stereo frames; pump AudioMixerWorker timer once.
-    const sine = makeStereoSineWave(1024, { sampleRate: 48000, freqL: 440, freqR: 880, ampL: 0.6, ampR: 0.4 });
-    assert.equal(guestRing.producerPushStereo(sine), 2048);
+    // Guest produces 4096 stereo frames (>= default 80 ms / 3840-frame prebuffer cushion); pump AudioMixerWorker timer once.
+    const sine = makeStereoSineWave(4096, { sampleRate: 48000, freqL: 440, freqR: 880, ampL: 0.6, ampR: 0.4 });
+    assert.equal(guestRing.producerPushStereo(sine), 8192);
     vmEnv.advanceNow(25);
     const activeTimer = vmEnv.audioTimers.find((t) => !t.cleared);
     assert.ok(activeTimer, 'AudioMixerWorker guest auto-pump timer must be running');
@@ -995,10 +995,14 @@ test('W377 end-to-end app_bootstrap -> loader.js (VM) -> AudioMixerWorker -> Aud
     // Real PlayGta6AudioWorkletProcessor pulls directly from AudioEngine.sab -> must hear non-zero stereo sine!
     const processor = webAudio.hostState.processors[0];
     assert.ok(processor);
-    const outL = new Float32Array(512);
-    const outR = new Float32Array(512);
+    // Drain 2 warm-up quanta to complete the 160-frame click-free startup fade-in, then measure steady-state RMS.
     const qL = new Float32Array(128);
     const qR = new Float32Array(128);
+    for (let w = 0; w < 2; w += 1) {
+      assert.equal(processor.process([], [[qL, qR]]), true);
+    }
+    const outL = new Float32Array(512);
+    const outR = new Float32Array(512);
     for (let q = 0; q < 4; q += 1) {
       assert.equal(processor.process([], [[qL, qR]]), true);
       outL.set(qL, q * 128);

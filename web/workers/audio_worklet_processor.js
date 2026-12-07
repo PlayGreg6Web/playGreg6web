@@ -9,7 +9,7 @@
   const DEFAULT_UNDERRUN_RAMP_FRAMES = 64;
   const MAX_DECLICK_FRAMES = 4096;
   const DEFAULT_SAMPLE_CLAMP_LIMIT = 1.0;
-  const DEFAULT_SOFT_LIMIT_KNEE = 0.9;
+  const DEFAULT_SOFT_LIMIT_KNEE = 1.0;
   const MAX_TRACKED_CHANNELS = 32;
   const COS_RECURRENCE_RESYNC_MASK = 4095;
 
@@ -90,7 +90,7 @@
   }
 
   function sanitizeSoftLimitKnee(value, fallback) {
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value >= 1.0) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1.0) {
       return fallback;
     }
     return value;
@@ -122,6 +122,9 @@
   }
 
   function softLimitPositive(absVal, knee, headroom) {
+    if (headroom <= 0.0) {
+      return 1.0;
+    }
     const compressed = knee + headroom * Math.tanh((absVal - knee) / headroom);
     return compressed > 1.0 ? 1.0 : compressed;
   }
@@ -290,8 +293,8 @@
    * @returns {number} Finite sample strictly bounded in `[-1.0, 1.0]`.
    */
   function softLimitSample(x, knee = DEFAULT_SOFT_LIMIT_KNEE) {
-    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee >= 1.0) {
-      throw new RangeError(`knee must be in [0, 1), got ${knee}`);
+    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee > 1.0) {
+      throw new RangeError(`knee must be in [0, 1], got ${knee}`);
     }
     if (typeof x !== 'number' || !Number.isFinite(x)) {
       return 0.0;
@@ -342,8 +345,8 @@
       knee = kneeOrOptions;
     }
 
-    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee >= 1.0) {
-      throw new RangeError(`knee must be in [0, 1), got ${knee}`);
+    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee > 1.0) {
+      throw new RangeError(`knee must be in [0, 1], got ${knee}`);
     }
 
     let n;
@@ -1820,7 +1823,8 @@
       const inChannels = this._channels;
       const modulus = this._modulus;
 
-      let read = Atomics.load(ctrl, HDR_READ_CURSOR);
+      const rawRead = Atomics.load(ctrl, HDR_READ_CURSOR);
+      let read = rawRead;
       let write = Atomics.load(ctrl, HDR_WRITE_CURSOR);
       if (read < 0 || read >= modulus) {
         read = ((read % modulus) + modulus) % modulus;
@@ -2938,7 +2942,29 @@
         if (nextRead >= modulus) {
           nextRead -= modulus;
         }
-        Atomics.store(ctrl, HDR_READ_CURSOR, nextRead);
+        if (typeof Atomics.compareExchange === 'function') {
+          let expected = rawRead;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const observed = Atomics.compareExchange(ctrl, HDR_READ_CURSOR, expected, nextRead);
+            if (observed === expected) {
+              break;
+            }
+            let obsNorm = observed;
+            if (obsNorm < 0 || obsNorm >= modulus) {
+              obsNorm = ((obsNorm % modulus) + modulus) % modulus;
+            }
+            let ahead = nextRead - obsNorm;
+            if (ahead < 0) {
+              ahead += modulus;
+            }
+            if (ahead === 0 || ahead > cap) {
+              break;
+            }
+            expected = observed;
+          }
+        } else {
+          Atomics.store(ctrl, HDR_READ_CURSOR, nextRead);
+        }
 
         // Apply smooth linear or half-cosine fade-in (or crossfade from interrupted fade-out) on recovery.
         if (this._fadeInTotal > 0) {

@@ -58,16 +58,18 @@ int main(int argc,char** argv) {
   gpu::CommandEncoder e;const auto t=std::chrono::steady_clock::now();flush(e);
   ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count();
   using namespace playgta6;
-  size_t cursor=0, uploaded=0;
-  const size_t expected_bytes=dense?dirty_bytes:4096;
+  size_t cursor=0, uploaded=0, page_idx=0;
+  const size_t dirty_pages=(dirty_bytes+4095)/4096;
+  const size_t expected_bytes=dense?dirty_pages*4:4;
   while(cursor<e.size()){
    GpuPacketHeader h{};GpuWriteBufferPayload w{};
    if(e.size()-cursor<sizeof(h)+sizeof(w))throw std::runtime_error("short packet");
    std::memcpy(&h,e.data()+cursor,sizeof(h));std::memcpy(&w,e.data()+cursor+sizeof(h),sizeof(w));
-   const size_t n=std::min<size_t>(1<<20,expected_bytes-uploaded);
-   if(h.opcode!=static_cast<uint16_t>(GpuOpcode::WriteBuffer)||w.id!=r->id()||w.dst_offset!=(dense?uploaded:at)||w.data_len!=n||h.payload_bytes!=sizeof(w)+n||e.size()-cursor<sizeof(h)+sizeof(w)+n)throw std::runtime_error("wrong packet");
-   for(size_t k=0;k<n;k+=4){uint32_t word;std::memcpy(&word,e.data()+cursor+sizeof(h)+sizeof(w)+k,4);if(word!=(k%4096?0:value))throw std::runtime_error("wrong payload");}
-   cursor+=sizeof(h)+sizeof(w)+n;uploaded+=n;
+   const size_t expected_off=dense?page_idx*4096:at;
+   if(h.opcode!=static_cast<uint16_t>(GpuOpcode::WriteBuffer)||w.id!=r->id()||w.dst_offset!=expected_off||w.data_len!=4||h.payload_bytes!=sizeof(w)+4||e.size()-cursor<sizeof(h)+sizeof(w)+4)throw std::runtime_error("wrong packet");
+   uint32_t word=0;std::memcpy(&word,e.data()+cursor+sizeof(h)+sizeof(w),4);
+   if(word!=value)throw std::runtime_error("wrong payload");
+   cursor+=sizeof(h)+sizeof(w)+4;uploaded+=4;++page_idx;
   }
   if(uploaded!=expected_bytes)throw std::runtime_error("wrong uploaded bytes");
   for(size_t k=0;k<e.size();++k){digest^=e.data()[k];digest*=1099511628211ull;}
@@ -78,30 +80,33 @@ int main(int argc,char** argv) {
  if(unaligned){
   if(!com::write_guest(cpu+bytes-1,uint8_t{77}))throw std::runtime_error("tail write failed");
   gpu::CommandEncoder e;flush(e);playgta6::GpuWriteBufferPayload w{};
-  if(e.size()<sizeof(playgta6::GpuPacketHeader)+sizeof(w))throw std::runtime_error("tail missing");
+  const size_t tail_off=(bytes-1)&~size_t{3};
+  const size_t tail_len=bytes-tail_off;
+  if(e.size()!=sizeof(playgta6::GpuPacketHeader)+sizeof(w)+tail_len)throw std::runtime_error("tail missing");
   std::memcpy(&w,e.data()+sizeof(playgta6::GpuPacketHeader),sizeof(w));
-  if(w.dst_offset!=(bytes/4096)*4096||w.data_len!=bytes%4096||e.data()[e.size()-1]!=77)throw std::runtime_error("tail wrong");
+  if(w.dst_offset!=tail_off||w.data_len!=tail_len||e.data()[e.size()-1]!=77)throw std::runtime_error("tail wrong");
   // Verification must fully initialize/read fragmented staging, including an unmarked page.
   const uint64_t misses=gw::verify_misses();
   *static_cast<uint8_t*>(gw::translate(cpu+99))=55;
   gw::set_write_marks_verified(true);
   gpu::CommandEncoder verified;flush(verified);
-  if(verified.size()!=sizeof(playgta6::GpuPacketHeader)+sizeof(w)+4096)throw std::runtime_error("verification packet missing");
+  if(verified.size()!=sizeof(playgta6::GpuPacketHeader)+sizeof(w)+4)throw std::runtime_error("verification packet missing");
   std::memcpy(&w,verified.data()+sizeof(playgta6::GpuPacketHeader),sizeof(w));
-  if(w.dst_offset!=0||w.data_len!=4096||verified.data()[sizeof(playgta6::GpuPacketHeader)+sizeof(w)+99]!=55||gw::verify_misses()!=misses+1)throw std::runtime_error("fragmented verification failed");
+  if(w.dst_offset!=96||w.data_len!=4||verified.data()[sizeof(playgta6::GpuPacketHeader)+sizeof(w)+3]!=55||gw::verify_misses()!=misses+1)throw std::runtime_error("fragmented verification failed");
   gw::set_write_marks_verified(false);
-  // Direct/null and unscanned callers retain the original full staging path.
+  // Direct/null and unscanned callers retain the full staging path while emitting exact sub-range diffs.
   for(unsigned direct=0;direct<2;++direct){
    if(!com::write_guest(cpu+100,static_cast<uint8_t>(66+direct)))throw std::runtime_error("direct write failed");
    gpu::CommandEncoder out;gw::MarkPass unscanned;unscanned.begin();
-   if(r->flush_shadow(out,direct?&unscanned:nullptr)!=4096||out.size()!=sizeof(playgta6::GpuPacketHeader)+sizeof(w)+4096)throw std::runtime_error("direct flush failed");
+   if(r->flush_shadow(out,direct?&unscanned:nullptr)!=4||out.size()!=sizeof(playgta6::GpuPacketHeader)+sizeof(w)+4)throw std::runtime_error("direct flush failed");
    std::memcpy(&w,out.data()+sizeof(playgta6::GpuPacketHeader),sizeof(w));
-   if(w.dst_offset!=0||w.data_len!=4096||out.data()[sizeof(playgta6::GpuPacketHeader)+sizeof(w)+100]!=66+direct)throw std::runtime_error("direct payload failed");
+   if(w.dst_offset!=100||w.data_len!=4||out.data()[sizeof(playgta6::GpuPacketHeader)+sizeof(w)]!=66+direct)throw std::runtime_error("direct payload failed");
   }
   if(!gw::unmap_slot(base+mapped_bytes-gw::kSlotBytes))throw std::runtime_error("unmap failed");
   gpu::CommandEncoder hole;flush(hole);if(hole.size())throw std::runtime_error("unmapped page changed");
  }
- std::printf("{\"bytes\":%zu,\"written_bytes_per_flush\":%zu,\"flushes\":%zu,\"mapping\":\"%s\",\"wall_ms\":%.9f,\"compared_bytes\":%llu,\"digest\":\"%016llx\",\"correct\":true}\n",bytes,dense?dirty_bytes:4096,frames,argv[3],ms,(unsigned long long)compared,(unsigned long long)digest);
+ const size_t reported_written=dense?((dirty_bytes+4095)/4096)*4:4;
+ std::printf("{\"bytes\":%zu,\"written_bytes_per_flush\":%zu,\"flushes\":%zu,\"mapping\":\"%s\",\"wall_ms\":%.9f,\"compared_bytes\":%llu,\"digest\":\"%016llx\",\"correct\":true}\n",bytes,reported_written,frames,argv[3],ms,(unsigned long long)compared,(unsigned long long)digest);
  r.reset();dev.reset();com::reset_com_bridge();com::set_guest_memory(nullptr);gw::reset_for_testing();
  }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

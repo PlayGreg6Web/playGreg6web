@@ -437,22 +437,19 @@ fn s72_interstage_location_wrap_parity_mod_15_between_vs_and_ps() {
 
 #[test]
 fn s72_v_perm_b32_uses_lazy_helper_for_runtime_and_const_folds_literals() {
-    // 1. Runtime v_perm_b32 invoked 4 times: emits `fn pg6_byte_perm(` ONCE and calls it 4 times.
+    // 1. Runtime v_perm_b32 invoked 4 times with distinct operands: emits `fn pg6_byte_perm(`
+    //    ONCE and calls it 4 times (identical calls are deduplicated by `ir_opt::cse`).
     let mut rt_words = Vec::new();
     rt_words.push(enc_vintrp(0, 2, 0, 0, 0));
     rt_words.push(enc_vintrp(0, 3, 0, 1, 0));
     rt_words.push(enc_vintrp(0, 4, 0, 2, 0));
-    for dst in 5..9u8 {
-        rt_words.extend_from_slice(&enc_vop3(
-            0x344,
-            dst,
-            256 + 2,
-            256 + 3,
-            256 + 4,
-            0,
-            false,
-            0,
-        ));
+    for (dst, s0, s1, s2) in [
+        (5u8, 256 + 2, 256 + 3, 256 + 4),
+        (6u8, 256 + 3, 256 + 4, 256 + 2),
+        (7u8, 256 + 4, 256 + 2, 256 + 3),
+        (8u8, 256 + 2, 256 + 4, 256 + 3),
+    ] {
+        rt_words.extend_from_slice(&enc_vop3(0x344, dst, s0, s1, s2, 0, false, 0));
     }
     rt_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [5, 6, 7, 8]));
     rt_words.push(enc_sopp(0x01, 0));

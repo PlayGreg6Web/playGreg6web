@@ -188,6 +188,121 @@ class ExtractActiveShaderHashesTests(unittest.TestCase):
         found = extractor.extract_hashes_from_text_line(line)
         self.assertEqual(found, {0x1122334455667788, 0x99AABBCCDDEEFF00})
 
+    def test_extracts_dxil_identity_boot_log_and_frame_graph_trace_first_zero_output_passes(
+        self,
+    ) -> None:
+        run_dir = self.tmp / "run_dxil_fgt"
+        run_dir.mkdir()
+
+        # 1. boot.log with `no shader module for DXIL identity 0x...` (VS/PS/CS) AND
+        #    `[frame_graph_trace] {...}` containing `firstZeroOutputPasses` (vsHash/fsHash/csHash)
+        #    without bare "shader" / "skipped" keywords.
+        fgt_payload = {
+            "version": 1,
+            "frameIndex": 14,
+            "presentCount": 14,
+            "passCount": 3,
+            "firstZeroOutputPasses": [
+                {
+                    "passIndex": 1,
+                    "depth": 2,
+                    "kind": "render",
+                    "pipelineId": 77,
+                    "vsHash": "0xface000000000001",
+                    "fsHash": "0xface000000000002",
+                    "csHash": None,
+                    "reasons": ["all_zero_output"],
+                },
+                {
+                    "passIndex": 2,
+                    "depth": 3,
+                    "kind": "compute",
+                    "pipelineId": 88,
+                    "vsHash": None,
+                    "fsHash": None,
+                    "csHash": "0xface000000000003",
+                    "reasons": ["all_zero_output"],
+                },
+            ],
+            "passes": [],
+        }
+        (run_dir / "boot.log").write_text(
+            "\n".join(
+                [
+                    "d3d12_xs: no shader module for DXIL identity 0x1111000000000001 (vertex shader, DXIL kind 1; draws with it are skipped)",
+                    "d3d12_xs: no shader module for DXIL identity 0x1111000000000002 (pixel shader, DXIL kind 0; draws with it are skipped)",
+                    "d3d12_xs: no shader module for DXIL identity 0x1111000000000003 (compute shader, DXIL kind 5; dispatches with it are skipped)",
+                    "[wgpu_worker] [frame_graph_trace] " + json.dumps(fgt_payload, separators=(",", ":")),
+                    "[cpu] fault at rip=0x0000000140bad123 addr=0x0000000200bad456",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 2. boot-report.json with gpu_drop_table + embedded frame_graph_trace.firstZeroOutputPasses.
+        boot_report = {
+            "schema": "playgta6-boot-report",
+            "gpu_drop_table": {
+                "tracked": 2,
+                "entries": [
+                    {"hash": "0x2222000000000001", "draws": 19, "dispatches": 0},
+                ],
+                "phases": [
+                    {
+                        "name": "3d",
+                        "entries": [
+                            {"hash": "0x2222000000000002", "draws": 0, "dispatches": 5},
+                        ],
+                    }
+                ],
+            },
+            "frame_graph_trace": {
+                "version": 1,
+                "firstZeroOutputPasses": [
+                    {
+                        "passIndex": 5,
+                        "kind": "render",
+                        "vsHash": "0x3333000000000001",
+                        "fsHash": "0x3333000000000002",
+                        "csHash": None,
+                        "reasons": ["all_zero_output"],
+                    },
+                    {
+                        "passIndex": 6,
+                        "kind": "compute",
+                        "vsHash": None,
+                        "fsHash": None,
+                        "csHash": "0x3333000000000003",
+                        "reasons": ["all_zero_output"],
+                    },
+                ],
+            },
+        }
+        (run_dir / "boot-report.json").write_text(json.dumps(boot_report), encoding="utf-8")
+
+        hashes, labels = extractor.extract_active_shader_hashes([run_dir])
+        self.assertIn("boot.log", labels)
+        self.assertIn("boot-report.json", labels)
+        expected = sorted(
+            [
+                0x1111000000000001,
+                0x1111000000000002,
+                0x1111000000000003,
+                0x2222000000000001,
+                0x2222000000000002,
+                0x3333000000000001,
+                0x3333000000000002,
+                0x3333000000000003,
+                0xFACE000000000001,
+                0xFACE000000000002,
+                0xFACE000000000003,
+            ]
+        )
+        self.assertEqual(hashes, expected)
+        self.assertNotIn(0x0000000140BAD123, hashes)
+        self.assertNotIn(0x0000000200BAD456, hashes)
+
     def test_extracts_boot_log_and_run_dir_and_cli_emits_sanitized_output(self) -> None:
         run_dir = self.tmp / "run_01"
         run_dir.mkdir()

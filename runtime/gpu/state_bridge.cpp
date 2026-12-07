@@ -1,6 +1,7 @@
 #include "gpu/state_bridge.h"
 #include "gpu/ro_pack_cap.h"
 #include "gpu/ro_pack_direct.h"
+#include "gpu/state_bridge_mesh_indirect.h"
 
 #include <algorithm>
 #include <bit>
@@ -289,6 +290,7 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
         }
     }
     if (replaced) {
+        retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
         {
             std::lock_guard vlock(views_mutex_);
             if (depth_textures_.erase(resource_id) != 0) {
@@ -313,7 +315,7 @@ bool StateBridgeDevice::retired(uint32_t resource_id) const {
         return false;
     }
     std::shared_lock lock(resources_mutex_);
-    return retired_resources_.count(resource_id) != 0;
+    return !retired_resources_.empty() && retired_resources_.count(resource_id) != 0;
 }
 
 bool StateBridgeDevice::any_retired_resources(std::span<const uint32_t> resource_ids) const {
@@ -352,13 +354,20 @@ uint32_t StateBridgeDevice::texture_at(uint64_t gpu_va, uint32_t desired_dxgi_fo
 void StateBridgeDevice::register_buffer(uint32_t resource_id, uint64_t gpu_va, uint64_t byte_size,
                                         uint64_t allocated_size) {
     std::unique_lock lock(resources_mutex_);
+    const uint64_t next_alloc = std::max(byte_size, allocated_size);
+    bool replaced = false;
     if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
+        const auto ait = buffer_allocated_.find(resource_id);
+        replaced = (it->second != gpu_va) || (ait != buffer_allocated_.end() && ait->second != next_alloc);
         erase_buffer_va_locked(it->second, resource_id);
     }
     buffers_by_va_[gpu_va].emplace_back(resource_id, byte_size);
     retired_resources_.erase(resource_id);
     buffer_va_[resource_id] = gpu_va;
-    buffer_allocated_[resource_id] = std::max(byte_size, allocated_size);
+    buffer_allocated_[resource_id] = next_alloc;
+    if (replaced) {
+        retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    }
 }
 
 void StateBridgeDevice::erase_buffer_va_locked(uint64_t gpu_va, uint32_t resource_id) {
@@ -437,7 +446,7 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
             }
             buffer_allocated_.erase(resource_id);
             if (known) {
-                retired_resources_.insert(resource_id);
+                prune::StateBridgePruner::record_retired_locked(*this, resource_id);
                 retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
             }
         }
@@ -453,6 +462,18 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
         invalidated_views->insert(invalidated_views->end(), retired_views.begin(), retired_views.end());
     }
     const std::vector<uint32_t> retired_intermediates = retire_intermediates(std::span<const uint32_t>(ids));
+    std::vector<uint32_t> retired_reloc_homes;
+    if (storage_home_reloc_.live_count() != 0u) {
+        for (const uint32_t resource_id : ids) {
+            storage_home_reloc_.invalidate_origin(resource_id, &retired_reloc_homes);
+        }
+        if (!retired_reloc_homes.empty()) {
+            ids.insert(ids.end(), retired_reloc_homes.begin(), retired_reloc_homes.end());
+            for (const uint32_t home_id : retired_reloc_homes) {
+                defer_destroy_resource(home_id);
+            }
+        }
+    }
     {
         // G66: ExecuteIndirect clamp & root-constant bind groups over the buffer.
         const std::unordered_set<uint32_t> id_set(ids.begin(), ids.end());
@@ -522,6 +543,7 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
     invalidated_resources->insert(invalidated_resources->end(), ids.begin(), ids.end());
     invalidated_resources->insert(invalidated_resources->end(), retired_intermediates.begin(),
                                   retired_intermediates.end());
+    prune::StateBridgePruner::on_unregister_batch(*this);
 }
 
 void StateBridgeDevice::attach_bridge(CommandListBridge* bridge) {
@@ -588,10 +610,12 @@ void StateBridgeDevice::compact_device_shared_links_locked() {
         if (ids.empty()) {
             it = device_shared_by_resource_.erase(it);
         } else {
+            prune::trim_vector_capacity(ids, prune::kSharedVecCapTrimFloor);
             ++it;
         }
     }
     stale_shared_resource_links_ = 0;
+    prune_state_.stale_shared_links.store(0u, std::memory_order_relaxed);
 }
 
 void StateBridgeDevice::compact_warm_shared_lru_locked() {
@@ -635,6 +659,7 @@ void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id, bool was_e
             }
         } else {
             ++stale_shared_resource_links_;
+            prune_state_.stale_shared_links.store(stale_shared_resource_links_, std::memory_order_relaxed);
         }
     }
     device_shared_groups_.erase(it);
@@ -644,6 +669,7 @@ void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id, bool was_e
         warm_shared_lru_.clear();
         warm_shared_count_ = 0;
         stale_shared_resource_links_ = 0;
+        prune_state_.stale_shared_links.store(0u, std::memory_order_relaxed);
     } else if (stale_shared_resource_links_ > device_shared_groups_.size() * 2 + 256) {
         compact_device_shared_links_locked();
     }
@@ -1058,6 +1084,7 @@ bool StateBridgeDevice::destroy_or_defer_resource(uint32_t resource_id, CommandE
             }
             return true;
         }
+        resource_last_use_.erase(resource_id);
     }
     bind_group_trace::note_destroy_emitted(resource_id);
     encoder.destroy_resource(resource_id);
@@ -1086,6 +1113,7 @@ bool StateBridgeDevice::take_deferred_destroy(uint32_t resource_id, CommandEncod
             deferred_destroys_.erase(
                 std::remove(deferred_destroys_.begin(), deferred_destroys_.end(), resource_id),
                 deferred_destroys_.end());
+            resource_last_use_.erase(resource_id);
             found = true;
         }
     }
@@ -1124,6 +1152,9 @@ size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, 
             to_destroy.swap(deferred_destroys_);
             deferred_destroy_set_.clear();
             frame_used_resources_.clear();
+            for (const uint32_t id : to_destroy) {
+                resource_last_use_.erase(id);
+            }
         } else {
             std::vector<uint32_t> still_deferred;
             still_deferred.reserve(deferred_destroys_.size());
@@ -1132,6 +1163,7 @@ size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, 
                     still_deferred.push_back(id);
                 } else {
                     deferred_destroy_set_.erase(id);
+                    resource_last_use_.erase(id);
                     to_destroy.push_back(id);
                 }
             }
@@ -1179,6 +1211,7 @@ bool StateBridgeDevice::advance_present_frame(uint64_t present_count, CommandEnc
         enforce_bind_group_budget(nullptr, /*force=*/true);  // the lists just unpinned: new candidates
     }
     flush_deferred_destroys_impl(encoder, true);
+    prune::StateBridgePruner::on_present_frame(*this, present_count);
     return true;
 }
 
@@ -1460,7 +1493,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             groups.push_back(empty_group_layout_);
         }
         const RuntimeGroup3Key g3_key{desc.rt_arena, desc.ro_pack, desc.st_spill, ro_pack_vis, st_spill_vis,
-                                      desc.dyn_heap, desc.ro_pack ? desc.ro_pack_direct : 0u};
+                                      desc.dyn_heap, desc.ro_pack ? desc.ro_pack_direct : 0u, 0u};
         GroupLayoutRecord*& g3 = runtime_group3_layouts_[g3_key];
         if (g3 == nullptr) {
             auto record = std::make_unique<GroupLayoutRecord>();
@@ -1680,6 +1713,19 @@ void StateBridgeDevice::ensure_layout_emitted_impl(PipelineLayoutRecord* layout,
                         static_cast<uint32_t>(n * sizeof(uint32_t)));
     };
     emit_device_object(layout->id, encoder, emit_pl);
+    if (bind_group_create_log::enabled()) [[unlikely]] {
+        // What dynamic-offset CBV groups would take of this layout: its uniform buffers plus root constants.
+        uint32_t cbvs = 0, root_constants = 0;
+        for (const GroupLayoutRecord* g : layout->groups) {
+            for (size_t k = 0; k < g->entries.size(); ++k) {
+                if (g->entries[k].type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
+                    g->entries[k].binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform)) {
+                    (k < g->joins.size() && g->joins[k].root_constants ? root_constants : cbvs) += 1;
+                }
+            }
+        }
+        bind_group_create_log::note_layout(cbvs, root_constants);
+    }
     layout->emitted_by_prewarm = by_prewarm;
     layout->emitted.store(true, std::memory_order_release);
 }
@@ -1743,7 +1789,8 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
                                                 const std::vector<rt_residency::AddressSource>* sources,
                                                 const rt_residency::DispatchInputs* inputs,
                                                 const ro_pack::Slice* ro_pack_slice,
-                                                const st_spill::Slice* st_spill_slice) {
+                                                const st_spill::Slice* st_spill_slice,
+                                                bool include_mesh_output) {
     uint32_t result_id = 0;
     std::vector<uint32_t> evicted;
     {
@@ -1844,7 +1891,13 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
     }
     const bool has_ro = ro_pack_slice != nullptr && ro_pack_slice->valid();
     const bool has_st = st_spill_slice != nullptr && st_spill_slice->valid();
-    if (has_ro || has_st) {
+    if (include_mesh_output && mesh_output_buffer_ == 0) {
+        mesh_output_buffer_ = allocate_id();
+        emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
+            dst.create_buffer(mesh_output_buffer_, GpuBufferUsage::Storage, kMeshOutputBytes);
+        });
+    }
+    if (has_ro || has_st || include_mesh_output) {
         const RuntimeGroup3BindGroupKey key{
             group.id,
             has_ro ? ro_pack_slice->buffer_id : 0u,
@@ -1854,12 +1907,20 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
             has_st ? st_spill_slice->byte_offset : 0ull,
             has_st ? st_spill_slice->byte_size : 0ull,
             true,
+            0u, 0u, 0u,
+            include_mesh_output,
         };
         BoundedGroupEntry& slot = runtime_group3_groups_[key];
         if (slot.id == 0) {
             slot.id = allocate_id();
-            GpuBindGroupEntry2 e[8]{};
+            GpuBindGroupEntry2 e[9]{};
             uint32_t count = 0;
+            if (include_mesh_output) {
+                e[count].binding = 0;
+                e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[count].resource_id = mesh_output_buffer_;
+                ++count;
+            }
             if (has_ro) {
                 e[count].binding = ro_pack::kBindBuffer;
                 e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
@@ -2620,12 +2681,14 @@ uint32_t StateBridgeDevice::storage_render_out_group(uint32_t layout, uint32_t i
 StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(uint8_t depth_format,
                                                                               uint8_t twin_format,
                                                                               CommandEncoder& encoder,
-                                                                              bool depth_unorm16) {
+                                                                              DepthTwinEncoding encoding) {
     std::lock_guard lock(objects_mutex_);
-    const bool unorm16 = depth_unorm16 ||
-                         depth_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Depth16Unorm) ||
-                         twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R16Uint);
-    const uint32_t key = (uint32_t{unorm16 ? 1u : 0u} << 16) | (uint32_t{depth_format} << 8) | twin_format;
+    if (twin_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R16Uint) ||
+        depth_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Depth16Unorm)) {
+        encoding = DepthTwinEncoding::Unorm16;
+    }
+    const uint32_t key =
+        (uint32_t{static_cast<uint8_t>(encoding)} << 16) | (uint32_t{depth_format} << 8) | twin_format;
     DepthTwinPipelines& c = depth_twin_pipelines_[key];
     if (c.in_pipeline != 0) {
         return c;
@@ -2656,7 +2719,7 @@ StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(ui
         emit_device_object(c.in_pipeline, encoder, [&](CommandEncoder& dst) {
             const uint32_t module = allocate_id();
             dst.create_shader_module(module, GpuShaderStage::Compute,
-                                     depth_twin_in_wgsl(depth_format, twin_format, unorm16));
+                                     depth_twin_in_wgsl(twin_format, encoding));
             GpuCreatePipelineLayoutPayload pl{};
             pl.id = allocate_id();
             pl.bind_group_layout_count = 1;
@@ -2686,7 +2749,7 @@ StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(ui
         });
         c.out_pipeline = allocate_id();
         emit_device_object(c.out_pipeline, encoder, [&](CommandEncoder& dst) {
-            const std::string wgsl = depth_twin_out_wgsl(depth_format, twin_format, unorm16);
+            const std::string wgsl = depth_twin_out_wgsl(twin_format, encoding);
             const uint32_t vs = allocate_id();
             const uint32_t fs = allocate_id();
             dst.create_shader_module(vs, GpuShaderStage::Vertex, wgsl);
@@ -3029,84 +3092,7 @@ StateBridgeDevice::SharedMeshDrawState StateBridgeDevice::intern_mesh_draw_state
     return sp;
 }
 
-void StateBridgeDevice::ensure_mesh_pipeline_materialized(MeshPipelineState* state) {
-    if (state == nullptr || state->materialized_.load(std::memory_order_acquire)) [[likely]] {
-        return;
-    }
-    std::lock_guard lock(mesh_materialize_mutex_);
-    if (state->materialized_.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    // Build compute sub-object (`stage_`) with its mesh-extended layout and deduplicated plans.
-    std::unique_ptr<ComputePipelineState> stage(new ComputePipelineState());
-    pso::D3D12ComputePsoDesc stage_desc{};
-    stage_desc.cs = state->mesh_shader_;
-    stage_desc.root_signature_id = state->root_signature_id_;
-    stage->key_ = pso::make_compute_pipeline_key(stage_desc);
-    stage->root_signature_ = state->root_signature_;
-    stage->cs_module_id_ = state->stage_cs_module_id_;
-    stage->diagnostics_ = state->stage_diagnostics_;
-    if (state->stage_base_layout_ != nullptr) {
-        stage->layout_ = mesh_layout(state->stage_base_layout_, GpuShaderStageBits::Compute,
-                                     static_cast<uint8_t>(GpuBufferBindingType::Storage));
-        if (stage->layout_ != nullptr && state->root_signature_ != nullptr) {
-            stage->plans_ = intern_bind_group_plans(*state->root_signature_, stage->layout_, d3d::WebGpuStage::Compute);
-        }
-    }
-    if (stage->cs_module_id_ != 0) {
-        stage->pipeline_id_ = pipeline_cache_->acquire(stage->key_).pipeline_id;
-    }
-
-    // Build graphics sub-object (`draw_`) with its mesh-extended layout and deduplicated plans.
-    pso::D3D12GraphicsPsoDesc draw_desc{};
-    draw_desc.root_signature_id = state->root_signature_id_;
-    draw_desc.vs = state->draw_vs_;
-    draw_desc.ps = state->draw_ps_;
-    if (state->draw_state_ != nullptr) {
-        const MeshDrawState& ds = *state->draw_state_;
-        draw_desc.ds = ds.ds;
-        draw_desc.hs = ds.hs;
-        draw_desc.gs = ds.gs;
-        draw_desc.as = ds.as;
-        draw_desc.ms = ds.ms;
-        draw_desc.ps_output_mask = ds.ps_output_mask;
-        draw_desc.stream_output_enabled = ds.stream_output_enabled;
-        draw_desc.BlendState = ds.blend_state;
-        draw_desc.SampleMask = ds.sample_mask;
-        draw_desc.RasterizerState = ds.rasterizer_state;
-        draw_desc.DepthStencilState = ds.depth_stencil_state;
-        draw_desc.IBStripCutValue = ds.ib_strip_cut_value;
-        draw_desc.PrimitiveTopologyType = ds.primitive_topology_type;
-        draw_desc.NumRenderTargets = ds.num_render_targets;
-        for (uint32_t i = 0; i < pso::kD3D12SimultaneousRenderTargetCount; ++i) {
-            draw_desc.RTVFormats[i] = ds.rtv_formats[i];
-        }
-        draw_desc.DSVFormat = ds.dsv_format;
-        draw_desc.SampleDesc = ds.sample_desc;
-    }
-    pso::PipelineKeyOptions key_options;
-    key_options.features = options_.features;
-    key_options.max_color_attachment_bytes_per_sample = options_.max_color_attachment_bytes_per_sample;
-    std::unique_ptr<GraphicsPipelineState> draw(new GraphicsPipelineState(draw_desc, key_options));
-    draw->root_signature_ = state->root_signature_;
-    draw->vs_module_id_ = state->draw_vs_module_id_;
-    draw->fs_module_id_ = state->draw_fs_module_id_;
-    draw->diagnostics_ = state->draw_diagnostics_;
-    if (state->draw_base_layout_ != nullptr) {
-        draw->layout_ = mesh_layout(state->draw_base_layout_, GpuShaderStageBits::Vertex,
-                                    static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
-        if (draw->layout_ != nullptr && state->root_signature_ != nullptr) {
-            draw->plans_ = intern_bind_group_plans(*state->root_signature_, draw->layout_,
-                                                   d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
-        }
-    }
-
-    state->stage_ = std::move(stage);
-    state->draw_ = std::move(draw);
-    state->draw_state_.reset();
-    state->materialized_.store(true, std::memory_order_release);
-}
+    // ensure_mesh_pipeline_materialized lives in runtime/gpu/state_bridge_mesh_indirect.cpp.
 
 std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state(
     const pso::D3D12GraphicsPsoDesc& draw_desc, uint64_t mesh_shader, const MeshOutputLayout& output,
@@ -3148,7 +3134,10 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
         if (root_signature == nullptr) {
             state->stage_diagnostics_ |= BridgeDiag::BindGroupBuildFailed;
         }
-        if (state->stage_base_layout_->groups.size() > kMeshOutputGroup) {
+        const bool g3_rt = state->stage_base_layout_->groups.size() > kMeshOutputGroup &&
+                           state->stage_base_layout_->groups[kMeshOutputGroup] != nullptr &&
+                           state->stage_base_layout_->groups[kMeshOutputGroup]->runtime_owned;
+        if (!is_valid_mesh_base_group_count(state->stage_base_layout_->groups.size(), kMeshOutputGroup, g3_rt)) {
             state->stage_diagnostics_ |= BridgeDiag::MissingPipelineLayout;
             state->stage_base_layout_ = nullptr;
         }
@@ -3168,7 +3157,10 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
         if (root_signature == nullptr) {
             state->draw_diagnostics_ |= BridgeDiag::BindGroupBuildFailed;
         }
-        if (state->draw_base_layout_->groups.size() > kMeshOutputGroup) {
+        const bool g3_rt = state->draw_base_layout_->groups.size() > kMeshOutputGroup &&
+                           state->draw_base_layout_->groups[kMeshOutputGroup] != nullptr &&
+                           state->draw_base_layout_->groups[kMeshOutputGroup]->runtime_owned;
+        if (!is_valid_mesh_base_group_count(state->draw_base_layout_->groups.size(), kMeshOutputGroup, g3_rt)) {
             state->draw_diagnostics_ |= BridgeDiag::MissingPipelineLayout;
             state->draw_base_layout_ = nullptr;
         }
@@ -3200,6 +3192,9 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
                                          static_cast<uint8_t>(GpuBufferBindingType::Storage));
             if (stage->layout_ != nullptr && root_signature != nullptr) {
                 stage->plans_ = intern_bind_group_plans(*root_signature, stage->layout_, d3d::WebGpuStage::Compute);
+                stage->ro_pack_plan_ = build_ro_pack_plan(*root_signature, stage->layout_, d3d::WebGpuStage::Compute);
+                stage->st_spill_plan_ =
+                    build_st_spill_plan(*root_signature, stage->layout_, d3d::WebGpuStage::Compute);
             }
         }
         if (stage->cs_module_id_ != 0) {
@@ -3217,6 +3212,8 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
             if (draw->layout_ != nullptr && root_signature != nullptr) {
                 draw->plans_ = intern_bind_group_plans(*root_signature, draw->layout_,
                                                        d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
+                draw->ro_pack_plan_ = build_ro_pack_plan(*root_signature, draw->layout_,
+                                                         d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
             }
         }
         state->stage_ = std::move(stage);
@@ -3565,17 +3562,26 @@ ro_pack::Slice StateBridgeDevice::ro_pack_allocate_slice(uint64_t required_bytes
 uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
                                                       const st_spill::Slice* st_slice, CommandEncoder& encoder,
                                                       const dyn_heap::Bindings* dyn,
-                                                      const ro_pack_direct::Bindings* ro_direct) {
+                                                      const ro_pack_direct::Bindings* ro_direct, bool include_mesh_output) {
     const bool has_ro = ro_slice != nullptr && ro_slice->valid();
     const bool has_st = st_slice != nullptr && st_slice->valid();
     const bool has_dyn = dyn != nullptr && dyn->valid();
-    if (!has_ro && !has_st && !has_dyn) {
+    if (!has_ro && !has_st && !has_dyn && !include_mesh_output) {
         return 0;
+    }
+    if (include_mesh_output && !has_ro && !has_st && !has_dyn) {
+        return mesh_output_group(group, encoder);
     }
     uint32_t id = 0;
     std::vector<uint32_t> evicted;
     {
         std::lock_guard lock(objects_mutex_);
+        if (include_mesh_output && mesh_output_buffer_ == 0) {
+            mesh_output_buffer_ = allocate_id();
+            emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
+                dst.create_buffer(mesh_output_buffer_, GpuBufferUsage::Storage, kMeshOutputBytes);
+            });
+        }
         const RuntimeGroup3BindGroupKey key{
             group.id,
             has_ro ? ro_slice->buffer_id : 0u,
@@ -3589,12 +3595,19 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
             has_dyn ? dyn->arena : 0u,
             has_dyn ? dyn->ctx : 0u,
             has_ro && ro_direct != nullptr ? *ro_direct : ro_pack_direct::Bindings{},
+            include_mesh_output,
         };
         BoundedGroupEntry& slot = runtime_group3_groups_[key];
         if (slot.id == 0) {
             slot.id = allocate_id();
-            GpuBindGroupEntry2 e[5 + ro_pack_direct::kMaxDirect]{};
+            GpuBindGroupEntry2 e[6 + ro_pack_direct::kMaxDirect]{};
             uint32_t count = 0;
+            if (include_mesh_output) {
+                e[count].binding = 0;
+                e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[count].resource_id = mesh_output_buffer_;
+                ++count;
+            }
             if (has_ro) {
                 e[count].binding = ro_pack::kBindBuffer;
                 e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
@@ -3979,6 +3992,7 @@ uint32_t StateBridgeDevice::intern_view(const ViewRecord& record, bool mark_dept
     if (!free_views_.empty()) {
         id = free_views_.back();
         free_views_.pop_back();
+        prune_state_.free_view_count.store(free_views_.size(), std::memory_order_relaxed);
         views_[id - 1] = record;
     } else {
         views_.push_back(record);
@@ -4018,6 +4032,7 @@ std::vector<uint32_t> StateBridgeDevice::retire_views(uint32_t texture_id) {
         free_views_.push_back(id);
         retired.push_back(id);
     }
+    prune_state_.free_view_count.store(free_views_.size(), std::memory_order_relaxed);
     adjust_gauge(g_live_views, views_tracked_, view_ids_.size());
     return retired;
 }
@@ -4666,8 +4681,8 @@ void CommandListBridge::unpin_all_budget_bind_groups_locked() {
         return;
     }
     device_.bind_group_budget().unpin_batch(pinned_budget_bgs_);
-    pinned_budget_bgs_.clear();
-    pinned_budget_set_.clear();
+    prune::clear_and_trim_vector(pinned_budget_bgs_, prune::kCmdListEntryFloor);
+    prune::clear_and_trim_hash_container(pinned_budget_set_, prune::kCmdListHashBucketFloor);
 }
 
 void CommandListBridge::try_unpin_if_executed() {
@@ -4867,7 +4882,9 @@ void CommandListBridge::clear_recorded_resources(bool executed) {
     if (!executed_) {
         device_.recorded_counts_.release_all(recorded_resources_);
     }
-    recorded_resources_.clear();
+    if (!recorded_resources_.empty()) {
+        prune::clear_and_trim_hash_container(recorded_resources_, prune::kCmdListHashBucketFloor);
+    }
     executed_ = executed;
 }
 
@@ -4930,15 +4947,17 @@ void CommandListBridge::note_bind_group_used_locked(const d3d::CachedBindGroup& 
 }
 
 void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
-    dispatch_written_.clear();
+    prune::clear_and_trim_vector(dispatch_written_, prune::kCmdListEntryFloor);
     dyn_list_serial_ = 0;
-    rt_ranges_.clear();
+    prune::clear_and_trim_vector(rt_ranges_, prune::kCmdListEntryFloor);
     ro_pack_resolve_cache_.clear(nullptr);
     st_spill_resolve_cache_.clear(nullptr);
     pending_st_spill_active_ = false;
     pending_st_spill_slice_ = {};
     clamp_batch_.close();
-    // O36: bound the per-list bind group cache. Its keys change per draw (ring-allocated root CBVs,
+    dispatch_clamp_batch_.close();
+    pass_home_tracker_.clear();
+    tex_sync_dedup_.clear();
     // descriptor table bases), so it grew for the whole run, each entry a live WebGPU bind group,
     // until the browser renderer process ran out of memory (~215 s, #726). The previous recording
     // is finished here, so dropped bind groups are destroyed at the head of the new one (or
@@ -4974,13 +4993,13 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
                 device_.destroy_or_defer_resource(id, encoder_);
             }
         }
-        render_groups_.clear();
-        compute_groups_.clear();
-        scoped_bind_groups_.clear();
-        memory_groups_.clear();
-        memory_group_index_.clear();
+        prune::clear_and_trim_vector(render_groups_, prune::kCmdListEntryFloor);
+        prune::clear_and_trim_vector(compute_groups_, prune::kCmdListEntryFloor);
+        prune::clear_and_trim_hash_container(scoped_bind_groups_, prune::kCmdListHashBucketFloor);
+        prune::clear_and_trim_vector(memory_groups_, prune::kCmdListEntryFloor);
+        prune::clear_and_trim_hash_container(memory_group_index_, prune::kCmdListHashBucketFloor);
         memory_filter_.clear();
-        slot_traces_.clear();
+        prune::clear_and_trim_vector(slot_traces_, prune::kCmdListEntryFloor);
         const bind_group_trace::ReasonScope refresh_reason(bind_group_trace::Reason::RefreshOwned);
         if (device_.is_device_shared_mode()) {
             for (const uint32_t id : refresh_owned_ids_) {
@@ -4995,11 +5014,11 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
                 device_.destroy_or_defer_resource(id, encoder_);
             }
         }
-        refresh_owned_ids_.clear();
+        prune::clear_and_trim_vector(refresh_owned_ids_, prune::kCmdListEntryFloor);
         for (const uint32_t wid : warm_evict_scratch_) {
             device_.defer_destroy_resource(wid);
         }
-        warm_evict_scratch_.clear();
+        prune::clear_and_trim_vector(warm_evict_scratch_, prune::kCmdListEntryFloor);
     }
     if (device_.bind_group_budget().over_limit()) {  // this list just unpinned: new candidates
         device_.enforce_bind_group_budget(device_.is_device_shared_mode() ? nullptr : &encoder_, /*force=*/true);
@@ -5009,7 +5028,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     root_args_.reset();
     resource_states_.reset();
     usage_scope_.clear();
-    usage_conflicts_.clear();
+    prune::clear_and_trim_vector(usage_conflicts_, prune::kCmdListEntryFloor);
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
     mesh_pso_ = nullptr;
@@ -5036,6 +5055,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     sliced_root_upload_next_ = {};
     copy_params_.clear();
     ro_pack_segments_.clear();
+    ring_coalescer_.reset();
     ring_laps_ = {};
     diagnostics_ = 0;
     stats_ = BridgeStats{};
@@ -5055,9 +5075,12 @@ bool CommandListBridge::writable() noexcept {
 
 void CommandListBridge::Close() {
     clamp_batch_.close();
+    dispatch_clamp_batch_.close();
+    tex_sync_dedup_.clear();
     if (!writable()) {
         return;
     }
+    ring_coalescer_.flush(encoder_);
     tracker_.close();
     drain_events();
     {
@@ -5383,6 +5406,7 @@ void CommandListBridge::drain_events() {
                 compute_groups_.clear();
                 compute_pass_valid_ = false;
             }
+            flush_pass_home_writebacks();
             break;
         case pso::StateEventType::SetPipeline: {
             // A pipeline the prewarm built with another layout than this state's is created again.
@@ -5710,6 +5734,7 @@ uint32_t CommandListBridge::allocate_ring(uint32_t bytes, bool* wrapped_out) {
         }
         sliced_root_upload_next_ = {};
         copy_params_.clear();
+        ring_coalescer_.on_ring_wrap(encoder_);
     }
     ring_laps_.add(lap);
     return offset;
@@ -5740,7 +5765,8 @@ void CommandListBridge::RootConstantUpload::assign(std::span<const uint32_t> val
 
 uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point,
                                                   uint32_t parameter_index,
-                                                  uint32_t dword_offset) {
+                                                  uint32_t dword_offset,
+                                                  bool defer_flush) {
     if (parameter_index >= d3d::kMaxRootParameters) {
         return 0;
     }
@@ -5786,25 +5812,29 @@ uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point,
     // covers (see the RootConstants case of to_bind_entry).
     const uint32_t bytes = align_up(std::max<uint32_t>(static_cast<uint32_t>(values.size()) * 4u, 1u),
                                     kRootConstantAlignment);
-    const uint32_t offset = allocate_ring(bytes);
     const uint32_t words = bytes / 4u;
+    bool wrote = false;
+    uint32_t offset = 0u;
+    auto alloc_fn = [this](uint32_t n) { return allocate_ring(n); };
     if (words <= 64u) {
         uint32_t stack_data[64] = {};
         if (!values.empty()) {
             std::memcpy(stack_data, values.data(), values.size() * sizeof(uint32_t));
         }
-        encoder_.write_buffer(buffer_id, offset, stack_data, bytes);
+        offset = ring_coalescer_.upload(encoder_, buffer_id, stack_data, bytes, alloc_fn, defer_flush, &wrote);
     } else {
         std::vector<uint32_t> data(words, 0u);
         std::copy(values.begin(), values.end(), data.begin());
-        encoder_.write_buffer(buffer_id, offset, data.data(), bytes);
+        offset = ring_coalescer_.upload(encoder_, buffer_id, data.data(), bytes, alloc_fn, defer_flush, &wrote);
     }
     upload->assign(values);
     upload->offset = offset;
     upload->parameter_index = parameter_index;
     upload->dword_offset = dword_offset;
     upload->valid = true;
-    ++stats_.root_constant_uploads;
+    if (wrote) {
+        ++stats_.root_constant_uploads;
+    }
     return offset;
 }
 
@@ -5832,8 +5862,11 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
     const uint64_t sh_hash = shader_hash_for_visibility(bind_point, 0u);
     gpu_entries(group, *cached, encoder_, &entries, sh_hash, static_cast<uint32_t>(plan_index));
     cached->relocations = pending_relocations_;
-    cached->relocation_epoch = device_.options().relocation_epoch ? device_.options().relocation_epoch() : 0;
+    cached->relocation_epoch =
+        (device_.options().relocation_epoch ? device_.options().relocation_epoch() : 0ull) ^
+        (device_.storage_home_reloc().epoch() * 0x9e3779b97f4a7c15ull);
     cached->retire_epoch = device_.retire_epoch();
+    cached->had_unknown_texture = pending_unknown_texture_;
     cached->residency_epoch = device_.residency_epoch();
     cached->residency_key = residency_key(*cached);
     cached->view_ids = pending_view_ids_;
@@ -5848,7 +5881,10 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
     if (share) {
         content = hash_combine64(hash_combine64(splitmix64(group.id), flags), fnv1a_hash64(entries.data(), entry_bytes));
         if (device_.is_device_shared_mode()) {
-            const bool allow_warm = pending_relocations_.empty() && !binds_relocation_home(*cached);
+            // #2419: device_shared_by_content_ keys on exact (layout_id, flags, GpuBindGroupEntry2)
+            // and invalidates warm entries on buffer retire, so relocation-home bind groups are safe
+            // to warm-pool once resolved (keep allow_warm false only while pending_relocations_ exist).
+            const bool allow_warm = pending_relocations_.empty();
             bool was_shared = false;
             const uint32_t id = device_.create_or_acquire_shared_bind_group(
                 content, group.id, flags, entries, allow_warm, &was_shared, encoder_);
@@ -5857,11 +5893,13 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
                 ++stats_.bind_groups_shared;
             } else {
                 ++stats_.bind_groups_created;
-                note_created_entries(group, entries, plan);
+                if (bind_group_create_log::enabled()) [[unlikely]] {
+                    note_created_entries(group, entries, plan);
+                }
                 stats_.bind_groups_memory_created += cached->from_memory ? 1u : 0u;
             }
             if (cached->from_memory && plan != nullptr) {
-                note_memory_group(group, plans, plan_index, *cached, kNoPacket);
+                note_memory_group(group, plans, plan_index, *cached, kNoPacket, &entries);
             }
             return true;
         }
@@ -5875,7 +5913,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
                 device_.bind_group_budget().touch(it->second);
                 ++stats_.bind_groups_shared;
                 if (cached->from_memory && plan != nullptr) {
-                    note_memory_group(group, plans, plan_index, *cached, kNoPacket);
+                    note_memory_group(group, plans, plan_index, *cached, kNoPacket, &entries);
                 }
                 return true;
             }
@@ -5899,7 +5937,9 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
         s.entries.assign(entries.begin(), entries.end());
         shared_by_content_[content] = header.id;
     }
-    note_created_entries(group, entries, plan);
+    if (bind_group_create_log::enabled() || !device_.options().share_bind_groups) [[unlikely]] {
+        note_created_entries(group, entries, plan);
+    }
     stats_.bind_groups_memory_created += cached->from_memory ? 1u : 0u;
     if (!pending_redirects_.empty()) {
         stats_.storage_views_converted += pending_redirects_.size();
@@ -5908,7 +5948,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
         pending_redirects_.clear();
     }
     if (cached->from_memory && plan != nullptr) {
-        note_memory_group(group, plans, plan_index, *cached, encoder_.size() - entry_bytes);
+        note_memory_group(group, plans, plan_index, *cached, encoder_.size() - entry_bytes, &entries);
     }
     return true;
 }
@@ -5942,6 +5982,9 @@ uint32_t created_entries_diff(bool first, const std::vector<GpuBindGroupEntry2>&
 void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayoutRecord& group,
                                              const std::vector<GpuBindGroupEntry2>& entries,
                                              const d3d::BindGroupPlan* plan) {
+    if (!bind_group_create_log::enabled() && device_.options().share_bind_groups) [[likely]] {
+        return;
+    }
     // Same as comparing the entries with the previous group's: equal digests with buffer offsets
     // zeroed are offsets-only (or the same group, when no buffer offset moved either).
     std::vector<uint64_t>& offsets = created_offsets_scratch_;
@@ -5992,7 +6035,8 @@ void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayou
             created_entries_diff(prev.entries.empty(), prev.entries, entries, plan, pending_relocations_),
             hash_combine64(splitmix64(group.id),
                            fnv1a_hash64(entries.data(), entries.size() * sizeof(GpuBindGroupEntry2))),
-            hash_combine64(splitmix64(group.id), hash) | 1u, hash_combine64(splitmix64(group.id), rangeless) | 1u);
+            hash_combine64(splitmix64(group.id), hash) | 1u, hash_combine64(splitmix64(group.id), rangeless) | 1u,
+            bind_group_create_log::aligned_offsetless_hash(entries, splitmix64(group.id)));
         prev.entries.assign(entries.begin(), entries.end());
     }
     prev.count = entries.size();
@@ -6083,16 +6127,30 @@ bool CommandListBridge::residency_changed(d3d::CachedBindGroup* cached) const {
 
 bool CommandListBridge::relocations_moved(d3d::CachedBindGroup* cached) {
     const BridgeOptions& options = device_.options();
-    if (cached->relocations.empty() || !options.relocation_epoch) {
+    if (cached->relocations.empty()) {
         return false;
     }
-    const uint64_t epoch = options.relocation_epoch();
+    auto& pool = device_.storage_home_reloc();
+    if (!options.relocation_epoch && pool.epoch() == 0u && pool.live_count() == 0u) {
+        return false;
+    }
+    const uint64_t epoch = (options.relocation_epoch ? options.relocation_epoch() : 0ull) ^
+                           (pool.epoch() * 0x9e3779b97f4a7c15ull);
     if (epoch == cached->relocation_epoch) {
         return false;
     }
     // Resolve each relocation again (a hit also marks the home used, so the LRU keeps it).
     bool moved = false;
     for (const d3d::CachedBindGroup::Relocation& r : cached->relocations) {
+        if (r.storage && r.va == 0ull) {
+            if (r.entry >= cached->entries.size() ||
+                !pool.still_valid(r.buffer_id, cached->entries[r.entry].resource_id,
+                                  cached->entries[r.entry].offset, r.size)) {
+                moved = true;
+                break;
+            }
+            continue;
+        }
         uint32_t id = 0;
         uint64_t offset = 0;
         const bool ok = r.storage ? options.relocate_storage && options.relocate_storage(r.va, r.size, &id, &offset)
@@ -6104,7 +6162,8 @@ bool CommandListBridge::relocations_moved(d3d::CachedBindGroup* cached) {
         }
     }
     if (!moved) {
-        cached->relocation_epoch = options.relocation_epoch();
+        cached->relocation_epoch = (options.relocation_epoch ? options.relocation_epoch() : 0ull) ^
+                                   (pool.epoch() * 0x9e3779b97f4a7c15ull);
     }
     return moved;
 }
@@ -6113,7 +6172,8 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
                                             const StateBridgeDevice::SharedBindGroupPlans& plans,
                                             size_t plan_index,
                                             const d3d::CachedBindGroup& cached,
-                                            size_t entries_offset) {
+                                            size_t entries_offset, const std::vector<GpuBindGroupEntry2>* entries) {
+    const bool log_entries = entries != nullptr && bind_group_create_log::enabled();
     // One per cache entry and gpu id (a shared gpu id has one per entry naming it, #663).
     const auto rit = redirects_.find(cached.gpu_id);
     const uint64_t ident = hash_combine64(cached.key_hash, cached.gpu_id);
@@ -6122,6 +6182,9 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
         if (entries_offset != kNoPacket) {
             m.entries_offset = entries_offset;
             m.built = cached;
+            if (log_entries) {
+                m.logged_entries = *entries;
+            }
             note_memory_group_ids(m.built);
             // Keep the home list in step with the entries (binds_home stays as it was).
             std::vector<std::pair<uint32_t, uint64_t>> homes;
@@ -6144,6 +6207,9 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
     m.binds_home = binds_relocation_home(cached, &m.homes);
     m.relocation_epoch = cached.relocation_epoch;
     m.key_hash = cached.key_hash;
+    if (log_entries) {
+        m.logged_entries = *entries;
+    }
     m.shader_hash = shader_hash_for_visibility(
         compute_pass_valid_ ? d3d::BindPoint::Compute : d3d::BindPoint::Graphics, 0u);
     if (rit != redirects_.end()) {
@@ -6450,9 +6516,14 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
     }
     std::lock_guard lock(cache_mutex_);
     drain_invalidations_locked();
+    if (memory_groups_.empty()) {
+        return 0;
+    }
     const BridgeOptions& options = device_.options();
     // Read before any slot is decoded: a home handed to another range meanwhile is seen next time.
     const uint64_t relocation_epoch = options.relocation_epoch ? options.relocation_epoch() : 0;
+    const uint64_t cur_retire_epoch = device_.retire_epoch();
+    RecordingTextureSyncDedup execute_tex_sync_dedup;
     uint32_t refreshed = 0;
     // #663: the slot windows of every group read up front in one batch (one guest memory lock
     // acquisition for the list instead of one per window); each refresh below takes its own.
@@ -6488,14 +6559,21 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             force_rebuild = !options.storage_homes_unmoved ||
                             !options.storage_homes_unmoved(m.homes.data(), m.homes.size(), m.relocation_epoch);
         }
-        if (!force_rebuild) {
+        if (!force_rebuild && (m.built.had_unknown_texture || m.built.retire_epoch != cur_retire_epoch)) {
+            ++stats_.memory_refresh_retire_scans;
             TextureInfo tmp{};
+            bool any_unknown = false;
             for (const d3d::BindGroupEntry& e : m.built.entries) {
                 if (e.kind == d3d::BindResourceKind::TextureView && e.resource_id != 0 &&
                     !device_.texture_info(e.resource_id, &tmp)) {
                     force_rebuild = true;
+                    any_unknown = true;
                     break;
                 }
+            }
+            if (!any_unknown) {
+                m.built.retire_epoch = cur_retire_epoch;
+                m.built.had_unknown_texture = false;
             }
         }
         bool changed = false;
@@ -6513,6 +6591,8 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             gpu_entries(*m.group, m.built, prelude, &entries, m.shader_hash, static_cast<uint32_t>(m.plan_index));
             m.built.view_ids = pending_view_ids_;
             m.built.null_write_entries = pending_null_writes_;
+            m.built.retire_epoch = cur_retire_epoch;
+            m.built.had_unknown_texture = pending_unknown_texture_;
             note_memory_group_ids(m.built);
             // The conversions were recorded with the dispatches: a redirect the recording did not
             // make has none, so that binding is bound null as before (#482). Preserve redirects
@@ -6547,6 +6627,12 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                 }
             }
             pending_redirects_.clear();
+            const bool log_refresh = bind_group_create_log::enabled();
+            const bind_group_create_log::RefreshClass refresh_class =
+                log_refresh ? bind_group_create_log::classify_refresh(m.logged_entries.empty(), m.logged_entries, entries,
+                                                                        m.group->entries)
+                            : bind_group_create_log::RefreshClass::First;
+            bool refresh_created = false;
             const size_t bytes = entries.size() * sizeof(GpuBindGroupEntry2);
             const uint32_t old_id = m.built.gpu_id;
             const uint32_t flags = (m.group->header.flags & GpuLayoutFlags::BindingArrays) != 0
@@ -6558,7 +6644,8 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                 // via defer_device_object, and repoint this entry's SetBindGroup2 packets.
                 const uint64_t content = hash_combine64(
                     hash_combine64(splitmix64(m.group->id), flags), fnv1a_hash64(entries.data(), bytes));
-                const bool allow_warm = pending_relocations_.empty() && !m.binds_home;
+                // #2419: entries now hold resolved GPU (buffer_id, offset, size); safe to warm-pool.
+                const bool allow_warm = true;
                 bool was_shared = false;
                 const uint32_t new_id = device_.create_or_acquire_shared_bind_group(
                     content, m.group->id, flags, entries, allow_warm, &was_shared, prelude);
@@ -6573,6 +6660,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                 } else {
                     ++stats_.bind_groups_refresh_created;
                     ++stats_.bind_groups_refresh_split;
+                    refresh_created = true;
                 }
             } else {
                 const auto shared = shared_groups_.find(old_id);
@@ -6599,6 +6687,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                     device_.bind_group_budget().track(header.id, budget_owner_id_);
                     ++stats_.bind_groups_refresh_created;
                     ++stats_.bind_groups_refresh_split;
+                    refresh_created = true;
                 } else {
                     if (shared != shared_groups_.end()) {
                         // Its only entry rewrites it below: no later miss may share the old content.
@@ -6620,15 +6709,20 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                         prelude.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(),
                                             static_cast<uint32_t>(bytes));
                         ++stats_.bind_groups_refresh_created;
+                        refresh_created = true;
                     }
                 }
+            }
+            if (log_refresh) {
+                bind_group_create_log::note_refresh(refresh_class, refresh_created);
+                m.logged_entries = entries;
             }
             ++refreshed;
             ++stats_.memory_bind_groups_refreshed;
         }
         note_bind_group_used_locked(m.built, m.built.gpu_id);
         pin_budget_bind_group_locked(m.built.gpu_id);
-        sync_bound_textures(*m.group, m.built, prelude);
+        sync_bound_textures(*m.group, m.built, prelude, &execute_tex_sync_dedup);
     }
     drain_invalidations_locked();
     return refreshed;
@@ -6636,15 +6730,26 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
 
 void CommandListBridge::sync_bound_textures(const StateBridgeDevice::GroupLayoutRecord& group,
                                             const d3d::CachedBindGroup& cached,
-                                            CommandEncoder& target) {
+                                            CommandEncoder& target,
+                                            RecordingTextureSyncDedup* dedup) {
     if (!device_.options().sync_texture_memory) {
         return;
     }
+    const auto& gen_fn = device_.options().texture_sync_generation;
+    const uint64_t base_gen =
+        dedup != nullptr ? (device_.retire_epoch() ^ (device_.residency_epoch() * 0x9e3779b97f4a7c15ull)) : 0ull;
     for (size_t i = 0; i < cached.entries.size() && i < group.joins.size(); ++i) {
         const d3d::BindGroupEntry& e = cached.entries[i];
         if (e.kind == d3d::BindResourceKind::TextureView && e.resource_id != 0 &&
             (e.view.kind == d3d::DescriptorKind::Srv ||
              group.joins[i].register_class == d3d::DescriptorRangeType::Srv)) {
+            const uint64_t tex_gen =
+                dedup != nullptr ? (base_gen ^ (gen_fn ? (gen_fn(e.resource_id) * 0x517cc1b727220a95ull) : 0ull))
+                                 : 0ull;
+            if (dedup != nullptr && dedup->check_and_mark(e.resource_id, tex_gen)) {
+                ++stats_.texture_sync_dedup_hits;
+                continue;
+            }
             if (device_.options().sync_texture_memory(e.resource_id, target)) {
                 ++stats_.texture_memory_syncs;
             }
@@ -6710,6 +6815,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
     pending_redirects_.clear();
     pending_relocations_.clear();
     pending_view_ids_.clear();
+    pending_unknown_texture_ = false;
     // Batch-pin every referenced buffer/texture BEFORE checking retired() (one lock pair per group
     // instead of per entry), preserving the concurrent Resource::~Resource handoff ordering.
     gpu_entry_pin_scratch_.clear();
@@ -6825,6 +6931,52 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                 } else {
                     diagnostics_ |= BridgeDiag::UnalignedStorage;
                 }
+            } else if (layout.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
+                       layout.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage) &&
+                       e.offset % kUniformOffsetAlignment != 0) {
+                // Wave 3 / R8 #2 (#2419): writable Storage UAV at a non-256B-aligned offset.
+                // Relocate to a bounded 256B-aligned Storage|CopySrc|CopyDst home buffer; the
+                // bridge copies orig -> home before the compute dispatch or graphics render pass
+                // and home -> orig after it so subsequent readers see exact GPU writes.
+                const uint64_t allocated = device_.buffer_allocated_size(e.resource_id);
+                uint64_t copy_size = view_size;
+                if (copy_size == 0) {
+                    const uint64_t room = allocated > e.offset ? allocated - e.offset : 0;
+                    copy_size = std::min<uint64_t>(room, storage_home_reloc::kMaxRootWritableRelocBytes);
+                } else if (allocated != 0) {
+                    const uint64_t room = allocated > e.offset ? allocated - e.offset : 0;
+                    copy_size = std::min<uint64_t>(copy_size, room);
+                }
+                const uint64_t copy_bytes = copy_size & ~uint64_t{3};
+                storage_home_reloc::HomeBinding home{};
+                bool home_created = false;
+                std::vector<uint32_t> evicted_homes;
+                if ((e.offset & 3u) == 0 && copy_bytes >= 4u &&
+                    device_.storage_home_reloc().acquire(
+                        e.resource_id, e.offset, copy_bytes, [this] { return device_.allocate_id(); }, &home,
+                        &home_created, &evicted_homes)) {
+                    if (home_created) {
+                        GpuCreateBufferPayload cb{};
+                        cb.id = home.home_id;
+                        cb.byte_size = home.bucket_bytes;
+                        cb.usage_flags =
+                            GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst;
+                        device_.emit_device_object(cb.id, side, [&](CommandEncoder& dst) {
+                            dst.emit_pod(GpuOpcode::CreateBuffer, cb);
+                        });
+                    }
+                    for (const uint32_t ev_id : evicted_homes) {
+                        device_.defer_destroy_resource(ev_id);
+                    }
+                    note_recorded_resource(home.home_id);
+                    relocated(i, true, 0ull, copy_bytes, align_up(copy_size, 4u), home.home_id, home.home_offset);
+                    out.resource_id = home.home_id;
+                    out.offset = home.home_offset;
+                    out.size = align_up(copy_size, 4u);
+                    ++stats_.storage_relocated;
+                } else {
+                    diagnostics_ |= BridgeDiag::UnalignedStorage;
+                }
             } else if (layout.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) && view_size != 0 &&
                        (layout.min_binding_size != 0
                             ? layout.min_binding_size > view_size
@@ -6917,6 +7069,9 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             out.view = texture_view_desc(e.view);
             TextureInfo info{};
             const bool known = e.resource_id != 0 && device_.texture_info(e.resource_id, &info);
+            if (e.resource_id != 0 && !known) {
+                pending_unknown_texture_ = true;
+            }
             if (layout.type == static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture)) {
                 // A storage view needs a texture created with STORAGE_BINDING; binding one of a
                 // texture without it would invalidate the whole command buffer. Bound null instead.
@@ -7183,55 +7338,30 @@ bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, 
 bool CommandListBridge::depth_twin_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id,
                                             const TextureInfo& info, const GpuTextureViewDesc& view,
                                             CommandEncoder& side, StorageRedirect* out) {
-    using D = GpuTextureViewDimension;
-    // Compute-only, a single-sample 2D texture (any mip level and array layers: tracked and copied
-    // per subresource), stored as r32float or r32uint. The stencil plane has no twin (counted as
-    // untwinned); volume and cube views have none either.
-    const D dim = layout.view_dimension == static_cast<uint8_t>(D::Undefined) ? D::Dim2D
-                                                                             : static_cast<D>(layout.view_dimension);
-    const bool stencil = view.aspect == static_cast<uint8_t>(GpuTextureAspect::StencilOnly);
-    const uint32_t features = device_.options().features;
-    if (layout.visibility == 0 || (layout.visibility & ~GpuShaderStageBits::Compute) != 0 ||
-        info.sample_count > 1 || info.dimension != GpuTextureDimension::Dim2D ||
-        !twin_storage_format_ok(layout.storage_format, features, stencil) || (dim != D::Dim2D && dim != D::Dim2DArray) ||
-        view.base_mip_level >= std::max(info.mip_levels, 1u)) {
-        return false;
-    }
-    uint8_t depth_format = texture_format_code(info.format, pso::FormatUsage::DepthStencil, features, nullptr);
-    if (depth_format == 0 && info.created_format != pso::WgpuTextureFormat::Undefined) {
-        depth_format = static_cast<uint8_t>(info.created_format);
-    }
-    if (stencil ? !pso::has_stencil_aspect(static_cast<pso::WgpuTextureFormat>(depth_format))
-                : !pso::has_depth_aspect(static_cast<pso::WgpuTextureFormat>(depth_format))) {
+    const DepthTwinRedirectPlan plan = plan_depth_twin_redirect(
+        layout, info.format, info.created_format, info.width, info.height, info.depth_or_array_size,
+        info.mip_levels, info.sample_count, info.dimension, view, device_.options().features);
+    if (!plan.supported) {
         return false;
     }
     StorageRedirect r;
     r.texture = resource_id;
-    r.format = depth_format;
-    r.storage_format = layout.storage_format;
-    r.dimension = static_cast<uint8_t>(dim);
+    r.format = plan.depth_format;
+    r.storage_format = plan.storage_format;
+    r.dimension = plan.dimension;
     r.access = layout.binding_type;
-    r.mip = view.base_mip_level;
-    const uint32_t layers = std::max(info.depth_or_array_size, 1u);
-    r.base_layer = view.base_array_layer;
-    if (r.base_layer >= layers) {
-        return false;
-    }
-    const uint32_t avail = layers - r.base_layer;
-    r.layer_count =
-        dim == D::Dim2DArray ? (view.array_layer_count != 0 ? std::min(view.array_layer_count, avail) : avail) : 1u;
-    if (r.layer_count == 0) {
-        return false;
-    }
-    r.extent[0] = mip_extent(info.width, r.mip);
-    r.extent[1] = mip_extent(info.height, r.mip);
-    r.extent[2] = r.layer_count;
+    r.mip = plan.mip;
+    r.base_layer = plan.base_layer;
+    r.layer_count = plan.layer_count;
+    r.extent[0] = plan.extent[0];
+    r.extent[1] = plan.extent[1];
+    r.extent[2] = plan.extent[2];
     r.depth_twin = true;
-    r.stencil_twin = stencil;
-    r.depth_format = depth_format;
-    r.depth_unorm16 = !stencil && is_unorm16_depth_format(info.format, depth_format);
+    r.stencil_twin = plan.stencil;
+    r.depth_format = plan.depth_format;
+    r.depth_encoding = plan.encoding;
     r.intermediate =
-        device_.intermediate_storage_texture(resource_id, info, layout.storage_format, side, stencil, r.mip);
+        device_.intermediate_storage_texture(resource_id, info, plan.storage_format, side, plan.stencil, r.mip);
     *out = r;
     return true;
 }
@@ -7330,7 +7460,7 @@ bool CommandListBridge::emit_depth_twin_in(const StorageRedirect& r) {
             continue;
         }
         const StateBridgeDevice::DepthTwinPipelines p =
-            device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_, r.depth_unorm16);
+            device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_, r.depth_encoding);
         const uint32_t group = device_.depth_twin_group(p.in_layout, r.texture, r.intermediate, true,
                                                         r.storage_format, r.mip, layer, encoder_);
         encoder_.set_compute_pipeline(p.in_pipeline);
@@ -7358,7 +7488,7 @@ void CommandListBridge::emit_depth_twin_out_sub(const StorageRedirect& r, uint32
         return;
     }
     const StateBridgeDevice::DepthTwinPipelines p =
-        device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_, r.depth_unorm16);
+        device_.depth_twin_pipelines(r.depth_format, r.storage_format, encoder_, r.depth_encoding);
     const uint32_t group = device_.depth_twin_group(p.out_layout, r.texture, r.intermediate, false, r.storage_format,
                                                     mip, layer, encoder_);
     GpuBeginRenderPassPayload pass{};
@@ -7513,6 +7643,12 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
     bound->resize(layout->groups.size());
     bool null_unresolved = false, null_empty = false;  // fallback path accounting, see BridgeStats
     uint32_t null_unresolved_reason_mask = 0;
+    // Cross-draw recording-time dedup requires a texture content generation hook (so direct guest
+    // CPU writes between draws without barriers are never missed); within a single draw/dispatch
+    // call we always deduplicate repeated bindings of the same texture across groups/array slots.
+    if (!device_.options().texture_sync_generation) {
+        tex_sync_dedup_.clear();
+    }
     for (size_t g = 0; g < layout->groups.size(); ++g) {
         const StateBridgeDevice::GroupLayoutRecord& group = *layout->groups[g];
         if (group.runtime_owned) {
@@ -7675,7 +7811,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 }
                 ++stats_.bind_groups_residency_changed;
             }
-            sync_bound_textures(group, *cached, encoder_);
+            sync_bound_textures(group, *cached, encoder_, &tex_sync_dedup_);
             bind_group_id = cached->gpu_id;
             // Only entries over descriptor memory are told apart: only their groups are re-created
             // per entry at execution.
@@ -7692,7 +7828,8 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 const d3d::BindGroupEntry& e = cached->entries[i];
                 const uint32_t dyn_off =
                     e.kind == d3d::BindResourceKind::RootConstants
-                        ? upload_root_constants(bind_point, e.root_parameter_index, e.root_constants_dword_offset)
+                        ? upload_root_constants(bind_point, e.root_parameter_index, e.root_constants_dword_offset,
+                                                /*defer_flush=*/true)
                         : 0u;
                 if (heap_offsets.empty() && offset_count < stack_offsets.size()) {
                     stack_offsets[offset_count++] = dyn_off;
@@ -7704,6 +7841,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     ++offset_count;
                 }
             }
+            ring_coalescer_.flush(encoder_);
         }
         if (cached != nullptr && cached->null_entries != 0) {
             (plans[g].unresolved_count() != 0 ? null_unresolved : null_empty) = true;
@@ -7718,35 +7856,64 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         b.written_buffers.clear();
         b.home_writes.clear();
         b.home_reads.clear();
+        b.writable_storage.clear();
         const bool trace_writes = writer_trace::global().enabled() || dyn_heap::enabled();
         const auto& is_home = device_.options().relocation_home;
-        if (bind_point == d3d::BindPoint::Compute && cached != nullptr &&
-            (trace_writes || (is_home && device_.options().storage_home_range))) {
+        const bool has_ext_home = static_cast<bool>(is_home) && static_cast<bool>(device_.options().storage_home_range);
+        const bool has_pool_home = device_.storage_home_reloc().live_count() != 0u;
+        const bool is_compute_stage = !track_usage;
+        const bool want_compute_scan =
+            is_compute_stage && (trace_writes || dispatch_clamp_batch_.open());
+        if (cached != nullptr && (want_compute_scan || has_ext_home || has_pool_home)) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
                 const d3d::BindGroupEntry& ce = cached->entries[i];
                 if (le.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
                     ce.kind == d3d::BindResourceKind::Buffer && ce.resource_id != 0) {
                     if (le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage)) {
-                        uint64_t bytes = ce.size;
-                        if (bytes == 0) {
-                            const uint64_t allocated = device_.buffer_allocated_size(ce.resource_id);
-                            bytes = allocated > ce.offset ? allocated - ce.offset : 0;
+                        if (is_compute_stage) {
+                            b.writable_storage.push(ce.resource_id);
+                            if (trace_writes) {
+                                uint64_t bytes = ce.size;
+                                if (bytes == 0) {
+                                    const uint64_t allocated = device_.buffer_allocated_size(ce.resource_id);
+                                    bytes = allocated > ce.offset ? allocated - ce.offset : 0;
+                                }
+                                b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
+                            }
                         }
-                        if (trace_writes) {
-                            b.written_buffers.push_back({ce.resource_id, ce.offset, bytes});
-                        }
-                        if (is_home && is_home(ce.resource_id)) {  // #2419: written through a relocation home
+                        if (has_ext_home && is_home(ce.resource_id)) {  // #2419: written through a relocation home
                             b.home_writes.push_back({ce.resource_id, ce.offset, ce.size});
                         }
                     } else if (le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage) &&
-                               is_home && is_home(ce.resource_id)) {
+                               has_ext_home && is_home(ce.resource_id)) {
                         b.home_reads.push_back({ce.resource_id, ce.offset, ce.size});
                     }
                 }
             }
+            for (const d3d::CachedBindGroup::Relocation& r : cached->relocations) {
+                if (!r.storage || r.entry >= group.entries.size()) {
+                    continue;
+                }
+                const GpuBindGroupLayoutEntry& le = group.entries[r.entry];
+                if (le.type != static_cast<uint8_t>(GpuBindingLayoutType::Buffer)) {
+                    continue;
+                }
+                if (le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage)) {
+                    if ((has_pool_home && r.va == 0ull && device_.storage_home_reloc().is_pool_home(r.buffer_id)) ||
+                        (has_ext_home && is_home(r.buffer_id))) {
+                        b.home_writes.push_back({r.buffer_id, r.offset, r.size});
+                        if (is_compute_stage) {
+                            b.writable_storage.push(r.buffer_id);
+                        }
+                    }
+                } else if (le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage) &&
+                           has_ext_home && is_home(r.buffer_id)) {
+                    b.home_reads.push_back({r.buffer_id, r.offset, r.size});
+                }
+            }
         }
-        if (bind_point == d3d::BindPoint::Compute && cached != nullptr) {
+        if (is_compute_stage && cached != nullptr) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
                 const d3d::BindGroupEntry& ce = cached->entries[i];
@@ -8330,7 +8497,8 @@ void CommandListBridge::flush_st_spill() {
             redirect.depth_twin = op.depth_twin;
             redirect.stencil_twin = op.stencil_twin;
             redirect.depth_format = op.depth_twin ? op.target_format : 0u;
-            redirect.depth_unorm16 = op.depth_unorm16;
+            redirect.depth_encoding =
+                depth_twin_encoding_from_flags(redirect.depth_format, redirect.storage_format, op.depth_unorm16);
             redirect.render_copy_out = op.needs_render_out && !op.depth_twin;
             device_.note_intermediates_used(std::span<const uint32_t>(&op.intermediate_texture_id, 1u));
             // Preserve 100% of unwritten texels across sparse dispatches before scattering dirty
@@ -8395,16 +8563,24 @@ bool CommandListBridge::prepare_render_draw() {
     ro_pack::Slice ro_pack_slice{};
     ro_pack_direct::Bindings ro_direct{};
     uint32_t ro_pack_bg = 0;
-    if (graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && graphics_pso_->layout_->ro_pack &&
-        graphics_pso_->layout_->groups.size() > ro_pack::kBindGroup) {
+    const bool has_layout_g3 = graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr &&
+                               graphics_pso_->layout_->groups.size() > ro_pack::kBindGroup;
+    const bool has_ro_pack = has_layout_g3 && graphics_pso_->layout_->ro_pack;
+    const bool has_mesh_output = has_layout_g3 && graphics_pso_->layout_->mesh_base != nullptr;
+    if (has_ro_pack) {
         if (!prepare_ro_pack(d3d::BindPoint::Graphics, graphics_pso_->layout_, graphics_pso_->ro_pack_plan_.get(),
                              /*end_open_render_pass=*/true, &ro_pack_slice, &ro_direct)) {
             ++stats_.draws_skipped;
             diagnostics_ |= BridgeDiag::DrawSkipped;
             return false;
         }
-        ro_pack_bg = device_.runtime_group3_bind_group(*graphics_pso_->layout_->groups[ro_pack::kBindGroup],
-                                                       &ro_pack_slice, nullptr, encoder_, nullptr, &ro_direct);
+    } else if (has_mesh_output) {
+        device_.ensure_layout_emitted(graphics_pso_->layout_, encoder_);
+    }
+    if (has_ro_pack || has_mesh_output) {
+        ro_pack_bg = device_.runtime_group3_bind_group(
+            *graphics_pso_->layout_->groups[ro_pack::kBindGroup], has_ro_pack ? &ro_pack_slice : nullptr, nullptr,
+            encoder_, nullptr, has_ro_pack ? &ro_direct : nullptr, has_mesh_output);
         if (ro_pack_bg == 0) {
             ++stats_.draws_skipped;
             diagnostics_ |= BridgeDiag::DrawSkipped;
@@ -8443,52 +8619,61 @@ bool CommandListBridge::prepare_render_draw() {
         if (!ok) {
             break;
         }
-        if (redirects_.empty()) {
-            break;
-        }
+        std::vector<storage_home_reloc::HomeEntry> active_homes;
+        const bool need_home_in = collect_graphics_homes_needing_in(&active_homes);
         std::vector<StorageRedirect> active;
-        for (const BoundGroup& b : render_groups_) {
-            if (const auto it = redirects_.find(b.bind_group_id); it != redirects_.end()) {
-                active.insert(active.end(), it->second.begin(), it->second.end());
+        bool need_redirect_in = false;
+        if (!redirects_.empty()) {
+            for (const BoundGroup& b : render_groups_) {
+                if (const auto it = redirects_.find(b.bind_group_id); it != redirects_.end()) {
+                    active.insert(active.end(), it->second.begin(), it->second.end());
+                }
+            }
+            note_redirects_used(active);
+            // The same texture as a render attachment of this pass: detected and counted, not converted.
+            active.erase(std::remove_if(active.begin(), active.end(),
+                                        [&](const StorageRedirect& r) {
+                                            const bool alias = std::find(om_attachments_.begin(), om_attachments_.end(),
+                                                                         r.texture) != om_attachments_.end();
+                                            stats_.storage_views_attachment_alias += alias ? 1u : 0u;
+                                            return alias;
+                                        }),
+                         active.end());
+            const auto tracked = [&](const StorageRedirect& r) {
+                return std::any_of(pass_redirects_.begin(), pass_redirects_.end(),
+                                   [&](const StorageRedirect& o) { return o.same_target(r); });
+            };
+            for (const StorageRedirect& r : active) {
+                need_redirect_in |= !tracked(r) &&
+                                    (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) ||
+                                     is_int_format(r.format));
             }
         }
-        note_redirects_used(active);
-        // The same texture as a render attachment of this pass: detected and counted, not converted.
-        active.erase(std::remove_if(active.begin(), active.end(),
-                                    [&](const StorageRedirect& r) {
-                                        const bool alias = std::find(om_attachments_.begin(), om_attachments_.end(),
-                                                                     r.texture) != om_attachments_.end();
-                                        stats_.storage_views_attachment_alias += alias ? 1u : 0u;
-                                        return alias;
-                                    }),
-                     active.end());
-        if (active.empty()) {
-            break;
-        }
-        const auto tracked = [&](const StorageRedirect& r) {
-            return std::any_of(pass_redirects_.begin(), pass_redirects_.end(),
-                               [&](const StorageRedirect& o) { return o.same_target(r); });
-        };
-        bool need_in = false;
-        for (const StorageRedirect& r : active) {
-            need_in |= !tracked(r) &&
-                       (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) ||
-                        is_int_format(r.format));
-        }
-        if (!need_in || attempt == 1) {
+        if ((!need_redirect_in && !need_home_in) || attempt == 1) {
             for (const StorageRedirect& r : active) {
-                if (!tracked(r)) {
+                const bool tracked = std::any_of(pass_redirects_.begin(), pass_redirects_.end(),
+                                                 [&](const StorageRedirect& o) { return o.same_target(r); });
+                if (!tracked) {
                     pass_redirects_.push_back(r);
                 }
+            }
+            for (const storage_home_reloc::HomeEntry& h : active_homes) {
+                pass_home_tracker_.note_copied_in(h, h.writable);
             }
             break;
         }
         tracker_.flush_pending_clears();
         tracker_.end_render_pass();
-        drain_events();  // converts out what the pass wrote so far
+        drain_events();  // converts out what the pass wrote so far (redirects + home writebacks)
         for (const StorageRedirect& r : active) {
             if (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) || is_int_format(r.format)) {
                 emit_storage_conversion(r, true);  // real texture -> intermediate
+            }
+        }
+        if (!active_homes.empty()) {
+            emit_home_copies_list(active_homes, /*in=*/true, /*record_writeback=*/false);
+            for (const storage_home_reloc::HomeEntry& h : active_homes) {
+                pass_home_tracker_.note_copied_in(h, h.writable);
             }
         }
         compute_pipeline_bound_ = 0;
@@ -8667,8 +8852,10 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     bool has_ro_pack_slice = false;
     st_spill::Slice st_spill_slice{};
     bool has_st_spill_slice = false;
-    const bool rt_active_and_disabled = bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr &&
-                                        state->layout_->rt_arena && !device_.options().rt_enabled;
+    const bool has_mesh_output = state->layout_ != nullptr && state->layout_->mesh_base != nullptr &&
+                                 state->layout_->groups.size() > kMeshOutputGroup;
+    const bool rt_active_and_disabled = state->layout_ != nullptr && state->layout_->rt_arena &&
+                                        !device_.options().rt_enabled;
     if (!rt_active_and_disabled && state->layout_ != nullptr && state->layout_->ro_pack &&
         state->layout_->groups.size() > ro_pack::kBindGroup) {
         if (!prepare_ro_pack(bind_point, state->layout_, state->ro_pack_plan_.get(),
@@ -8687,8 +8874,8 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         has_st_spill_slice = true;
     }
     dyn_heap::Bindings dyn_bindings{};
-    const bool has_dyn_heap = bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr &&
-                              state->layout_->dyn_heap && state->layout_->groups.size() > dyn_heap::kBindGroup;
+    const bool has_dyn_heap = state->layout_ != nullptr && state->layout_->dyn_heap &&
+                              state->layout_->groups.size() > dyn_heap::kBindGroup;
     if (has_dyn_heap && !prepare_dyn_heap(&dyn_bindings)) {
         pending_st_spill_active_ = false;
         return nullptr;
@@ -8710,17 +8897,17 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         pending_st_spill_active_ = false;
         return nullptr;
     }
-    if (bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr && state->layout_->rt_arena) {
+    if (state->layout_ != nullptr && state->layout_->rt_arena) {
         if (!prepare_rt_dispatch(state, has_ro_pack_slice ? &ro_pack_slice : nullptr,
-                                 has_st_spill_slice ? &st_spill_slice : nullptr)) {
+                                 has_st_spill_slice ? &st_spill_slice : nullptr, has_mesh_output, bind_point)) {
             pending_st_spill_active_ = false;
             return nullptr;
         }
-    } else if (has_ro_pack_slice || has_st_spill_slice || has_dyn_heap) {
+    } else if (has_ro_pack_slice || has_st_spill_slice || has_dyn_heap || has_mesh_output) {
         const uint32_t group = device_.runtime_group3_bind_group(
             *state->layout_->groups[ro_pack::kBindGroup], has_ro_pack_slice ? &ro_pack_slice : nullptr,
             has_st_spill_slice ? &st_spill_slice : nullptr, encoder_, has_dyn_heap ? &dyn_bindings : nullptr,
-            &ro_direct);
+            &ro_direct, has_mesh_output);
         if (group == 0) {
             pending_st_spill_active_ = false;
             return nullptr;
@@ -8742,15 +8929,16 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
 }
 
 bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice,
-                                            const st_spill::Slice* st_spill_slice) {
+                                            const st_spill::Slice* st_spill_slice, bool include_mesh_output,
+                                            d3d::BindPoint bind_point) {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     ranges.swap(rt_ranges_);
     const std::vector<rt_residency::AddressSource>& sources = state->layout_->rt_address_sources;
     rt_residency::DispatchInputs in;
     if (!sources.empty()) {
-        constexpr d3d::BindPoint kBp = d3d::BindPoint::Compute;
+        const d3d::BindPoint kBp = bind_point;
         const d3d::RootSignature* rs = root_args_.root_signature(kBp);
-        in.root_param = [this, rs](uint32_t index, uint64_t* va) {
+        in.root_param = [this, rs, kBp](uint32_t index, uint64_t* va) {
             if (rs == nullptr || index >= rs->parameter_count()) {
                 return false;
             }
@@ -8761,7 +8949,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
             *va = a.gpu_address;
             return true;
         };
-        in.root_constant = [this, rs](uint32_t index, uint32_t dword, uint32_t* value) {
+        in.root_constant = [this, rs, kBp](uint32_t index, uint32_t dword, uint32_t* value) {
             if (rs == nullptr || index >= rs->parameter_count()) {
                 return false;
             }
@@ -8773,7 +8961,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
             return true;
         };
         // User SGPR dword -> root signature slot (compute user data starts at kComputeUserDataBase).
-        in.user_data = [this, rs](uint32_t sgpr, uint32_t* value) {
+        in.user_data = [this, rs, kBp](uint32_t sgpr, uint32_t* value) {
             uint32_t dword = 0;
             if (rs == nullptr) return false;
             const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
@@ -8803,7 +8991,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
         };
         // A user_data dword holding a descriptor table: its slots sit in guest descriptor memory
         // (heap cpu_address + index * increment), 32-byte GFX10 descriptors.
-        in.descriptor_table = [this, rs](uint32_t sgpr, rt_residency::DescriptorTableRef* t) {
+        in.descriptor_table = [this, rs, kBp](uint32_t sgpr, rt_residency::DescriptorTableRef* t) {
             uint32_t dword = 0;
             if (rs == nullptr) return false;
             const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
@@ -8831,7 +9019,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
     const uint32_t group =
         device_.rt_prepare_dispatch(*state->layout_->groups[rt_arena::kBindGroup], ranges, encoder_,
                                     sources.empty() ? nullptr : &sources, sources.empty() ? nullptr : &in,
-                                    ro_pack_slice, st_spill_slice);
+                                    ro_pack_slice, st_spill_slice, include_mesh_output);
     if (group == 0) {
         ++stats_.rt_skipped;
         return false;
@@ -8853,79 +9041,8 @@ void CommandListBridge::RtRequireRange(uint64_t addr, uint64_t size) {
     rt_ranges_.emplace_back(addr, size);
 }
 
-bool CommandListBridge::prepare_mesh_stage() {
-    device_.ensure_mesh_pipeline_materialized(mesh_pso_);
-    ComputePipelineState* stage = mesh_pso_->stage_.get();
-    if (stage == nullptr || stage->layout_ == nullptr || stage->plans_ == nullptr ||
-        stage->plans_->size() != stage->layout_->groups.size() ||
-        prepare_compute_dispatch(stage, d3d::BindPoint::Graphics) == nullptr) {
-        return false;
-    }
-    const uint32_t group = device_.mesh_output_group(*stage->layout_->groups[kMeshOutputGroup], encoder_);
-    const GpuSetBindGroup2Payload set{kMeshOutputGroup, group, 0u, 0u};
-    encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
-    compute_groups_[kMeshOutputGroup].bind_group_id = group;
-    return true;
-}
-
-bool CommandListBridge::prepare_mesh_draw() {
-    device_.ensure_mesh_pipeline_materialized(mesh_pso_);
-    GraphicsPipelineState* draw = mesh_pso_->draw_.get();
-    if (draw == nullptr || draw->layout_ == nullptr || draw->plans_ == nullptr ||
-        draw->plans_->size() != draw->layout_->groups.size()) {
-        return false;
-    }
-    if (graphics_pso_ != draw) {
-        graphics_pso_ = draw;
-        tracker_.SetPipelineState(&draw->pso_);
-    }
-    // The emulated mesh output is a triangle list whatever topology the list has set.
-    const pso::D3DPrimitiveTopology topology = tracker_.variant_state().topology;
-    tracker_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
-    const bool ok = prepare_render_draw();
-    tracker_.IASetPrimitiveTopology(topology);
-    if (!ok) {
-        return false;
-    }
-    const uint32_t group = device_.mesh_output_group(*draw->layout_->groups[kMeshOutputGroup], encoder_);
-    const GpuSetBindGroup2Payload set{kMeshOutputGroup, group, 0u, 0u};
-    encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
-    if (render_groups_.size() > kMeshOutputGroup) {
-        render_groups_[kMeshOutputGroup].bind_group_id = group;
-    }
-    return true;
-}
-
-bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
-    if (!writable()) {
-        return false;
-    }
-    const uint64_t groups = uint64_t{x} * y * z;
-    if (mesh_pso_ == nullptr || x > kMaxIndirectWorkgroups || y > kMaxIndirectWorkgroups ||
-        z > kMaxIndirectWorkgroups || groups > mesh_max_groups(mesh_pso_->output_)) {
-        ++stats_.mesh_skipped;
-        diagnostics_ |= BridgeDiag::DrawSkipped;
-        return false;
-    }
-    if (groups == 0) {
-        return true;  // no groups
-    }
-    if (!prepare_mesh_stage()) {
-        ++stats_.mesh_skipped;
-        diagnostics_ |= BridgeDiag::DrawSkipped;
-        return false;
-    }
-    encoder_.dispatch_compute(x, y, z);
-    ++stats_.dispatches;
-    if (!prepare_mesh_draw()) {
-        ++stats_.mesh_skipped;
-        return false;
-    }
-    encoder_.draw(static_cast<uint32_t>(groups) * mesh_pso_->output_.max_primitives * 3u, 1, 0, 0);
-    ++stats_.draws;
-    ++stats_.mesh_dispatches;
-    return true;
-}
+// prepare_mesh_stage, prepare_mesh_draw, mesh_compute_prologue/epilogue, and DispatchMesh
+// live in runtime/gpu/state_bridge_mesh_indirect.cpp.
 
 void CommandListBridge::trace_indirect_sample(const IndirectExecution& e) {
     writer_trace::Trace& trace = writer_trace::global();
@@ -8974,92 +9091,7 @@ bool CommandListBridge::drop_null_storage_dispatch(uint32_t pipeline_id) {
     return true;
 }
 
-namespace {
-
-template <typename BoundGroups, typename RedirectMap, typename RedirectVec>
-void collect_active_compute_redirects(const BoundGroups& compute_groups,
-                                      const RedirectMap& redirects,
-                                      RedirectVec* active) {
-    active->clear();
-    for (const auto& b : compute_groups) {
-        if (const auto it = redirects.find(b.bind_group_id); it != redirects.end()) {
-            active->insert(active->end(), it->second.begin(), it->second.end());
-        }
-    }
-}
-
-template <typename BoundGroups>
-void rebind_compute_pipeline_and_groups(CommandEncoder& encoder,
-                                        uint32_t pipeline_id,
-                                        const BoundGroups& compute_groups) {
-    encoder.set_compute_pipeline(pipeline_id);
-    for (size_t g = 0; g < compute_groups.size(); ++g) {
-        const auto& b = compute_groups[g];
-        if (b.bind_group_id == 0) {
-            continue;
-        }
-        const GpuSetBindGroup2Payload header{static_cast<uint32_t>(g), b.bind_group_id, b.offsets_size(), 0u};
-        if (b.offsets_size() == 0) {
-            encoder.emit_pod(GpuOpcode::SetBindGroup2, header);
-        } else {
-            encoder.emit_pod_with_tail(GpuOpcode::SetBindGroup2, header, b.offsets_data(),
-                                       static_cast<uint32_t>(b.offsets_size() * sizeof(uint32_t)));
-        }
-    }
-}
-
-template <typename BoundGroups, typename WrittenVec>
-void record_compute_written_textures(const BoundGroups& compute_groups, WrittenVec* dispatch_written) {
-    for (const auto& b : compute_groups) {
-        for (const auto& w : b.written) {
-            if (dispatch_written->size() < 64 &&
-                std::find(dispatch_written->begin(), dispatch_written->end(), w) == dispatch_written->end()) {
-                dispatch_written->push_back(w);
-            }
-        }
-    }
-}
-
-template <typename RedirectVec, typename StencilInFn, typename DepthInFn, typename ConvInFn>
-bool emit_compute_redirects_in(const RedirectVec& active,
-                               bool copy_in_write_only,
-                               StencilInFn&& emit_stencil_in,
-                               DepthInFn&& emit_depth_in,
-                               ConvInFn&& emit_conv_in) {
-    bool copied_in = false;
-    for (const auto& r : active) {
-        if (r.depth_twin) {
-            // Backlog 35: the twin must hold the depth plane (unwritten texels survive the copy
-            // back), whatever the stage's access; only while it may differ.
-            copied_in |= r.stencil_twin ? emit_stencil_in(r) : emit_depth_in(r);
-        } else if (copy_in_write_only || r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) ||
-                   is_int_format(r.format)) {
-            emit_conv_in(r);  // real texture -> intermediate
-            copied_in = true;
-        }
-    }
-    return copied_in;
-}
-
-template <typename RedirectVec, typename StencilOutFn, typename DepthOutFn, typename ConvOutFn>
-void emit_compute_redirects_out(const RedirectVec& active,
-                                StencilOutFn&& emit_stencil_out,
-                                DepthOutFn&& emit_depth_out,
-                                ConvOutFn&& emit_conv_out) {
-    for (const auto& r : active) {
-        if (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::ReadOnly)) {
-            if (r.depth_twin && r.stencil_twin) {
-                emit_stencil_out(r);
-            } else if (r.depth_twin) {
-                emit_depth_out(r);
-            } else {
-                emit_conv_out(r);
-            }
-        }
-    }
-}
-
-}  // namespace
+// Compute redirect/rebind helpers live in runtime/gpu/state_bridge_mesh_indirect.h.
 
 void CommandListBridge::trace_compute_writes(const ComputePipelineState* state, bool indirect, bool emitted) {
     if (emitted && dyn_heap::enabled()) {
@@ -9121,6 +9153,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
     if (!writable()) {
         return;
     }
+    dispatch_clamp_batch_.close();
     ComputePipelineState* state = prepare_compute_dispatch();
     if (state == nullptr) {
         return;
@@ -9188,10 +9221,20 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
 
 namespace {
 // One clamp pass: params upload, pipeline, bind group, dispatch. The encoded size does not depend
-// on the values, so a run's slots can be reserved ahead of time and patched.
+// on the values, so a run's slots can be reserved ahead of time and patched. When `emit_params_write`
+// is false (dedup hit in the same ring lap), inline passes omit the WriteBuffer completely while
+// patched batch slots (`pad_if_elided`) substitute a same-size Nop to preserve kIndirectClampSlotBytes.
+inline constexpr size_t kClampParamsWritePacketBytes =
+    sizeof(GpuPacketHeader) + sizeof(GpuWriteBufferPayload) + 32u;
+
 void encode_clamp_pass(CommandEncoder& enc, uint32_t pipeline, uint32_t params_ring, uint32_t params_offset,
-                       const uint32_t (&params)[8], uint32_t group, uint32_t window, uint32_t count) {
-    enc.write_buffer(params_ring, params_offset, params, sizeof(params));
+                       const uint32_t (&params)[8], uint32_t group, uint32_t window, uint32_t count,
+                       bool emit_params_write = true, bool pad_if_elided = false) {
+    if (emit_params_write) {
+        enc.write_buffer(params_ring, params_offset, params, sizeof(params));
+    } else if (pad_if_elided) {
+        enc.nop_padded(static_cast<uint32_t>(kClampParamsWritePacketBytes - sizeof(GpuPacketHeader)));
+    }
     enc.set_compute_pipeline(pipeline);
     const GpuSetBindGroup2Payload set{0u, group, 2u, 0u};
     const uint32_t offsets[2] = {params_offset, window};
@@ -9202,25 +9245,34 @@ void encode_clamp_pass(CommandEncoder& enc, uint32_t pipeline, uint32_t params_r
 
 bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t count, uint32_t* ring,
                                             uint32_t* out_offset, bool rect_list_expand, uint32_t split_slots) {
-    // Backlog 41: clamps of plain draws are batched. The first of a run is recorded inline and
-    // reserves patchable slots behind it; later executions whose argument buffers were not written
-    // in between put their clamp into one of those slots, ahead of the draws between, instead of
-    // breaking the render pass for a one-group compute pass each.
+    // Backlog 41: clamps of plain draws are batched. R6 #5a (#2419): consecutive DispatchIndirect
+    // clamps without intervening UAV writes to their argument/count buffers are batched into
+    // same-pipeline patchable slots (omitting redundant SetComputePipeline and pass churn).
     const bool batchable = e.kind == IndirectKind::Draw || e.kind == IndirectKind::DrawIndexed;
+    const bool dispatch_batchable = e.kind == IndirectKind::Dispatch && e.constant_count == 0;
     if (batchable) {
+        dispatch_clamp_batch_.close();
         clamp_batch_.scan(encoder_.data(), encoder_.size());
+    } else if (dispatch_batchable) {
+        clamp_batch_.close();
+        dispatch_clamp_batch_.scan(encoder_.data(), encoder_.size());
     } else {
         clamp_batch_.close();
+        dispatch_clamp_batch_.close();
     }
+    const bool split_readback_ready =
+        e.kind == IndirectKind::Dispatch && indirect_split::readback().poll_and_ready();
     const bool candidate =
         batchable && clamp_batch_.open() && device_.indirect_clamp_group_known(e.args_buffer, e.count_buffer);
+    const bool dispatch_candidate = dispatch_batchable && !split_readback_ready && dispatch_clamp_batch_.open() &&
+                                    device_.indirect_clamp_group_known(e.args_buffer, e.count_buffer);
     const auto end_pass = [&] {
         // The clamp pass is compute work: the render pass ends first.
         tracker_.flush_pending_clears();
         tracker_.end_render_pass();
         drain_events();
     };
-    if (!candidate) {
+    if (!candidate && !dispatch_candidate) {
         end_pass();
     }
     const size_t size_before = encoder_.size();
@@ -9248,8 +9300,16 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
                                 clamp_kind,
                                 index_limit,
                                 group_limit};
+    uint32_t params_offset = 0u;
+    size_t dedup_visible = 0u;
+    bool dedup_hit = ring_coalescer_.lookup(params, sizeof(params), &params_offset, &dedup_visible);
+    if (dedup_hit && dedup_visible == RingWriteCoalescer::kPendingVisible) {
+        dedup_hit = false;
+    }
     bool wrapped = false;
-    const uint32_t params_offset = allocate_ring(sizeof(params), &wrapped);
+    if (!dedup_hit) {
+        params_offset = allocate_ring(sizeof(params), &wrapped);
+    }
     const uint32_t group = device_.indirect_clamp_group(clamp, params_ring, e.args_buffer, e.count_buffer, encoder_);
     const uint32_t window = device_.allocate_indirect_window();
     note_recorded_resource(e.args_buffer);
@@ -9262,21 +9322,64 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     if (candidate && !wrapped && encoder_.size() == size_before) {
         const size_t slot = clamp_batch_.try_join(e.args_buffer, e.count_buffer, window);
         if (slot != IndirectClampBatch::kNoSlot) {
-            CommandEncoder tmp;
-            encode_clamp_pass(tmp, clamp.pipeline, params_ring, params_offset, params, group, window, count);
-            if (tmp.size() == kIndirectClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
-                ++stats_.indirect_clamps_batched;
-                return true;
+            if (dedup_hit && dedup_visible <= slot) {
+                CommandEncoder tmp;
+                encode_clamp_pass(tmp, clamp.pipeline, params_ring, params_offset, params, group, window, count,
+                                  /*emit_params_write=*/false, /*pad_if_elided=*/true);
+                if (tmp.size() == kIndirectClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
+                    ring_coalescer_.note_dedup_hit();
+                    ++stats_.indirect_clamps_batched;
+                    return true;
+                }
+            } else if (!dedup_hit) {
+                CommandEncoder tmp;
+                encode_clamp_pass(tmp, clamp.pipeline, params_ring, params_offset, params, group, window, count);
+                if (tmp.size() == kIndirectClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
+                    ring_coalescer_.record_external_write(params, sizeof(params), params_offset,
+                                                          slot + kClampParamsWritePacketBytes);
+                    ++stats_.indirect_clamps_batched;
+                    return true;
+                }
             }
             // Unreachable while the slot size is fixed; keep the stream correct regardless.
             clamp_batch_.close();
         }
     }
-    if (candidate) {
+    if (dispatch_candidate && !wrapped && encoder_.size() == size_before &&
+        (!dedup_hit || dedup_visible <= dispatch_clamp_batch_.next_slot_offset())) {
+        const size_t slot =
+            dispatch_clamp_batch_.try_join(e.args_buffer, e.count_buffer, window, clamp.pipeline);
+        if (slot != DispatchClampBatch::kNoSlot) {
+            CommandEncoder tmp;
+            encode_dispatch_clamp_slot(tmp, params_ring, params_offset, params, group, window, count,
+                                       /*emit_params_write=*/!dedup_hit);
+            if (tmp.size() == kDispatchClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
+                if (dedup_hit) {
+                    ring_coalescer_.note_dedup_hit();
+                } else {
+                    ring_coalescer_.record_external_write(params, sizeof(params), params_offset,
+                                                          slot + kClampParamsWritePacketBytes);
+                }
+                ++stats_.indirect_clamps_batched;
+                return true;
+            }
+            dispatch_clamp_batch_.close();
+        }
+    }
+    if (candidate || dispatch_candidate) {
         end_pass();
     }
-    encode_clamp_pass(encoder_, clamp.pipeline, params_ring, params_offset, params, group, window, count);
-    if (e.kind == IndirectKind::Dispatch && indirect_split::readback().poll_and_ready()) {
+    if (dedup_hit) {
+        ring_coalescer_.note_dedup_hit();
+        encode_clamp_pass(encoder_, clamp.pipeline, params_ring, params_offset, params, group, window, count,
+                          /*emit_params_write=*/false, /*pad_if_elided=*/false);
+    } else {
+        const size_t before_wb = encoder_.size();
+        encode_clamp_pass(encoder_, clamp.pipeline, params_ring, params_offset, params, group, window, count);
+        ring_coalescer_.record_external_write(params, sizeof(params), params_offset,
+                                              before_wb + kClampParamsWritePacketBytes);
+    }
+    if (split_readback_ready) {
         GpuReadbackBufferPayload rb{};  // the oversize counters, for the boot report (never waited on)
         rb.buffer_id = clamp.stats;
         rb.size = indirect_split::kStatsWords * 4u;
@@ -9292,6 +9395,13 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
             encoder_.nop_padded(kIndirectClampSlotBytes - static_cast<uint32_t>(sizeof(GpuPacketHeader)));
         }
         clamp_batch_.begin(reserve_at, kIndirectClampSlotBytes, encoder_.size(), window);
+    } else if (dispatch_batchable && !split_readback_ready) {
+        const size_t reserve_at = encoder_.size();
+        for (uint32_t i = 1; i < kDispatchClampBatchSize; ++i) {
+            encoder_.nop_padded(kDispatchClampSlotBytes - static_cast<uint32_t>(sizeof(GpuPacketHeader)));
+        }
+        dispatch_clamp_batch_.begin(reserve_at, kDispatchClampSlotBytes, encoder_.size(), window, clamp.pipeline,
+                                    clamp.ring);
     }
     return true;
 }
@@ -9379,6 +9489,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (e.kind == IndirectKind::DispatchMesh) {
         auto& overrides = root_override_[static_cast<uint32_t>(d3d::BindPoint::Graphics) & 1u];
         const uint32_t first_slot = constants ? 4u * indirect_constants_first_slot_word(e.constant_count) : 0u;
+        std::vector<StorageRedirect> active_mesh_redirects;
         bool ok = true;
         for (uint32_t i = 0; i < count && ok; ++i) {
             if (constants) {
@@ -9387,7 +9498,13 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             }
             const uint64_t at = uint64_t{base} + uint64_t{i} * out_record;
             ok = prepare_mesh_stage();
-            if (ok) { encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at); ok = prepare_mesh_draw(); }
+            if (ok) {
+                ComputePipelineState* stage = mesh_pso_->stage_.get();
+                mesh_compute_prologue(stage, /*copy_in_write_only=*/true, &active_mesh_redirects);
+                encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at);
+                mesh_compute_epilogue(stage, &active_mesh_redirects);
+                ok = prepare_mesh_draw();
+            }
             if (ok) { encoder_.indirect(GpuOpcode::DrawIndirect, ring, at + 12u); ++stats_.mesh_dispatches; }
         }
         if (constants) { for (uint32_t j = 0; j < e.constant_count; ++j) overrides[e.constants[j].root_parameter] = {}; }
@@ -9435,6 +9552,21 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                 [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
             if (emit_home_copies(true) || copied_in) {
                 rebind_compute_pipeline_and_groups(encoder_, prepared_compute_state->pipeline_id_, compute_groups_);
+            }
+            if (dispatch_clamp_batch_.open()) {
+                if (prepared_compute_state->layout_ == nullptr || prepared_compute_state->layout_->dyn_heap) {
+                    dispatch_clamp_batch_.note_unknown_uav_write();
+                } else {
+                    for (const BoundGroup& bg : compute_groups_) {
+                        if (bg.writable_storage.overflow) {
+                            dispatch_clamp_batch_.note_unknown_uav_write();
+                            break;
+                        }
+                        for (uint8_t wi = 0; wi < bg.writable_storage.count; ++wi) {
+                            dispatch_clamp_batch_.note_buffer_written(bg.writable_storage.ids[wi]);
+                        }
+                    }
+                }
             }
             return true;
         }
@@ -9557,6 +9689,7 @@ bool CommandListBridge::emit_indirect_constants(const IndirectExecution& e, uint
                                                 uint32_t* window_bytes) {
     // The compute pass must not share a render pass.
     clamp_batch_.close();
+    dispatch_clamp_batch_.close();
     tracker_.flush_pending_clears();
     tracker_.end_render_pass();
     drain_events();
@@ -9611,6 +9744,8 @@ void CommandListBridge::ResourceBarrier(uint32_t num_barriers, const d3d::Resour
     if (!writable()) {
         return;
     }
+    dispatch_clamp_batch_.note_barrier();
+    tex_sync_dedup_.clear();
     // G7: anything that reads or copies a render target must see pending clears, and WebGPU usage
     // scopes end with the pass.
     tracker_.flush_pending_clears();
@@ -9626,6 +9761,7 @@ size_t CommandListBridge::Readback(GpuOpcode opcode, const void* payload, uint32
     if (!writable()) {
         return SIZE_MAX;
     }
+    dispatch_clamp_batch_.close();
     tracker_.flush_pending_clears();
     tracker_.end_render_pass();
     drain_events();
@@ -9660,6 +9796,7 @@ void CommandListBridge::WriteTexture(uint32_t texture_id, uint32_t mip_level, ui
     if (!writable()) {
         return;
     }
+    tex_sync_dedup_.invalidate(texture_id);
     note_recorded_resource(texture_id);
     // A texture write into a depth plane leaves a colour twin of it behind.
     depth_twin_.note_depth_written(texture_id, mip_level, 1, origin_z, std::max(depth_or_layers, 1u));

@@ -115,6 +115,8 @@ struct TextureBudgetStats {
     // bytes read and hashed that matched the last upload (no upload).
     uint64_t sync_copied_bytes = 0;
     uint64_t sync_unchanged_bytes = 0;
+    uint64_t sync_unchanged_in_window_bytes = 0;
+    uint64_t sync_unchanged_non_window_bytes = 0;
     uint64_t used_bytes = 0;       // host-resident bytes (counted bytes minus pending_bytes)
     uint64_t peak_used_bytes = 0;
     uint64_t pending_bytes = 0;    // counted textures whose host texture is not created yet
@@ -255,6 +257,24 @@ public:
     void note_sync_unchanged(uint64_t bytes) noexcept {
         sync_unchanged_.fetch_add(bytes, std::memory_order_relaxed);
     }
+    void note_sync_unchanged_split(uint64_t bytes, bool in_window) noexcept {
+        sync_unchanged_.fetch_add(bytes, std::memory_order_relaxed);
+        if (in_window) {
+            sync_unchanged_in_window_.fetch_add(bytes, std::memory_order_relaxed);
+        } else {
+            sync_unchanged_non_window_.fetch_add(bytes, std::memory_order_relaxed);
+        }
+    }
+    uint64_t sync_unchanged_in_window_bytes() const noexcept {
+        return sync_unchanged_in_window_.load(std::memory_order_relaxed);
+    }
+    uint64_t sync_unchanged_non_window_bytes() const noexcept {
+        return sync_unchanged_non_window_.load(std::memory_order_relaxed);
+    }
+    void reset_sync_unchanged_split() noexcept {
+        sync_unchanged_in_window_.store(0, std::memory_order_relaxed);
+        sync_unchanged_non_window_.store(0, std::memory_order_relaxed);
+    }
 
     TextureBudgetStats stats() const noexcept;
 
@@ -289,6 +309,8 @@ private:
     std::atomic<uint64_t> budget_{0};
     std::atomic<uint64_t> sync_copied_{0};
     std::atomic<uint64_t> sync_unchanged_{0};
+    std::atomic<uint64_t> sync_unchanged_in_window_{0};
+    std::atomic<uint64_t> sync_unchanged_non_window_{0};
     std::atomic<uint64_t> used_{0};     // every counted texture, created or not
     std::atomic<uint64_t> pending_{0};  // of those, not created on the host yet (changed under lru_mutex_)
     std::atomic<uint64_t> peak_{0};

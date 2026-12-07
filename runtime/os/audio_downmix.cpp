@@ -175,7 +175,7 @@ StereoGain downmix_gain(uint32_t t) {
         case kFrontLeft: return {1.0f, 0.0f};
         case kFrontRight: return {0.0f, 1.0f};
         case kFrontCenter: return {kM3dB, kM3dB};
-        case kLowFrequency: return {0.0f, 0.0f};
+        case kLowFrequency: return {kM6dB, kM6dB};
         case kSideLeft: return {kM3dB, 0.0f};
         case kSideRight: return {0.0f, kM3dB};
         case kBackLeft: return {kM3dB, 0.0f};
@@ -484,12 +484,11 @@ uint32_t flush_period_locked(Staged& s,
         user = s.sink_user;
     }
 
+    // Preserve finite float32 mix headroom for the downstream transparent limiter (WebAudio worklet
+    // / WASAPI sink) instead of hard-clipping [-1.0, 1.0]; sanitize non-finite samples to 0.0f.
     uint64_t non_finite = 0;
     for (size_t i = 0; i < n; ++i) {
-        const float v = mix_ptr[i];
-        if (std::isfinite(v)) {
-            mix_ptr[i] = std::clamp(v, -1.0f, 1.0f);
-        } else {
+        if (!std::isfinite(mix_ptr[i])) {
             mix_ptr[i] = 0.0f;
             ++non_finite;
         }

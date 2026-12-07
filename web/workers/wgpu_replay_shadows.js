@@ -13,6 +13,52 @@
 (function (root) {
   const DEFAULT_MAX_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MiB per buffer shadow
   const DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB total shadow budget
+  const MAX_TRACKED_STAGING_IDS = 65536;
+
+  // WebGPU GPUBufferUsage bitmasks for classifying upload/staging vs GPU-bindable buffers.
+  const BUFFER_USAGE = Object.freeze({
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  });
+
+  const BUFFER_USAGE_STAGING_MAP = BUFFER_USAGE.MAP_READ | BUFFER_USAGE.MAP_WRITE;
+  const BUFFER_USAGE_GPU_BINDABLE =
+    BUFFER_USAGE.INDEX |
+    BUFFER_USAGE.VERTEX |
+    BUFFER_USAGE.UNIFORM |
+    BUFFER_USAGE.STORAGE |
+    BUFFER_USAGE.INDIRECT;
+
+  /**
+   * True when `usage` denotes a pure staging / upload / readback / copy-only buffer that
+   * does not need CPU shadow mirroring for device-loss recovery:
+   *   - has `MAP_WRITE` or `MAP_READ`, OR
+   *   - has no GPU-bindable usage (`VERTEX | INDEX | UNIFORM | STORAGE | INDIRECT`).
+   *
+   * Returns `false` when `usage` is omitted / non-numeric so legacy callers that do not
+   * supply usage flags continue mirroring writes as before.
+   *
+   * @param {number | null | undefined} usage
+   * @returns {boolean}
+   */
+  function isStagingOnlyBufferUsage(usage) {
+    if (typeof usage !== 'number' || !Number.isFinite(usage)) {
+      return false;
+    }
+    const bits = usage >>> 0;
+    return (
+      (bits & BUFFER_USAGE_STAGING_MAP) !== 0 ||
+      (bits & BUFFER_USAGE_GPU_BINDABLE) === 0
+    );
+  }
 
   function assertPositiveInteger(value, name) {
     if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
@@ -147,6 +193,7 @@
 
       // Map insertion order implements O(1) LRU (oldest key first, MRU key last).
       this._entries = new Map();
+      this._stagingBufferIds = new Set();
       this._hasMru = false;
       this._mruBufferId = undefined;
       this._totalBytes = 0;
@@ -157,6 +204,7 @@
       this._writes = 0;
       this._bytesWritten = 0;
       this._skippedOversized = 0;
+      this._skippedStagingWrites = 0;
       this._destroyed = false;
     }
 
@@ -182,6 +230,85 @@
 
     get evictions() {
       return this._evictions;
+    }
+
+    get skippedStagingWrites() {
+      return this._skippedStagingWrites;
+    }
+
+    /**
+     * Register a buffer's WebGPU usage flags at creation time so subsequent `recordWrite` /
+     * `recordWriteView` calls can skip pure staging/upload buffers with zero allocations.
+     *
+     * @param {number | string} bufferId
+     * @param {number} usage
+     * @param {number} [_byteSize]
+     * @returns {boolean} True if shadow-eligible, false if skipped as staging-only or invalid.
+     */
+    recordCreateBuffer(bufferId, usage, _byteSize) {
+      if (
+        this._destroyed ||
+        bufferId === undefined ||
+        bufferId === null ||
+        Number.isNaN(bufferId)
+      ) {
+        return false;
+      }
+      if (isStagingOnlyBufferUsage(usage)) {
+        if (this._entries.has(bufferId)) {
+          this.delete(bufferId);
+        }
+        if (
+          this._stagingBufferIds.size >= MAX_TRACKED_STAGING_IDS &&
+          !this._stagingBufferIds.has(bufferId)
+        ) {
+          const oldestId = this._stagingBufferIds.values().next().value;
+          this._stagingBufferIds.delete(oldestId);
+        }
+        this._stagingBufferIds.add(bufferId);
+        return false;
+      }
+      this._stagingBufferIds.delete(bufferId);
+      return true;
+    }
+
+    /**
+     * Returns true if `bufferId` was registered via `recordCreateBuffer` as staging-only.
+     *
+     * @param {number | string} bufferId
+     * @returns {boolean}
+     */
+    isStagingBuffer(bufferId) {
+      return this._stagingBufferIds.has(bufferId);
+    }
+
+    _isValidWriteTarget(bufferId, offset) {
+      return (
+        bufferId !== undefined &&
+        bufferId !== null &&
+        !Number.isNaN(bufferId) &&
+        typeof offset === 'number' &&
+        Number.isSafeInteger(offset) &&
+        offset >= 0
+      );
+    }
+
+    _shouldSkipStagingWrite(bufferId, bufferUsage) {
+      if (bufferUsage !== undefined && bufferUsage !== null) {
+        return isStagingOnlyBufferUsage(bufferUsage);
+      }
+      return this._stagingBufferIds.size > 0 && this._stagingBufferIds.has(bufferId);
+    }
+
+    _noteSkippedStagingWrite(bufferId, bufferUsage) {
+      if (this._entries.has(bufferId)) {
+        const wasTrackedStaging = this._stagingBufferIds.has(bufferId);
+        this.delete(bufferId);
+        if (wasTrackedStaging && (bufferUsage === undefined || bufferUsage === null)) {
+          this._stagingBufferIds.add(bufferId);
+        }
+      }
+      this._skippedStagingWrites += 1;
     }
 
     /**
@@ -239,10 +366,23 @@
      * @param {number} offset
      * @param {Uint8Array | ArrayBufferView | ArrayBuffer} srcBytes
      * @param {number} [bufferByteSize]
-     * @returns {boolean} True if recorded, false if skipped (empty, invalid, or oversized).
+     * @param {number} [bufferUsage]
+     * @returns {boolean} True if recorded, false if skipped (empty, invalid, staging-only, or oversized).
      */
-    recordWrite(bufferId, offset, srcBytes, bufferByteSize) {
-      if (this._destroyed) {
+    recordWrite(bufferId, offset, srcBytes, bufferByteSize, bufferUsage) {
+      if (this._destroyed || !this._isValidWriteTarget(bufferId, offset)) {
+        return false;
+      }
+      if (this._shouldSkipStagingWrite(bufferId, bufferUsage)) {
+        if (
+          srcBytes &&
+          (srcBytes instanceof Uint8Array ||
+            ArrayBuffer.isView(srcBytes) ||
+            srcBytes instanceof ArrayBuffer) &&
+          srcBytes.byteLength > 0
+        ) {
+          this._noteSkippedStagingWrite(bufferId, bufferUsage);
+        }
         return false;
       }
       const srcView = coerceUint8View(srcBytes);
@@ -256,7 +396,8 @@
         srcView.byteOffset,
         srcView.byteLength,
         bufferByteSize,
-        srcView
+        srcView,
+        bufferUsage
       );
     }
 
@@ -270,10 +411,30 @@
      * @param {ArrayBufferLike} srcBuffer
      * @param {number} srcByteOffset
      * @param {number} srcByteLength
+     * @param {number} [bufferUsage]
      * @returns {boolean}
      */
-    recordWriteView(bufferId, offset, bufferByteSize, srcBuffer, srcByteOffset, srcByteLength) {
-      if (this._destroyed || !srcBuffer || typeof srcByteLength !== 'number' || srcByteLength <= 0) {
+    recordWriteView(
+      bufferId,
+      offset,
+      bufferByteSize,
+      srcBuffer,
+      srcByteOffset,
+      srcByteLength,
+      bufferUsage
+    ) {
+      if (
+        this._destroyed ||
+        !this._isValidWriteTarget(bufferId, offset) ||
+        !srcBuffer ||
+        typeof srcByteLength !== 'number' ||
+        !Number.isSafeInteger(srcByteLength) ||
+        srcByteLength <= 0
+      ) {
+        return false;
+      }
+      if (this._shouldSkipStagingWrite(bufferId, bufferUsage)) {
+        this._noteSkippedStagingWrite(bufferId, bufferUsage);
         return false;
       }
       return this._recordWriteSlice(
@@ -283,7 +444,8 @@
         srcByteOffset,
         srcByteLength,
         bufferByteSize,
-        null
+        null,
+        bufferUsage
       );
     }
 
@@ -323,7 +485,8 @@
       srcByteOffset,
       srcByteLength,
       bufferByteSize,
-      srcView = null
+      srcView = null,
+      bufferUsage = undefined
     ) {
       if (
         this._destroyed ||
@@ -342,6 +505,10 @@
         !Number.isSafeInteger(srcByteLength) ||
         srcByteLength <= 0
       ) {
+        return false;
+      }
+      if (this._shouldSkipStagingWrite(bufferId, bufferUsage)) {
+        this._noteSkippedStagingWrite(bufferId, bufferUsage);
         return false;
       }
 
@@ -502,6 +669,7 @@
      * @returns {boolean}
      */
     delete(bufferId) {
+      this._stagingBufferIds.delete(bufferId);
       const shadow = this._entries.get(bufferId);
       if (!shadow) {
         return false;
@@ -631,6 +799,7 @@
         releaseEntryData(entry);
       }
       this._entries.clear();
+      this._stagingBufferIds.clear();
       this._totalBytes = 0;
       this._hasMru = false;
       this._mruBufferId = undefined;
@@ -678,6 +847,7 @@
       this._writes = 0;
       this._bytesWritten = 0;
       this._skippedOversized = 0;
+      this._skippedStagingWrites = 0;
     }
 
     /**
@@ -696,12 +866,14 @@
         writes: this._writes,
         bytesWritten: this._bytesWritten,
         skippedOversized: this._skippedOversized,
+        skippedStagingWrites: this._skippedStagingWrites,
       };
     }
   }
 
   WgpuReplayShadows.computeWriteLength = computeShadowWriteLength;
   WgpuReplayShadows.getEntryByteLength = getShadowEntryByteLength;
+  WgpuReplayShadows.isStagingOnlyBufferUsage = isStagingOnlyBufferUsage;
 
   function createWgpuReplayShadows(options) {
     return new WgpuReplayShadows(options);
@@ -710,6 +882,8 @@
   const exportedApi = Object.freeze({
     DEFAULT_MAX_ENTRY_BYTES,
     DEFAULT_MAX_TOTAL_BYTES,
+    BUFFER_USAGE,
+    isStagingOnlyBufferUsage,
     computeShadowWriteLength,
     getShadowEntryByteLength,
     WgpuReplayShadows,

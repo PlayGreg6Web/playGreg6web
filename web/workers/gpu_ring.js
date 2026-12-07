@@ -10,6 +10,7 @@
   // Binary-compatible with playgta6::GpuPacketHeader (docs/gpu_commands.md):
   //   u16 opcode (0..2), u16 flags (2..4), u32 payload_bytes (4..8).
   const GPU_PACKET_HEADER_BYTES = 8;
+  const GPU_OPCODE_PRESENT = 7;
   const DEFAULT_BATCH_MAX_PACKETS = 256;
   const DEFAULT_WRAP_SCRATCH_BYTES = 65536;
   const RING_FLAG_SHUTDOWN = 1;
@@ -102,6 +103,8 @@
     DROPPED_PACKETS: 6,     // offset 24
     NOTIFY_SEQ: 7,          // offset 28
     DEVICE_RECOVERY_GEN: 8, // offset 32 (monotonic u32 incremented on successful WebGPU device recovery)
+    // Word 9 (offset 36) is reserved for `ring_drain_waker.js` WAKER_FLAGS_IDX (`padding[1]`).
+    SPACE_WAITERS: 10,      // offset 40 (`padding[2]`: active waitForSpace/waitForSpaceAsync waiters)
   });
 
   function isPowerOfTwo(value) {
@@ -320,6 +323,8 @@
         avail: 0,
       };
       // Reusable descriptor and result objects for zero-alloc consumer batch draining.
+      this._activeSpan = null;
+      this._spanPresentScan = { count: 0, lastOffset: -1 };
       this._spanDescriptor = {
         bytes: null,
         byteOffset: 0,
@@ -331,6 +336,10 @@
         zeroCopy: false,
         dataView: null,
         viewOffset: 0,
+        presentCount: 0,
+        lastPresentOffset: -1,
+        presentScanned: false,
+        presentScan: this._spanPresentScan,
       };
       this._packetDescriptor = {
         opcode: 0,
@@ -395,8 +404,14 @@
     }
 
     _clearDescriptorRefs() {
+      this._activeSpan = null;
+      this._spanPresentScan.count = 0;
+      this._spanPresentScan.lastOffset = -1;
       this._spanDescriptor.bytes = null;
       this._spanDescriptor.dataView = null;
+      this._spanDescriptor.presentCount = 0;
+      this._spanDescriptor.lastPresentOffset = -1;
+      this._spanDescriptor.presentScanned = false;
       this._packetDescriptor.bytes = null;
       this._packetDescriptor.payload = null;
       this._packetDescriptor.dataView = null;
@@ -905,6 +920,26 @@
       }
     }
 
+    _usedFromReadPos(readPos) {
+      const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
+      const rawUsed = (writePos - (readPos >>> 0)) >>> 0;
+      return rawUsed > this._capacityBytes
+        ? rawUsed > 0x80000000
+          ? 0
+          : this._capacityBytes
+        : rawUsed;
+    }
+
+    _notifyReadPosIfNeeded(availBefore) {
+      const hdrI32 = this._headerI32;
+      if (
+        Atomics.load(hdrI32, HEADER_INDEX.SPACE_WAITERS) > 0 ||
+        availBefore >= (this._capacityBytes >>> 1)
+      ) {
+        Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
+      }
+    }
+
     /**
      * Race-free producer wait until at least `requiredBytes` are free in the ring.
      *
@@ -913,53 +948,37 @@
      * @returns {'ok'|'not-equal'|'timed-out'|'unsupported'|'shutdown'}
      */
     waitForSpace(requiredBytes = 1, timeoutMs = 4) {
-      if (this._destroyed) {
-        return 'unsupported';
-      }
-      if (this.isShutdown) {
-        return 'shutdown';
-      }
+      if (this._destroyed) return 'unsupported';
+      if (this.isShutdown) return 'shutdown';
       const req = sanitizeNonNegInt(requiredBytes);
-      if (req === 0) {
+      if (req === 0) return 'ok';
+      if (req > this._capacityBytes) return 'timed-out';
+      const cap = this._capacityBytes;
+      const hdrI32 = this._headerI32;
+      if (cap - this._usedFromReadPos(Atomics.load(hdrI32, HEADER_INDEX.READ_POS)) >= req) {
         return 'ok';
       }
-      if (req > this._capacityBytes) {
-        return 'timed-out';
-      }
-      const readPos = Atomics.load(this._headerI32, HEADER_INDEX.READ_POS);
-      const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
-      const rawUsed = (writePos - (readPos >>> 0)) >>> 0;
-      const used =
-        rawUsed > this._capacityBytes
-          ? rawUsed > 0x80000000
-            ? 0
-            : this._capacityBytes
-          : rawUsed;
-      const free = used >= this._capacityBytes ? 0 : this._capacityBytes - used;
-      if (free >= req) {
-        return 'ok';
-      }
-      if (this.isShutdown) {
-        return 'shutdown';
-      }
-      if (typeof Atomics.wait !== 'function') {
-        return 'unsupported';
-      }
+      if (this.isShutdown) return 'shutdown';
+      if (typeof Atomics.wait !== 'function') return 'unsupported';
       const boundedTimeout =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
           ? timeoutMs
           : 4;
+      Atomics.add(hdrI32, HEADER_INDEX.SPACE_WAITERS, 1);
       try {
-        const res = Atomics.wait(this._headerI32, HEADER_INDEX.READ_POS, readPos, boundedTimeout);
-        if (this.isShutdown) {
-          return 'shutdown';
-        }
+        const readPos = Atomics.load(hdrI32, HEADER_INDEX.READ_POS);
+        if (cap - this._usedFromReadPos(readPos) >= req) return 'ok';
+        if (this.isShutdown) return 'shutdown';
+        const res = Atomics.wait(hdrI32, HEADER_INDEX.READ_POS, readPos, boundedTimeout);
+        if (this.isShutdown) return 'shutdown';
         if (res === 'ok' || res === 'timed-out') {
           this.recordBackpressureWait(1);
         }
         return res;
       } catch (_err) {
         return 'unsupported';
+      } finally {
+        Atomics.sub(hdrI32, HEADER_INDEX.SPACE_WAITERS, 1);
       }
     }
 
@@ -971,52 +990,30 @@
      * @returns {Promise<'ok'|'not-equal'|'timed-out'|'unsupported'|'shutdown'>}
      */
     waitForSpaceAsync(requiredBytes = 1, timeoutMs = 4) {
-      if (this._destroyed) {
-        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
-      }
-      if (this.isShutdown) {
-        return WAIT_ASYNC_PROMISE_SHUTDOWN;
-      }
+      if (this._destroyed) return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+      if (this.isShutdown) return WAIT_ASYNC_PROMISE_SHUTDOWN;
       const req = sanitizeNonNegInt(requiredBytes);
-      if (req === 0) {
+      if (req === 0) return WAIT_ASYNC_PROMISE_OK;
+      if (req > this._capacityBytes) return WAIT_ASYNC_PROMISE_TIMED_OUT;
+      const cap = this._capacityBytes;
+      const hdrI32 = this._headerI32;
+      if (cap - this._usedFromReadPos(Atomics.load(hdrI32, HEADER_INDEX.READ_POS)) >= req) {
         return WAIT_ASYNC_PROMISE_OK;
       }
-      if (req > this._capacityBytes) {
-        return WAIT_ASYNC_PROMISE_TIMED_OUT;
-      }
-      const readPos = Atomics.load(this._headerI32, HEADER_INDEX.READ_POS);
-      const writePos = Atomics.load(this._headerU32, HEADER_INDEX.WRITE_POS);
-      const rawUsed = (writePos - (readPos >>> 0)) >>> 0;
-      const used =
-        rawUsed > this._capacityBytes
-          ? rawUsed > 0x80000000
-            ? 0
-            : this._capacityBytes
-          : rawUsed;
-      const free = used >= this._capacityBytes ? 0 : this._capacityBytes - used;
-      if (free >= req) {
-        return WAIT_ASYNC_PROMISE_OK;
-      }
-      if (this.isShutdown) {
-        return WAIT_ASYNC_PROMISE_SHUTDOWN;
-      }
-      if (typeof Atomics.waitAsync !== 'function') {
-        return WAIT_ASYNC_PROMISE_UNSUPPORTED;
-      }
+      if (this.isShutdown) return WAIT_ASYNC_PROMISE_SHUTDOWN;
+      if (typeof Atomics.waitAsync !== 'function') return WAIT_ASYNC_PROMISE_UNSUPPORTED;
       const boundedTimeout =
         typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
           ? timeoutMs
           : 4;
+      Atomics.add(hdrI32, HEADER_INDEX.SPACE_WAITERS, 1);
+      let delegatedRelease = false;
       try {
-        const res = Atomics.waitAsync(
-          this._headerI32,
-          HEADER_INDEX.READ_POS,
-          readPos,
-          boundedTimeout
-        );
-        if (!res) {
-          return WAIT_ASYNC_PROMISE_UNSUPPORTED;
-        }
+        const readPos = Atomics.load(hdrI32, HEADER_INDEX.READ_POS);
+        if (cap - this._usedFromReadPos(readPos) >= req) return WAIT_ASYNC_PROMISE_OK;
+        if (this.isShutdown) return WAIT_ASYNC_PROMISE_SHUTDOWN;
+        const res = Atomics.waitAsync(hdrI32, HEADER_INDEX.READ_POS, readPos, boundedTimeout);
+        if (!res) return WAIT_ASYNC_PROMISE_UNSUPPORTED;
         if (res.async === false) {
           if (this.isShutdown) return WAIT_ASYNC_PROMISE_SHUTDOWN;
           if (res.value === 'not-equal') return WAIT_ASYNC_PROMISE_NOT_EQUAL;
@@ -1033,10 +1030,12 @@
         if (this._activeAsyncWaits === null) {
           this._activeAsyncWaits = new Set();
         }
+        delegatedRelease = true;
         return awaitWaitAsyncPromise(
           res.value,
           boundedTimeout,
           (status) => {
+            Atomics.sub(hdrI32, HEADER_INDEX.SPACE_WAITERS, 1);
             if (status === 'ok' || status === 'timed-out') {
               this.recordBackpressureWait(1);
             }
@@ -1046,6 +1045,10 @@
         );
       } catch (_err) {
         return WAIT_ASYNC_PROMISE_UNSUPPORTED;
+      } finally {
+        if (!delegatedRelease) {
+          Atomics.sub(hdrI32, HEADER_INDEX.SPACE_WAITERS, 1);
+        }
       }
     }
 
@@ -1290,7 +1293,7 @@
       if (!this._destroyed && this._resetEpoch === resetEpoch) {
         const nextRead = (readPos + boundedAvail) >>> 0;
         Atomics.store(this._headerU32, HEADER_INDEX.READ_POS, nextRead);
-        Atomics.notify(this._headerI32, HEADER_INDEX.READ_POS, 1);
+        this._notifyReadPosIfNeeded(boundedAvail);
       }
       const curTotal = this._totalBytesDrained;
       this._totalBytesDrained =
@@ -1543,9 +1546,10 @@
           completedBytes = cursor;
           completedPackets += 1;
           if (perPacketCommit && !this._destroyed && this._resetEpoch === resetEpoch) {
+            const availBeforeCommit = boundedAvail - committedBytes;
             const nextRead = (readPos + completedBytes) >>> 0;
             Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
-            Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
+            this._notifyReadPosIfNeeded(availBeforeCommit);
             committedBytes = completedBytes;
           }
           if (shouldContinue === false || this._destroyed || this._resetEpoch !== resetEpoch) {
@@ -1557,7 +1561,7 @@
         if (advanceBytes > committedBytes && !this._destroyed && this._resetEpoch === resetEpoch) {
           const nextRead = (readPos + advanceBytes) >>> 0;
           Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
-          Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
+          this._notifyReadPosIfNeeded(boundedAvail - committedBytes);
         }
         if (completedBytes > 0) {
           const curTotal = this._totalBytesDrained;
@@ -1836,9 +1840,10 @@
           completedBytes = cursor;
           completedPackets += 1;
           if (perPacketCommit && !this._destroyed && this._resetEpoch === resetEpoch) {
+            const availBeforeCommit = boundedAvail - committedBytes;
             const nextRead = (readPos + completedBytes) >>> 0;
             Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
-            Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
+            this._notifyReadPosIfNeeded(availBeforeCommit);
             committedBytes = completedBytes;
           }
           if (shouldContinue === false || this._destroyed || this._resetEpoch !== resetEpoch) {
@@ -1850,7 +1855,7 @@
         if (advanceBytes > committedBytes && !this._destroyed && this._resetEpoch === resetEpoch) {
           const nextRead = (readPos + advanceBytes) >>> 0;
           Atomics.store(hdrU32, HEADER_INDEX.READ_POS, nextRead);
-          Atomics.notify(hdrI32, HEADER_INDEX.READ_POS, 1);
+          this._notifyReadPosIfNeeded(boundedAvail - committedBytes);
         }
         if (completedBytes > 0) {
           const curTotal = this._totalBytesDrained;
@@ -2041,6 +2046,8 @@
       const resetEpoch = this._resetEpoch;
       let spanBytes = 0;
       let packetCount = 0;
+      let presentCount = 0;
+      let lastPresentRelOffset = -1;
       let discardedCorruptBytes = 0;
       let detectedCorruptHeader = false;
 
@@ -2052,8 +2059,10 @@
           }
 
           const pktOffset = (startOffset + spanBytes) & mask;
+          let opcode;
           let payloadBytes;
           if (pktOffset + GPU_PACKET_HEADER_BYTES <= cap) {
+            opcode = dataView.getUint16(pktOffset, true);
             payloadBytes = dataView.getUint32(pktOffset + 4, true);
           } else {
             const firstHdr = cap - pktOffset;
@@ -2063,6 +2072,7 @@
             for (let i = firstHdr; i < GPU_PACKET_HEADER_BYTES; i++) {
               hdrScratch[i] = data[i - firstHdr];
             }
+            opcode = hdrScratchView.getUint16(0, true);
             payloadBytes = hdrScratchView.getUint32(4, true);
           }
 
@@ -2084,6 +2094,10 @@
             }
           }
 
+          if (opcode === GPU_OPCODE_PRESENT) {
+            presentCount += 1;
+            lastPresentRelOffset = spanBytes;
+          }
           spanBytes += packetLen;
           packetCount += 1;
         }
@@ -2103,7 +2117,7 @@
         if (discardedCorruptBytes > 0) {
           const nextRead = (readPos + discardedCorruptBytes) >>> 0;
           Atomics.store(this._headerU32, HEADER_INDEX.READ_POS, nextRead);
-          Atomics.notify(this._headerI32, HEADER_INDEX.READ_POS, 1);
+          this._notifyReadPosIfNeeded(boundedAvail);
         }
         const remainingAfterDiscard = boundedAvail - discardedCorruptBytes;
         const curEmpty = this._emptyDrains;
@@ -2155,6 +2169,12 @@
       }
 
       const zeroCopy = !wrapped;
+      const spanViewOffset = wrapped ? 0 : startOffset;
+      const lastPresentOffset =
+        framed && presentCount > 0 ? spanViewOffset + lastPresentRelOffset : -1;
+      const presentScan = this._spanPresentScan;
+      presentScan.count = framed ? presentCount : 0;
+      presentScan.lastOffset = lastPresentOffset;
       const span = this._spanDescriptor;
       span.bytes = bytesView;
       span.byteOffset = viewOffset;
@@ -2165,11 +2185,20 @@
       span.wrapped = wrapped;
       span.zeroCopy = zeroCopy;
       span.dataView = spanDataView;
-      span.viewOffset = wrapped ? 0 : startOffset;
+      span.viewOffset = spanViewOffset;
+      span.presentCount = presentScan.count;
+      span.lastPresentOffset = lastPresentOffset;
+      span.presentScanned = framed;
+      span.presentScan = presentScan;
 
       // Only advance READ_POS and telemetry if handler succeeds without throwing
       // and the ring was not reset or destroyed inside the handler.
-      handler(bytesView, viewOffset, spanBytes, span);
+      this._activeSpan = span;
+      try {
+        handler(bytesView, viewOffset, spanBytes, span);
+      } finally {
+        this._activeSpan = null;
+      }
 
       if (!this._destroyed && this._resetEpoch === resetEpoch) {
         if (detectedCorruptHeader) {
@@ -2179,7 +2208,7 @@
         }
         const nextRead = (readPos + spanBytes + discardedCorruptBytes) >>> 0;
         Atomics.store(this._headerU32, HEADER_INDEX.READ_POS, nextRead);
-        Atomics.notify(this._headerI32, HEADER_INDEX.READ_POS, 1);
+        this._notifyReadPosIfNeeded(boundedAvail);
       }
 
       const curTotal = this._totalBytesDrained;

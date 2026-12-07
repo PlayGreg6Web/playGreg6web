@@ -3089,7 +3089,8 @@ test('Orch-07 (#663/#1028): AudioEngine enables worklet softLimit, 4096-frame dr
     assert.equal(res.ok, true);
     const opts = env.events.nodes[0].options.processorOptions;
     assert.equal(opts.softLimit, true);
-    assert.equal(opts.softLimitKnee, 0.9);
+    assert.equal(opts.softLimitKnee, 1.0);
+    assert.equal(opts.prebufferOnStart, true);
     assert.ok(opts.maxBufferedFrames > 0 && opts.maxBufferedFrames < 4096);
     assert.ok(opts.targetWatermarkFrames > 0 && opts.targetWatermarkFrames < opts.maxBufferedFrames);
     await engine.destroy();
