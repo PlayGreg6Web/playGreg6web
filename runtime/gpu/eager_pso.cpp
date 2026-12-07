@@ -7,6 +7,8 @@
 #include <mutex>
 #include <utility>
 
+#include "gpu/device_generation.h"
+
 namespace playgta6::gpu::eager_pso {
 
 namespace {
@@ -76,9 +78,13 @@ void note_first_use_done(uint64_t n) {
     maybe_log_window();
 }
 
+// Worker device recovery (gpu/device_generation.h): eager pipelines sent before it are not in its replay log.
+void on_device_generation(uint32_t) { note_device_recovered(); }
+
 }  // namespace
 
 void configure(Options options) {
+    device_generation::add_listener(on_device_generation);
     {
         std::lock_guard lock(g_log_mutex);
         g_log = std::move(options.log);

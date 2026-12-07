@@ -16,6 +16,7 @@
 
 #include "gpu/bind_group_trace.h"
 #include "gpu/depth_twin_helpers.h"
+#include "gpu/device_generation.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/pipeline_prewarm.h"
@@ -609,6 +610,7 @@ void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
 
 void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
                           std::span<const RingLapRange> ring_laps) {
+    device_generation::poll();  // a worker device recovery since the last submit tells its listeners first
     MaterializedIds materialized;
     {
         os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);

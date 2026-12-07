@@ -16,7 +16,8 @@
 // at most `max_outstanding` eager pipelines may be sent and not yet drawn / dispatched. A PSO created at the
 // cap sends nothing (dropped) and compiles lazily at its first draw as without eager_pso. The worker compiles
 // them as speculative (lowest priority, behind DEMAND compiles). After a WebGPU device recovery
-// (note_device_recovered) a not yet drawn eager pipeline is requested again by its first draw.
+// (note_device_recovered, called on each gpu/device_generation.h bump once configure() ran) a not yet drawn
+// eager pipeline is requested again by its first draw.
 
 #include <atomic>
 #include <cstdint>
