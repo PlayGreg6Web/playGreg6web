@@ -53,16 +53,19 @@ WaitSync& wait_sync() noexcept {
 #endif
 
 void notify_progress() noexcept {
-    g_progress_seq.fetch_add(1u, std::memory_order_seq_cst);
     g_progress_notifies.fetch_add(1u, std::memory_order_relaxed);
 #if defined(__EMSCRIPTEN_PTHREADS__)
+    g_progress_seq.fetch_add(1u, std::memory_order_seq_cst);
     emscripten_futex_wake(&g_progress_seq, INT_MAX);
-#elif !defined(__EMSCRIPTEN__)
+#elif defined(__EMSCRIPTEN__)
+    g_progress_seq.fetch_add(1u, std::memory_order_seq_cst);
+#else
     WaitSync& sync = wait_sync();
     {
         std::lock_guard<std::mutex> lk(sync.mtx);
+        g_progress_seq.fetch_add(1u, std::memory_order_seq_cst);
+        sync.cv.notify_all();
     }
-    sync.cv.notify_all();
 #endif
 }
 

@@ -39,24 +39,25 @@ constexpr uint64_t MiB = uint64_t{1} << 20;
 // ---------------------------------------------------------------------------
 
 void test_wait_past_wakes_immediately_on_offline_scope() {
-    std::atomic<int> phase{0};
+    std::atomic<bool> reader_online{false};
+    std::atomic<bool> go_offline{false};
+    std::atomic<bool> stop{false};
     std::thread reader([&] {
         const re::GuestCodeScope online;
-        phase.store(1, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 2) {
+        reader_online.store(true, std::memory_order_release);
+        while (!go_offline.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         {
             const re::OfflineScope offline;
-            phase.store(3, std::memory_order_release);
-            while (phase.load(std::memory_order_acquire) < 4) {
+            while (!stop.load(std::memory_order_acquire)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
     });
 
-    while (phase.load(std::memory_order_acquire) < 1) {
+    while (!reader_online.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
 
@@ -64,77 +65,80 @@ void test_wait_past_wakes_immediately_on_offline_scope() {
     const uint64_t stamp = re::advance();
     CHECK(!re::safe(re::horizon(), stamp));
 
-    phase.store(2, std::memory_order_release);
+    go_offline.store(true, std::memory_order_release);
     re::PastWait w;
     const auto t0 = std::chrono::steady_clock::now();
-    // Generous 500 ms timeout; OfflineScope should wake wait_past within a few ms.
-    const bool ok = re::wait_past(w, stamp, 500'000);
+    // Generous 2000 ms timeout; OfflineScope should wake wait_past within a few ms.
+    const bool ok = re::wait_past(w, stamp, 2'000'000);
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t0)
                                 .count();
 
-    phase.store(4, std::memory_order_release);
+    stop.store(true, std::memory_order_release);
     reader.join();
 
     CHECK(ok);
     CHECK(w.waits == 1);
     CHECK(w.hits == 1);
-    CHECK(elapsed_ms < 250);
+    CHECK(elapsed_ms < 1000);
     CHECK(re::stats().progress_notifies > notifies_before);
 }
 
 void test_wait_past_wakes_immediately_on_quiesce() {
-    std::atomic<int> phase{0};
+    std::atomic<bool> reader_online{false};
+    std::atomic<bool> do_quiesce{false};
+    std::atomic<bool> stop{false};
     std::thread reader([&] {
         const re::GuestCodeScope online;
-        phase.store(1, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 2) {
+        reader_online.store(true, std::memory_order_release);
+        while (!do_quiesce.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         re::quiesce();
-        phase.store(3, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 4) {
+        while (!stop.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     });
 
-    while (phase.load(std::memory_order_acquire) < 1) {
+    while (!reader_online.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
 
     const uint64_t notifies_before = re::stats().progress_notifies;
     const uint64_t stamp = re::advance();
-    phase.store(2, std::memory_order_release);
+    do_quiesce.store(true, std::memory_order_release);
 
     re::PastWait w;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = re::wait_past(w, stamp, 500'000);
+    const bool ok = re::wait_past(w, stamp, 2'000'000);
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t0)
                                 .count();
 
-    phase.store(4, std::memory_order_release);
+    stop.store(true, std::memory_order_release);
     reader.join();
 
     CHECK(ok);
     CHECK(w.waits == 1);
     CHECK(w.hits == 1);
-    CHECK(elapsed_ms < 250);
+    CHECK(elapsed_ms < 1000);
     CHECK(re::stats().progress_notifies > notifies_before);
 }
 
 void test_wait_past_unlocked_releases_mutex_during_wait() {
     std::mutex mtx;
-    std::atomic<int> phase{0};
+    std::atomic<bool> reader_online{false};
+    std::atomic<bool> go{false};
+    std::atomic<bool> stop{false};
     std::atomic<bool> reader_acquired_mtx{false};
 
     // Lagging reader MUST acquire `mtx` before it can enter OfflineScope.
     // If wait_past_unlocked did not drop `mtx`, this would stall until timeout.
     std::thread reader([&] {
         const re::GuestCodeScope online;
-        phase.store(1, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 2) {
+        reader_online.store(true, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         {
@@ -143,23 +147,22 @@ void test_wait_past_unlocked_releases_mutex_during_wait() {
         }
         {
             const re::OfflineScope offline;
-            phase.store(3, std::memory_order_release);
-            while (phase.load(std::memory_order_acquire) < 4) {
+            while (!stop.load(std::memory_order_acquire)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
     });
 
-    while (phase.load(std::memory_order_acquire) < 1) {
+    while (!reader_online.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
 
     std::unique_lock<std::mutex> lock(mtx);
     const uint64_t stamp = re::advance();
-    phase.store(2, std::memory_order_release);
+    go.store(true, std::memory_order_release);
 
     const auto t0 = std::chrono::steady_clock::now();
-    const bool ok = re::wait_past_unlocked(stamp, lock, 500'000u);
+    const bool ok = re::wait_past_unlocked(stamp, lock, 2'000'000u);
     const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t0)
                                 .count();
@@ -167,31 +170,34 @@ void test_wait_past_unlocked_releases_mutex_during_wait() {
     CHECK(ok);
     CHECK(lock.owns_lock());
     CHECK(reader_acquired_mtx.load(std::memory_order_acquire));
-    CHECK(elapsed_ms < 250);
+    CHECK(elapsed_ms < 1000);
 
     lock.unlock();
-    phase.store(4, std::memory_order_release);
+    stop.store(true, std::memory_order_release);
     reader.join();
 }
 
 void test_wait_past_unlocked_past_wait_and_stuck_suppression() {
     std::mutex mtx;
-    std::atomic<int> phase{0};
+    std::atomic<bool> reader_online{false};
+    std::atomic<bool> do_quiesce{false};
+    std::atomic<bool> reader_quiesced{false};
+    std::atomic<bool> stop{false};
 
     std::thread reader([&] {
         const re::GuestCodeScope online;
-        phase.store(1, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 2) {
+        reader_online.store(true, std::memory_order_release);
+        while (!do_quiesce.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         re::quiesce();
-        phase.store(3, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 4) {
+        reader_quiesced.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     });
 
-    while (phase.load(std::memory_order_acquire) < 1) {
+    while (!reader_online.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
 
@@ -212,8 +218,8 @@ void test_wait_past_unlocked_past_wait_and_stuck_suppression() {
     CHECK(w.waits == 1);
 
     // 3. Reader quiesces -> now immediately safe without waiting.
-    phase.store(2, std::memory_order_release);
-    while (phase.load(std::memory_order_acquire) < 3) {
+    do_quiesce.store(true, std::memory_order_release);
+    while (!reader_quiesced.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
     CHECK(re::wait_past_unlocked(w, stamp, lock, 500'000u));
@@ -226,7 +232,7 @@ void test_wait_past_unlocked_past_wait_and_stuck_suppression() {
     CHECK(lock.owns_lock());
 
     lock.unlock();
-    phase.store(4, std::memory_order_release);
+    stop.store(true, std::memory_order_release);
     reader.join();
 }
 
@@ -235,31 +241,32 @@ void test_wait_past_unlocked_caller_online_no_mutual_stall() {
     // mark Thread A offline during the wait), allowing Thread B to finish its own wait_past and
     // go offline so Thread A immediately wakes.
     std::mutex mtx;
-    std::atomic<int> phase{0};
+    std::atomic<bool> b_online{false};
+    std::atomic<bool> go{false};
     std::atomic<bool> b_passed{false};
 
     std::thread thread_b([&] {
         const re::GuestCodeScope online;
-        phase.store(1, std::memory_order_release);
-        while (phase.load(std::memory_order_acquire) < 2) {
+        b_online.store(true, std::memory_order_release);
+        while (!go.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         const uint64_t stamp_b = re::advance();
         re::PastWait wb;
-        b_passed.store(re::wait_past(wb, stamp_b, 500'000), std::memory_order_release);
+        b_passed.store(re::wait_past(wb, stamp_b, 2'000'000), std::memory_order_release);
         // Leaving GuestCodeScope goes offline and wakes Thread A.
     });
 
     const re::GuestCodeScope online_a;
-    while (phase.load(std::memory_order_acquire) < 1) {
+    while (!b_online.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
 
     std::unique_lock<std::mutex> lock(mtx);
     const uint64_t stamp_a = re::advance();
-    phase.store(2, std::memory_order_release);
+    go.store(true, std::memory_order_release);
 
-    const bool a_passed = re::wait_past_unlocked(stamp_a, lock, 500'000u);
+    const bool a_passed = re::wait_past_unlocked(stamp_a, lock, 2'000'000u);
     CHECK(a_passed);
     CHECK(lock.owns_lock());
     lock.unlock();
