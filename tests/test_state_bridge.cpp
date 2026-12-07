@@ -1930,7 +1930,7 @@ void test_binding_array_layouts() {
         CHECK(bg->payload.size() == sizeof(g) + 3 * sizeof(GpuBindGroupEntry2));
         for (uint32_t k = 0; k < 3 && bg->payload.size() == sizeof(g) + 3 * sizeof(GpuBindGroupEntry2); ++k) {
             const auto el = pod<GpuBindGroupEntry2>(*bg, sizeof(g) + k * sizeof(GpuBindGroupEntry2));
-            CHECK(el.binding == 0 && el.array_index == k && el.reserved == 0);
+            CHECK(el.binding == 0 && el.array_index == k && el.swizzle == 0);  // default SRV mapping = identity
             CHECK(el.resource_type == static_cast<uint32_t>(GpuBindResourceType::TextureView));
             // Heap descriptors window_base + k.
             CHECK(el.resource_id == kFirstTexture + 2 + k);
