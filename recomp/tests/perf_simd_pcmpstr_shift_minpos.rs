@@ -353,8 +353,11 @@ fn asm_fn_section<'a>(asm: &'a str, sym: &str) -> &'a str {
 
 #[test]
 fn wasm64_opt_llc_assembly_pcmpstr_shift64_minpos() {
-    let f_pcmp = asm_fn(CODE_BASE, |a| {
+    let f_pcmp_b = asm_fn(CODE_BASE, |a| {
         a.pcmpistri(xmm0, xmm1, 0x0C)?;
+        a.ret()
+    });
+    let f_pcmp_w = asm_fn(CODE_BASE + 0x80, |a| {
         a.pcmpistri(xmm0, xmm1, 0x0D)?;
         a.ret()
     });
@@ -371,7 +374,7 @@ fn wasm64_opt_llc_assembly_pcmpstr_shift64_minpos() {
         a.ret()
     });
 
-    let lifted = lift_module([&f_pcmp, &f_shl64, &f_shr64, &f_minpos]).expect("lifts");
+    let lifted = lift_module([&f_pcmp_b, &f_pcmp_w, &f_shl64, &f_shr64, &f_minpos]).expect("lifts");
     let Some(asm) = compile_to_wasm64_asm(&lifted.ir) else {
         eprintln!("skipping wasm64_opt_llc_assembly_pcmpstr_shift64_minpos: no wasm64 LLVM tool");
         return;
