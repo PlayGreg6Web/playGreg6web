@@ -79,6 +79,10 @@
     'PlayGta6PipelineWgslCompat',
     './pipeline_wgsl_compat.js'
   );
+  const dualSourceBlendCompat = resolveSiblingModule(
+    'PlayGta6DualSourceBlendCompat',
+    './dual_source_blend_compat.js'
+  );
   const deferredStageWaiter = resolveSiblingModule(
     'PlayGta6PipelineDeferredStageWaiter',
     './pipeline_deferred_stage_waiter.js'
@@ -2487,6 +2491,23 @@
         if (mrtCompat.patched && mrtCompat.fragmentModule) {
           fragmentModule = mrtCompat.fragmentModule;
           interstagePatched = true;
+        }
+        // src1 blend factors: MRT1 export -> @blend_src(1), else downgrade src1 -> src (#3253).
+        if (dualSourceBlendCompat && wgslCompat && dualSourceBlendCompat.targetsUseDualSource(targets)) {
+          const dsbCode = mrtCompat.effectiveFsCode || effectiveFsCode;
+          const fsKey = fs.resolvedHash || fs.requestedHash || fs.hashHex || `fs:${fsId}`;
+          const dsb = dualSourceBlendCompat.resolveDualSourceBlendStage(
+            handler,
+            mrtCompat.patched ? `${fsKey}:mrt:${dsbCode.length}` : fsKey,
+            fragmentModule,
+            dsbCode,
+            resolvedFsEntryPoint,
+            targets,
+            wgslCompat.parseFragmentOutputs
+          );
+          fragmentModule = dsb.fragmentModule;
+          targets = dsb.targets;
+          if (dsb.patched) interstagePatched = true;
         }
       }
     } else if (key.colorTargetCount > 0) {
