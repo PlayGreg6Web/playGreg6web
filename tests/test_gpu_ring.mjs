@@ -609,7 +609,7 @@ test('W187 drainBatch decodes packets, enforces maxPackets/default 256 cap, and 
     assert.equal(r1.wrapped, false);
     assert.ok(r1.remainingBytes > 0);
     assert.equal(readPosStores, 1, 'drainBatch must advance read_pos with a single Atomics.store');
-    assert.equal(readPosNotifies, 1, 'drainBatch must issue a single Atomics.notify per batch');
+    assert.equal(readPosNotifies, 0, 'drainBatch skips Atomics.notify(READ_POS) when uncontended and below backpressure watermark');
 
     for (let i = 0; i < 4; i++) {
       assert.equal(batch1[i].opcode, expected[i].opcode);
@@ -632,7 +632,7 @@ test('W187 drainBatch decodes packets, enforces maxPackets/default 256 cap, and 
       expected.slice(4).map((e) => e.opcode)
     );
     assert.equal(readPosStores, 3);
-    assert.equal(readPosNotifies, 3);
+    assert.equal(readPosNotifies, 0);
   } finally {
     Atomics.store = origStore;
     Atomics.notify = origNotify;
@@ -1201,7 +1201,8 @@ test('W198 drainBatch(maxPackets, callback) performs zero-extra-atomics batching
     assert.equal(writePosLoads, 3);
     assert.equal(readPosLoads, 3);
     assert.equal(readPosStores, 3);
-    assert.equal(readPosNotifies, 3);
+    // Batches 1 (112/128B) and 2 (64/128B) were >=50% full so they notified; batch 3 (32/128B) skipped notify.
+    assert.equal(readPosNotifies, 2);
   } finally {
     Atomics.load = origLoad;
     Atomics.store = origStore;
@@ -1716,7 +1717,7 @@ test('W284 drainBatchZeroAlloc drains non-wrapping spans as zero-copy SAB subarr
     assert.equal(writeLoads, 1);
     assert.equal(readLoads, 1);
     assert.equal(readStores, 1);
-    assert.equal(readNotifies, 1);
+    assert.equal(readNotifies, 0, 'uncontended low-occupancy drainBatchZeroAlloc skips Atomics.notify(READ_POS)');
 
     // Drain up to maxBytes: 50 -> fits 3 complete 16B packets (48B), leaves 2 packets + 4B tail.
     const r2 = consumer.drainBatchZeroAlloc(
@@ -1743,7 +1744,7 @@ test('W284 drainBatchZeroAlloc drains non-wrapping spans as zero-copy SAB subarr
     assert.equal(writeLoads, 2);
     assert.equal(readLoads, 2);
     assert.equal(readStores, 2);
-    assert.equal(readNotifies, 2);
+    assert.equal(readNotifies, 0);
   } finally {
     Atomics.load = origLoad;
     Atomics.store = origStore;

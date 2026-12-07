@@ -14,6 +14,7 @@
   -FromReport <path[]>: one or more browser diagnostic reports (`playgta6-diagnostic-report*.json`), `boot-report.json`, `boot.log`, or run dirs forwarded to tools/build_shader_pack.ps1 -FromReport for fast delta shader repacks.
   -ForceRebuild: bypass automatic `--reuse-side-modules` incremental runtime relink and forward `--rebuild` to run_browser_boot.py.
   -SkipShaderRepack / -AllowStale: bypass automatic shader repacking (and pass --allow-stale to run_browser_boot.py -> serve_local.py; the browser HUD displays an amber STALE BUILD badge).
+  -BcpackTables <file>: user-supplied BCPack .pg6bcpak table file (priority: -BcpackTables > $env:PLAYGTA6_BCPACK_TABLES > .env > local-data/bcpack.pg6bcpak; validated via tools/bcpack_browser_config.py; see docs/BCPACK.md).
   -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues). Every start warns when behind origin/main.
   See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
 #>
@@ -26,6 +27,7 @@ param(
     [ValidateSet("none", "start-screen", "menu-flow", "calibration-skip", "intro-watch", "legal-notices", "chrome-menu-flow", "chrome-menu-flow-2", "chrome-menu-flow-4", "chrome-menu-flow-5", "chrome-full-boot", "menu-to-ingame", "chrome-to-ingame")]
     [string]$InputScript = "calibration-skip",
     [string]$ShaderPack = $env:PLAYGTA6_SHADER_PACK,
+    [string]$BcpackTables = "",
     [string]$PipelineDump = $env:PLAYGTA6_PIPELINE_DUMP,
     [string[]]$FromReport = @(),
     [string]$Name = "",
@@ -203,6 +205,23 @@ if ($effectiveLowRam -and -not $ShaderPack -and $env:PLAYGTA6_NATIVE_SHADER_PACK
     } catch { }
 }
 if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
+$resolvedBcpackTables = ""
+$bcpackHelper = Join-Path $PSScriptRoot "bcpack_browser_config.py"
+if (Test-Path -LiteralPath $bcpackHelper -PathType Leaf) {
+    $bcArgs = @($bcpackHelper, "--repo", $repo, "--print-path")
+    if ($BcpackTables) { $bcArgs += @("--bcpack-tables", $BcpackTables) }
+    $bcOut = (& python @bcArgs) | Select-Object -Last 1
+    if ($LASTEXITCODE -ne 0) {
+        throw "Invalid -BcpackTables file (see error above and docs/BCPACK.md)."
+    }
+    $global:LASTEXITCODE = 0
+    if ($bcOut -and $bcOut.Trim()) { $resolvedBcpackTables = $bcOut.Trim() }
+} elseif ($BcpackTables) {
+    if (-not (Test-Path -LiteralPath $BcpackTables -PathType Leaf)) {
+        throw "BCPack tables file not found: $(Split-Path -Leaf $BcpackTables)"
+    }
+    $resolvedBcpackTables = (Resolve-Path -LiteralPath $BcpackTables -ErrorAction Stop).Path
+}
 if (-not $ShaderPack) {
     $defaultPack = Find-DefaultShaderPack $repo
     if ($defaultPack) { $ShaderPack = $defaultPack }
@@ -382,6 +401,7 @@ $argv = @("tools/run_browser_boot.py", "--preset", "long", "--name", $Name, "--h
           "--duration-s", $DurationS, "--report-to-log")
 if ($Chrome) { $argv += @("--chrome", $Chrome) }
 if ($ShaderPack) { $argv += @("--shader-pack", $ShaderPack) }
+if ($resolvedBcpackTables) { $argv += @("--bcpack-tables", $resolvedBcpackTables) }
 if ($InputScript -and $InputScript -ne "none") { $argv += @("--input-script", $InputScript) }
 if ($useFullPackStageDir) {
     $stageDir = if ($Prebuilt) { Join-Path $PrebuiltDir "build\staged-shaders-stream" } else { Join-Path $repo "work\staged-shaders-stream" }

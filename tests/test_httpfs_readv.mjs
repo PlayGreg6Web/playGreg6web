@@ -104,11 +104,11 @@ test('HttpfsMailboxSyncPoolClient.readv keeps several range requests in flight a
     assert.deepEqual(items[2].dst, fileA.subarray(30000, 33000));
     assert.deepEqual(items[3].dst.subarray(0, 1000), fileB.subarray(8000, 9000));
 
-    // 7 chunks over 8 lanes: one wave of ~20 ms instead of seven sequential ones.
+    // 7 chunks over 8 lanes: capped to half the pool (4 lanes) so competing threads keep free lanes.
     const statsP = nextMessage();
     worker.postMessage('stats');
     const { peak } = await statsP;
-    assert.ok(peak >= 6, `expected >= 6 concurrent fetches, saw ${peak}`);
+    assert.ok(peak >= 4, `expected >= 4 concurrent fetches, saw ${peak}`);
     assert.ok(elapsed < 7 * 20, `readv took ${elapsed} ms, not concurrent`);
 
     // A single small item takes the plain read() path and gives the same answer.

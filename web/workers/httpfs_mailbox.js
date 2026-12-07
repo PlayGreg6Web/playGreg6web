@@ -75,7 +75,7 @@ const HTTPFS_DEFAULT_MAX_CONCURRENT_PREFETCHES = 4;      // Cap in-flight backgr
 const HTTPFS_DEFAULT_RETRY_BACKOFF_MS = 20;              // Base backoff for opt-in transient retries
 const HTTPFS_MAX_RETRY_BACKOFF_MS = 1000;                // Cap for opt-in transient retry backoff
 const HTTPFS_CLIENT_SYNC_SPIN_ITERS = 64;                // Brief user-space spin before Atomics.wait
-const HTTPFS_CLIENT_POOL_WAIT_SLICE_MS = 2;              // Bounded wait slice when all N lanes are busy so sibling releases are noticed fast
+const HTTPFS_CLIENT_POOL_WAIT_SLICE_MS = 1;              // Tight bounded wait slice when all N lanes are busy so sibling releases are noticed fast
 const HTTPFS_HOST_SYNC_SPIN_SINGLE_ITERS = 64;           // Brief host spin after sync hit (1 lane)
 const HTTPFS_HOST_SYNC_SPIN_POOL_ITERS = 16;             // Brief host spin after sync hit (pool)
 const HTTPFS_MAX_TRACKED_URLS = 1024;                    // Bounded metadata maps per worker
@@ -5417,8 +5417,8 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
       return n;
     }
     const held = [first];
-    // Leave two lanes for the title's own single reads (Chrome runs 6 connections per host anyway).
-    const want = Math.min(chunkTotal, Math.max(2, lanes.length - 2));
+    // Cap per-caller wave width to half the pool (min 2) so competing threads always retain free lanes.
+    const want = Math.min(chunkTotal, Math.max(2, Math.floor(lanes.length / 2)));
     while (held.length < want) {
       const laneIdx = this._tryAcquireAnyLaneImmediate();
       if (laneIdx < 0) {
@@ -5427,53 +5427,135 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
       this._recordAcquire(laneIdx);
       held.push(laneIdx);
     }
-    const laneStatus = new Int32Array(held.length).fill(HttpfsStatus.Claimed);
+    const laneStatus = new Int32Array(want).fill(HttpfsStatus.Claimed);
+    const laneChunk = new Int32Array(want).fill(-1);
     const chunkErr = new Float64Array(chunkTotal);
+    const waitSliceMs = Math.max(1, Math.min(this._waitSliceMs || HTTPFS_CLIENT_POOL_WAIT_SLICE_MS, HTTPFS_CLIENT_POOL_WAIT_SLICE_MS));
+    const deadline = defaultNowMs() + this._timeoutMs;
+    const dispatchSlot = (w, c) => {
+      const it = items[chunkItem[c]];
+      const lane = lanes[held[w]];
+      const chunk = Math.min(cap, it.len - chunkPos[c]);
+      lane._writeReadRequest(it.handle | 0, it.offset + chunkPos[c], chunk);
+      if (!lane._publishRequestReady()) {
+        laneStatus[w] = HttpfsStatus.Shutdown;
+        laneChunk[w] = -1;
+        chunkErr[c] = -1;
+        return false;
+      }
+      laneStatus[w] = HttpfsStatus.RequestReady;
+      laneChunk[w] = c;
+      return true;
+    };
     try {
-      for (let next = 0; next < chunkTotal; ) {
-        const wave = Math.min(held.length, chunkTotal - next);
-        for (let w = 0; w < wave; w += 1) {
-          const c = next + w;
-          const it = items[chunkItem[c]];
-          const lane = lanes[held[w]];
-          const chunk = Math.min(cap, it.len - chunkPos[c]);
-          lane._writeReadRequest(it.handle | 0, it.offset + chunkPos[c], chunk);
-          if (!lane._publishRequestReady()) {
-            laneStatus[w] = HttpfsStatus.Shutdown;
-            chunkErr[c] = -1;
+      let next = 0;
+      let inFlight = 0;
+      for (let w = 0; w < held.length && next < chunkTotal; w += 1) {
+        if (dispatchSlot(w, next)) {
+          inFlight += 1;
+        }
+        next += 1;
+      }
+      let waitCursor = 0;
+      const spinRounds = Math.max(1, (HTTPFS_CLIENT_SYNC_SPIN_ITERS / Math.max(1, held.length)) | 0);
+      while (inFlight > 0) {
+        let progressed = false;
+        let firstActive = -1;
+        let waitSlot = -1;
+        for (let spin = 0; spin < spinRounds && !progressed; spin += 1) {
+          firstActive = -1;
+          waitSlot = -1;
+          for (let w = 0; w < held.length; w += 1) {
+            const c = laneChunk[w];
+            if (c < 0) {
+              continue;
+            }
+            const lane = lanes[held[w]];
+            const st = Atomics.load(lane._statusView, 0);
+            if (st === HttpfsStatus.RequestReady) {
+              if (firstActive < 0) firstActive = w;
+              if (waitSlot < 0 && w >= waitCursor) waitSlot = w;
+              continue;
+            }
+            progressed = true;
+            const result = readInt64ResultNum(lane._headerView, HttpfsOffsets.RESULT);
+            lane._lastStatus = st;
+            lane._lastResultNum = result;
+            laneStatus[w] = st;
+            laneChunk[w] = -1;
+            inFlight -= 1;
+            const it = items[chunkItem[c]];
+            const chunk = Math.min(cap, it.len - chunkPos[c]);
+            if (
+              st !== HttpfsStatus.ResponseReady ||
+              !Number.isSafeInteger(result) ||
+              result < 0 ||
+              result > chunk
+            ) {
+              chunkErr[c] = Number.isFinite(result) && result < 0 ? result : -1;
+            } else {
+              if (result > 0) {
+                lane._copyPayloadToDst(result, it.dst, chunkPos[c]);
+              }
+              chunkGot[c] = result;
+            }
+            if (next < chunkTotal && st !== HttpfsStatus.Shutdown) {
+              if (dispatchSlot(w, next)) {
+                inFlight += 1;
+              }
+              next += 1;
+            } else if (next >= chunkTotal && st !== HttpfsStatus.Shutdown) {
+              lane._resetToIdle(st);
+              held[w] = -1;
+            }
           }
         }
-        for (let w = 0; w < wave; w += 1) {
-          const c = next + w;
-          if (laneStatus[w] === HttpfsStatus.Shutdown) {
-            continue;
+        // Opportunistically grow up to `want` if sibling threads released lanes mid-readv.
+        while (held.length < want && next < chunkTotal) {
+          const extra = this._tryAcquireAnyLaneImmediate();
+          if (extra < 0) break;
+          this._recordAcquire(extra);
+          const w = held.length;
+          held.push(extra);
+          laneStatus[w] = HttpfsStatus.Claimed;
+          if (dispatchSlot(w, next)) {
+            inFlight += 1;
           }
-          const it = items[chunkItem[c]];
-          const lane = lanes[held[w]];
-          const chunk = Math.min(cap, it.len - chunkPos[c]);
-          lane._awaitRoundtripSync();
-          const status = lane._lastStatus;
-          const result = lane._lastResultNum;
-          laneStatus[w] = status;
-          if (
-            status !== HttpfsStatus.ResponseReady ||
-            !Number.isSafeInteger(result) ||
-            result < 0 ||
-            result > chunk
-          ) {
-            chunkErr[c] = Number.isFinite(result) && result < 0 ? result : -1;
-            continue;
-          }
-          if (result > 0) {
-            lane._copyPayloadToDst(result, it.dst, chunkPos[c]);
-          }
-          chunkGot[c] = result;
+          next += 1;
+          progressed = true;
         }
-        next += wave;
+        if (progressed || inFlight === 0) {
+          continue;
+        }
+        const remaining = deadline - defaultNowMs();
+        if (remaining <= 0) {
+          for (let w = 0; w < held.length; w += 1) {
+            if (laneChunk[w] >= 0) {
+              chunkErr[laneChunk[w]] = -110;
+              laneChunk[w] = -1;
+            }
+          }
+          break;
+        }
+        const targetW = waitSlot >= 0 ? waitSlot : firstActive;
+        if (targetW < 0) {
+          break;
+        }
+        waitCursor = (targetW + 1) % held.length;
+        const slice =
+          inFlight > 1 || (held.length < want && next < chunkTotal)
+            ? Math.min(waitSliceMs, remaining)
+            : remaining;
+        Atomics.wait(lanes[held[targetW]]._statusView, 0, HttpfsStatus.RequestReady, slice);
+      }
+      for (; next < chunkTotal; next += 1) {
+        chunkErr[next] = -1;
       }
     } finally {
       for (let w = 0; w < held.length; w += 1) {
-        lanes[held[w]]._resetToIdle(laneStatus[w]);
+        if (held[w] >= 0) {
+          lanes[held[w]]._resetToIdle(laneStatus[w]);
+        }
       }
     }
 

@@ -281,8 +281,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Strip debug/name sections at link time (-Wl,--strip-all -sASSERTIONS=0) "
-            "to reduce runtime.wasm size."
+            "to reduce runtime.wasm size (also emits runtime.js.symbols sidecar unless "
+            "--no-emit-symbol-map is passed)."
         ),
+    )
+    symbol_map_group = parser.add_mutually_exclusive_group()
+    symbol_map_group.add_argument(
+        "--emit-symbol-map",
+        action="store_true",
+        default=None,
+        dest="emit_symbol_map",
+        help=(
+            "Pass --emit-symbol-map when linking runtime.js to emit a zero-overhead "
+            "runtime.js.symbols sidecar (default: enabled automatically with --strip)."
+        ),
+    )
+    symbol_map_group.add_argument(
+        "--no-emit-symbol-map",
+        action="store_false",
+        dest="emit_symbol_map",
+        help="Disable automatic --emit-symbol-map on --strip links.",
     )
     parser.add_argument(
         "--no-link-opt",
@@ -616,6 +634,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             link_jobs=max(1, args.link_jobs),
             link_cache=not args.no_link_cache,
             reuse_side_modules=args.reuse_side_modules,
+            emit_symbol_map=args.emit_symbol_map,
         )
     except BuildGuestWasmError as exc:
         err = sanitize_text(str(exc)) if (args.as_json or args.sanitize) else str(exc)

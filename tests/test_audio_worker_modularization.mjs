@@ -484,13 +484,18 @@ test('audio_dsp_kernels.js soft-clip limiter, ITU-R BS.775 downmix, resampler, a
   assert.ok(Math.abs(st[1] - Math.fround(0.1 + 0.4 * ITU_BS775_CENTER_GAIN - 0.2 * ITU_BS775_SURROUND_GAIN)) < 1e-6);
   assert.strictEqual(ITU_BS775_LFE_GAIN, 0.0);
 
-  // Linear resampler 44.1 kHz -> 48 kHz preserves DC constant and phase continuity.
+  // 4-tap Catmull-Rom resampler 44.1 kHz -> 48 kHz preserves DC constant and carries boundary frames cleanly.
   const dc441 = new Float32Array(441 * 2).fill(0.375);
   const state = { phase: 0.0 };
   const rs48 = resampleLinear(dc441, 2, 44100, 48000, { state });
-  assert.equal(rs48.length, 480 * 2);
+  assert.equal(rs48.length, 479 * 2);
   for (let i = 0; i < rs48.length; i++) {
     assert.ok(Math.abs(rs48[i] - 0.375) < 1e-6);
+  }
+  const rs48Next = resampleLinear(dc441, 2, 44100, 48000, { state });
+  assert.equal(rs48Next.length, 480 * 2);
+  for (let i = 0; i < rs48Next.length; i++) {
+    assert.ok(Math.abs(rs48Next[i] - 0.375) < 1e-6);
   }
 
   // Planar <-> interleaved roundtrip + extractPlanarPcmPayload + clonePcmForTransfer + PcmScratchPool.
@@ -527,7 +532,7 @@ test('audio_dsp_kernels.js soft-clip limiter, ITU-R BS.775 downmix, resampler, a
   assert.equal(DEFAULT_DECLICK_FRAMES, 32);
   assert.equal(MAX_DECLICK_FRAMES, 4096);
   assert.equal(DEFAULT_FADE_CURVE, 'linear');
-  assert.equal(DEFAULT_SOFT_CLIP_KNEE, 0.95);
+  assert.equal(DEFAULT_SOFT_CLIP_KNEE, 1.0);
   assert.equal(MAX_RESAMPLE_RATIO, 16);
   assert.equal(DEFAULT_MAX_RESAMPLE_FRAMES, 524288);
   assert.deepEqual(Array.from(SUPPORTED_DOWNMIX_CHANNELS), [1, 2, 4, 6, 8]);

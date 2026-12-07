@@ -32,6 +32,7 @@ namespace playgta6::os::host_sleep {
 namespace {
 
 std::atomic<Mode> g_mode{Mode::OneMs};
+EmscriptenSleepCalibrator g_emscripten_calibrator;
 
 constexpr int kBuckets = 8;  // overshoot < 0.5, 1, 2, 4, 8, 16, 32 ms, >= 32 ms
 constexpr double kBucketMs[kBuckets - 1] = {0.5, 1, 2, 4, 8, 16, 32};
@@ -218,6 +219,10 @@ std::string power_state_json() {
     return buf;
 }
 
+EmscriptenSleepCalibrator& emscripten_sleep_calibrator() noexcept {
+    return g_emscripten_calibrator;
+}
+
 void set_mode(Mode m) { g_mode.store(m); }
 Mode mode() { return g_mode.load(); }
 
@@ -383,6 +388,30 @@ void sleep_until(std::chrono::steady_clock::time_point deadline) {
                 break;  // fall back to the standard sleep
             }
         }
+    }
+#elif defined(__EMSCRIPTEN__)
+    if (mode() == Mode::OneMs) {
+        const auto steady_us = []() noexcept -> int64_t {
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+        const int64_t deadline_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(deadline.time_since_epoch()).count();
+        run_calibrated_sleep_until(
+            deadline_us, g_emscripten_calibrator, steady_us,
+            [](int64_t dur_us) {
+                if (dur_us > 0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(dur_us));
+                }
+            },
+            []() noexcept {
+                // Brief fence batch between clock reads to limit Wasm->JS performance.now() traffic.
+                for (uint32_t i = 0; i < 64u; ++i) {
+                    std::atomic_signal_fence(std::memory_order_seq_cst);
+                }
+            });
+        return;
     }
 #endif
     std::this_thread::sleep_until(deadline);

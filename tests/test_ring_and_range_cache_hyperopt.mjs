@@ -302,7 +302,13 @@ test('GpuRingBuffer 25,000-packet stress: writePacket + drainInto zero-copy, wra
   const prodStats = producer.getStats();
   assert.equal(consStats.packetsDrained, TOTAL_PACKETS);
   assert.equal(readPosStores, consStats.batchesDrained, 'exactly 1 Atomics.store(READ_POS) per batch');
-  assert.equal(readPosNotifies, consStats.batchesDrained, 'exactly 1 Atomics.notify(READ_POS) per batch');
+  // Every full-ring backpressure batch (>=50% capacity) notifies READ_POS once; the final
+  // uncontended tail batch (1572B < 2048B, 0 SPACE_WAITERS) skips the redundant futex wake.
+  assert.equal(
+    readPosNotifies,
+    consStats.batchesDrained - 1,
+    '1 Atomics.notify(READ_POS) per backpressured batch, skipping uncontended tail'
+  );
   assert.equal(consStats.zeroAllocDrains, consStats.batchesDrained);
   assert.ok(prodStats.backpressureWaits > 0, 'bounded 4 KiB stress must exercise backpressure');
   assert.equal(consumer._wrapScratch.buffer, initialScratchBuffer);
