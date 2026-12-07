@@ -586,6 +586,7 @@ test('wgpu_device_recovery: O(1) forgetReplayResource, touchReplayBindGroup tail
   const mock = createMockWebGpu();
   const lowRamProc = new WgpuCommandProcessor(mock.device, mock.ctx, {
     memoryProfile: 'low-ram',
+    replayLazyBindGroups: false, // eager replay-log internals under test
   });
   assert.equal(lowRamProc._replayLogMaxBindGroups, LOW_RAM_REPLAY_LOG_MAX_BIND_GROUPS);
   assert.equal(lowRamProc._replayLogMaxBytes, LOW_RAM_REPLAY_LOG_MAX_BYTES);

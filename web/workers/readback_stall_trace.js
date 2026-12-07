@@ -116,6 +116,8 @@
       this.gapMs = new Float64Array(4);
       this.gapCount = new Uint32Array(4);
       this.busyMs = 0;
+      this._bgIssuedBase = 0;
+      this._bgSkippedBase = 0;
       this.drains = 0;
       this.drainBytes = 0;
       this.ringUsedMax = 0;
@@ -257,6 +259,17 @@
       if (processor && processor._drainSlicer) out.drainSlice = processor._drainSlicer.summary();
       // Cumulative direct ring wake-ups (ring_drain_waker.js).
       if (processor && processor._ringDrainWaker) out.ringWaker = { ...processor._ringDrainWaker.stats };
+      // Pass setBindGroup calls issued / skipped by pass_bind_group_dedup.js in this window.
+      const bgDedup = typeof globalThis !== 'undefined' ? globalThis.PlayGta6PassBindGroupDedup : null;
+      if (bgDedup && bgDedup.stats) {
+        out.setBindGroup = {
+          issued: bgDedup.stats.issued - this._bgIssuedBase,
+          skipped: bgDedup.stats.skipped - this._bgSkippedBase,
+        };
+        this._bgIssuedBase = bgDedup.stats.issued;
+        this._bgSkippedBase = bgDedup.stats.skipped;
+      }
+      if (processor && processor._replayBgPending) out.replayBgStaged = processor._replayBgPending.size;
       this.decodeToSubmit.reset();
       this.submitToDeliver.reset();
       this.gapMs.fill(0);
