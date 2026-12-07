@@ -1030,9 +1030,31 @@
   }
 
   // Traces the static call graph starting from `roots` (entry point + transitively called helper
-  // functions), collecting every unshadowed, non-field identifier referenced inside reachable bodies.
-  function collectReachableWgslIdents(cleaned, fnMap, roots) {
-    const reachableIdents = new Set();
+  // functions) and returns which of `names` (the module's @group/@binding var names and function
+  // names) are referenced, unshadowed and not as a field, inside reachable bodies.
+  // #2419: tokens are matched by a running hash + in-place compare instead of a substring per token
+  // (that slice + Set traffic was most of the worker's parse time on multi-MB modules). Shadowing
+  // only matters for tracked names, so only those are recorded as locals.
+  function collectReachableWgslNames(cleaned, fnMap, roots, names) {
+    const buckets = new Map();
+    for (const name of names) {
+      if (typeof name !== 'string' || name.length === 0 || WGSL_NON_REF_KEYWORDS.has(name)) continue;
+      let h = 0;
+      for (let i = 0; i < name.length; i += 1) h = (Math.imul(h, 31) + name.charCodeAt(i)) | 0;
+      const bucket = buckets.get(h);
+      if (bucket === undefined) buckets.set(h, [name]);
+      else if (bucket.indexOf(name) === -1) bucket.push(name);
+    }
+    const lookup = (h, tokStart, tokLen) => {
+      const bucket = buckets.get(h);
+      if (bucket === undefined) return null;
+      for (let b = 0; b < bucket.length; b += 1) {
+        const name = bucket[b];
+        if (name.length === tokLen && cleaned.startsWith(name, tokStart)) return name;
+      }
+      return null;
+    };
+    const reachable = new Set();
     const visitedFns = new Set();
     const queue = [];
     for (let r = 0; r < roots.length; r += 1) {
@@ -1042,8 +1064,8 @@
         queue.push(fn);
       }
     }
-    while (queue.length > 0) {
-      const fn = queue.shift();
+    for (let qi = 0; qi < queue.length; qi += 1) {
+      const fn = queue[qi];
       const start = fn.bodyStart;
       const end = fn.bodyEnd;
       const scopes = [fn.paramNames || null, null];
@@ -1079,13 +1101,24 @@
         if (isWgslIdentStartCode(c)) {
           const prevChar = i > start ? cleaned.charCodeAt(i - 1) : 0;
           const tokStart = i;
+          let h = c;
           i += 1;
-          while (i < end && isWgslIdentCharCode(cleaned.charCodeAt(i))) i += 1;
+          while (i < end) {
+            const cc = cleaned.charCodeAt(i);
+            if (!isWgslIdentCharCode(cc)) break;
+            h = (Math.imul(h, 31) + cc) | 0;
+            i += 1;
+          }
           if (prevChar === 46 /* '.' */) continue;
-          const tok = cleaned.slice(tokStart, i);
-          if (tok === 'let' || tok === 'const' || tok === 'var') {
+          const tokLen = i - tokStart;
+          const isDeclKw =
+            (tokLen === 3 &&
+              ((c === 108 /* l */ && cleaned.charCodeAt(tokStart + 1) === 101 && cleaned.charCodeAt(tokStart + 2) === 116) ||
+                (c === 118 /* v */ && cleaned.charCodeAt(tokStart + 1) === 97 && cleaned.charCodeAt(tokStart + 2) === 114))) ||
+            (tokLen === 5 && c === 99 /* c */ && cleaned.startsWith('const', tokStart));
+          if (isDeclKw) {
             let q = skipWgslWs(cleaned, i, end);
-            if (tok === 'var' && q < end && cleaned.charCodeAt(q) === 60 /* '<' */) {
+            if (c === 118 /* var */ && q < end && cleaned.charCodeAt(q) === 60 /* '<' */) {
               const closeA = cleaned.indexOf('>', q + 1);
               if (closeA !== -1 && closeA < end) {
                 q = skipWgslWs(cleaned, closeA + 1, end);
@@ -1093,21 +1126,28 @@
             }
             if (q < end && isWgslIdentStartCode(cleaned.charCodeAt(q))) {
               const localStart = q;
+              let lh = cleaned.charCodeAt(q);
               q += 1;
-              while (q < end && isWgslIdentCharCode(cleaned.charCodeAt(q))) q += 1;
-              pendingLocalName = cleaned.slice(localStart, q);
+              while (q < end) {
+                const cc = cleaned.charCodeAt(q);
+                if (!isWgslIdentCharCode(cc)) break;
+                lh = (Math.imul(lh, 31) + cc) | 0;
+                q += 1;
+              }
+              pendingLocalName = lookup(lh, localStart, q - localStart);
               i = q;
             }
             continue;
           }
-          if (WGSL_NON_REF_KEYWORDS.has(tok)) continue;
-          if (isIdentShadowedInScopes(scopes, tok)) continue;
-          reachableIdents.add(tok);
-          const targetFn = fnMap.get(tok);
-          if (targetFn && !visitedFns.has(tok)) {
+          const name = lookup(h, tokStart, tokLen);
+          if (name === null) continue;
+          if (isIdentShadowedInScopes(scopes, name)) continue;
+          reachable.add(name);
+          const targetFn = fnMap.get(name);
+          if (targetFn && !visitedFns.has(name)) {
             const afterWs = skipWgslWs(cleaned, i, end);
             if (afterWs < end && cleaned.charCodeAt(afterWs) === 40 /* '(' */) {
-              visitedFns.add(tok);
+              visitedFns.add(name);
               queue.push(targetFn);
             }
           }
@@ -1116,7 +1156,7 @@
         i += 1;
       }
     }
-    return reachableIdents;
+    return reachable;
   }
 
   // Parses statically reachable `@group(G) @binding(B)` declarations from the active entry point
@@ -1175,7 +1215,9 @@
           for (let i = 0; i < info.fnList.length; i += 1) roots.push(info.fnList[i]);
         }
       }
-      reachableIdents = collectReachableWgslIdents(info.cleaned, info.fnMap, roots);
+      const trackedNames = new Set(info.fnMap.keys());
+      for (let i = 0; i < info.varDecls.length; i += 1) trackedNames.add(info.varDecls[i].varName);
+      reachableIdents = collectReachableWgslNames(info.cleaned, info.fnMap, roots, trackedNames);
     }
 
     const byGroupMap = new Map();
@@ -1438,6 +1480,7 @@
     mergeReachableBindingLists,
     parseWgslGroupBufferMinBindingSizes,
     fillGroupRemapMinBindingSizes,
+    _internals: Object.freeze({ scanWgslModuleInfo, collectReachableWgslNames }), // test-only
   });
 
   if (typeof globalThis !== 'undefined') {
