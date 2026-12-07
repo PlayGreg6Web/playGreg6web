@@ -1862,6 +1862,8 @@ class AsyncPipelineCache {
       || null;
     const bypassQuarantine = (opts && opts.bypassQuarantine === true)
       || (fb && fb.bypassQuarantine === true);
+    const noFailRetry = (opts && opts.failRetry === false)
+      || (fb && fb.failRetry === false);
     const onStart = (opts && typeof opts.onStart === 'function' ? opts.onStart : null)
       || (fb && typeof fb.onStart === 'function' ? fb.onStart : null);
     const onSettle = (opts && typeof opts.onSettle === 'function' ? opts.onSettle : null)
@@ -1884,6 +1886,7 @@ class AsyncPipelineCache {
       this._queuedDedupedCount += 1;
       if (existing.job) {
         if (isSwapchainTarget) existing.job.isSwapchainTarget = true;
+        if (!noFailRetry && existing.job.noFailRetry) existing.job.noFailRetry = false;
         if (isDrawnDemand) this._markQueuedJobDrawn(existing.job);
         if (!existing.job.started && isMegaShader && !existing.job.isMegaShader) {
           this._markQueuedJobMega(existing.job, estimatedWgslBytes);
@@ -1954,6 +1957,7 @@ class AsyncPipelineCache {
           entry.job = shared;
           shared.ids.add(id);
           if (isSwapchainTarget) shared.isSwapchainTarget = true;
+          if (!noFailRetry && shared.noFailRetry) shared.noFailRetry = false;
           if (isDrawnDemand) this._markQueuedJobDrawn(shared);
           if (shared.started) {
             this._inFlightDedupedCount += 1;
@@ -1997,6 +2001,7 @@ class AsyncPipelineCache {
       wgslBytes: estimatedWgslBytes,
       isMegaShader,
       isSwapchainTarget,
+      noFailRetry,
       seq: (this._nextSeq += 1),
       generation: this.generation,
       ownerId: id,

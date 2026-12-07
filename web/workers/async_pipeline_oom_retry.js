@@ -242,7 +242,7 @@
 
     function tryScheduleRetry(cache, job, reason) {
       if (!enabled || !cache || !job || typeof setTimeoutFn !== 'function') return false;
-      if (job._failRetried === true || FAIL_RETRY_SKIP_REASONS.has(reason)) return false;
+      if (job.noFailRetry === true || job._failRetried === true || FAIL_RETRY_SKIP_REASONS.has(reason)) return false;
       if (!job.descriptor || !job.ids || job.ids.size === 0) return false;
       job._failRetried = true;
       scheduled += 1;

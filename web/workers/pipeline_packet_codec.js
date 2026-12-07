@@ -3805,6 +3805,9 @@
     if (estimatedWgslBytes > 0) {
       compileOpts.wgslBytes = estimatedWgslBytes;
     }
+    if (proc && proc._pendingRangedPipelines && proc._pendingRangedPipelines.has(id)) {
+      compileOpts.failRetry = false;
+    }
     if (!isCompute) {
       const isSwapchainTarget = hasDeferredBuild
         ? Boolean(descriptor && descriptor._swapchainTarget === true)

@@ -139,3 +139,14 @@ test('reset() cancels a pending retry', async () => {
   cache.reset(manualDevice());
   assert.equal(t.timers.size, 0);
 });
+
+test('per-compile failRetry: false skips retrying temporary fallback PSOs', async () => {
+  const { cache, device, t } = makeCache();
+  const p = cache.compileRenderPipeline(9, { label: 'temp-fallback' }, { failRetry: false });
+  device.calls[0].reject(new Error('GPUValidationError: fallback incompatible'));
+  const res = await p;
+  assert.equal(res.status, 'failed');
+  assert.equal(t.timers.size, 0);
+  assert.equal(cache.getStats().failRetriesScheduled, 0);
+  await cache.whenIdle();
+});
