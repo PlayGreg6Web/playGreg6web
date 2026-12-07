@@ -125,6 +125,7 @@ add_library(playgta6_core STATIC
     gpu/stage_reflection.cpp
     gpu/gpu_va_watch.cpp
     gpu/drop_table.cpp
+    gpu/indirect_clamp_batch_kernel.cpp
     gpu/indirect_dispatch_split.cpp
     gpu/indirect_skip_table.cpp
     gpu/indirect_view_args.cpp
@@ -529,6 +530,10 @@ else()
     add_executable(test_indirect_clamp_zero_dim ../tests/test_indirect_clamp_zero_dim.cpp)
     target_link_libraries(test_indirect_clamp_zero_dim PRIVATE playgta6_core)
     add_test(NAME test_indirect_clamp_zero_dim COMMAND test_indirect_clamp_zero_dim)
+
+    add_executable(test_indirect_clamp_batched_kernel ../tests/test_indirect_clamp_batched_kernel.cpp)
+    target_link_libraries(test_indirect_clamp_batched_kernel PRIVATE playgta6_core)
+    add_test(NAME playgta6_indirect_clamp_batched_kernel_tests COMMAND test_indirect_clamp_batched_kernel)
 
     add_executable(test_gpu_va_watch ../tests/test_gpu_va_watch.cpp)
     target_link_libraries(test_gpu_va_watch PRIVATE playgta6_core)
