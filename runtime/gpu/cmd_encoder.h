@@ -37,12 +37,15 @@ public:
     CommandEncoder& operator=(CommandEncoder&& other) noexcept;
 
     void clear() noexcept {
+        merge_at_ = kNoMerge;
         if (capacity_ > kClearAutoTrimFloor) [[unlikely]] {
             clear_and_maybe_trim();
             return;
         }
         size_ = 0;
     }
+    // The next write_buffer_merging starts a packet of its own (ro_pack_reuse.h segment boundary).
+    void break_merge() noexcept { merge_at_ = kNoMerge; }
     void reserve(size_t byte_capacity) {
         if (byte_capacity > capacity_) {
             grow_for(byte_capacity);
@@ -74,6 +77,12 @@ public:
         const GpuWriteBufferPayload payload{id, dst_offset, actual_len, 0u};
         emit_pod_with_tail(GpuOpcode::WriteBuffer, payload, data, actual_len);
     }
+    // write_buffer, but when the last packet encoded is a write_buffer_merging WriteBuffer to the same
+    // buffer that ends at `dst_offset`, its data is appended to that packet instead (one packet up to
+    // kMaxMergedWriteBytes). Only for callers that need no packet boundary between the two writes.
+    static constexpr uint32_t kMaxMergedWriteBytes = 64u * 1024u;
+    void write_buffer_merging(uint32_t id, uint32_t dst_offset, const void* data, uint32_t data_len,
+                              const std::source_location& loc = std::source_location::current());
     void create_shader_module(uint32_t id, GpuShaderStage stage, std::string_view wgsl_code);
     void create_render_pipeline(
         uint32_t id,
@@ -299,9 +308,12 @@ private:
         const void* tail,
         uint32_t tail_bytes);
 
+    static constexpr size_t kNoMerge = ~size_t{0};
+
     uint8_t* data_ = nullptr;
     size_t size_ = 0;
     size_t capacity_ = 0;
+    size_t merge_at_ = kNoMerge;  // the last write_buffer_merging packet's header offset
     size_t clear_recent_peak_ = 0;
     uint8_t clear_low_streak_ = 0;
 };

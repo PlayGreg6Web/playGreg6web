@@ -2001,15 +2001,17 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
     // A list's root-constant ring laps go with its first part, so a span split lands before both.
     ordered.reserve(1 + 2 * resolved.size());
     ring_laps.assign(1 + 2 * resolved.size(), RingLapRange{});
+    gpu::ro_pack_reuse::PartSegments segments(reuse, 1 + 2 * resolved.size());  // list streams' cached ro_pack copies
     ordered.emplace_back(parts[0].data(), parts[0].size());
     for (size_t i = 0; i < resolved.size(); ++i) {
         ring_laps[ordered.size()] = resolved[i]->bridge_state().ring_laps();
         ordered.emplace_back(parts[1 + i].data(), parts[1 + i].size());
+        segments.set(ordered.size(), &resolved[i]->bridge_state().ro_pack_segments());
         ordered.emplace_back(resolved[i]->encoder().data(), resolved[i]->encoder().size());
     }
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
-        device.submit_parts(ordered, ring_laps);
+        device.submit_parts(ordered, ring_laps, segments.view());
     }
     device.end_submission();  // after the submit: its texture writes are in the executor's stream
     for (CommandList* list : resolved) {

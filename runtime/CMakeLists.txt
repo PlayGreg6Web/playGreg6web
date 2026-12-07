@@ -84,6 +84,7 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_format_helpers.cpp
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
+    gpu/state_bridge_ro_reuse.cpp
     gpu/state_bridge_mesh_indirect.cpp
     gpu/state_bridge_prune.cpp
     gpu/depth_twin_helpers.cpp
@@ -144,6 +145,7 @@ add_library(playgta6_core STATIC
     gpu/ro_pack_bridge.cpp
     gpu/ro_pack_cap.cpp
     gpu/ro_pack_direct.cpp
+    gpu/ro_pack_reuse.cpp
     gpu/st_spill_bridge.cpp
     gpu/uav_draw_target.cpp
     gpu/gpu_time.cpp
@@ -170,6 +172,7 @@ add_library(playgta6_core STATIC
     guest/guest_memory.cpp
     guest/memory_model.cpp
     guest/boot.cpp
+    guest/boot_ro_pack.cpp
     guest/export_counters.cpp
     guest/bink_rate.cpp
     guest/audio_probes.cpp
@@ -795,6 +798,12 @@ else()
     add_executable(test_ro_pack_direct ../tests/test_ro_pack_direct.cpp)
     target_link_libraries(test_ro_pack_direct PRIVATE playgta6_core)
     add_test(NAME playgta6_ro_pack_direct_tests COMMAND test_ro_pack_direct)
+    add_executable(test_boot_ro_pack ../tests/test_boot_ro_pack.cpp)
+    target_link_libraries(test_boot_ro_pack PRIVATE playgta6_core)
+    add_test(NAME playgta6_boot_ro_pack_tests COMMAND test_boot_ro_pack)
+    add_executable(test_ro_pack_reuse ../tests/test_ro_pack_reuse.cpp)
+    target_link_libraries(test_ro_pack_reuse PRIVATE playgta6_core)
+    add_test(NAME playgta6_ro_pack_reuse_tests COMMAND test_ro_pack_reuse)
     add_executable(test_ring_write_coalescer ../tests/test_ring_write_coalescer.cpp)
     target_link_libraries(test_ring_write_coalescer PRIVATE playgta6_core)
     add_test(NAME playgta6_ring_write_coalescer_tests COMMAND test_ring_write_coalescer)
