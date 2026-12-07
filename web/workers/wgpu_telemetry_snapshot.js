@@ -700,6 +700,7 @@
       snapshot.asyncPipelineCompileStats = resolveAsyncPipelineCompileTelemetry(processor);
       // #2419 opt-in computeNoSkip counters (wgpu_pass_stream_ops.js _resolveComputePipelineNow).
       if (processor._computeNoSkipStats) snapshot.computeNoSkip = { ...processor._computeNoSkipStats };
+      if (processor._presentPolicy) snapshot.presentPolicy = processor._presentPolicy.snapshot(); // #2419 ?presentPolicy (present_policy.js)
       // W179: bounded, sanitized categorized missing-shader summary (null when unavailable).
       snapshot.missingShaderSummary = resolveMissingShaderSummaryTelemetry(
         processor,

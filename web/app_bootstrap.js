@@ -961,6 +961,17 @@ export function bootstrapPlayGta6App(options = {}) {
     if (typeof skipShaderQuery.gpuPassTime === 'number') fields.gpuPassTime = skipShaderQuery.gpuPassTime;
     if (typeof skipShaderQuery.frameGraphTrace === 'number' || skipShaderQuery.frameGraphTrace === true) fields.frameGraphTrace = skipShaderQuery.frameGraphTrace;
     if (typeof skipShaderQuery.shaderModuleMb === 'number') fields.shaderModuleMb = skipShaderQuery.shaderModuleMb;
+    // #2419 ?presentPolicy=always|lastGood|lastGoodAny and ?presentHoldMs=N (web/workers/present_policy.js).
+    try {
+      const qs = String(rawUrlSearch || '');
+      const presentParams = new URLSearchParams(qs.indexOf('?') >= 0 ? qs.slice(qs.indexOf('?') + 1) : qs);
+      const presentMode = presentParams.get('presentPolicy');
+      const presentHoldMs = presentParams.get('presentHoldMs');
+      if (presentMode && /^[A-Za-z_-]{1,16}$/.test(presentMode)) {
+        fields.presentPolicy = { mode: presentMode };
+        if (presentHoldMs && /^\d{1,5}$/.test(presentHoldMs)) fields.presentPolicy.maxHoldMs = Number(presentHoldMs);
+      }
+    } catch {}
     if (skipShaderQuery.gpuCallTiming === true) {
       fields.gpuCallTiming = true;
     }
