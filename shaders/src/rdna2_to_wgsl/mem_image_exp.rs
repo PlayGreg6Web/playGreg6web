@@ -2570,6 +2570,48 @@ impl IrEmitter {
         self.emit_mesh_store_u32_ptr(buf_ptr, index, value);
     }
 
+    pub(super) fn emit_mesh_prologue_init(
+        &mut self,
+        layout: MeshOutputLayout,
+        ms_global: Handle<GlobalVariable>,
+    ) {
+        // Zero this group's 4-word header on lane 0 and every lane's primitive index triple
+        // (`local_idx < max_primitives`) so early-exiting / culled meshlets never leave stale
+        // counts or phantom triangles from a previous `DispatchMesh` in the shared `ms_out` buffer.
+        let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
+        let local_idx = self.raw_expr(Expression::FunctionArgument(3));
+        let zero = self.lit_u32(0);
+        let is_lane0 = self.emit_bin(BinaryOperator::Equal, local_idx, zero);
+        let hcond = self.emit_bin(BinaryOperator::LogicalAnd, is_lane0, rec_ok);
+        let haccept = self.lower_nested(|s| {
+            let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
+            for word_off in 0..4u32 {
+                let off = s.lit_u32(word_off);
+                let idx = if word_off == 0 { rec } else { s.emit_bin(BinaryOperator::Add, rec, off) };
+                let z = s.lit_u32(0);
+                s.emit_mesh_store_u32_ptr(buf_ptr, idx, z);
+            }
+        });
+        self.push_stmt(Statement::If { condition: hcond, accept: haccept, reject: naga::Block::new() });
+        let max_prims = self.lit_u32(layout.max_primitives);
+        let prim_ok = self.emit_bin(BinaryOperator::Less, local_idx, max_prims);
+        let pcond = self.emit_bin(BinaryOperator::LogicalAnd, prim_ok, rec_ok);
+        let paccept = self.lower_nested(|s| {
+            let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
+            let ibase = s.lit_u32(layout.index_base_words());
+            let c3 = s.lit_u32(3);
+            let poff = s.emit_bin(BinaryOperator::Multiply, local_idx, c3);
+            let rec_i = s.emit_bin(BinaryOperator::Add, rec, ibase);
+            let pbase = s.emit_bin(BinaryOperator::Add, rec_i, poff);
+            for c in 0..3u32 {
+                let dst = if c == 0 { pbase } else { let coff = s.lit_u32(c); s.emit_bin(BinaryOperator::Add, pbase, coff) };
+                let z = s.lit_u32(0);
+                s.emit_mesh_store_u32_ptr(buf_ptr, dst, z);
+            }
+        });
+        self.push_stmt(Statement::If { condition: pcond, accept: paccept, reject: naga::Block::new() });
+    }
+
     pub(super) fn mesh_lane_write_guard(
         &mut self,
         limit: u32,
@@ -2651,7 +2693,7 @@ impl IrEmitter {
                     true
                 }
                 Rdna2ExportTarget::Param(n) => {
-                    let attr_idx = u32::from(n % MAX_INTER_STAGE_LOCATIONS);
+                    let attr_idx = u32::from(n);
                     if attr_idx >= layout.attribute_count() {
                         return true;
                     }

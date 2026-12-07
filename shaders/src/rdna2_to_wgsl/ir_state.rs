@@ -2297,7 +2297,7 @@ impl IrEmitter {
                         }
                     };
                     if self.vgpr_locals.contains_key(&0) {
-                        let lx = rem_u32(self, flat, wx);
+                        let lx = if self.mesh_output.is_some() { flat } else { rem_u32(self, flat, wx) };
                         self.store_vgpr_u32(0, lx);
                     }
                     if self.vgpr_locals.contains_key(&1) {
@@ -2347,6 +2347,25 @@ impl IrEmitter {
                     let packed_v5 = self.emit_bin(BinaryOperator::InclusiveOr, wg_hi, lane_lo);
                     self.store_vgpr_u32(5, packed_v5);
                 }
+                // GFX10.3 NGG/Mesh `merged_wave_info` in `s3`: [27:24]=wave_id_in_tg, [31:28]=num_waves.
+                if self.mesh_output.is_some() && self.sgpr_locals.contains_key(&3) {
+                    let local_idx = self.raw_expr(Expression::FunctionArgument(3));
+                    let wave_shift = if self.is_wave32 { 5u32 } else { 6u32 };
+                    let wg_threads = self.workgroup_size[0]
+                        .saturating_mul(self.workgroup_size[1])
+                        .saturating_mul(self.workgroup_size[2])
+                        .max(1);
+                    let num_waves = wg_threads.div_ceil(1u32 << wave_shift);
+                    let sh = self.lit_u32(wave_shift);
+                    let wave_id = self.emit_bin(BinaryOperator::ShiftRight, local_idx, sh);
+                    let mask4 = self.lit_u32(0xF);
+                    let wave_id4 = self.emit_bin(BinaryOperator::And, wave_id, mask4);
+                    let sh24 = self.lit_u32(24);
+                    let wave_bits = self.emit_bin(BinaryOperator::ShiftLeft, wave_id4, sh24);
+                    let num_bits = self.lit_u32((num_waves & 0xF) << 28);
+                    let merged = self.emit_bin(BinaryOperator::InclusiveOr, wave_bits, num_bits);
+                    self.store_sgpr_u32(3, merged);
+                }
                 // Seed compute/mesh workgroup ID SGPRs (`s0`/`s1`/`s2` or configured base) when not overwritten.
                 if !self.compute_seed_wg_sgprs.is_empty() {
                     let wg_id = self.raw_expr(Expression::FunctionArgument(1));
@@ -2363,27 +2382,8 @@ impl IrEmitter {
                         }
                     }
                 }
-                // Mesh-to-compute: initialize this group's 4-word output header to 0 on thread 0
-                // so early-exiting / culled meshlets never leave stale counts in the shared buffer.
                 if let (Some(layout), Some(ms_global)) = (self.mesh_output, self.mesh_out_global) {
-                    let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
-                    let local_idx = self.raw_expr(Expression::FunctionArgument(3));
-                    let zero = self.lit_u32(0);
-                    let is_lane0 = self.emit_bin(BinaryOperator::Equal, local_idx, zero);
-                    let cond = self.emit_bin(BinaryOperator::LogicalAnd, is_lane0, rec_ok);
-                    let accept = self.lower_nested(|s| {
-                        for word_off in 0..4u32 {
-                            let off = s.lit_u32(word_off);
-                            let idx = s.emit_bin(BinaryOperator::Add, rec, off);
-                            let z = s.lit_u32(0);
-                            s.emit_mesh_store_u32(ms_global, idx, z);
-                        }
-                    });
-                    self.push_stmt(Statement::If {
-                        condition: cond,
-                        accept,
-                        reject: naga::Block::new(),
-                    });
+                    self.emit_mesh_prologue_init(layout, ms_global);
                 }
             }
         }

@@ -2270,7 +2270,12 @@ pub(super) fn plan_program(
                     }
                 }
                 match target {
-                    Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex || is_mesh => {
+                    Rdna2ExportTarget::Param(n) if is_mesh => {
+                        if *n < MAX_INTER_STAGE_LOCATIONS {
+                            vs_param_set.insert(*n);
+                        }
+                    }
+                    Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex => {
                         // Reserve @builtin(position) + up to 15 param locations.
                         vs_param_set.insert(*n % MAX_INTER_STAGE_LOCATIONS);
                         has_param15_export |= *n == MAX_INTER_STAGE_LOCATIONS;
@@ -2593,13 +2598,18 @@ pub(super) fn plan_program(
         VertexInputMode::None
     };
 
+    let fssm_mesh_threads = (is_mesh && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE)
+        .then(|| options.fssm_meta.as_ref())
+        .flatten()
+        .and_then(|m| {
+            m.ms_num_threads.filter(|&n| n >= 1).or_else(|| {
+                m.cs_num_threads
+                    .filter(|&[x, y, z]| x >= 1 && y >= 1 && z >= 1)
+                    .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z))
+            })
+        });
     let mut workgroup_size = if is_mesh {
-        let fssm = (options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE)
-            .then(|| options.fssm_meta.as_ref().and_then(|m| m.cs_num_threads))
-            .flatten()
-            .filter(|&[x, y, z]| x >= 1 && y >= 1 && z >= 1)
-            .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z));
-        [fssm.unwrap_or(options.workgroup_size[0]).clamp(1, MAX_MESH_VERTICES), 1, 1]
+        [fssm_mesh_threads.unwrap_or(options.workgroup_size[0]).clamp(1, MAX_MESH_VERTICES), 1, 1]
     } else if stage == ShaderStage::Compute
         && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
         && let Some(native) = options
@@ -2624,9 +2634,15 @@ pub(super) fn plan_program(
             .enumerate()
             .any(|(i, inst)| reachable_inst[i] && inst_uses_m0(inst));
     let mesh_output = if is_mesh {
+        const D3D_MAX_MESH_THREADS: u32 = 128;
         let static_counts = infer_static_mesh_counts(active);
-        let (max_vertices, max_primitives) =
-            static_counts.unwrap_or((MAX_MESH_VERTICES, MAX_MESH_PRIMITIVES));
+        let (max_vertices, max_primitives) = static_counts.unwrap_or_else(|| {
+            let m = options.fssm_meta.as_ref();
+            (
+                m.and_then(|m| m.ms_max_vertices).filter(|&n| n >= 1).unwrap_or(MAX_MESH_VERTICES),
+                m.and_then(|m| m.ms_max_primitives).filter(|&n| n >= 1).unwrap_or(MAX_MESH_PRIMITIVES),
+            )
+        });
         let vertex_words = match vs_param_set.iter().next_back() {
             Some(&max_param) => {
                 let attrs = (u32::from(max_param) + 1).min(MAX_MESH_ATTRIBUTES);
@@ -2643,6 +2659,12 @@ pub(super) fn plan_program(
         if static_counts.is_some() && workgroup_size[0] < needed {
             let wave_gran = if is_wave32 { 32 } else { 64 };
             workgroup_size[0] = needed.next_multiple_of(wave_gran).min(MAX_MESH_VERTICES);
+        } else if static_counts.is_none()
+            && fssm_mesh_threads.is_none()
+            && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
+            && (read_before_write_sgprs.contains(&3) || read_before_write_vgprs.contains(&5))
+        {
+            workgroup_size[0] = workgroup_size[0].max(D3D_MAX_MESH_THREADS);
         }
         debug_assert!(layout.is_valid());
         Some(layout)
