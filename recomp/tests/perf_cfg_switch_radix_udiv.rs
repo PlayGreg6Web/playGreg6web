@@ -969,14 +969,16 @@ fn udiv128_uses_native_ctlz_fshl_and_passes_edge_cases() {
             (u64::MAX, u64::MAX, u64::MAX),
         ];
         let sdiv_ok: &[(i64, u64, i64)] = &[
-            (0x3FFF_FFFF_FFFF_FFFF, u64::MAX, i64::MAX),
-            (-0x4000_0000_0000_0000, 0, i64::MIN),
-            (-1, 0xFFFF_FFFF_FFFF_FFFC, 3), // -4 / 3 = -1 rem -1
+            (0x3FFF_FFFF_FFFF_FFFE, u64::MAX, i64::MAX), // q = i64::MAX, r = i64::MAX - 1
+            (-0x3FFF_FFFF_FFFF_FFFF, 0, i64::MIN),       // q = 2^63 - 2, r = 0
+            (-1, 0xFFFF_FFFF_FFFF_FFFC, 3),              // -4 / 3 = -1 rem -1
             (1, 0x0000_0000_0000_0005, -7),
         ];
         let sdiv_trap: &[(i64, u64, i64)] = &[
-            (-1, i64::MIN as u64, -1), // INT64_MIN / -1
-            (0, 1, 0),                 // div by zero
+            (0x3FFF_FFFF_FFFF_FFFF, u64::MAX, i64::MAX), // q = 2^63 + 1 > i64::MAX
+            (-0x4000_0000_0000_0000, 0, i64::MIN),       // q = +2^63 > i64::MAX
+            (-1, i64::MIN as u64, -1),                   // INT64_MIN / -1
+            (0, 1, 0),                                   // div by zero
         ];
 
         let mut cases = Vec::new();
