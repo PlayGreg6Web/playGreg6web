@@ -292,6 +292,100 @@ void test_output_pacer_follows_consumption() {
     }
 }
 
+
+// Synthetic timeline at 1 ms resolution: the output consumes 48 frames/ms, the producer runs every
+// 10 ms except inside the stalls. Returns the underrun episodes after `after_ms`.
+struct Stall {
+    int start_ms;
+    int length_ms;
+};
+int simulate_output(ga::OutputPacer& p, const std::vector<Stall>& stalls, int end_ms, int after_ms,
+                    bool fixed_target, std::vector<size_t>* targets = nullptr) {
+    size_t buffered = ga::OutputPacer::kLowFrames;
+    uint32_t read_index = 0;
+    bool in_underrun = false;
+    int episodes = 0;
+    for (int t = 0; t < end_ms; ++t) {
+        if (buffered >= 48) {
+            buffered -= 48;
+            read_index += 96;
+            in_underrun = false;
+        } else if (!in_underrun) {
+            in_underrun = true;
+            episodes += t >= after_ms ? 1 : 0;
+        }
+        bool stalled = false;
+        for (const Stall& s : stalls) {
+            stalled = stalled || (t >= s.start_ms && t < s.start_ms + s.length_ms);
+        }
+        if (t % 10 != 0 || stalled) {
+            continue;
+        }
+        if (fixed_target) {
+            p.target_frames = ga::OutputPacer::kLowFrames;  // the #3266 fixed 30-60 ms band
+        }
+        buffered += static_cast<size_t>(p.adjust(1, read_index, buffered, int64_t{t} * 1000)) * 480;
+        if (targets != nullptr) {
+            targets->push_back(p.target_frames);
+        }
+    }
+    return episodes;
+}
+
+// #2419: a stall raises the target, so the shorter stalls after it no longer underrun; it decays
+// back after a calm period and never exceeds the cap (which the ring holds).
+void test_output_pacer_adaptive_target() {
+    using P = ga::OutputPacer;
+    static_assert(P::kMaxTargetFrames + P::kBandFrames <= ad::kRingSamples / ad::kChannels / 2);
+    const std::vector<Stall> stalls = {{1000, 500}, {2500, 100}, {3500, 100}, {4500, 100}, {5500, 100}};
+    {
+        P fixed{};
+        P adaptive{};
+        const int fixed_after = simulate_output(fixed, stalls, 7000, 2000, true);
+        const int adaptive_after = simulate_output(adaptive, stalls, 7000, 2000, false);
+        CHECK(fixed_after == 4);     // every 100 ms stall drains a 30-60 ms buffer
+        CHECK(adaptive_after == 0);  // the raised target covers them
+        CHECK(adaptive.underruns >= 1 && adaptive.target_frames >= P::kStallTargetFrames);
+        CHECK(adaptive.target_frames <= P::kMaxTargetFrames);
+    }
+    // Decay: held for kCalmUs after the stall, then down by kDecayFrames per second to kLowFrames.
+    {
+        P p{};
+        std::vector<size_t> targets;
+        simulate_output(p, {{1000, 500}}, 40000, 0, false, &targets);
+        const size_t raised = targets[110];  // calls run every 10 ms except in the stall: t = 1600 ms
+        CHECK(raised >= P::kStallTargetFrames);
+        CHECK(targets[1050] == raised);  // t = 11 s, inside the calm period
+        CHECK(targets[1250] < raised);   // t = 13 s, decaying
+        CHECK(p.target_frames == P::kLowFrames);
+        for (size_t i = 111; i < targets.size(); ++i) {
+            CHECK(targets[i] <= targets[i - 1]);
+        }
+    }
+    // Cap: repeated underruns step the target up to kMaxTargetFrames and no further.
+    {
+        P p{};
+        CHECK(p.adjust(1, 0, P::kLowFrames, 0) == 1);
+        for (int i = 1; i <= 10; ++i) {
+            p.adjust(1, static_cast<uint32_t>(i) * 96, 0, int64_t{i} * 600000);  // 600 ms gaps, empty buffer
+        }
+        CHECK(p.underruns == 10);
+        CHECK(p.target_frames == P::kMaxTargetFrames);
+        // Above the old 60 ms ceiling the guest still runs ahead until target + band.
+        CHECK(p.adjust(1, 2000, P::kHighFrames + 1, 6000000 + 5000) > 1);
+        CHECK(p.adjust(1, 2100, P::kMaxTargetFrames + P::kBandFrames + 1, 6000000 + 10000) == 0);
+    }
+    // Window line every kWindowUs.
+    {
+        P p{};
+        char line[192];
+        p.adjust(1, 96, P::kLowFrames, 0);
+        CHECK(!p.take_window_line(P::kWindowUs - 1, line, sizeof(line)));
+        CHECK(p.take_window_line(P::kWindowUs, line, sizeof(line)));
+        CHECK(std::strstr(line, "[audio] window") != nullptr && std::strstr(line, "target_ms=30") != nullptr);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -299,6 +393,7 @@ int main() {
     test_xapu_lockfree_decode_logging_and_fast_voices();
     test_audio_pacer_brief_stall_bounded_catchup();
     test_output_pacer_follows_consumption();
+    test_output_pacer_adaptive_target();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_audio_downmix_and_pacing failed with %d failure(s)\n", g_failures);
         return 1;
