@@ -856,12 +856,25 @@ struct GpuBindGroupEntry2 {
     uint32_t resource_type;  // GpuBindResourceType
     uint32_t resource_id;    // 0 = null binding (the worker binds a zero resource matching the layout)
     uint16_t array_index;    // element of a binding array run (GpuBindGroupFlags::BindingArrays); else 0
-    uint16_t reserved;
+    uint16_t swizzle;        // sampled TextureView: GpuViewSwizzle (0 = identity); else 0 (v2: reserved 0)
     uint64_t offset;         // Buffer
     uint64_t size;           // Buffer; 0 = to the end of the buffer
     GpuTextureViewDesc view; // TextureView; all-zero = default view
 };
 static_assert(sizeof(GpuBindGroupEntry2) == 48, "GpuBindGroupEntry2 layout must stay 48 bytes");
+static_assert(offsetof(GpuBindGroupEntry2, swizzle) == 14);
+
+// GpuBindGroupEntry2::swizzle: the view's channel order (a D3D12 SRV Shader4ComponentMapping),
+// 0 = identity. Otherwise `Present` is set and bits 0..11 hold one 3-bit selector per output
+// channel r, g, b, a (bits 0-2, 3-5, 6-8, 9-11): 0..3 = the view's r, g, b, a, 4 = 0, 5 = 1.
+// The consumer applies it as a GPUTextureViewDescriptor swizzle (WebGPU feature
+// "texture-component-swizzle") when the device has it.
+namespace GpuViewSwizzle {
+inline constexpr uint16_t Present = 0x8000u;
+inline constexpr uint16_t SelectorMask = 0x0FFFu;
+inline constexpr uint16_t Zero = 4u;
+inline constexpr uint16_t One = 5u;
+}  // namespace GpuViewSwizzle
 static_assert(offsetof(GpuBindGroupEntry2, array_index) == 12);
 static_assert(offsetof(GpuBindGroupEntry2, view) == 32);
 
