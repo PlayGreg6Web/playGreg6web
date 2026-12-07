@@ -18,6 +18,7 @@ from .constants import (
     DEFAULT_MAX_SIDE_MODULE_MIB,
     DEFAULT_PTHREAD_STACK_SIZE_PREFIX,
     DEFAULT_SPLIT_STRATEGY,
+    EMIT_SYMBOL_MAP_FLAG,
     INITIAL_MEMORY_PREFIX,
     LINK_FLAGS,
     LINK_OPT_LEVELS,
@@ -653,6 +654,7 @@ def resolve_link_flags(
     browser_boot_exports: bool = False,
     main_module: bool = False,
     proxy_to_pthread: bool = False,
+    emit_symbol_map: bool | None = None,
 ) -> tuple[str, ...]:
     """Compute effective linker flags for em++ from defaults and build options."""
     if pthread_pool_size is not None:
@@ -748,6 +750,16 @@ def resolve_link_flags(
 
     if proxy_to_pthread and PROXY_TO_PTHREAD_FLAG not in flags:
         flags.append(PROXY_TO_PTHREAD_FLAG)
+
+    # Zero-overhead symbol map sidecar (`runtime.js.symbols`, #2419): emitted on stripped
+    # release links by default (or explicitly via --emit-symbol-map) without growing runtime.wasm.
+    effective_emit_symbol_map = strip if emit_symbol_map is None else emit_symbol_map
+    if (
+        effective_emit_symbol_map
+        and EMIT_SYMBOL_MAP_FLAG not in flags
+        and EMIT_SYMBOL_MAP_FLAG not in extra_link_flags
+    ):
+        flags.append(EMIT_SYMBOL_MAP_FLAG)
 
     for extra in extra_link_flags:
         if extra:
@@ -899,6 +911,7 @@ def build_link_argv(
     main_module: bool = False,
     whole_archive_libs: bool = False,
     proxy_to_pthread: bool = False,
+    emit_symbol_map: bool | None = None,
 ) -> tuple[str, ...]:
     if link_flags is None:
         effective_flags = resolve_link_flags(
@@ -914,6 +927,7 @@ def build_link_argv(
             browser_boot_exports=browser_boot_exports,
             main_module=main_module,
             proxy_to_pthread=proxy_to_pthread,
+            emit_symbol_map=emit_symbol_map,
         )
     else:
         effective_flags = (*link_flags, *extra_flags)

@@ -18,6 +18,10 @@ import os
 import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+try:
+    from .wasm_symbol_resolver import format_linear_memory_extra_lines as _format_lm_extra
+except ImportError:  # pragma: no cover
+    from wasm_symbol_resolver import format_linear_memory_extra_lines as _format_lm_extra
 
 MAX_BLOCKED_WAITS = 5
 MAX_BLOCKED_SYNC = 5
@@ -625,21 +629,16 @@ def _summarize_linear_memory(raw: Any) -> dict[str, Any] | None:
     return out or None
 
 
-def _format_linear_memory_digest(lm: Mapping[str, Any]) -> list[str]:
+def _format_linear_memory_digest(lm: Mapping[str, Any], *, symbol_map: Any = None) -> list[str]:
     def mb(v: Any) -> str:
         return f"{(_coerce_non_neg_int(v) or 0) / (1024 * 1024):.1f}MB"
-
     rt = lm.get("runtime") if isinstance(lm.get("runtime"), Mapping) else {}
     pool = lm.get("pool") if isinstance(lm.get("pool"), Mapping) else {}
     owners = lm.get("owners") if isinstance(lm.get("owners"), Mapping) else {}
     gh = owners.get("guest_heap") if isinstance(owners.get("guest_heap"), Mapping) else {}
     xm = owners.get("xmem") if isinstance(owners.get("xmem"), Mapping) else {}
     cs = owners.get("compact_slabs") if isinstance(owners.get("compact_slabs"), Mapping) else {}
-    growth = [
-        f"  linear_memory heap_growth: {mb(g.get('bytes'))} in {g.get('calls', 0)} grows: {str(g.get('frames', ''))[:240]}"
-        for g in (lm.get("heap_growth") or [])[:8]
-        if isinstance(g, Mapping)
-    ]
+    extra = _format_lm_extra(lm, symbol_map=symbol_map)
     return [
         f"  linear_memory: heap={mb(lm.get('heap_size'))}; runtime region={mb(rt.get('region'))} "
         f"break={mb(rt.get('break'))} malloc used={mb(rt.get('malloc_used'))} free={mb(rt.get('malloc_free'))} "
@@ -653,7 +652,7 @@ def _format_linear_memory_digest(lm: Mapping[str, Any]) -> list[str]:
         f"compact_slabs={mb(cs.get('bytes'))} x{cs.get('count', 0)} max_end={cs.get('max_end')} "
         f"retired={cs.get('retired', 0)} forced={cs.get('retired_forced', 0)} "
         f"over_limit_grows={cs.get('over_limit_grows', 0)}",
-        *growth,
+        *extra,
     ]
 
 
@@ -2060,7 +2059,7 @@ def _format_io_timeline_digest(it: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list[str]:
+def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None, *, symbol_map: Any = None) -> list[str]:
     """Render concise human-readable digest lines from a summarized `runtime_diagnostics` dict."""
     if not isinstance(summary, Mapping) or not summary:
         return []
@@ -2197,7 +2196,7 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
 
     lm = summary.get("linear_memory")
     if isinstance(lm, Mapping) and lm:
-        body.extend(_format_linear_memory_digest(lm))
+        body.extend(_format_linear_memory_digest(lm, symbol_map=symbol_map))
 
     ws = summary.get("watched_sections")
     if isinstance(ws, Mapping) and ws:

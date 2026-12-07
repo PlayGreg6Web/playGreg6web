@@ -24,6 +24,8 @@ RUNTIME_JS = "runtime.js"
 
 RUNTIME_WASM = "runtime.wasm"
 
+RUNTIME_SYMBOLS = "runtime.js.symbols"
+
 GUEST_MANIFEST_FILE = "guest_manifest.json"
 
 BUILD_MANIFEST_FILE = "build-manifest.json"
@@ -113,6 +115,8 @@ STRIP_LINK_FLAGS: tuple[str, ...] = (
     "-Wl,--strip-all",
     "-sASSERTIONS=0",
 )
+
+EMIT_SYMBOL_MAP_FLAG = "--emit-symbol-map"
 
 PTHREAD_POOL_SIZE_PREFIX = "-sPTHREAD_POOL_SIZE="
 

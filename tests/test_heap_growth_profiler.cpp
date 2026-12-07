@@ -396,6 +396,21 @@ void test_host_owner_gauges_and_linear_memory_json() {
     CHECK(ho_slice.find("shader_wgsl") == std::string_view::npos);
     CHECK(ho_slice.find("live_queue") == std::string_view::npos);
 
+    // Wasm64-specific HostOwners appear alongside existing gauges in linear_memory.host_owners.
+    host_memory_set_owner_bytes(HostOwner::kStageReflection, 9876543);
+    host_memory_set_owner_bytes(HostOwner::kShaderPackIndex, 432100);
+    host_memory_set_owner_bytes(HostOwner::kHttpfsBlockCache, 33554432);
+    host_memory_set_owner_bytes(HostOwner::kVmemMetadata, 2097152);
+    host_memory_set_owner_bytes(HostOwner::kXmemMetadata, 1048576);
+    const std::string diag_wasm_owners(playgta6_runtime_diagnostics_json());
+    const size_t lm_wasm_pos = diag_wasm_owners.find("\"linear_memory\":");
+    CHECK(lm_wasm_pos != std::string::npos);
+    CHECK(diag_wasm_owners.find(
+              "\"host_owners\":{\"cmd_encoders\":123456,\"descriptor_mirrors\":654321,"
+              "\"stage_reflection\":9876543,\"shader_pack_index\":432100,"
+              "\"httpfs_block_cache\":33554432,\"vmem_metadata\":2097152,\"xmem_metadata\":1048576}",
+              lm_wasm_pos) != std::string::npos);
+
     // Restore original gauges and verify calibrate_heap_growth_profiler() is safe to call on native.
     for (size_t i = 0; i < static_cast<size_t>(HostOwner::kCount); ++i) {
         host_memory_set_owner_bytes(static_cast<HostOwner>(i), saved[i]);

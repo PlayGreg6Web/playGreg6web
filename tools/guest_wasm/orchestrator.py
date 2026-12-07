@@ -219,6 +219,7 @@ def run_build(
     link_jobs: int = DEFAULT_LINK_JOBS,
     link_cache: bool = True,
     reuse_side_modules: bool = False,
+    emit_symbol_map: bool | None = None,
 ) -> BuildReport:
     """Discover, compile (in parallel), and link guest shards into runtime.{js,wasm}."""
     opt_level = parse_opt_level(opt)
@@ -275,6 +276,7 @@ def run_build(
         browser_boot_exports=browser_boot_exports,
         main_module=use_split,
         proxy_to_pthread=proxy_to_pthread,
+        emit_symbol_map=emit_symbol_map,
     )
 
     runner = run_command or default_run_command
@@ -1009,6 +1011,8 @@ def run_build(
         )
         cached_rt_js = _link_cache_entry(cache_root, "runtime", rt_key, ".js")
         cached_rt_wasm = _link_cache_entry(cache_root, "runtime", rt_key, ".wasm")
+        cached_rt_symbols = _link_cache_entry(cache_root, "runtime", rt_key, ".js.symbols")
+        output_symbols = output_js.with_name(output_js.name + ".symbols")
         rt_restored = (
             link_cache
             and cached_rt_js.is_file()
@@ -1017,13 +1021,17 @@ def run_build(
             and restore_cached_link_output(cached_rt_wasm, output_wasm, hardlink=False)
         )
         if rt_restored:
+            if cached_rt_symbols.is_file():
+                restore_cached_link_output(cached_rt_symbols, output_symbols, hardlink=False)
             link_result = CommandResult(returncode=0, stdout="", stderr="")
         else:
             link_result = _invoke_runner(runner, raw_link, env=link_env)
             if link_cache and link_result.returncode == 0:
                 store_link_output(cached_rt_js, output_js, hardlink=False)
                 store_link_output(cached_rt_wasm, output_wasm, hardlink=False)
-                prune_link_cache(cache_root, "runtime", keep=4)
+                if output_symbols.is_file():
+                    store_link_output(cached_rt_symbols, output_symbols, hardlink=False)
+                prune_link_cache(cache_root, "runtime", keep=6)
         report.stage_seconds["runtime_link"] = round(time.monotonic() - runtime_link_started, 3)
         if link_result.returncode != 0:
             report.ok = False

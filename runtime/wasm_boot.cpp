@@ -819,6 +819,9 @@ bool try_load_shader_pack(const WasmBootConfig& cfg,
         emit_boot_milestone(cfg, "SHADER_PACK", path + " invalid: " + parse_error);
         return false;
     }
+    os::host_memory_set_owner_bytes(
+        os::HostOwner::kShaderPackIndex,
+        uint64_t{index->bucket_count()} * sizeof(void*) + uint64_t{index->size()} * 32u);
     const char* mode = is_fallback ? "fallback" : "primary";
     emit_boot_milestone(cfg, "SHADER_PACK",
                         path + " loaded (" + std::to_string(index->size()) + " key(s), " + mode +
@@ -987,6 +990,17 @@ bool try_load_stage_reflection(const WasmBootConfig& cfg,
         emit_boot_milestone(cfg, "SHADER_PACK", sidecar_path + " invalid: " + parse_error);
         return false;
     }
+    uint64_t reflection_bytes = uint64_t{reflection->capacity()} * sizeof(gpu::StageReflectionIndex::value_type);
+    for (const auto& kv : *reflection) {
+        const auto& sr = kv.second;
+        auto cv = [](size_t cap, size_t sz) { return cap != 0 ? (8u + uint64_t{cap} * sz) : 0u; };
+        reflection_bytes += cv(sr.vertex_inputs.capacity(), sizeof(gpu::ReflectedVertexInput)) +
+                            cv(sr.bindings.capacity(), sizeof(gpu::ReflectedBinding)) +
+                            cv(sr.vs_outputs.capacity(), sizeof(gpu::ReflectedStageParam)) +
+                            cv(sr.ps_inputs.capacity(), sizeof(gpu::ReflectedStageParam)) +
+                            cv(sr.address_sources.capacity(), sizeof(sr.address_sources[0]));
+    }
+    os::host_memory_set_owner_bytes(os::HostOwner::kStageReflection, reflection_bytes);
     emit_boot_milestone(cfg, "SHADER_PACK",
                         sidecar_path + " loaded (" + std::to_string(reflection->size()) +
                             " stage(s))");
@@ -1945,6 +1959,7 @@ std::string linear_memory_diagnostics_json() {
     in.malloc_used = static_cast<uint64_t>(mi.uordblks);
     in.malloc_free = static_cast<uint64_t>(mi.fordblks);
 #endif
+    uint64_t vmem_meta = 0;
     if (const playgta6::os::VirtualMemoryArena* arena = playgta6::os::win32::get_vmem_arena(); arena != nullptr) {
         in.arena_reserved = arena->reserved_bytes();
         in.arena_committed = arena->committed_bytes();
@@ -1952,6 +1967,7 @@ std::string linear_memory_diagnostics_json() {
         in.arena_decommitted_total = arena->decommitted_bytes_total();
         in.arena_space_base = arena->space_base();
         in.layout = arena->committed_layout(uint64_t{256} << 20, 12);
+        vmem_meta = uint64_t{arena->reservation_count()} * 128u + (in.arena_committed >> 11);
     }
     const playgta6::os::GuestHeapStats hs = playgta6::os::default_guest_heap().stats();
     in.guest_heap_committed = hs.committed_bytes;
@@ -1982,7 +1998,15 @@ std::string linear_memory_diagnostics_json() {
     }
     in.heap_growth = playgta6::os::runtime_heap_growth_json();
     std::string json = playgta6::os::linear_memory_json(in);
-    const std::string host_owners = playgta6::os::host_memory_nonzero_owners_json();
+    using playgta6::os::HostOwner;
+    uint64_t owners[static_cast<size_t>(HostOwner::kCount)] = {};
+    playgta6::os::host_memory_owner_snapshot(owners);
+    auto fill = [&](HostOwner o, uint64_t v) { auto& s = owners[static_cast<size_t>(o)]; if (s == 0) s = v; };
+    if (const auto* c = playgta6::os::win32::get_httpfs_client(); c && c->block_cache() && c->block_cache()->enabled())
+        fill(HostOwner::kHttpfsBlockCache, uint64_t{c->block_cache()->live_blocks()} * c->block_cache()->block_bytes());
+    fill(HostOwner::kVmemMetadata, vmem_meta);
+    fill(HostOwner::kXmemMetadata, xm.pages * 96u);
+    const std::string host_owners = playgta6::os::format_host_memory_nonzero_owners_json(owners);
     if (host_owners.size() > 2 && json.size() > 1 && json.back() == '}') {
         json.pop_back();
         json.append(",\"host_owners\":");
