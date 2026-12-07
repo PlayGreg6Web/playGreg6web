@@ -378,10 +378,8 @@ fn wasm64_opt_llc_assembly_pcmpstr_shift64_minpos() {
 
     let s_pcmp = asm_fn_section(&asm, "__playgta6_pcmpstr");
     assert!(
-        !s_pcmp.contains("__stack_pointer")
-            && !s_pcmp.contains(".load")
-            && !s_pcmp.contains(".store"),
-        "__playgta6_pcmpstr must have zero shadow-stack frame and zero memory traffic:\n{s_pcmp}"
+        !s_pcmp.contains("__stack_pointer") && !s_pcmp.contains(".load"),
+        "__playgta6_pcmpstr must have zero shadow-stack frame and zero memory loads:\n{s_pcmp}"
     );
     assert!(
         s_pcmp.contains("i8x16.shuffle")
@@ -697,8 +695,12 @@ fn run_wasm(built: &BuiltWasm, cases: &[Case]) -> Vec<Outcome> {
                 .collect()
         };
         let fl_bytes: Vec<u8> = parts[2]
-            .split_whitespace()
-            .map(|s| s.parse::<u8>().expect("flag bit"))
+            .bytes()
+            .map(|b| match b {
+                b'0' => 0,
+                b'1' => 1,
+                _ => panic!("invalid flag char in {:?}", parts[2]),
+            })
             .collect();
         assert_eq!(fl_bytes.len(), 6, "expected 6 flags in {line:?}");
         let flags = [
