@@ -982,6 +982,10 @@ else()
     target_link_libraries(test_offline_scope_io PRIVATE playgta6_core)
     add_test(NAME playgta6_offline_scope_io_tests COMMAND test_offline_scope_io)
 
+    add_executable(test_xbox_scarlett_slab_evacuate ../tests/test_xbox_scarlett_slab_evacuate.cpp)
+    target_link_libraries(test_xbox_scarlett_slab_evacuate PRIVATE playgta6_core)
+    add_test(NAME playgta6_xbox_scarlett_slab_evacuate_tests COMMAND test_xbox_scarlett_slab_evacuate)
+
     add_executable(test_vmem_window_stress ../tests/test_vmem_window_stress.cpp)
     target_link_libraries(test_vmem_window_stress PRIVATE playgta6_core)
     add_test(NAME playgta6_vmem_window_stress_tests COMMAND test_vmem_window_stress)
