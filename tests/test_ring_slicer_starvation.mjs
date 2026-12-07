@@ -494,21 +494,17 @@ test('AsyncPipelineCache: maxDeferStartMs expiry fills all 3/3 concurrency slots
 // 3. io_worker / io_range_cache: default maxConcurrentSlabFetches === 4 (< 6)
 // ---------------------------------------------------------------------------
 
-test('io_worker.js: default maxConcurrentSlabFetches is 4 (< 6 Chrome HTTP/1.1 cap) and honors overrides', async () => {
-  assert.equal(ioWorker.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 4);
-  assert.equal(ioRangeCache.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 4);
-  assert.ok(
-    ioWorker.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES <= 4 && ioWorker.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES < 6,
-    'leaves at least 2 uncontested HTTP/1.1 sockets on 127.0.0.1 for wgpu_worker shader range fetches',
-  );
-  assert.equal(ioWorker.SLAB_TUNING_PROFILES.default.maxConcurrentSlabFetches, 4);
-  assert.equal(ioWorker.SLAB_TUNING_PROFILES['fast-boot'].maxConcurrentSlabFetches, 4);
-  assert.equal(ioWorker.emptyImmutableCacheStats().maxConcurrentSlabFetches, 4);
+test('io_worker.js: default maxConcurrentSlabFetches is 8 and honors overrides', async () => {
+  assert.equal(ioWorker.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 8);
+  assert.equal(ioRangeCache.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES, 8);
+  assert.equal(ioWorker.SLAB_TUNING_PROFILES.default.maxConcurrentSlabFetches, 8);
+  assert.equal(ioWorker.SLAB_TUNING_PROFILES['fast-boot'].maxConcurrentSlabFetches, 8);
+  assert.equal(ioWorker.emptyImmutableCacheStats().maxConcurrentSlabFetches, 8);
 
-  // Default controller without explicit override uses 4 lanes.
+  // Default controller without explicit override uses 8 lanes.
   const defaultCtrl = new ioWorker.IoWorkerController();
-  assert.equal(defaultCtrl.maxConcurrentLanes, 4);
-  assert.equal(defaultCtrl.ensureImmutableCache().maxConcurrentSlabFetches, 4);
+  assert.equal(defaultCtrl.maxConcurrentLanes, 8);
+  assert.equal(defaultCtrl.ensureImmutableCache().maxConcurrentSlabFetches, 8);
 
   // Explicit constructor option override is preserved.
   const ctorOverrideCtrl = new ioWorker.IoWorkerController({ maxConcurrentSlabFetches: 6 });

@@ -5,9 +5,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string_view>
 #include <type_traits>
+
+#include "os/httpfs_block_cache.h"
 
 namespace playgta6::os {
 
@@ -182,6 +185,19 @@ public:
     // (-2 = ENOENT, -22 = EINVAL, -38 = ENOSYS when unsupported).
     int64_t stat(std::string_view rel_path);
 
+    // Wasm-side L0 sharded block cache control & telemetry (os/httpfs_block_cache.h).
+    // Caches aligned 128 KiB blocks for immutable read-only HTTPFS handles to eliminate
+    // cross-worker SAB Atomics.wait round-trips on small and sequential reads.
+    void configure_block_cache(HttpfsBlockCacheConfig config);
+    HttpfsBlockCache* block_cache() const noexcept;
+    HttpfsBlockCacheStats block_cache_stats() const noexcept;
+    void clear_block_cache(bool release_buffers = false);
+    void invalidate_cached_handle(int32_t handle);
+    void mark_handle_immutable(int32_t handle,
+                               bool immutable = true,
+                               uint64_t known_size = kHttpfsUnknownFileSize);
+    void set_handle_file_size(int32_t handle, uint64_t file_size);
+
     // Responder-side helpers (for native worker threads and unit tests).
     static void init_mailbox(HttpfsMailbox& mailbox,
                              uint32_t payload_capacity = static_cast<uint32_t>(kHttpfsPayloadBytes));
@@ -192,12 +208,28 @@ public:
     static void shutdown_waiter(HttpfsMailbox& mailbox);
 
 private:
+    void init_default_block_cache();
+    std::shared_ptr<HttpfsBlockCache> acquire_block_cache() const noexcept;
     HttpfsStatus execute_roundtrip_locked(int64_t& out_result);
     size_t effective_capacity_locked() const;
     // One chunk (min(remaining, capacity) bytes, stored in *asked) under the lock: bytes read
     // (>= 0) or < 0 on error.
     int64_t read_chunk(int32_t handle, uint64_t offset, uint8_t* dst, size_t remaining, size_t* asked,
                        bool* retryable);
+    int64_t read_single_raw(int32_t handle, uint64_t offset, uint8_t* dst, size_t len, bool allow_retry);
+    int64_t read_uncached(int32_t handle, uint64_t offset, uint8_t* out, size_t len);
+    int64_t read_via_block_cache(HttpfsBlockCache& cache,
+                                 int32_t handle,
+                                 uint64_t offset,
+                                 uint8_t* out,
+                                 size_t len,
+                                 bool* out_handled);
+    bool try_read_cache_hit_only(HttpfsBlockCache& cache,
+                                 int32_t handle,
+                                 uint64_t offset,
+                                 uint8_t* out,
+                                 size_t len,
+                                 int64_t* out_got);
 
     HttpfsMailbox* mailbox_ = nullptr;
     ResponderCallback responder_;
@@ -206,6 +238,9 @@ private:
     RetryPolicy retry_;
     std::atomic<uint64_t> retried_chunks_{0};
     mutable HttpfsFairMutex mutex_;
+    mutable SrwLock cache_lock_;
+    std::shared_ptr<HttpfsBlockCache> block_cache_;
+    std::atomic<bool> has_block_cache_{false};
 };
 
 }  // namespace playgta6::os

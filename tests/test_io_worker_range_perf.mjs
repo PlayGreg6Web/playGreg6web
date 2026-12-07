@@ -145,7 +145,7 @@ function createControlledRangeFetch(urlBytesMap, options = {}) {
 
 test('W356: defaults enable +1 sequential prefetch on production slabs and support blockSize / maxRamCacheBytes / fast-boot profile', () => {
   assert.equal(DEFAULT_SLAB_SIZE, 2 * 1024 * 1024);
-  assert.equal(DEFAULT_SLAB_MAX_BYTES, 192 * 1024 * 1024);
+  assert.equal(DEFAULT_SLAB_MAX_BYTES, 256 * 1024 * 1024);
   assert.equal(MAX_SLAB_CACHE_BYTES, 256 * 1024 * 1024);
   assert.equal(DEFAULT_SLAB_PREFETCH_AHEAD, 1);
   assert.equal(DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE, 512 * 1024);
@@ -153,10 +153,10 @@ test('W356: defaults enable +1 sequential prefetch on production slabs and suppo
   assert.equal(SLAB_TUNING_PROFILES['fast-boot'].slabMaxBytes, 256 * 1024 * 1024);
   assert.equal(SLAB_TUNING_PROFILES['fast-boot'].prefetchAheadSlabs, 1);
 
-  // Default production cache: 2 MiB aligned slabs, 192 MiB LRU cap, +1 sequential prefetch
+  // Default production cache: 2 MiB aligned slabs, 256 MiB LRU cap, +1 sequential prefetch
   const defaultCache = new ImmutableHttpfsCache();
   assert.equal(defaultCache.slabSize, 2 * 1024 * 1024);
-  assert.equal(defaultCache.slabMaxBytes, 192 * 1024 * 1024);
+  assert.equal(defaultCache.slabMaxBytes, 256 * 1024 * 1024);
   assert.equal(defaultCache.prefetchAheadSlabs, 1);
   assert.equal(defaultCache.sequentialThresholdReads, 3);
 

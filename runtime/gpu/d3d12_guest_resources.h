@@ -456,6 +456,7 @@ public:
     void OMSetDepthBounds(float min_depth, float max_depth) override;
     void RSSetShadingRate(uint32_t rate, uint64_t combiners) override;
     void RSSetShadingRateImage(InterfaceArg<IResourceHost> image) override;
+    void DispatchMesh(uint32_t x, uint32_t y, uint32_t z) override;
     void WriteValue32(uint64_t address, uint32_t value, uint32_t a3, uint32_t a4) override;
     void WriteValue64(uint64_t address, uint32_t a2, uint64_t value, uint32_t a4) override;
     void Barrier(uint32_t group_count, uint64_t groups) override;

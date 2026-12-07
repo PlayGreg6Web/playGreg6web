@@ -3,6 +3,7 @@
 // Extracted from state_bridge.cpp to keep state_bridge.cpp within its file line budget.
 
 #include "gpu/state_bridge.h"
+#include "gpu/state_bridge_mesh_indirect.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -407,46 +408,85 @@ uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l, const MeshIntersta
 StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(PipelineLayoutRecord* base, uint32_t visibility,
                                                                         uint8_t binding_type) {
     std::lock_guard lock(objects_mutex_);
-    if (base == nullptr || base->groups.size() > kMeshOutputGroup) {
+    if (base == nullptr || base->mesh_base != nullptr) {
         return nullptr;
     }
-    PipelineLayoutRecord*& found = mesh_layouts_[MeshLayoutKey{base, visibility << 8 | binding_type}];
+    const bool group3_runtime_owned = base->groups.size() > kMeshOutputGroup &&
+                                      base->groups[kMeshOutputGroup] != nullptr &&
+                                      base->groups[kMeshOutputGroup]->runtime_owned;
+    if (!is_valid_mesh_base_group_count(base->groups.size(), kMeshOutputGroup, group3_runtime_owned)) {
+        return nullptr;
+    }
+    const uint32_t mesh_spec = (visibility << 8) | binding_type;
+    PipelineLayoutRecord*& found = mesh_layouts_[MeshLayoutKey{base, mesh_spec}];
     if (found != nullptr) {
         return found;
     }
-    std::vector<GroupLayoutRecord*> groups = base->groups;
+    const size_t user_groups = std::min<size_t>(base->groups.size(), kMeshOutputGroup);
+    std::vector<GroupLayoutRecord*> groups(base->groups.begin(), base->groups.begin() + user_groups);
     while (groups.size() < kMeshOutputGroup) {
         if (empty_group_layout_ == nullptr) {
             auto record = std::make_unique<GroupLayoutRecord>();
             record->id = allocate_id();
             record->header.id = record->id;
             record->runtime_owned = false;
+            record->content_hash = hash_combine64(splitmix64(0), 0);
+            record->content_hash = hash_combine64(record->content_hash, 0);
             empty_group_layout_ = record.get();
+            group_layouts_by_hash_[record->content_hash].push_back(empty_group_layout_);
             group_layouts_.push_back(std::move(record));
         }
         groups.push_back(empty_group_layout_);
     }
-    GpuBindGroupLayoutEntry entry{};
-    entry.binding = 0;
-    entry.visibility = visibility;
-    entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
-    entry.binding_type = binding_type;
-    GroupLayoutRecord* output = nullptr;
-    for (const auto& existing : group_layouts_) {
-        if (existing->runtime_owned && existing->layout_entries.size() == 1 &&
-            std::memcmp(&existing->layout_entries[0], &entry, sizeof(entry)) == 0) {
-            output = existing.get();
-            break;
-        }
-    }
+    const RuntimeGroup3Key g3_key{
+        base->rt_arena,
+        base->ro_pack,
+        base->st_spill,
+        base->ro_pack_visibility,
+        base->st_spill_visibility,
+        base->dyn_heap,
+        mesh_spec,
+    };
+    GroupLayoutRecord*& output = runtime_group3_layouts_[g3_key];
     if (output == nullptr) {
         auto record = std::make_unique<GroupLayoutRecord>();
         record->id = allocate_id();
         record->header.id = record->id;
-        record->header.entry_count = 1;
-        record->entries.push_back(entry);
-        record->layout_entries.push_back(entry);
-        record->joins.push_back(d3d::ShaderBinding{});
+        auto push_entry = [&](uint32_t binding, uint32_t vis, uint8_t btype) {
+            GpuBindGroupLayoutEntry entry{};
+            entry.binding = binding;
+            entry.visibility = vis;
+            entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+            entry.binding_type = btype;
+            record->entries.push_back(entry);
+            record->layout_entries.push_back(entry);
+            record->joins.push_back(d3d::ShaderBinding{});
+        };
+        push_entry(0u, visibility, binding_type);
+        if (base->ro_pack) {
+            push_entry(ro_pack::kBindBuffer, base->ro_pack_visibility,
+                       static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+        }
+        if (base->st_spill) {
+            push_entry(st_spill::kBindBuffer, base->st_spill_visibility,
+                       static_cast<uint8_t>(GpuBufferBindingType::Storage));
+        }
+        if (base->dyn_heap) {
+            for (uint32_t b = dyn_heap::kBindMeta; b <= dyn_heap::kBindCtx; ++b) {
+                push_entry(b, GpuShaderStageBits::Compute,
+                           static_cast<uint8_t>(b == dyn_heap::kBindCtx ? GpuBufferBindingType::Uniform
+                                                                        : GpuBufferBindingType::ReadOnlyStorage));
+            }
+        }
+        if (base->rt_arena) {
+            for (uint32_t b = rt_arena::kBindArena0; b <= rt_arena::kBindStats; ++b) {
+                push_entry(b, GpuShaderStageBits::Compute,
+                           static_cast<uint8_t>(b == rt_arena::kBindDirectory
+                                                    ? GpuBufferBindingType::ReadOnlyStorage
+                                                    : GpuBufferBindingType::Storage));
+            }
+        }
+        record->header.entry_count = static_cast<uint32_t>(record->layout_entries.size());
         record->runtime_owned = true;
         output = record.get();
         group_layouts_.push_back(std::move(record));
@@ -455,8 +495,17 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
     auto layout = std::make_unique<PipelineLayoutRecord>();
     layout->id = allocate_id();
     layout->groups = std::move(groups);
+    layout->rt_arena = base->rt_arena;
+    layout->rt_address_sources = base->rt_address_sources;
+    layout->ro_pack = base->ro_pack;
+    layout->ro_pack_visibility = base->ro_pack_visibility;
+    layout->ro_pack_entries = base->ro_pack_entries;
+    layout->dyn_heap = base->dyn_heap;
+    layout->st_spill = base->st_spill;
+    layout->st_spill_visibility = base->st_spill_visibility;
+    layout->st_spill_entries = base->st_spill_entries;
     layout->mesh_base = base;
-    layout->mesh_spec = visibility << 8 | binding_type;
+    layout->mesh_spec = mesh_spec;
     found = layout.get();
     pipeline_layouts_.push_back(std::move(layout));
     return found;
@@ -486,6 +535,213 @@ uint32_t StateBridgeDevice::mesh_output_group(const GroupLayoutRecord& group, Co
         });
     }
     return id;
+}
+
+void StateBridgeDevice::ensure_mesh_pipeline_materialized(MeshPipelineState* state) {
+    if (state == nullptr || state->materialized_.load(std::memory_order_acquire)) [[likely]] {
+        return;
+    }
+    std::lock_guard lock(mesh_materialize_mutex_);
+    if (state->materialized_.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    // Build compute sub-object (`stage_`) with its mesh-extended layout and deduplicated plans.
+    std::unique_ptr<ComputePipelineState> stage(new ComputePipelineState());
+    pso::D3D12ComputePsoDesc stage_desc{};
+    stage_desc.cs = state->mesh_shader_;
+    stage_desc.root_signature_id = state->root_signature_id_;
+    stage->key_ = pso::make_compute_pipeline_key(stage_desc);
+    stage->root_signature_ = state->root_signature_;
+    stage->cs_module_id_ = state->stage_cs_module_id_;
+    stage->diagnostics_ = state->stage_diagnostics_;
+    if (state->stage_base_layout_ != nullptr) {
+        stage->layout_ = mesh_layout(state->stage_base_layout_, GpuShaderStageBits::Compute,
+                                     static_cast<uint8_t>(GpuBufferBindingType::Storage));
+        if (stage->layout_ != nullptr && state->root_signature_ != nullptr) {
+            stage->plans_ = intern_bind_group_plans(*state->root_signature_, stage->layout_, d3d::WebGpuStage::Compute);
+            stage->ro_pack_plan_ = build_ro_pack_plan(*state->root_signature_, stage->layout_, d3d::WebGpuStage::Compute);
+            stage->st_spill_plan_ =
+                build_st_spill_plan(*state->root_signature_, stage->layout_, d3d::WebGpuStage::Compute);
+        }
+    }
+    if (stage->cs_module_id_ != 0) {
+        stage->pipeline_id_ = pipeline_cache_->acquire(stage->key_).pipeline_id;
+    }
+
+    // Build graphics sub-object (`draw_`) with its mesh-extended layout and deduplicated plans.
+    pso::D3D12GraphicsPsoDesc draw_desc{};
+    draw_desc.root_signature_id = state->root_signature_id_;
+    draw_desc.vs = state->draw_vs_;
+    draw_desc.ps = state->draw_ps_;
+    if (state->draw_state_ != nullptr) {
+        const MeshDrawState& ds = *state->draw_state_;
+        draw_desc.ds = ds.ds;
+        draw_desc.hs = ds.hs;
+        draw_desc.gs = ds.gs;
+        draw_desc.as = ds.as;
+        draw_desc.ms = ds.ms;
+        draw_desc.ps_output_mask = ds.ps_output_mask;
+        draw_desc.stream_output_enabled = ds.stream_output_enabled;
+        draw_desc.BlendState = ds.blend_state;
+        draw_desc.SampleMask = ds.sample_mask;
+        draw_desc.RasterizerState = ds.rasterizer_state;
+        draw_desc.DepthStencilState = ds.depth_stencil_state;
+        draw_desc.IBStripCutValue = ds.ib_strip_cut_value;
+        draw_desc.PrimitiveTopologyType = ds.primitive_topology_type;
+        draw_desc.NumRenderTargets = ds.num_render_targets;
+        for (uint32_t i = 0; i < pso::kD3D12SimultaneousRenderTargetCount; ++i) {
+            draw_desc.RTVFormats[i] = ds.rtv_formats[i];
+        }
+        draw_desc.DSVFormat = ds.dsv_format;
+        draw_desc.SampleDesc = ds.sample_desc;
+    }
+    pso::PipelineKeyOptions key_options;
+    key_options.features = options_.features;
+    key_options.max_color_attachment_bytes_per_sample = options_.max_color_attachment_bytes_per_sample;
+    std::unique_ptr<GraphicsPipelineState> draw(new GraphicsPipelineState(draw_desc, key_options));
+    draw->root_signature_ = state->root_signature_;
+    draw->vs_module_id_ = state->draw_vs_module_id_;
+    draw->fs_module_id_ = state->draw_fs_module_id_;
+    draw->diagnostics_ = state->draw_diagnostics_;
+    if (state->draw_base_layout_ != nullptr) {
+        draw->layout_ = mesh_layout(state->draw_base_layout_, GpuShaderStageBits::Vertex,
+                                    static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+        if (draw->layout_ != nullptr && state->root_signature_ != nullptr) {
+            draw->plans_ = intern_bind_group_plans(*state->root_signature_, draw->layout_,
+                                                   d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
+            draw->ro_pack_plan_ = build_ro_pack_plan(*state->root_signature_, draw->layout_,
+                                                     d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
+        }
+    }
+
+    state->stage_ = std::move(stage);
+    state->draw_ = std::move(draw);
+    state->draw_state_.reset();
+    state->materialized_.store(true, std::memory_order_release);
+}
+
+bool CommandListBridge::prepare_mesh_stage() {
+    device_.ensure_mesh_pipeline_materialized(mesh_pso_);
+    ComputePipelineState* stage = mesh_pso_->stage_.get();
+    if (stage == nullptr || stage->layout_ == nullptr || stage->plans_ == nullptr ||
+        stage->plans_->size() != stage->layout_->groups.size() ||
+        prepare_compute_dispatch(stage, d3d::BindPoint::Graphics) == nullptr) {
+        return false;
+    }
+    return true;
+}
+
+bool CommandListBridge::prepare_mesh_draw() {
+    device_.ensure_mesh_pipeline_materialized(mesh_pso_);
+    GraphicsPipelineState* draw = mesh_pso_->draw_.get();
+    if (draw == nullptr || draw->layout_ == nullptr || draw->plans_ == nullptr ||
+        draw->plans_->size() != draw->layout_->groups.size()) {
+        return false;
+    }
+    if (graphics_pso_ != draw) {
+        graphics_pso_ = draw;
+        tracker_.SetPipelineState(&draw->pso_);
+    }
+    // The emulated mesh output is a triangle list whatever topology the list has set.
+    const pso::D3DPrimitiveTopology topology = tracker_.variant_state().topology;
+    tracker_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+    const bool ok = prepare_render_draw();
+    tracker_.IASetPrimitiveTopology(topology);
+    return ok;
+}
+
+void CommandListBridge::mesh_compute_prologue(ComputePipelineState* stage,
+                                              bool copy_in_write_only,
+                                              std::vector<StorageRedirect>* active) {
+    collect_active_compute_redirects(compute_groups_, redirects_, active);
+    if (!active->empty()) {
+        note_redirects_used(*active);
+    }
+    bool copied_in = emit_compute_redirects_in(
+        *active,
+        copy_in_write_only,
+        [this](const StorageRedirect& r) { return emit_stencil_twin_in(r); },
+        [this](const StorageRedirect& r) { return emit_depth_twin_in(r); },
+        [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
+    copied_in = emit_home_copies(true) || copied_in;
+    if (copied_in && stage != nullptr) {
+        rebind_compute_pipeline_and_groups(encoder_, stage->pipeline_id_, compute_groups_);
+    }
+}
+
+void CommandListBridge::mesh_compute_epilogue(ComputePipelineState* stage,
+                                              std::vector<StorageRedirect>* active) {
+    const bool homes_out = emit_home_copies(false);
+    if (stage != nullptr && stage->layout_ != nullptr && stage->layout_->dyn_heap) {
+        pass_home_tracker_.freshness().invalidate_all();
+    }
+    record_compute_written_textures(compute_groups_, &dispatch_written_);
+    flush_st_spill();
+    if (stage != nullptr && stage->layout_ != nullptr && stage->layout_->rt_arena) {
+        GpuReadbackBufferPayload rb{};
+        uint32_t stats_buffer = 0;
+        if (device_.rt_fault_readback_begin(&rb, &stats_buffer)) {
+            Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), stats_buffer);
+        }
+    }
+    emit_compute_redirects_out(
+        *active,
+        [this](const StorageRedirect& r) {
+            for (uint32_t layer = r.base_layer; layer < r.base_layer + r.layer_count; ++layer) {
+                stencil_twin_.note_twin_written(r.texture, r.mip, layer);
+            }
+            stencil_twin_flush_[r.texture] = r;
+            emit_stencil_twin_out(r);
+        },
+        [this](const StorageRedirect& r) {
+            for (uint32_t layer = r.base_layer; layer < r.base_layer + r.layer_count; ++layer) {
+                depth_twin_.note_twin_written(r.texture, r.mip, layer);
+            }
+            depth_twin_flush_[r.texture] = r;
+            emit_depth_twin_out(r);
+        },
+        [this](const StorageRedirect& r) { emit_storage_conversion(r, false); });
+    if (!active->empty() || homes_out) {
+        compute_pipeline_bound_ = 0;
+        compute_groups_.clear();
+        active->clear();
+    }
+}
+
+bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
+    if (!writable()) {
+        return false;
+    }
+    const uint64_t groups = uint64_t{x} * y * z;
+    if (mesh_pso_ == nullptr || x > kMaxIndirectWorkgroups || y > kMaxIndirectWorkgroups ||
+        z > kMaxIndirectWorkgroups || groups > mesh_max_groups(mesh_pso_->output_)) {
+        ++stats_.mesh_skipped;
+        diagnostics_ |= BridgeDiag::DrawSkipped;
+        return false;
+    }
+    if (groups == 0) {
+        return true;  // no groups
+    }
+    if (!prepare_mesh_stage()) {
+        ++stats_.mesh_skipped;
+        diagnostics_ |= BridgeDiag::DrawSkipped;
+        return false;
+    }
+    ComputePipelineState* stage = mesh_pso_->stage_.get();
+    std::vector<StorageRedirect> active;
+    mesh_compute_prologue(stage, /*copy_in_write_only=*/false, &active);
+    encoder_.dispatch_compute(x, y, z);
+    ++stats_.dispatches;
+    mesh_compute_epilogue(stage, &active);
+    if (!prepare_mesh_draw()) {
+        ++stats_.mesh_skipped;
+        return false;
+    }
+    encoder_.draw(static_cast<uint32_t>(groups) * mesh_pso_->output_.max_primitives * 3u, 1, 0, 0);
+    ++stats_.draws;
+    ++stats_.mesh_dispatches;
+    return true;
 }
 
 }  // namespace playgta6::gpu::bridge

@@ -206,7 +206,14 @@ pub(super) fn parse_manifest_stage(value: &str) -> Option<(ShaderStage, bool)> {
         || value.eq_ignore_ascii_case("fs")
     {
         Some((ShaderStage::Fragment, false))
-    } else if value.eq_ignore_ascii_case("compute") || value.eq_ignore_ascii_case("cs") {
+    } else if value.eq_ignore_ascii_case("compute")
+        || value.eq_ignore_ascii_case("cs")
+        || value.eq_ignore_ascii_case("as")
+        || value.eq_ignore_ascii_case("amplification")
+        || value.eq_ignore_ascii_case("amplification_shader")
+        || value.eq_ignore_ascii_case("amplification-shader")
+        || value.eq_ignore_ascii_case("amplificationshader")
+    {
         Some((ShaderStage::Compute, false))
     } else if value.eq_ignore_ascii_case("mesh")
         || value.eq_ignore_ascii_case("ms")

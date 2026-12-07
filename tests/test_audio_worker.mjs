@@ -1255,11 +1255,12 @@ test('W170 AudioMixerWorker resamples 44.1 kHz <-> 48 kHz (including 5.1 Bink2 i
   });
   const ack = replies[replies.length - 1];
   assert.equal(ack.id, 10);
-  assert.equal(ack.pushedFrames, 480);
+  // Chunk 0 emits 479 frames (carrying the final fractional frame across the chunk boundary with zero flat-hold).
+  assert.equal(ack.pushedFrames, 479);
   assert.equal(ack.droppedFrames, 0);
 
-  const pulled48 = new Float32Array(480 * 2);
-  assert.equal(worker.pullSamples(pulled48), 480);
+  const pulled48 = new Float32Array(479 * 2);
+  assert.equal(worker.pullSamples(pulled48), 479);
   let sumSqErr = 0;
   for (let f = 0; f < 478; f++) {
     const expected = Math.sin((2 * Math.PI * 1000 * f) / 48000) * 0.5;
@@ -1280,7 +1281,7 @@ test('W170 AudioMixerWorker resamples 44.1 kHz <-> 48 kHz (including 5.1 Bink2 i
 
   const stats48 = worker.getStats();
   assert.equal(stats48.downmixedFrames, 441);
-  assert.equal(stats48.resampledFrames, 480);
+  assert.equal(stats48.resampledFrames, 479);
   assert.equal(stats48.rejectedPackets, 3);
 
   // 3. Reverse direction: 48 kHz -> 44.1 kHz worker (480 frames -> exact 441 frames).
@@ -2169,10 +2170,10 @@ test('W235 guest PCM ring resampling (44.1 kHz -> 48 kHz), validation, telemetry
 
   const rsDrain = worker.drainGuestPcmRing(441);
   assert.equal(rsDrain.framesDrained, 441);
-  assert.equal(rsDrain.pushedFrames, 480);
+  assert.equal(rsDrain.pushedFrames, 479);
 
-  const pulled48 = new Float32Array(480 * 2);
-  assert.equal(worker.pullSamples(pulled48), 480);
+  const pulled48 = new Float32Array(479 * 2);
+  assert.equal(worker.pullSamples(pulled48), 479);
   let sumSq = 0;
   for (let f = 0; f < 478; f++) {
     const exp = Math.sin((2 * Math.PI * 1000 * f) / 48000) * 0.5;
@@ -2590,7 +2591,7 @@ test('W299 sanitized audio-stats telemetry surfaces all new fields, sanitizes di
   });
 
   const mock = createMockGuestPcmRing({ capacitySamples: 64, baseOffset: 64 });
-  worker.attachGuestPcmRing({ ...mock.descriptor, quantumFrames: 16 });
+  worker.attachGuestPcmRing({ ...mock.descriptor, quantumFrames: 16, softClip: true });
   assert.equal(mock.producerPush(new Float32Array([Number.NaN, 2.2, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5])), 8);
 
   // Trigger partial underrun + fade-out + sanitization + soft-clip, then recovery + fade-in.

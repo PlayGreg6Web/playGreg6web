@@ -313,6 +313,9 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
         {wgpu::FeatureName::TextureCompressionBC, &DeviceFeatures::bc},
         {wgpu::FeatureName::Depth32FloatStencil8, &DeviceFeatures::depth32_stencil8},
         {wgpu::FeatureName::Float32Filterable, &DeviceFeatures::float32_filterable},
+        {wgpu::FeatureName::Float32Blendable, &DeviceFeatures::float32_blendable},
+        {wgpu::FeatureName::DepthClipControl, &DeviceFeatures::depth_clip_control},
+        {wgpu::FeatureName::DualSourceBlending, &DeviceFeatures::dual_source_blending},
         {wgpu::FeatureName::BGRA8UnormStorage, &DeviceFeatures::bgra8_storage},
         {wgpu::FeatureName::RG11B10UfloatRenderable, &DeviceFeatures::rg11b10_renderable},
         {wgpu::FeatureName::TextureFormatsTier1, &DeviceFeatures::tier1},
@@ -633,6 +636,13 @@ void NativeExecutor::Impl::create_offscreen() {
     td.dimension = wgpu::TextureDimension::e2D;
     td.size = {swap_width, swap_height, 1};
     td.format = swap_format;
+    wgpu::TextureFormat view_fmt = wgpu::TextureFormat::Undefined;
+    const uint8_t sibling_code = compatible_view_format_code(wgpu_format_code(swap_format));
+    if (sibling_code != 0) {
+        view_fmt = wgpu_format(sibling_code);
+        td.viewFormatCount = 1;
+        td.viewFormats = &view_fmt;
+    }
     offscreen = device.CreateTexture(&td);
 }
 
@@ -684,6 +694,25 @@ void NativeExecutor::Impl::configure_surface(uint32_t w, uint32_t h) {
     cfg.height = h;
     cfg.alphaMode = wgpu::CompositeAlphaMode::Opaque;  // the worker's DEFAULT_ALPHA_MODE
     cfg.presentMode = pick_present_mode();
+    wgpu::TextureFormat view_fmt = wgpu::TextureFormat::Undefined;
+    const uint8_t sibling_code = compatible_view_format_code(wgpu_format_code(swap_format));
+    if (sibling_code != 0) {
+        const wgpu::TextureFormat sibling = wgpu_format(sibling_code);
+        wgpu::SurfaceCapabilities caps{};
+        if (surface.GetCapabilities(adapter_handle, &caps) == wgpu::Status::Success) {
+            for (size_t i = 0; i < caps.formatCount; ++i) {
+                if (caps.formats[i] == sibling) {
+                    view_fmt = sibling;
+                    break;
+                }
+            }
+        }
+    }
+    surface_srgb_view_supported = (view_fmt != wgpu::TextureFormat::Undefined);
+    if (surface_srgb_view_supported) {
+        cfg.viewFormatCount = 1;
+        cfg.viewFormats = &view_fmt;
+    }
     surface.Configure(&cfg);
     swap_width = w;
     swap_height = h;
@@ -712,6 +741,7 @@ void NativeExecutor::Impl::set_swapchain_format(uint8_t code) {
     stream_format = f;
     if (f == swap_format) return;
     swap_format = f;
+    surface_srgb_view_supported = false;
     if (surface) {
         surface_configured = false;
         surface_state.invalidate();
@@ -796,11 +826,8 @@ void NativeExecutor::Impl::release_device_objects() {
     intermediate_view = nullptr;
     intermediate_format = wgpu::TextureFormat::Undefined;
     intermediate_w = intermediate_h = 0;
-    blit_module = nullptr;
-    blit_sampler = nullptr;
-    blit_pipeline = nullptr;
-    blit_pipeline_format = wgpu::TextureFormat::Undefined;
-    blit_bind_group = nullptr;
+    blit_cache.reset();
+    surface_srgb_view_supported = false;
     have_last_frame = false;
     ov_tex = nullptr;
     ov_view = nullptr;
@@ -912,6 +939,8 @@ bool NativeExecutor::Impl::fail_fatal(const std::string& why) {
 
 bool NativeExecutor::Impl::features_equal(const DeviceFeatures& a, const DeviceFeatures& b) {
     return a.bc == b.bc && a.depth32_stencil8 == b.depth32_stencil8 && a.float32_filterable == b.float32_filterable &&
+           a.float32_blendable == b.float32_blendable && a.depth_clip_control == b.depth_clip_control &&
+           a.dual_source_blending == b.dual_source_blending &&
            a.bgra8_storage == b.bgra8_storage && a.rg11b10_renderable == b.rg11b10_renderable && a.tier1 == b.tier1 &&
            a.timestamp_query == b.timestamp_query;
 }
