@@ -1248,10 +1248,12 @@ fn simultaneous_ro_pack_and_st_spill_reserves_sb_slot_without_starvation() {
 
         assert!(ro_pack.is_some(), "ro_pack must fire on 14 UB + 15 SB + 10 ST");
         assert!(st_spill.is_some(), "st_spill must fire without SB starvation");
+        assert_eq!(ro_pack.as_ref().unwrap().direct, vec![40]);
         let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
         assert!(audit.within_limits(), "audit must fit limits: {audit:?}");
         assert_eq!(audit.counts.uniform_buffers, 12);
-        assert_eq!(audit.counts.storage_buffers, 16);
+        assert_eq!(audit.counts.storage_buffers, 15);
+        assert_eq!(StageBindingCounts::from_naga_module(&module).storage_buffers, 16);
         assert_eq!(audit.counts.storage_textures, 8);
         let emitted = validate_and_roundtrip(&module);
         assert!(emitted.contains("pg6_ro_pack") && emitted.contains("pg6_st_spill"));

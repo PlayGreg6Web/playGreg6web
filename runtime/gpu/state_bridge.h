@@ -977,8 +977,7 @@ private:
         bool rt_arena = false, ro_pack = false, st_spill = false;
         uint32_t ro_pack_visibility = 0, st_spill_visibility = 0;
         bool dyn_heap = false;
-        uint32_t mesh_spec = 0;
-        uint32_t ro_pack_direct = 0;
+        uint32_t mesh_spec = 0, ro_pack_direct = 0;
         bool operator==(const RuntimeGroup3Key& o) const noexcept {
             return rt_arena == o.rt_arena && ro_pack == o.ro_pack && st_spill == o.st_spill &&
                    ro_pack_visibility == o.ro_pack_visibility && st_spill_visibility == o.st_spill_visibility &&
@@ -989,8 +988,7 @@ private:
         size_t operator()(const RuntimeGroup3Key& k) const noexcept {
             const uint64_t flags = (k.rt_arena ? 1ull : 0ull) | (k.ro_pack ? 2ull : 0ull) |
                                    (k.st_spill ? 4ull : 0ull) | (k.dyn_heap ? 8ull : 0ull);
-            uint64_t h = splitmix64((flags << 32) | (uint64_t{k.ro_pack_direct} << 16) | k.ro_pack_visibility);
-            h = hash_combine64(h, k.st_spill_visibility);
+            const uint64_t h = hash_combine64(splitmix64((flags << 32) | (uint64_t{k.ro_pack_direct} << 16) | k.ro_pack_visibility), k.st_spill_visibility);
             return static_cast<size_t>(hash_combine64(h, k.mesh_spec));
         }
     };
@@ -1014,11 +1012,9 @@ private:
     struct RuntimeGroup3BindGroupKeyHash {
         size_t operator()(const RuntimeGroup3BindGroupKey& k) const noexcept {
             uint64_t h = hash_combine64(splitmix64((uint64_t{k.layout_id} << 32) | k.ro_buffer_id), k.ro_byte_offset);
-            h = hash_combine64(h, k.ro_byte_size);
-            h = hash_combine64(h, (uint64_t{k.st_buffer_id} << 2) | (k.rt_arena ? 1ull : 0ull) | (k.mesh_output ? 2ull : 0ull));
+            h = hash_combine64(hash_combine64(h, k.ro_byte_size), (uint64_t{k.st_buffer_id} << 2) | (k.rt_arena ? 1ull : 0ull) | (k.mesh_output ? 2ull : 0ull));
             h = hash_combine64(hash_combine64(h, k.st_byte_offset), k.st_byte_size);
-            h = hash_combine64(hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena), k.dyn_ctx);
-            return static_cast<size_t>(hash_combine64(h, k.direct.hash()));
+            return static_cast<size_t>(hash_combine64(hash_combine64(hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena), k.dyn_ctx), k.direct.hash()));
         }
     };
     struct StSpillScatterGroupKey {

@@ -1607,9 +1607,7 @@ mod tests {
         };
 
         let ro_pack = StageRoPack {
-            group: RO_PACK_BIND_GROUP,
-            binding: RO_PACK_BINDING,
-            direct: Vec::new(),
+            group: RO_PACK_BIND_GROUP, binding: RO_PACK_BINDING, direct: Vec::new(),
             entries: vec![RoPackEntry {
                 slot: 0,
                 kind: SidecarBindingKind::Uniform,
@@ -1767,10 +1765,7 @@ mod tests {
         // 3) Empty entries: omits stage-level ro_pack and st_spill.
         let mut with_empty = make_output(
             Some(StageRoPack {
-                group: RO_PACK_BIND_GROUP,
-                binding: RO_PACK_BINDING,
-                direct: Vec::new(),
-                entries: Vec::new(),
+                group: RO_PACK_BIND_GROUP, binding: RO_PACK_BINDING, direct: Vec::new(), entries: Vec::new(),
             }),
             Some(StageStSpill {
                 group: ST_SPILL_BIND_GROUP,

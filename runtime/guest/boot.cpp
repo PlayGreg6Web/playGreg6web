@@ -5054,15 +5054,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (const std::string_view ru = json_value(json, "ro_pack_uncapped"); ru == "true" || ru == "false") {
         config.ro_pack_uncapped = ru == "true";
     }
-    if (json_uint(json, "section_open_va", n)) {
-        config.section_open_va = n;
-    }
-    if (json_uint(json, "section_close_va", n)) {
-        config.section_close_va = n;
-    }
-    if (json_uint(json, "section_report_ms", n)) {
-        config.section_report_ms = n;
-    }
+    if (json_uint(json, "section_open_va", n)) config.section_open_va = n;
+    if (json_uint(json, "section_close_va", n)) config.section_close_va = n;
+    if (json_uint(json, "section_report_ms", n)) config.section_report_ms = n;
     if (json_uint32(json, "wait_profile_ms", u32)) {
         config.wait_profile_ms = u32;
     }

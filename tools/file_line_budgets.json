@@ -102,7 +102,7 @@
     "shaders/src/rdna2_to_wgsl/tests_analysis.rs": 4363,
     "shaders/src/rdna2_to_wgsl/tests_stage_limits.rs": 2199,
     "shaders/src/rdna2_to_wgsl/types.rs": 1792,
-    "shaders/src/reflect/sidecar.rs": 3464,
+    "shaders/src/reflect/sidecar.rs": 3458,
     "shaders/src/reflect/tests.rs": 2872,
     "shaders/src/wave_emul/ir_analysis.rs": 1688,
     "shaders/src/wave_emul/wgsl_helpers.rs": 1642,
