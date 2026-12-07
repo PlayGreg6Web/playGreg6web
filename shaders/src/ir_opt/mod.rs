@@ -67,6 +67,7 @@
 
 mod algebraic;
 mod bool_bitwise;
+mod bounds_guard_opt;
 mod cfg_coalesce;
 mod coalesce_locals;
 mod compact;
@@ -100,6 +101,8 @@ mod tests_bool_bitwise;
 mod tests_compute_perf;
 #[cfg(test)]
 mod tests_dispatch_loops_coalesce;
+#[cfg(test)]
+mod tests_bounds_guard_opt;
 #[cfg(test)]
 mod tests_scoped_single_def;
 
@@ -758,6 +761,7 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
             break;
         }
     }
+    bounds_guard_opt::optimize_function_bounds_guards(ctx, func, &mut total);
 
     // Post-fixpoint pass: coalesce trivial copy pairs and non-interfering same-type locals AFTER
     // all forwarding, DSE, and scalar retyping have converged (#2419).

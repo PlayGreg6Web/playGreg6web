@@ -426,8 +426,14 @@ fn raw_mubuf_load_dwordx4_zero_fills_oob_and_guards_index_wrap() {
         out.wgsl
     );
     assert!(
-        out.wgsl.matches(">=").count() >= 3,
-        "raw MUBUF load_dwordx4 must guard dword indices 1..3 against u32 wrap-around (`idx_k >= base_dword`):\n{}",
+        out.wgsl.matches("select(0u, ").count() >= 4,
+        "raw MUBUF load_dwordx4 must zero-fill all 4 dwords on OOB:\n{}",
+        out.wgsl
+    );
+    assert_eq!(
+        out.wgsl.matches(">=").count(),
+        0,
+        "overflow-free `>> 2u` dword base should fold redundant `idx_k >= base_dword` wrap checks:\n{}",
         out.wgsl
     );
     assert_wgsl_valid(&out.wgsl);
