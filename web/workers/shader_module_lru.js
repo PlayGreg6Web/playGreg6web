@@ -79,18 +79,21 @@
   // modules (~70 KiB WGSL each on average). At 256 modules / 48 MiB the module count bound first
   // (24 MiB resident) and ~360 evicted modules per run were re-created, each a synchronous WGSL parse
   // on Chrome's GPU main thread; #3099 raised the count to 1024 so the byte budget binds. The byte
-  // budget sets both bounds here: 48 MiB (1024 modules) by default, 24 MiB when navigator.deviceMemory
-  // reports < 8 GiB (each live module keeps its parsed AST in the GPU process: one run at ~770 live
-  // modules used ~3.4 GB more GPU-process memory than at 256). `?shaderModuleMb=N` (8..1024) overrides;
-  // the module bound is then MODULES_PER_MIB per MiB, at least 1024.
+  // budget sets both bounds here, by navigator.deviceMemory (each live module keeps its parsed AST in the
+  // GPU process: one run at ~770 live modules used ~3.4 GB more GPU-process memory than at 256):
+  // >= 8 GiB (or unknown) 256 MiB / 4096 modules, 4..8 GiB 96 MiB / 1536, < 4 GiB 48 MiB / 1024.
+  // `?shaderModuleMb=N` (8..1024) overrides; the module bound is then MODULES_PER_MIB per MiB, at least 1024.
   // In game the budget still bound: Chrome's GPU main thread spent ~2/3 of its time re-creating evicted
   // modules. Pack metadata averages ~66 KiB WGSL per module (median ~53 KiB, p99 ~245 KiB), so the
-  // ~1.3k-module in-game working set needs ~86 MiB: the default is 96 MiB (1536 modules), 48 MiB below
-  // 8 GiB. WORKER_LRU_POLICY also keeps modules a pipeline create used in the last PROTECT_FRAMES
+  // ~1.3k-module in-game working set needs ~86 MiB. A later in-game run held ~144 MiB of modules in
+  // use, so 96 MiB / 1536 kept evicting and recreating (~51% of GPU-process main-thread time in
+  // createShaderModule, ~51% of worker time in V8 GC); at 512 MiB there were 0 recreates and GC was ~3%.
+  // Hence 256 MiB / 4096 on >= 8 GiB devices. WORKER_LRU_POLICY also keeps modules a pipeline create used in the last PROTECT_FRAMES
   // presents, up to HARD_CEILING_FACTOR x the budget, so a burst of new pipelines doesn't evict
   // modules that are still being referenced.
   const MIB = 1024 * 1024;
-  const WORKER_WGSL_BUDGET_MIB = 96;
+  const WORKER_WGSL_BUDGET_MIB = 256;
+  const WORKER_WGSL_BUDGET_MIB_MID_MEMORY = 96;
   const WORKER_WGSL_BUDGET_MIB_LOW_MEMORY = 48;
   const MODULES_PER_MIB = 16;
   const DEFAULT_WORKER_MAX_LIVE = 1024;
@@ -107,7 +110,11 @@
         : typeof navigator !== 'undefined' && navigator
           ? navigator.deviceMemory
           : undefined;
-    return typeof mem === 'number' && mem > 0 && mem < 8 ? WORKER_WGSL_BUDGET_MIB_LOW_MEMORY : WORKER_WGSL_BUDGET_MIB;
+    if (typeof mem === 'number' && mem > 0) {
+      if (mem < 4) return WORKER_WGSL_BUDGET_MIB_LOW_MEMORY;
+      if (mem < 8) return WORKER_WGSL_BUDGET_MIB_MID_MEMORY;
+    }
+    return WORKER_WGSL_BUDGET_MIB;
   }
 
   /**
