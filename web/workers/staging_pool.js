@@ -6,6 +6,23 @@
 // web/workers/texture_formats.js (4-byte copyBufferToBuffer & 256-byte copyBufferToTexture).
 
 (function (root) {
+  const sharedUploadProbe = (function () {
+    const ext =
+      (root && root.PlayGta6SharedUploadProbe) ||
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6SharedUploadProbe) ||
+      (typeof require === 'function' ? (() => { try { return require('./shared_upload_probe.js'); } catch (_) { return null; } })() : null);
+    if (ext && typeof ext.tryWriteBufferShared === 'function') return ext;
+    const wb = typeof WeakMap === 'function' ? new WeakMap() : null;
+    const isTE = (e) => e instanceof TypeError || (e !== null && typeof e === 'object' && e.name === 'TypeError');
+    return {
+      tryWriteBufferShared(q, b, o, d) {
+        if (!q || typeof q.writeBuffer !== 'function' || (wb && wb.get(q) === false)) return false;
+        try { q.writeBuffer(b, o, d); if (wb) wb.set(q, true); return true; }
+        catch (e) { if (isTE(e)) { if (wb) wb.set(q, false); return false; } throw e; }
+      },
+    };
+  })();
+
   const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MiB
   const DEFAULT_MAX_WRITE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB cap per queue.writeBuffer / chunked buffer upload
   const MODERATE_PRESSURE_WRITE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB cap under moderate/elevated pressure
@@ -3267,6 +3284,7 @@
       let firstOffset = 0;
 
       if (copySize > chunkMax) {
+        let usedSabCopy = false;
         for (let off = 0; off < src.byteLength; off += chunkMax) {
           const rawChunkLen = Math.min(chunkMax, src.byteLength - off);
           const alignedChunkLen = alignBufferSize(rawChunkLen);
@@ -3296,12 +3314,21 @@
             }
           } else if (!fromSab && !chunkNeedsPad) {
             this.device.queue.writeBuffer(sliceBuffer, sliceOffset, srcChunk);
+          } else if (
+            fromSab &&
+            !chunkNeedsPad &&
+            sharedUploadProbe.tryWriteBufferShared(this.device.queue, sliceBuffer, sliceOffset, srcChunk)
+          ) {
+            // Zero-copy SAB chunk writeBuffer succeeded.
           } else {
             const scratch = this._acquireUploadScratch(alignedChunkLen);
             const dst = this._getUploadScratchView(scratch, alignedChunkLen);
             dst.set(srcChunk, 0);
             if (chunkNeedsPad) {
               dst.fill(0, rawChunkLen, alignedChunkLen);
+            }
+            if (fromSab) {
+              usedSabCopy = true;
             }
             this.device.queue.writeBuffer(sliceBuffer, sliceOffset, dst);
           }
@@ -3312,7 +3339,7 @@
         if (needsPad) {
           this._alignPadCount += 1;
         }
-        if (fromSab && this.mode !== STAGING_MODE.MAPPED) {
+        if (usedSabCopy) {
           this._sabCopyCount += 1;
         }
         this._chunkedWrites += 1;
@@ -3335,22 +3362,26 @@
             sliceView.fill(0, src.byteLength, copySize);
             this._alignPadCount += 1;
           }
+        } else if (!fromSab && !needsPad) {
+          this.device.queue.writeBuffer(firstBuffer, firstOffset, src);
+        } else if (
+          fromSab &&
+          !needsPad &&
+          sharedUploadProbe.tryWriteBufferShared(this.device.queue, firstBuffer, firstOffset, src)
+        ) {
+          // Zero-copy SAB direct writeBuffer succeeded.
         } else {
-          if (!fromSab && !needsPad) {
-            this.device.queue.writeBuffer(firstBuffer, firstOffset, src);
-          } else {
-            const scratch = this._acquireUploadScratch(copySize);
-            const dst = this._getUploadScratchView(scratch, copySize);
-            dst.set(src, 0);
-            if (needsPad) {
-              dst.fill(0, src.byteLength, copySize);
-              this._alignPadCount += 1;
-            }
-            if (fromSab) {
-              this._sabCopyCount += 1;
-            }
-            this.device.queue.writeBuffer(firstBuffer, firstOffset, dst);
+          const scratch = this._acquireUploadScratch(copySize);
+          const dst = this._getUploadScratchView(scratch, copySize);
+          dst.set(src, 0);
+          if (needsPad) {
+            dst.fill(0, src.byteLength, copySize);
+            this._alignPadCount += 1;
           }
+          if (fromSab) {
+            this._sabCopyCount += 1;
+          }
+          this.device.queue.writeBuffer(firstBuffer, firstOffset, dst);
         }
 
         encoder.copyBufferToBuffer(firstBuffer, firstOffset, dstBuffer, dstOffset, copySize);
@@ -3515,22 +3546,34 @@
         }
         const fromSab = isSharedBuffer(src.buffer);
         const chunkMax = this._effectiveMaxWriteChunkBytes;
+        let usedSabCopy = false;
         if (alignedBytesPerRow === unalignedBytesPerRow) {
           if (!fromSab) {
             const payload = src.byteLength === stagedBytes ? src : src.subarray(0, stagedBytes);
             this._writeBufferChunked(sliceBuffer, sliceOffset, payload);
           } else if (stagedBytes <= chunkMax) {
-            const scratch = this._acquireUploadScratch(stagedBytes);
-            const payload = this._getUploadScratchView(scratch, stagedBytes);
-            payload.set(src.byteLength === stagedBytes ? src : src.subarray(0, stagedBytes), 0);
-            this.device.queue.writeBuffer(sliceBuffer, sliceOffset, payload);
+            const srcPayload = src.byteLength === stagedBytes ? src : src.subarray(0, stagedBytes);
+            if (!sharedUploadProbe.tryWriteBufferShared(this.device.queue, sliceBuffer, sliceOffset, srcPayload)) {
+              const scratch = this._acquireUploadScratch(stagedBytes);
+              const payload = this._getUploadScratchView(scratch, stagedBytes);
+              payload.set(srcPayload, 0);
+              this.device.queue.writeBuffer(sliceBuffer, sliceOffset, payload);
+              usedSabCopy = true;
+            }
           } else {
-            const scratch = this._acquireUploadScratch(chunkMax);
+            let scratch = null;
             for (let off = 0; off < stagedBytes; off += chunkMax) {
               const len = Math.min(chunkMax, stagedBytes - off);
-              const payload = this._getUploadScratchView(scratch, len);
-              payload.set(src.subarray(off, off + len), 0);
-              this.device.queue.writeBuffer(sliceBuffer, sliceOffset + off, payload);
+              const srcChunk = src.subarray(off, off + len);
+              if (!sharedUploadProbe.tryWriteBufferShared(this.device.queue, sliceBuffer, sliceOffset + off, srcChunk)) {
+                if (scratch === null) {
+                  scratch = this._acquireUploadScratch(chunkMax);
+                }
+                const payload = this._getUploadScratchView(scratch, len);
+                payload.set(srcChunk, 0);
+                this.device.queue.writeBuffer(sliceBuffer, sliceOffset + off, payload);
+                usedSabCopy = true;
+              }
             }
             this._chunkedWrites += 1;
           }
@@ -3578,8 +3621,11 @@
             }
             this._chunkedWrites += 1;
           }
+          if (fromSab) {
+            usedSabCopy = true;
+          }
         }
-        if (fromSab) {
+        if (usedSabCopy) {
           this._sabCopyCount += 1;
         }
       }

@@ -815,7 +815,10 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                         })
                     }
                     IntIdentity::BinaryWithLiteral { op, left, rhs }
-                        if !is_const[left.index()] || !has_const_eval_guard =>
+                        if (!is_const[left.index()] || !has_const_eval_guard)
+                            && (op != BinaryOperator::ShiftLeft
+                                || !is_const[left.index()]
+                                || rhs == Literal::U32(0)) =>
                     {
                         Some(Rewrite::BinaryWithLiteral {
                             op,
@@ -837,6 +840,7 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                         right,
                         cur_ty.as_ref(),
                         &resolved,
+                        &is_const,
                         func,
                     )
                 }

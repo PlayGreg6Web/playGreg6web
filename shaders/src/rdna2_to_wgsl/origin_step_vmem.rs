@@ -693,9 +693,13 @@ pub(super) fn step_vmem(
                         def_inst_idx,
                         select_inst_idx,
                         id,
-                    } if stage != ShaderStage::Vertex
-                        && (mubuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store)
-                            || mubuf_is_atomic(*op)) =>
+                    } if mubuf_storage_op(*op).is_some_and(|b| {
+                        (!b.is_store() || stage != ShaderStage::Vertex)
+                            && !matches!(
+                                b,
+                                StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort
+                            )
+                    }) || (stage != ShaderStage::Vertex && mubuf_is_atomic(*op)) =>
                     {
                         if let Some(ch) = cbv2_pool.heap_choice(id) {
                             let choice_id = col.alloc_c5_choice(select_inst_idx, def_inst_idx);
@@ -707,6 +711,9 @@ pub(super) fn step_vmem(
                                 inst_idx,
                                 StorageDispatch::TwoWayChoice { choice_id, keys },
                             );
+                            if stage == ShaderStage::Vertex && mubuf_storage_op(*op).is_some() {
+                                col.out.vertex_storage_buf_insts.insert(inst_idx);
+                            }
                         }
                     }
                     SgprOrigin::TableDescChoice {
@@ -776,9 +783,13 @@ pub(super) fn step_vmem(
                         max_elems,
                         shift,
                         idx_shifted_by_2: false,
-                    } if stage != ShaderStage::Vertex
-                        && (mubuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store)
-                            || mubuf_is_atomic(*op))
+                    } if (mubuf_storage_op(*op).is_some_and(|b| {
+                        (!b.is_store() || stage != ShaderStage::Vertex)
+                            && !matches!(
+                                b,
+                                StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort
+                            )
+                    }) || (stage != ShaderStage::Vertex && mubuf_is_atomic(*op)))
                         && (2..=MAX_BOUNDED_CBV_HEAP_ELEMS).contains(&max_elems)
                         && shift < 32 =>
                     {
@@ -803,6 +814,9 @@ pub(super) fn step_vmem(
                             inst_idx,
                             StorageDispatch::BoundedIndexed { choice_id, keys },
                         );
+                        if stage == ShaderStage::Vertex && mubuf_storage_op(*op).is_some() {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
                     }
                     SgprOrigin::BoundedCbvIndexedHeapDesc { def_inst_idx, .. } => {
                         col.direct_descriptor_defs.insert(def_inst_idx);

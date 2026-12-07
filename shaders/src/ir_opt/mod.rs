@@ -66,6 +66,8 @@
 //!      `@group/@binding` and non-{`WorkGroup`, `Private`} globals.
 
 mod algebraic;
+mod bool_bitwise;
+mod bounds_guard_opt;
 mod cfg_coalesce;
 mod coalesce_locals;
 mod compact;
@@ -87,15 +89,26 @@ mod math_casts;
 mod promote_ro_private;
 mod retype_locals;
 mod retype_u32_to_f32;
+mod scoped_single_def;
 mod simplify;
+mod tint_robust_clamps;
 mod type_infer;
 mod wgsl_safety;
 
 #[cfg(test)]
+mod tests_bool_bitwise;
+#[cfg(test)]
 mod tests_compute_perf;
 #[cfg(test)]
 mod tests_dispatch_loops_coalesce;
+#[cfg(test)]
+mod tests_bounds_guard_opt;
+#[cfg(test)]
+mod tests_scoped_single_def;
 
+pub use self::bool_bitwise::{
+    lower_function_logical_ops_to_bitwise, lower_module_logical_ops_to_bitwise,
+};
 pub use self::cfg_coalesce::CfgCoalesceStats;
 pub use self::coalesce_locals::{
     CoalesceLocalsStats, coalesce_function_locals, coalesce_module_locals,
@@ -107,6 +120,7 @@ pub use self::expr_depth::{
 };
 pub use self::licm::{LicmStats, hoist_function_loop_invariants, hoist_module_loop_invariants};
 pub use self::promote_ro_private::{PromoteRoPrivateStats, promote_readonly_private_globals};
+pub use self::tint_robust_clamps::drop_tint_redundant_index_clamps;
 pub use self::wgsl_safety::{
     sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
     validate_module_expression_scopes,
@@ -137,6 +151,7 @@ use self::licm::hoist_loop_invariant_code_with_ctx;
 use self::local_forward::forward_local_loads;
 use self::retype_locals::retype_f32_locals_to_u32;
 use self::retype_u32_to_f32::retype_u32_locals_to_f32;
+use self::scoped_single_def::promote_scoped_single_def_locals;
 use self::simplify::{collapse_single_use_chained_bitcasts, simplify_expressions};
 
 /// Maximum fixed-point optimization iterations per function.
@@ -694,6 +709,10 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         let single_def_promoted = promote_single_def_locals(ctx.global_variables, func);
         pass.locals_forwarded += single_def_promoted;
 
+        // 4c. Scoped single-def `var` -> `let`: one store in any block preceding every load in
+        //     that same block (#2419).
+        pass.locals_forwarded += promote_scoped_single_def_locals(func);
+
         // 5. Dispatch-invariant `arrayLength` / clamp hoisting.
         hoist_dispatch_invariant_array_lengths(ctx, func, &mut pass);
 
@@ -742,6 +761,7 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
             break;
         }
     }
+    bounds_guard_opt::optimize_function_bounds_guards(ctx, func, &mut total);
 
     // Post-fixpoint pass: coalesce trivial copy pairs and non-interfering same-type locals AFTER
     // all forwarding, DSE, and scalar retyping have converged (#2419).

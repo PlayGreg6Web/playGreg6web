@@ -55,6 +55,7 @@
 #include "gpu/copy_params_cache.h"
 #include "gpu/d3d12_xs.h"
 #include "gpu/depth_twin.h"
+#include "gpu/eager_pso.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/indirect_dispatch_clamp_batch.h"
@@ -725,6 +726,9 @@ public:
     PrewarmPipelineResult prewarm_pipeline(const PrewarmPipelineDesc& desc, uint32_t vs_module_id,
                                            uint32_t fs_module_id, uint32_t task_id,
                                            const std::function<void(CommandEncoder&)>& submit);
+    // Eager PSO compile (eager_pso.h): creates the PSO's predicted pipeline now, packets through `submit`.
+    void emit_eager_pipeline(GraphicsPipelineState& s, const std::function<void(CommandEncoder&)>& submit);
+    void emit_eager_pipeline(ComputePipelineState& s, const std::function<void(CommandEncoder&)>& submit);
 
     // ---- Frame-safe resource lifetime & deferred DestroyResource (G70, #691) ----
     // Records that GPU resource `resource_id` (texture, buffer, intermediate, or bind group) is
@@ -1597,6 +1601,7 @@ private:
     StateBridgeDevice::SharedRoPackPlan ro_pack_plan_;
     uint64_t diagnostics_ = 0;                       // BridgeDiag bits found at creation
     bool rect_list_expanded_ = false;                // VS wraps 3-vertex RECTLIST rects into 6 vertices (#663)
+    eager_pso::Mark eager_;                          // pipeline created at PSO creation (eager_pso.h)
 };
 
 class ComputePipelineState {
@@ -1620,6 +1625,7 @@ private:
     StateBridgeDevice::SharedRoPackPlan ro_pack_plan_;
     StateBridgeDevice::SharedStSpillPlan st_spill_plan_;
     uint64_t diagnostics_ = 0;
+    eager_pso::Mark eager_;
 };
 
 // G66: a mesh pipeline state (see MeshOutputLayout).

@@ -105,6 +105,13 @@ function createMock3dDevice(opts = {}) {
       ? undefined
       : {
           writeBuffer(buffer, bufferOffset, data) {
+            if (
+              opts.rejectSabWriteBuffer &&
+              typeof SharedArrayBuffer !== 'undefined' &&
+              (data instanceof SharedArrayBuffer || (ArrayBuffer.isView(data) && data.buffer instanceof SharedArrayBuffer))
+            ) {
+              throw new TypeError('WebGPU legacy runtime: queue.writeBuffer rejects SharedArrayBuffer');
+            }
             assert.equal(bufferOffset % 4, 0, `writeBuffer offset ${bufferOffset} must be 4-byte aligned`);
             const bytes =
               data instanceof Uint8Array
@@ -147,7 +154,10 @@ function createMock3dDevice(opts = {}) {
 // ---------------------------------------------------------------------------
 
 test('GpuStagingPool 3D streaming: MRU standard chunk reuse lets cold burst chunks age out and shrinks oversized CPU scratch', () => {
-  const { device, createdBuffers } = createMock3dDevice({ allocateBacking: false });
+  const { device, createdBuffers } = createMock3dDevice({
+    allocateBacking: false,
+    rejectSabWriteBuffer: true,
+  });
   const pool = new GpuStagingPool({
     device,
     chunkSize: 1 * MiB,

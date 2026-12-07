@@ -659,17 +659,21 @@ impl IrEmitter {
         } else {
             None
         };
+        // Multi-level exit selector (one per function, `0u` = no exit pending).
+        let sel = node.uses_selector().then(|| {
+            let sel = self.new_cf_local("_pg6_sel");
+            let zero = self.lit_u32(0);
+            self.store_local(sel, zero);
+            sel
+        });
+        let locals = CfLocals {
+            budget: shared_budget,
+            sel,
+        };
         let exec_cfg = ExecCfgAnalysis::analyze(cfg, insts, self.subgroups_active());
         let mut exec_state = ExecFlowState::ENTRY;
         self.exec_known_one = exec_state.exec_known_one;
-        self.lower_structured_with_budget(
-            node,
-            cfg,
-            insts,
-            shared_budget,
-            &exec_cfg,
-            &mut exec_state,
-        );
+        self.lower_structured_with_budget(node, cfg, insts, locals, &exec_cfg, &mut exec_state);
     }
 
     fn count_structured_loops(node: &StructuredNode) -> usize {
@@ -677,7 +681,10 @@ impl IrEmitter {
             StructuredNode::Block(_)
             | StructuredNode::Break
             | StructuredNode::Continue
-            | StructuredNode::Return => 0,
+            | StructuredNode::Return
+            | StructuredNode::SetSel(_) => 0,
+            StructuredNode::Breakable { body } => Self::count_structured_loops(body),
+            StructuredNode::IfSel { then_branch, .. } => Self::count_structured_loops(then_branch),
             StructuredNode::Seq(nodes) => nodes.iter().map(Self::count_structured_loops).sum(),
             StructuredNode::If {
                 then_branch,
@@ -699,10 +706,11 @@ impl IrEmitter {
         node: &StructuredNode,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
-        shared_budget: Option<Handle<LocalVariable>>,
+        locals: CfLocals,
         exec_cfg: &ExecCfgAnalysis,
         exec_state: &mut ExecFlowState,
     ) {
+        let shared_budget = locals.budget;
         if self.body_terminated() {
             return;
         }
@@ -719,7 +727,7 @@ impl IrEmitter {
                         n,
                         cfg,
                         insts,
-                        shared_budget,
+                        locals,
                         exec_cfg,
                         exec_state,
                     );
@@ -742,7 +750,7 @@ impl IrEmitter {
                         then_branch,
                         cfg,
                         insts,
-                        shared_budget,
+                        locals,
                         exec_cfg,
                         &mut then_state,
                     );
@@ -758,7 +766,7 @@ impl IrEmitter {
                             e,
                             cfg,
                             insts,
-                            shared_budget,
+                            locals,
                             exec_cfg,
                             &mut else_state,
                         );
@@ -806,7 +814,7 @@ impl IrEmitter {
                         body,
                         cfg,
                         insts,
-                        shared_budget,
+                        locals,
                         exec_cfg,
                         &mut body_state,
                     );
@@ -821,6 +829,76 @@ impl IrEmitter {
                 // WGSL uniformity analysis (§16.4): a structured RDNA2 loop exits on a conditional
                 // `break` driven by mutable lane/scalar state, so `CF_after` is non-uniform.
                 self.cf_nonuniform_return = true;
+            }
+            StructuredNode::Breakable { body } => {
+                // Runs once from entry; afterwards only facts the body cannot change survive
+                // (every `break` out of it sees at least those).
+                let summary = summarize_structured_exec_effects(body, cfg, insts);
+                let after = ExecFlowState {
+                    exec_known_one: !summary.modifies_exec && exec_state.exec_known_one,
+                    sgpr_known_one_mask: exec_state.sgpr_known_one_mask
+                        & !summary.clobbered_sgpr_mask,
+                };
+                let mut body_state = *exec_state;
+                let body = self.lower_nested(|s| {
+                    s.exec_known_one = body_state.exec_known_one;
+                    s.lower_structured_with_budget(
+                        body,
+                        cfg,
+                        insts,
+                        locals,
+                        exec_cfg,
+                        &mut body_state,
+                    );
+                });
+                *exec_state = after;
+                self.exec_known_one = exec_state.exec_known_one;
+                self.push_stmt(Statement::Loop {
+                    body,
+                    continuing: naga::Block::new(),
+                    break_if: None,
+                });
+                self.cf_nonuniform_return = true;
+            }
+            StructuredNode::SetSel(v) => {
+                if let Some(sel) = locals.sel {
+                    let v = self.lit_u32(*v);
+                    self.store_local(sel, v);
+                }
+            }
+            StructuredNode::IfSel { value, then_branch } => {
+                let Some(sel) = locals.sel else {
+                    return;
+                };
+                let cur = self.load_local(sel);
+                let want = self.lit_u32(*value);
+                let condition = self.emit_bin(BinaryOperator::Equal, cur, want);
+                let entry_state = *exec_state;
+                let mut then_state = entry_state;
+                let mut then_terminated = false;
+                let accept = self.lower_nested(|s| {
+                    s.exec_known_one = then_state.exec_known_one;
+                    s.lower_structured_with_budget(
+                        then_branch,
+                        cfg,
+                        insts,
+                        locals,
+                        exec_cfg,
+                        &mut then_state,
+                    );
+                    then_terminated = s.body_terminated();
+                });
+                *exec_state = if then_terminated {
+                    entry_state
+                } else {
+                    entry_state.meet(then_state)
+                };
+                self.exec_known_one = exec_state.exec_known_one;
+                self.push_stmt(Statement::If {
+                    condition,
+                    accept,
+                    reject: naga::Block::new(),
+                });
             }
             StructuredNode::Break => self.push_stmt(Statement::Break),
             StructuredNode::Continue => self.push_stmt(Statement::Continue),
@@ -1086,4 +1164,13 @@ impl IrEmitter {
             self.uniform_promoted_to_storage,
         )
     }
+}
+
+/// Function-scope control-flow locals shared by every structured construct.
+#[derive(Clone, Copy)]
+struct CfLocals {
+    /// Shared loop iteration budget (when the tree has more than one loop).
+    budget: Option<Handle<LocalVariable>>,
+    /// Multi-level exit selector (when the tree uses one).
+    sel: Option<Handle<LocalVariable>>,
 }

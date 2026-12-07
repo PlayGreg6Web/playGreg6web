@@ -14,7 +14,8 @@ use super::origin_analysis_lane::{
     update_sop2_pair_lane_aux,
 };
 use super::origin_step_helpers::{
-    CbvByteOffsetState, salu_unknown_reason, try_make_bounded_byte_offset,
+    CbvByteOffsetState, operand_u32_bound, resolve_const_u32_with_m0, salu_unknown_reason,
+    tighten_bound, try_make_bounded_byte_offset,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -57,7 +58,7 @@ pub(super) fn step_sop2(
             | 0x2E..=0x31
     );
     let is_ptr_pack_lshr64 = *op == 0x21
-        && resolve_const_u32(*ssrc1, *literal, &state.origins)
+        && resolve_const_u32_with_m0(*ssrc1, *literal, state)
             .is_some_and(|sh| (1..=16).contains(&(sh & 63)));
     if !is_addr_or_select_op && !is_ptr_pack_lshr64 {
         taint_sgpr_if_loaded(&mut collector, &state.origins, u16::from(*ssrc0));
@@ -70,18 +71,52 @@ pub(super) fn step_sop2(
         }
     }
     if *sdst == 124 && !pair0 && *op != 0x25 {
-        let c0 = resolve_const_u32(*ssrc0, *literal, &state.origins);
-        let c1 = resolve_const_u32(*ssrc1, *literal, &state.origins);
+        let c0 = resolve_const_u32_with_m0(*ssrc0, *literal, state);
+        let c1 = resolve_const_u32_with_m0(*ssrc1, *literal, state);
         state.m0_const = c0.zip(c1).and_then(|(v0, v1)| match *op {
             0x00 | 0x02 => Some(v0.wrapping_add(v1)),
             0x01 | 0x03 => Some(v0.wrapping_sub(v1)),
+            0x06 => Some((v0 as i32).min(v1 as i32) as u32),
+            0x07 => Some(v0.min(v1)),
+            0x08 => Some((v0 as i32).max(v1 as i32) as u32),
+            0x09 => Some(v0.max(v1)),
             0x0E => Some(v0 & v1),
             0x10 => Some(v0 | v1),
             0x12 => Some(v0 ^ v1),
+            0x14 => Some(v0 & !v1),
+            0x16 => Some(v0 | !v1),
             0x1E => Some(v0.wrapping_shl(v1 & 31)),
             0x20 => Some(v0.wrapping_shr(v1 & 31)),
+            0x22 => Some(((v0 as i32).wrapping_shr(v1 & 31)) as u32),
             0x26 => Some(v0.wrapping_mul(v1)),
+            0x27 => {
+                let off = v1 & 31;
+                let width = (v1 >> 16) & 0x7F;
+                Some(if width == 0 {
+                    0
+                } else if width >= 32 {
+                    v0.wrapping_shr(off)
+                } else {
+                    v0.wrapping_shr(off) & ((1u32 << width) - 1)
+                })
+            }
+            0x28 => {
+                let off = v1 & 31;
+                let width = (v1 >> 16) & 0x7F;
+                Some(if width == 0 {
+                    0
+                } else if width >= 32 {
+                    ((v0 as i32).wrapping_shr(off)) as u32
+                } else {
+                    let sh = 32 - width;
+                    let ext = v0.wrapping_shr(off);
+                    (((ext.wrapping_shl(sh)) as i32).wrapping_shr(sh)) as u32
+                })
+            }
             0x2E..=0x31 => Some(v0.wrapping_shl(u32::from(*op - 0x2D)).wrapping_add(v1)),
+            0x32 => Some((v0 & 0x0000_FFFF) | ((v1 & 0x0000_FFFF) << 16)),
+            0x33 => Some((v0 & 0x0000_FFFF) | (v1 & 0xFFFF_0000)),
+            0x34 => Some((v0 >> 16) | (v1 & 0xFFFF_0000)),
             _ => None,
         });
     }
@@ -140,6 +175,26 @@ pub(super) fn step_sop2(
         let s1_hi_lane = pair1
             && *ssrc1 <= MAX_TRACKED_SGPR_PAIR
             && is_lane_derived_sgpr(state, aux, ssrc1.saturating_add(1));
+        let b0_lo = operand_u32_bound(state, *ssrc0, *literal);
+        let b1_lo = operand_u32_bound(state, *ssrc1, *literal);
+        let b0_hi = if *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
+            operand_u32_bound(state, ssrc0.saturating_add(1), None)
+        } else if is_const_zero(s0_hi) {
+            1
+        } else {
+            0
+        };
+        let b1_hi = if pair1 {
+            if *ssrc1 <= MAX_TRACKED_SGPR_PAIR {
+                operand_u32_bound(state, ssrc1.saturating_add(1), None)
+            } else if is_const_zero(s1_hi) {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let mut next_pending_xor_pair = state.pending_xor_pair;
         if let Some((r, _, _)) = next_pending_xor_pair
             && (*sdst == r
@@ -368,7 +423,7 @@ pub(super) fn step_sop2(
             }
             0x1F => {
                 // s_lshl_b64: 64-bit heap-index shift `(u64(idx) << shift)`.
-                if let Some(raw_sh) = resolve_const_u32(*ssrc1, *literal, &state.origins) {
+                if let Some(raw_sh) = resolve_const_u32_with_m0(*ssrc1, *literal, state) {
                     let sh = raw_sh & 63;
                     if sh == 0 {
                         (s0_lo, s0_hi)
@@ -462,7 +517,27 @@ pub(super) fn step_sop2(
                             lo = bounded;
                         }
                         lo = promote_sop2_lshl_b64_lane_aux(s0_lo, s0_lo_lane, sh, lo);
-                        (lo, SgprOrigin::Unknown)
+                        let hi = if is_const_zero(s0_hi)
+                            && (origin_proven_bitmask(s0_lo)
+                                .is_some_and(|m| (m >> (32 - sh)) == 0)
+                                || (b0_lo > 0 && (u32::from(b0_lo - 1) >> (32 - sh)) == 0))
+                        {
+                            SgprOrigin::ConstImmediate {
+                                def_inst_idx: inst_idx,
+                                value: Some(0),
+                            }
+                        } else {
+                            SgprOrigin::Unknown
+                        };
+                        (lo, hi)
+                    } else if sh == 32 {
+                        (
+                            SgprOrigin::ConstImmediate {
+                                def_inst_idx: inst_idx,
+                                value: Some(0),
+                            },
+                            s0_lo,
+                        )
                     } else {
                         (SgprOrigin::Unknown, SgprOrigin::Unknown)
                     }
@@ -625,7 +700,7 @@ pub(super) fn step_sop2(
                         },
                     )
                 } else if *op == 0x21
-                    && let Some(raw_sh) = resolve_const_u32(*ssrc1, *literal, &state.origins)
+                    && let Some(raw_sh) = resolve_const_u32_with_m0(*ssrc1, *literal, state)
                 {
                     let sh = raw_sh & 63;
                     if sh == 0 {
@@ -633,6 +708,21 @@ pub(super) fn step_sop2(
                     } else if sh == 32 {
                         (
                             s0_hi,
+                            SgprOrigin::ConstImmediate {
+                                def_inst_idx: inst_idx,
+                                value: Some(0),
+                            },
+                        )
+                    } else if sh > 32 {
+                        let mut lo = apply_lshr_const(s0_hi, sh - 32, inst_idx);
+                        if matches!(lo, SgprOrigin::Unknown)
+                            && let Some(cbv2) =
+                                apply_cbv2_lshr_const(s0_hi, sh - 32, inst_idx, cbv2_pool)
+                        {
+                            lo = cbv2;
+                        }
+                        (
+                            lo,
                             SgprOrigin::ConstImmediate {
                                 def_inst_idx: inst_idx,
                                 value: Some(0),
@@ -711,7 +801,7 @@ pub(super) fn step_sop2(
                         (SgprOrigin::Unknown, SgprOrigin::Unknown)
                     }
                 } else if *op == 0x29
-                    && let Some(param) = resolve_const_u32(*ssrc1, *literal, &state.origins)
+                    && let Some(param) = resolve_const_u32_with_m0(*ssrc1, *literal, state)
                 {
                     let off = param & 63;
                     let width = (param >> 16) & 0x7F;
@@ -721,14 +811,26 @@ pub(super) fn step_sop2(
                     };
                     if width == 0 {
                         (z, z)
-                    } else if off == 32 && width == 32 {
+                    } else if off == 0 && width == 32 {
+                        (s0_lo, z)
+                    } else if off == 32 && width >= 32 {
                         (s0_hi, z)
-                    } else if is_const_zero(s0_hi) && off < 32 && width <= 32 - off {
+                    } else if off < 32 && width <= 32 - off {
                         let p32 = (off & 31) | (width << 16);
                         let mut lo = apply_bfe_u32_const(s0_lo, p32, inst_idx);
                         if matches!(lo, SgprOrigin::Unknown)
                             && let Some(cbv2) =
                                 apply_cbv2_bfe_u32_const(s0_lo, p32, inst_idx, cbv2_pool)
+                        {
+                            lo = cbv2;
+                        }
+                        (lo, z)
+                    } else if off >= 32 {
+                        let p32 = (off - 32) | (width.min(64 - off) << 16);
+                        let mut lo = apply_bfe_u32_const(s0_hi, p32, inst_idx);
+                        if matches!(lo, SgprOrigin::Unknown)
+                            && let Some(cbv2) =
+                                apply_cbv2_bfe_u32_const(s0_hi, p32, inst_idx, cbv2_pool)
                         {
                             lo = cbv2;
                         }
@@ -741,6 +843,125 @@ pub(super) fn step_sop2(
                 }
             }
             _ => (SgprOrigin::Unknown, SgprOrigin::Unknown),
+        };
+        let (raw_lo_bound, raw_hi_bound): (u8, u8) = match *op {
+            0x0B => {
+                // s_cselect_b64
+                let lo_b = if b0_lo > 0 && b1_lo > 0 {
+                    b0_lo.max(b1_lo)
+                } else {
+                    0
+                };
+                let hi_b = if b0_hi > 0 && b1_hi > 0 {
+                    b0_hi.max(b1_hi)
+                } else {
+                    0
+                };
+                (lo_b, hi_b)
+            }
+            0x0F => (tighten_bound(b0_lo, b1_lo), tighten_bound(b0_hi, b1_hi)),
+            0x15 => {
+                // s_andn2_b64
+                if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
+                    (1, 1)
+                } else {
+                    let max_cap_u32 = u32::from(MAX_BOUNDED_CBV_HEAP_ELEMS);
+                    let mask_lo_b = match s1_lo {
+                        SgprOrigin::ConstImmediate { value: Some(m), .. }
+                            if (!m) < max_cap_u32 =>
+                        {
+                            ((!m) + 1) as u8
+                        }
+                        _ => 0,
+                    };
+                    let mask_hi_b = match s1_hi {
+                        SgprOrigin::ConstImmediate { value: Some(m), .. }
+                            if (!m) < max_cap_u32 =>
+                        {
+                            ((!m) + 1) as u8
+                        }
+                        _ => 0,
+                    };
+                    (
+                        tighten_bound(b0_lo, mask_lo_b),
+                        tighten_bound(b0_hi, mask_hi_b),
+                    )
+                }
+            }
+            0x21 => {
+                // s_lshr_b64
+                if let Some(raw_sh) = resolve_const_u32_with_m0(*ssrc1, *literal, state) {
+                    let sh = raw_sh & 63;
+                    if (61..=63).contains(&sh) {
+                        let uncond_b = 1u8 << (64 - sh);
+                        let from_hi = if b0_hi > 0 {
+                            ((u32::from(b0_hi - 1) >> (sh - 32)) + 1) as u8
+                        } else {
+                            0
+                        };
+                        (tighten_bound(uncond_b, from_hi), 1)
+                    } else if sh >= 32 {
+                        let from_hi = if b0_hi > 0 {
+                            ((u32::from(b0_hi - 1) >> (sh - 32)) + 1) as u8
+                        } else {
+                            0
+                        };
+                        (from_hi, 1)
+                    } else if sh == 0 {
+                        (b0_lo, b0_hi)
+                    } else if is_const_zero(s0_hi) {
+                        let from_lo = if b0_lo > 0 {
+                            ((u32::from(b0_lo - 1) >> sh) + 1) as u8
+                        } else {
+                            0
+                        };
+                        (from_lo, 1)
+                    } else {
+                        (0, 0)
+                    }
+                } else {
+                    (0, 0)
+                }
+            }
+            0x29 => {
+                // s_bfe_u64
+                if let Some(param) = resolve_const_u32_with_m0(*ssrc1, *literal, state) {
+                    let off = param & 63;
+                    let width = (param >> 16) & 0x7F;
+                    if width == 0 {
+                        (1, 1)
+                    } else if (1..=3).contains(&width) {
+                        let bfe_b = 1u8 << width;
+                        let lo_b = if off == 0 {
+                            tighten_bound(b0_lo, bfe_b)
+                        } else if off == 32 {
+                            tighten_bound(b0_hi, bfe_b)
+                        } else {
+                            bfe_b
+                        };
+                        (lo_b, 1)
+                    } else if off == 32 && width >= 32 {
+                        (b0_hi, 1)
+                    } else if off == 0 && width == 32 {
+                        (b0_lo, 1)
+                    } else {
+                        (0, if is_const_zero(new_hi) { 1 } else { 0 })
+                    }
+                } else {
+                    (0, 0)
+                }
+            }
+            _ => (0, 0),
+        };
+        let next_lo_bound = if is_const_zero(new_lo) {
+            1
+        } else {
+            raw_lo_bound
+        };
+        let next_hi_bound = if is_const_zero(new_hi) {
+            1
+        } else {
+            raw_hi_bound
         };
         let lo_reason = if *op == 0x0B && matches!(new_lo, SgprOrigin::DivergentDesc { .. })
         {
@@ -769,9 +990,15 @@ pub(super) fn step_sop2(
             )
         };
         state.set_sgpr_origin_with_reason(*sdst, new_lo, lo_reason);
+        if next_lo_bound > 0 {
+            state.set_sgpr_bound(*sdst, next_lo_bound);
+        }
         cbv_byte_off.clear(*sdst);
         if let Some(hi_reg) = checked_tracked_sgpr_reg(*sdst, 1) {
             state.set_sgpr_origin_with_reason(hi_reg, new_hi, hi_reason);
+            if next_hi_bound > 0 {
+                state.set_sgpr_bound(hi_reg, next_hi_bound);
+            }
             cbv_byte_off.clear(hi_reg);
             clear_pending_xor_if(state, hi_reg);
         }

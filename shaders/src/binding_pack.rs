@@ -76,7 +76,7 @@ use self::dedup::{
 };
 use self::demote::{
     demote_readonly_storage_textures, demote_static_cb_buf_to_uniform,
-    is_strict_uniform_compatible_type,
+    demote_unwritten_storage_buffers_to_readonly, is_strict_uniform_compatible_type,
 };
 pub use self::ir_globals::{
     collect_referenced_globals, prune_unreferenced_naga_globals, prune_unused_module_bindings,
@@ -101,7 +101,8 @@ pub use self::ro_coalesce::coalesce_readonly_storage_buffers_with_offsets;
 use self::ro_coalesce::coalesce_root_constant_readonly_storage_buffers;
 pub use self::ro_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4, RO_PACK_GLOBAL_NAME};
 pub use self::st_spill::{
-    ST_SPILL_FN_STORE_RAW, ST_SPILL_GLOBAL_NAME, naga_storage_format_to_wgpu_code,
+    ST_SPILL_FN_DIMS_2D, ST_SPILL_FN_DIMS_3D, ST_SPILL_FN_STORE_RAW, ST_SPILL_GLOBAL_NAME,
+    naga_storage_format_to_wgpu_code,
 };
 pub use self::trim_st::trim_speculative_bounded_storage_textures;
 
@@ -506,6 +507,20 @@ pub fn compact_module_bindings_with_packs(
         limits,
     );
 
+    // Step 4a: When over limits (including `ST > max_st && SB >= max_sb`), downgrade any
+    // unwritten `var<storage, read_write>` buffers to `var<storage, read>` so Steps 4b, 6, and 8
+    // can deduplicate, collapse, reverse-spill, or pack them via `ro_pack`.
+    let unwritten_demoted = demote_unwritten_storage_buffers_to_readonly(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        limits,
+    );
+    if unwritten_demoted > 0 {
+        stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
+    }
+
     // Step 4b: When still over limit (or needing storage/uniform/sampled headroom for spillover
     // or storage-texture demotion), collapse duplicate `source: None` (unresolved) read-only
     // bindings of compatible types onto one shared unresolved primary and cross-fold unresolved
@@ -590,16 +605,29 @@ pub fn compact_module_bindings_with_packs(
     }
 
     // Step 6: Reverse spillover — if storage buffers still exceed `limits.max_storage_buffers`
-    // and uniform buffers have headroom, demote fixed-size uniform-compatible `var<storage, read>`
-    // globals (and static-only promoted `cb_buf*: array<u32>` globals) back to `var<uniform>`.
+    // (or are at the ceiling while over-limit spillable storage textures need 1 SB slot for
+    // `st_spill`) and uniform buffers have headroom, demote fixed-size uniform-compatible
+    // `var<storage, read>` globals (and static-only promoted `cb_buf*: array<u32>` globals) back
+    // to `var<uniform>`.
     let mut demoted_to_uniform = 0usize;
     let post_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
-    if post_counts.storage_buffers > limits.max_storage_buffers
-        && post_counts.uniform_buffers < limits.max_uniform_buffers
+    let step6_limits = if post_counts.storage_textures > limits.max_storage_textures
+        && limits.max_storage_buffers > 0
+        && st_spill::has_spillable_storage_texture(module, bindings)
+    {
+        StageBindingLimits {
+            max_storage_buffers: limits.max_storage_buffers - 1,
+            ..limits
+        }
+    } else {
+        limits
+    };
+    if post_counts.storage_buffers > step6_limits.max_storage_buffers
+        && post_counts.uniform_buffers < step6_limits.max_uniform_buffers
         && !module_has_local_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
     {
-        let demote_budget = (post_counts.storage_buffers - limits.max_storage_buffers)
-            .min(limits.max_uniform_buffers - post_counts.uniform_buffers);
+        let demote_budget = (post_counts.storage_buffers - step6_limits.max_storage_buffers)
+            .min(step6_limits.max_uniform_buffers - post_counts.uniform_buffers);
         let call_args = collect_call_arg_globals(module);
         let array_len_globals = collect_array_length_globals(module);
         let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize, u32)> = {
@@ -652,7 +680,7 @@ pub fn compact_module_bindings_with_packs(
         }
     }
     demoted_to_uniform +=
-        demote_static_cb_buf_to_uniform(module, bindings, rt_arena, has_mesh_output, limits);
+        demote_static_cb_buf_to_uniform(module, bindings, rt_arena, has_mesh_output, step6_limits);
     if demoted_to_uniform > 0 {
         stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
     }
@@ -665,8 +693,43 @@ pub fn compact_module_bindings_with_packs(
     }
 
     // Step 8: Lossless over-limit read-only buffer compaction (`ro_pack`, `@group(3) @binding(5)`).
-    let ro_pack =
-        ro_pack::pack_over_limit_readonly_buffers(module, bindings, rt_arena, has_mesh_output, limits);
+    // When over-limit spillable storage textures still remain after Step 7, reserve 1 SB slot so
+    // Step 9 (`st_spill`, `+1 SB`) is not starved at the SB ceiling; fall back to `limits` if the
+    // reserved-SB attempt cannot pack cleanly.
+    let pre_ro_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    let ro_pack = if pre_ro_counts.storage_textures > limits.max_storage_textures
+        && limits.max_storage_buffers > 0
+        && st_spill::has_spillable_storage_texture(module, bindings)
+    {
+        let reserved_sb_limits = StageBindingLimits {
+            max_storage_buffers: limits.max_storage_buffers - 1,
+            ..limits
+        };
+        ro_pack::pack_over_limit_readonly_buffers(
+            module,
+            bindings,
+            rt_arena,
+            has_mesh_output,
+            reserved_sb_limits,
+        )
+        .or_else(|| {
+            ro_pack::pack_over_limit_readonly_buffers(
+                module,
+                bindings,
+                rt_arena,
+                has_mesh_output,
+                limits,
+            )
+        })
+    } else {
+        ro_pack::pack_over_limit_readonly_buffers(
+            module,
+            bindings,
+            rt_arena,
+            has_mesh_output,
+            limits,
+        )
+    };
 
     // Step 9: Lossless over-limit write-only storage-texture spill (`st_spill`, `@group(3) @binding(6)`).
     let st_spill = st_spill::spill_over_limit_storage_textures(

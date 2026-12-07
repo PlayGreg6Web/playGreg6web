@@ -128,6 +128,36 @@ impl Ir {
         let el = self.v(&format!("and i1 {he}, {ll}"));
         self.v(&format!("or i1 {hl}, {el}"))
     }
+
+    fn v16_xor(&mut self, a: &str, b: &str) -> String {
+        self.v(&format!("xor <16 x i8> {a}, {b}"))
+    }
+
+    fn v16_and(&mut self, a: &str, b: &str) -> String {
+        self.v(&format!("and <16 x i8> {a}, {b}"))
+    }
+
+    fn v16_or(&mut self, a: &str, b: &str) -> String {
+        self.v(&format!("or <16 x i8> {a}, {b}"))
+    }
+
+    fn v16_shl(&mut self, a: &str, n: u8) -> String {
+        if n == 1 {
+            self.v(&format!("add <16 x i8> {a}, {a}"))
+        } else {
+            self.v(&format!("shl <16 x i8> {a}, {}", v16_splat(n)))
+        }
+    }
+
+    fn v16_lshr(&mut self, a: &str, n: u8) -> String {
+        self.v(&format!("lshr <16 x i8> {a}, {}", v16_splat(n)))
+    }
+}
+
+fn v16_splat(val: u8) -> String {
+    let elem = format!("i8 {}", val as i8);
+    let lanes = [elem.as_str(); 16].join(", ");
+    format!("<{lanes}>")
 }
 
 /// `double __playgta6_fma_f64(double a, double b, double c)`: `a * b + c` with a single
@@ -259,111 +289,319 @@ pub(super) fn fma_f64_ir() -> String {
     f.out
 }
 
-/// `{lo, hi} = __playgta6_clmul(a, b)`: carry-less 64 x 64 -> 128-bit product.
+/// `{lo, hi} = __playgta6_clmul(a, b)`: straight-line carry-less 64 x 64 -> 128-bit product.
+///
+/// Uses Karatsuba decomposition into three 32 x 32 -> 64 carry-less products (`lo`, `hi` in
+/// parallel in `<2 x i64>`, and `mid` across `<2 x i64>` lanes), each computed via 4-bit-spaced
+/// ordinary integer multiplications (`i64x2.mul`): with 4-bit spacing on 32-bit operands, at most
+/// 8 bit products sum at any position (`8 <= 15`), so adjacent residue lanes never carry into one
+/// another and `0x8888_8888^2 < 2^64` never overflows. Zero loops, zero branches, zero memory
+/// accesses, and target-independent across Wasm64 SIMD128 and native x86-64.
 pub(super) const CLMUL_IR: &str = "\
 define internal { i64, i64 } @__playgta6_clmul(i64 %a, i64 %b) unnamed_addr noinline nounwind readnone willreturn #0 {
 entry:
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %entry ], [ %i.next, %loop ]
-  %lo = phi i64 [ 0, %entry ], [ %lo.next, %loop ]
-  %hi = phi i64 [ 0, %entry ], [ %hi.next, %loop ]
-  %bit = lshr i64 %b, %i
-  %bit1 = and i64 %bit, 1
-  %set = icmp ne i64 %bit1, 0
-  %sl = shl i64 %a, %i
-  %back = sub i64 64, %i
-  %back.m = and i64 %back, 63
-  %sh0 = lshr i64 %a, %back.m
-  %i.zero = icmp eq i64 %i, 0
-  %sh = select i1 %i.zero, i64 0, i64 %sh0
-  %xl = select i1 %set, i64 %sl, i64 0
-  %xh = select i1 %set, i64 %sh, i64 0
-  %lo.next = xor i64 %lo, %xl
-  %hi.next = xor i64 %hi, %xh
-  %i.next = add i64 %i, 1
-  %done = icmp eq i64 %i.next, 64
-  br i1 %done, label %exit, label %loop
-exit:
-  %r0 = insertvalue { i64, i64 } poison, i64 %lo.next, 0
-  %r1 = insertvalue { i64, i64 } %r0, i64 %hi.next, 1
+  %a.lo = and i64 %a, 4294967295
+  %a.hi = lshr i64 %a, 32
+  %a.v0 = insertelement <2 x i64> poison, i64 %a.lo, i32 0
+  %a.v = insertelement <2 x i64> %a.v0, i64 %a.hi, i32 1
+  %b.lo = and i64 %b, 4294967295
+  %b.hi = lshr i64 %b, 32
+  %b.v0 = insertelement <2 x i64> poison, i64 %b.lo, i32 0
+  %b.v = insertelement <2 x i64> %b.v0, i64 %b.hi, i32 1
+  %a0 = and <2 x i64> %a.v, <i64 286331153, i64 286331153>
+  %a1 = and <2 x i64> %a.v, <i64 572662306, i64 572662306>
+  %a2 = and <2 x i64> %a.v, <i64 1145324612, i64 1145324612>
+  %a3 = and <2 x i64> %a.v, <i64 2290649224, i64 2290649224>
+  %b0 = and <2 x i64> %b.v, <i64 286331153, i64 286331153>
+  %b1 = and <2 x i64> %b.v, <i64 572662306, i64 572662306>
+  %b2 = and <2 x i64> %b.v, <i64 1145324612, i64 1145324612>
+  %b3 = and <2 x i64> %b.v, <i64 2290649224, i64 2290649224>
+  %z0.0 = mul <2 x i64> %a0, %b0
+  %z0.1 = mul <2 x i64> %a1, %b3
+  %z0.2 = mul <2 x i64> %a2, %b2
+  %z0.3 = mul <2 x i64> %a3, %b1
+  %z0.a = xor <2 x i64> %z0.0, %z0.1
+  %z0.b = xor <2 x i64> %z0.2, %z0.3
+  %z0.c = xor <2 x i64> %z0.a, %z0.b
+  %z0 = and <2 x i64> %z0.c, <i64 1229782938247303441, i64 1229782938247303441>
+  %z1.0 = mul <2 x i64> %a0, %b1
+  %z1.1 = mul <2 x i64> %a1, %b0
+  %z1.2 = mul <2 x i64> %a2, %b3
+  %z1.3 = mul <2 x i64> %a3, %b2
+  %z1.a = xor <2 x i64> %z1.0, %z1.1
+  %z1.b = xor <2 x i64> %z1.2, %z1.3
+  %z1.c = xor <2 x i64> %z1.a, %z1.b
+  %z1 = and <2 x i64> %z1.c, <i64 2459565876494606882, i64 2459565876494606882>
+  %z2.0 = mul <2 x i64> %a0, %b2
+  %z2.1 = mul <2 x i64> %a1, %b1
+  %z2.2 = mul <2 x i64> %a2, %b0
+  %z2.3 = mul <2 x i64> %a3, %b3
+  %z2.a = xor <2 x i64> %z2.0, %z2.1
+  %z2.b = xor <2 x i64> %z2.2, %z2.3
+  %z2.c = xor <2 x i64> %z2.a, %z2.b
+  %z2 = and <2 x i64> %z2.c, <i64 4919131752989213764, i64 4919131752989213764>
+  %z3.0 = mul <2 x i64> %a0, %b3
+  %z3.1 = mul <2 x i64> %a1, %b2
+  %z3.2 = mul <2 x i64> %a2, %b1
+  %z3.3 = mul <2 x i64> %a3, %b0
+  %z3.a = xor <2 x i64> %z3.0, %z3.1
+  %z3.b = xor <2 x i64> %z3.2, %z3.3
+  %z3.c = xor <2 x i64> %z3.a, %z3.b
+  %z3 = and <2 x i64> %z3.c, <i64 -8608480567731124088, i64 -8608480567731124088>
+  %lh.0 = or <2 x i64> %z0, %z1
+  %lh.1 = or <2 x i64> %z2, %z3
+  %lh = or <2 x i64> %lh.0, %lh.1
+  %lo = extractelement <2 x i64> %lh, i32 0
+  %hi = extractelement <2 x i64> %lh, i32 1
+  %am = xor i64 %a.lo, %a.hi
+  %bm = xor i64 %b.lo, %b.hi
+  %am.v0 = insertelement <2 x i64> poison, i64 %am, i32 0
+  %am.v = shufflevector <2 x i64> %am.v0, <2 x i64> poison, <2 x i32> zeroinitializer
+  %bm.v0 = insertelement <2 x i64> poison, i64 %bm, i32 0
+  %bm.v = shufflevector <2 x i64> %bm.v0, <2 x i64> poison, <2 x i32> zeroinitializer
+  %ma0 = and <2 x i64> %am.v, <i64 286331153, i64 286331153>
+  %ma1 = and <2 x i64> %am.v, <i64 572662306, i64 572662306>
+  %ma2 = and <2 x i64> %am.v, <i64 1145324612, i64 1145324612>
+  %ma3 = and <2 x i64> %am.v, <i64 2290649224, i64 2290649224>
+  %mb01 = and <2 x i64> %bm.v, <i64 286331153, i64 572662306>
+  %mb23 = and <2 x i64> %bm.v, <i64 1145324612, i64 2290649224>
+  %mb30 = shufflevector <2 x i64> %mb23, <2 x i64> %mb01, <2 x i32> <i32 1, i32 2>
+  %mb12 = shufflevector <2 x i64> %mb01, <2 x i64> %mb23, <2 x i32> <i32 1, i32 2>
+  %mp0 = mul <2 x i64> %ma0, %mb01
+  %mp1 = mul <2 x i64> %ma1, %mb30
+  %mp2 = mul <2 x i64> %ma2, %mb23
+  %mp3 = mul <2 x i64> %ma3, %mb12
+  %mpa = xor <2 x i64> %mp0, %mp1
+  %mpb = xor <2 x i64> %mp2, %mp3
+  %mpc = xor <2 x i64> %mpa, %mpb
+  %mz01 = and <2 x i64> %mpc, <i64 1229782938247303441, i64 2459565876494606882>
+  %mq0 = mul <2 x i64> %ma0, %mb23
+  %mq1 = mul <2 x i64> %ma1, %mb12
+  %mq2 = mul <2 x i64> %ma2, %mb01
+  %mq3 = mul <2 x i64> %ma3, %mb30
+  %mqa = xor <2 x i64> %mq0, %mq1
+  %mqb = xor <2 x i64> %mq2, %mq3
+  %mqc = xor <2 x i64> %mqa, %mqb
+  %mz23 = and <2 x i64> %mqc, <i64 4919131752989213764, i64 -8608480567731124088>
+  %mz = or <2 x i64> %mz01, %mz23
+  %mz.l = extractelement <2 x i64> %mz, i32 0
+  %mz.h = extractelement <2 x i64> %mz, i32 1
+  %mid = or i64 %mz.l, %mz.h
+  %m0 = xor i64 %mid, %lo
+  %m = xor i64 %m0, %hi
+  %m.shl = shl i64 %m, 32
+  %m.shr = lshr i64 %m, 32
+  %res.lo = xor i64 %lo, %m.shl
+  %res.hi = xor i64 %hi, %m.shr
+  %r0 = insertvalue { i64, i64 } poison, i64 %res.lo, 0
+  %r1 = insertvalue { i64, i64 } %r0, i64 %res.hi, 1
   ret { i64, i64 } %r1
 }
 ";
 
-/// The AES S-box (FIPS-197): the multiplicative inverse in GF(2^8) followed by the affine map.
-pub(super) fn aes_sbox() -> [u8; 256] {
-    let mul = |mut a: u8, mut b: u8| {
-        let mut p = 0u8;
-        while b != 0 {
-            if b & 1 != 0 {
-                p ^= a;
-            }
-            let hi = a & 0x80;
-            a <<= 1;
-            if hi != 0 {
-                a ^= 0x1B;
-            }
-            b >>= 1;
-        }
-        p
-    };
-    let mut sbox = [0u8; 256];
-    for (x, s) in sbox.iter_mut().enumerate() {
-        let x = x as u8;
-        let inv = if x == 0 {
-            0
-        } else {
-            (1..=255u8).find(|&y| mul(x, y) == 1).unwrap_or(0)
-        };
-        *s = inv
-            ^ inv.rotate_left(1)
-            ^ inv.rotate_left(2)
-            ^ inv.rotate_left(3)
-            ^ inv.rotate_left(4)
-            ^ 0x63;
-    }
-    sbox
-}
-
-/// `@__playgta6_aes_sbox` and `@__playgta6_aes_inv_sbox` (`[256 x i8]` constants).
+/// AES lookup tables are no longer needed: [`aes_sub_bytes_ir`] evaluates all 16 bytes in
+/// parallel via pure SIMD128 GF(2^4)^2 tower-field arithmetic with zero memory loads.
 pub(super) fn aes_tables_ir() -> String {
-    let sbox = aes_sbox();
-    let mut inv = [0u8; 256];
-    for (i, &s) in sbox.iter().enumerate() {
-        inv[s as usize] = i as u8;
-    }
-    let text = |t: &[u8; 256]| t.iter().map(|b| format!("\\{b:02X}")).collect::<String>();
-    format!(
-        "@__playgta6_aes_sbox = internal unnamed_addr constant [256 x i8] c\"{}\"\n\
-         @__playgta6_aes_inv_sbox = internal unnamed_addr constant [256 x i8] c\"{}\"\n",
-        text(&sbox),
-        text(&inv)
-    )
+    String::new()
 }
 
-/// Outlined `<16 x i8> __playgta6_aes_{,inv_}sub_bytes(<16 x i8>)` helper (`noinline`), avoiding
-/// 80-instruction inline S-box expansion at every `aesenc`/`aesdec`/`aeskeygenassist` round.
+/// Linear part of the inverse AES affine map on all 16 bytes: `rotl8(v, 1) ^ rotl8(v, 3) ^ rotl8(v, 6)`.
+fn aes_inv_affine_lin(f: &mut Ir, v: &str) -> String {
+    let l1 = f.v16_shl(v, 1);
+    let r7 = f.v16_lshr(v, 7);
+    let rot1 = f.v16_or(&l1, &r7);
+    let l3 = f.v16_shl(v, 3);
+    let r5 = f.v16_lshr(v, 5);
+    let rot3 = f.v16_or(&l3, &r5);
+    let l6 = f.v16_shl(v, 6);
+    let r2 = f.v16_lshr(v, 2);
+    let rot6 = f.v16_or(&l6, &r2);
+    let t = f.v16_xor(&rot1, &rot3);
+    f.v16_xor(&t, &rot6)
+}
+
+/// Boyar-Peralta (2012) depth-16 bit-sliced GF(2^4)^2 AES S-box linear output (`SBox(v) ^ 0x63`),
+/// computed across all 16 lanes of `<16 x i8>` simultaneously. Each intermediate holds its logic
+/// value in bit 0 of every lane (upper bits 1..7 never affect bit 0 under bitwise `and`/`xor`)
+/// and is packed back into `<16 x i8>` with a binary `or` tree.
+fn aes_sbox_lin(f: &mut Ir, v: &str) -> String {
+    let u0 = f.v16_lshr(v, 7);
+    let u1 = f.v16_lshr(v, 6);
+    let u2 = f.v16_lshr(v, 5);
+    let u3 = f.v16_lshr(v, 4);
+    let u4 = f.v16_lshr(v, 3);
+    let u5 = f.v16_lshr(v, 2);
+    let u6 = f.v16_lshr(v, 1);
+    let u7 = v.to_string();
+
+    // Top linear transformation (standard basis -> normal basis in GF((2^2)^2)^2).
+    let y14 = f.v16_xor(&u3, &u5);
+    let y13 = f.v16_xor(&u0, &u6);
+    let y9 = f.v16_xor(&u0, &u3);
+    let y8 = f.v16_xor(&u0, &u5);
+    let t0 = f.v16_xor(&u1, &u2);
+    let y1 = f.v16_xor(&t0, &u7);
+    let y4 = f.v16_xor(&y1, &u3);
+    let y12 = f.v16_xor(&y13, &y14);
+    let y2 = f.v16_xor(&y1, &u0);
+    let y5 = f.v16_xor(&y1, &u6);
+    let y3 = f.v16_xor(&y5, &y8);
+    let t1 = f.v16_xor(&u4, &y12);
+    let y15 = f.v16_xor(&t1, &u5);
+    let y20 = f.v16_xor(&t1, &u1);
+    let y6 = f.v16_xor(&y15, &u7);
+    let y10 = f.v16_xor(&y15, &t0);
+    let y11 = f.v16_xor(&y20, &y9);
+    let y7 = f.v16_xor(&u7, &y11);
+    let y17 = f.v16_xor(&y10, &y11);
+    let y19 = f.v16_xor(&y10, &y8);
+    let y16 = f.v16_xor(&t0, &y11);
+    let y21 = f.v16_xor(&y13, &y16);
+    let y18 = f.v16_xor(&u0, &y16);
+
+    // Middle nonlinear GF(2^8) inversion (32 AND + 30 XOR gates).
+    let t2 = f.v16_and(&y12, &y15);
+    let t3 = f.v16_and(&y3, &y6);
+    let t4 = f.v16_xor(&t3, &t2);
+    let t5 = f.v16_and(&y4, &u7);
+    let t6 = f.v16_xor(&t5, &t2);
+    let t7 = f.v16_and(&y13, &y16);
+    let t8 = f.v16_and(&y5, &y1);
+    let t9 = f.v16_xor(&t8, &t7);
+    let t10 = f.v16_and(&y2, &y7);
+    let t11 = f.v16_xor(&t10, &t7);
+    let t12 = f.v16_and(&y9, &y11);
+    let t13 = f.v16_and(&y14, &y17);
+    let t14 = f.v16_xor(&t13, &t12);
+    let t15 = f.v16_and(&y8, &y10);
+    let t16 = f.v16_xor(&t15, &t12);
+    let t17 = f.v16_xor(&t4, &t14);
+    let t18 = f.v16_xor(&t6, &t16);
+    let t19 = f.v16_xor(&t9, &t14);
+    let t20 = f.v16_xor(&t11, &t16);
+    let t21 = f.v16_xor(&t17, &y20);
+    let t22 = f.v16_xor(&t18, &y19);
+    let t23 = f.v16_xor(&t19, &y21);
+    let t24 = f.v16_xor(&t20, &y18);
+    let t25 = f.v16_xor(&t21, &t22);
+    let t26 = f.v16_and(&t21, &t23);
+    let t27 = f.v16_xor(&t24, &t26);
+    let t28 = f.v16_and(&t25, &t27);
+    let t29 = f.v16_xor(&t28, &t22);
+    let t30 = f.v16_xor(&t23, &t24);
+    let t31 = f.v16_xor(&t22, &t26);
+    let t32 = f.v16_and(&t31, &t30);
+    let t33 = f.v16_xor(&t32, &t24);
+    let t34 = f.v16_xor(&t23, &t33);
+    let t35 = f.v16_xor(&t27, &t33);
+    let t36 = f.v16_and(&t24, &t35);
+    let t37 = f.v16_xor(&t36, &t34);
+    let t38 = f.v16_xor(&t27, &t36);
+    let t39 = f.v16_and(&t29, &t38);
+    let t40 = f.v16_xor(&t25, &t39);
+    let t41 = f.v16_xor(&t40, &t37);
+    let t42 = f.v16_xor(&t29, &t33);
+    let t43 = f.v16_xor(&t29, &t40);
+    let t44 = f.v16_xor(&t33, &t37);
+    let t45 = f.v16_xor(&t42, &t41);
+    let z0 = f.v16_and(&t44, &y15);
+    let z1 = f.v16_and(&t37, &y6);
+    let z2 = f.v16_and(&t33, &u7);
+    let z3 = f.v16_and(&t43, &y16);
+    let z4 = f.v16_and(&t40, &y1);
+    let z5 = f.v16_and(&t29, &y7);
+    let z6 = f.v16_and(&t42, &y11);
+    let z7 = f.v16_and(&t45, &y17);
+    let z8 = f.v16_and(&t41, &y10);
+    let z9 = f.v16_and(&t44, &y12);
+    let z10 = f.v16_and(&t37, &y3);
+    let z11 = f.v16_and(&t33, &y4);
+    let z12 = f.v16_and(&t43, &y13);
+    let z13 = f.v16_and(&t40, &y5);
+    let z14 = f.v16_and(&t29, &y2);
+    let z15 = f.v16_and(&t42, &y9);
+    let z16 = f.v16_and(&t45, &y14);
+    let z17 = f.v16_and(&t41, &y8);
+
+    // Bottom linear transformation (normal basis -> standard basis + linear AES affine).
+    let t46 = f.v16_xor(&z15, &z16);
+    let t47 = f.v16_xor(&z10, &z11);
+    let t48 = f.v16_xor(&z5, &z13);
+    let t49 = f.v16_xor(&z9, &z10);
+    let t50 = f.v16_xor(&z2, &z12);
+    let t51 = f.v16_xor(&z2, &z5);
+    let t52 = f.v16_xor(&z7, &z8);
+    let t53 = f.v16_xor(&z0, &z3);
+    let t54 = f.v16_xor(&z6, &z7);
+    let t55 = f.v16_xor(&z16, &z17);
+    let t56 = f.v16_xor(&z12, &t48);
+    let t57 = f.v16_xor(&t50, &t53);
+    let t58 = f.v16_xor(&z4, &t46);
+    let t59 = f.v16_xor(&z3, &t54);
+    let t60 = f.v16_xor(&t46, &t57);
+    let t61 = f.v16_xor(&z14, &t57);
+    let t62 = f.v16_xor(&t52, &t58);
+    let t63 = f.v16_xor(&t49, &t58);
+    let t64 = f.v16_xor(&z4, &t59);
+    let t65 = f.v16_xor(&t61, &t62);
+    let t66 = f.v16_xor(&z1, &t63);
+    let s0 = f.v16_xor(&t59, &t63);
+    let s6 = f.v16_xor(&t56, &t62);
+    let s7 = f.v16_xor(&t48, &t60);
+    let t67 = f.v16_xor(&t64, &t65);
+    let s3 = f.v16_xor(&t53, &t66);
+    let s4 = f.v16_xor(&t51, &t66);
+    let s5 = f.v16_xor(&t47, &t65);
+    let s1 = f.v16_xor(&t64, &s3);
+    let s2 = f.v16_xor(&t55, &t67);
+
+    // Repack bit 0 of each plane `s0` (MSB) .. `s7` (LSB) into `<16 x i8>`.
+    let one = v16_splat(1);
+    let b7 = f.v16_shl(&s0, 7);
+    let m6 = f.v16_and(&s1, &one);
+    let b6 = f.v16_shl(&m6, 6);
+    let m5 = f.v16_and(&s2, &one);
+    let b5 = f.v16_shl(&m5, 5);
+    let m4 = f.v16_and(&s3, &one);
+    let b4 = f.v16_shl(&m4, 4);
+    let m3 = f.v16_and(&s4, &one);
+    let b3 = f.v16_shl(&m3, 3);
+    let m2 = f.v16_and(&s5, &one);
+    let b2 = f.v16_shl(&m2, 2);
+    let m1 = f.v16_and(&s6, &one);
+    let b1 = f.v16_shl(&m1, 1);
+    let b0 = f.v16_and(&s7, &one);
+    let o76 = f.v16_or(&b7, &b6);
+    let o54 = f.v16_or(&b5, &b4);
+    let o32 = f.v16_or(&b3, &b2);
+    let o10 = f.v16_or(&b1, &b0);
+    let ohi = f.v16_or(&o76, &o54);
+    let olo = f.v16_or(&o32, &o10);
+    f.v16_or(&ohi, &olo)
+}
+
+/// Outlined `<16 x i8> __playgta6_aes_{,inv_}sub_bytes(<16 x i8>)` helper (`noinline`, `readnone`):
+/// evaluates all 16 bytes in parallel via the Boyar-Peralta GF(2^4)^2 circuit with zero memory
+/// loads and zero scalar `extractelement`/`insertelement` traffic.
 pub(super) fn aes_sub_bytes_ir(inverse: bool) -> String {
-    let (name, table) = if inverse {
-        ("@__playgta6_aes_inv_sub_bytes", "@__playgta6_aes_inv_sbox")
+    let name = if inverse {
+        "@__playgta6_aes_inv_sub_bytes"
     } else {
-        ("@__playgta6_aes_sub_bytes", "@__playgta6_aes_sbox")
+        "@__playgta6_aes_sub_bytes"
     };
     let mut f = Ir::new(&format!(
-        "define internal <16 x i8> {name}(<16 x i8> %s) unnamed_addr noinline nounwind readonly willreturn #0 {{\nentry:"
+        "define internal <16 x i8> {name}(<16 x i8> %s) unnamed_addr noinline nounwind readnone willreturn #0 {{\nentry:"
     ));
-    let mut acc = "poison".to_string();
-    for l in 0..16 {
-        let b = f.v(&format!("extractelement <16 x i8> %s, i32 {l}"));
-        let idx = f.v(&format!("zext i8 {b} to i64"));
-        let ptr = f.v(&format!(
-            "getelementptr inbounds [256 x i8], ptr {table}, i64 0, i64 {idx}"
-        ));
-        let x = f.v(&format!("load i8, ptr {ptr}"));
-        acc = f.v(&format!("insertelement <16 x i8> {acc}, i8 {x}, i32 {l}"));
-    }
-    f.line(&format!("  ret <16 x i8> {acc}\n}}"));
+    let res = if inverse {
+        let x0 = f.v16_xor("%s", &v16_splat(0x63));
+        let u = aes_inv_affine_lin(&mut f, &x0);
+        let p = aes_sbox_lin(&mut f, &u);
+        aes_inv_affine_lin(&mut f, &p)
+    } else {
+        let p = aes_sbox_lin(&mut f, "%s");
+        f.v16_xor(&p, &v16_splat(0x63))
+    };
+    f.line(&format!("  ret <16 x i8> {res}\n}}"));
     f.out
 }
 

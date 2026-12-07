@@ -13,7 +13,7 @@ use super::origin_analysis_lane::{
 };
 use super::origin_step_helpers::{
     CbvByteOffsetState, is_all_ones_exec_src, operand_reason, operand_u32_bound,
-    resolve_const_u32_with_m0, resolve_src_origin_with_m0, salu_unknown_reason,
+    resolve_const_u32_with_m0, resolve_src_origin_with_m0, salu_unknown_reason, tighten_bound,
     try_make_bounded_byte_offset,
 };
 
@@ -38,8 +38,8 @@ pub(super) fn step_sopc_sop1_sopk(
         } => {
             state.last_carry_lo_reg = None;
             state.last_scc_bound = {
-                let c0 = resolve_const_u32(*ssrc0, *literal, &state.origins);
-                let c1 = resolve_const_u32(*ssrc1, *literal, &state.origins);
+                let c0 = resolve_const_u32_with_m0(*ssrc0, *literal, state);
+                let c1 = resolve_const_u32_with_m0(*ssrc1, *literal, state);
                 let max_cap = u32::from(MAX_BOUNDED_CBV_HEAP_ELEMS);
                 if *ssrc0 <= MAX_TRACKED_SGPR
                     && let Some(k) = c1
@@ -195,6 +195,8 @@ pub(super) fn step_sopc_sop1_sopk(
             if *sdst == 124 && !matches!(*op, 0x20 | 0x22 | 0x30 | 0x31 | 0x49) {
                 state.m0_const = match *op {
                     0x03 => resolve_const_u32_with_m0(*ssrc0, *literal, state),
+                    0x05 => resolve_const_u32_with_m0(*ssrc0, *literal, state)
+                        .filter(|&v| state.m0_const == Some(v)),
                     0x07 => resolve_const_u32_with_m0(*ssrc0, *literal, state).map(|v| !v),
                     0x0B => resolve_const_u32_with_m0(*ssrc0, *literal, state)
                         .map(u32::reverse_bits),
@@ -203,6 +205,14 @@ pub(super) fn step_sopc_sop1_sopk(
                         .map(|v| i32::from(v as i8) as u32),
                     0x1A => resolve_const_u32_with_m0(*ssrc0, *literal, state)
                         .map(|v| i32::from(v as i16) as u32),
+                    0x1B => state
+                        .m0_const
+                        .zip(resolve_const_u32_with_m0(*ssrc0, *literal, state))
+                        .map(|(v, bit)| v & !(1u32 << (bit & 31))),
+                    0x1D => state
+                        .m0_const
+                        .zip(resolve_const_u32_with_m0(*ssrc0, *literal, state))
+                        .map(|(v, bit)| v | (1u32 << (bit & 31))),
                     0x34 => resolve_const_u32_with_m0(*ssrc0, *literal, state)
                         .map(|v| (v as i32).wrapping_abs() as u32),
                     _ => None,
@@ -428,7 +438,7 @@ pub(super) fn step_sopc_sop1_sopk(
                             // s_bitset0_b64 / s_bitset1_b64
                             let dst_lo = state.sgpr_origin(*sdst);
                             let dst_hi = state.sgpr_origin(sdst.saturating_add(1));
-                            if let Some(bit) = resolve_const_u32(*ssrc0, *literal, &state.origins) {
+                            if let Some(bit) = resolve_const_u32_with_m0(*ssrc0, *literal, state) {
                                 let b = bit & 63;
                                 if b < 32 {
                                     let bit_mask = 1u32 << b;
@@ -706,7 +716,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     0x07 => {
                         // s_not_b32
-                        if let Some(v) = resolve_const_u32(*ssrc0, *literal, &state.origins) {
+                        if let Some(v) = resolve_const_u32_with_m0(*ssrc0, *literal, state) {
                             SgprOrigin::ConstImmediate {
                                 def_inst_idx: inst_idx,
                                 value: Some(!v),
@@ -722,7 +732,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     0x0B => {
                         // s_brev_b32
-                        resolve_const_u32(*ssrc0, *literal, &state.origins).map_or(
+                        resolve_const_u32_with_m0(*ssrc0, *literal, state).map_or(
                             SgprOrigin::Unknown,
                             |v| SgprOrigin::ConstImmediate {
                                 def_inst_idx: inst_idx,
@@ -744,7 +754,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     0x19 => {
                         // s_sext_i32_i8
-                        if let Some(v) = resolve_const_u32(*ssrc0, *literal, &state.origins) {
+                        if let Some(v) = resolve_const_u32_with_m0(*ssrc0, *literal, state) {
                             SgprOrigin::ConstImmediate {
                                 def_inst_idx: inst_idx,
                                 value: Some(i32::from(v as i8) as u32),
@@ -760,7 +770,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     0x1A => {
                         // s_sext_i32_i16
-                        if let Some(v) = resolve_const_u32(*ssrc0, *literal, &state.origins) {
+                        if let Some(v) = resolve_const_u32_with_m0(*ssrc0, *literal, state) {
                             SgprOrigin::ConstImmediate {
                                 def_inst_idx: inst_idx,
                                 value: Some(i32::from(v as i16) as u32),
@@ -776,7 +786,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     0x1B => {
                         // s_bitset0_b32
-                        if let Some(bit) = resolve_const_u32(*ssrc0, *literal, &state.origins) {
+                        if let Some(bit) = resolve_const_u32_with_m0(*ssrc0, *literal, state) {
                             apply_and_const(prev, !(1u32 << (bit & 31)), inst_idx)
                         } else if matches!(prev, SgprOrigin::ConstImmediate { .. })
                             && is_const_src(*ssrc0, &state.origins)
@@ -793,7 +803,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     0x1D => {
                         // s_bitset1_b32
-                        if let Some(bit) = resolve_const_u32(*ssrc0, *literal, &state.origins) {
+                        if let Some(bit) = resolve_const_u32_with_m0(*ssrc0, *literal, state) {
                             apply_or_const(prev, 1u32 << (bit & 31), inst_idx)
                         } else if matches!(prev, SgprOrigin::ConstImmediate { .. })
                             && is_const_src(*ssrc0, &state.origins)
@@ -810,7 +820,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     }
                     0x34 => {
                         // s_abs_i32
-                        if let Some(v) = resolve_const_u32(*ssrc0, *literal, &state.origins) {
+                        if let Some(v) = resolve_const_u32_with_m0(*ssrc0, *literal, state) {
                             SgprOrigin::ConstImmediate {
                                 def_inst_idx: inst_idx,
                                 value: Some((v as i32).wrapping_abs() as u32),
@@ -836,6 +846,28 @@ pub(super) fn step_sopc_sop1_sopk(
                         } else {
                             0
                         }
+                    }
+                    0x2E => state
+                        .m0_const
+                        .and_then(|m0| {
+                            u32::from(*ssrc0)
+                                .checked_add(m0)
+                                .and_then(|v| u8::try_from(v).ok())
+                        })
+                        .filter(|&base| base <= MAX_TRACKED_SGPR)
+                        .map_or(0, |base| operand_u32_bound(state, base, None)),
+                    0x1B => operand_u32_bound(state, *sdst, None),
+                    0x19 | 0x1A | 0x34 => {
+                        let from_src = operand_u32_bound(state, *ssrc0, *literal);
+                        let from_next = match next {
+                            SgprOrigin::ConstImmediate { value: Some(v), .. }
+                                if v < u32::from(MAX_BOUNDED_CBV_HEAP_ELEMS) =>
+                            {
+                                (v + 1) as u8
+                            }
+                            _ => 0,
+                        };
+                        tighten_bound(from_src, from_next)
                     }
                     _ => 0,
                 };
@@ -989,6 +1021,7 @@ pub(super) fn step_sopc_sop1_sopk(
                 let imm = i32::from(*simm16 as i16) as u32;
                 state.m0_const = match *op {
                     0x00 => Some(imm),
+                    0x02 => state.m0_const.filter(|&v| v == imm),
                     0x0F => state.m0_const.map(|v| v.wrapping_add(imm)),
                     0x10 => state.m0_const.map(|v| v.wrapping_mul(imm)),
                     _ => None,
@@ -1000,8 +1033,49 @@ pub(super) fn step_sopc_sop1_sopk(
                 let prev_origin = state.sgpr_origin(*sdst);
                 let prev_lane = is_lane_derived_sgpr(state, aux, *sdst);
                 let prev_bound = state.sgpr_bound(*sdst);
+                let prev_eff_bound = operand_u32_bound(state, *sdst, None);
                 let prev_r = state.sgpr_reason(*sdst);
                 let imm = i32::from(*simm16 as i16);
+                let max_cap = i32::from(MAX_BOUNDED_CBV_HEAP_ELEMS);
+                let next_sopk_bound: u8 = match *op {
+                    0x00 => {
+                        if (0..max_cap).contains(&imm) {
+                            (imm + 1) as u8
+                        } else {
+                            0
+                        }
+                    }
+                    0x02 => {
+                        if prev_eff_bound > 0 && (0..max_cap).contains(&imm) {
+                            prev_eff_bound.max((imm + 1) as u8)
+                        } else {
+                            0
+                        }
+                    }
+                    0x0F => {
+                        if prev_eff_bound > 0
+                            && imm >= 0
+                            && (i32::from(prev_eff_bound) + imm) <= max_cap
+                        {
+                            (i32::from(prev_eff_bound) + imm) as u8
+                        } else {
+                            0
+                        }
+                    }
+                    0x10 => {
+                        if prev_eff_bound > 0 && imm >= 0 {
+                            let max_out = (i32::from(prev_eff_bound) - 1) * imm;
+                            if max_out < max_cap {
+                                (max_out + 1) as u8
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
                 let next_sopk = match *op {
                     0x00 => {
                         // s_movk_i32
@@ -1118,6 +1192,7 @@ pub(super) fn step_sopc_sop1_sopk(
                     _ => None,
                 };
                 state.set_sgpr_origin_with_reason(*sdst, next_sopk, sopk_reason);
+                state.set_sgpr_bound(*sdst, next_sopk_bound);
                 cbv_byte_off.set(*sdst, next_sopk_cbv_off);
                 cbv_byte_off.set_exact(*sdst, next_sopk_exact_off);
                 update_sopk_lane_aux(aux, *op, *sdst, next_sopk, prev_lane);

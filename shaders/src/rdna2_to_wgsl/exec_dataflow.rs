@@ -557,13 +557,17 @@ pub(super) fn summarize_structured_exec_effects(
                     stack.push(e);
                 }
             }
-            StructuredNode::Loop { body } => stack.push(body),
+            StructuredNode::Loop { body } | StructuredNode::Breakable { body } => stack.push(body),
+            StructuredNode::IfSel { then_branch, .. } => stack.push(then_branch),
             StructuredNode::Dispatch { blocks, .. } => {
                 for &bid in blocks {
                     accumulate_block_effects(&mut summary, bid, cfg, insts);
                 }
             }
-            StructuredNode::Break | StructuredNode::Continue | StructuredNode::Return => {}
+            StructuredNode::Break
+            | StructuredNode::Continue
+            | StructuredNode::Return
+            | StructuredNode::SetSel(_) => {}
         }
     }
     summary

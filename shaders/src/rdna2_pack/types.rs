@@ -261,6 +261,9 @@ pub struct Rdna2PackOptions {
     /// Storage texture UAV formats the runtime recorded (`--storage-format-hints`): a hinted
     /// stage's storage texture at that `(group, binding)` is declared with its exact WebGPU format.
     pub storage_format_hints: super::storage_format_hints::StorageFormatHints,
+    /// SRV `Shader4ComponentMapping` swizzles the runtime recorded (`--swizzle-hints`, `#2419`):
+    /// a hinted stage's sampled texture at that `(group, binding)` applies the exact swizzle.
+    pub swizzle_hints: super::swizzle_hints::SrvSwizzleHints,
 }
 
 impl Rdna2PackOptions {
@@ -378,6 +381,7 @@ pub enum Rdna2PackError {
     InvalidPriorityHashes(String),
     InvalidSampleTypeHints(String),
     InvalidStorageFormatHints(String),
+    InvalidSwizzleHints(String),
     HashMismatch {
         expected: u64,
         actual: u64,
@@ -402,6 +406,7 @@ impl fmt::Display for Rdna2PackError {
             Self::InvalidStorageFormatHints(msg) => {
                 write!(f, "invalid storage format hints: {msg}")
             }
+            Self::InvalidSwizzleHints(msg) => write!(f, "invalid swizzle hints: {msg}"),
             Self::HashMismatch {
                 expected,
                 actual,

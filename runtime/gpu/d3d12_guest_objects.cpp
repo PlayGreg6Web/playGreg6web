@@ -16,6 +16,7 @@
 
 #include "gpu/bind_group_trace.h"
 #include "gpu/depth_twin_helpers.h"
+#include "gpu/device_generation.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/pipeline_prewarm.h"
@@ -265,7 +266,7 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     if (const char* env = std::getenv("PG6_QUEUE_WAIT_HOLD"); env == nullptr || std::strcmp(env, "0") != 0) {
         const char* ms = std::getenv("PG6_QUEUE_WAIT_TIMEOUT_MS");
         queue_wait_gate_ = std::make_unique<QueueWaitGate>(
-            std::chrono::milliseconds(ms != nullptr && ms[0] != ' ' ? std::strtoul(ms, nullptr, 10) : 50),
+            std::chrono::milliseconds(ms != nullptr && ms[0] != '\0' ? std::strtoul(ms, nullptr, 10) : 50),
             [this](const std::string& line) { note_bad_argument(line); });
     }
     // #2419: guest waits on host GPU work past this freeze the guest clock (0: off).
@@ -609,6 +610,7 @@ void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
 
 void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
                           std::span<const RingLapRange> ring_laps) {
+    device_generation::poll();  // a worker device recovery since the last submit tells its listeners first
     MaterializedIds materialized;
     {
         os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);

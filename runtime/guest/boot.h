@@ -591,6 +591,9 @@ struct BootConfig {
     // does. `dynamic_descriptors_mb`: arena size (default 256, at most 512).
     bool dynamic_descriptors = false;
     uint32_t dynamic_descriptors_mb = 0;
+    // #2419: create each PSO's predicted WebGPU pipeline at PSO creation instead of at its first draw
+    // (gpu/eager_pso.h, `[eager_pso]` hit / miss lines). Off by default; env PG6_EAGER_PSO=1 where no option does.
+    bool eager_pso = false;
     // O36: runtime switches mirroring the playgta6_boot harness flags (A/B runs of a browser
     // regression without a rebuild). All on by default, except the fence publish lag (#663): queue
     // fence values publish at issue unless it is on; its frames / cap apply only then.

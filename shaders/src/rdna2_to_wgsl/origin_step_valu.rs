@@ -280,6 +280,13 @@ pub(super) fn step_valu(
                 if let Some(lane) = lane_opt {
                     let val_origin = if *src0 <= u16::from(MAX_TRACKED_SGPR) {
                         state.sgpr_origin(*src0 as u8)
+                    } else if *src0 == 124 {
+                        state.m0_const.map_or(SgprOrigin::Unknown, |v| {
+                            SgprOrigin::ConstImmediate {
+                                def_inst_idx: inst_idx,
+                                value: Some(v),
+                            }
+                        })
                     } else if let Some(v) = decode_inline_u32_src(*src0, *literal) {
                         SgprOrigin::ConstImmediate {
                             def_inst_idx: inst_idx,

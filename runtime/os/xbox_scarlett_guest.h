@@ -601,23 +601,52 @@ struct AudioPacer {
 // #2419: the output's real consumption drives the guest audio clock, not wall time alone. The
 // browser's audio worker reads the runtime PCM ring (playgta6_audio_ring) only as the AudioWorklet
 // plays, so `read_index` advancing is the output position. While it moves, the periods the wall
-// clock owes are corrected to keep a small safety buffer (ring + staged, `buffered_frames`) in
-// [kLowFrames, kHighFrames]: above it the tick is withheld (the output has not consumed what the
-// guest already rendered), below it one extra period is credited to refill. With no consumer
-// (native WASAPI sink, headless) the wall clock is used unchanged.
+// clock owes are corrected to keep a safety buffer (ring + staged, `buffered_frames`) in
+// [target_frames, target_frames + kBandFrames]: above it the tick is withheld (the output has not
+// consumed what the guest already rendered), below it extra periods are credited to refill. With no
+// consumer (native WASAPI sink, headless) the wall clock is used unchanged.
+// The target adapts: a starved buffer (empty while the consumer reads) or a gap between calls longer
+// than the buffer covered (the producer stalled, e.g. the world-entry hitch) counts an underrun and
+// raises it to at least kStallTargetFrames, then by kStepFrames per further underrun, up to
+// kMaxTargetFrames. After kCalmUs without an underrun it decays by kDecayFrames per kDecayEveryUs
+// back to kLowFrames.
 struct OutputPacer {
-    static constexpr size_t kLowFrames = 1440;    // 30 ms at 48 kHz (plus the worklet's own buffer)
-    static constexpr size_t kHighFrames = 2880;   // 60 ms
+    static constexpr size_t kLowFrames = 1440;           // 30 ms at 48 kHz (plus the worklet's own buffer)
+    static constexpr size_t kBandFrames = 1440;          // withhold above target + 30 ms
+    static constexpr size_t kHighFrames = kLowFrames + kBandFrames;
+    static constexpr size_t kStallTargetFrames = 7200;   // 150 ms
+    static constexpr size_t kStepFrames = 2400;          // +50 ms per further underrun
+    static constexpr size_t kMaxTargetFrames = 12000;    // 250 ms (the ring holds 65536 frames)
+    static constexpr size_t kDecayFrames = 240;          // -5 ms ...
+    static constexpr int64_t kDecayEveryUs = 1000000;    // ... per second ...
+    static constexpr int64_t kCalmUs = 10000000;         // ... after 10 s without an underrun
     static constexpr int64_t kConsumerIdleUs = 200000;
+    static constexpr int64_t kWindowUs = 10000000;
 
     uint32_t last_read_index = 0;
     int64_t last_read_change_us = 0;
     bool consumer_seen = false;
     uint64_t ticks_withheld = 0;
     uint64_t periods_refilled = 0;
+    size_t target_frames = kLowFrames;
+    uint64_t underruns = 0;
+    bool starved = true;  // one underrun per empty episode; armed once the buffer first fills
+    int64_t last_call_us = -1;
+    size_t last_buffered = 0;
+    int64_t last_underrun_us = 0;
+    int64_t last_decay_us = 0;
+    // Current window (for the `[audio] window` line).
+    int64_t window_start_us = -1;
+    size_t window_min = 0;
+    uint64_t window_sum = 0;
+    uint64_t window_samples = 0;
+    uint64_t window_underruns = 0;
 
     // `due` periods from AudioPacer::step; returns the periods to credit now.
     uint32_t adjust(uint32_t due, uint32_t read_index, size_t buffered_frames, int64_t now_us);
+    // Fills `line` with the `[audio] window` line and starts a new window once kWindowUs passed
+    // since the window began (and a consumer was seen); otherwise returns false.
+    bool take_window_line(int64_t now_us, char* line, size_t size);
 };
 
 // Tests only: with a manual clock the 10 ms period thread is stopped and audio_engine_tick()

@@ -26,3 +26,10 @@
 3259
 3261
 3116
+
+# fixes (black screen / flicker / audio)
+3270
+3272
+3267
+3268
+3269

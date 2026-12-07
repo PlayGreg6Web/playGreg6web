@@ -9,7 +9,8 @@
 //!    - Naga's anonymous baked expression temporaries (`_e<digits>`), and
 //!    - Verbose translator-generated function-scope internal locals (`v_<2+digits>_`, `s_<2+digits>_`,
 //!      `ds_app_base_*`, `ds_cas_old_*`, `satomic_old_*`, `mtbuf_hw_*`, `mtbuf_w_*`, `lane_v*`,
-//!      `_c5tex_load_*`, `_c5tex_samp_*`, `_btex_load_*`, `_pg6_f32_bits_spill*`)
+//!      `_c5tex_load_*`, `_c5tex_samp_*`, `_btex_load_*`, `_pg6_f32_bits_spill*`,
+//!      `_pg6_ro_base_*`, `_pg6_ro_len_*`)
 //!    into the shortest valid non-colliding WGSL identifiers (`_a`..`_Z`, `_a0`..`_ZZ`, ...),
 //!    sorted by descending usage frequency and strictly never lengthening any identifier or
 //!    touching entry points, `@group`/`@binding` globals, structs/fields, parameters, or builtins.
@@ -52,6 +53,8 @@ fn is_verbose_internal_local(ident: &str) -> bool {
         "_c5tex_samp_",
         "_btex_load_",
         "_pg6_f32_bits_spill",
+        "_pg6_ro_base_",
+        "_pg6_ro_len_",
     ];
     VERBOSE_PREFIXES.iter().any(|p| ident.starts_with(p))
 }

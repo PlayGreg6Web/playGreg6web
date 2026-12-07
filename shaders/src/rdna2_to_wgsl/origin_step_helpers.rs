@@ -57,7 +57,7 @@ pub(super) fn operand_u32_bound(state: &OriginState, src: u8, literal: Option<u3
     } else {
         0
     };
-    let from_const = resolve_const_u32(src, literal, &state.origins)
+    let from_const = resolve_const_u32_with_m0(src, literal, state)
         .filter(|&v| v < u32::from(MAX_BOUNDED_CBV_HEAP_ELEMS))
         .map_or(0, |v| (v + 1) as u8);
     tighten_bound(from_reg, from_const)
@@ -144,6 +144,18 @@ pub(super) fn apply_v_mov_b32(
             let vsrc = (src0 - 256) as u8;
             copy_vgpr_origins(state, vdst, vsrc);
             aux.copy_vgpr(spill_map, vdst, vsrc);
+        } else if src0 == 124 {
+            clear_vgpr_origins(state, vdst);
+            aux.clear_vgpr(spill_map, vdst);
+            if let Some(v) = state.m0_const {
+                state.set_vgpr_origin(
+                    vdst,
+                    SgprOrigin::ConstImmediate {
+                        def_inst_idx: inst_idx,
+                        value: Some(v),
+                    },
+                );
+            }
         } else if let Some(v) = decode_inline_u32_src(src0, literal) {
             clear_vgpr_origins(state, vdst);
             aux.clear_vgpr(spill_map, vdst);
@@ -176,6 +188,13 @@ pub(super) fn apply_v_mov_b32(
         state.sgpr_origin(src0 as u8)
     } else if (256..=511).contains(&src0) {
         state.vgpr_origin((src0 - 256) as u8)
+    } else if src0 == 124 {
+        state.m0_const.map_or(SgprOrigin::Unknown, |v| {
+            SgprOrigin::ConstImmediate {
+                def_inst_idx: inst_idx,
+                value: Some(v),
+            }
+        })
     } else if let Some(v) = decode_inline_u32_src(src0, literal) {
         SgprOrigin::ConstImmediate {
             def_inst_idx: inst_idx,

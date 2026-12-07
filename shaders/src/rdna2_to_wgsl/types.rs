@@ -525,11 +525,10 @@ pub struct Rdna2TranslateOptions {
     /// storage-format hints (`pack-rdna2 --storage-format-hints`). Absent keys default to
     /// [`naga::StorageFormat::Rgba8Unorm`].
     pub storage_tex_formats: BTreeMap<(u32, u32), StorageFormat>,
-    /// Explicit [`naga::StorageFormat`] overrides for write-only storage texture UAVs keyed by
-    /// non-table binding source (such as `CbvIndexedResourceHeap`, `Cbv2IndexedResourceHeap`, or
-    /// `ResourceHeap`), matched canonically alongside [`Self::storage_tex_formats`] by
-    /// `pack-rdna2 --storage-format-hints`.
+    /// Explicit [`naga::StorageFormat`] overrides for non-table storage texture UAVs (`--storage-format-hints`).
     pub storage_tex_formats_by_source: BTreeMap<WgslBindingSource, StorageFormat>,
+    /// Translator-side SRV component-mapping swizzle overrides (`pack-rdna2 --swizzle-hints`).
+    pub srv_swizzles: super::srv_swizzle::SrvSwizzleOverrides,
     /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
     /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).
     pub extra_vs_output_params: BTreeSet<u8>,
@@ -541,6 +540,8 @@ pub struct Rdna2TranslateOptions {
     /// attributes) `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex shader, wrap it into a 6-vertex
     /// 2-triangle quad expansion entry point and set [`Rdna2WgslOutput::rect_list_expanded`].
     pub expand_rect_list: bool,
+    /// Browser packs: drop runtime-array index clamps Tint's robustness repeats (`ir_opt::tint_robust_clamps`).
+    pub tint_robust_indexing: bool,
 }
 
 impl Default for Rdna2TranslateOptions {
@@ -559,9 +560,11 @@ impl Default for Rdna2TranslateOptions {
             tex_component_types_by_source: BTreeMap::new(),
             storage_tex_formats: BTreeMap::new(),
             storage_tex_formats_by_source: BTreeMap::new(),
+            srv_swizzles: super::srv_swizzle::SrvSwizzleOverrides::default(),
             extra_vs_output_params: BTreeSet::new(),
             strict_barrier_uniformity: false,
             expand_rect_list: false,
+            tint_robust_indexing: false,
         }
     }
 }

@@ -649,15 +649,25 @@ test('ResourceTable deferred destroy FIFO ordering, batch pooling, re-entrancy s
     'aligned Uint8Array writeBuffer must pass input directly without subarray allocation'
   );
 
-  // 2) Padded / SAB writeBuffer reuses exact _writeScratch AND cached _writeScratch subarray view across steady-state writes.
+  // 2) Aligned SAB writeBuffer passes input directly without allocating _writeScratch;
+  //    padded writes reuse exact _writeScratch AND cached _writeScratch subarray view across steady-state writes.
   const bigSab = new SharedArrayBuffer(128);
   const bigSabBytes = new Uint8Array(bigSab);
   bigSabBytes.set(makePatternBytes(128, 6));
   table.writeBuffer(1, 0, bigSabBytes);
   assert.strictEqual(
     writeBufferCalls[writeBufferCalls.length - 1].dataRef,
+    bigSabBytes,
+    'aligned SAB write on SAB-capable queue must pass input directly without scratch copy'
+  );
+  assert.strictEqual(table._writeScratch, null);
+
+  const bigPadded = makePatternBytes(126, 6);
+  table.writeBuffer(1, 0, bigPadded);
+  assert.strictEqual(
+    writeBufferCalls[writeBufferCalls.length - 1].dataRef,
     table._writeScratch,
-    'exact-size SAB write must pass _writeScratch directly without subarray'
+    'exact-size padded write must pass _writeScratch directly without subarray'
   );
 
   const sab = new SharedArrayBuffer(50);

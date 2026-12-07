@@ -919,6 +919,7 @@ pub(super) struct ProgramPlan {
     pub(super) tex_compare_split: BTreeSet<ResourceKey>,
     /// Textures declared `texture_*<u32|i32>` (from `tex_component_types`).
     pub(super) tex_int_types: BTreeMap<ResourceKey, MrtOutputType>,
+    pub(super) tex_swizzles: BTreeMap<ResourceKey, super::srv_swizzle::SrvComponentMapping>,
     pub(super) samp_is_comparison: BTreeSet<ResourceKey>,
     pub(super) samp_compare_split: BTreeSet<ResourceKey>,
     pub(super) storage_tex_dims: BTreeMap<ResourceKey, TexDim>,

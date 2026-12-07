@@ -404,7 +404,9 @@ fn vopc_dpp_row_mask_preserves_vcc_and_exec_for_masked_lanes() {
     assert!(
         cmpx_out.wgsl.contains("5u")
             && cmpx_out.wgsl.contains("10u")
-            && cmpx_out.wgsl.contains("exec_mask"),
+            // The prior exec mask is either a `var` or, once promoted to a `let`, the masked-lane
+            // arm of the `select`.
+            && (cmpx_out.wgsl.contains("exec_mask") || cmpx_out.wgsl.contains("select(1u, ")),
         "v_cmpx DPP must apply row_mask=0x5, bank_mask=0xA and preserve prior exec_mask:\n{}",
         cmpx_out.wgsl
     );

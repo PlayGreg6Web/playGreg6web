@@ -9,6 +9,29 @@
 // Strictly lossless: never caps mips, never downscales textures, and never mutates live VRAM.
 
 (function (root) {
+  const sharedUploadProbe = (function () {
+    const ext = (root && root.PlayGta6SharedUploadProbe) || (typeof globalThis !== 'undefined' && globalThis.PlayGta6SharedUploadProbe) ||
+      (typeof require === 'function' ? (() => { try { return require('./shared_upload_probe.js'); } catch (_) { return null; } })() : null);
+    if (ext && typeof ext.tryWriteBufferShared === 'function' && typeof ext.tryWriteTextureShared === 'function') return ext;
+    const wb = typeof WeakMap === 'function' ? new WeakMap() : null;
+    const wt = typeof WeakMap === 'function' ? new WeakMap() : null;
+    const isTE = (e) => e instanceof TypeError || (e !== null && typeof e === 'object' && e.name === 'TypeError');
+    return {
+      isSharedBufferSource: (v) => typeof SharedArrayBuffer !== 'undefined' && Boolean(v && (v instanceof SharedArrayBuffer || (ArrayBuffer.isView(v) && v.buffer instanceof SharedArrayBuffer))),
+      getWriteBufferSharedSupport: (q) => (wb && q && typeof q === 'object' && typeof wb.get(q) === 'boolean' ? wb.get(q) : null),
+      tryWriteBufferShared(q, b, o, d, bo, bl) {
+        if (!q || typeof q.writeBuffer !== 'function' || (wb && wb.get(q) === false)) return false;
+        try { if (bo === undefined && bl === undefined) q.writeBuffer(b, o, d); else if (bl === undefined) q.writeBuffer(b, o, d, bo); else q.writeBuffer(b, o, d, bo, bl); if (wb) wb.set(q, true); return true; }
+        catch (e) { if (isTE(e)) { if (wb) wb.set(q, false); return false; } throw e; }
+      },
+      tryWriteTextureShared(q, d, s, l, c) {
+        if (!q || typeof q.writeTexture !== 'function' || (wt && wt.get(q) === false)) return false;
+        try { q.writeTexture(d, s, l, c); if (wt) wt.set(q, true); return true; }
+        catch (e) { if (isTE(e)) { if (wt) wt.set(q, false); return false; } throw e; }
+      },
+    };
+  })();
+
   const WEBGPU_BUFFER_COPY_ALIGNMENT = 4;
   const WEBGPU_TEXTURE_ROW_ALIGNMENT = 256;
   const CLEAR_TEXTURE_ROW_ALIGN = 256;
@@ -2071,6 +2094,31 @@
       return emitted;
     }
 
+    _tryWriteBufferShared(queue, buffer, dstOffset, srcView, byteOffset, byteLen) {
+      const prev = sharedUploadProbe.getWriteBufferSharedSupport(queue);
+      if (sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset, srcView, byteOffset, byteLen)) {
+        this._sharedWriteBufferQueue = queue;
+        this._sharedWriteBufferSupported = true;
+        this._directSharedWriteBufferCalls += 1;
+        return true;
+      }
+      this._sharedWriteBufferQueue = queue;
+      this._sharedWriteBufferSupported = false;
+      if (prev !== false) this._sharedWriteBufferFallbackCount += 1;
+      return false;
+    }
+
+    _writeTextureMaybeShared(queue, dst, raw, layout, size, isShared) {
+      if (!isShared || raw.byteLength === 0) {
+        queue.writeTexture(dst, raw, layout, size);
+        return;
+      }
+      if (sharedUploadProbe.tryWriteTextureShared(queue, dst, raw, layout, size)) return;
+      const upload = this._getDirectWriteScratchView(raw.byteLength);
+      upload.set(raw, 0);
+      queue.writeTexture(dst, upload, layout, size);
+    }
+
     writeBuffer(host, buffer, dstOffset, data) {
       if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
       const bytes =
@@ -2132,70 +2180,45 @@
         return;
       }
 
-      const isShared =
-        typeof SharedArrayBuffer !== 'undefined' && bytes.buffer instanceof SharedArrayBuffer;
+      const isShared = sharedUploadProbe.isSharedBufferSource(bytes);
       const chunkMax = this._maxDirectWriteChunkBytes;
       if (dataLen > chunkMax) {
         for (let off = 0; off < dataLen; off += chunkMax) {
           const rawLen = Math.min(chunkMax, dataLen - off);
-          const rem = rawLen % 4;
-          const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
+          const rem = rawLen & 3;
           const srcSlice = bytes.subarray(off, off + rawLen);
           if (!isShared && rem === 0) {
             queue.writeBuffer(buffer, dstOffset + off, srcSlice);
+          } else if (isShared && rem === 0 && this._tryWriteBufferShared(queue, buffer, dstOffset + off, srcSlice)) {
+            // Direct zero-copy SAB chunk write succeeded.
           } else {
+            const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
             const dst = this._getDirectWriteScratchView(alignedLen);
             dst.set(srcSlice, 0);
-            if (rem !== 0) {
-              dst.fill(0, rawLen, alignedLen);
-            }
+            if (rem !== 0) dst.fill(0, rawLen, alignedLen);
             queue.writeBuffer(buffer, dstOffset + off, dst);
           }
           this._writeBufferChunkCalls += 1;
         }
         this._chunkedWriteBufferUploads += 1;
-        if (host && typeof host._chunkedWriteBufferUploads === 'number') {
-          host._chunkedWriteBufferUploads += 1;
-        }
+        if (host && typeof host._chunkedWriteBufferUploads === 'number') host._chunkedWriteBufferUploads += 1;
         return;
       }
 
-      const rem = dataLen % 4;
+      const rem = dataLen & 3;
       if (!isShared && rem === 0) {
         queue.writeBuffer(buffer, dstOffset, bytes);
         this._writeBufferChunkCalls += 1;
         return;
       }
-      // #2153: WebGPU GPUQueue.writeBuffer (§19.2) accepts AllowSharedBufferSource and
-      // synchronously copies bytes on the content timeline before returning. Probe once
-      // per queue and cache support, falling back cleanly on TypeError for legacy runtimes.
-      if (isShared && rem === 0) {
-        if (queue !== this._sharedWriteBufferQueue) {
-          this._sharedWriteBufferQueue = queue;
-          this._sharedWriteBufferSupported = null;
-        }
-        if (this._sharedWriteBufferSupported !== false) {
-          try {
-            queue.writeBuffer(buffer, dstOffset, bytes);
-            this._sharedWriteBufferSupported = true;
-            this._directSharedWriteBufferCalls += 1;
-            this._writeBufferChunkCalls += 1;
-            return;
-          } catch (error) {
-            if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) {
-              throw error;
-            }
-            this._sharedWriteBufferSupported = false;
-            this._sharedWriteBufferFallbackCount += 1;
-          }
-        }
+      if (isShared && rem === 0 && this._tryWriteBufferShared(queue, buffer, dstOffset, bytes)) {
+        this._writeBufferChunkCalls += 1;
+        return;
       }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
       const dst = this._getDirectWriteScratchView(alignedLen);
       dst.set(bytes, 0);
-      if (rem !== 0) {
-        dst.fill(0, dataLen, alignedLen);
-      }
+      if (rem !== 0) dst.fill(0, dataLen, alignedLen);
       queue.writeBuffer(buffer, dstOffset, dst);
       this._writeBufferChunkCalls += 1;
     }
@@ -2232,23 +2255,25 @@
         this._cachedWriteSrcBytes = new Uint8Array(srcBuffer);
       }
       const srcBytes = this._cachedWriteSrcBytes;
-      const isShared = typeof SharedArrayBuffer !== 'undefined' && srcBuffer instanceof SharedArrayBuffer;
+      const isShared = sharedUploadProbe.isSharedBufferSource(srcBytes);
       const chunkMax = this._maxDirectWriteChunkBytes;
       if (dataLen > chunkMax) {
         if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
         for (let off = 0; off < dataLen; off += chunkMax) {
           const rawLen = Math.min(chunkMax, dataLen - off);
           const rem = rawLen & 3;
-          const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
+          const srcOff = srcByteOffset + off;
           if (!isShared && rem === 0) {
-            queue.writeBuffer(buffer, dstOffset + off, srcBytes, srcByteOffset + off, rawLen);
+            queue.writeBuffer(buffer, dstOffset + off, srcBytes, srcOff, rawLen);
+          } else if (isShared && rem === 0 && this._tryWriteBufferShared(queue, buffer, dstOffset + off, srcBytes, srcOff, rawLen)) {
+            // Direct zero-copy SAB chunk write succeeded.
           } else {
+            const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
             const scratch = this.acquireDirectWriteScratch(alignedLen);
             if (rawLen <= 256) {
-              const base = srcByteOffset + off;
-              for (let i = 0; i < rawLen; i += 1) scratch[i] = srcBytes[base + i];
+              for (let i = 0; i < rawLen; i += 1) scratch[i] = srcBytes[srcOff + i];
             } else {
-              scratch.set(new Uint8Array(srcBuffer, srcByteOffset + off, rawLen), 0);
+              scratch.set(srcBytes.subarray(srcOff, srcOff + rawLen), 0);
             }
             for (let i = rawLen; i < alignedLen; i += 1) scratch[i] = 0;
             queue.writeBuffer(buffer, dstOffset + off, scratch, 0, alignedLen);
@@ -2266,24 +2291,11 @@
         this._writeBufferChunkCalls += 1;
         return;
       }
-      if (isShared && rem === 0) {
-        if (queue !== this._sharedWriteBufferQueue) {
-          this._sharedWriteBufferQueue = queue;
-          this._sharedWriteBufferSupported = null;
-        }
-        if (this._sharedWriteBufferSupported !== false) {
-          if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
-          try {
-            queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
-            this._sharedWriteBufferSupported = true;
-            this._directSharedWriteBufferCalls += 1;
-            this._writeBufferChunkCalls += 1;
-            return;
-          } catch (error) {
-            if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) throw error;
-            this._sharedWriteBufferSupported = false;
-            this._sharedWriteBufferFallbackCount += 1;
-          }
+      if (isShared && rem === 0 && sharedUploadProbe.getWriteBufferSharedSupport(queue) !== false) {
+        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
+        if (this._tryWriteBufferShared(queue, buffer, dstOffset, srcBytes, srcByteOffset, dataLen)) {
+          this._writeBufferChunkCalls += 1;
+          return;
         }
       }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
@@ -2303,7 +2315,7 @@
       if (dataLen <= 256) {
         for (let i = 0; i < dataLen; i += 1) scratch[i] = srcBytes[srcByteOffset + i];
       } else {
-        scratch.set(new Uint8Array(srcBuffer, srcByteOffset, dataLen), 0);
+        scratch.set(srcBytes.subarray(srcByteOffset, srcByteOffset + dataLen), 0);
       }
       for (let i = dataLen; i < alignedLen; i += 1) scratch[i] = 0;
       queue.writeBuffer(buffer, dstOffset, scratch, 0, alignedLen);
@@ -2446,8 +2458,7 @@
       size.height = height;
       size.depthOrArrayLayers = depthOrArrayLayers;
 
-      const isShared =
-        typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer;
+      const isShared = sharedUploadProbe.isSharedBufferSource(data);
 
       try {
         let chunked = false;
@@ -2513,17 +2524,12 @@
               const byteStart = z * sliceStride;
               const byteLength = (layers - 1) * sliceStride + sliceDataBytes;
               const raw = data.subarray(byteStart, byteStart + byteLength);
-              let upload = raw;
-              if (isShared) {
-                upload = this._getDirectWriteScratchView(byteLength);
-                upload.set(raw);
-              }
               origin.z = originZ + z;
               size.depthOrArrayLayers = layers;
               const layout = this._wtLayoutFullScratch;
               layout.bytesPerRow = bytesPerRow;
               layout.rowsPerImage = rowsPerSlice;
-              host.device.queue.writeTexture(dst, upload, layout, size);
+              this._writeTextureMaybeShared(host.device.queue, dst, raw, layout, size, isShared);
             }
           } else for (let z = 0; z < depthOrArrayLayers; ++z) {
             origin.z = originZ + z;
@@ -2539,29 +2545,18 @@
                 const byteStart = (z * rowsPerSlice + y) * bytesPerRow + x * blockBytes;
                 const byteLength = (writeRows - 1) * bytesPerRow + writeRowBytes;
                 const rawSlice = data.subarray(byteStart, byteStart + byteLength);
-                let upload = rawSlice;
-                if (isShared) {
-                  upload = this._getDirectWriteScratchView(byteLength);
-                  upload.set(rawSlice);
-                }
                 origin.y = originY + y * blockH;
                 size.height = Math.min(height - y * blockH, writeRows * blockH);
                 const layout = writeRows === 1 ? this._wtLayoutOffsetOnlyScratch : this._wtLayoutBprScratch;
                 if (writeRows !== 1) layout.bytesPerRow = bytesPerRow;
-                host.device.queue.writeTexture(dst, upload, layout, size);
+                this._writeTextureMaybeShared(host.device.queue, dst, rawSlice, layout, size, isShared);
               }
             }
           }
         }
 
         if (!chunked) {
-          let uploadData = data;
-          if (isShared && dataLen > 0) {
-            const copy = this._getDirectWriteScratchView(dataLen);
-            copy.set(data, 0);
-            uploadData = copy;
-          }
-          host.device.queue.writeTexture(dst, uploadData, dataLayout, size);
+          this._writeTextureMaybeShared(host.device.queue, dst, data, dataLayout, size, isShared);
         }
       } finally {
         dst.texture = null;

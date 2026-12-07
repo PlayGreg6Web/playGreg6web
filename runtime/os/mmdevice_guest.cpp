@@ -34,6 +34,7 @@
 #include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 #include "os/audio_report.h"
+#include "os/os_shim.h"
 
 #include <algorithm>
 #include <array>
@@ -534,6 +535,9 @@ private:
                 audio_downmix::ring_readable(ring) / 2 + audio_downmix::staged_frames(), now_us);
             if (wall_due > 0 && due == 0) {
                 audio_downmix::flush_pending(kPeriodFrames, 1);  // keep the ring fed while withheld
+            }
+            if (char window_line[192]; output_pacer.take_window_line(now_us, window_line, sizeof(window_line))) {
+                playgta6::os::log(window_line);
             }
             if (due > 0) {
                 tick_periods(due);
@@ -1979,18 +1983,64 @@ uint32_t OutputPacer::adjust(uint32_t due, uint32_t read_index, size_t buffered_
         last_read_index = read_index;
         last_read_change_us = now_us;
     }
-    if (due == 0 || !consumer_seen || now_us - last_read_change_us > kConsumerIdleUs) {
+    const int64_t gap_us = last_call_us < 0 ? 0 : now_us - last_call_us;
+    const size_t covered = last_buffered;
+    last_call_us = now_us;
+    last_buffered = buffered_frames;
+    if (!consumer_seen || now_us - last_read_change_us > kConsumerIdleUs) {
         return due;
     }
-    if (buffered_frames > kHighFrames) {
+    // Underrun: the buffer ran dry, or the producer was away longer than the buffer lasted.
+    const bool gap_underrun = gap_us > kAudioPeriodUs && static_cast<uint64_t>(gap_us) * 48 / 1000 > covered;
+    if ((buffered_frames == 0 || gap_underrun) && (!starved || gap_underrun)) {
+        ++underruns;
+        ++window_underruns;
+        target_frames = std::min(kMaxTargetFrames, std::max(kStallTargetFrames, target_frames + kStepFrames));
+        last_underrun_us = last_decay_us = now_us;
+    }
+    starved = buffered_frames < target_frames / 2;
+    if (target_frames > kLowFrames && now_us - last_underrun_us > kCalmUs && now_us - last_decay_us >= kDecayEveryUs) {
+        target_frames = std::max(kLowFrames, target_frames - kDecayFrames);
+        last_decay_us = now_us;
+    }
+    if (window_start_us < 0) {
+        window_start_us = now_us;
+    }
+    window_min = window_samples == 0 ? buffered_frames : std::min(window_min, buffered_frames);
+    window_sum += buffered_frames;
+    ++window_samples;
+    if (due == 0) {
+        return 0;
+    }
+    if (buffered_frames > target_frames + kBandFrames) {
         ++ticks_withheld;
         return 0;
     }
-    if (buffered_frames < kLowFrames && due < kAudioMaxCatchupPeriods) {
-        ++periods_refilled;
-        return due + 1;
+    if (buffered_frames < target_frames && due < kAudioMaxCatchupPeriods) {
+        // Refill faster the further below target: run the guest ahead to build the larger buffer.
+        const size_t deficit_periods = (target_frames - buffered_frames + kPeriodFrames - 1) / kPeriodFrames;
+        const uint32_t extra = static_cast<uint32_t>(
+            std::min<size_t>(deficit_periods, kAudioMaxCatchupPeriods - due));
+        periods_refilled += extra;
+        return due + extra;
     }
     return due;
+}
+
+bool OutputPacer::take_window_line(int64_t now_us, char* line, size_t size) {
+    if (window_start_us < 0 || window_samples == 0 || now_us - window_start_us < kWindowUs) {
+        return false;
+    }
+    std::snprintf(line, size,
+                  "[audio] window ms=%lld target_ms=%zu buffered_min_ms=%zu buffered_avg_ms=%llu underruns=%llu "
+                  "total_underruns=%llu",
+                  static_cast<long long>((now_us - window_start_us) / 1000), target_frames / 48, window_min / 48,
+                  static_cast<unsigned long long>(window_sum / window_samples / 48),
+                  static_cast<unsigned long long>(window_underruns), static_cast<unsigned long long>(underruns));
+    window_start_us = now_us;
+    window_sum = window_samples = window_underruns = 0;
+    window_min = 0;
+    return true;
 }
 
 void audio_engine_manual_clock(bool manual) { engine().set_manual(manual); }

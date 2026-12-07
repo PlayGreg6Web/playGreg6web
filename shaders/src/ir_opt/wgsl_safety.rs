@@ -9,9 +9,10 @@
 //!    preserving exact IEEE-754 bit patterns (including NaN payloads and `-0.0`).
 
 use naga::{
-    Arena, AtomicFunction, Block, Expression, Function, FunctionArgument, FunctionResult,
-    GatherMode, Handle, Literal, LocalVariable, MathFunction, Module, Range, RayPipelineFunction,
-    RayQueryFunction, Scalar, ScalarKind, Span, Statement, SwitchCase, Type, TypeInner, VectorSize,
+    Arena, AtomicFunction, BinaryOperator, Block, Expression, Function, FunctionArgument,
+    FunctionResult, GatherMode, Handle, Literal, LocalVariable, MathFunction, Module, Range,
+    RayPipelineFunction, RayQueryFunction, Scalar, ScalarKind, Span, Statement, SwitchCase, Type,
+    TypeInner, VectorSize,
 };
 
 use super::ir_helpers::{
@@ -484,13 +485,17 @@ fn infer_const_inner_type(
                 }
                 return None;
             }
-            Expression::AccessIndex { base, .. } => {
-                if let TypeInner::Vector { scalar, .. } =
-                    infer_const_inner_type(module, func, base)?
-                {
-                    return Some(TypeInner::Scalar(scalar));
-                }
-                return None;
+            Expression::AccessIndex { base, index } => {
+                return match infer_const_inner_type(module, func, base)? {
+                    TypeInner::Vector { scalar, .. } => Some(TypeInner::Scalar(scalar)),
+                    TypeInner::Array { base: elem_ty, .. } => {
+                        Some(module.types[elem_ty].inner.clone())
+                    }
+                    TypeInner::Struct { members, .. } => members
+                        .get(index as usize)
+                        .map(|m| module.types[m.ty].inner.clone()),
+                    _ => None,
+                };
             }
             Expression::As {
                 expr,
@@ -666,6 +671,118 @@ fn is_unsafe_const_unpack2x16_arg(
     }
 }
 
+fn is_int_type_inner(ty: &TypeInner) -> bool {
+    matches!(
+        ty,
+        TypeInner::Scalar(Scalar::U32 | Scalar::I32)
+            | TypeInner::Vector {
+                scalar: Scalar::U32 | Scalar::I32,
+                ..
+            }
+    )
+}
+
+fn is_safe_const_shift_rhs(func: &Function, r: Handle<Expression>) -> bool {
+    match &func.expressions[r] {
+        Expression::Literal(Literal::U32(k)) => *k < 32,
+        Expression::ZeroValue(_) => true,
+        Expression::Splat { value, .. } => is_safe_const_shift_rhs(func, *value),
+        Expression::Compose { components, .. } => {
+            !components.is_empty()
+                && components
+                    .iter()
+                    .all(|&c| is_safe_const_shift_rhs(func, c))
+        }
+        _ => false,
+    }
+}
+
+fn is_provably_safe_const_shift_left(
+    func: &Function,
+    l: Handle<Expression>,
+    r: Handle<Expression>,
+) -> bool {
+    match (&func.expressions[l], &func.expressions[r]) {
+        (Expression::Literal(Literal::U32(a)), Expression::Literal(Literal::U32(b))) => {
+            *b < 32 && (*b == 0 || a.leading_zeros() >= *b)
+        }
+        (Expression::Literal(Literal::I32(a)), Expression::Literal(Literal::U32(b))) => {
+            *b < 32 && (if *a < 0 { !*a } else { *a }).leading_zeros() > *b
+        }
+        (Expression::ZeroValue(_), _) => is_safe_const_shift_rhs(func, r),
+        (_, Expression::ZeroValue(_)) => true,
+        (
+            Expression::Splat {
+                size: ls,
+                value: lv,
+            },
+            Expression::Splat {
+                size: rs,
+                value: rv,
+            },
+        ) if ls == rs => is_provably_safe_const_shift_left(func, *lv, *rv),
+        (
+            Expression::Compose { components: lc, .. },
+            Expression::Compose { components: rc, .. },
+        ) if !lc.is_empty() && lc.len() == rc.len() => lc
+            .iter()
+            .zip(rc.iter())
+            .all(|(&l_c, &r_c)| is_provably_safe_const_shift_left(func, l_c, r_c)),
+        (Expression::Compose { components: lc, .. }, Expression::Splat { value: rv, .. })
+            if !lc.is_empty() =>
+        {
+            lc.iter()
+                .all(|&l_c| is_provably_safe_const_shift_left(func, l_c, *rv))
+        }
+        (Expression::Splat { value: lv, .. }, Expression::Compose { components: rc, .. })
+            if !rc.is_empty() =>
+        {
+            rc.iter()
+                .all(|&r_c| is_provably_safe_const_shift_left(func, *lv, r_c))
+        }
+        _ => false,
+    }
+}
+
+fn is_const_i32_free_of_min(func: &Function, h: Handle<Expression>) -> bool {
+    match &func.expressions[h] {
+        Expression::Literal(Literal::I32(a)) => *a != i32::MIN,
+        Expression::ZeroValue(_) => true,
+        Expression::Splat { value, .. } => is_const_i32_free_of_min(func, *value),
+        Expression::Compose { components, .. } => {
+            !components.is_empty()
+                && components
+                    .iter()
+                    .all(|&c| is_const_i32_free_of_min(func, c))
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_const_int_divisor(
+    func: &Function,
+    left: Handle<Expression>,
+    right: Handle<Expression>,
+    is_const: &[bool],
+) -> bool {
+    fn check_rhs(func: &Function, rhs: Handle<Expression>, allow_neg_one: bool) -> bool {
+        match &func.expressions[rhs] {
+            Expression::Literal(Literal::U32(d)) => *d != 0,
+            Expression::Literal(Literal::I32(d)) => *d != 0 && (*d != -1 || allow_neg_one),
+            Expression::Splat { value, .. } => check_rhs(func, *value, allow_neg_one),
+            Expression::Compose { components, .. } => {
+                !components.is_empty()
+                    && components
+                        .iter()
+                        .all(|&c| check_rhs(func, c, allow_neg_one))
+            }
+            _ => false,
+        }
+    }
+    let allow_neg_one = !is_const[left.index()] || is_const_i32_free_of_min(func, left);
+    check_rhs(func, right, allow_neg_one)
+}
+
 fn collect_emitted_exprs(block: &Block, emitted: &mut [bool]) {
     for stmt in block.iter() {
         match stmt {
@@ -702,10 +819,11 @@ fn collect_emitted_exprs(block: &Block, emitted: &mut [bool]) {
 ///   (`NaN`, `±Inf`, `-0.0`, subnormals, `|f| >= 3.4e38`) to a runtime `pg6_u32_bits_to_float(bits)`
 ///   call (or local-var bitcast inside helper functions when callee ordering forbids adding a new
 ///   helper), preserving the exact 32-bit IEEE-754 payload.
-/// * Wraps any emitted const-expression operand of `bitcast<f32>(...)` (scalar or vector) or
-///   `unpack2x16float(...)` that could trigger a Tint NaN/Inf/subnormal/-0.0 const-eval error
-///   through a runtime identity helper (or local-var spill inside helper functions) immediately
-///   before the expression's `Statement::Emit`.
+/// * Wraps any emitted const-expression operand of `bitcast<f32>(...)` (scalar or vector),
+///   `unpack2x16float(...)`, `<<` / `>>` (shift count `>= 32` or const `<<` overflow), or
+///   integer `/` / `%` (zero divisor or `i32::MIN / -1`) that could trigger a Tint/WGSL
+///   const-eval error through a runtime identity helper (or local-var spill inside helper
+///   functions) immediately before the expression's `Statement::Emit`.
 pub fn sanitize_module_float_literals_and_const_bitcasts(module: &mut Module) {
     let fn_handles: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
     for fh in fn_handles {
@@ -745,6 +863,13 @@ enum RuntimeWrapKind {
     LocalSpill(Handle<LocalVariable>),
 }
 
+#[derive(Clone, Copy)]
+enum WrapSlot {
+    AsInner,
+    MathArg,
+    BinaryRight,
+}
+
 fn sanitize_function_floats_and_bitcasts(
     module: &mut Module,
     func: &mut Function,
@@ -759,9 +884,8 @@ fn sanitize_function_floats_and_bitcasts(
     collect_emitted_exprs(&func.body, &mut emitted);
 
     let mut unsafe_f32_lits: Vec<(Handle<Expression>, u32)> = Vec::new();
-    let mut unsafe_bitcast_wraps: Vec<(Handle<Expression>, Handle<Expression>, TypeInner)> =
+    let mut unsafe_wraps: Vec<(Handle<Expression>, WrapSlot, Handle<Expression>, TypeInner)> =
         Vec::new();
-    let mut unsafe_unpack_wraps: Vec<(Handle<Expression>, Handle<Expression>)> = Vec::new();
 
     for (h, expr) in func.expressions.iter() {
         match *expr {
@@ -772,9 +896,10 @@ fn sanitize_function_floats_and_bitcasts(
                 expr: inner,
                 kind: ScalarKind::Float,
                 convert: None,
-            } if emitted[h.index()] && is_unsafe_const_float_bitcast_arg(func, inner, &is_const) => {
+            } if emitted[h.index()] && is_unsafe_const_float_bitcast_arg(func, inner, &is_const) =>
+            {
                 if let Some(ty) = infer_const_inner_type(module, func, inner) {
-                    unsafe_bitcast_wraps.push((h, inner, ty));
+                    unsafe_wraps.push((h, WrapSlot::AsInner, inner, ty));
                 }
             }
             Expression::Math {
@@ -782,16 +907,35 @@ fn sanitize_function_floats_and_bitcasts(
                 arg,
                 ..
             } if emitted[h.index()] && is_unsafe_const_unpack2x16_arg(func, arg, &is_const) => {
-                unsafe_unpack_wraps.push((h, arg));
+                unsafe_wraps.push((h, WrapSlot::MathArg, arg, TypeInner::Scalar(Scalar::U32)));
+            }
+            Expression::Binary { op, left, right }
+                if emitted[h.index()] && is_const[right.index()] =>
+            {
+                let needs_wrap = match op {
+                    BinaryOperator::ShiftLeft => {
+                        !is_safe_const_shift_rhs(func, right)
+                            || (is_const[left.index()]
+                                && !is_provably_safe_const_shift_left(func, left, right))
+                    }
+                    BinaryOperator::ShiftRight => !is_safe_const_shift_rhs(func, right),
+                    BinaryOperator::Divide | BinaryOperator::Modulo => {
+                        !is_safe_const_int_divisor(func, left, right, &is_const)
+                    }
+                    _ => false,
+                };
+                if needs_wrap
+                    && let Some(ty) = infer_const_inner_type(module, func, right)
+                    && is_int_type_inner(&ty)
+                {
+                    unsafe_wraps.push((h, WrapSlot::BinaryRight, right, ty));
+                }
             }
             _ => {}
         }
     }
 
-    if unsafe_f32_lits.is_empty()
-        && unsafe_bitcast_wraps.is_empty()
-        && unsafe_unpack_wraps.is_empty()
-    {
+    if unsafe_f32_lits.is_empty() && unsafe_wraps.is_empty() {
         return;
     }
 
@@ -846,16 +990,11 @@ fn sanitize_function_floats_and_bitcasts(
         Some(RuntimeWrapKind::LocalSpill(spill))
     };
 
-    let mut wrap_before_emit: Vec<Option<(RuntimeWrapKind, Handle<Expression>)>> =
+    let mut wrap_before_emit: Vec<Option<(RuntimeWrapKind, WrapSlot, Handle<Expression>)>> =
         (0..n).map(|_| None).collect();
-    for (h, inner, ty) in unsafe_bitcast_wraps {
+    for (h, slot, arg, ty) in unsafe_wraps {
         if let Some(kind) = make_wrap(module, func, ty) {
-            wrap_before_emit[h.index()] = Some((kind, inner));
-        }
-    }
-    for (h, arg) in unsafe_unpack_wraps {
-        if let Some(kind) = make_wrap(module, func, TypeInner::Scalar(Scalar::U32)) {
-            wrap_before_emit[h.index()] = Some((kind, arg));
+            wrap_before_emit[h.index()] = Some((kind, slot, arg));
         }
     }
 
@@ -939,7 +1078,7 @@ fn sanitize_function_floats_and_bitcasts(
             continue;
         }
 
-        if let Some((wrap_kind, orig_arg)) = wrap_before_emit[old_h.index()].take() {
+        if let Some((wrap_kind, slot, orig_arg)) = wrap_before_emit[old_h.index()].take() {
             let mapped_arg = old_to_new[orig_arg.index()];
             let rt_res = match wrap_kind {
                 RuntimeWrapKind::HelperCall(helper) => {
@@ -965,9 +1104,10 @@ fn sanitize_function_floats_and_bitcasts(
             };
             let mut cloned = expr.clone();
             remap_expr_children(&mut cloned, |c| old_to_new[c.index()]);
-            match &mut cloned {
-                Expression::As { expr: inner, .. } => *inner = rt_res,
-                Expression::Math { arg, .. } => *arg = rt_res,
+            match (slot, &mut cloned) {
+                (WrapSlot::AsInner, Expression::As { expr: inner, .. }) => *inner = rt_res,
+                (WrapSlot::MathArg, Expression::Math { arg, .. }) => *arg = rt_res,
+                (WrapSlot::BinaryRight, Expression::Binary { right, .. }) => *right = rt_res,
                 _ => {}
             }
             let new_h = new_exprs.append(cloned, span);

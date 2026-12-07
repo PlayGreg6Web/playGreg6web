@@ -13,11 +13,11 @@ use naga::{
 
 use super::{
     GlobalAction, KnownTableSgprs, RUNTIME_OWNED_GROUP, SlotIndex, StageBindingCounts,
-    StageBindingLimits, collect_call_arg_globals, collect_written_image_globals,
-    dedup_alias_source, is_pre_emitted_expr, is_runtime_u32_storage_array,
-    merge_lane_max_count, module_has_local_pointer_in_space, rebuild_globals_with_remap,
-    remap_block_with_emit, remap_expr_handles, sync_bindings_with_module,
-    trace_root_global_in_func, visit_expr_children_bp,
+    StageBindingLimitAudit, StageBindingLimits, collect_call_arg_globals,
+    collect_written_image_globals, dedup_alias_source, is_pre_emitted_expr,
+    is_runtime_u32_storage_array, merge_lane_max_count, module_has_local_pointer_in_space,
+    rebuild_globals_with_remap, remap_block_with_emit, remap_expr_handles,
+    sync_bindings_with_module, trace_root_global_in_func, visit_expr_children_bp,
 };
 use crate::rdna2_to_wgsl::{MAX_CBV_VEC4_COUNT, WgslBindingInfo, WgslBindingSource};
 
@@ -963,8 +963,14 @@ pub(super) fn demote_readonly_storage_textures(
 
     let written = collect_written_image_globals(module);
     let call_args = collect_call_arg_globals(module);
-    let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, ImageDimension, bool, ScalarKind)> =
-        Vec::new();
+    let mut candidates: Vec<(
+        (u32, u32),
+        Handle<GlobalVariable>,
+        ImageDimension,
+        bool,
+        StorageFormat,
+        ScalarKind,
+    )> = Vec::new();
     for (h, var) in module.global_variables.iter() {
         if var.space != AddressSpace::Handle {
             continue;
@@ -992,7 +998,7 @@ pub(super) fn demote_readonly_storage_textures(
         let Some(scalar_kind) = storage_format_to_sampled_scalar_kind(format) else {
             continue;
         };
-        candidates.push(((rb.group, rb.binding), h, dim, arrayed, scalar_kind));
+        candidates.push(((rb.group, rb.binding), h, dim, arrayed, format, scalar_kind));
     }
     if candidates.is_empty() {
         return total_reduced;
@@ -1003,7 +1009,7 @@ pub(super) fn demote_readonly_storage_textures(
     let mut demoted_bits = vec![false; module.global_variables.len()];
     let mut demoted = 0usize;
 
-    for (slot, h, dim, arrayed, scalar_kind) in candidates.into_iter().take(budget) {
+    for (slot, h, dim, arrayed, format, scalar_kind) in candidates.into_iter().take(budget) {
         let sampled_ty = module.types.insert(
             Type {
                 name: None,
@@ -1027,6 +1033,17 @@ pub(super) fn demote_readonly_storage_textures(
             {
                 b.kind = sampled_texture_kind_str(dim, arrayed);
                 b.storage_format = None;
+                b.sample_type = match scalar_kind {
+                    ScalarKind::Uint => Some("uint"),
+                    ScalarKind::Sint => Some("sint"),
+                    ScalarKind::Float => match format {
+                        StorageFormat::R32Float
+                        | StorageFormat::Rg32Float
+                        | StorageFormat::Rgba32Float => Some("unfilterable-float"),
+                        _ => None,
+                    },
+                    _ => None,
+                };
             }
         }
         demoted += 1;
@@ -1038,4 +1055,401 @@ pub(super) fn demote_readonly_storage_textures(
     }
 
     total_reduced
+}
+
+fn type_contains_atomic(module: &Module, ty: Handle<Type>, depth: usize) -> bool {
+    if depth > 32 || ty.index() >= module.types.len() {
+        return true;
+    }
+    match &module.types[ty].inner {
+        TypeInner::Atomic(_) => true,
+        TypeInner::Array { base, .. } | TypeInner::BindingArray { base, .. } => {
+            type_contains_atomic(module, *base, depth + 1)
+        }
+        TypeInner::Struct { members, .. } => members
+            .iter()
+            .any(|m| type_contains_atomic(module, m.ty, depth + 1)),
+        _ => false,
+    }
+}
+
+fn is_runtime_atomic_u32_storage_array(module: &Module, ty: Handle<Type>) -> bool {
+    if ty.index() >= module.types.len() {
+        return false;
+    }
+    let TypeInner::Array {
+        base,
+        size: ArraySize::Dynamic,
+        stride: 4,
+    } = module.types[ty].inner
+    else {
+        return false;
+    };
+    base.index() < module.types.len()
+        && matches!(module.types[base].inner, TypeInner::Atomic(Scalar::U32))
+}
+
+fn collect_written_storage_globals(module: &Module) -> Vec<bool> {
+    let mut written = vec![false; module.global_variables.len()];
+    fn mark_ptr(expr: Handle<Expression>, func: &Function, written: &mut [bool]) {
+        if let Some(g) = trace_root_global_in_func(func, expr)
+            && g.index() < written.len()
+        {
+            written[g.index()] = true;
+        }
+    }
+    fn scan_block(block: &Block, func: &Function, written: &mut [bool]) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Store { pointer, .. } | Statement::Atomic { pointer, .. } => {
+                    mark_ptr(*pointer, func, written);
+                }
+                Statement::CooperativeStore { target, data } => {
+                    mark_ptr(*target, func, written);
+                    mark_ptr(data.pointer, func, written);
+                }
+                Statement::Block(inner) => scan_block(inner, func, written),
+                Statement::If { accept, reject, .. } => {
+                    scan_block(accept, func, written);
+                    scan_block(reject, func, written);
+                }
+                Statement::Switch { cases, .. } => {
+                    for case in cases {
+                        scan_block(&case.body, func, written);
+                    }
+                }
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    scan_block(body, func, written);
+                    scan_block(continuing, func, written);
+                }
+                _ => {}
+            }
+        }
+    }
+    for ep in &module.entry_points {
+        scan_block(&ep.function.body, &ep.function, &mut written);
+    }
+    for (_, func) in module.functions.iter() {
+        scan_block(&func.body, func, &mut written);
+    }
+    written
+}
+
+fn audit_atomic_array_plain_loads_in_func(
+    func: &Function,
+    is_atomic_cand: &[bool],
+    disqualified: &mut [bool],
+) {
+    #[derive(Clone, Copy)]
+    enum PtrKind {
+        Root(Handle<GlobalVariable>),
+        Elem(Handle<GlobalVariable>),
+    }
+    impl PtrKind {
+        const fn global(self) -> Handle<GlobalVariable> {
+            match self {
+                Self::Root(g) | Self::Elem(g) => g,
+            }
+        }
+    }
+
+    let n = func.expressions.len();
+    let mut ptr_kinds: Vec<Option<PtrKind>> = vec![None; n];
+    let mut any_cand = false;
+    for (h, expr) in func.expressions.iter() {
+        if let Expression::GlobalVariable(g) = *expr
+            && is_atomic_cand.get(g.index()).copied().unwrap_or(false)
+        {
+            ptr_kinds[h.index()] = Some(PtrKind::Root(g));
+            any_cand = true;
+        }
+    }
+    if !any_cand {
+        return;
+    }
+
+    let mark_bad = |h: Handle<Expression>, ptrs: &[Option<PtrKind>], disq: &mut [bool]| {
+        if let Some(p) = ptrs.get(h.index()).copied().flatten() {
+            disq[p.global().index()] = true;
+        }
+    };
+
+    for (h, expr) in func.expressions.iter() {
+        if ptr_kinds[h.index()].is_some() {
+            continue;
+        }
+        match *expr {
+            Expression::Access { base, index } => {
+                if let Some(PtrKind::Root(g)) = ptr_kinds[base.index()] {
+                    ptr_kinds[h.index()] = Some(PtrKind::Elem(g));
+                    mark_bad(index, &ptr_kinds, disqualified);
+                } else {
+                    mark_bad(base, &ptr_kinds, disqualified);
+                    mark_bad(index, &ptr_kinds, disqualified);
+                }
+            }
+            Expression::AccessIndex { base, .. } => {
+                if let Some(PtrKind::Root(g)) = ptr_kinds[base.index()] {
+                    ptr_kinds[h.index()] = Some(PtrKind::Elem(g));
+                } else {
+                    mark_bad(base, &ptr_kinds, disqualified);
+                }
+            }
+            Expression::ArrayLength(base) => {
+                if !matches!(ptr_kinds[base.index()], Some(PtrKind::Root(_))) {
+                    mark_bad(base, &ptr_kinds, disqualified);
+                }
+            }
+            Expression::Load { pointer } => {
+                if !matches!(ptr_kinds[pointer.index()], Some(PtrKind::Elem(_))) {
+                    mark_bad(pointer, &ptr_kinds, disqualified);
+                }
+            }
+            _ => {
+                visit_expr_children_bp(expr, |c| mark_bad(c, &ptr_kinds, disqualified));
+            }
+        }
+    }
+
+    for (_, lv) in func.local_variables.iter() {
+        if let Some(init) = lv.init {
+            mark_bad(init, &ptr_kinds, disqualified);
+        }
+    }
+
+    fn check_block(
+        block: &Block,
+        ptrs: &[Option<PtrKind>],
+        disq: &mut [bool],
+        mark_bad: &impl Fn(Handle<Expression>, &[Option<PtrKind>], &mut [bool]),
+    ) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Emit(_)
+                | Statement::Break
+                | Statement::Continue
+                | Statement::Kill
+                | Statement::ControlBarrier(_)
+                | Statement::MemoryBarrier(_) => {}
+                Statement::Block(inner) => check_block(inner, ptrs, disq, mark_bad),
+                Statement::If { condition, accept, reject } => {
+                    mark_bad(*condition, ptrs, disq);
+                    check_block(accept, ptrs, disq, mark_bad);
+                    check_block(reject, ptrs, disq, mark_bad);
+                }
+                Statement::Switch { selector, cases } => {
+                    mark_bad(*selector, ptrs, disq);
+                    for c in cases {
+                        check_block(&c.body, ptrs, disq, mark_bad);
+                    }
+                }
+                Statement::Loop { body, continuing, break_if } => {
+                    if let Some(c) = break_if { mark_bad(*c, ptrs, disq); }
+                    check_block(body, ptrs, disq, mark_bad);
+                    check_block(continuing, ptrs, disq, mark_bad);
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value { mark_bad(*v, ptrs, disq); }
+                }
+                Statement::Store { pointer, value } => {
+                    mark_bad(*pointer, ptrs, disq);
+                    mark_bad(*value, ptrs, disq);
+                }
+                Statement::Atomic { pointer, fun, value, .. } => {
+                    mark_bad(*pointer, ptrs, disq);
+                    mark_bad(*value, ptrs, disq);
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark_bad(*c, ptrs, disq);
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, .. } => mark_bad(*pointer, ptrs, disq),
+                Statement::Call { arguments, .. } => {
+                    for &arg in arguments { mark_bad(arg, ptrs, disq); }
+                }
+                Statement::ImageStore { image, coordinate, array_index, value } => {
+                    mark_bad(*image, ptrs, disq);
+                    mark_bad(*coordinate, ptrs, disq);
+                    if let Some(a) = array_index { mark_bad(*a, ptrs, disq); }
+                    mark_bad(*value, ptrs, disq);
+                }
+                Statement::ImageAtomic { image, coordinate, array_index, fun, value } => {
+                    mark_bad(*image, ptrs, disq);
+                    mark_bad(*coordinate, ptrs, disq);
+                    if let Some(a) = array_index { mark_bad(*a, ptrs, disq); }
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark_bad(*c, ptrs, disq);
+                    }
+                    mark_bad(*value, ptrs, disq);
+                }
+                Statement::RayQuery { query, fun } => {
+                    mark_bad(*query, ptrs, disq);
+                    match fun {
+                        naga::RayQueryFunction::Initialize { acceleration_structure, descriptor } => {
+                            mark_bad(*acceleration_structure, ptrs, disq);
+                            mark_bad(*descriptor, ptrs, disq);
+                        }
+                        naga::RayQueryFunction::GenerateIntersection { hit_t } => {
+                            mark_bad(*hit_t, ptrs, disq);
+                        }
+                        naga::RayQueryFunction::Proceed { .. }
+                        | naga::RayQueryFunction::ConfirmIntersection
+                        | naga::RayQueryFunction::Terminate => {}
+                    }
+                }
+                Statement::SubgroupBallot { predicate, .. } => {
+                    if let Some(p) = predicate { mark_bad(*p, ptrs, disq); }
+                }
+                Statement::SubgroupCollectiveOperation { argument, .. } => {
+                    mark_bad(*argument, ptrs, disq);
+                }
+                Statement::SubgroupGather { mode, argument, .. } => {
+                    mark_bad(*argument, ptrs, disq);
+                    match mode {
+                        naga::GatherMode::Broadcast(idx)
+                        | naga::GatherMode::Shuffle(idx)
+                        | naga::GatherMode::ShuffleDown(idx)
+                        | naga::GatherMode::ShuffleUp(idx)
+                        | naga::GatherMode::ShuffleXor(idx)
+                        | naga::GatherMode::QuadBroadcast(idx) => mark_bad(*idx, ptrs, disq),
+                        naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                    }
+                }
+                Statement::CooperativeStore { target, data } => {
+                    mark_bad(*target, ptrs, disq);
+                    mark_bad(data.pointer, ptrs, disq);
+                    mark_bad(data.stride, ptrs, disq);
+                }
+                Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                    acceleration_structure, descriptor, payload,
+                }) => {
+                    mark_bad(*acceleration_structure, ptrs, disq);
+                    mark_bad(*descriptor, ptrs, disq);
+                    mark_bad(*payload, ptrs, disq);
+                }
+            }
+        }
+    }
+    check_block(&func.body, &ptr_kinds, disqualified, &mark_bad);
+}
+
+/// Downgrade unwritten `var<storage, read_write>` buffers (zero `Store`, `Atomic`, or
+/// `CooperativeStore` writes) to `var<storage, read>` (`"read-only-storage"`) ONLY when the stage
+/// exceeds [`StageBindingLimits`] (including `ST > max_st && SB >= max_sb`), unlocking downstream
+/// deduplication, unresolved collapse, reverse spillover, and `ro_pack`.
+pub(super) fn demote_unwritten_storage_buffers_to_readonly(
+    module: &mut Module,
+    bindings: &mut [WgslBindingInfo],
+    rt_arena: bool,
+    has_mesh_output: bool,
+    limits: StageBindingLimits,
+) -> usize {
+    let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    let over_limits = !StageBindingLimitAudit::from_counts(counts, limits).within_limits();
+    let st_needs_sb = counts.storage_textures > limits.max_storage_textures
+        && counts.storage_buffers >= limits.max_storage_buffers;
+    if (!over_limits && !st_needs_sb)
+        || module.global_variables.is_empty()
+        || module_has_local_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
+    {
+        return 0;
+    }
+
+    let num_globals = module.global_variables.len();
+    let call_args = collect_call_arg_globals(module);
+    let written = collect_written_storage_globals(module);
+
+    let mut plain_cands: Vec<(Handle<GlobalVariable>, usize)> = Vec::new();
+    let mut atomic_cands: Vec<(Handle<GlobalVariable>, usize)> = Vec::new();
+    let mut is_atomic_cand = vec![false; num_globals];
+    {
+        let slot_index = SlotIndex::new(bindings);
+        for (h, var) in module.global_variables.iter() {
+            let AddressSpace::Storage { access } = var.space else {
+                continue;
+            };
+            if !access.contains(StorageAccess::STORE)
+                || call_args[h.index()]
+                || written[h.index()]
+            {
+                continue;
+            }
+            let Some(rb) = var.binding else {
+                continue;
+            };
+            if rb.group == RUNTIME_OWNED_GROUP {
+                continue;
+            }
+            let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                continue;
+            };
+            if bindings[b_idx].kind != "storage" {
+                continue;
+            }
+            if !type_contains_atomic(module, var.ty, 0) {
+                plain_cands.push((h, b_idx));
+            } else if is_runtime_atomic_u32_storage_array(module, var.ty) {
+                is_atomic_cand[h.index()] = true;
+                atomic_cands.push((h, b_idx));
+            }
+        }
+    }
+
+    if plain_cands.is_empty() && atomic_cands.is_empty() {
+        return 0;
+    }
+
+    let mut demoted = 0usize;
+    for (h, b_idx) in plain_cands {
+        module.global_variables[h].space = AddressSpace::Storage {
+            access: StorageAccess::LOAD,
+        };
+        bindings[b_idx].kind = "read-only-storage";
+        demoted += 1;
+    }
+
+    if !atomic_cands.is_empty() {
+        let mut atomic_disq = vec![false; num_globals];
+        for ep in &module.entry_points {
+            audit_atomic_array_plain_loads_in_func(&ep.function, &is_atomic_cand, &mut atomic_disq);
+        }
+        for (_, func) in module.functions.iter() {
+            audit_atomic_array_plain_loads_in_func(func, &is_atomic_cand, &mut atomic_disq);
+        }
+        let mut arr_u32_ty: Option<Handle<Type>> = None;
+        for (h, b_idx) in atomic_cands {
+            if atomic_disq[h.index()] {
+                continue;
+            }
+            let ty = *arr_u32_ty.get_or_insert_with(|| {
+                let u32_ty = module.types.insert(
+                    Type {
+                        name: None,
+                        inner: TypeInner::Scalar(Scalar::U32),
+                    },
+                    Span::UNDEFINED,
+                );
+                module.types.insert(
+                    Type {
+                        name: None,
+                        inner: TypeInner::Array {
+                            base: u32_ty,
+                            size: ArraySize::Dynamic,
+                            stride: 4,
+                        },
+                    },
+                    Span::UNDEFINED,
+                )
+            });
+            module.global_variables[h].ty = ty;
+            module.global_variables[h].space = AddressSpace::Storage {
+                access: StorageAccess::LOAD,
+            };
+            bindings[b_idx].kind = "read-only-storage";
+            demoted += 1;
+        }
+    }
+
+    demoted
 }

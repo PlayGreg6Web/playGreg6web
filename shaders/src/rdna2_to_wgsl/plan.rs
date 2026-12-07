@@ -1717,24 +1717,17 @@ pub(super) fn plan_program(
                             .entry(key)
                             .and_modify(|w| *w |= writable)
                             .or_insert(writable);
-                    } else if writable
-                        && let Some(dispatch) =
-                            desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
+                    } else if let Some(dispatch) =
+                        desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
-                        if matches!(buf_op, StorageBufOpKind::StoreDwords(_)) {
-                            match dispatch {
-                                StorageDispatch::TwoWayChoice { keys, .. } => {
-                                    for &k in keys {
-                                        storage_buf_usage.insert(k, true);
-                                        non_atomic_storage_buf_keys.insert(k);
-                                    }
-                                }
-                                StorageDispatch::BoundedIndexed { keys, .. } => {
-                                    for &k in keys {
-                                        storage_buf_usage.insert(k, true);
-                                        non_atomic_storage_buf_keys.insert(k);
-                                    }
-                                }
+                        if !matches!(buf_op, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort) {
+                            let keys: &[ResourceKey] = match dispatch {
+                                StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
+                                StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),
+                            };
+                            for &k in keys {
+                                *storage_buf_usage.entry(k).or_insert(false) |= writable;
+                                non_atomic_storage_buf_keys.insert(k);
                             }
                         } else {
                             let primary_key = match dispatch {
@@ -1743,7 +1736,7 @@ pub(super) fn plan_program(
                                     keys.first().copied().unwrap_or(ResourceKey::RawSlot(*srsrc))
                                 }
                             };
-                            storage_buf_usage.insert(primary_key, true);
+                            *storage_buf_usage.entry(primary_key).or_insert(false) |= writable;
                             non_atomic_storage_buf_keys.insert(primary_key);
                         }
                     } else {
@@ -3165,6 +3158,7 @@ pub(super) fn plan_program(
         })
         .collect();
     let tex_slots: Vec<ResourceKey> = tex_dims.keys().copied().collect();
+    let tex_swizzles = super::srv_swizzle::resolve_tex_swizzles(&tex_slots, &options.srv_swizzles);
     let samp_slots: Vec<ResourceKey> = samp_rsrc_set.into_iter().collect();
     let storage_buf_slots: Vec<StorageBufSlotPlan> = storage_buf_usage
         .into_iter()
@@ -3299,6 +3293,7 @@ pub(super) fn plan_program(
         tex_is_depth,
         tex_compare_split,
         tex_int_types,
+        tex_swizzles,
         samp_is_comparison,
         samp_compare_split,
         storage_tex_dims,

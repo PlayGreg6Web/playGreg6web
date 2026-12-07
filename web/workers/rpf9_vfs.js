@@ -102,6 +102,19 @@ function normalizeCacheCapacity(value, defaultCapacity) {
   return defaultCapacity;
 }
 
+let decompressedCacheMod = null;
+function createRpf9DecompressedCache(options) {
+  if (!decompressedCacheMod) {
+    const g = typeof globalThis !== 'undefined' ? globalThis : globalScope;
+    decompressedCacheMod = (g && g.PlayGta6Rpf9DecompressedCache) || null;
+    if (!decompressedCacheMod && typeof require === 'function') { try { decompressedCacheMod = require('./rpf9_decompressed_cache.js'); } catch {} }
+    if (!decompressedCacheMod && typeof importScripts === 'function') { try { importScripts('./rpf9_decompressed_cache.js'); } catch {} decompressedCacheMod = (g && g.PlayGta6Rpf9DecompressedCache) || null; }
+  }
+  return decompressedCacheMod && decompressedCacheMod.createDecompressedCache
+    ? decompressedCacheMod.createDecompressedCache(options)
+    : null;
+}
+
 function joaatFinalize(hash) {
   hash = (hash + (hash << 3)) | 0;
   hash ^= hash >>> 11;
@@ -1459,6 +1472,7 @@ class RpfArchiveVfs {
     );
     this._resolvedPathCache = new BoundedLruCache(pathCacheCap);
     this._negativeLookupCache = new BoundedNegativeLookupCache(negativeCacheCap);
+    this._decompressedCache = createRpf9DecompressedCache(options);
     this._stats = {
       lookupHits: 0,
       lookupMisses: 0,
@@ -1547,6 +1561,9 @@ class RpfArchiveVfs {
       resolvedPathCacheCapacity: this._resolvedPathCache.capacity,
       resolvedPathCacheEvictions: this._resolvedPathCache.evictions,
       compressedEntriesRead: this._stats.compressedEntriesRead,
+      compressedCacheHits: this._decompressedCache ? this._decompressedCache.hits : 0,
+      compressedCacheMisses: this._decompressedCache ? this._decompressedCache.misses : 0,
+      compressedCacheBytes: this._decompressedCache ? this._decompressedCache.currentBytes : 0,
       rawEntriesRead: this._stats.rawEntriesRead,
       bytesRead: this._stats.bytesRead,
     };
@@ -1566,6 +1583,7 @@ class RpfArchiveVfs {
     this._stats.bytesRead = 0;
     this._resolvedPathCache.resetStats();
     this._negativeLookupCache.resetStats();
+    if (this._decompressedCache) this._decompressedCache.resetStats();
   }
 
   clearPathCache() {
@@ -1576,6 +1594,7 @@ class RpfArchiveVfs {
   clearCaches() {
     this._resolvedPathCache.clear();
     this._negativeLookupCache.clear();
+    if (this._decompressedCache) this._decompressedCache.clear();
   }
 
   reset() {
@@ -1587,6 +1606,8 @@ class RpfArchiveVfs {
     this.clearCaches();
     this.resetStats();
   }
+
+  close() { this.destroy(); }
 
   _insertHashIndex(hash, node) {
     const existing = this._nodesByHash.get(hash);
@@ -2386,39 +2407,46 @@ class RpfArchiveVfs {
           `Compressed file range read [${entry.dataOffset}..${compressedEnd}) exceeds archive size ${this.header.totalSize}`
         );
       }
-      let compressedBytes = await this._readRange(entry.dataOffset, entry.storedSize);
-      if (compressedBytes.byteLength < entry.storedSize) {
-        throw new RpfFormatError(
-          'TRUNCATED_ARCHIVE',
-          `Truncated compressed entry "${node.path}": expected ${entry.storedSize} bytes at offset ${entry.dataOffset}, got ${compressedBytes.byteLength} bytes`,
-          {
-            offset: entry.dataOffset,
-            expectedBytes: entry.storedSize,
-            actualBytes: compressedBytes.byteLength,
-          }
+      const dCache = this._decompressedCache && this._decompressedCache.maxBytes > 0 ? this._decompressedCache : null;
+      const cacheKey = dCache ? `${entry.dataOffset}:${entry.storedSize}:${entry.uncompressedSize}` : null;
+      let decompressed = dCache ? dCache.get(cacheKey) : null;
+      let fromCache = decompressed !== null;
+      if (!fromCache) {
+        let compressedBytes = await this._readRange(entry.dataOffset, entry.storedSize);
+        if (compressedBytes.byteLength < entry.storedSize) {
+          throw new RpfFormatError(
+            'TRUNCATED_ARCHIVE',
+            `Truncated compressed entry "${node.path}": expected ${entry.storedSize} bytes at offset ${entry.dataOffset}, got ${compressedBytes.byteLength} bytes`,
+            {
+              offset: entry.dataOffset,
+              expectedBytes: entry.storedSize,
+              actualBytes: compressedBytes.byteLength,
+            }
+          );
+        }
+        if (compressedBytes.byteLength > entry.storedSize) {
+          compressedBytes = compressedBytes.subarray(0, entry.storedSize);
+        }
+        if (this.header.isEncrypted || entry.isEncrypted) {
+          compressedBytes = toUint8Array(
+            await this._decryptBlock(compressedBytes, {
+              region: 'file',
+              encryptionTag: this.header.encryptionTag,
+              encryptionLabel: this.header.encryptionLabel,
+              header: this.header,
+              entry,
+              offset: 0,
+              length: entry.storedSize,
+            }),
+            'decryptBlock(file) result'
+          );
+        }
+        decompressed = toUint8Array(
+          await this._decompressEntry(compressedBytes, entry),
+          'decompressEntry result'
         );
+        if (dCache) fromCache = dCache.set(cacheKey, decompressed);
       }
-      if (compressedBytes.byteLength > entry.storedSize) {
-        compressedBytes = compressedBytes.subarray(0, entry.storedSize);
-      }
-      if (this.header.isEncrypted || entry.isEncrypted) {
-        compressedBytes = toUint8Array(
-          await this._decryptBlock(compressedBytes, {
-            region: 'file',
-            encryptionTag: this.header.encryptionTag,
-            encryptionLabel: this.header.encryptionLabel,
-            header: this.header,
-            entry,
-            offset: 0,
-            length: entry.storedSize,
-          }),
-          'decryptBlock(file) result'
-        );
-      }
-      const decompressed = toUint8Array(
-        await this._decompressEntry(compressedBytes, entry),
-        'decompressEntry result'
-      );
       if (offset >= decompressed.byteLength) {
         return new Uint8Array(0);
       }
@@ -2426,7 +2454,10 @@ class RpfArchiveVfs {
         length === undefined || length === null
           ? decompressed.byteLength
           : offset + Math.min(decompressed.byteLength - offset, length);
-      const out = decompressed.slice(offset, end);
+      const out =
+        !fromCache && offset === 0 && end === decompressed.byteLength && decompressed.byteOffset === 0 && decompressed.byteLength === decompressed.buffer.byteLength
+          ? decompressed
+          : decompressed.slice(offset, end);
       this._stats.compressedEntriesRead += 1;
       this._stats.bytesRead += out.byteLength;
       return out;
@@ -2724,9 +2755,11 @@ class RpfVfsMountTable {
     this._resolvedPathCache.clear();
     this._negativeLookupCache.clear();
     this._dirListingCache.clear();
+    for (const m of this._mounts) if (m.vfs && m.vfs._decompressedCache) m.vfs._decompressedCache.clear();
   }
 
   reset() {
+    this.clearCaches();
     this._mounts = [];
     this._rebuildIndex();
     this.resetStats();
@@ -3078,6 +3111,7 @@ class RpfVfsMountTable {
 
   reload(idOrVfs = undefined, newVfs = undefined) {
     if (idOrVfs === undefined || idOrVfs === null) {
+      this.clearCaches();
       this._rebuildIndex();
       return true;
     }
@@ -3085,6 +3119,7 @@ class RpfVfsMountTable {
     if (!target) {
       return false;
     }
+    if (target.vfs && target.vfs._decompressedCache) target.vfs._decompressedCache.clear();
     if (newVfs !== undefined) {
       if (
         !newVfs ||
@@ -3106,6 +3141,7 @@ class RpfVfsMountTable {
 
   unmount(idOrVfs, options = {}) {
     const before = this._mounts.length;
+    for (const m of this._mounts) if ((m.id === idOrVfs || m.vfs === idOrVfs) && m.vfs && m.vfs._decompressedCache) m.vfs._decompressedCache.clear();
     this._mounts = this._mounts.filter((m) => m.id !== idOrVfs && m.vfs !== idOrVfs);
     if (this._mounts.length === before) {
       return false;

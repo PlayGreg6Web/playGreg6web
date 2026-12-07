@@ -225,4 +225,10 @@ void wgpu_submit(const uint8_t* data, size_t len) {
 #endif
 }
 
+uint32_t wgpu_device_generation() {
+    // The host_wgpu_device_generation import is wired with the loader's side of it (a stub import the
+    // loader does not provide would recurse when called).
+    return 0;
+}
+
 }  // namespace playgta6::os

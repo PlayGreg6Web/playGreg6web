@@ -29,12 +29,13 @@ use naga::StorageFormat;
 use crate::binding_pack::{canonicalize_source_hint_key, naga_storage_format_to_wgpu_code};
 use crate::dxil_reflect::sanitize_source_path;
 use crate::rdna2_to_wgsl::{
-    MrtOutputType, Rdna2TranslateError, Rdna2TranslateOptions, Rdna2WgslOutput, WgslBindingSource,
-    translate_rdna2_to_wgsl,
+    MrtOutputType, Rdna2TranslateError, Rdna2TranslateOptions, Rdna2WgslOutput,
+    SrvComponentMapping, WgslBindingSource, translate_rdna2_to_wgsl,
 };
 
 use super::json::{JsonParser, JsonValue};
 use super::sample_type_hints::hinted_sample_slots;
+use super::swizzle_hints::hinted_swizzle_slots;
 use super::types::Rdna2PackError;
 
 /// Explicit [`StorageFormat`] per `(group, binding)` of each hinted stage hash.
@@ -210,19 +211,34 @@ pub(super) fn hinted_storage_slots(
     matched
 }
 
-/// [`translate_rdna2_to_wgsl`], applying both `sample_slots` (`--sample-type-hints`) and
-/// `storage_slots` (`--storage-format-hints`) in at most one Pass-2 re-translation. If Pass 2
-/// fails or does not pass Naga validation, the validated Pass-1 output is kept.
+/// [`translate_rdna2_to_wgsl`], applying `sample_slots` (`--sample-type-hints`) and
+/// `storage_slots` (`--storage-format-hints`) in at most one Pass-2 re-translation.
+#[allow(dead_code)]
 pub(super) fn translate_with_hints(
     bytes: &[u8],
     options: &Rdna2TranslateOptions,
     sample_slots: Option<&BTreeMap<(u32, u32), MrtOutputType>>,
     storage_slots: Option<&BTreeMap<(u32, u32), StorageFormat>>,
 ) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
+    translate_with_all_hints(bytes, options, sample_slots, storage_slots, None)
+}
+
+/// [`translate_rdna2_to_wgsl`], applying `sample_slots` (`--sample-type-hints`),
+/// `storage_slots` (`--storage-format-hints`), and `swizzle_slots` (`--swizzle-hints`) in at most
+/// one Pass-2 re-translation. If Pass 2 fails or does not pass Naga validation, the validated
+/// Pass-1 output is kept.
+pub(super) fn translate_with_all_hints(
+    bytes: &[u8],
+    options: &Rdna2TranslateOptions,
+    sample_slots: Option<&BTreeMap<(u32, u32), MrtOutputType>>,
+    storage_slots: Option<&BTreeMap<(u32, u32), StorageFormat>>,
+    swizzle_slots: Option<&BTreeMap<(u32, u32), SrvComponentMapping>>,
+) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
     let out = translate_rdna2_to_wgsl(bytes, options)?;
     let has_sample = sample_slots.is_some_and(|s| !s.is_empty());
     let has_storage = storage_slots.is_some_and(|s| !s.is_empty());
-    if (!has_sample && !has_storage) || !out.naga_validated {
+    let has_swizzle = swizzle_slots.is_some_and(|s| !s.is_empty());
+    if (!has_sample && !has_storage && !has_swizzle) || !out.naga_validated {
         return Ok(out);
     }
     let sample_matched = sample_slots
@@ -233,7 +249,11 @@ pub(super) fn translate_with_hints(
         .filter(|s| !s.is_empty())
         .map(|s| hinted_storage_slots(&out, s))
         .unwrap_or_default();
-    if sample_matched.is_empty() && storage_matched.is_empty() {
+    let swizzle_matched = swizzle_slots
+        .filter(|s| !s.is_empty())
+        .map(|s| hinted_swizzle_slots(&out, s))
+        .unwrap_or_default();
+    if sample_matched.is_empty() && storage_matched.is_empty() && swizzle_matched.is_empty() {
         return Ok(out);
     }
     let mut hinted = options.clone();
@@ -254,6 +274,12 @@ pub(super) fn translate_with_hints(
             .storage_tex_formats_by_source
             .entry(src)
             .or_insert(fmt);
+    }
+    for (key, sw) in swizzle_matched.by_table {
+        hinted.srv_swizzles.by_table.entry(key).or_insert(sw);
+    }
+    for (src, sw) in swizzle_matched.by_source {
+        hinted.srv_swizzles.by_source.entry(src).or_insert(sw);
     }
     match translate_rdna2_to_wgsl(bytes, &hinted) {
         Ok(retyped) if retyped.naga_validated => Ok(retyped),

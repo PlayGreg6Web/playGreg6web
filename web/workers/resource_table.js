@@ -63,6 +63,22 @@
 
   const codecMod = resolveSiblingModule('PlayGta6ResourceTableCodec', './resource_table_codec.js');
   const lruMod = resolveSiblingModule('PlayGta6ResourceTableLru', './resource_table_lru.js');
+  const sharedUploadProbe = (function () {
+    const ext = resolveSiblingModule('PlayGta6SharedUploadProbe', './shared_upload_probe.js');
+    if (ext && typeof ext.tryWriteBufferShared === 'function') return ext;
+    const wb = typeof WeakMap === 'function' ? new WeakMap() : null;
+    const isTE = (e) => e instanceof TypeError || (e !== null && typeof e === 'object' && e.name === 'TypeError');
+    return {
+      isSharedBufferSource: (v) =>
+        typeof SharedArrayBuffer !== 'undefined' &&
+        Boolean(v && (v instanceof SharedArrayBuffer || (ArrayBuffer.isView(v) && v.buffer instanceof SharedArrayBuffer))),
+      tryWriteBufferShared(q, b, o, d) {
+        if (!q || typeof q.writeBuffer !== 'function' || (wb && wb.get(q) === false)) return false;
+        try { q.writeBuffer(b, o, d); if (wb) wb.set(q, true); return true; }
+        catch (e) { if (isTE(e)) { if (wb) wb.set(q, false); return false; } throw e; }
+      },
+    };
+  })();
 
   function getLru() {
     if (lruMod) {
@@ -759,10 +775,7 @@
       const alignedByteLength = padded
         ? originalByteLength + (BUFFER_ALIGNMENT_BYTES - remainder)
         : originalByteLength;
-      const isShared =
-        !(byteView.buffer instanceof ArrayBuffer) &&
-        typeof SharedArrayBuffer !== 'undefined' &&
-        byteView.buffer instanceof SharedArrayBuffer;
+      const isShared = sharedUploadProbe.isSharedBufferSource(byteView);
 
       if (padded) {
         this._bufferAlignPadCount += 1;
@@ -773,10 +786,13 @@
         );
       }
 
+      const queue = this.device.queue;
       const chunkMax = this._maxWriteChunkBytes;
       if (alignedByteLength <= chunkMax) {
         if (!padded && !isShared) {
-          this.device.queue.writeBuffer(buffer, dstOffset, byteView);
+          queue.writeBuffer(buffer, dstOffset, byteView);
+        } else if (!padded && isShared && sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset, byteView)) {
+          // Zero-copy SAB direct writeBuffer succeeded.
         } else {
           const scratch = this._acquireWriteScratch(alignedByteLength);
           const dst = this._getWriteScratchView(scratch, alignedByteLength);
@@ -784,7 +800,7 @@
           if (padded) {
             dst.fill(0, originalByteLength, alignedByteLength);
           }
-          this.device.queue.writeBuffer(buffer, dstOffset, dst);
+          queue.writeBuffer(buffer, dstOffset, dst);
         }
         this._writeChunkCalls += 1;
         if (alignedByteLength > this._peakWriteBufferCallBytes) {
@@ -798,7 +814,9 @@
             chunkRem === 0 ? rawLen : rawLen + (BUFFER_ALIGNMENT_BYTES - chunkRem);
           const srcSlice = byteView.subarray(off, off + rawLen);
           if (!isShared && chunkRem === 0) {
-            this.device.queue.writeBuffer(buffer, dstOffset + off, srcSlice);
+            queue.writeBuffer(buffer, dstOffset + off, srcSlice);
+          } else if (isShared && chunkRem === 0 && sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset + off, srcSlice)) {
+            // Zero-copy SAB chunk writeBuffer succeeded.
           } else {
             const scratch = this._acquireWriteScratch(chunkAlignedLen);
             const dst = this._getWriteScratchView(scratch, chunkAlignedLen);
@@ -806,7 +824,7 @@
             if (chunkRem !== 0) {
               dst.fill(0, rawLen, chunkAlignedLen);
             }
-            this.device.queue.writeBuffer(buffer, dstOffset + off, dst);
+            queue.writeBuffer(buffer, dstOffset + off, dst);
           }
           this._writeChunkCalls += 1;
           if (chunkAlignedLen > this._peakWriteBufferCallBytes) {

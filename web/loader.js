@@ -1753,7 +1753,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (msg.shaderChurn === true) gpuInit.shaderChurn = true; // #2419 opt-in (?shaderChurn=1)
     if (typeof msg.shaderModuleMb === 'number') gpuInit.shaderModuleMb = msg.shaderModuleMb; // #2419 (?shaderModuleMb=N)
     if (typeof msg.drainSliceMs === 'number') gpuInit.drainSliceMs = msg.drainSliceMs;
-    if (msg.computeNoSkip === true) gpuInit.computeNoSkip = true; // #2419 opt-in (?computeNoSkip=1)
+    if (msg.computeNoSkip === true) gpuInit.computeNoSkip = true; if (msg.presentPolicy && typeof msg.presentPolicy === 'object') gpuInit.presentPolicy = msg.presentPolicy; // #2419 opt-in (?computeNoSkip=1, ?presentPolicy=)
   }
   return gpuInit;
 }
