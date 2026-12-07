@@ -30,6 +30,7 @@
 #include "gpu/descriptor_words.h"
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
+#include "gpu/reloc_eviction_policy.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/small_texture_pool.h"
@@ -6849,7 +6850,7 @@ void test_storage_relocation_reuse_waits_for_presents() {
     Fixture fx;
     Scene scene(fx);
     dg::Device* dev = host_device(scene.device);
-    constexpr size_t kEntries = 512;  // Device::relocate_storage_buffer's soft bound
+    constexpr size_t kEntries = playgta6::gpu::reloc_policy::kSoftMaxEntries;  // Device::relocate_storage_buffer's effective soft bound
     std::vector<uint8_t> ring((kEntries + 2) * 256);
     for (size_t i = 0; i < ring.size(); ++i) {
         ring[i] = static_cast<uint8_t>(i * 7u + 1u);
@@ -6894,8 +6895,8 @@ void test_storage_relocation_keeps_large_frame_working_set() {
     Fixture fx;
     Scene scene(fx);
     dg::Device* dev = host_device(scene.device);
-    constexpr size_t kRanges = 3000;
-    static_assert(kRanges > 4 * dg::Device::kStorageRelocationSoftEntries);
+    constexpr size_t kRanges = playgta6::gpu::reloc_policy::kSoftMaxEntries + 1024;
+    static_assert(kRanges > playgta6::gpu::reloc_policy::kSoftMaxEntries);
     std::vector<uint8_t> ring((kRanges + 1) * 256);
     for (size_t i = 0; i < ring.size(); ++i) {
         ring[i] = static_cast<uint8_t>(i * 5u + 3u);

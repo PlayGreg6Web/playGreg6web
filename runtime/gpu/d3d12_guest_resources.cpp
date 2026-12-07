@@ -6,6 +6,7 @@
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
+#include "gpu/reloc_eviction_policy.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_block_diff.h"
 #include "gpu/streamed_texture_residency.h"
@@ -4382,7 +4383,6 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     constexpr uint64_t kStorageOffsetAlignment = 256;
     constexpr uint64_t kChunk = uint64_t{4u} << 20;
     constexpr uint64_t kMaxBytes = uint64_t{16u} << 20;
-    constexpr size_t kMaxEntries = kStorageRelocationSoftEntries;
     // A home is only handed to another range once the presents since its last use guarantee that
     // every submission that bound it is behind a Present in the packet stream (#663): the browser
     // worker applies a frame's buffer writes before that frame's draws, and a title recording one
@@ -4450,35 +4450,10 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     }
     const uint64_t write_len = align_up(size, 4u);
     bytes.resize(static_cast<size_t>(write_len), 0);
-    // Pre-encode only the non-zero coalesced spans for a freshly allocated (WebGPU zero-initialized)
-    // home outside the lock: all-zero fresh homes emit 0 WriteBuffer bytes, and sparse fresh homes
-    // skip zero stretches > 64 B (#2419). Reused slots overwrite full [0, write_len) below.
-    struct PendingWrite {
-        size_t pkt_offset = 0;
-        uint64_t rel_offset = 0;
-    };
+    // Plan non-zero spans outside the lock without speculatively encoding WriteBuffer packets or
+    // touching ring_bytes stats; we decide fresh vs reused slot first and encode exactly once (#2419).
     std::vector<upload_diff::DirtySpan> fresh_spans;
-    if (!all_zero_bytes(bytes.data(), static_cast<size_t>(write_len))) {
-        if (write_len <= 256u) {
-            fresh_spans.push_back(upload_diff::DirtySpan{0u, write_len});
-        } else {
-            upload_diff::append_dirty_spans(0u, nullptr, bytes.data(), static_cast<size_t>(write_len), write_len,
-                                            upload_diff::kDefaultGapMergeBytes, &fresh_spans);
-        }
-    }
-    const bool fresh_covers_all =
-        fresh_spans.size() == 1u && fresh_spans[0].offset == 0u && fresh_spans[0].length == write_len;
-    CommandEncoder fresh_writes;
-    std::vector<PendingWrite> write_packets;
-    uint64_t fresh_upload_bytes = 0;
-    for (const upload_diff::DirtySpan& sp : fresh_spans) {
-        for (uint64_t off = 0; off < sp.length; off += kMaxWriteChunk) {
-            const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, sp.length - off);
-            write_packets.push_back(PendingWrite{fresh_writes.size(), sp.offset + off});
-            fresh_writes.write_buffer(0, 0, bytes.data() + sp.offset + off, static_cast<uint32_t>(n));
-            fresh_upload_bytes += n;
-        }
-    }
+    const uint64_t fresh_upload_bytes = reloc_policy::plan_fresh_nonzero_spans(bytes.data(), write_len, &fresh_spans);
 
     std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
     if (take_hit()) {
@@ -4490,7 +4465,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     uint32_t target_buf = 0;
     uint64_t target_off = 0;
     uint64_t target_cap = 0;
-    bool fresh_zeroed_home = false;
+    uint64_t prior_dirty_end = 0;
+    auto& dirty_tracker = reloc_policy::global_slot_dirty_tracker();
 
     std::vector<uint32_t> emptied_chunks;  // shared chunks that lost a home in this call (#2093)
     CommandEncoder released;               // their destroys
@@ -4516,10 +4492,22 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         storage_relocations_.erase(it);
         relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
     };
-    const auto over_hard_bound = [&] {
-        return storage_relocations_.size() >= kHardMaxEntries || storage_relocation_bytes_ + need > kHardMaxBytes;
+    const auto destroy_dedicated = [&](uint32_t old_id) {
+        bridge_->unregister_resource(old_id);
+        bridge_->advance_present_frame(presents(), enc);
+        bridge_->destroy_or_defer_resource(old_id, enc);
+        storage_relocation_buffers_.erase(
+            std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), old_id),
+            storage_relocation_buffers_.end());
+        note_storage_home_buffer(old_id, false);
+        dirty_tracker.clear_buffer(this, old_id);
     };
-    if (storage_relocations_.size() >= kMaxEntries || over_hard_bound()) {
+    const auto over_hard_bound = [&] {
+        return reloc_policy::over_hard_bound(storage_relocations_.size(), storage_relocation_bytes_, need,
+                                             kHardMaxEntries, kHardMaxBytes);
+    };
+    if (reloc_policy::over_soft_bound(storage_relocations_.size(), storage_relocation_bytes_, need) ||
+        over_hard_bound()) {
         const bool forced = over_hard_bound();
         const auto settled = [&](const StorageLru::Node& n) {
             return forced || present >= n.last_used_present + kReuseAfterPresents;
@@ -4538,18 +4526,30 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         count_work(Work::StorageReuseScanSteps, looked);
         bool dropped = false;
         if (reuse_it != storage_relocations_.end()) {
-            target_buf = reuse_it->second.buffer_id;
-            target_off = reuse_it->second.offset;
-            target_cap = reuse_it->second.slot_capacity;
-            erase_entry(reuse_it);
+            const uint64_t cand_dirty = dirty_tracker.lookup_dirty_end(
+                this, reuse_it->second.buffer_id, reuse_it->second.offset, reuse_it->second.slot_capacity);
+            if (reloc_policy::should_prefer_fresh_dedicated_home(dedicated, cand_dirty, write_len,
+                                                                 fresh_upload_bytes)) {
+                destroy_dedicated(reuse_it->second.buffer_id);
+                erase_entry(reuse_it);
+            } else {
+                target_buf = reuse_it->second.buffer_id;
+                target_off = reuse_it->second.offset;
+                target_cap = reuse_it->second.slot_capacity;
+                prior_dirty_end = cand_dirty;
+                erase_entry(reuse_it);
+            }
             dropped = true;
         }
         // Past a hard bound the least recently used homes go until the new one fits; past the soft
-        // bound one settled home goes. A home a recent submission may still bind is kept otherwise
-        // (grow instead of evicting).
+        // entry/byte bound settled homes go (bounded per miss). Active-frame homes are kept otherwise.
+        size_t soft_byte_evicts = 0;
         while (!storage_relocation_lru_.empty()) {
             const StorageLru::Node& front = *storage_relocation_lru_.front();
-            if (!over_hard_bound() && (dropped || !settled(front))) {
+            const bool hard = over_hard_bound();
+            const bool soft_bytes = !hard && reloc_policy::over_soft_bytes(storage_relocation_bytes_, need) &&
+                                    soft_byte_evicts < reloc_policy::kSoftByteEvictCap;
+            if (!hard && (!settled(front) || (dropped && !soft_bytes))) {
                 break;
             }
             const auto lru_it = entry_of(front);
@@ -4557,17 +4557,13 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                 storage_relocation_free_.emplace(lru_it->second.slot_capacity,
                                                  std::make_pair(lru_it->second.buffer_id, lru_it->second.offset));
             } else {
-                const uint32_t old_id = lru_it->second.buffer_id;
-                bridge_->unregister_resource(old_id);
-                bridge_->advance_present_frame(presents(), enc);
-                bridge_->destroy_or_defer_resource(old_id, enc);
-                storage_relocation_buffers_.erase(
-                    std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), old_id),
-                    storage_relocation_buffers_.end());
-                note_storage_home_buffer(old_id, false);
+                destroy_dedicated(lru_it->second.buffer_id);
             }
             erase_entry(lru_it);
             dropped = true;
+            if (soft_bytes) {
+                ++soft_byte_evicts;
+            }
         }
     }
 
@@ -4577,6 +4573,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             target_cap = fit->first;
             target_buf = fit->second.first;
             target_off = fit->second.second;
+            prior_dirty_end = dirty_tracker.lookup_dirty_end(this, target_buf, target_off, target_cap);
             storage_relocation_free_.erase(fit);
         }
     }
@@ -4585,11 +4582,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // a uniform entry over a buffer without uniform usage as a dummy (zeros: the 3D scene's cameras).
     constexpr uint32_t kHomeUsage = GpuBufferUsage::Storage | GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst;
     if (target_buf == 0) {
-        fresh_zeroed_home = true;
+        prior_dirty_end = 0;
         if (dedicated) {
             target_buf = allocate_id();
             target_off = 0;
             target_cap = need;
+            dirty_tracker.clear_buffer(this, target_buf);
             enc.create_buffer(target_buf, kHomeUsage, target_cap);
             bridge_->register_buffer(target_buf, allocate_gpu_va(target_cap), target_cap);
             storage_relocation_buffers_.push_back(target_buf);
@@ -4597,6 +4595,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         } else {
             if (storage_relocation_buffer_ == 0 || storage_relocation_used_ + need > kChunk) {
                 storage_relocation_buffer_ = allocate_id();
+                dirty_tracker.clear_buffer(this, storage_relocation_buffer_);
                 enc.create_buffer(storage_relocation_buffer_, kHomeUsage, kChunk);
                 bridge_->register_buffer(storage_relocation_buffer_, allocate_gpu_va(kChunk), kChunk);
                 storage_relocation_buffers_.push_back(storage_relocation_buffer_);
@@ -4609,30 +4608,11 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             storage_relocation_used_ += need;
         }
     }
+    dirty_tracker.note_bound(this, target_buf, target_off, std::max<uint64_t>(prior_dirty_end, write_len));
 
-    CommandEncoder reused_writes;
-    const CommandEncoder* writes_to_queue = &fresh_writes;
-    uint64_t uploaded_bytes = 0;
-    if (fresh_zeroed_home || fresh_covers_all) {
-        for (const PendingWrite& pw : write_packets) {
-            // id and dst_offset only; data_len was encoded with the bytes.
-            const GpuWriteBufferPayload head{target_buf, static_cast<uint32_t>(target_off + pw.rel_offset), 0u, 0u};
-            fresh_writes.patch(pw.pkt_offset + sizeof(GpuPacketHeader), &head, offsetof(GpuWriteBufferPayload, data_len));
-        }
-        uploaded_bytes = fresh_upload_bytes;
-    } else {
-        for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-            const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-            reused_writes.write_buffer(target_buf, static_cast<uint32_t>(target_off + off), bytes.data() + off,
-                                       static_cast<uint32_t>(n));
-        }
-        writes_to_queue = &reused_writes;
-        uploaded_bytes = write_len;
-    }
-    if (uploaded_bytes != 0) {
-        count_work(Work::BufferUploads);
-        note_upload(uploaded_bytes);
-    }
+    std::vector<upload_diff::DirtySpan> upload_spans;
+    const uint64_t uploaded_bytes =
+        reloc_policy::build_reloc_upload_spans(write_len, prior_dirty_end, fresh_spans, &upload_spans);
 
     RelocatedStorage entry{};
     entry.va = va;
@@ -4683,21 +4663,36 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), chunk),
             storage_relocation_buffers_.end());
         note_storage_home_buffer(chunk, false);
+        dirty_tracker.clear_buffer(this, chunk);
     }
 
     // Not submit(): the sink can block (live pump backpressure). The packets (evicted homes' destroys,
-    // the new home's create and upload, emptied chunks' destroys) go out at the start of the next
-    // submission, before any command list that binds the home. The queue lock is taken before the
-    // relocation lock is let go: a thread that binds the new entry from now on can only submit after
-    // these packets are queued, and misses queue in the order they changed the cache. The copy into
-    // the queue is then made without holding up the recording threads.
+    // the new home's create and single-pass upload, emptied chunks' destroys) go out at the start of the
+    // next submission, before any command list that binds the home. The queue lock is taken before the
+    // relocation lock is let go so recording threads are never held behind packet encoding or queueing.
     {
         std::lock_guard<std::mutex> queue(next_submission_mutex_);
         lock.unlock();
-        const CommandEncoder* const batches[3] = {&enc, writes_to_queue, &released};
-        for (const CommandEncoder* e : batches) {
-            next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
+        CommandEncoder writes;
+        if (uploaded_bytes != 0) {
+            for (const upload_diff::DirtySpan& sp : upload_spans) {
+                for (uint64_t off = 0; off < sp.length; off += kMaxWriteChunk) {
+                    const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, sp.length - off);
+                    writes.write_buffer(target_buf, static_cast<uint32_t>(target_off + sp.offset + off),
+                                        bytes.data() + sp.offset + off, static_cast<uint32_t>(n));
+                }
+            }
         }
+        const CommandEncoder* const batches[3] = {&enc, &writes, &released};
+        for (const CommandEncoder* e : batches) {
+            if (e->size() != 0) {
+                next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
+            }
+        }
+    }
+    if (uploaded_bytes != 0) {
+        count_work(Work::BufferUploads);
+        note_upload(uploaded_bytes);
     }
 
     *buffer_id = target_buf;
@@ -4787,6 +4782,7 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
     bridge_->unregister_resources(ids);
     for (const uint32_t id : ids) {
         bridge_->destroy_or_defer_resource(id, out);
+        reloc_policy::global_slot_dirty_tracker().clear_buffer(this, id);
     }
     return erased_count;
 }

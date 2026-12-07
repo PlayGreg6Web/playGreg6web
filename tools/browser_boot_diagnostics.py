@@ -952,14 +952,13 @@ def _summarize_texture_budget(raw: Any) -> dict[str, Any] | None:
         ("pending_textures", ("pending_textures", "pendingTextures")),
         ("evictable_count", ("evictable_count", "evictableCount")),
         ("pinned_count", ("pinned_count", "pinnedCount")),
-        (
-            "non_evictable_unpinned_count",
-            ("non_evictable_unpinned_count", "nonEvictableUnpinnedCount"),
-        ),
+        ("non_evictable_unpinned_count", ("non_evictable_unpinned_count", "nonEvictableUnpinnedCount")),
         ("textures_capped", ("textures_capped", "texturesCapped")),
         ("mips_dropped", ("mips_dropped", "mipsDropped")),
         ("sync_copied_mb", ("sync_copied_mb", "syncCopiedMb")),
         ("sync_unchanged_mb", ("sync_unchanged_mb", "syncUnchangedMb")),
+        ("sync_unchanged_in_window_mb", ("sync_unchanged_in_window_mb", "syncUnchangedInWindowMb")),
+        ("sync_unchanged_non_window_mb", ("sync_unchanged_non_window_mb", "syncUnchangedNonWindowMb")),
     )
     for canonical, aliases in optional_int_specs:
         found, val = _pick_first_present(raw, aliases)
@@ -2278,12 +2277,9 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None, *, symb
             f"evictable={evictable_mb:.1f}MB, pinned={pinned_mb:.1f}MB, "
             f"non_evictable_unpinned={non_ev_mb:.1f}MB"
         )
-        if "sync_copied_mb" in tb or "sync_unchanged_mb" in tb:
-            body.append(
-                "  texture_budget sync: "
-                f"copied={_coerce_non_neg_int(tb.get('sync_copied_mb')) or 0}MB, "
-                f"unchanged={_coerce_non_neg_int(tb.get('sync_unchanged_mb')) or 0}MB"
-            )
+        if any(k in tb for k in ("sync_copied_mb", "sync_unchanged_mb", "sync_unchanged_in_window_mb", "sync_unchanged_non_window_mb")):
+            split = (f" (in_window={_coerce_non_neg_int(tb.get('sync_unchanged_in_window_mb')) or 0}MB, non_window={_coerce_non_neg_int(tb.get('sync_unchanged_non_window_mb')) or 0}MB)" if "sync_unchanged_in_window_mb" in tb or "sync_unchanged_non_window_mb" in tb else "")
+            body.append(f"  texture_budget sync: copied={_coerce_non_neg_int(tb.get('sync_copied_mb')) or 0}MB, unchanged={_coerce_non_neg_int(tb.get('sync_unchanged_mb')) or 0}MB{split}")
 
     def _fmt_reason_map(raw_reasons: Any) -> str:
         clean = _sanitize_reason_counts(raw_reasons)

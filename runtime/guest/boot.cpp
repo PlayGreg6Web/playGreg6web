@@ -3657,6 +3657,8 @@ std::string build_report() {
              ", \"lru_bytes_reclaimed_mb\": " + std::to_string(tb.lru_bytes_reclaimed >> 20) +
              ", \"sync_copied_mb\": " + std::to_string(tb.sync_copied_bytes >> 20) +
              ", \"sync_unchanged_mb\": " + std::to_string(tb.sync_unchanged_bytes >> 20) +
+             ", \"sync_unchanged_in_window_mb\": " + std::to_string(tb.sync_unchanged_in_window_bytes >> 20) +
+             ", \"sync_unchanged_non_window_mb\": " + std::to_string(tb.sync_unchanged_non_window_bytes >> 20) +
              ", \"evictable_mb\": " + std::to_string(tb.evictable_bytes >> 20) +
              ", \"pinned_mb\": " + std::to_string(tb.pinned_bytes >> 20) +
              ", \"non_evictable_unpinned_mb\": " + std::to_string(tb.non_evictable_unpinned_bytes >> 20) +
