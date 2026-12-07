@@ -312,6 +312,10 @@ void WriteTracker::write_bound(bool render) {
                 continue;
             }
             uint64_t offset = w.offset;
+            if (w.dyn_index == kDynUnknown && !bd.offsets.empty()) {
+                write(w.buffer, 0, 0);  // binding not in a known layout: a dynamic offset may move it anywhere
+                continue;
+            }
             if (w.dyn_index >= 0) {
                 if (static_cast<size_t>(w.dyn_index) >= bd.offsets.size()) {
                     write(w.buffer, 0, 0);  // offset unknown: all of it
@@ -434,7 +438,7 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
                 continue;
             }
             bool writable = true;  // unknown layout or binding: assume written
-            int32_t dyn = -1;
+            int32_t dyn = kDynUnknown;
             if (l != nullptr) {
                 for (size_t k = 0; k < l->binding.size(); ++k) {
                     if (l->binding[k] == e.binding) {

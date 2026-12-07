@@ -223,6 +223,27 @@ void test_tracker_bindings() {
     CHECK(!t.unchanged_since(kSrc, 512u << 10, 256, s2));
     CHECK(t.unchanged_since(kSrc, 0, 256, s2));
 
+    // A group whose layout the tracker cannot read (no entries): a dynamic offset may move its
+    // bindings anywhere, so a dispatch with offsets writes all of each buffer.
+    const uint64_t s4 = t.seq();
+    CommandEncoder ul;
+    GpuCreateBindGroupLayoutPayload ref{};
+    ref.id = 40;
+    ul.emit_packet(GpuOpcode::CreateBindGroupLayout, &ref, sizeof(ref));
+    create_group(ul, 41, 40, {buffer_entry(0, kSrc, 0, 256)});
+    set_group(ul, 0, 41, {768u << 10});
+    ul.dispatch_compute(1);
+    feed(t, ul);
+    CHECK(!t.unchanged_since(kSrc, 768u << 10, 256, s4));
+    // Without dynamic offsets the entry's own range is the write.
+    const uint64_t s5 = t.seq();
+    CommandEncoder un0;
+    set_group(un0, 0, 41);
+    un0.dispatch_compute(1);
+    feed(t, un0);
+    CHECK(!t.unchanged_since(kSrc, 0, 256, s5));
+    CHECK(t.unchanged_since(kSrc, 768u << 10, 256, s5));
+
     // A bind group the tracker never saw created: a draw with it invalidates everything.
     const uint64_t s3 = t.seq();
     CommandEncoder un;

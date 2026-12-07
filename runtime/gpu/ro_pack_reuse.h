@@ -177,11 +177,12 @@ private:
         std::vector<uint64_t> chunk_whole;  // chunk fully written
         std::vector<uint64_t> chunk_max;    // any write in the chunk
     };
+    static constexpr int32_t kDynUnknown = -2;
     struct WritableEntry {
         uint32_t buffer = 0;
         uint64_t offset = 0;
         uint64_t size = 0;     // 0 = to the end
-        int32_t dyn_index = -1;
+        int32_t dyn_index = -1;  // kDynUnknown: layout or binding unknown
     };
     struct Layout {
         std::vector<uint32_t> binding;
