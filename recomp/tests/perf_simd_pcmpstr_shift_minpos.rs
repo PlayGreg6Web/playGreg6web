@@ -355,6 +355,7 @@ fn asm_fn_section<'a>(asm: &'a str, sym: &str) -> &'a str {
 fn wasm64_opt_llc_assembly_pcmpstr_shift64_minpos() {
     let f_pcmp = asm_fn(CODE_BASE, |a| {
         a.pcmpistri(xmm0, xmm1, 0x0C)?;
+        a.pcmpistri(xmm0, xmm1, 0x0D)?;
         a.ret()
     });
     let f_shl64 = asm_fn(CODE_BASE + 0x100, |a| {
