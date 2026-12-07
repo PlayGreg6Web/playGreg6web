@@ -59,6 +59,8 @@
   const CLEAR_TEXTURE_PAYLOAD_BYTES = 8;
   // kGpuOpcodeSubmitSplit (runtime/abi/playgta6_abi.h): submit the queued work before what follows.
   const OPCODE_SUBMIT_SPLIT = 58;
+  // kGpuOpcodeCopyBuffer: copyBufferToBuffer in stream order (wgpu_pass_buffer_copy_ops.js).
+  const OPCODE_COPY_BUFFER = 57;
 
   const BIND_RESOURCE_TYPE = Object.freeze({
     BUFFER: 0,
@@ -97,7 +99,7 @@
       const cmd = cmds[i];
       if (!cmd) continue;
       const type = cmd.type;
-      if (type === 'readback') {
+      if (type === 'readback' || type === 'copyBuffer') {
         inOffscreenRenderPass = false;
         inComputePass = false;
         continue;
@@ -591,6 +593,7 @@
     [OPCODES.READBACK_TEXTURE]: 'ReadbackTexture',
     [OPCODE_COPY_TEXTURE]: 'CopyTexture',
     [OPCODE_CLEAR_TEXTURE]: 'ClearTexture',
+    [OPCODE_COPY_BUFFER]: 'CopyBuffer',
   });
 
   function opcodeLabel(opcode) {
@@ -649,6 +652,8 @@
       b: 0,
       a: 0,
       reference: 0,
+      srcBufferId: 0,
+      srcOffset: 0,
       _wgpuMeta: null,
     };
   }
@@ -1268,6 +1273,7 @@
     OPCODE_COPY_TEXTURE,
     OPCODE_NAMES,
     OPCODE_SUBMIT_SPLIT,
+    OPCODE_COPY_BUFFER,
     OVER_LIMIT_BG_META,
     REPLAY_OPCODE_MASK,
     SENTINEL_BOUND_BIND_GROUP,
@@ -1370,6 +1376,10 @@
   const _installWgpuPassCoalesceOpsMod = resolveSiblingModule('PlayGta6WgpuPassCoalesceOps', './wgpu_pass_coalesce_ops.js');
   if (_installWgpuPassCoalesceOpsMod && typeof _installWgpuPassCoalesceOpsMod.installWgpuPassCoalesceOps === 'function') {
     _installWgpuPassCoalesceOpsMod.installWgpuPassCoalesceOps(WgpuPassDispatch.prototype, SHARED_PASS_DISPATCH_DEPS);
+  }
+  const _installWgpuPassBufferCopyOpsMod = resolveSiblingModule('PlayGta6WgpuPassBufferCopyOps', './wgpu_pass_buffer_copy_ops.js');
+  if (_installWgpuPassBufferCopyOpsMod && typeof _installWgpuPassBufferCopyOpsMod.installWgpuPassBufferCopyOps === 'function') {
+    _installWgpuPassBufferCopyOpsMod.installWgpuPassBufferCopyOps(WgpuPassDispatch.prototype);
   }
   const _installWgpuPassStreamOpsMod = resolveSiblingModule('PlayGta6WgpuPassStreamOps', './wgpu_pass_stream_ops.js');
   if (_installWgpuPassStreamOpsMod && typeof _installWgpuPassStreamOpsMod.installWgpuPassStreamOps === 'function') {

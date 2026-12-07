@@ -2,6 +2,7 @@
 // this recording binds the earlier ring slot and sends no WriteBuffer; clear() (ring wrap, Reset)
 // forgets every slot. emit_batch uploads a run's params as merged WriteBuffers (CommandEncoder::
 // write_buffer_merging) and sets the copy pipeline once.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -281,6 +282,90 @@ void test_emit_batch_matches_per_copy_emit() {
     CHECK(count(walk(none), GpuOpcode::DispatchCompute) == 0 && count(walk(none), GpuOpcode::SetComputePipeline) == 0);
 }
 
+GpuCopyBufferPayload copy_of(const Packet& p) {
+    GpuCopyBufferPayload c{};
+    std::memcpy(&c, p.payload.data(), std::min(p.payload.size(), sizeof(c)));
+    return c;
+}
+
+// #2419: with ro_pack::copy_buffer_packet() on, a copy between two buffers is one CopyBuffer packet:
+// no params slot, no pipeline, no bind group. A copy within one buffer keeps the compute route.
+void test_copy_buffer_packet() {
+    ro_pack::set_copy_buffer_packet(true);
+    CopyParamsCache cache;
+    Ring ring;
+    CommandEncoder e;
+    const ro_pack::CopyOp op = copy_op(64, 4096, 16);
+    cache.emit(e, ring, 1, 2, 3, op);
+    std::vector<Packet> ps = walk(e);
+    CHECK(ps.size() == 1 && ring.allocs == 0);
+    CHECK(ps[0].opcode == static_cast<uint16_t>(kGpuOpcodeCopyBuffer) &&
+          ps[0].payload.size() == sizeof(GpuCopyBufferPayload));
+    const GpuCopyBufferPayload c = copy_of(ps[0]);
+    CHECK(c.dst_id == 11 && c.src_id == 10 && c.dst_offset == 4096 && c.src_offset == 64 && c.size == 64);
+
+    ro_pack::CopyOp self = op;
+    self.dst_buffer_id = self.src_buffer_id;
+    CHECK(!ro_pack::copy_as_packet(self) && ro_pack::copy_as_packet(op));
+    CommandEncoder s;
+    cache.emit(s, ring, 1, 2, 3, self);
+    ps = walk(s);
+    CHECK(count(ps, GpuOpcode::DispatchCompute) == 1 && count(ps, GpuOpcode::WriteBuffer) == 1 &&
+          count(ps, kGpuOpcodeCopyBuffer) == 0);
+
+    // emit_batch with per-copy ranges: each packet op is exactly its own packet, and only the
+    // compute ops get a params slot, the pipeline and a bind group.
+    std::vector<ro_pack::CopyOp> ops = {copy_op(0, 0, 4), self, copy_op(0, 0, 0), copy_op(256, 512, 8)};
+    CopyParamsCache batched;
+    Ring ring_b;
+    CommandEncoder b;
+    uint32_t groups_asked = 0;
+    std::vector<std::pair<size_t, size_t>> ranges;
+    batched.emit_batch(b, ring_b, 1, 3, 256, ops, [&](const ro_pack::CopyOp&) {
+        ++groups_asked;
+        return 2u;
+    }, &ranges);
+    ps = walk(b);
+    CHECK(groups_asked == 1 && ring_b.allocs == 1);
+    CHECK(count(ps, kGpuOpcodeCopyBuffer) == 2 && count(ps, GpuOpcode::DispatchCompute) == 1 &&
+          count(ps, GpuOpcode::SetComputePipeline) == 1);
+    const size_t packet_bytes = sizeof(GpuPacketHeader) + sizeof(GpuCopyBufferPayload);
+    CHECK(ranges.size() == 4 && ranges[0].second - ranges[0].first == packet_bytes &&
+          ranges[3].second - ranges[3].first == packet_bytes && ranges[2].first == ranges[2].second);
+    CHECK(ranges[1].second > ranges[1].first);
+
+    // All packet ops: no params upload and no pipeline at all.
+    CommandEncoder only;
+    Ring ring_c;
+    std::vector<ro_pack::CopyOp> packets = {copy_op(0, 0, 4), copy_op(16, 16, 4)};
+    batched.emit_batch(only, ring_c, 1, 3, 256, packets, [](const ro_pack::CopyOp&) { return 2u; }, &ranges);
+    ps = walk(only);
+    CHECK(ps.size() == 2 && ring_c.allocs == 0 && count(ps, kGpuOpcodeCopyBuffer) == 2);
+
+    // The GPU-ordered header copy stages the words in the ring and copies them with one packet.
+    CommandEncoder h;
+    Ring ring_h;
+    const uint32_t words[6] = {1, 2, 3, 4, 5, 6};
+    ro_pack::emit_gpu_ordered_header_copy(
+        h, 1, 2, 3, 1u << 16, [](void* ctx, uint32_t n) { return (*static_cast<Ring*>(ctx))(n); }, &ring_h, 11, 512,
+        words, 4);
+    ps = walk(h);
+    CHECK(ps.size() == 2 && ring_h.allocs == 1);
+    CHECK(ps.size() == 2 && ps[0].opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer) &&
+          ps[1].opcode == static_cast<uint16_t>(kGpuOpcodeCopyBuffer));
+    if (ps.size() == 2) {
+        const GpuCopyBufferPayload hc = copy_of(ps[1]);
+        CHECK(hc.src_id == 3 && hc.dst_id == 11 && hc.dst_offset == 512 && hc.size == sizeof(words) &&
+              hc.src_offset == write_of(ps[0]).dst_offset);
+    }
+
+    ro_pack::set_copy_buffer_packet(false);
+    CommandEncoder off;
+    cache.clear();
+    cache.emit(off, ring, 1, 2, 3, op);
+    CHECK(count(walk(off), kGpuOpcodeCopyBuffer) == 0 && count(walk(off), GpuOpcode::DispatchCompute) == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -291,6 +376,7 @@ int main() {
     test_slot_collisions_and_empty_copies();
     test_write_buffer_merging();
     test_emit_batch_matches_per_copy_emit();
+    test_copy_buffer_packet();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

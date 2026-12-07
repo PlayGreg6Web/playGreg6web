@@ -99,6 +99,13 @@ inline constexpr GpuOpcode kGpuOpcodeResolveQuery = static_cast<GpuOpcode>(59);
 // before applying the packets that follow. The producer emits it between command lists whose
 // root-constant ring writes would otherwise reuse a ring offset inside one span (gpu/ring_span_guard.h).
 inline constexpr GpuOpcode kGpuOpcodeSubmitSplit = static_cast<GpuOpcode>(58);
+//
+// Copy a byte range from one buffer to another on the GPU (GpuCopyBufferPayload): WebGPU's
+// copyBufferToBuffer, in stream order with the passes (an open compute pass ends first and the
+// consumer reopens it with the same pipeline and bind groups). One packet for each runtime copy
+// that was a params WriteBuffer + SetComputePipeline + SetBindGroup2 + DispatchCompute (#2419); the
+// producer emits it only when the consumer implements it (gpu::ro_pack::copy_buffer_packet()).
+inline constexpr GpuOpcode kGpuOpcodeCopyBuffer = static_cast<GpuOpcode>(57);
 
 // WebGPU-compatible GPUBufferUsage bitmask values for GpuCreateBufferPayload::usage_flags.
 namespace GpuBufferUsage {
@@ -971,6 +978,17 @@ struct GpuClearTexturePayload {
 };
 static_assert(sizeof(GpuClearTexturePayload) == 8, "GpuClearTexturePayload layout must stay 8 bytes");
 
+// CopyBuffer (kGpuOpcodeCopyBuffer, 57): copy `size` bytes from `src_offset` of `src_id` to `dst_offset` of
+// `dst_id`. Two different buffers; offsets and size are multiples of 4 and inside both buffers.
+struct GpuCopyBufferPayload {
+    uint32_t dst_id;
+    uint32_t src_id;
+    uint64_t dst_offset;
+    uint64_t src_offset;
+    uint64_t size;
+};
+static_assert(sizeof(GpuCopyBufferPayload) == 32, "GpuCopyBufferPayload layout must stay 32 bytes");
+
 // CopyTexture (kGpuOpcodeCopyTexture, 62): copy `width` x `height` x `depth_or_layers` texels from
 // (`src_x`, `src_y`, `src_z`) of mip `src_mip` of `src_id` to (`dst_x`, `dst_y`, `dst_z`) of mip `dst_mip` of
 // `dst_id`. `*_z` is the array layer of a 2D texture and the depth slice of a 3D one, and `depth_or_layers` counts
@@ -1000,6 +1018,9 @@ struct GpuCopyTexturePayload {
     uint32_t reserved;
 };
 static_assert(sizeof(GpuCopyTexturePayload) == 56, "GpuCopyTexturePayload layout must stay 56 bytes");
+static_assert(offsetof(GpuCopyBufferPayload, dst_id) == offsetof(GpuCopyTexturePayload, dst_id) &&
+                  offsetof(GpuCopyBufferPayload, src_id) == offsetof(GpuCopyTexturePayload, src_id),
+              "CopyBuffer and CopyTexture lead with dst_id, src_id");
 
 // CreateQuerySet (kGpuOpcodeCreateQuerySet, 61): `count` queries of `kind` under resource id `id`
 // (DestroyResource releases them). Occlusion results start at zero.

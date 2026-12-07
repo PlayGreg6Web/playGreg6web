@@ -377,7 +377,9 @@
     const now = typeof opts.now === 'function' ? opts.now : defaultNow;
     const yieldFn = typeof opts.yieldFn === 'function' ? opts.yieldFn : null;
     const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : null;
+    const gzip = opts.compress === true && typeof opts.gzip === 'function' ? opts.gzip : null; // off-thread
     const canStreamGzip =
+      !gzip &&
       opts.compress === true &&
       typeof CompressionStream !== 'undefined' &&
       typeof Response !== 'undefined' &&
@@ -429,7 +431,7 @@
         bytesInSlice = 0;
       }
     }
-    return bytes;
+    return gzip ? gzip(bytes).catch(() => encodeWarmListAsync(entries, { ...opts, gzip: null })) : bytes;
   }
 
   /**
@@ -555,6 +557,7 @@
             ? () => new Promise((r) => setImmediate(r))
             : () => Promise.resolve();
       this._compress = o.compress !== false;
+      this._gzip = typeof o.gzip === 'function' ? o.gzip : null; // gzip(bytes) off this thread
 
       // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON (or lazy info).
       this._modules = new Map();
@@ -1356,6 +1359,7 @@
           if (!built || this._destroyed || built.pipelines === 0) return 0;
           const bytes = await encodeWarmListAsync(built.entries, {
             compress: this._compress,
+            gzip: this._gzip,
             sliceMs: this._encodeSliceMs,
             sliceBytes: this._encodeSliceBytes,
             now: this._now,
@@ -1426,6 +1430,14 @@
     }
   }
 
+  // #2419: gzip saves in a helper worker (pipeline_warm_gzip.js) instead of on the GPU worker thread.
+  function createDefaultGzip() {
+    if (!(root && root.PlayGta6WarmGzip) && typeof importScripts === 'function') {
+      try { importScripts('./pipeline_warm_gzip.js'); } catch (_) { /* optional helper */ }
+    }
+    return root && root.PlayGta6WarmGzip ? root.PlayGta6WarmGzip.createWorkerGzip() : null;
+  }
+
   // wgpu_worker.js glue (#2419): one warm list per worker, attached to the first device and
   // re-instrumented on every recovered one; `pipelineWarm: false` (option or init payload) opts out.
   function createWorkerAttacher(options, getProcessor) {
@@ -1440,6 +1452,7 @@
         warm = new PipelineWarmList({
           url: typeof initPayload.pipelineWarmUrl === 'string' ? initPayload.pipelineWarmUrl : null,
           exportUrl: initPayload.pipelineWarmExport === true ? '/__pg6_dump/pipeline-warm.pg6w' : null,
+          gzip: createDefaultGzip(),
           isTitleBusy: () => {
             const processor = getProcessor();
             const cache = processor && processor.asyncPipelineCache;
