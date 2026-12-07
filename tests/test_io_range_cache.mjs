@@ -97,7 +97,7 @@ test('io_range_cache keeps full 2 MiB slabs for sequential .rpf reads and .bk2 v
   });
 
   assert.equal(cache.slabSize, 2 * MiB);
-  assert.equal(cache.slabMaxBytes, 192 * MiB);
+  assert.equal(cache.slabMaxBytes, 256 * MiB);
   assert.equal(DEFAULT_ADAPTIVE_SUB_SLAB_MIN_BYTES, 256 * KiB);
   assert.equal(DEFAULT_ADAPTIVE_SUB_SLAB_MID_BYTES, 512 * KiB);
 
@@ -324,7 +324,7 @@ test('io_range_cache strictly enforces slabMaxBytes budget across mixed full sla
   }
   assert.ok(cache.getStats().subSlabEntries > 0);
   assert.equal(cache.getStats().slabMaxBytes, budget);
-  assert.equal(DEFAULT_SLAB_MAX_BYTES, 192 * MiB);
+  assert.equal(DEFAULT_SLAB_MAX_BYTES, 256 * MiB);
 
   const trim = cache.trimToBytes(1 * MiB);
   assert.ok(trim.slabBytesCached <= 1 * MiB);

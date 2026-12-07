@@ -371,13 +371,19 @@ test('loopback fast-origin OPFS L2 bypass skips small (< 512 KiB) IPC on 127.0.0
     assert.equal(dir.counts.getFileHandleWrite, 0, 'Loopback small write must make 0 OPFS write IPCs');
     assert.equal(store.getStats().opfsL2LoopbackBypasses, 2);
 
-    // Exact 512 KiB threshold and 2 MiB slab: still cached in OPFS L2!
+    // P1.1: /game/ archives bypass OPFS L2 for ALL unit sizes on loopback (including 512 KiB & 2 MiB slabs).
     const slabPayload = makeBytes(slabLen, 3);
-    assert.equal(store.maybeWriteThrough('/game/shaders.rpf', 0, slabLen, slabPayload), true);
-    assert.equal(store.maybeWriteThrough('/game/shaders.rpf', slabLen, thresholdLen, makeBytes(thresholdLen, 4)), true);
+    assert.equal(store.maybeWriteThrough('/game/shaders.rpf', 0, slabLen, slabPayload), false);
+    assert.equal(store.maybeWriteThrough('/game/shaders.rpf', slabLen, thresholdLen, makeBytes(thresholdLen, 4)), false);
+    assert.equal(await store.tryRead('/game/shaders.rpf', 0, slabLen, totalSize), null);
+    assert.equal(store.getStats().opfsL2Writes, 0);
+
+    // Non-/game/ allowlisted paths >= 512 KiB still cache in OPFS L2 on loopback.
+    assert.equal(store.maybeWriteThrough('/shaders/shaders.rpf', 0, slabLen, slabPayload), true);
+    assert.equal(store.maybeWriteThrough('/shaders/shaders.rpf', slabLen, thresholdLen, makeBytes(thresholdLen, 4)), true);
     await store.flushWrites();
     assert.equal(store.getStats().opfsL2Writes, 2);
-    const warmSlab = await store.tryRead('/game/shaders.rpf', 0, slabLen, totalSize);
+    const warmSlab = await store.tryRead('/shaders/shaders.rpf', 0, slabLen, totalSize);
     assert.deepEqual(warmSlab, slabPayload);
 
     // Remote absolute URL even from a localhost page still caches small 64 KiB chunks!
