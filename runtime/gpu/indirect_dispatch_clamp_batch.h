@@ -55,14 +55,23 @@ struct DispatchClampBatchStats {
 
 // Encodes one joined DispatchIndirect clamp slot without a redundant SetComputePipeline packet
 // (the run's first inline clamp already bound `pipeline` in the same compute pass).
+// When `emit_params_write` is false (dedup hit on an earlier WriteBuffer in the same ring lap),
+// emits a Nop of identical encoded size so the reserved kDispatchClampSlotBytes stays exact.
 inline void encode_dispatch_clamp_slot(CommandEncoder& enc,
                                        uint32_t params_ring,
                                        uint32_t params_offset,
                                        const uint32_t (&params)[8],
                                        uint32_t group,
                                        uint32_t window,
-                                       uint32_t count) {
-    enc.write_buffer(params_ring, params_offset, params, sizeof(params));
+                                       uint32_t count,
+                                       bool emit_params_write = true) {
+    if (emit_params_write) {
+        enc.write_buffer(params_ring, params_offset, params, sizeof(params));
+    } else {
+        constexpr uint32_t kWritePacketBytes =
+            static_cast<uint32_t>(sizeof(GpuPacketHeader) + sizeof(GpuWriteBufferPayload) + sizeof(params));
+        enc.nop_padded(kWritePacketBytes - static_cast<uint32_t>(sizeof(GpuPacketHeader)));
+    }
     const GpuSetBindGroup2Payload set{0u, group, 2u, 0u};
     const uint32_t offsets[2] = {params_offset, window};
     enc.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set), offsets, sizeof(offsets));
@@ -79,6 +88,9 @@ public:
     uint32_t pipeline_id() const noexcept { return pipeline_id_; }
     uint32_t joined() const noexcept { return used_; }
     uint32_t remaining_slots() const noexcept { return open_ && used_ < max_join_slots_ ? (max_join_slots_ - used_) : 0u; }
+    size_t next_slot_offset() const noexcept {
+        return (open_ && used_ < max_join_slots_) ? (reserve_ + static_cast<size_t>(used_) * slot_bytes_) : kNoSlot;
+    }
     uint32_t written_count() const noexcept { return written_count_; }
     const DispatchClampBatchStats& stats() const noexcept { return stats_; }
     void reset_stats() noexcept { stats_ = {}; }

@@ -58,6 +58,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/indirect_dispatch_clamp_batch.h"
+#include "gpu/ring_write_coalescer.h"
 #include "gpu/indirect_dispatch_split.h"
 #include "gpu/indirect_skip_table.h"
 #include "gpu/mesh_interstage_remap.h"
@@ -421,10 +422,8 @@ inline constexpr size_t kMaxCachedBindGroups = 4096;
 inline constexpr uint64_t kGlobalCachedBindGroups = 24576;
 inline constexpr size_t kPressureCachedBindGroups = 256;
 // Bounded device-wide LRU warm pool of unreferenced immutable shared bind groups (active when
-// BridgeOptions::share_bind_groups && BridgeOptions::defer_device_object). Allows subsequent
-// frames / command lists whose descriptor table ring bases moved to reuse identical GPU bind
-// groups without re-emitting CreateBindGroup2; entries are evicted immediately on resource retire.
-inline constexpr size_t kMaxWarmSharedBindGroups = 4096;
+// share_bind_groups && defer_device_object); entries are evicted immediately on resource retire.
+inline constexpr size_t kMaxWarmSharedBindGroups = 8192;
 // Bounded LRU caps on helper copy/conversion and ExecuteIndirect bind-group caches (#1077).
 inline constexpr size_t kMaxConversionBindGroups = 512;
 inline constexpr size_t kMaxIndirectBindGroups = 512;
@@ -1960,6 +1959,7 @@ public:
     uint32_t last_unresolved_reason_mask() const noexcept { return last_unresolved_reason_mask_; }
     const pso::TrackerStats& tracker_stats() const noexcept { return tracker_.stats(); }
     const DispatchClampBatch& dispatch_clamp_batch() const noexcept { return dispatch_clamp_batch_; }
+    const RingWriteCoalescer& ring_coalescer() const noexcept { return ring_coalescer_; }
 
 private:
     friend class StateBridgeDevice; friend struct prune::StateBridgePruner;
@@ -2161,7 +2161,7 @@ private:
     void sync_bound_textures(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached, CommandEncoder& target, RecordingTextureSyncDedup* dedup = nullptr);
     void add_usage(const d3d::BindGroupEntry& entry, const d3d::ShaderBinding& join);
     GpuTextureViewDesc texture_view_desc(const d3d::ViewDescriptor& view);
-    uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index, uint32_t dword_offset = 0);
+    uint32_t upload_root_constants(d3d::BindPoint bind_point, uint32_t parameter_index, uint32_t dword_offset = 0, bool defer_flush = false);
     // allocate_root_constants for this recording: notes the lap (ring_laps_) and the wrap diagnostic.
     uint32_t allocate_ring(uint32_t bytes, bool* wrapped = nullptr);
     void sync_uav_dummy_target();
@@ -2402,6 +2402,7 @@ private:
     DispatchClampBatch dispatch_clamp_batch_;
     storage_home_reloc::PassTracker pass_home_tracker_;
     RecordingTextureSyncDedup tex_sync_dedup_;
+    RingWriteCoalescer ring_coalescer_;
     bool pending_unknown_texture_ = false;
     // While an ExecuteIndirect with constant arguments emits its commands: the ring offset of the
     // current command's slot per (bind point, root parameter), used instead of the CPU values.

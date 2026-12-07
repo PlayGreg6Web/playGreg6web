@@ -5062,6 +5062,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     }
     sliced_root_upload_next_ = {};
     copy_params_.clear();
+    ring_coalescer_.reset();
     ring_laps_ = {};
     diagnostics_ = 0;
     stats_ = BridgeStats{};
@@ -5086,6 +5087,7 @@ void CommandListBridge::Close() {
     if (!writable()) {
         return;
     }
+    ring_coalescer_.flush(encoder_);
     tracker_.close();
     drain_events();
     {
@@ -5739,6 +5741,7 @@ uint32_t CommandListBridge::allocate_ring(uint32_t bytes, bool* wrapped_out) {
         }
         sliced_root_upload_next_ = {};
         copy_params_.clear();
+        ring_coalescer_.on_ring_wrap(encoder_);
     }
     ring_laps_.add(lap);
     return offset;
@@ -5769,7 +5772,8 @@ void CommandListBridge::RootConstantUpload::assign(std::span<const uint32_t> val
 
 uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point,
                                                   uint32_t parameter_index,
-                                                  uint32_t dword_offset) {
+                                                  uint32_t dword_offset,
+                                                  bool defer_flush) {
     if (parameter_index >= d3d::kMaxRootParameters) {
         return 0;
     }
@@ -5815,25 +5819,29 @@ uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point,
     // covers (see the RootConstants case of to_bind_entry).
     const uint32_t bytes = align_up(std::max<uint32_t>(static_cast<uint32_t>(values.size()) * 4u, 1u),
                                     kRootConstantAlignment);
-    const uint32_t offset = allocate_ring(bytes);
     const uint32_t words = bytes / 4u;
+    bool wrote = false;
+    uint32_t offset = 0u;
+    auto alloc_fn = [this](uint32_t n) { return allocate_ring(n); };
     if (words <= 64u) {
         uint32_t stack_data[64] = {};
         if (!values.empty()) {
             std::memcpy(stack_data, values.data(), values.size() * sizeof(uint32_t));
         }
-        encoder_.write_buffer(buffer_id, offset, stack_data, bytes);
+        offset = ring_coalescer_.upload(encoder_, buffer_id, stack_data, bytes, alloc_fn, defer_flush, &wrote);
     } else {
         std::vector<uint32_t> data(words, 0u);
         std::copy(values.begin(), values.end(), data.begin());
-        encoder_.write_buffer(buffer_id, offset, data.data(), bytes);
+        offset = ring_coalescer_.upload(encoder_, buffer_id, data.data(), bytes, alloc_fn, defer_flush, &wrote);
     }
     upload->assign(values);
     upload->offset = offset;
     upload->parameter_index = parameter_index;
     upload->dword_offset = dword_offset;
     upload->valid = true;
-    ++stats_.root_constant_uploads;
+    if (wrote) {
+        ++stats_.root_constant_uploads;
+    }
     return offset;
 }
 
@@ -5880,7 +5888,10 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
     if (share) {
         content = hash_combine64(hash_combine64(splitmix64(group.id), flags), fnv1a_hash64(entries.data(), entry_bytes));
         if (device_.is_device_shared_mode()) {
-            const bool allow_warm = pending_relocations_.empty() && !binds_relocation_home(*cached);
+            // #2419: device_shared_by_content_ keys on exact (layout_id, flags, GpuBindGroupEntry2)
+            // and invalidates warm entries on buffer retire, so relocation-home bind groups are safe
+            // to warm-pool once resolved (keep allow_warm false only while pending_relocations_ exist).
+            const bool allow_warm = pending_relocations_.empty();
             bool was_shared = false;
             const uint32_t id = device_.create_or_acquire_shared_bind_group(
                 content, group.id, flags, entries, allow_warm, &was_shared, encoder_);
@@ -6626,7 +6637,8 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                 // via defer_device_object, and repoint this entry's SetBindGroup2 packets.
                 const uint64_t content = hash_combine64(
                     hash_combine64(splitmix64(m.group->id), flags), fnv1a_hash64(entries.data(), bytes));
-                const bool allow_warm = pending_relocations_.empty() && !m.binds_home;
+                // #2419: entries now hold resolved GPU (buffer_id, offset, size); safe to warm-pool.
+                const bool allow_warm = true;
                 bool was_shared = false;
                 const uint32_t new_id = device_.create_or_acquire_shared_bind_group(
                     content, m.group->id, flags, entries, allow_warm, &was_shared, prelude);
@@ -7802,7 +7814,8 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 const d3d::BindGroupEntry& e = cached->entries[i];
                 const uint32_t dyn_off =
                     e.kind == d3d::BindResourceKind::RootConstants
-                        ? upload_root_constants(bind_point, e.root_parameter_index, e.root_constants_dword_offset)
+                        ? upload_root_constants(bind_point, e.root_parameter_index, e.root_constants_dword_offset,
+                                                /*defer_flush=*/true)
                         : 0u;
                 if (heap_offsets.empty() && offset_count < stack_offsets.size()) {
                     stack_offsets[offset_count++] = dyn_off;
@@ -7814,6 +7827,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     ++offset_count;
                 }
             }
+            ring_coalescer_.flush(encoder_);
         }
         if (cached != nullptr && cached->null_entries != 0) {
             (plans[g].unresolved_count() != 0 ? null_unresolved : null_empty) = true;
@@ -9287,10 +9301,20 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
 
 namespace {
 // One clamp pass: params upload, pipeline, bind group, dispatch. The encoded size does not depend
-// on the values, so a run's slots can be reserved ahead of time and patched.
+// on the values, so a run's slots can be reserved ahead of time and patched. When `emit_params_write`
+// is false (dedup hit in the same ring lap), inline passes omit the WriteBuffer completely while
+// patched batch slots (`pad_if_elided`) substitute a same-size Nop to preserve kIndirectClampSlotBytes.
+inline constexpr size_t kClampParamsWritePacketBytes =
+    sizeof(GpuPacketHeader) + sizeof(GpuWriteBufferPayload) + 32u;
+
 void encode_clamp_pass(CommandEncoder& enc, uint32_t pipeline, uint32_t params_ring, uint32_t params_offset,
-                       const uint32_t (&params)[8], uint32_t group, uint32_t window, uint32_t count) {
-    enc.write_buffer(params_ring, params_offset, params, sizeof(params));
+                       const uint32_t (&params)[8], uint32_t group, uint32_t window, uint32_t count,
+                       bool emit_params_write = true, bool pad_if_elided = false) {
+    if (emit_params_write) {
+        enc.write_buffer(params_ring, params_offset, params, sizeof(params));
+    } else if (pad_if_elided) {
+        enc.nop_padded(static_cast<uint32_t>(kClampParamsWritePacketBytes - sizeof(GpuPacketHeader)));
+    }
     enc.set_compute_pipeline(pipeline);
     const GpuSetBindGroup2Payload set{0u, group, 2u, 0u};
     const uint32_t offsets[2] = {params_offset, window};
@@ -9356,8 +9380,16 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
                                 clamp_kind,
                                 index_limit,
                                 group_limit};
+    uint32_t params_offset = 0u;
+    size_t dedup_visible = 0u;
+    bool dedup_hit = ring_coalescer_.lookup(params, sizeof(params), &params_offset, &dedup_visible);
+    if (dedup_hit && dedup_visible == RingWriteCoalescer::kPendingVisible) {
+        dedup_hit = false;
+    }
     bool wrapped = false;
-    const uint32_t params_offset = allocate_ring(sizeof(params), &wrapped);
+    if (!dedup_hit) {
+        params_offset = allocate_ring(sizeof(params), &wrapped);
+    }
     const uint32_t group = device_.indirect_clamp_group(clamp, params_ring, e.args_buffer, e.count_buffer, encoder_);
     const uint32_t window = device_.allocate_indirect_window();
     note_recorded_resource(e.args_buffer);
@@ -9370,23 +9402,44 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     if (candidate && !wrapped && encoder_.size() == size_before) {
         const size_t slot = clamp_batch_.try_join(e.args_buffer, e.count_buffer, window);
         if (slot != IndirectClampBatch::kNoSlot) {
-            CommandEncoder tmp;
-            encode_clamp_pass(tmp, clamp.pipeline, params_ring, params_offset, params, group, window, count);
-            if (tmp.size() == kIndirectClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
-                ++stats_.indirect_clamps_batched;
-                return true;
+            if (dedup_hit && dedup_visible <= slot) {
+                CommandEncoder tmp;
+                encode_clamp_pass(tmp, clamp.pipeline, params_ring, params_offset, params, group, window, count,
+                                  /*emit_params_write=*/false, /*pad_if_elided=*/true);
+                if (tmp.size() == kIndirectClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
+                    ring_coalescer_.note_dedup_hit();
+                    ++stats_.indirect_clamps_batched;
+                    return true;
+                }
+            } else if (!dedup_hit) {
+                CommandEncoder tmp;
+                encode_clamp_pass(tmp, clamp.pipeline, params_ring, params_offset, params, group, window, count);
+                if (tmp.size() == kIndirectClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
+                    ring_coalescer_.record_external_write(params, sizeof(params), params_offset,
+                                                          slot + kClampParamsWritePacketBytes);
+                    ++stats_.indirect_clamps_batched;
+                    return true;
+                }
             }
             // Unreachable while the slot size is fixed; keep the stream correct regardless.
             clamp_batch_.close();
         }
     }
-    if (dispatch_candidate && !wrapped && encoder_.size() == size_before) {
+    if (dispatch_candidate && !wrapped && encoder_.size() == size_before &&
+        (!dedup_hit || dedup_visible <= dispatch_clamp_batch_.next_slot_offset())) {
         const size_t slot =
             dispatch_clamp_batch_.try_join(e.args_buffer, e.count_buffer, window, clamp.pipeline);
         if (slot != DispatchClampBatch::kNoSlot) {
             CommandEncoder tmp;
-            encode_dispatch_clamp_slot(tmp, params_ring, params_offset, params, group, window, count);
+            encode_dispatch_clamp_slot(tmp, params_ring, params_offset, params, group, window, count,
+                                       /*emit_params_write=*/!dedup_hit);
             if (tmp.size() == kDispatchClampSlotBytes && encoder_.patch(slot, tmp.data(), tmp.size())) {
+                if (dedup_hit) {
+                    ring_coalescer_.note_dedup_hit();
+                } else {
+                    ring_coalescer_.record_external_write(params, sizeof(params), params_offset,
+                                                          slot + kClampParamsWritePacketBytes);
+                }
                 ++stats_.indirect_clamps_batched;
                 return true;
             }
@@ -9396,7 +9449,16 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     if (candidate || dispatch_candidate) {
         end_pass();
     }
-    encode_clamp_pass(encoder_, clamp.pipeline, params_ring, params_offset, params, group, window, count);
+    if (dedup_hit) {
+        ring_coalescer_.note_dedup_hit();
+        encode_clamp_pass(encoder_, clamp.pipeline, params_ring, params_offset, params, group, window, count,
+                          /*emit_params_write=*/false, /*pad_if_elided=*/false);
+    } else {
+        const size_t before_wb = encoder_.size();
+        encode_clamp_pass(encoder_, clamp.pipeline, params_ring, params_offset, params, group, window, count);
+        ring_coalescer_.record_external_write(params, sizeof(params), params_offset,
+                                              before_wb + kClampParamsWritePacketBytes);
+    }
     if (split_readback_ready) {
         GpuReadbackBufferPayload rb{};  // the oversize counters, for the boot report (never waited on)
         rb.buffer_id = clamp.stats;
