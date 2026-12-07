@@ -58,6 +58,28 @@
     throw new Error('PlayGta6ReflectionLayoutBuilder is unavailable; load ./reflection_layout_builder.js before ./reflection_loader.js');
   }
 
+  let cachedReflectedLayoutCacheMod = null;
+  function resolveReflectedLayoutCacheModule() {
+    if (cachedReflectedLayoutCacheMod !== null) {
+      return cachedReflectedLayoutCacheMod;
+    }
+    const mod = resolveSiblingModule('PlayGta6ReflectedLayoutCache', './reflected_layout_cache.js');
+    if (mod) {
+      cachedReflectedLayoutCacheMod = mod;
+    }
+    return mod;
+  }
+
+  function invokeCachedDescriptorLimitCheck(descriptors, device, options, limitScratch) {
+    return checkBindGroupLayoutDescriptorsLimits(descriptors, device, options, limitScratch);
+  }
+
+  function invokeCachedBglCreate(desc, pipelineCache, device, mode) {
+    if (mode === 1) return pipelineCache.createBindGroupLayoutFromReflection(desc);
+    if (mode === 2) return pipelineCache.getOrCreateBindGroupLayout(desc);
+    return device.createBindGroupLayout(desc);
+  }
+
   // Shared constants & helpers from reflection_parser.js (strict === identity)
   const {
     LAYOUT_MANIFEST_SCHEMA_VERSION,
@@ -2684,6 +2706,9 @@
       this._bindGroupLayouts = new Map();
       this._pipelineLayouts = new Map();
       this._pipelines = new Map();
+      this._reflectedLayoutCache = null;
+      this._lastBglPipelineCache = null;
+      this._lastBglPipelineCacheGen = -1;
       this._registerConvention = { source: 'dxc-spirv', shifts: { b: 0, t: 0, u: 0, s: 0 } };
       this._samplerHeapBindings = 0;
       this._resourceHeapStages = 0;
@@ -2718,6 +2743,17 @@
       };
     }
 
+    _getReflectedLayoutCache() {
+      if (this._reflectedLayoutCache !== null) {
+        return this._reflectedLayoutCache;
+      }
+      const mod = resolveReflectedLayoutCacheModule();
+      if (mod && typeof mod.createReflectedLayoutCache === 'function') {
+        this._reflectedLayoutCache = mod.createReflectedLayoutCache();
+      }
+      return this._reflectedLayoutCache;
+    }
+
     _invalidateLayoutCaches() {
       if (this._layoutDescriptorCache.size > 0) {
         this._layoutDescriptorCache.clear();
@@ -2725,6 +2761,11 @@
       if (this._vertexLayoutCache.size > 0) {
         this._vertexLayoutCache.clear();
       }
+      if (this._reflectedLayoutCache !== null) {
+        this._reflectedLayoutCache.clear();
+      }
+      this._lastBglPipelineCache = null;
+      this._lastBglPipelineCacheGen = -1;
     }
 
     _registerShaderRecord(shader, indexEntryNames = true, skipCacheInvalidation = false) {
@@ -3481,36 +3522,42 @@
         throw new TypeError('device must provide a createPipelineLayout(descriptor) method');
       }
 
-      const descOptions =
-        options && typeof options === 'object'
-          ? {
-              maxBindGroups: options.maxBindGroups,
-              requireLayoutComplete: options.requireLayoutComplete,
-            }
-          : undefined;
+      const hasDescOpts =
+        options && typeof options === 'object' &&
+        (options.maxBindGroups !== undefined || options.requireLayoutComplete !== undefined);
+      const descOptions = hasDescOpts
+        ? { maxBindGroups: options.maxBindGroups, requireLayoutComplete: options.requireLayoutComplete }
+        : undefined;
       const descriptors = this.buildBindGroupLayoutDescriptors(shaderHashesOrReflections, descOptions);
       if (!descriptors) {
         this._stats.overLimitLayoutsSkipped += 1;
         return null;
       }
-      if (
-        !(options && options.bypassStageLimitGuard === true) &&
-        typeof checkBindGroupLayoutDescriptorsLimits === 'function'
-      ) {
-        const limitTarget =
-          options && options.limits ? options.limits : device;
-        const limitCheck = checkBindGroupLayoutDescriptorsLimits(
-          descriptors,
-          limitTarget,
-          options,
-          this._limitScratch
-        );
+
+      const layoutCache = this._getReflectedLayoutCache();
+      if (layoutCache !== null && pipelineCache && typeof pipelineCache._generation === 'number') {
+        if (this._lastBglPipelineCache === pipelineCache && this._lastBglPipelineCacheGen !== pipelineCache._generation) {
+          layoutCache.clearDevice(device);
+        }
+        this._lastBglPipelineCache = pipelineCache;
+        this._lastBglPipelineCacheGen = pipelineCache._generation;
+      }
+
+      if (!(options && options.bypassStageLimitGuard === true) && typeof checkBindGroupLayoutDescriptorsLimits === 'function') {
+        const hasCustomLimits = Boolean(options && options.limits);
+        const allowVsWritable = Boolean(options && options.allowVertexWritableStorage === true);
+        const limitCheck =
+          layoutCache !== null && !hasCustomLimits && !allowVsWritable && Object.isFrozen(descriptors)
+            ? layoutCache.getCachedLimitCheck(
+                device, descriptors, invokeCachedDescriptorLimitCheck, device, options, this._limitScratch
+              )
+            : checkBindGroupLayoutDescriptorsLimits(
+                descriptors, hasCustomLimits ? options.limits : device, options, this._limitScratch
+              );
         if (limitCheck && !limitCheck.ok) {
           if (
             options &&
-            (options.stageLimitTracker ||
-              typeof options.onStageLimitExceeded === 'function' ||
-              options.throwOnStageLimitExceeded === true)
+            (options.stageLimitTracker || typeof options.onStageLimitExceeded === 'function' || options.throwOnStageLimitExceeded === true)
           ) {
             applyStageLimitGuardToDescriptors(descriptors, {
               device,
@@ -3531,25 +3578,28 @@
       const useReflectionCache =
         Boolean(pipelineCache) && typeof pipelineCache.createBindGroupLayoutFromReflection === 'function';
       const useBasicCache =
-        !useReflectionCache &&
-        Boolean(pipelineCache) &&
-        typeof pipelineCache.getOrCreateBindGroupLayout === 'function';
+        !useReflectionCache && Boolean(pipelineCache) && typeof pipelineCache.getOrCreateBindGroupLayout === 'function';
 
       if (!useReflectionCache && !useBasicCache && typeof device.createBindGroupLayout !== 'function') {
-        throw new TypeError(
-          'device must provide createBindGroupLayout(descriptor) when no pipelineCache is supplied'
-        );
+        throw new TypeError('device must provide createBindGroupLayout(descriptor) when no pipelineCache is supplied');
       }
 
+      const bglMode = useReflectionCache ? 1 : useBasicCache ? 2 : 0;
+      const trackPipelineCacheHits =
+        bglMode > 0 && Boolean(pipelineCache._stats) && typeof pipelineCache._stats.layoutHits === 'number';
       for (let g = 0; g < descriptors.length; g += 1) {
         const desc = descriptors[g];
         let bgl;
-        if (useReflectionCache) {
-          bgl = pipelineCache.createBindGroupLayoutFromReflection(desc);
-        } else if (useBasicCache) {
-          bgl = pipelineCache.getOrCreateBindGroupLayout(desc);
+        if (layoutCache !== null && Object.isFrozen(desc)) {
+          const prevHits = layoutCache._stats.bglHits;
+          bgl = layoutCache.getOrCreateCachedBindGroupLayout(
+            device, desc, invokeCachedBglCreate, pipelineCache, device, bglMode
+          );
+          if (bgl && trackPipelineCacheHits && layoutCache._stats.bglHits > prevHits) {
+            pipelineCache._stats.layoutHits += 1;
+          }
         } else {
-          bgl = device.createBindGroupLayout(desc);
+          bgl = invokeCachedBglCreate(desc, pipelineCache, device, bglMode);
         }
         if (!bgl) {
           this._stats.overLimitLayoutsSkipped += 1;
@@ -3558,14 +3608,18 @@
         bindGroupLayouts[g] = bgl;
       }
 
-      const layoutDesc =
-        options && typeof options.label === 'string' && options.label.length > 0
-          ? { label: options.label, bindGroupLayouts }
-          : { bindGroupLayouts };
-
-      const pipelineLayout = device.createPipelineLayout(layoutDesc);
+      const explicitLabel = options && typeof options.label === 'string' && options.label.length > 0 ? options.label : '';
+      const useCachedPipelineLayout =
+        layoutCache !== null && (explicitLabel.length === 0 || (options && options.cachePipelineLayout === true));
+      const pipelineLayout = useCachedPipelineLayout
+        ? layoutCache.getOrCreateCachedPipelineLayout(device, bindGroupLayouts, explicitLabel || undefined)
+        : device.createPipelineLayout(explicitLabel ? { label: explicitLabel, bindGroupLayouts } : { bindGroupLayouts });
       if (!pipelineLayout) {
         return null;
+      }
+      if (options && options.outDetails && typeof options.outDetails === 'object') {
+        options.outDetails.bindGroupLayouts = bindGroupLayouts;
+        options.outDetails.groupDescriptors = descriptors;
       }
       this._stats.pipelineLayoutsBuilt += 1;
       return pipelineLayout;
@@ -3696,6 +3750,11 @@
       this._negativeQueryCache.clear();
       this._layoutDescriptorCache.clear();
       this._vertexLayoutCache.clear();
+      if (this._reflectedLayoutCache !== null) {
+        this._reflectedLayoutCache.clear({ resetStats: Boolean(options && options.resetStats) });
+      }
+      this._lastBglPipelineCache = null;
+      this._lastBglPipelineCacheGen = -1;
       this._bindGroupLayouts.clear();
       this._pipelineLayouts.clear();
       this._pipelines.clear();

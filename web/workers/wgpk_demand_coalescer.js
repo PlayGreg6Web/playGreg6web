@@ -40,6 +40,7 @@
     const waiters = pack && pack._rangeFetchWaiters;
     if (
       !leadDemand ||
+      leadDemand.keys ||
       !Array.isArray(waiters) ||
       waiters.length === 0 ||
       typeof coalesceEntryRanges !== 'function'
@@ -51,7 +52,14 @@
     let maxSpan = highBacklog
       ? HIGH_BACKLOG_COALESCE_MAX_SPAN_BYTES
       : DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES;
+    const clampSpan =
+      pack._hasExplicitPrefetchSpan === true ||
+      (pack._hasExplicitPrefetchSpan === undefined &&
+        typeof pack._prefetchMaxSpanBytes === 'number' &&
+        pack._prefetchMaxSpanBytes > 0 &&
+        pack._prefetchMaxSpanBytes !== HIGH_BACKLOG_COALESCE_MAX_SPAN_BYTES);
     if (
+      clampSpan &&
       typeof pack._prefetchMaxSpanBytes === 'number' &&
       pack._prefetchMaxSpanBytes > 0 &&
       pack._prefetchMaxSpanBytes < maxSpan
@@ -70,7 +78,14 @@
     }
 
     let maxGap = highBacklog ? HIGH_BACKLOG_COALESCE_GAP_BYTES : DEFAULT_MAX_COALESCE_GAP_BYTES;
+    const clampGap =
+      pack._hasExplicitPrefetchGap === true ||
+      (pack._hasExplicitPrefetchGap === undefined &&
+        typeof pack._prefetchMaxGapBytes === 'number' &&
+        pack._prefetchMaxGapBytes >= 0 &&
+        pack._prefetchMaxGapBytes !== DEFAULT_MAX_COALESCE_GAP_BYTES);
     if (
+      clampGap &&
       typeof pack._prefetchMaxGapBytes === 'number' &&
       pack._prefetchMaxGapBytes >= 0 &&
       pack._prefetchMaxGapBytes < maxGap
@@ -101,7 +116,7 @@
       } else if (w.ahead === true) {
         continue;
       }
-      if (w.priority || !w.demand || w.settled) continue;
+      if (w.priority || !w.demand || w.demand.keys || w.settled) continue;
       sameBandScanned += 1;
       const d = w.demand;
       if (
@@ -383,13 +398,40 @@
     return waiters.shift();
   }
 
+  function buildPrefetchBatchFetchOpts(batch) {
+    const entries = batch && Array.isArray(batch.entries) ? batch.entries : null;
+    if (!entries || entries.length === 0) return null;
+    const keys = new Set();
+    let firstKey;
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry && entry.key !== undefined) {
+        if (firstKey === undefined) firstKey = entry.key;
+        keys.add(entry.key);
+      }
+    }
+    if (keys.size === 0) return null;
+    return {
+      demand: {
+        key: firstKey,
+        keys,
+        length: typeof batch.spanBytes === 'number' ? batch.spanBytes : 0,
+      },
+    };
+  }
+
   function promoteRangeFetchWaiter(pack, key) {
     const waiters = pack && pack._rangeFetchWaiters;
     if (!Array.isArray(waiters) || waiters.length === 0 || !key) return false;
     let targetIdx = -1;
     for (let i = 0; i < waiters.length; i += 1) {
       const w = waiters[i];
-      if (w && !w.settled && w.demand && w.demand.key === key) {
+      if (
+        w &&
+        !w.settled &&
+        w.demand &&
+        (w.demand.key === key || (w.demand.keys && w.demand.keys.has(key)))
+      ) {
         if (w.priority === true) return false;
         if (w.ahead === true) {
           if (w.demandPromoted === true) {
@@ -423,10 +465,14 @@
 
   const api = Object.freeze({
     DEFAULT_DEMAND_COALESCE_MAX_SPAN_BYTES,
+    HIGH_BACKLOG_COALESCE_MAX_SPAN_BYTES,
     DEFAULT_DEMAND_COALESCE_MAX_ENTRIES,
     DEFAULT_DEMAND_COALESCE_SCAN_LIMIT,
     DEFAULT_MAX_COALESCE_GAP_BYTES,
+    HIGH_BACKLOG_COALESCE_GAP_BYTES,
+    HIGH_BACKLOG_WAITERS_THRESHOLD,
     DEFAULT_MAX_CONSECUTIVE_AHEAD_FETCHES,
+    buildPrefetchBatchFetchOpts,
     claimCoalescedDemandPeers,
     settleCoalescedPeers,
     abortClaimedCoalescedPeers,

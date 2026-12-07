@@ -187,6 +187,13 @@
   ]);
   const _inlineStageCounts = new Uint32Array(15);
   const _inlineStageCaps = new Uint32Array(5);
+  const _inlineResolvedStageLimits = {
+    uniformBuffers: DEFAULT_WEBGPU_LAYOUT_LIMITS.maxUniformBuffersPerShaderStage,
+    storageBuffers: DEFAULT_WEBGPU_LAYOUT_LIMITS.maxStorageBuffersPerShaderStage,
+    sampledTextures: DEFAULT_WEBGPU_LAYOUT_LIMITS.maxSampledTexturesPerShaderStage,
+    samplers: DEFAULT_WEBGPU_LAYOUT_LIMITS.maxSamplersPerShaderStage,
+    storageTextures: DEFAULT_WEBGPU_LAYOUT_LIMITS.maxStorageTexturesPerShaderStage,
+  };
 
   const _scratchStageLimitResult = {
     ok: true,
@@ -221,18 +228,6 @@
     target.limit = limit;
     target.reason = reason;
     return target;
-  }
-
-  function classifyInlineEntryCategory(entry) {
-    if (!entry || typeof entry !== 'object') return -1;
-    if (entry.buffer) {
-      const bt = entry.buffer.type;
-      return !bt || bt === 'uniform' ? 0 : 1;
-    }
-    if (entry.sampler) return 3;
-    if (entry.storageTexture || entry.storage_texture) return 4;
-    if (entry.texture || entry.externalTexture || entry.external_texture) return 2;
-    return -1;
   }
 
   /**
@@ -306,11 +301,7 @@
       );
     }
 
-    const guards = resolveLayoutGuards();
-    const useGuardsPerStage = Boolean(guards && typeof guards.checkPerStageBindingLimits === 'function');
-    if (!useGuardsPerStage) {
-      _inlineStageCounts.fill(0);
-    }
+    _inlineStageCounts.fill(0);
 
     let dynUniformCount = 0;
     let dynStorageCount = 0;
@@ -376,10 +367,12 @@
             `@group(${g}) @binding(${bIdx}) has invalid visibility bitmask ${vis} (expected 1..${VALID_VISIBILITY_MASK})`
           );
         }
+        let catIdx = -1;
         if (entry.buffer) {
           const bt = entry.buffer.type;
+          catIdx = !bt || bt === 'uniform' ? 0 : 1;
           if (entry.buffer.hasDynamicOffset === true) {
-            if (!bt || bt === 'uniform') {
+            if (catIdx === 0) {
               dynUniformCount += 1;
             } else {
               dynStorageCount += 1;
@@ -395,42 +388,58 @@
             vertexWritableBinding = bIdx;
             vertexWritableKind = 'writable storage buffer';
           }
-        } else if (entry.storageTexture) {
-          const acc = entry.storageTexture.access || 'write-only';
-          if (
-            !allowVertexWritableStorage &&
-            vertexWritableBinding < 0 &&
-            acc !== 'read-only' &&
-            (vis & SHADER_STAGE_BITS.VERTEX) !== 0
-          ) {
-            vertexWritableGroup = g;
-            vertexWritableBinding = bIdx;
-            vertexWritableKind = `writable storageTexture (${acc})`;
+        } else if (entry.storageTexture || entry.storage_texture) {
+          catIdx = 4;
+          if (entry.storageTexture) {
+            const acc = entry.storageTexture.access || 'write-only';
+            if (
+              !allowVertexWritableStorage &&
+              vertexWritableBinding < 0 &&
+              acc !== 'read-only' &&
+              (vis & SHADER_STAGE_BITS.VERTEX) !== 0
+            ) {
+              vertexWritableGroup = g;
+              vertexWritableBinding = bIdx;
+              vertexWritableKind = `writable storageTexture (${acc})`;
+            }
           }
+        } else if (entry.sampler) {
+          catIdx = 3;
+        } else if (entry.texture || entry.externalTexture || entry.external_texture) {
+          catIdx = 2;
         }
-        if (!useGuardsPerStage) {
-          const catIdx = classifyInlineEntryCategory(entry);
-          if (catIdx >= 0) {
-            if ((vis & SHADER_STAGE_BITS.VERTEX) !== 0) {
-              _inlineStageCounts[catIdx] += 1;
-            }
-            if ((vis & SHADER_STAGE_BITS.FRAGMENT) !== 0) {
-              _inlineStageCounts[5 + catIdx] += 1;
-            }
-            if ((vis & SHADER_STAGE_BITS.COMPUTE) !== 0) {
-              _inlineStageCounts[10 + catIdx] += 1;
-            }
+        if (catIdx >= 0) {
+          if ((vis & SHADER_STAGE_BITS.VERTEX) !== 0) {
+            _inlineStageCounts[catIdx] += 1;
+          }
+          if ((vis & SHADER_STAGE_BITS.FRAGMENT) !== 0) {
+            _inlineStageCounts[5 + catIdx] += 1;
+          }
+          if ((vis & SHADER_STAGE_BITS.COMPUTE) !== 0) {
+            _inlineStageCounts[10 + catIdx] += 1;
           }
         }
       }
     }
 
-    // Per-stage caps (delegate to bind_group_layout_guards.js when present; zero-alloc inline fallback otherwise)
-    if (useGuardsPerStage) {
-      const stageRes = guards.checkPerStageBindingLimits(descriptors, deviceOrLimits, options, target);
-      if (stageRes && !stageRes.ok) {
-        return stageRes;
-      }
+    // Single-pass per-stage cap check (resolve limits via bind_group_layout_guards.js once if present;
+    // never walk descriptors a second time).
+    const guards = resolveLayoutGuards();
+    let resolvedStageLimits = null;
+    if (guards && typeof guards.extractPerStageLimits === 'function') {
+      resolvedStageLimits = guards.extractPerStageLimits(deviceOrLimits, _inlineResolvedStageLimits);
+    } else if (guards && typeof guards.resolveStageBindingLimits === 'function') {
+      resolvedStageLimits = guards.resolveStageBindingLimits(
+        deviceOrLimits,
+        _inlineResolvedStageLimits
+      );
+    }
+    if (resolvedStageLimits) {
+      _inlineStageCaps[0] = resolvedStageLimits.uniformBuffers;
+      _inlineStageCaps[1] = resolvedStageLimits.storageBuffers;
+      _inlineStageCaps[2] = resolvedStageLimits.sampledTextures;
+      _inlineStageCaps[3] = resolvedStageLimits.samplers;
+      _inlineStageCaps[4] = resolvedStageLimits.storageTextures;
     } else {
       _inlineStageCaps[0] = pickLimitInt(
         limitsSrc,
@@ -462,22 +471,22 @@
         'storageTextures',
         DEFAULT_WEBGPU_LAYOUT_LIMITS.maxStorageTexturesPerShaderStage
       );
-      for (let s = 0; s < 3; s += 1) {
-        const base = s * 5;
-        for (let c = 0; c < 5; c += 1) {
-          const cnt = _inlineStageCounts[base + c];
-          const cap = _inlineStageCaps[c];
-          if (cnt > cap) {
-            return writeLimitResult(
-              target,
-              false,
-              INLINE_STAGE_NAMES[s],
-              INLINE_CATEGORY_KEYS[c],
-              cnt,
-              cap,
-              `${INLINE_STAGE_NAMES[s]} ${INLINE_CATEGORY_LABELS[c]} (${cnt}) exceeds limit (${cap})`
-            );
-          }
+    }
+    for (let s = 0; s < 3; s += 1) {
+      const base = s * 5;
+      for (let c = 0; c < 5; c += 1) {
+        const cnt = _inlineStageCounts[base + c];
+        const cap = _inlineStageCaps[c];
+        if (cnt > cap) {
+          return writeLimitResult(
+            target,
+            false,
+            INLINE_STAGE_NAMES[s],
+            INLINE_CATEGORY_KEYS[c],
+            cnt,
+            cap,
+            `${INLINE_CATEGORY_LABELS[c]} ${cnt} > ${cap} (${INLINE_STAGE_NAMES[s]})`
+          );
         }
       }
     }

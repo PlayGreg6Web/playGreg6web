@@ -3025,8 +3025,25 @@
           ? options.timestampMs
           : null;
 
-      // Prefer immediate RGBA extraction so queue ownership does not depend on live bitmaps.
-      const extracted = extractRgbaFromExternal(imageBitmap, width, height);
+      const activeDevice =
+        (options && options.device) ||
+        this._pendingDevice ||
+        (this._presenter && this._presenter._device) ||
+        null;
+      const hasCpuData = imageBitmap.data !== undefined && imageBitmap.data !== null;
+      const canDirectGpuCopy = Boolean(
+        !hasCpuData &&
+          activeDevice &&
+          activeDevice.queue &&
+          typeof activeDevice.queue.copyExternalImageToTexture === 'function' &&
+          typeof activeDevice.createTexture === 'function' &&
+          (!this._presenter || typeof this._presenter.bindExternalTexture === 'function')
+      );
+      // Avoid OffscreenCanvas + getImageData() GPU->CPU readback stall when copyExternalImageToTexture
+      // is available; keep extractRgbaFromExternal as exact fallback when absent or when copy throws.
+      const extracted = canDirectGpuCopy
+        ? null
+        : extractRgbaFromExternal(imageBitmap, width, height);
       const takeOwnership = Boolean(
         options && (options.closeOnRelease === true || options.takeOwnership === true)
       );
@@ -3051,7 +3068,7 @@
       entry.colorRange = null;
       entry.chromaOrder = this._chromaOrder;
       entry.loadOp = loadOp;
-      entry.zeroCopy = false;
+      entry.zeroCopy = canDirectGpuCopy;
       entry.frameIndex = frameIndex;
       entry.image = extracted && !takeOwnership ? null : imageBitmap;
       entry.preferCopyExternal = true;
@@ -3246,16 +3263,20 @@
       if (frame.format === PIXEL_FORMAT.RGBA8) {
         let externalTexture = null;
         if (frame.source === SPLASH_FRAME_SOURCE.EXTERNAL) {
-          externalTexture = this._uploadExternalViaCopy(device, frame) || null;
+          try {
+            externalTexture = this._uploadExternalViaCopy(device, frame) || null;
+          } catch (_) {
+            externalTexture = null;
+          }
         }
         let rgba = frame.planes && frame.planes.rgba;
+        if (!rgba && externalTexture && typeof presenter.bindExternalTexture === 'function') {
+          // Bind the GPU-copied external texture directly so GPU-only ImageBitmaps/OffscreenCanvases
+          // render their actual pixels without OffscreenCanvas + getImageData() CPU readback.
+          return presenter.bindExternalTexture(externalTexture, frame.width, frame.height);
+        }
         if (!rgba && frame.externalSource) {
           rgba = extractRgbaFromExternal(frame.externalSource, frame.width, frame.height);
-        }
-        if (!rgba && externalTexture && typeof presenter.bindExternalTexture === 'function') {
-          // Bind the GPU-copied external texture directly so GPU-only ImageBitmaps render
-          // their actual pixels instead of a synthetic solid-white fallback.
-          return presenter.bindExternalTexture(externalTexture, frame.width, frame.height);
         }
         if (!rgba) {
           // Last-resort solid frame when neither CPU extraction nor presenter.uploadExternalImage is available.

@@ -950,7 +950,7 @@
    * @param {{ version: number, entryBytes?: number, entryCount: number, dataStart: number }} header
    * @param {number | null | undefined} totalFileBytes
    */
-  function parseWgpkEntryTable(bufferOrBytes, header, totalFileBytes) {
+  function scanWgpkEntryTable(bufferOrBytes, header, totalFileBytes, rangedTarget) {
     const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : toBinaryView(bufferOrBytes);
     if (!header || typeof header !== 'object') {
       throw new TypeError('Invalid WGPK header object');
@@ -992,7 +992,10 @@
     }
 
     const isV2 = version === WGPK_VERSION_V2;
-    const rawEntries = new Array(entryCount);
+    const entries = new Array(entryCount);
+    const cacheRef = rangedTarget !== null ? rangedTarget.cacheRef : null;
+    const byHash = rangedTarget !== null ? rangedTarget.byHash : null;
+    const byHex = rangedTarget !== null ? rangedTarget.byHex : null;
     let outOfOrder = false;
     let nonEmptyCount = 0;
     let prevNonEmptyEnd = dataStart;
@@ -1092,16 +1095,33 @@
       totalPayloadBytes += length;
       stageCounts[stage] += 1;
 
-      rawEntries[idx] = {
-        index: idx,
-        hash,
-        hashHex: formatHashPartsHex(hashHi, hashLo),
-        stage,
-        stageCode,
-        offset,
-        length,
-        end,
-      };
+      const hashHex = formatHashPartsHex(hashHi, hashLo);
+      if (cacheRef !== null) {
+        const entry = new RangedPackEntry(
+          hash,
+          hashHex,
+          stage,
+          stageCode,
+          offset,
+          length,
+          idx,
+          cacheRef
+        );
+        entries[idx] = entry;
+        byHash.set(hash, entry);
+        byHex.set(hashHex, entry);
+      } else {
+        entries[idx] = {
+          index: idx,
+          hash,
+          hashHex,
+          stage,
+          stageCode,
+          offset,
+          length,
+          end,
+        };
+      }
     }
 
     // Reject overlapping non-empty payload ranges across out-of-order entries without
@@ -1110,36 +1130,40 @@
       const sortedIndices = new Int32Array(nonEmptyCount);
       let writeIdx = 0;
       for (let k = 0; k < entryCount; k += 1) {
-        if (rawEntries[k].length > 0) {
+        if (entries[k].length > 0) {
           sortedIndices[writeIdx] = k;
           writeIdx += 1;
         }
       }
       sortedIndices.sort((aIdx, bIdx) => {
-        const a = rawEntries[aIdx];
-        const b = rawEntries[bIdx];
-        return a.offset < b.offset
-          ? -1
-          : a.offset > b.offset
-            ? 1
-            : a.end < b.end
-              ? -1
-              : a.end > b.end
-                ? 1
-                : 0;
+        const a = entries[aIdx];
+        const b = entries[bIdx];
+        if (a.offset !== b.offset) return a.offset < b.offset ? -1 : 1;
+        const aEnd = a.offset + a.length;
+        const bEnd = b.offset + b.length;
+        return aEnd < bEnd ? -1 : aEnd > bEnd ? 1 : 0;
       });
       for (let i = 1; i < nonEmptyCount; i += 1) {
-        const prev = rawEntries[sortedIndices[i - 1]];
-        const curr = rawEntries[sortedIndices[i]];
-        if (curr.offset < prev.end) {
+        const pIdx = sortedIndices[i - 1];
+        const cIdx = sortedIndices[i];
+        const prev = entries[pIdx];
+        const curr = entries[cIdx];
+        const prevEnd = prev.offset + prev.length;
+        if (curr.offset < prevEnd) {
           throw new Error(
-            `WGPK overlapping payload ranges detected between entry ${prev.index} [${prev.offset}..${prev.end}) and entry ${curr.index} [${curr.offset}..${curr.end})`
+            `WGPK overlapping payload ranges detected between entry ${pIdx} [${prev.offset}..${prevEnd}) and entry ${cIdx} [${curr.offset}..${curr.offset + curr.length})`
           );
         }
       }
     }
 
-    return { rawEntries, stageCounts, totalPayloadBytes, maxEnd };
+    return cacheRef !== null
+      ? { entryList: entries, stageCounts, totalPayloadBytes, maxEnd }
+      : { rawEntries: entries, stageCounts, totalPayloadBytes, maxEnd };
+  }
+
+  function parseWgpkEntryTable(bufferOrBytes, header, totalFileBytes) {
+    return scanWgpkEntryTable(bufferOrBytes, header, totalFileBytes, null);
   }
 
   /**
@@ -1693,19 +1717,17 @@
     return buffer;
   }
 
-  // Shared zero-closure getter for buffer-mode WGPK entries.
-  function bufferEntryWgslGetter() {
-    const st = this._bufState;
-    const idx = this._index;
+  // Decode/read helper shared by BufferPackEntry.prototype.wgsl and buffer-pack entries.
+  function readBufferEntryWgsl(st, idx, entry) {
+    if (st.bytes === null) {
+      throw new Error(`WGPK buffer pack has been destroyed; shader ${entry.hashHex} is unavailable`);
+    }
     let cached = st.cachedWgsls[idx];
     if (cached === null) {
-      if (st.bytes === null) {
-        throw new Error(`WGPK buffer pack has been destroyed; shader ${this.hashHex} is unavailable`);
-      }
-      const slice = st.bytes.subarray(this.offset, this.offset + this.length);
+      const slice = st.bytes.subarray(entry.offset, entry.offset + entry.length);
       cached = decodeUtf8Strict(slice, idx);
       st.cachedWgsls[idx] = cached;
-      st.bufferTextState.retainedBytes += this.length;
+      st.bufferTextState.retainedBytes += entry.length;
       st.bufferTextState.retainedEntries += 1;
       const flag = st.flags[idx];
       if ((flag & 1) === 0) {
@@ -1722,6 +1744,11 @@
     return cached;
   }
 
+  // Shared zero-closure getter for buffer-mode WGPK entries.
+  function bufferEntryWgslGetter() {
+    return readBufferEntryWgsl(this._bufState, this._index, this);
+  }
+
   // Shared zero-closure getter for ranged-mode WGPK entries.
   function rangedEntryWgslGetter() {
     const ref = this._cacheRef;
@@ -1736,6 +1763,65 @@
       `WGPK shader ${this.hashHex} is not loaded locally in ranged mode; call getWgslAsync(hash) first`
     );
   }
+
+  class BufferPackEntry {
+    #index;
+    #bufState;
+    constructor(hash, hashHex, stage, stageCode, offset, length, index, bufState) {
+      this.hash = hash;
+      this.hashHex = hashHex;
+      this.stage = stage;
+      this.stageCode = stageCode;
+      this.offset = offset;
+      this.length = length;
+      this.#index = index;
+      this.#bufState = bufState;
+    }
+    get _index() {
+      return this.#index;
+    }
+    get _bufState() {
+      return this.#bufState;
+    }
+  }
+  Object.defineProperty(BufferPackEntry.prototype, 'wgsl', {
+    enumerable: true,
+    configurable: true,
+    get: bufferEntryWgslGetter,
+  });
+
+  class RangedPackEntry {
+    #index;
+    #cacheRef;
+    #wasTextReleased = false;
+    constructor(hash, hashHex, stage, stageCode, offset, length, index, cacheRef) {
+      this.hash = hash;
+      this.hashHex = hashHex;
+      this.stage = stage;
+      this.stageCode = stageCode;
+      this.offset = offset;
+      this.length = length;
+      this.#index = index;
+      this.#cacheRef = cacheRef;
+    }
+    get _index() {
+      return this.#index;
+    }
+    get _cacheRef() {
+      return this.#cacheRef;
+    }
+    get _wasTextReleased() {
+      return this.#wasTextReleased;
+    }
+    set _wasTextReleased(val) {
+      this.#wasTextReleased = Boolean(val);
+    }
+  }
+  Object.defineProperty(RangedPackEntry.prototype, 'wgsl', {
+    enumerable: true,
+    configurable: true,
+    get: rangedEntryWgslGetter,
+  });
 
   /**
    * Parse and materialize a full in-memory WGPK buffer into compact entry records,
@@ -1829,6 +1915,17 @@
     };
     bufState.bufferTextState = bufferTextState;
 
+    const packWgslDesc = {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (bufState.bytes === null) {
+          throw new Error(`WGPK buffer pack has been destroyed; shader ${this.hashHex} is unavailable`);
+        }
+        return readBufferEntryWgsl(bufState, hashToIndex.get(this.hash), this);
+      },
+    };
+
     for (let idx = 0; idx < entryCount; idx += 1) {
       const raw = rawEntries[idx];
       const entryByteLength = raw.length;
@@ -1852,11 +1949,7 @@
         offset: raw.offset,
         length: entryByteLength,
       };
-      Object.defineProperties(entry, {
-        _index: { value: idx, enumerable: false, configurable: true },
-        _bufState: { value: bufState, enumerable: false, configurable: true },
-        wgsl: { enumerable: true, configurable: true, get: bufferEntryWgslGetter },
-      });
+      Object.defineProperty(entry, 'wgsl', packWgslDesc);
 
       hashToIndex.set(raw.hash, idx);
       entryList[idx] = entry;
@@ -1903,19 +1996,16 @@
 
     for (let idx = 0; idx < len; idx += 1) {
       const raw = rawEntries[idx];
-      const entry = {
-        hash: raw.hash,
-        hashHex: raw.hashHex,
-        stage: raw.stage,
-        stageCode: raw.stageCode,
-        offset: raw.offset,
-        length: raw.length,
-      };
-      Object.defineProperties(entry, {
-        _index: { value: idx, enumerable: false, configurable: true },
-        _cacheRef: { value: cacheRef, enumerable: false, configurable: true },
-        wgsl: { enumerable: true, configurable: true, get: rangedEntryWgslGetter },
-      });
+      const entry = new RangedPackEntry(
+        raw.hash,
+        raw.hashHex,
+        raw.stage,
+        raw.stageCode,
+        raw.offset,
+        raw.length,
+        idx,
+        cacheRef
+      );
 
       entryList[idx] = entry;
       byHash.set(raw.hash, entry);
@@ -1927,7 +2017,7 @@
 
   /**
    * Parse only the WGPK v1/v2 header + TOC entry table slice into ranged index metadata
-   * without holding payload bytes in memory.
+   * in a single pass without holding payload bytes or allocating a throwaway rawEntries array.
    *
    * @param {ArrayBuffer | SharedArrayBuffer | ArrayBufferView} indexBuffer
    * @param {{ totalBytes?: number | null, totalSize?: number | null }} [options]
@@ -1943,28 +2033,22 @@
     const totalBytes = rawTotal !== null ? normalizeSafeOffset(rawTotal, 'totalBytes') : null;
 
     const header = parseWgpkHeader(bytes);
-    const { rawEntries, stageCounts, totalPayloadBytes, maxEnd } = parseWgpkEntryTable(
-      bytes,
-      header,
-      totalBytes
-    );
-
     const wgslCache = new Map();
     const pinnedWgslCache = new Map();
     const rangedDecodeCounter = { count: 0 };
     const byHash = new Map();
     const byHex = new Map();
-    const entryList = populateRangedIndexEntries(
-      rawEntries,
-      wgslCache,
-      pinnedWgslCache,
-      byHash,
-      byHex
+    const cacheRef = { wgslCache, pinnedWgslCache };
+
+    const { entryList, stageCounts, totalPayloadBytes, maxEnd } = scanWgpkEntryTable(
+      bytes,
+      header,
+      totalBytes,
+      { cacheRef, byHash, byHex }
     );
 
     return {
       header,
-      rawEntries,
       stageCounts,
       totalPayloadBytes,
       maxEnd,
@@ -2153,6 +2237,8 @@
     parseWgpkTocCompact,
     buildWgpkTocBuffer,
     buildWgslPackBuffer,
+    RangedPackEntry,
+    BufferPackEntry,
     parseWgpkBufferPayload,
     populateRangedIndexEntries,
     parseWgpkIndexSlice,

@@ -1329,7 +1329,7 @@
     return null;
   }
 
-  async function compileShaderEntry(device, pipelineCache, shaderEntry, label) {
+  async function compileShaderEntry(device, pipelineCache, shaderEntry, label, opts, processor, keyBigInt) {
     if (!shaderEntry) {
       return null;
     }
@@ -1348,11 +1348,25 @@
       return null;
     }
 
+    const cacheKey =
+      keyBigInt !== undefined && keyBigInt !== null && keyBigInt !== 0n
+        ? formatShaderKeyHex(keyBigInt)
+        : label;
+
     if (pipelineCache && typeof pipelineCache.getOrCreateShaderModule === 'function') {
       return pipelineCache.getOrCreateShaderModule(label, wgslCode);
     }
-    if (!device || typeof device.createShaderModule !== 'function') {
-      throw new Error('no GPUDevice available to compile shader module');
+    if (processor && typeof processor._getOrCreatePackShaderModule === 'function') {
+      return processor._getOrCreatePackShaderModule(cacheKey, wgslCode, label);
+    }
+    if (pipelineCache && typeof pipelineCache.getShaderModule === 'function') {
+      const cached = pipelineCache.getShaderModule(cacheKey) || pipelineCache.getShaderModule(label);
+      if (cached) return cached;
+    }
+    const shaderLru = (processor && (processor.shaderModuleLru || processor._shaderModuleLru)) || null;
+    if (shaderLru && typeof shaderLru.get === 'function') {
+      const cached = shaderLru.get(cacheKey) || shaderLru.get(label);
+      if (cached) return cached;
     }
 
     let preparedWgsl = wgslCode;
@@ -1360,8 +1374,18 @@
       const sgIdx = preparedWgsl.indexOf('enable subgroups;') + 'enable subgroups;'.length;
       preparedWgsl = preparedWgsl.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + preparedWgsl.slice(sgIdx);
     }
-    const mod = device.createShaderModule({ label, code: preparedWgsl });
-    if (mod && typeof mod.getCompilationInfo === 'function') {
+
+    const createMod = () => {
+      if (!device || typeof device.createShaderModule !== 'function') {
+        throw new Error('no GPUDevice available to compile shader module');
+      }
+      return device.createShaderModule({ label, code: preparedWgsl });
+    };
+    const mod =
+      shaderLru && typeof shaderLru.getOrCreate === 'function'
+        ? await shaderLru.getOrCreate(cacheKey, createMod, preparedWgsl.length)
+        : createMod();
+    if (opts && opts.checkCompilationInfo === true && mod && typeof mod.getCompilationInfo === 'function') {
       const info = await mod.getCompilationInfo();
       const messages = info && Array.isArray(info.messages) ? info.messages : [];
       for (let i = 0; i < messages.length; i += 1) {
@@ -1369,6 +1393,14 @@
           throw new Error(messages[i].message || `WGSL compilation error in ${label}`);
         }
       }
+    }
+    if (shaderLru && typeof shaderLru.set === 'function' && typeof shaderLru.getOrCreate !== 'function') {
+      shaderLru.set(cacheKey, mod, preparedWgsl.length);
+    }
+    if (pipelineCache && typeof pipelineCache.setShaderModule === 'function') {
+      pipelineCache.setShaderModule(cacheKey, mod, preparedWgsl);
+    } else if (pipelineCache && typeof pipelineCache.registerShaderModule === 'function') {
+      try { pipelineCache.registerShaderModule(mod, cacheKey, preparedWgsl); } catch {}
     }
     return mod;
   }
@@ -1423,70 +1455,74 @@
       const device = opts.device || proc.device || null;
       const shaderPack = opts.shaderPack || proc.shaderPack || proc.wgslPack || null;
       const pipelineCache = opts.pipelineCache || proc.pipelineCache || null;
+      const asyncPipelineCache =
+        opts.asyncPipelineCache ||
+        proc.asyncPipelineCache ||
+        (pipelineCache && (pipelineCache.asyncPipelineCache || pipelineCache._asyncPipelineCache)) ||
+        null;
+      const lowPriority =
+        asyncPipelineCache && asyncPipelineCache.PRIORITY && asyncPipelineCache.PRIORITY.LOW !== undefined
+          ? asyncPipelineCache.PRIORITY.LOW
+          : 'low';
 
       if (kind === PREWARM_KIND_COMPUTE) {
         const csEntry = await resolveShaderFromPack(shaderPack, key0);
         if (!csEntry) {
           throw new Error(`compute shader ${formatShaderKeyHex(key0)} not found in pack`);
         }
-        const csModule = await compileShaderEntry(
-          device,
-          pipelineCache,
-          csEntry,
-          `prewarm-cs-${formatShaderKeyHex(key0)}`,
-        );
+        const csHex = formatShaderKeyHex(key0);
+        const csModule = await compileShaderEntry(device, pipelineCache, csEntry, `prewarm-cs-${csHex}`, opts, proc, key0);
         if (!csModule) {
-          throw new Error(`failed to compile compute shader ${formatShaderKeyHex(key0)}`);
+          throw new Error(`failed to compile compute shader ${csHex}`);
         }
+        const entryPoint = csEntry.entryPoint || 'main';
         if (pipelineCache && typeof pipelineCache.prewarmComputePipeline === 'function') {
-          await pipelineCache.prewarmComputePipeline({
-            key: key0,
-            module: csModule,
-            entryPoint: csEntry.entryPoint || 'main',
-          });
-        } else if (
-          opts.buildComputePipeline !== false &&
-          device &&
-          typeof device.createComputePipelineAsync === 'function'
-        ) {
-          await device.createComputePipelineAsync({
-            label: `prewarm-cs-${formatShaderKeyHex(key0)}`,
-            layout: 'auto',
-            compute: {
-              module: csModule,
-              entryPoint: csEntry.entryPoint || 'main',
-            },
-          });
+          await pipelineCache.prewarmComputePipeline({ key: key0, module: csModule, entryPoint });
+        } else if (opts.buildComputePipeline !== false) {
+          const computeDesc = {
+            label: `prewarm-cs-${csHex}`,
+            layout: (csEntry && csEntry.layout) || 'auto',
+            compute: { module: csModule, entryPoint },
+          };
+          const dedupeKey = `prewarm:cs:${csHex}:${entryPoint}`;
+          if (asyncPipelineCache && typeof asyncPipelineCache.getOrCreateComputePipelineAsync === 'function') {
+            await asyncPipelineCache.getOrCreateComputePipelineAsync(computeDesc, dedupeKey, lowPriority);
+          } else if (asyncPipelineCache && typeof asyncPipelineCache.compileComputePipeline === 'function') {
+            const res = await asyncPipelineCache.compileComputePipeline(dedupeKey, computeDesc, {
+              dedupeKey,
+              priority: 'prewarm',
+              priorityTier: 'background',
+            });
+            if (res && res.status === 'failed') {
+              throw res.error || new Error(`compute pipeline prewarm failed for ${csHex}`);
+            }
+          } else if (pipelineCache && typeof pipelineCache.getOrCreateComputePipelineAsync === 'function') {
+            await pipelineCache.getOrCreateComputePipelineAsync(computeDesc, dedupeKey, { priority: 'low' });
+          } else if (device && typeof device.createComputePipelineAsync === 'function') {
+            await device.createComputePipelineAsync(computeDesc);
+          }
         }
       } else {
         const vsEntry = await resolveShaderFromPack(shaderPack, key0);
         if (!vsEntry) {
           throw new Error(`vertex shader ${formatShaderKeyHex(key0)} not found in pack`);
         }
-        const vsModule = await compileShaderEntry(
-          device,
-          pipelineCache,
-          vsEntry,
-          `prewarm-vs-${formatShaderKeyHex(key0)}`,
-        );
+        const vsHex = formatShaderKeyHex(key0);
+        const vsModule = await compileShaderEntry(device, pipelineCache, vsEntry, `prewarm-vs-${vsHex}`, opts, proc, key0);
         if (!vsModule) {
-          throw new Error(`failed to compile vertex shader ${formatShaderKeyHex(key0)}`);
+          throw new Error(`failed to compile vertex shader ${vsHex}`);
         }
         let fsModule = null;
         let fsEntry = null;
         if (key1 !== 0n) {
+          const fsHex = formatShaderKeyHex(key1);
           fsEntry = await resolveShaderFromPack(shaderPack, key1);
           if (!fsEntry) {
-            throw new Error(`fragment shader ${formatShaderKeyHex(key1)} not found in pack`);
+            throw new Error(`fragment shader ${fsHex} not found in pack`);
           }
-          fsModule = await compileShaderEntry(
-            device,
-            pipelineCache,
-            fsEntry,
-            `prewarm-fs-${formatShaderKeyHex(key1)}`,
-          );
+          fsModule = await compileShaderEntry(device, pipelineCache, fsEntry, `prewarm-fs-${fsHex}`, opts, proc, key1);
           if (!fsModule) {
-            throw new Error(`failed to compile fragment shader ${formatShaderKeyHex(key1)}`);
+            throw new Error(`failed to compile fragment shader ${fsHex}`);
           }
         }
         if (pipelineCache && typeof pipelineCache.prewarmGraphicsPipeline === 'function') {
@@ -1498,6 +1534,46 @@
             vsEntryPoint: vsEntry.entryPoint || 'main',
             fsEntryPoint: fsEntry ? fsEntry.entryPoint || 'main' : undefined,
           });
+        } else {
+          let renderDesc =
+            (task && task.descriptor && typeof task.descriptor === 'object' ? task.descriptor : null) ||
+            (vsEntry && vsEntry.descriptor && typeof vsEntry.descriptor === 'object' ? vsEntry.descriptor : null) ||
+            (typeof opts.buildGraphicsDescriptor === 'function'
+              ? opts.buildGraphicsDescriptor({ vsKey: key0, fsKey: key1, vsModule, fsModule, vsEntry, fsEntry, task })
+              : null);
+          if (!renderDesc && ((task && task.layout) || (vsEntry && vsEntry.layout))) {
+            renderDesc = {
+              label: `prewarm-gfx-${vsHex}-${formatShaderKeyHex(key1)}`,
+              layout: (task && task.layout) || vsEntry.layout,
+              vertex: { module: vsModule, entryPoint: vsEntry.entryPoint || 'main' },
+              ...(fsModule
+                ? {
+                    fragment: {
+                      module: fsModule,
+                      entryPoint: (fsEntry && fsEntry.entryPoint) || 'main',
+                      targets: (task && task.targets) || (fsEntry && fsEntry.targets) || [{ format: proc.format || 'bgra8unorm' }],
+                    },
+                  }
+                : {}),
+            };
+          }
+          if (renderDesc) {
+            const gfxKey = `prewarm:gfx:${vsHex}:${formatShaderKeyHex(key1)}`;
+            if (asyncPipelineCache && typeof asyncPipelineCache.getOrCreateRenderPipelineAsync === 'function') {
+              await asyncPipelineCache.getOrCreateRenderPipelineAsync(renderDesc, gfxKey, lowPriority);
+            } else if (asyncPipelineCache && typeof asyncPipelineCache.compileRenderPipeline === 'function') {
+              const res = await asyncPipelineCache.compileRenderPipeline(gfxKey, renderDesc, {
+                dedupeKey: gfxKey,
+                priority: 'prewarm',
+                priorityTier: 'background',
+              });
+              if (res && res.status === 'failed') {
+                throw res.error || new Error(`graphics pipeline prewarm failed for ${vsHex}`);
+              }
+            } else if (pipelineCache && typeof pipelineCache.getOrCreateRenderPipelineAsync === 'function') {
+              await pipelineCache.getOrCreateRenderPipelineAsync(renderDesc, gfxKey, { priority: 'low' });
+            }
+          }
         }
       }
 
@@ -1518,10 +1594,14 @@
     if (!processor || typeof processor !== 'object') {
       return true;
     }
-    if (processor._deviceLost === true) {
+    if (processor._deviceLost === true || processor._hasPendingUploadCommands) {
       return false;
     }
-    if (processor._hasPendingUploadCommands) {
+    if (processor._presentState && processor._presentState.activePass) {
+      return false;
+    }
+    const rsExt = processor._renderStateExt;
+    if (rsExt && ((rsExt.pendingAsyncRenderPipelines && rsExt.pendingAsyncRenderPipelines.size > 0) || (rsExt.pendingAsyncComputePipelines && rsExt.pendingAsyncComputePipelines.size > 0))) {
       return false;
     }
     if (
@@ -1537,43 +1617,35 @@
     if (Array.isArray(processor._passCommands) && processor._passCommands.length > 0) {
       return false;
     }
-    if (typeof processor._pendingShaderCompiles === 'number' && processor._pendingShaderCompiles > 0) {
-      return false;
-    }
-    if (typeof processor._inFlightPipelineCompiles === 'number' && processor._inFlightPipelineCompiles > 0) {
-      return false;
-    }
     if (
-      processor._compileQueue &&
-      typeof processor._compileQueue.length === 'number' &&
-      processor._compileQueue.length > 0
+      (typeof processor._pendingShaderCompiles === 'number' && processor._pendingShaderCompiles > 0) ||
+      (typeof processor._inFlightPipelineCompiles === 'number' && processor._inFlightPipelineCompiles > 0) ||
+      (processor._compileQueue && typeof processor._compileQueue.length === 'number' && processor._compileQueue.length > 0)
     ) {
       return false;
     }
     if (processor.pipelineCache && typeof processor.pipelineCache === 'object') {
       if (
-        typeof processor.pipelineCache.getInFlightCount === 'function' &&
-        processor.pipelineCache.getInFlightCount() > 0
-      ) {
-        return false;
-      }
-      if (
-        typeof processor.pipelineCache._inFlightCount === 'number' &&
-        processor.pipelineCache._inFlightCount > 0
+        (typeof processor.pipelineCache.getInFlightCount === 'function' && processor.pipelineCache.getInFlightCount() > 0) ||
+        (typeof processor.pipelineCache._inFlightCount === 'number' && processor.pipelineCache._inFlightCount > 0)
       ) {
         return false;
       }
     }
     if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache === 'object') {
-      if (
-        typeof processor.asyncPipelineCache.getInFlightCount === 'function' &&
-        processor.asyncPipelineCache.getInFlightCount() > 0
-      ) {
-        return false;
+      if (typeof processor.asyncPipelineCache.getStats === 'function') {
+        try {
+          const st = processor.asyncPipelineCache.getStats();
+          if (st && ((st.inFlight || 0) > 0 || (st.queued || 0) > 0)) {
+            return false;
+          }
+        } catch {
+          // Ignore custom mock getStats errors.
+        }
       }
       if (
-        typeof processor.asyncPipelineCache._inFlightCount === 'number' &&
-        processor.asyncPipelineCache._inFlightCount > 0
+        (typeof processor.asyncPipelineCache.getInFlightCount === 'function' && processor.asyncPipelineCache.getInFlightCount() > 0) ||
+        (typeof processor.asyncPipelineCache._inFlightCount === 'number' && processor.asyncPipelineCache._inFlightCount > 0)
       ) {
         return false;
       }
@@ -1666,6 +1738,23 @@
     let retryTimer = null;
     const activeTasks = new Set();
     const pendingByKey = new Map();
+    const completedKeysCap =
+      typeof opts.completedKeysCap === 'number' && Number.isSafeInteger(opts.completedKeysCap) && opts.completedKeysCap >= 1
+        ? opts.completedKeysCap
+        : 4096;
+    const completedKeys = new Set();
+    let lastShaderPackRef =
+      opts.shaderPack || (processor && (processor.shaderPack || processor.wgslPack)) || null;
+    function markCompletedKey(key) {
+      if (key === null) return;
+      if (completedKeys.has(key)) {
+        completedKeys.delete(key);
+      } else if (completedKeys.size >= completedKeysCap) {
+        const oldest = completedKeys.values().next().value;
+        if (oldest !== undefined) completedKeys.delete(oldest);
+      }
+      completedKeys.add(key);
+    }
     // O(1) circular ring queue (avoids O(N) Array.shift() on prewarm bursts).
     let qBuf = new Array(16);
     let qMask = 15;
@@ -1884,6 +1973,8 @@
             completed += 1;
             if (!result.ok) {
               failed += 1;
+            } else {
+              markCompletedKey(item.dedupKey);
             }
             if (isTimeout) {
               timedOut += 1;
@@ -1938,7 +2029,22 @@
           error: 'prewarm bridge detached',
         });
       }
+      const currentPackRef =
+        opts.shaderPack || (processor && (processor.shaderPack || processor.wgslPack)) || null;
+      if (currentPackRef !== lastShaderPackRef) {
+        completedKeys.clear();
+        lastShaderPackRef = currentPackRef;
+      }
       const dedupKey = buildTaskDedupKey(task);
+      if (dedupKey !== null && completedKeys.has(dedupKey)) {
+        completedKeys.delete(dedupKey);
+        completedKeys.add(dedupKey);
+        deduped += 1;
+        completed += 1;
+        const hit = { id: Number(task && task.id) >>> 0, ok: true, buildNs: 0 };
+        sendReplySafe({ task, replyFn, msgEpoch }, hit);
+        return Promise.resolve(hit);
+      }
       const existing = dedupKey !== null ? pendingByKey.get(dedupKey) : undefined;
       if (existing) {
         if (qSize + coalescedWaiters >= maxQueueSize) {
@@ -2016,12 +2122,33 @@
       return { maxInFlight };
     }
 
+    function resetState(reason, markDetached) {
+      if (markDetached) detached = true;
+      epoch += 1;
+      completedKeys.clear();
+      closeYieldWindow();
+      clearRetryTimer();
+      cancelPendingWork(reason);
+      if (qBuf.length > 16) {
+        qBuf = new Array(16);
+        qMask = 15;
+        qHead = 0;
+        qTail = 0;
+        qSize = 0;
+      }
+    }
+
     return {
       handleMessage,
       executeTask,
       pump: drain,
       setMaxInFlight,
       applyPerfProfile,
+      onPackReload() {
+        completedKeys.clear();
+        lastShaderPackRef =
+          opts.shaderPack || (processor && (processor.shaderPack || processor.wgslPack)) || null;
+      },
       getStats() {
         const liveYieldMs =
           yieldStartedAtMs !== null ? yieldMs + Math.max(0, nowMs() - yieldStartedAtMs) : yieldMs;
@@ -2040,58 +2167,16 @@
         };
       },
       reset(reason = 'prewarm bridge reset') {
-        epoch += 1;
-        closeYieldWindow();
-        clearRetryTimer();
-        cancelPendingWork(typeof reason === 'string' && reason.length > 0 ? reason : 'prewarm bridge reset');
-        if (qBuf.length > 16) {
-          qBuf = new Array(16);
-          qMask = 15;
-          qHead = 0;
-          qTail = 0;
-          qSize = 0;
-        }
+        resetState(typeof reason === 'string' && reason.length > 0 ? reason : 'prewarm bridge reset', false);
       },
       onDeviceLost() {
-        epoch += 1;
-        closeYieldWindow();
-        clearRetryTimer();
-        cancelPendingWork('prewarm device lost');
-        if (qBuf.length > 16) {
-          qBuf = new Array(16);
-          qMask = 15;
-          qHead = 0;
-          qTail = 0;
-          qSize = 0;
-        }
+        resetState('prewarm device lost', false);
       },
       detach() {
-        detached = true;
-        epoch += 1;
-        closeYieldWindow();
-        clearRetryTimer();
-        cancelPendingWork('prewarm bridge detached');
-        if (qBuf.length > 16) {
-          qBuf = new Array(16);
-          qMask = 15;
-          qHead = 0;
-          qTail = 0;
-          qSize = 0;
-        }
+        resetState('prewarm bridge detached', true);
       },
       destroy() {
-        detached = true;
-        epoch += 1;
-        closeYieldWindow();
-        clearRetryTimer();
-        cancelPendingWork('prewarm bridge destroyed');
-        if (qBuf.length > 16) {
-          qBuf = new Array(16);
-          qMask = 15;
-          qHead = 0;
-          qTail = 0;
-          qSize = 0;
-        }
+        resetState('prewarm bridge destroyed', true);
       },
     };
   }

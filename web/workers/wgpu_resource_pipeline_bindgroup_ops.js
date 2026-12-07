@@ -85,7 +85,17 @@
       return null;
     };
 
-    TargetProto.buildReflectedPipelineLayout = function buildReflectedPipelineLayout(processor, reflections, label) {
+    const _emptyReflectedList = Object.freeze([]);
+    const _reflectedLayoutDetailsScratch = {
+      bindGroupLayouts: null,
+      groupDescriptors: null,
+    };
+    const _reflectedLayoutOptionsScratch = {
+      cachePipelineLayout: true,
+      outDetails: _reflectedLayoutDetailsScratch,
+    };
+
+    TargetProto.buildReflectedPipelineLayout = function buildReflectedPipelineLayout(processor, reflections) {
       if (
         !processor.reflectionRegistry ||
         !Array.isArray(reflections) ||
@@ -105,52 +115,31 @@
         return null;
       }
 
-      const capturedBgls = [];
-      const capturedGroupDescs = [];
-      let overLimitBgl = false;
-      const collectorCache = {
-        createBindGroupLayoutFromReflection: (desc) => {
-          let bgl;
-          if (cache && typeof cache.createBindGroupLayoutFromReflection === 'function') {
-            bgl = cache.createBindGroupLayoutFromReflection(desc);
-          } else if (cache && typeof cache.getOrCreateBindGroupLayout === 'function') {
-            bgl = cache.getOrCreateBindGroupLayout(desc);
-          } else {
-            const guards =
-              (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) || null;
-            if (guards && typeof guards.checkPerStageBindingLimits === 'function') {
-              const check = guards.checkPerStageBindingLimits(desc, processor.device);
-              if (!check.ok) {
-                overLimitBgl = true;
-                return null;
-              }
-            }
-            bgl = processor.device.createBindGroupLayout(desc);
-          }
-          if (!bgl) {
-            overLimitBgl = true;
-            return null;
-          }
-          capturedBgls.push(bgl);
-          capturedGroupDescs.push(desc);
-          return bgl;
-        },
-      };
-
-      const layoutOptions = label ? { label } : {};
-      const pipelineLayout = processor.reflectionRegistry.buildPipelineLayout(
-        processor.device,
-        collectorCache,
-        reflections,
-        layoutOptions
-      );
-      if (!pipelineLayout || overLimitBgl) {
+      let pipelineLayout = null;
+      let bindGroupLayouts = null;
+      let groupDescriptors = null;
+      try {
+        _reflectedLayoutDetailsScratch.bindGroupLayouts = null;
+        _reflectedLayoutDetailsScratch.groupDescriptors = null;
+        pipelineLayout = processor.reflectionRegistry.buildPipelineLayout(
+          processor.device,
+          cache || null,
+          reflections,
+          _reflectedLayoutOptionsScratch
+        );
+        bindGroupLayouts = _reflectedLayoutDetailsScratch.bindGroupLayouts;
+        groupDescriptors = _reflectedLayoutDetailsScratch.groupDescriptors;
+      } finally {
+        _reflectedLayoutDetailsScratch.bindGroupLayouts = null;
+        _reflectedLayoutDetailsScratch.groupDescriptors = null;
+      }
+      if (!pipelineLayout) {
         return null;
       }
       return {
         pipelineLayout,
-        bindGroupLayouts: capturedBgls,
-        groupDescriptors: capturedGroupDescs,
+        bindGroupLayouts: Array.isArray(bindGroupLayouts) ? bindGroupLayouts : _emptyReflectedList,
+        groupDescriptors: Array.isArray(groupDescriptors) ? groupDescriptors : _emptyReflectedList,
       };
     };
 
@@ -622,7 +611,7 @@
       if (vsRefl) matchedRefls.push(vsRefl);
       if (fsRefl) matchedRefls.push(fsRefl);
 
-      const reflected = processor._buildReflectedPipelineLayout(matchedRefls, `render-pipeline-${id}`);
+      const reflected = processor._buildReflectedPipelineLayout(matchedRefls);
       if (reflected) {
         processor._pipelineBindGroupLayouts.set(id, reflected.bindGroupLayouts);
         processor._pipelineReflectionGroups.set(id, reflected.groupDescriptors || []);
@@ -866,7 +855,7 @@
 
       const csRefl = processor._resolveShaderReflection(csShaderId, csEntry, 'compute');
       const reflected = csRefl
-        ? processor._buildReflectedPipelineLayout([csRefl], `compute-pipeline-${id}`)
+        ? processor._buildReflectedPipelineLayout([csRefl])
         : null;
       if (reflected) {
         processor._computePipelineBindGroupLayouts.set(id, reflected.bindGroupLayouts);

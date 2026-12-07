@@ -129,6 +129,29 @@ const {
   loadFromUrlImpl,
 } = rangeFetcher;
 
+function injectSubgroupUniformityDiagnostic(code) {
+  if (typeof code !== 'string') return code;
+  const hdr = code.length > 2048 ? code.slice(0, 2048) : code;
+  const sgPos = hdr.indexOf('enable subgroups;');
+  if (sgPos >= 0 && hdr.indexOf('subgroup_uniformity') < 0) {
+    const sgIdx = sgPos + 'enable subgroups;'.length;
+    return code.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + code.slice(sgIdx);
+  }
+  return code;
+}
+
+function hasExplicitPrefetchGap(opts) {
+  if (!opts || typeof opts !== 'object') return false;
+  if (typeof opts.hasExplicitPrefetchGap === 'boolean') return opts.hasExplicitPrefetchGap;
+  return opts.maxCoalesceGapBytes != null || opts.maxGapBytes != null || opts.prefetchMaxGapBytes != null;
+}
+
+function hasExplicitPrefetchSpan(opts) {
+  if (!opts || typeof opts !== 'object') return false;
+  if (typeof opts.hasExplicitPrefetchSpan === 'boolean') return opts.hasExplicitPrefetchSpan;
+  return opts.maxCoalesceSpanBytes != null || opts.maxSpanBytes != null || opts.prefetchMaxSpanBytes != null;
+}
+
 /**
  * Parsed view over a single `.wgsl.pack` archive with optional live dynamic WGSL overlays.
  */
@@ -165,6 +188,8 @@ export class WgslPack {
     prefetchMaxGapBytes = undefined,
     maxCoalesceSpanBytes = undefined,
     prefetchMaxSpanBytes = undefined,
+    hasExplicitPrefetchGap: explicitPrefetchGap = undefined,
+    hasExplicitPrefetchSpan: explicitPrefetchSpan = undefined,
     initialRangeFetches = 0,
     initialRangeBytesFetched = 0,
     initialRangeFetchRetries = 0,
@@ -244,6 +269,18 @@ export class WgslPack {
       mode === 'ranged'
         ? resolvePrefetchMaxSpanBytes({ maxCoalesceSpanBytes, prefetchMaxSpanBytes })
         : null;
+    this._hasExplicitPrefetchGap =
+      mode === 'ranged'
+        ? typeof explicitPrefetchGap === 'boolean'
+          ? explicitPrefetchGap
+          : maxCoalesceGapBytes != null || prefetchMaxGapBytes != null
+        : false;
+    this._hasExplicitPrefetchSpan =
+      mode === 'ranged'
+        ? typeof explicitPrefetchSpan === 'boolean'
+          ? explicitPrefetchSpan
+          : maxCoalesceSpanBytes != null || prefetchMaxSpanBytes != null
+        : false;
     this._pinnedHashes = new Set();
     this._pinnedWgslCache = pinnedWgslCache || new Map();
     this._pinnedWgslBytes = 0;
@@ -557,8 +594,8 @@ export class WgslPack {
     return reloadStaleIndexOnPack(this, fetcher, observedGeneration);
   }
 
-  getWgslAsync(hash) {
-    return getWgslAsyncOnPack(this, hash);
+  getWgslAsync(hash, opts) {
+    return getWgslAsyncOnPack(this, hash, opts);
   }
 
   promotePendingFetch(hash) {
@@ -804,6 +841,8 @@ export function parseWgslPackIndex(indexBuffer, options = {}) {
     sleepFn,
     prefetchMaxGapBytes,
     prefetchMaxSpanBytes,
+    hasExplicitPrefetchGap: hasExplicitPrefetchGap(options),
+    hasExplicitPrefetchSpan: hasExplicitPrefetchSpan(options),
     initialRangeBytes,
     maxFullFallbackBytes,
     maxRangeChunkBytes,
@@ -888,6 +927,8 @@ export class WgslPackCache {
     this._sleepFn = validateSleepFn(options.sleepFn);
     this._prefetchMaxGapBytes = resolvePrefetchMaxGapBytes(options);
     this._prefetchMaxSpanBytes = resolvePrefetchMaxSpanBytes(options);
+    this._hasExplicitPrefetchGap = hasExplicitPrefetchGap(options);
+    this._hasExplicitPrefetchSpan = hasExplicitPrefetchSpan(options);
     this._releaseSourceAfterCompile = validateReleaseSourceAfterCompile(
       options.releaseSourceAfterCompile,
       'auto'
@@ -1157,6 +1198,8 @@ export class WgslPackCache {
       sleepFn: options.sleepFn ?? this._sleepFn,
       prefetchMaxGapBytes: resolvePrefetchMaxGapBytes(options, this._prefetchMaxGapBytes),
       prefetchMaxSpanBytes: resolvePrefetchMaxSpanBytes(options, this._prefetchMaxSpanBytes),
+      hasExplicitPrefetchGap: hasExplicitPrefetchGap(options) || this._hasExplicitPrefetchGap,
+      hasExplicitPrefetchSpan: hasExplicitPrefetchSpan(options) || this._hasExplicitPrefetchSpan,
       lazyDecode: options.lazyDecode !== undefined ? options.lazyDecode : this._lazyDecode,
     });
     const name = options.packName ?? url;
@@ -1268,6 +1311,8 @@ export class WgslPackCache {
         sleepFn: options.sleepFn ?? this._sleepFn,
         prefetchMaxGapBytes: resolvePrefetchMaxGapBytes(options, this._prefetchMaxGapBytes),
         prefetchMaxSpanBytes: resolvePrefetchMaxSpanBytes(options, this._prefetchMaxSpanBytes),
+        hasExplicitPrefetchGap: hasExplicitPrefetchGap(options) || this._hasExplicitPrefetchGap,
+        hasExplicitPrefetchSpan: hasExplicitPrefetchSpan(options) || this._hasExplicitPrefetchSpan,
       });
       return this._registerPack(pack, name);
     }
@@ -1732,8 +1777,14 @@ export class WgslPackCache {
    * @param {number | string} [stage]
    * @returns {Promise<string | null>}
    */
-  async getWgslAsync(hash, stage) {
+  async getWgslAsync(hash, stageOrOpts, maybeOpts) {
     const key = this._resolveHashKey(hash);
+    let stage = stageOrOpts;
+    let opts = maybeOpts;
+    if (stageOrOpts !== undefined && stageOrOpts !== null && typeof stageOrOpts === 'object') {
+      opts = stageOrOpts;
+      stage = undefined;
+    }
     const expectedStage =
       stage !== undefined && stage !== null ? resolveStageCode(stage) : null;
 
@@ -1756,18 +1807,19 @@ export class WgslPackCache {
     if (expectedStage !== null && record.entry.stageCode !== expectedStage) {
       return null;
     }
-    return record.pack.getWgslAsync(key);
+    return record.pack.getWgslAsync(key, opts);
   }
 
   /**
-   * Alias for `getWgslAsync(hash, stage)`.
+   * Alias for `getWgslAsync(hash, stageOrOpts, maybeOpts)`.
    *
    * @param {bigint | string | number} hash
-   * @param {number | string} [stage]
+   * @param {number | string | { priority?: boolean, ahead?: boolean }} [stageOrOpts]
+   * @param {{ priority?: boolean, ahead?: boolean }} [maybeOpts]
    * @returns {Promise<string | null>}
    */
-  getShaderSourceAsync(hash, stage) {
-    return this.getWgslAsync(hash, stage);
+  getShaderSourceAsync(hash, stageOrOpts, maybeOpts) {
+    return this.getWgslAsync(hash, stageOrOpts, maybeOpts);
   }
 
   promotePendingFetch(hash) {
@@ -2192,11 +2244,7 @@ export class WgslPackCache {
 
     let shaderModule;
     try {
-      let preparedCode = applyRtBvhPrelude(entry.wgsl);
-      if (typeof preparedCode === 'string' && preparedCode.indexOf('enable subgroups;') >= 0 && preparedCode.indexOf('subgroup_uniformity') < 0) {
-        const sgIdx = preparedCode.indexOf('enable subgroups;') + 'enable subgroups;'.length;
-        preparedCode = preparedCode.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + preparedCode.slice(sgIdx);
-      }
+      const preparedCode = injectSubgroupUniformityDiagnostic(applyRtBvhPrelude(entry.wgsl));
       shaderModule = device.createShaderModule({
         label,
         code: preparedCode,
@@ -2311,11 +2359,7 @@ export class WgslPackCache {
 
     let shaderModule;
     try {
-      let preparedCode = applyRtBvhPrelude(code);
-      if (typeof preparedCode === 'string' && preparedCode.indexOf('enable subgroups;') >= 0 && preparedCode.indexOf('subgroup_uniformity') < 0) {
-        const sgIdx = preparedCode.indexOf('enable subgroups;') + 'enable subgroups;'.length;
-        preparedCode = preparedCode.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + preparedCode.slice(sgIdx);
-      }
+      const preparedCode = injectSubgroupUniformityDiagnostic(applyRtBvhPrelude(code));
       shaderModule = device.createShaderModule({
         label,
         code: preparedCode,

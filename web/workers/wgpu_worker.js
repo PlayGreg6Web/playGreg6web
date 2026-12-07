@@ -2065,7 +2065,11 @@ class WgpuCommandProcessor {
     if (this._destroyed || this._deviceLost || this._deviceRecovering) {
       return false;
     }
-    if (this._hasPendingUploadCommands) {
+    if (this._hasPendingUploadCommands || (this._presentState && this._presentState.activePass)) {
+      return false;
+    }
+    const rsExt = this._renderStateExt;
+    if (rsExt && ((rsExt.pendingAsyncRenderPipelines && rsExt.pendingAsyncRenderPipelines.size > 0) || (rsExt.pendingAsyncComputePipelines && rsExt.pendingAsyncComputePipelines.size > 0))) {
       return false;
     }
     if (Array.isArray(this._passCommands) && this._passCommands.length > 0) {

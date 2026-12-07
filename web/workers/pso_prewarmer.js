@@ -1705,6 +1705,12 @@
             ? opts.maxQueuedCompiles
             : Math.max(DEFAULT_MAX_MANIFEST_ENTRIES, this._maxEntries);
       this._maxQueueSize = validatePositiveInt(rawMaxQueue, 'maxQueueSize');
+      this._hasExplicitMaxQueueSize =
+        opts.maxQueueSize !== undefined || opts.maxQueuedCompiles !== undefined;
+      this._rejectOnQueueFull =
+        typeof opts.rejectOnQueueFull === 'boolean'
+          ? opts.rejectOnQueueFull
+          : this._hasExplicitMaxQueueSize;
 
       // key -> { recipe, useCount, lastSeq }
       this._manifest = new Map();
@@ -2516,6 +2522,12 @@
           : opts.maxQueuedCompiles !== undefined
             ? validatePositiveInt(opts.maxQueuedCompiles, 'maxQueuedCompiles')
             : this._maxQueueSize;
+      const callExplicitQueue =
+        opts.maxQueueSize !== undefined || opts.maxQueuedCompiles !== undefined;
+      const rejectOnQueueFull =
+        typeof opts.rejectOnQueueFull === 'boolean'
+          ? opts.rejectOnQueueFull
+          : callExplicitQueue || this._rejectOnQueueFull;
 
       const runEpoch = this._epoch;
       if (this._destroyed) {
@@ -2583,39 +2595,55 @@
           return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
         }
 
-        const slotStatus = await this._acquireSlot(runEpoch, maxConcurrency, maxQueueSize);
-        if (slotStatus === 'queue_full') {
-          if (this._pendingByKey.get(inflightKey) === pendingEntry) {
-            this._pendingByKey.delete(inflightKey);
+        while (true) {
+          if (isIdleFn) {
+            const idleOk = await this._waitForIdle(runEpoch, isIdleFn, yieldRetryMs);
+            if (!idleOk || this._destroyed || this._epoch !== runEpoch) {
+              if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+                this._pendingByKey.delete(inflightKey);
+              }
+              this._stats.prewarmCancelled += 1;
+              return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
+            }
           }
-          this._stats.prewarmFailed += 1;
-          return {
-            key: recipe.key,
-            kind: recipe.kind,
-            status: 'failed',
-            error: 'prewarm_queue_full',
-          };
-        }
-        if (slotStatus !== 'acquired' || this._destroyed || this._epoch !== runEpoch) {
-          if (this._pendingByKey.get(inflightKey) === pendingEntry) {
-            this._pendingByKey.delete(inflightKey);
+
+          const slotStatus = await this._acquireSlot(runEpoch, maxConcurrency, maxQueueSize);
+          if (slotStatus === 'queue_full') {
+            if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+              this._pendingByKey.delete(inflightKey);
+            }
+            this._stats.prewarmFailed += 1;
+            return { key: recipe.key, kind: recipe.kind, status: 'failed', error: 'prewarm_queue_full' };
           }
-          this._stats.prewarmCancelled += 1;
-          return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
+          if (slotStatus !== 'acquired' || this._destroyed || this._epoch !== runEpoch) {
+            if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+              this._pendingByKey.delete(inflightKey);
+            }
+            this._stats.prewarmCancelled += 1;
+            return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
+          }
+
+          // Re-check isIdle() once after acquiring the slot; if preempted by an urgent draw,
+          // release the slot and wait for idle again so prewarm never holds slots while busy.
+          if (isIdleFn) {
+            let idleAfterAcquire = true;
+            try {
+              idleAfterAcquire = Boolean(isIdleFn());
+            } catch (_err) {
+              idleAfterAcquire = false;
+            }
+            if (!idleAfterAcquire) {
+              this._releaseSlot(runEpoch);
+              continue;
+            }
+          }
+          break;
         }
 
         const inFlightEntry = { epoch: runEpoch, key: recipe.key, kind: recipe.kind };
         this._inFlight.set(inflightKey, inFlightEntry);
 
         try {
-          if (isIdleFn) {
-            const idleOk = await this._waitForIdle(runEpoch, isIdleFn, yieldRetryMs);
-            if (!idleOk || this._destroyed || this._epoch !== runEpoch) {
-              this._stats.prewarmCancelled += 1;
-              return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
-            }
-          }
-
           if (isCachedFn(recipe.key, recipe.kind, recipe)) {
             this._stats.prewarmSkippedCached += 1;
             return { key: recipe.key, kind: recipe.kind, status: 'cached' };
@@ -2821,86 +2849,70 @@
 
       const tasks = [];
       const preSanitized = parsed.preSanitized === true;
-      for (let i = 0; i < rawItems.length; i += 1) {
-        const sanitized = preSanitized ? rawItems[i] : sanitizePsoRecipe(rawItems[i]);
+
+      const recordOutcome = (idx, outcome) => {
+        results[idx] = outcome;
+        if (outcome.status === 'compiled') succeeded += 1;
+        else if (outcome.status === 'cached') skippedCached += 1;
+        else if (outcome.status === 'cancelled') cancelledCount += 1;
+        else if (outcome.status === 'failed') failed += 1;
+      };
+
+      const coalescePending = (idx, sanitized, existingPending) => {
+        deduped += 1;
+        this._stats.prewarmDeduped += 1;
+        tasks.push(
+          existingPending.promise.then((outcome) => {
+            if (this._epoch !== runEpoch || outcome.status === 'cancelled') {
+              cancelledCount += 1;
+              results[idx] = { key: sanitized.key, kind: sanitized.kind, status: 'cancelled' };
+            } else if (outcome.status === 'failed') {
+              failed += 1;
+              results[idx] = { key: sanitized.key, kind: sanitized.kind, status: 'failed', error: outcome.error };
+            } else {
+              results[idx] = {
+                key: sanitized.key,
+                kind: sanitized.kind,
+                status: 'deduped',
+                ...(outcome.pipeline !== undefined ? { pipeline: outcome.pipeline } : {}),
+              };
+            }
+          })
+        );
+      };
+
+      const prepareItem = (idx) => {
+        const sanitized = preSanitized ? rawItems[idx] : sanitizePsoRecipe(rawItems[idx]);
         if (!sanitized) {
           failed += 1;
           this._stats.prewarmFailed += 1;
-          results[i] = {
-            key: null,
-            kind: null,
-            status: 'failed',
-            error: 'invalid_recipe',
-          };
-          continue;
+          results[idx] = { key: null, kind: null, status: 'failed', error: 'invalid_recipe' };
+          return null;
         }
-
         if (this._epoch !== runEpoch) {
           cancelledCount += 1;
           this._stats.prewarmCancelled += 1;
-          results[i] = { key: sanitized.key, kind: sanitized.kind, status: 'cancelled' };
-          continue;
+          results[idx] = { key: sanitized.key, kind: sanitized.kind, status: 'cancelled' };
+          return null;
         }
-
         attempted += 1;
         this._stats.prewarmAttempted += 1;
-
         if (isCachedFn(sanitized.key, sanitized.kind, sanitized)) {
           skippedCached += 1;
           this._stats.prewarmSkippedCached += 1;
-          results[i] = { key: sanitized.key, kind: sanitized.kind, status: 'cached' };
-          continue;
+          results[idx] = { key: sanitized.key, kind: sanitized.kind, status: 'cached' };
+          return null;
         }
-
         const inflightKey = sanitized.kind === 'compute' ? `c:${sanitized.key}` : `r:${sanitized.key}`;
         const existingPending = this._pendingByKey.get(inflightKey);
         if (existingPending && existingPending.epoch === runEpoch) {
-          deduped += 1;
-          this._stats.prewarmDeduped += 1;
-          const idx = i;
-          tasks.push(
-            existingPending.promise.then((outcome) => {
-              if (this._epoch !== runEpoch || outcome.status === 'cancelled') {
-                cancelledCount += 1;
-                results[idx] = {
-                  key: sanitized.key,
-                  kind: sanitized.kind,
-                  status: 'cancelled',
-                };
-              } else if (outcome.status === 'failed') {
-                failed += 1;
-                results[idx] = {
-                  key: sanitized.key,
-                  kind: sanitized.kind,
-                  status: 'failed',
-                  error: outcome.error,
-                };
-              } else {
-                results[idx] = {
-                  key: sanitized.key,
-                  kind: sanitized.kind,
-                  status: 'deduped',
-                  ...(outcome.pipeline !== undefined ? { pipeline: outcome.pipeline } : {}),
-                };
-              }
-            })
-          );
-          continue;
+          coalescePending(idx, sanitized, existingPending);
+          return null;
         }
+        return { sanitized, inflightKey };
+      };
 
-        if (this._activeCompiles >= maxConcurrency && this._queuedWaitersCount >= maxQueueSize) {
-          failed += 1;
-          this._stats.prewarmFailed += 1;
-          results[i] = {
-            key: sanitized.key,
-            kind: sanitized.kind,
-            status: 'failed',
-            error: 'prewarm_queue_full',
-          };
-          continue;
-        }
-
-        const idx = i;
+      const launchItem = (sanitized, inflightKey) => {
         const pendingEntry = { epoch: runEpoch, promise: null };
         const workPromise = runSingleRecipe(sanitized, inflightKey, pendingEntry).finally(() => {
           if (this._pendingByKey.get(inflightKey) === pendingEntry) {
@@ -2909,21 +2921,48 @@
         });
         pendingEntry.promise = workPromise;
         this._pendingByKey.set(inflightKey, pendingEntry);
+        return workPromise;
+      };
 
-        tasks.push(
-          workPromise.then((outcome) => {
-            results[idx] = outcome;
-            if (outcome.status === 'compiled') {
-              succeeded += 1;
-            } else if (outcome.status === 'cached') {
-              skippedCached += 1;
-            } else if (outcome.status === 'cancelled') {
-              cancelledCount += 1;
-            } else if (outcome.status === 'failed') {
-              failed += 1;
+      if (rejectOnQueueFull) {
+        for (let i = 0; i < rawItems.length; i += 1) {
+          const prepared = prepareItem(i);
+          if (!prepared) continue;
+          if (this._activeCompiles >= maxConcurrency && this._queuedWaitersCount >= maxQueueSize) {
+            failed += 1;
+            this._stats.prewarmFailed += 1;
+            results[i] = {
+              key: prepared.sanitized.key,
+              kind: prepared.sanitized.kind,
+              status: 'failed',
+              error: 'prewarm_queue_full',
+            };
+            continue;
+          }
+          const idx = i;
+          tasks.push(launchItem(prepared.sanitized, prepared.inflightKey).then((outcome) => recordOutcome(idx, outcome)));
+        }
+      } else {
+        // Bounded worker-pool cursor: spawn at most maxConcurrency workers pulling rawItems[nextIndex++]
+        // lazily so bursts > maxQueueSize never create a Promise storm or drop with 'prewarm_queue_full'.
+        let nextIndex = 0;
+        const workerCount = Math.min(maxConcurrency, rawItems.length);
+        const workers = new Array(workerCount);
+        for (let w = 0; w < workerCount; w += 1) {
+          workers[w] = (async () => {
+            while (nextIndex < rawItems.length) {
+              const idx = nextIndex;
+              nextIndex += 1;
+              const prepared = prepareItem(idx);
+              if (!prepared) continue;
+              const outcome = await launchItem(prepared.sanitized, prepared.inflightKey);
+              recordOutcome(idx, outcome);
             }
-          })
-        );
+          })();
+        }
+        if (workers.length > 0) {
+          await Promise.all(workers);
+        }
       }
 
       if (tasks.length > 0) {

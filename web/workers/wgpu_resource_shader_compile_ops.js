@@ -131,9 +131,13 @@
       const cachedBuiltin =
         builtinCacheKey !== null ? processor._cachedBuiltinShaderModules.get(builtinCacheKey) || null : null;
 
-      if (typeof code === 'string' && code.indexOf('enable subgroups;') >= 0 && code.indexOf('subgroup_uniformity') < 0) {
-        const sgIdx = code.indexOf('enable subgroups;') + 'enable subgroups;'.length;
-        code = code.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + code.slice(sgIdx);
+      if (typeof code === 'string') {
+        const hdr = code.length > 2048 ? code.slice(0, 2048) : code;
+        const sgPos = hdr.indexOf('enable subgroups;');
+        if (sgPos >= 0 && hdr.indexOf('subgroup_uniformity') < 0) {
+          const sgIdx = sgPos + 'enable subgroups;'.length;
+          code = code.slice(0, sgIdx) + '\ndiagnostic(off, subgroup_uniformity);' + code.slice(sgIdx);
+        }
       }
       if (cachedBuiltin && cachedBuiltin.module) {
         module = cachedBuiltin.module;
@@ -488,6 +492,39 @@
       const uniqueShaderIds = [];
       let anyPending = false;
       let deferredOnly = false;
+      if (shaderIds.length >= 2) {
+        let firstLazy = null;
+        let secondLazy = null;
+        for (let i = 0; i < shaderIds.length; i += 1) {
+          const sid = shaderIds[i];
+          if (!sid) continue;
+          const entry = processor.shaderModules.get(sid);
+          const lazy = entry && entry.lazyRanged;
+          if (!lazy || !lazy.packCache || lazy.lookupKey === undefined) continue;
+          if (processor._shaderModuleGenerations && processor._shaderModuleGenerations.get(sid) !== lazy.shaderGen) continue;
+          if (firstLazy === null) {
+            firstLazy = lazy;
+          } else if (lazy.packCache === firstLazy.packCache && lazy.lookupKey !== firstLazy.lookupKey) {
+            secondLazy = lazy;
+            break;
+          }
+        }
+        if (
+          firstLazy !== null &&
+          secondLazy !== null &&
+          typeof firstLazy.packCache.prefetchHashes === 'function'
+        ) {
+          const entriesMap = firstLazy.packCache._shaderEntries;
+          const recA = entriesMap && typeof entriesMap.get === 'function' ? entriesMap.get(firstLazy.lookupKey) : null;
+          const recB = entriesMap && typeof entriesMap.get === 'function' ? entriesMap.get(secondLazy.lookupKey) : null;
+          if (!recA || !recB || recA.pack === recB.pack) {
+            const pf = firstLazy.packCache.prefetchHashes([firstLazy.lookupKey, secondLazy.lookupKey]);
+            if (pf && typeof pf.catch === 'function') {
+              pf.catch(() => {});
+            }
+          }
+        }
+      }
       for (let i = 0; i < shaderIds.length; i += 1) {
         const sid = shaderIds[i];
         if (!sid) {

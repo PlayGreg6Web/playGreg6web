@@ -3422,7 +3422,7 @@
         try {
           let chunk;
           try {
-            chunk = await fetchRangeSpanCompleteOnPack(pack, fetcher, batch.start, batch.rangeEnd);
+            chunk = await fetchRangeSpanCompleteOnPack(pack, fetcher, batch.start, batch.rangeEnd, demandCoalescerMod && demandCoalescerMod.buildPrefetchBatchFetchOpts ? demandCoalescerMod.buildPrefetchBatchFetchOpts(batch) : null);
           } catch (err) {
             if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
               throw pack._resetReason || createAbortError(null);
@@ -3807,6 +3807,8 @@
       sleepFn: validateSleepFn(o.sleepFn),
       prefetchMaxGapBytes: resolvePrefetchMaxGapBytes(o),
       prefetchMaxSpanBytes: resolvePrefetchMaxSpanBytes(o),
+      hasExplicitPrefetchGap: typeof o.hasExplicitPrefetchGap === 'boolean' ? o.hasExplicitPrefetchGap : (o.maxCoalesceGapBytes != null || o.maxGapBytes != null || o.prefetchMaxGapBytes != null),
+      hasExplicitPrefetchSpan: typeof o.hasExplicitPrefetchSpan === 'boolean' ? o.hasExplicitPrefetchSpan : (o.maxCoalesceSpanBytes != null || o.maxSpanBytes != null || o.prefetchMaxSpanBytes != null),
       initialRangeBytes: validateInitialRangeBytes(o.initialRangeBytes),
       maxFullFallbackBytes: validateMaxFullFallbackBytes(o.maxFullFallbackBytes),
       maxRangeChunkBytes: validateMaxRangeChunkBytes(o.maxRangeChunkBytes),
