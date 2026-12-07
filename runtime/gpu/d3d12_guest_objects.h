@@ -94,6 +94,7 @@
 #include "gpu/ring_packet_stats.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/texture_dirty_slots.h"
+#include "gpu/texture_slot_hashes.h"
 #include "gpu/texture_sync_scratch.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
@@ -623,6 +624,7 @@ struct TrackedTexture {
     bool window_indexed = false;
     bool window_checked = false;
     texture_dirty_slots::DirtySlotMask dirty_slots;
+    texture_slot_hashes::SlotHashTable slot_hashes;
     // G75 (#663): consecutive full-surface (>= 75% bands changed) dirty frames in a translated
     // window. Once >= 3, sync_bound_texture_memory skips per-band content_hash() while dirty marks
     // keep arriving, and resets to 0 on any clean/unmarked or partial-update frame.
@@ -1134,6 +1136,9 @@ public:
     bool tracked_texture_info(uint32_t resource_id, TrackedTexture* out) const;
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
+    // Monotonic texture content/residency generation for CommandListBridge::tex_sync_dedup_ (#2419).
+    uint64_t texture_sync_generation() const noexcept;
+    uint64_t texture_sync_generation_for(uint32_t resource_id) const;
     // Brackets one ExecuteCommandLists on the calling thread: inside it each tracked texture is
     // synced at most once (TrackedTexture::synced_submission). end_submission follows the submit
     // of its packets (TrackedTexture::inflight_writers).
@@ -1660,6 +1665,9 @@ private:
     std::vector<uint8_t> flush_unmapped_bytes_;  // StorageHashJob: bytes read from a range not mapped in one piece
     mutable std::mutex tracked_textures_mutex_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
+    std::atomic<uint64_t> texture_sync_gen_{1};
+    mutable std::atomic<uint64_t> texture_sync_miss_nonce_{1};
+    void bump_texture_sync_generation() noexcept { texture_sync_gen_.fetch_add(1, std::memory_order_release); }
     texture_sync_scratch::Pool texture_sync_scratch_pool_;
     os::guest_window::SlotIndex texture_slot_index_;    // G68: window slot -> resource_id (under tracked_textures_mutex_)
     // #663: the native watched host range of each texture (TrackedTexture::view_host / view_size), under

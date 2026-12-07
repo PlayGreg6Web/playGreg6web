@@ -976,6 +976,7 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
         slot.host_floor = prev.host_floor;
         slot.host_saved_bytes = prev.host_saved_bytes;
     }
+    bump_texture_sync_generation();
 }
 
 void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget_bytes) {
@@ -991,6 +992,7 @@ void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget
         }
         copy_destinations_.erase(resource_id);
         readback_owned_.erase(resource_id);
+        bump_texture_sync_generation();
     }
     if (saved_bytes != 0) {
         texture_budget().note_shrunk_released(saved_bytes);
@@ -1009,6 +1011,7 @@ void Device::note_texture_readback_pending(uint32_t resource_id) {
     }
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     readback_owned_.try_emplace(resource_id);
+    bump_texture_sync_generation();
 }
 
 void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va, size_t bytes) {
@@ -1032,6 +1035,7 @@ void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     o.hash = hash;
     o.cursor = cursor;
     o.cursor_primed = primed;
+    bump_texture_sync_generation();
 }
 
 void Device::note_texture_copy_destination(uint32_t resource_id) {
@@ -1045,6 +1049,7 @@ void Device::note_texture_copy_destination(uint32_t resource_id) {
         if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             it->second.evictable_placed = false;
         }
+        bump_texture_sync_generation();
     }
     // GPU-copied / WriteToSubresource textures may hold pixels not mirrored in guest VA memory:
     // pin them and clear evictable in texture_budget() so lossless LRU eviction never drops them.
@@ -1155,9 +1160,11 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 readback_owned_.erase(resource_id);
                 if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
                     it->second.dirty_slots.mark_all();
+                    it->second.slot_hashes.clear();
                     it->second.window_checked = false;
                     it->second.view_checked = false;
                     it->second.last_upload_hash = 0;
+                    bump_texture_sync_generation();
                 }
             }
         }
@@ -1394,9 +1401,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     bool unmarked = false;
     bool needs_window_checked = false;
     texture_dirty_slots::DirtySlotMask active_dirty;
+    texture_dirty_slots::SlotSpan slot_span{};
     if (in_window && primary_size > 0) {
-        const texture_dirty_slots::SlotSpan slot_span =
-            texture_dirty_slots::slot_span_for_window_range(cpu_va, primary_size);
+        slot_span = texture_dirty_slots::slot_span_for_window_range(cpu_va, primary_size);
         std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
         const auto it = tracked_textures_.find(resource_id);
         if (it == tracked_textures_.end()) {
@@ -1413,6 +1420,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             cur.window_checked = false;
             cur.streaming_full_frames = 0;
             cur.dirty_slots.reset_for_range(slot_span.slot_count, /*mark_all_dirty=*/true);
+            cur.slot_hashes.clear();
         } else if (cur.dirty_slots.slot_count != slot_span.slot_count) {
             cur.dirty_slots.reset_for_range(slot_span.slot_count, /*mark_all_dirty=*/true);
         }
@@ -1504,16 +1512,16 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         }
     };
 
+    texture_slot_hashes::SlotHashTable new_slot_hashes;
     auto note_window_checked = [&]() {
         note_view_checked();
-        if (!needs_window_checked) {
-            return;
-        }
+        if (!needs_window_checked && new_slot_hashes.empty()) return;
         std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
         if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             if (it->second.window_indexed && it->second.window_indexed_va == cpu_va &&
                 it->second.window_indexed_size == primary_size) {
-                it->second.window_checked = true;
+                if (needs_window_checked) it->second.window_checked = true;
+                if (!new_slot_hashes.empty() && !it->second.host_evicted) it->second.slot_hashes = std::move(new_slot_hashes);
             }
         }
     };
@@ -1609,7 +1617,23 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     uint64_t hash = 0;
     uint64_t scanned_bytes = 0;
     bool partial_unchanged = false;
-    if (split_window_in_place) {
+    const size_t inspect_bytes = single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+    const bool use_slot_hashes = in_window && !(direct_2d_linear && blocks_y > kUploadBandRows) &&
+                                 !skip_streaming_hash && slot_span.valid && inspect_bytes == primary_size;
+    if (use_slot_hashes) {
+        const bool can_slot_partial = !verify_marks && tt.ever_uploaded && !tt.host_evicted && !host_unsettled(tt) &&
+                                      tt.cap_floor_applied == 0u && !active_dirty.is_all_dirty() &&
+                                      tt.slot_hashes.matches(cpu_va, inspect_bytes, slot_span);
+        const auto sres = texture_slot_hashes::inspect_with_slot_hashes(
+            split_window_in_place ? nullptr : src_data, cpu_va, inspect_bytes, slot_span,
+            can_slot_partial ? &tt.slot_hashes : nullptr, can_slot_partial ? &active_dirty : nullptr,
+            can_slot_partial, !tt.ever_uploaded, &new_slot_hashes);
+        if (!sres.any_readable) return false;
+        if (!tt.ever_uploaded && sres.all_zero) { clear_host_evicted_if_zero(); return false; }
+        scanned_bytes = sres.scanned_bytes;
+        partial_unchanged = sres.partial_unchanged;
+        hash = sres.surface_hash;
+    } else if (split_window_in_place) {
         if (skip_streaming_hash) {
             // Streaming fast path: emit full surface directly without hashing.
         } else if (direct_2d_linear && blocks_y > kUploadBandRows) {
@@ -1722,9 +1746,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                     cur.view_checked_cap = texture_budget().current_cap();
                     cur.view_gpu_map_gen = gpu_map_gen_before_read;
                 }
-                if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
-                    cur.window_indexed_size == primary_size) {
-                    cur.window_checked = true;
+                if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+                    if (needs_window_checked) cur.window_checked = true;
+                    if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
                 }
                 return false;
             }
@@ -1736,9 +1760,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 cur.view_checked_cap = texture_budget().current_cap();
                 cur.view_gpu_map_gen = gpu_map_gen_before_read;
             }
-            if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
-                cur.window_indexed_size == primary_size) {
-                cur.window_checked = true;
+            if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+                if (needs_window_checked) cur.window_checked = true;
+                if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
             }
             cur.subresource_hashes.resize(size_t{mips} * layers, 0);
             cur.subresource_bands.resize(size_t{mips} * layers);
@@ -2082,9 +2106,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 cur.view_checked_cap = texture_budget().current_cap();
                 cur.view_gpu_map_gen = gpu_map_gen_before_read;
             }
-            if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
-                cur.window_indexed_size == primary_size) {
-                cur.window_checked = true;
+            if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+                if (needs_window_checked) cur.window_checked = true;
+                if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
             }
             return false;
         }
@@ -2096,9 +2120,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             cur.view_checked_cap = texture_budget().current_cap();
             cur.view_gpu_map_gen = gpu_map_gen_before_read;
         }
-        if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
-            cur.window_indexed_size == primary_size) {
-            cur.window_checked = true;
+        if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+            if (needs_window_checked) cur.window_checked = true;
+            if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
         }
         cur.subresource_hashes.resize(size_t{mips} * layers, 0);
         cur.subresource_bands.resize(size_t{mips} * layers);
@@ -2366,10 +2390,12 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                                 tt.synced_submission = 0;
                                 tt.subresource_hashes.clear();
                                 tt.subresource_bands.clear();
+                                tt.slot_hashes.clear();
                                 tt.window_checked = false;
                                 tt.dirty_slots.mark_all();
                                 tt.streaming_full_frames = 0;
                                 tt.view_checked = false;
+                                bump_texture_sync_generation();
                                 can_evict_placed = true;
                             }
                         }
@@ -2504,10 +2530,12 @@ void Device::reset_evicted_texture_upload_state(uint32_t resource_id) {
     tt.synced_submission = 0;
     tt.subresource_hashes.clear();
     tt.subresource_bands.clear();
+    tt.slot_hashes.clear();
     tt.window_checked = false;
     tt.dirty_slots.mark_all();
     tt.streaming_full_frames = 0;
     tt.view_checked = false;
+    bump_texture_sync_generation();
 }
 
 bool Device::reclaim_texture_budget_after_materialize(MaterializedIds& materialized, bool flush_now) {
@@ -3439,7 +3467,11 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     tex.window_checked = false;
                     tex.streaming_full_frames = 0;
                     tex.dirty_slots.mark_all();
+                    tex.slot_hashes.clear();
                 }
+                bump_texture_sync_generation();
+            } else if (!window_indexed && !tracked_textures_.empty()) {
+                bump_texture_sync_generation();
             }
         } else if (!flush_dirty_slots_.empty() && texture_slot_index_.size() != 0) {
             if (!std::is_sorted(flush_dirty_slots_.begin(), flush_dirty_slots_.end())) {
@@ -3460,6 +3492,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     }
                 }
             }
+            if (!flush_visit_keys_.empty()) bump_texture_sync_generation();
+        } else if (!window_indexed && !tracked_textures_.empty()) {
+            bump_texture_sync_generation();
         }
     }
     // Relocated uniform ranges: refresh the aligned copies whose guest bytes changed.

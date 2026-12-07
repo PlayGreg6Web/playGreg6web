@@ -152,6 +152,8 @@ void TextureBudget::reset() noexcept {
     budget_ = 0;
     sync_copied_ = 0;
     sync_unchanged_ = 0;
+    sync_unchanged_in_window_ = 0;
+    sync_unchanged_non_window_ = 0;
     used_ = 0;
     pending_ = 0;
     peak_ = 0;
@@ -823,6 +825,8 @@ TextureBudgetStats TextureBudget::stats() const noexcept {
     s.budget_bytes = budget_.load(std::memory_order_relaxed);
     s.sync_copied_bytes = sync_copied_.load(std::memory_order_relaxed);
     s.sync_unchanged_bytes = sync_unchanged_.load(std::memory_order_relaxed);
+    s.sync_unchanged_in_window_bytes = sync_unchanged_in_window_.load(std::memory_order_relaxed);
+    s.sync_unchanged_non_window_bytes = sync_unchanged_non_window_.load(std::memory_order_relaxed);
     s.used_bytes = host_used();
     s.pending_bytes = pending_.load(std::memory_order_relaxed);
     s.peak_used_bytes = peak_.load(std::memory_order_relaxed);

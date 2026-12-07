@@ -115,6 +115,8 @@ struct TextureBudgetStats {
     // bytes read and hashed that matched the last upload (no upload).
     uint64_t sync_copied_bytes = 0;
     uint64_t sync_unchanged_bytes = 0;
+    uint64_t sync_unchanged_in_window_bytes = 0;
+    uint64_t sync_unchanged_non_window_bytes = 0;
     uint64_t used_bytes = 0;       // host-resident bytes (counted bytes minus pending_bytes)
     uint64_t peak_used_bytes = 0;
     uint64_t pending_bytes = 0;    // counted textures whose host texture is not created yet

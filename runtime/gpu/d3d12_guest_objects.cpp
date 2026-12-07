@@ -294,6 +294,9 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     bo.sync_texture_memory = [this](uint32_t resource_id, CommandEncoder& encoder) {
         return sync_bound_texture_memory(resource_id, encoder);
     };
+    bo.texture_sync_generation = [this](uint32_t resource_id) {
+        return texture_sync_generation_for(resource_id);
+    };
     bo.defer_device_object = [this](uint32_t id, CommandEncoder& encoder) {
         defer_device_object(id, encoder);
     };
@@ -374,6 +377,46 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
             dump_.reset();
         }
     }
+}
+
+uint64_t Device::texture_sync_generation() const noexcept {
+    const uint64_t gen = texture_sync_gen_.load(std::memory_order_acquire);
+    const uint64_t combined = (gen ^ (os::xmem_windows::gpu_mapping_generation() * 0x9e3779b97f4a7c15ull)) &
+                              ~(uint64_t{1} << 63);
+    return combined != 0u ? combined : 1u;
+}
+
+uint64_t Device::texture_sync_generation_for(uint32_t resource_id) const {
+    if (resource_id == 0u) {
+        return texture_sync_generation();
+    }
+    uint64_t check_va = 0;
+    uint64_t check_size = 0;
+    bool dedup_safe = true;
+    {
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        if (copy_destinations_.count(resource_id) == 0u) {
+            if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
+                const TrackedTexture& cur = it->second;
+                const bool host_unsettled =
+                    cur.has_create && cur.layout >= gfx10::kConsoleLinearLayout &&
+                    cap_floor_for(cur.width, cur.height, std::max(cur.mip_levels, 1u),
+                                  texture_budget().current_cap()) != cur.host_floor;
+                if (cur.window_indexed && cur.window_checked && !cur.host_evicted && !cur.dirty_slots.any() &&
+                    !host_unsettled && readback_owned_.count(resource_id) == 0u &&
+                    !os::guest_window::write_marks_verified()) {
+                    check_va = cur.window_indexed_va;
+                    check_size = cur.window_indexed_size;
+                } else {
+                    dedup_safe = false;
+                }
+            }
+        }
+    }
+    if (dedup_safe && (check_size == 0u || !texture_dirty_slots::any_window_slot_marked(check_va, check_size))) {
+        return texture_sync_generation();
+    }
+    return (texture_sync_miss_nonce_.fetch_add(1, std::memory_order_relaxed) + 1u) | (uint64_t{1} << 63);
 }
 
 void Device::flush_pipeline_dump() {
