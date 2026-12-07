@@ -932,6 +932,10 @@ else()
     target_link_libraries(test_uav_home_reloc_and_clamp_batch PRIVATE playgta6_core)
     add_test(NAME playgta6_uav_home_reloc_and_clamp_batch_tests COMMAND test_uav_home_reloc_and_clamp_batch)
 
+    add_executable(test_home_writeback_freshness ../tests/test_home_writeback_freshness.cpp)
+    target_link_libraries(test_home_writeback_freshness PRIVATE playgta6_core)
+    add_test(NAME playgta6_home_writeback_freshness_tests COMMAND test_home_writeback_freshness)
+
     add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
     target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)
     add_test(NAME playgta6_mesh_pso_dump_tests COMMAND test_mesh_pso_dump)
