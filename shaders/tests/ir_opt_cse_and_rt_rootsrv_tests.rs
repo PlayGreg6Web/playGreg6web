@@ -121,6 +121,401 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     );
 }
 
+#[test]
+fn pure_const_helpers_cse_dedups_pack_half_pair_perm_b32_and_byte_perm_via_optimize_module() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> src_u: array<u32>;
+@group(0) @binding(1) var<storage, read> src_f: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst_u: array<u32>;
+
+fn pg6_pack_half_pair(v: vec2<f32>) -> u32 {
+    return pack2x16float(v);
+}
+
+fn pg6_unpack_half_pair(x: u32) -> vec2<f32> {
+    return unpack2x16float(x);
+}
+
+fn pg6_unpack_half_lo(x: u32) -> f32 {
+    return pg6_unpack_half_pair(x).x;
+}
+
+fn pg6_perm_b32(a: u32, b: u32, sel: u32) -> u32 {
+    return (a & sel) | (b & ~sel);
+}
+
+fn pg6_byte_perm(s0: u32, s1: u32, s2: u32) -> u32 {
+    var res: u32 = 0u;
+    var k: u32 = 0u;
+    loop {
+        if (k >= 4u) {
+            break;
+        }
+        let sh = k * 8u;
+        let sel = (s2 >> sh) & 0xffu;
+        let src_word = select(s1, s0, (sel & 4u) != 0u);
+        let b = (src_word >> ((sel & 3u) << 3u)) & 0xffu;
+        res = res | (b << sh);
+        k = k + 1u;
+    }
+    return res;
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let a = src_u[i];
+    let b = src_u[i + 1u];
+    let s = src_u[i + 2u];
+    let v0 = vec2<f32>(src_f[i], src_f[i + 1u]);
+    let v1 = vec2<f32>(src_f[i + 2u], src_f[i + 3u]);
+
+    // Dominating redundant calls must all CSE down to 1 call each.
+    let pk0 = pg6_pack_half_pair(v0);
+    let pk1 = pg6_pack_half_pair(v0);
+    let pm0 = pg6_perm_b32(a, b, s);
+    let pm1 = pg6_perm_b32(a, b, s);
+    let bp0 = pg6_byte_perm(a, b, s);
+    let bp1 = pg6_byte_perm(a, b, s);
+    let lo0 = pg6_unpack_half_lo(a);
+    let lo1 = pg6_unpack_half_lo(a);
+
+    // Dominating outer calls reused inside nested `if`, while non-dominating sibling `if`/`else`
+    // calls MUST NOT CSE across branches.
+    var branch_acc: u32 = 0u;
+    if (a > 7u) {
+        let pk_dom = pg6_pack_half_pair(v0);
+        let pk_sib = pg6_pack_half_pair(v1);
+        let pm_sib = pg6_perm_b32(a, b, s + 1u);
+        let bp_dom = pg6_byte_perm(a, b, s);
+        let bp_sib = pg6_byte_perm(b, a, s);
+        branch_acc = pk_dom ^ pk_sib ^ pm_sib ^ bp_dom ^ bp_sib;
+    } else {
+        let pk_sib = pg6_pack_half_pair(v1);
+        let pm_sib = pg6_perm_b32(a, b, s + 1u);
+        let bp_sib = pg6_byte_perm(b, a, s);
+        branch_acc = pk_sib + pm_sib + bp_sib;
+    }
+
+    dst_u[i] = pk0 + pk1 + pm0 + pm1 + bp0 + bp1 + bitcast<u32>(lo0 + lo1) + branch_acc;
+}
+"#;
+
+    let mut module = parse_wgsl(src);
+    let stats = optimize_module(&mut module);
+    let wgsl = validate_and_roundtrip_wgsl(&module);
+
+    assert!(stats.cse_eliminated >= 6, "expected CSE stats: {stats:?}");
+    // `pg6_pack_half_pair`: 1 fn decl + 1 outer v0 call (pk1 & pk_dom CSE'd) + 2 sibling v1 calls = 4.
+    assert_eq!(
+        wgsl.matches("pg6_pack_half_pair(").count(),
+        4,
+        "expected 1 decl + 1 outer + 2 sibling calls for pg6_pack_half_pair:\n{wgsl}"
+    );
+    // `pg6_perm_b32`: 1 fn decl + 1 outer call (pm1 CSE'd) + 2 sibling calls = 4.
+    // (Naga may append `_` to identifiers ending in digits.)
+    assert_eq!(
+        wgsl.matches("pg6_perm_b32").count(),
+        4,
+        "expected 1 decl + 1 outer + 2 sibling calls for pg6_perm_b32:\n{wgsl}"
+    );
+    // `pg6_byte_perm`: 1 fn decl + 1 outer call (bp1 & bp_dom CSE'd) + 2 sibling calls = 4.
+    assert_eq!(
+        wgsl.matches("pg6_byte_perm(").count(),
+        4,
+        "expected 1 decl + 1 outer + 2 sibling calls for pg6_byte_perm:\n{wgsl}"
+    );
+    // Transitive pure helper `pg6_unpack_half_lo`: 1 fn decl + 1 call (lo1 CSE'd) = 2.
+    assert_eq!(
+        wgsl.matches("pg6_unpack_half_lo(").count(),
+        2,
+        "expected 1 decl + 1 call for transitive pure helper pg6_unpack_half_lo:\n{wgsl}"
+    );
+}
+
+#[test]
+fn pure_const_helpers_cse_preserves_bit_exact_nan_negzero_and_int_min() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> src_u: array<u32>;
+@group(0) @binding(1) var<storage, read> src_f: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst_u: array<u32>;
+
+fn pg6_u32_bits_to_float(x: u32) -> f32 {
+    return bitcast<f32>(x);
+}
+
+fn pg6_pack_half_pair(v: vec2<f32>) -> u32 {
+    return pack2x16float(v);
+}
+
+fn pg6_perm_b32(a: u32, b: u32, sel: u32) -> u32 {
+    return (a & sel) | (b & ~sel);
+}
+
+fn pg6_byte_perm(s0: u32, s1: u32, s2: u32) -> u32 {
+    var res: u32 = 0u;
+    var k: u32 = 0u;
+    loop {
+        if (k >= 4u) {
+            break;
+        }
+        let sh = k * 8u;
+        let sel = (s2 >> sh) & 0xffu;
+        let src_word = select(s1, s0, (sel & 4u) != 0u);
+        let b = (src_word >> ((sel & 3u) << 3u)) & 0xffu;
+        res = res | (b << sh);
+        k = k + 1u;
+    }
+    return res;
+}
+
+fn pg6_bitfield_extract_i32(v: i32, off: u32, cnt: u32) -> i32 {
+    return extractBits(v, off, cnt);
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let b = src_u[i];
+    let sel = src_u[i + 1u];
+    let f_rt = src_f[i];
+
+    // 1. Signed `-0.0` vs `+0.0` and distinct `NaN` payloads into `pg6_pack_half_pair`:
+    //    duplicate identical inputs CSE, while `-0.0` vs `+0.0` and `NaN1` vs `NaN2` NEVER collide.
+    let neg_zero = pg6_u32_bits_to_float(0x80000000u);
+    let pos_zero = pg6_u32_bits_to_float(0x00000000u);
+    let nan1 = pg6_u32_bits_to_float(0x7fc00001u);
+    let nan2 = pg6_u32_bits_to_float(0x7fc00002u);
+
+    let pk_nz0 = pg6_pack_half_pair(vec2<f32>(neg_zero, f_rt));
+    let pk_nz1 = pg6_pack_half_pair(vec2<f32>(neg_zero, f_rt));
+    let pk_pz = pg6_pack_half_pair(vec2<f32>(pos_zero, f_rt));
+    let pk_n1a = pg6_pack_half_pair(vec2<f32>(nan1, f_rt));
+    let pk_n1b = pg6_pack_half_pair(vec2<f32>(nan1, f_rt));
+    let pk_n2 = pg6_pack_half_pair(vec2<f32>(nan2, f_rt));
+
+    // 2. `INT_MIN` (`-2147483648` / `0x80000000u`) into `pg6_byte_perm`, `pg6_perm_b32`, and
+    //    signed `pg6_bitfield_extract_i32`: identical calls CSE, distinct edge values stay distinct.
+    let int_min_i = bitcast<i32>(0x80000000u);
+    let int_min_u = bitcast<u32>(int_min_i);
+    let bp_imin0 = pg6_byte_perm(int_min_u, b, sel);
+    let bp_imin1 = pg6_byte_perm(int_min_u, b, sel);
+    let bp_zero = pg6_byte_perm(0u, b, sel);
+
+    let pm_imin0 = pg6_perm_b32(int_min_u, b, sel);
+    let pm_imin1 = pg6_perm_b32(int_min_u, b, sel);
+    let pm_imax = pg6_perm_b32(0x7fffffffu, b, sel);
+
+    let bfe_imin0 = pg6_bitfield_extract_i32(int_min_i, 16u, 16u);
+    let bfe_imin1 = pg6_bitfield_extract_i32(int_min_i, 16u, 16u);
+    let bfe_zero = pg6_bitfield_extract_i32(0i, 16u, 16u);
+
+    dst_u[i] = pk_nz0
+        + pk_nz1
+        + pk_pz
+        + pk_n1a
+        + pk_n1b
+        + pk_n2
+        + bp_imin0
+        + bp_imin1
+        + bp_zero
+        + pm_imin0
+        + pm_imin1
+        + pm_imax
+        + bitcast<u32>(bfe_imin0 + bfe_imin1 + bfe_zero);
+}
+"#;
+
+    let mut module = parse_wgsl(src);
+    let stats = optimize_module(&mut module);
+    let wgsl = validate_and_roundtrip_wgsl(&module);
+
+    assert!(stats.cse_eliminated >= 5, "expected CSE stats: {stats:?}");
+    // `pg6_pack_half_pair`: 1 fn decl + 4 distinct calls (neg_zero, pos_zero, nan1, nan2) = 5.
+    assert_eq!(
+        wgsl.matches("pg6_pack_half_pair(").count(),
+        5,
+        "expected 1 decl + 4 distinct calls (-0.0, +0.0, NaN1, NaN2) for pg6_pack_half_pair:\n{wgsl}"
+    );
+    // `pg6_byte_perm`: 1 fn decl + 2 distinct calls (INT_MIN, 0u) = 3.
+    assert_eq!(
+        wgsl.matches("pg6_byte_perm(").count(),
+        3,
+        "expected 1 decl + 2 distinct calls (INT_MIN, 0u) for pg6_byte_perm:\n{wgsl}"
+    );
+    // `pg6_perm_b32`: 1 fn decl + 2 distinct calls (INT_MIN, INT_MAX) = 3.
+    assert_eq!(
+        wgsl.matches("pg6_perm_b32").count(),
+        3,
+        "expected 1 decl + 2 distinct calls (INT_MIN, INT_MAX) for pg6_perm_b32:\n{wgsl}"
+    );
+    // `pg6_bitfield_extract_i32`: 1 fn decl + 2 distinct calls (INT_MIN, 0i) = 3.
+    assert_eq!(
+        wgsl.matches("pg6_bitfield_extract_i32").count(),
+        3,
+        "expected 1 decl + 2 distinct calls (INT_MIN, 0i) for pg6_bitfield_extract_i32:\n{wgsl}"
+    );
+    // Ensure distinct bit patterns for -0.0 (2147483648u), NaN1 (2143289345u), NaN2 (2143289346u) survive.
+    assert!(
+        wgsl.contains("2147483648u") && wgsl.contains("2143289345u") && wgsl.contains("2143289346u"),
+        "bit-exact -0.0 / INT_MIN and distinct NaN payloads must be preserved:\n{wgsl}"
+    );
+}
+
+#[test]
+fn pure_const_helpers_rejects_rt_stubs_globals_barriers_atomics_ptr_args_and_1arg_loops() {
+    let src = r#"
+@group(0) @binding(0) var<storage, read> src_u: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst_u: array<u32>;
+@group(0) @binding(2) var<storage, read_write> stat_buf: array<atomic<u32>>;
+var<private> priv_counter: u32 = 0u;
+
+// Placeholder RT prelude stubs replaced after WGSL emission MUST NEVER be marked pure.
+fn pg6_load32_stub(addr: vec2<u32>) -> u32 {
+    return 0u;
+}
+
+fn pg6_bvh_intersect(
+    desc: vec4<u32>,
+    node: vec2<u32>,
+    extent: f32,
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    inv_dir: vec3<f32>,
+) -> vec4<u32> {
+    return vec4<u32>(0u);
+}
+
+fn read_priv_helper(x: u32) -> u32 {
+    return priv_counter + x;
+}
+
+fn barrier_helper(x: u32) -> u32 {
+    workgroupBarrier();
+    return x + 1u;
+}
+
+fn atomic_helper(x: u32) -> u32 {
+    return atomicAdd(&stat_buf[0], 1u) + x;
+}
+
+fn ptr_arg_helper(p: ptr<function, u32>) -> u32 {
+    *p = *p + 1u;
+    return *p;
+}
+
+fn loop_1arg_helper(x: u32) -> u32 {
+    var i: u32 = 0u;
+    var acc: u32 = x;
+    loop {
+        if (i >= 4u) {
+            break;
+        }
+        acc = acc + i;
+        i = i + 1u;
+    }
+    return acc;
+}
+
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    let v = src_u[i];
+    let addr = vec2<u32>(v, 0u);
+
+    let l0 = pg6_load32_stub(addr);
+    let l1 = pg6_load32_stub(addr);
+
+    let bvh0 = pg6_bvh_intersect(vec4<u32>(v), addr, 1.0, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(1.0));
+    let bvh1 = pg6_bvh_intersect(vec4<u32>(v), addr, 1.0, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(1.0));
+
+    let p0 = read_priv_helper(v);
+    priv_counter = priv_counter + 1u;
+    let p1 = read_priv_helper(v);
+
+    let bar0 = barrier_helper(v);
+    let bar1 = barrier_helper(v);
+
+    let at0 = atomic_helper(v);
+    let at1 = atomic_helper(v);
+
+    var local_acc: u32 = v;
+    let ptr0 = ptr_arg_helper(&local_acc);
+    let ptr1 = ptr_arg_helper(&local_acc);
+
+    // 1-arg scalar loop helper inside conditional branches MUST NOT be hoisted to entry.
+    var loop_out: u32 = 0u;
+    if (v == 1u) {
+        loop_out = loop_1arg_helper(5u);
+    } else if (v == 2u) {
+        loop_out = loop_1arg_helper(5u);
+    }
+
+    dst_u[i] = l0 + l1 + bvh0.x + bvh1.x + p0 + p1 + bar0 + bar1 + at0 + at1 + ptr0 + ptr1 + loop_out;
+}
+"#;
+
+    let mut module = parse_wgsl(src);
+    let _stats = optimize_module(&mut module);
+    let wgsl = validate_and_roundtrip_wgsl(&module);
+
+    for (name, expected) in [
+        ("pg6_load32_stub(", 3usize),
+        ("pg6_bvh_intersect(", 3usize),
+        ("read_priv_helper(", 3usize),
+        ("barrier_helper(", 3usize),
+        ("atomic_helper(", 3usize),
+        ("ptr_arg_helper(", 3usize),
+        ("loop_1arg_helper(", 3usize),
+    ] {
+        assert_eq!(
+            wgsl.matches(name).count(),
+            expected,
+            "{name} must never be CSE'd or speculatively hoisted:\n{wgsl}"
+        );
+    }
+}
+
+#[test]
+fn rdna2_v_perm_b32_duplicate_runtime_calls_cse_end_to_end() {
+    // Two identical runtime `v_perm_b32` (VOP3 op 0x344) on SGPR user-data/VGPR inputs followed
+    // by a third `v_perm_b32` with swapped inputs, combined into an exported result.
+    let mut words = Vec::new();
+    // v1 = s0, v2 = s1, v3 = s2 (runtime inputs from SGPR user data)
+    words.push(enc_vop1(0x01, 1, 0)); // v_mov_b32 v1, s0
+    words.push(enc_vop1(0x01, 2, 1)); // v_mov_b32 v2, s1
+    words.push(enc_vop1(0x01, 3, 2)); // v_mov_b32 v3, s2
+    // Duplicate calls: v4 = v_perm_b32(v1, v2, v3) and v5 = v_perm_b32(v1, v2, v3)
+    words.extend_from_slice(&enc_vop3(0x344, 4, 256 + 1, 256 + 2, 256 + 3));
+    words.extend_from_slice(&enc_vop3(0x344, 5, 256 + 1, 256 + 2, 256 + 3));
+    // Distinct call: v6 = v_perm_b32(v2, v1, v3)
+    words.extend_from_slice(&enc_vop3(0x344, 6, 256 + 2, 256 + 1, 256 + 3));
+    // Combine v4, v5, v6 so all are live (store to LDS or buffer via v_add_nc_u32 -> global/lds)
+    // Use ds_write_b32 to keep v4+v5+v6 live in a compute shader:
+    // v_add_nc_u32 v7, v4, v5 (VOP3 op 0x255)
+    words.extend_from_slice(&enc_vop3(0x255, 7, 256 + 4, 256 + 5, 0));
+    words.extend_from_slice(&enc_vop3(0x255, 7, 256 + 7, 256 + 6, 0));
+    // ds_write_b32 v0, v7 (DS op 0x0D: w0 = (0b110110 << 26) | (0x0D << 18), w1 = (v7 << 8) | v0)
+    words.push((0b1101_10u32 << 26) | (0x0Du32 << 18));
+    words.push((7u32 << 8) | 0u32);
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let out = translate_compute(&words);
+    assert_eq!(
+        out.wgsl.matches("fn pg6_byte_perm(").count(),
+        1,
+        "expected single pg6_byte_perm definition:\n{}",
+        out.wgsl
+    );
+    // 1 definition + 2 live call sites (duplicate v4/v5 collapsed to 1 + distinct v6) = 3.
+    assert_eq!(
+        out.wgsl.matches("pg6_byte_perm(").count(),
+        3,
+        "expected duplicate runtime v_perm_b32 calls to CSE from 3 calls to 2 (1 def + 2 calls):\n{}",
+        out.wgsl
+    );
+}
+
 // ---------------------------------------------------------------------------
 // R10 #6b: Constant Pack2x16float / Unpack2x16float & bitcast(Compose) folding
 // ---------------------------------------------------------------------------

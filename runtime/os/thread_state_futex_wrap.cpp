@@ -45,10 +45,13 @@ extern "C" int __wrap_emscripten_futex_wait(volatile void* addr, uint32_t val, d
     // value), so a thread stuck here records where it is once per wait.
     const bool sliced = endless && ret == -ETIMEDOUT;
     if (sliced) {
+        ts::refresh_clock_ms();
         if (char* buf = ts::stack_buffer()) {
             pg6_thread_state_capture_stack(buf, static_cast<int>(ts::kStackBytes));
             ts::mark_stack_valid();
         }
+    } else if (ret == -ETIMEDOUT && max_wait_ms >= ts::kClockRefreshTimeoutMs) {
+        ts::refresh_clock_ms();
     }
     ts::futex_end(sliced);
     return sliced ? 0 : ret;

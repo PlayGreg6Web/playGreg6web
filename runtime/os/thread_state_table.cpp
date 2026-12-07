@@ -70,6 +70,15 @@ static_assert(offsetof(Slot, object) == 16 && offsetof(Slot, state_since_ms) == 
 
 Table g_table;
 std::atomic<uint32_t> g_next_tid{1};
+#ifdef __EMSCRIPTEN__
+CachedWallClock g_cached_clock;
+thread_local uint32_t t_clock_ops = 0;
+thread_local double t_last_hb = 0.0;
+#endif
+
+double system_now_ms() noexcept {
+    return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 template <typename T>
 void put(T& field, T value) noexcept {
@@ -98,7 +107,7 @@ Header& header() noexcept {
         put(h.slot_count, kSlotCount);
         put(h.slot_bytes, kSlotBytes);
         put(h.stack_bytes, kStackBytes);
-        put(h.created_ms, now_ms());
+        put(h.created_ms, refresh_clock_ms());
         std::atomic_ref<uint32_t>(h.magic).store(kMagic, std::memory_order_release);
     }
     return h;
@@ -135,7 +144,7 @@ int claim() noexcept {
         uint32_t expected = 0;
         if (std::atomic_ref<uint32_t>(s.tid).compare_exchange_strong(expected, tid, std::memory_order_acq_rel,
                                                                     std::memory_order_relaxed)) {
-            const double now = now_ms();
+            const double now = refresh_clock_ms();
             uint32_t flags = 0;
 #ifdef __EMSCRIPTEN__
             if (emscripten_is_main_runtime_thread()) {
@@ -170,8 +179,21 @@ int claim() noexcept {
 
 }  // namespace
 
+double refresh_clock_ms() noexcept {
+#ifdef __EMSCRIPTEN__
+    return g_cached_clock.publish(system_now_ms());
+#else
+    return system_now_ms();
+#endif
+}
+
 double now_ms() noexcept {
-    return std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+#ifdef __EMSCRIPTEN__
+    return g_cached_clock.read(get(g_table.header.coordinator_heartbeat_ms), t_clock_ops, t_last_hb,
+                               system_now_ms);
+#else
+    return system_now_ms();
+#endif
 }
 
 Scope::Scope(State state, const char* kind, uint64_t object, uint64_t caller) noexcept

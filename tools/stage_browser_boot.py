@@ -164,8 +164,12 @@ BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
         "input_script",
     }
 )
+BOOT_OPTIONS_BCPACK_TABLES_KEY = "bcpack_tables"
 BOOT_OPTIONS_ALLOWED_KEYS: frozenset[str] = (
-    BOOT_OPTIONS_UINT_KEYS | BOOT_OPTIONS_BOOL_KEYS | BOOT_OPTIONS_STR_KEYS
+    BOOT_OPTIONS_UINT_KEYS
+    | BOOT_OPTIONS_BOOL_KEYS
+    | BOOT_OPTIONS_STR_KEYS
+    | {BOOT_OPTIONS_BCPACK_TABLES_KEY}
 )
 _UINT64_MAX = (1 << 64) - 1
 
@@ -3386,6 +3390,17 @@ def parse_and_validate_boot_options(
                 )
                 continue
             validated[key] = cleaned_preset
+        elif key == BOOT_OPTIONS_BCPACK_TABLES_KEY:
+            bcpack_mod = _load_tools_module(
+                "bcpack_browser_config.py", "_playgta6_bcpack_browser_config"
+            )
+            bc_ok, bc_val, bc_err = bcpack_mod.validate_boot_options_bcpack_tables(value)
+            if not bc_ok or bc_val is None:
+                errors.append(
+                    f"invalid boot-options.json: {bc_err or 'invalid bcpack_tables'}"
+                )
+                continue
+            validated[key] = bc_val
 
     if input_script is not None:
         cli_preset_ok, cli_preset, cli_preset_err = validate_input_script_preset(input_script)

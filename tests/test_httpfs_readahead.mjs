@@ -219,7 +219,7 @@ async function startRangeHttpServer(routesMap) {
 test('exports expected PGIM whole-file and slab cache defaults and path predicates', () => {
   assert.equal(DEFAULT_WHOLE_FILE_MAX_BYTES, 256 * 1024 * 1024);
   assert.equal(DEFAULT_SLAB_SIZE, 2 * 1024 * 1024);
-  assert.equal(DEFAULT_SLAB_MAX_BYTES, 192 * 1024 * 1024);
+  assert.equal(DEFAULT_SLAB_MAX_BYTES, 256 * 1024 * 1024);
 
   assert.equal(isWholeFileBufferedPath('main/image/guest.pgim'), true);
   assert.equal(isWholeFileBufferedPath('boot/main/image/GUEST.PGIM'), true);

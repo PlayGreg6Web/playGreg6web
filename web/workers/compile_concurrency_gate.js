@@ -1240,16 +1240,59 @@
     if (opts && typeof opts.shouldDeferStart === 'function') {
       asyncCacheOpts.shouldDeferStart = opts.shouldDeferStart;
     } else if (isBrowser && host && typeof host === 'object') {
-      asyncCacheOpts.shouldDeferStart = () =>
-        Boolean(
-          host._inFlightReadbackMaps > 0 ||
-            host._readbackFlushWanted === true ||
-            (Array.isArray(host._recordedReadbacks) && host._recordedReadbacks.length > 0)
-        );
+      asyncCacheOpts.shouldDeferStart = createReadbackDeferPredicate(host);
     }
     const lazyPsoMod = resolveLazyPsoModule();
     if (lazyPsoMod) lazyPsoMod.applyLazyPsoCompile(asyncCacheOpts, opts, { isBrowser, hasExplicitConcurrency });
     return asyncCacheOpts;
+  }
+
+  /**
+   * Build the default browser `shouldDeferStart` predicate for `AsyncPipelineCache` (#2419).
+   * Speculative/background compiles defer while GPU readbacks are in flight so Chrome's GPU
+   * process can drain `mapAsync` promptly, while demand-priority (actively bound/drawn) jobs
+   * retain at least 1 compile slot so continuous 3D readbacks never starve active-frame PSOs.
+   */
+  function createReadbackDeferPredicate(host, maxDemandInFlight = 1) {
+    const demandCap =
+      typeof maxDemandInFlight === 'number' && Number.isFinite(maxDemandInFlight) && maxDemandInFlight >= 0
+        ? Math.floor(maxDemandInFlight)
+        : 1;
+    return () => {
+      if (!host || typeof host !== 'object') {
+        return false;
+      }
+      const hasReadbacks = Boolean(
+        host._inFlightReadbackMaps > 0 ||
+          host._readbackFlushWanted === true ||
+          (Array.isArray(host._recordedReadbacks) && host._recordedReadbacks.length > 0)
+      );
+      if (!hasReadbacks) {
+        return false;
+      }
+      if (demandCap > 0) {
+        const cache = host.asyncPipelineCache;
+        if (cache && typeof cache === 'object') {
+          const queuedDemand = typeof cache._queuedDemandCount === 'number' ? cache._queuedDemandCount : 0;
+          if (queuedDemand > 0) {
+            const inFlight = typeof cache._inFlight === 'number' && cache._inFlight > 0 ? cache._inFlight : 0;
+            const specInFlight =
+              typeof cache._speculativeInFlight === 'number' && cache._speculativeInFlight > 0
+                ? cache._speculativeInFlight
+                : 0;
+            const demandInFlight = Math.max(0, inFlight - specInFlight);
+            const hasRunnableDemand =
+              typeof cache._queuedDemandNonMegaCount === 'number'
+                ? cache._queuedDemandNonMegaCount > 0 || inFlight === 0
+                : true;
+            if (hasRunnableDemand && demandInFlight < demandCap) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    };
   }
 
   /**
@@ -1301,6 +1344,7 @@
     resolveWorkerCompileCap,
     buildPipelineCacheInitOptions,
     applyWorkerAsyncCachePacing,
+    createReadbackDeferPredicate,
     extractSanitizedCompileGateStats,
     CompileConcurrencyGate,
     createCompileConcurrencyGate,

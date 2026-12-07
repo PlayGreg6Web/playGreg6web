@@ -29,12 +29,20 @@ from typing import Any, Callable, Mapping, Sequence
 SCHEMA_VERSION = 1
 WASM_STAMP_FILENAME = "build-stamp.json"
 SHADER_STAMP_SUFFIX = ".stamp.json"
+REFLECT_SIDECAR_SUFFIX = ".reflect.json"
+MIN_REFLECT_SIDECAR_VERSION = 3
+_REFLECT_HEADER_PEEK_BYTES = 512
 RUNTIME_WASM_FILENAME = "runtime.wasm"
 RUNTIME_JS_FILENAME = "runtime.js"
 GUEST_MANIFEST_FILENAME = "guest_manifest.json"
 FALLBACK_SHADER_PACK_NAME = "fallback.wgsl.pack"
 SHADER_PACK_REAL_MIN_BYTES = 1024 * 1024  # 1 MiB threshold for real vs synthetic packs
 ALL_STAGES: tuple[str, ...] = ("runtime", "recomp", "shaders")
+
+_NO_MANIFEST_STALE_REASON = (
+    "built without --manifest "
+    "(missing MRT typing, FSSM inter-stage reflection, and mesh-compute pairing)"
+)
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -57,6 +65,7 @@ STAGE_METADATA: dict[str, dict[str, str]] = {
 }
 
 _HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$", re.IGNORECASE)
+_JSON_INT_TOKEN_RE = re.compile(r"(-?\d+)(?=\s*[,}\r\n]|$)")
 _GIT_TIMEOUT_S = 15.0
 _MAX_UNTRACKED_HASH_BYTES = 2 * 1024 * 1024  # 2 MiB per untracked source file cap
 
@@ -482,6 +491,7 @@ def write_shader_pack_stamp(
     repo_root: Path | None = None,
     *,
     manifest_used: bool = False,
+    allow_no_manifest: bool = False,
     delta_pack: bool | None = None,
     merged: bool | None = None,
     built_at: str | None = None,
@@ -503,6 +513,8 @@ def write_shader_pack_stamp(
         "manifest_used": bool(manifest_used),
         "built_at": built_at or _utc_now_iso(),
     }
+    if allow_no_manifest:
+        payload["allow_no_manifest"] = True
     if effective_delta:
         payload["delta_pack"] = True
     if effective_merged:
@@ -713,14 +725,168 @@ def check_wasm_stamp_staleness(
     }
 
 
+def _legacy_reflect_stale_reason(version: int) -> str:
+    return (
+        f"legacy v{version} reflect.json "
+        "(missing mesh_output / FSSM inter-stage reflection; rebuild with current pack-rdna2)"
+    )
+
+
+def _parse_top_level_json_int_field(text: str, field_name: str) -> int | None:
+    """Parse a top-level integer field from a JSON object prefix without full JSON parsing."""
+    n = len(text)
+    i = 0
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i >= n or text[i] != "{":
+        return None
+    depth = 1
+    i += 1
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == '"':
+            start = i + 1
+            i += 1
+            escaped = False
+            while i < n:
+                c = text[i]
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    break
+                i += 1
+            if i >= n:
+                return None
+            raw_str = text[start:i]
+            i += 1
+            if depth == 1:
+                j = i
+                while j < n and text[j] in " \t\r\n":
+                    j += 1
+                if j < n and text[j] == ":":
+                    k = j + 1
+                    while k < n and text[k] in " \t\r\n":
+                        k += 1
+                    if raw_str == field_name:
+                        m = _JSON_INT_TOKEN_RE.match(text, k)
+                        return int(m.group(1)) if m is not None else None
+                    i = k
+                    continue
+        elif ch in "{[":
+            depth += 1
+            i += 1
+        elif ch in "}]":
+            depth -= 1
+            i += 1
+        else:
+            i += 1
+    return None
+
+
+def peek_reflect_sidecar_version(pack_path: Path) -> int | None:
+    """Inspect only the first 512 bytes of `<pack>.reflect.json` for its top-level integer `"version"`."""
+    reflect_path = Path(f"{pack_path}{REFLECT_SIDECAR_SUFFIX}")
+    if not reflect_path.is_file():
+        return None
+    try:
+        with reflect_path.open("rb") as fh:
+            head = fh.read(_REFLECT_HEADER_PEEK_BYTES)
+    except OSError:
+        return None
+    text = head.decode("utf-8-sig", errors="replace")
+    return _parse_top_level_json_int_field(text, "version")
+
+
+def _apply_shader_pack_guards(
+    stage: dict[str, Any],
+    pack_path: Path,
+    shader_stamp: Mapping[str, Any] | None,
+    *,
+    allow_no_manifest: bool = False,
+) -> list[str]:
+    """Apply fast O(1) shader-pack freshness guards (no-manifest real pack & legacy <v3 reflect.json)."""
+    guard_reasons: list[str] = []
+    try:
+        pack_size = pack_path.stat().st_size
+    except OSError:
+        pack_size = 0
+    is_real_size = pack_size > SHADER_PACK_REAL_MIN_BYTES
+    manifest_opt_out = bool(allow_no_manifest) or (
+        shader_stamp is not None and shader_stamp.get("allow_no_manifest") is True
+    )
+    if (
+        is_real_size
+        and shader_stamp is not None
+        and shader_stamp.get("manifest_used") is False
+        and not manifest_opt_out
+    ):
+        guard_reasons.append(_NO_MANIFEST_STALE_REASON)
+
+    reflect_version = peek_reflect_sidecar_version(pack_path)
+    if reflect_version is not None:
+        stage["reflectVersion"] = reflect_version
+        if reflect_version < MIN_REFLECT_SIDECAR_VERSION:
+            guard_reasons.append(_legacy_reflect_stale_reason(reflect_version))
+
+    if guard_reasons:
+        stage["staleReasons"] = list(guard_reasons)
+        stage["checked"] = True
+        if stage.get("status") not in ("stale", "unstamped"):
+            stage["status"] = "stale"
+    return guard_reasons
+
+
+def _evaluate_shader_stage(
+    *,
+    repo_root: Path,
+    pack_path: Path,
+    current_tree: str | None,
+    current_dirty: str | None,
+    allow_no_manifest: bool = False,
+    git_runner: GitRunner | None = None,
+) -> dict[str, Any]:
+    shader_stamp, stamp_err = _read_shader_pack_stamp(pack_path)
+    stage = _evaluate_stage(
+        stage="shaders",
+        repo_root=repo_root,
+        stamp=shader_stamp,
+        tree_field="shaders_tree",
+        dirty_field="shaders_dirty_digest",
+        current_tree=current_tree,
+        current_dirty=current_dirty,
+        stamp_error=stamp_err,
+        git_runner=git_runner,
+    )
+    stage["packName"] = pack_path.name
+    if shader_stamp is not None:
+        if isinstance(shader_stamp.get("manifest_used"), bool):
+            stage["manifestUsed"] = shader_stamp["manifest_used"]
+        if isinstance(shader_stamp.get("delta_pack"), bool):
+            stage["deltaPack"] = shader_stamp["delta_pack"]
+        if isinstance(shader_stamp.get("merged"), bool):
+            stage["merged"] = shader_stamp["merged"]
+    _apply_shader_pack_guards(
+        stage,
+        pack_path,
+        shader_stamp,
+        allow_no_manifest=allow_no_manifest,
+    )
+    return stage
+
+
 def check_shader_pack_staleness(
     repo_root: Path,
     pack_path: Path,
     *,
+    allow_no_manifest: bool = False,
     git_runner: GitRunner | None = None,
 ) -> dict[str, Any]:
     """Check one explicit shader pack's `<pack>.stamp.json` against `HEAD:shaders` (plus dirty check).
 
+    Also enforces O(1) guards for real packs (> 1 MiB) built without `--manifest` and legacy
+    `<pack>.reflect.json` sidecars with top-level `"version" < 3`.
     Skips `fallback.wgsl.pack` and degrades gracefully outside git repos.
     """
     if pack_path.name.lower() == FALLBACK_SHADER_PACK_NAME:
@@ -773,26 +939,14 @@ def check_shader_pack_staleness(
             "autoPipelineDump": str(auto_dump) if auto_dump is not None else None,
         }
 
-    shader_stamp, stamp_err = _read_shader_pack_stamp(pack_path)
-    stage = _evaluate_stage(
-        stage="shaders",
+    stage = _evaluate_shader_stage(
         repo_root=repo_root,
-        stamp=shader_stamp,
-        tree_field="shaders_tree",
-        dirty_field="shaders_dirty_digest",
+        pack_path=pack_path,
         current_tree=git_state["trees"]["shaders"],
         current_dirty=git_state["dirty_digests"]["shaders"],
-        stamp_error=stamp_err,
+        allow_no_manifest=allow_no_manifest,
         git_runner=git_runner,
     )
-    stage["packName"] = pack_path.name
-    if shader_stamp is not None:
-        if isinstance(shader_stamp.get("manifest_used"), bool):
-            stage["manifestUsed"] = shader_stamp["manifest_used"]
-        if isinstance(shader_stamp.get("delta_pack"), bool):
-            stage["deltaPack"] = shader_stamp["delta_pack"]
-        if isinstance(shader_stamp.get("merged"), bool):
-            stage["merged"] = shader_stamp["merged"]
 
     is_stale = bool(stage["checked"] and stage["status"] in ("stale", "unstamped"))
     warning: str | None = None
@@ -900,11 +1054,18 @@ def _evaluate_stage(
 
 def _describe_stage_brief(stage: str, stage_info: Mapping[str, Any]) -> str:
     status = stage_info.get("status")
+    extra_reasons = [
+        r for r in (stage_info.get("staleReasons") or ()) if isinstance(r, str) and r
+    ]
     if status == "unstamped":
         stamp_error = stage_info.get("stampError")
+        parts_u: list[str] = []
         if isinstance(stamp_error, str) and stamp_error:
-            return f"{stage} (unstamped: {stamp_error})"
-        return f"{stage} (unstamped)"
+            parts_u.append(f"unstamped: {stamp_error}")
+        else:
+            parts_u.append("unstamped")
+        parts_u.extend(extra_reasons)
+        return f"{stage} ({'; '.join(parts_u)})"
     commits = stage_info.get("commitsBehind")
     dirty = bool(stage_info.get("dirty"))
     parts: list[str] = []
@@ -915,7 +1076,13 @@ def _describe_stage_brief(stage: str, stage_info: Mapping[str, Any]) -> str:
         parts.append("tree mismatch")
     if dirty:
         parts.append("uncommitted changes")
-    detail = ", ".join(parts) if parts else "stale"
+    parts.extend(extra_reasons)
+    if not parts:
+        detail = "stale"
+    elif extra_reasons and len(parts) > 1:
+        detail = "; ".join(parts)
+    else:
+        detail = ", ".join(parts)
     return f"{stage} ({detail})"
 
 
@@ -924,6 +1091,7 @@ def check_repo_artifacts_staleness(
     web_dir: Path | None,
     shader_pack_path: Path | None = None,
     *,
+    allow_no_manifest: bool = False,
     git_runner: GitRunner | None = None,
 ) -> dict[str, Any]:
     """Check staleness of repo-local `web/dist/runtime.wasm` and real shader packs (> 1 MiB).
@@ -1010,26 +1178,14 @@ def check_repo_artifacts_staleness(
             stages["recomp"]["hasGuestModules"] = _detect_has_guest_modules(wasm_path.parent)
 
     if check_shaders and shader_pack_path is not None:
-        shader_stamp, shader_stamp_err = _read_shader_pack_stamp(shader_pack_path)
-        stages["shaders"] = _evaluate_stage(
-            stage="shaders",
+        stages["shaders"] = _evaluate_shader_stage(
             repo_root=repo_root,
-            stamp=shader_stamp,
-            tree_field="shaders_tree",
-            dirty_field="shaders_dirty_digest",
+            pack_path=shader_pack_path,
             current_tree=git_state["trees"]["shaders"],
             current_dirty=git_state["dirty_digests"]["shaders"],
-            stamp_error=shader_stamp_err,
+            allow_no_manifest=allow_no_manifest,
             git_runner=git_runner,
         )
-        stages["shaders"]["packName"] = shader_pack_path.name
-        if shader_stamp is not None:
-            if isinstance(shader_stamp.get("manifest_used"), bool):
-                stages["shaders"]["manifestUsed"] = shader_stamp["manifest_used"]
-            if isinstance(shader_stamp.get("delta_pack"), bool):
-                stages["shaders"]["deltaPack"] = shader_stamp["delta_pack"]
-            if isinstance(shader_stamp.get("merged"), bool):
-                stages["shaders"]["merged"] = shader_stamp["merged"]
 
     checked_any = any(bool(info["checked"]) for info in stages.values())
     stale_stages = [
@@ -1125,6 +1281,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Record that pack-rdna2 was run with a dump manifest.json.",
     )
     p_shader.add_argument(
+        "--allow-no-manifest",
+        action="store_true",
+        help="Explicitly opt out of the no-manifest freshness guard in the written stamp.",
+    )
+    p_shader.add_argument(
         "--delta-pack",
         action="store_true",
         default=None,
@@ -1140,6 +1301,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_check.add_argument("--repo", type=Path, default=DEFAULT_REPO_ROOT, help="Repository root.")
     p_check.add_argument("--web-dir", type=Path, default=None, help="Web directory (default: <repo>/web).")
     p_check.add_argument("--shader-pack", type=Path, default=None, help="Shader pack path to check.")
+    p_check.add_argument(
+        "--allow-no-manifest",
+        action="store_true",
+        help="Opt out of flagging real (>1 MiB) shader packs stamped with manifest_used=false.",
+    )
     p_check.add_argument("--json", action="store_true", help="Emit structured JSON report.")
 
     p_check_wasm = sub.add_parser(
@@ -1162,6 +1328,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         p_check_shader.add_argument("--pack", type=Path, required=True, help="Path to the .wgsl.pack file.")
         p_check_shader.add_argument("--repo", type=Path, default=DEFAULT_REPO_ROOT, help="Repository root.")
+        p_check_shader.add_argument(
+            "--allow-no-manifest",
+            action="store_true",
+            help="Opt out of flagging real (>1 MiB) shader packs stamped with manifest_used=false.",
+        )
         p_check_shader.add_argument("--json", action="store_true", help="Emit structured JSON report.")
 
     args = parser.parse_args(argv)
@@ -1181,6 +1352,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.pack,
             repo_root=args.repo,
             manifest_used=bool(args.manifest_used),
+            allow_no_manifest=bool(args.allow_no_manifest),
             delta_pack=args.delta_pack,
         )
         print(f"[stamp] wrote {out.name}")
@@ -1192,7 +1364,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "check":
         web_dir = args.web_dir if args.web_dir is not None else (args.repo / "web")
-        report = check_repo_artifacts_staleness(args.repo, web_dir, args.shader_pack)
+        report = check_repo_artifacts_staleness(
+            args.repo,
+            web_dir,
+            args.shader_pack,
+            allow_no_manifest=bool(args.allow_no_manifest),
+        )
         if args.json:
             print(json.dumps(report, indent=2))
         elif report["hasStale"]:
@@ -1213,7 +1390,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1 if report["stale"] else 0
 
     if args.command in ("check-shader-stamp", "check-shader-pack"):
-        report = check_shader_pack_staleness(args.repo, args.pack)
+        report = check_shader_pack_staleness(
+            args.repo,
+            args.pack,
+            allow_no_manifest=bool(args.allow_no_manifest),
+        )
         if args.json:
             print(json.dumps(report, indent=2))
         elif report["stale"]:

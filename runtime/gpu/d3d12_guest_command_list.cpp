@@ -22,6 +22,7 @@
 #include "gpu/gpu_va_watch.h"
 #include "gpu/promoted_copy_convert.h"
 #include "gpu/readback_scratch_guard.h"
+#include "gpu/state_bridge_prune.h"
 #include "os/guest_window.h"
 #include "os/os_shim.h"
 #include "os/thread_spans.h"
@@ -578,7 +579,7 @@ struct CommandListAux {
                     }
                 }
             }
-            occupied.clear();
+            bridge::prune::clear_and_trim_vector(occupied, bridge::prune::kCmdListEntryFloor);
             constexpr size_t kMaxRetainedSlots = 4096u;
             if (slots.size() > kMaxRetainedSlots) {
                 std::vector<const com::ComObject*>().swap(slots);
@@ -701,6 +702,7 @@ struct CommandListAux {
     uint64_t depth_srv_sync_refreshes = 0;
     uint64_t resolves_emitted = 0;
     uint64_t resolves_fallback = 0;
+    std::vector<ComputeReadbackDedup::ScopedRelease> compute_readback_leases;
 
     static void trim_scratch(std::vector<uint8_t>& buf) noexcept {
         buf.clear();
@@ -748,11 +750,12 @@ struct CommandListAux {
         pinned_set.clear();
         depth_twin.reset();
         ++depth_write_epoch;
-        deferred_meta.clear();
+        bridge::prune::clear_and_trim_vector(deferred_meta, bridge::prune::kCmdListEntryFloor);
         depth_srv_sync_flushes = 0;
         depth_srv_sync_refreshes = 0;
         resolves_emitted = 0;
         resolves_fallback = 0;
+        compute_readback_leases.clear();
     }
 };
 
@@ -834,63 +837,10 @@ enum class CopySampleKind : uint8_t {
 };
 
 CopySampleKind copy_sample_kind(pso::WgpuTextureFormat fmt) noexcept {
-    using F = pso::WgpuTextureFormat;
-    switch (fmt) {
-    case F::Depth16Unorm:
-    case F::Depth24Plus:
-    case F::Depth24PlusStencil8:
-    case F::Depth32Float:
-    case F::Depth32FloatStencil8:
-        return CopySampleKind::Depth;
-    case F::R8Uint:
-    case F::R16Uint:
-    case F::R32Uint:
-    case F::Rg8Uint:
-    case F::Rg16Uint:
-    case F::Rg32Uint:
-    case F::Rgba8Uint:
-    case F::Rgba16Uint:
-    case F::Rgba32Uint:
-    case F::Rgb10a2Uint:
-        return CopySampleKind::Uint;
-    case F::R8Sint:
-    case F::R16Sint:
-    case F::R32Sint:
-    case F::Rg8Sint:
-    case F::Rg16Sint:
-    case F::Rg32Sint:
-    case F::Rgba8Sint:
-    case F::Rgba16Sint:
-    case F::Rgba32Sint:
-        return CopySampleKind::Sint;
-    case F::R8Unorm:
-    case F::R8Snorm:
-    case F::R16Unorm:
-    case F::R16Snorm:
-    case F::R16Float:
-    case F::R32Float:
-    case F::Rg8Unorm:
-    case F::Rg8Snorm:
-    case F::Rg16Unorm:
-    case F::Rg16Snorm:
-    case F::Rg16Float:
-    case F::Rg32Float:
-    case F::Rgba8Unorm:
-    case F::Rgba8UnormSrgb:
-    case F::Rgba8Snorm:
-    case F::Bgra8Unorm:
-    case F::Bgra8UnormSrgb:
-    case F::Rgb10a2Unorm:
-    case F::Rg11b10Ufloat:
-    case F::Rgb9e5Ufloat:
-    case F::Rgba16Unorm:
-    case F::Rgba16Snorm:
-    case F::Rgba16Float:
-    case F::Rgba32Float:
+    if (fmt == pso::WgpuTextureFormat::Rgb9e5Ufloat) {
         return CopySampleKind::Float;
-    default:
-        return CopySampleKind::Unsupported;
     }
+    return static_cast<CopySampleKind>(classify_msaa_resolve_format(fmt));
 }
 
 pso::WgpuTextureFormat linear_copy_view_format(pso::WgpuTextureFormat fmt) noexcept {
@@ -1283,7 +1233,8 @@ TextureCopyPlan plan_gpu_texture_copy_shader(Device& dev, const Resource* dst, c
     if (src->desc().SampleCount > 1u || dst->desc().SampleCount > 1u) {
         return plan;
     }
-    if ((src->desc().Flags & ResourceFlags::DenyShaderResource) != 0u) {
+    if ((src->desc().Flags & ResourceFlags::DenyShaderResource) != 0u &&
+        !is_depth_dxgi_format(src->desc().Format)) {
         return plan;
     }
     bridge::TextureInfo dst_info{}, src_info{};
@@ -1842,6 +1793,13 @@ void sync_depth_srvs_for_tables(Device& dev, CommandListAux& aux, CommandListAux
     cache.table_count = cached_tables;
 }
 
+void note_depth_copied_both(CommandListAux& aux, bridge::CommandListBridge& bridge, uint32_t texture_id,
+                            uint32_t base_mip, uint32_t mips, uint32_t base_layer, uint32_t layers) {
+    aux.depth_twin.note_depth_copied(texture_id, base_mip, mips, base_layer, layers);
+    aux.note_depth_modified();
+    bridge.note_depth_written(texture_id, base_mip, mips, base_layer, layers);
+}
+
 }  // namespace
 
 CommandListDynamicStateSnapshot inspect_command_list_state(const CommandList* list) {
@@ -1876,6 +1834,10 @@ const bridge::DepthTwinTracker* inspect_command_list_depth_twin(const CommandLis
     std::lock_guard<std::mutex> lock(g_aux_mutex);
     const auto it = g_aux_map.find(list);
     return (it != g_aux_map.end() && it->second) ? &it->second->depth_twin : nullptr;
+}
+
+const bridge::DepthTwinTracker* inspect_command_list_bridge_depth_twin(const CommandList* list) {
+    return list != nullptr ? &list->bridge_state().depth_twin_tracker() : nullptr;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2007,6 +1969,7 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
         parts[i].clear();
     }
     device.begin_submission();
+    device.readbacks().poll_nonblocking();
     for (CommandList* list : resolved) {
         list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
     }
@@ -2134,27 +2097,28 @@ Resource* CommandList::resource(const InterfaceArg<IResourceHost>& arg) const {
 }
 
 void CommandList::reset(PipelineState* initial_state) {
-    // A list keeps its encoder between recordings; one burst (a load-time upload) left it at its largest
-    // recording for good, ~0.9 GiB of malloc over the lists of a boot (#2419).
-    constexpr size_t kListEncoderFloor = size_t{256} << 10;
-    encoder_.clear_and_trim(kListEncoderFloor);
-    deferred_.clear();
-    immediate_writes_.clear();
-    readbacks_.clear();
-    compute_written_.clear();
+    // A list keeps its encoder and per-recording vectors between recordings; one burst (a load-time
+    // upload or spike) would leave them at peak capacity forever (#2419). Trim excess above 4x recent
+    // recording size and floor while keeping steady-state recording zero-alloc.
+    encoder_.clear_and_trim(bridge::prune::kListEncoderByteFloor);
+    bridge::prune::clear_and_trim_vector(deferred_, bridge::prune::kCmdListEntryFloor);
+    bridge::prune::clear_and_trim_vector(immediate_writes_, bridge::prune::kCmdListEntryFloor);
+    bridge::prune::clear_and_trim_vector(readbacks_, bridge::prune::kCmdListEntryFloor);
+    bridge::prune::clear_and_trim_vector(compute_written_, bridge::prune::kCmdListEntryFloor);
     graphics_root_args_ = {};
     graphics_root_signature_ = nullptr;
     vertex_buffers_ = {};
     index_buffer_ = {};
-    rtv_handles_.clear();
+    bridge::prune::clear_and_trim_vector(rtv_handles_, bridge::prune::kCmdListEntryFloor);
     dsv_handle_ = 0;
     rect_list_ = false;
-    rect_expansions_.clear();
+    bridge::prune::clear_and_trim_vector(rect_expansions_, bridge::prune::kCmdListEntryFloor);
     rect_buffers_used_ = 0;
     bridge_vb_views_ = {};
-    pinned_.clear();
+    bridge::prune::clear_and_trim_vector(pinned_, bridge::prune::kCmdListEntryFloor);
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
+    last_pso_was_compute_ = false;
     aux_of(this).reset_all();
     bridge_.Reset(nullptr);
     bridge_.SetMeshPipelineState(nullptr);
@@ -2207,6 +2171,7 @@ void CommandList::ClearState(InterfaceArg<IPipelineStateHost> state) {
     // Keep the recorded packets; drop the bound state to D3D12 defaults and rebind `state`.
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
+    last_pso_was_compute_ = false;
     graphics_root_args_ = {};
     graphics_root_signature_ = nullptr;
     vertex_buffers_ = {};
@@ -2230,6 +2195,7 @@ void CommandList::ClearState(InterfaceArg<IPipelineStateHost> state) {
 }
 
 void CommandList::bind_pipeline(PipelineState* state) {
+    last_pso_was_compute_ = state->is_compute();
     CommandListAux& aux = aux_of(this);
     if (state->resolved()) {
         if (state->is_compute()) {
@@ -2511,10 +2477,31 @@ void CommandList::describe_skipped_draw(const char* call, uint32_t count, uint32
     device_->add_skipped_draw_report(s);
 }
 
-void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t start_vertex, uint32_t start_instance) {
-    if (!usable()) {
-        return;
+namespace {
+template <typename RootArgs>
+void sync_graphics_depth_srvs(Device& dev, CommandListAux& aux, const d3d::RootSignature* bound,
+                              const PipelineState* pso, const RootArgs& args) {
+    const d3d::RootSignature* rs = bound != nullptr ? bound
+        : ((pso != nullptr && pso->graphics_source() != nullptr && pso->graphics_source()->root_signature)
+               ? &pso->graphics_source()->root_signature->signature() : nullptr);
+    sync_depth_srvs_for_tables(dev, aux, aux.graphics_srv_sync, rs, [&](size_t p) -> uint64_t {
+        return p < args.size() && args[p].kind == 1 ? args[p].value : 0ull;
+    });
+}
+void note_graphics_depth_written(CommandListAux& aux, const PipelineState* pso) {
+    if (aux.bound_dsv.resource_id == 0 || aux.bound_dsv.depth_read_only) { return; }
+    const GraphicsPsoSource* src = pso != nullptr ? pso->graphics_source() : nullptr;
+    if (src == nullptr || (src->desc.DepthStencilState.DepthEnable &&
+                           src->desc.DepthStencilState.DepthWriteMask != pso::D3D12DepthWriteMask::Zero)) {
+        aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
+                                          aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
+        aux.note_depth_modified();
     }
+}
+}  // namespace
+
+void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t start_vertex, uint32_t start_instance) {
+    if (!usable()) { return; }
     note_draw_for_dump();
     DrawOutcome outcome(bridge_);
     outcome.fallback = Work::DrawsRectList;
@@ -2527,16 +2514,7 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
         return;
     }
     CommandListAux& aux = aux_of(this);
-    const d3d::RootSignature* active_rs =
-        graphics_root_signature_ != nullptr
-            ? graphics_root_signature_
-            : ((graphics_pso_ != nullptr && graphics_pso_->graphics_source() != nullptr &&
-                graphics_pso_->graphics_source()->root_signature)
-                   ? &graphics_pso_->graphics_source()->root_signature->signature()
-                   : nullptr);
-    sync_depth_srvs_for_tables(*device_, aux, aux.graphics_srv_sync, active_rs, [&](size_t p) -> uint64_t {
-        return p < graphics_root_args_.size() && graphics_root_args_[p].kind == 1 ? graphics_root_args_[p].value : 0ull;
-    });
+    sync_graphics_depth_srvs(*device_, aux, graphics_root_signature_, graphics_pso_, graphics_root_args_);
     if (rect_list_) {
         aux.rect_why_scratch.clear();
         if (!expand_rect_list_draw(vertices, instances, start_vertex, start_instance, &aux.rect_why_scratch)) {
@@ -2547,19 +2525,8 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
     const uint64_t drawn_before = bridge_.stats().draws;
     const uint64_t dropped = bridge_.stats().draws_skipped;
     bridge_.DrawInstanced(vertices, instances, start_vertex, start_instance);
-    if (bridge_.stats().draws != drawn_before && aux.bound_dsv.resource_id != 0 && !aux.bound_dsv.depth_read_only) {
-        const GraphicsPsoSource* src = graphics_pso_ != nullptr ? graphics_pso_->graphics_source() : nullptr;
-        const bool depth_writes = src == nullptr || (src->desc.DepthStencilState.DepthEnable &&
-                                                     src->desc.DepthStencilState.DepthWriteMask != pso::D3D12DepthWriteMask::Zero);
-        if (depth_writes) {
-            aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
-                                              aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
-            aux.note_depth_modified();
-        }
-    }
-    if (bridge_.stats().draws_skipped != dropped) {
-        describe_dropped_draw("DrawInstanced", vertices, instances);
-    }
+    if (bridge_.stats().draws != drawn_before) { note_graphics_depth_written(aux, graphics_pso_); }
+    if (bridge_.stats().draws_skipped != dropped) { describe_dropped_draw("DrawInstanced", vertices, instances); }
 }
 
 namespace {
@@ -2899,16 +2866,7 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
         return;
     }
     CommandListAux& aux = aux_of(this);
-    const d3d::RootSignature* active_rs =
-        graphics_root_signature_ != nullptr
-            ? graphics_root_signature_
-            : ((graphics_pso_ != nullptr && graphics_pso_->graphics_source() != nullptr &&
-                graphics_pso_->graphics_source()->root_signature)
-                   ? &graphics_pso_->graphics_source()->root_signature->signature()
-                   : nullptr);
-    sync_depth_srvs_for_tables(*device_, aux, aux.graphics_srv_sync, active_rs, [&](size_t p) -> uint64_t {
-        return p < graphics_root_args_.size() && graphics_root_args_[p].kind == 1 ? graphics_root_args_[p].value : 0ull;
-    });
+    sync_graphics_depth_srvs(*device_, aux, graphics_root_signature_, graphics_pso_, graphics_root_args_);
     if (skip_rect_list_draw("DrawIndexedInstanced", indices, instances,
                             "indexed rectangle-list topology (not expanded; the title draws none)")) {
         return;
@@ -2916,19 +2874,8 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
     const uint64_t drawn_before = bridge_.stats().draws;
     const uint64_t dropped = bridge_.stats().draws_skipped;
     bridge_.DrawIndexedInstanced(indices, instances, start_index, base_vertex, start_instance);
-    if (bridge_.stats().draws != drawn_before && aux.bound_dsv.resource_id != 0 && !aux.bound_dsv.depth_read_only) {
-        const GraphicsPsoSource* src = graphics_pso_ != nullptr ? graphics_pso_->graphics_source() : nullptr;
-        const bool depth_writes = src == nullptr || (src->desc.DepthStencilState.DepthEnable &&
-                                                     src->desc.DepthStencilState.DepthWriteMask != pso::D3D12DepthWriteMask::Zero);
-        if (depth_writes) {
-            aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
-                                              aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
-            aux.note_depth_modified();
-        }
-    }
-    if (bridge_.stats().draws_skipped != dropped) {
-        describe_dropped_draw("DrawIndexedInstanced", indices, instances);
-    }
+    if (bridge_.stats().draws != drawn_before) { note_graphics_depth_written(aux, graphics_pso_); }
+    if (bridge_.stats().draws_skipped != dropped) { describe_dropped_draw("DrawIndexedInstanced", indices, instances); }
 }
 
 void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
@@ -2982,6 +2929,41 @@ void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
                 drop_table().record(id, DropTable::Reason::Bridge, true);
             }
         }
+    }
+}
+
+void CommandList::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
+    if (!usable()) { return; }
+    note_draw_for_dump();
+    if (graphics_pso_ == nullptr || graphics_pso_->mesh() == nullptr || !graphics_pso_->resolved()) {
+        DrawOutcome outcome(bridge_);
+        outcome.identities = graphics_pso_ != nullptr ? &graphics_pso_->shader_identities() : nullptr;
+        outcome.fallback = (graphics_pso_ != nullptr && !graphics_pso_->resolved() &&
+                            graphics_pso_->unsupported_reason().empty())
+                               ? Work::DrawsNoShaderModule : Work::DrawsMeshPipeline;
+        device_->note_skipped_draw();
+        describe_skipped_draw("DispatchMesh", x, y,
+                              graphics_pso_ == nullptr ? "no mesh pipeline state bound"
+                              : (!graphics_pso_->resolved() ? "pipeline state without shader modules"
+                                                            : "bound pipeline state is not a mesh pipeline"));
+        return;
+    }
+    if ((x == 0 || y == 0 || z == 0) && x <= bridge::kMaxIndirectWorkgroups && y <= bridge::kMaxIndirectWorkgroups &&
+        z <= bridge::kMaxIndirectWorkgroups) {
+        (void)bridge_.DispatchMesh(x, y, z);
+        return;
+    }
+    DrawOutcome outcome(bridge_);
+    outcome.identities = &graphics_pso_->shader_identities();
+    CommandListAux& aux = aux_of(this);
+    sync_graphics_depth_srvs(*device_, aux, graphics_root_signature_, graphics_pso_, graphics_root_args_);
+    const uint64_t drawn_before = bridge_.stats().draws;
+    const va_watch::ScopedWork work("DispatchMesh", outcome.identities->empty() ? 0 : outcome.identities->front());
+    const bool ok = bridge_.DispatchMesh(x, y, z);
+    if (bridge_.stats().draws != drawn_before) { note_graphics_depth_written(aux, graphics_pso_); }
+    if (!ok) {
+        device_->note_skipped_draw();
+        describe_dropped_draw("DispatchMesh", x, y);
     }
 }
 
@@ -3132,6 +3114,9 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
             pin_unique(aux, pinned_, dst);
             device_->sync_bound_texture_memory(src->id(), encoder_);
             bridge_.ResourceBarrier(0, nullptr);
+            if (is_depth_dxgi_format(src->desc().Format)) {
+                bridge_.flush_depth_and_stencil_twins(src->id());
+            }
             const uint32_t mips = std::max<uint32_t>(1u, dst->mip_levels());
             const uint32_t layers = plan.is_3d ? 1u : std::max<uint32_t>(1u, dst->array_layers());
             bool all_ok = true;
@@ -3157,9 +3142,7 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
                 }
             }
             if (is_depth_dxgi_format(dst->desc().Format)) {
-                CommandListAux& aux = aux_of(this);
-                aux.depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
-                aux.note_depth_modified();
+                note_depth_copied_both(aux, bridge_, dst->id(), 0, 0, 0, 0);
             }
             device_->note_texture_copy_destination(dst->id());
             if (all_ok) {
@@ -3167,9 +3150,7 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
             }
         }
         if (is_depth_dxgi_format(dst->desc().Format)) {
-            CommandListAux& aux = aux_of(this);
-            aux.depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
-            aux.note_depth_modified();
+            note_depth_copied_both(aux_of(this), bridge_, dst->id(), 0, 0, 0, 0);
         }
         count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
@@ -3322,10 +3303,8 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
                 return;  // identical in-place copy is a no-op
             }
             if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-                CommandListAux& aux = aux_of(this);
-                aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                                 dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
-                aux.note_depth_modified();
+                note_depth_copied_both(aux_of(this), bridge_, dst_tex->id(), dst_sub.mip, 1u,
+                                       dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
             }
             count_work(Work::CopySkipOverlap);
             device_->note_unsupported_copy(
@@ -3357,22 +3336,21 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
             pin_unique(aux, pinned_, dst_tex);
             device_->sync_bound_texture_memory(src_tex->id(), encoder_);
             bridge_.ResourceBarrier(0, nullptr);
+            if (is_depth_dxgi_format(src_tex->desc().Format)) {
+                bridge_.flush_depth_and_stencil_twins(src_tex->id());
+            }
             if (emit_gpu_texture_subresource_copy(*device_, plan, dst_tex->id(), src_tex->id(), spec, encoder_)) {
                 if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-                    CommandListAux& aux = aux_of(this);
-                    aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                                     dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
-                    aux.note_depth_modified();
+                    note_depth_copied_both(aux, bridge_, dst_tex->id(), dst_sub.mip, 1u,
+                                           dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
                 }
                 device_->note_texture_copy_destination(dst_tex->id());
                 return;
             }
         }
         if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-            CommandListAux& aux = aux_of(this);
-            aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                             dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
-            aux.note_depth_modified();
+            note_depth_copied_both(aux_of(this), bridge_, dst_tex->id(), dst_sub.mip, 1u,
+                                   dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
         }
         count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
@@ -3508,8 +3486,7 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
     deferred_.push_back(wr);
     aux.deferred_meta.push_back(CommandListAux::DeferredMeta{.copy_conv = conv.kind});
     if (is_depth_dxgi_format(tex->desc().Format)) {
-        aux.depth_twin.note_depth_copied(tex->id(), sub_info.mip, 1u, origin_z, d);
-        aux.note_depth_modified();
+        note_depth_copied_both(aux, bridge_, tex->id(), sub_info.mip, 1u, origin_z, d);
     }
     device_->note_texture_copy_destination(tex->id());
 }
@@ -3541,25 +3518,29 @@ void CommandList::record_readback(GpuOpcode opcode, const void* payload, uint32_
 }
 
 void CommandList::issue_readbacks() {
+    CommandListAux* aux = nullptr;
+    size_t lease_idx = 0;
     for (const ReadbackRecord& r : readbacks_) {
         if (!r.retile) {
             const uint32_t seq = device_->readbacks().issue(r.guest_va, r.bytes);
             encoder_.patch(r.seq_offset, &seq, sizeof(seq));
             continue;
         }
-        // Backlog 8: the bytes land in a scratch buffer of this execution (pre-filled with a sentinel
-        // so a read-back that never wrote is told apart); the completion re-tiles them into the guest
-        // surface and marks it written. Nothing is written unless the GPU result arrived.
-        // #2419: with the opt-in read-back guard (readback_scratch_guard.h) the scratch has canaries
-        // and is quarantined after release, so a late consumer write is reported, not a heap corruption.
+        // Backlog 8 / #2419: speculative compute-texture read-backs run on the non-blocking
+        // DoneBlock (never park guest fences), re-tile into guest memory, and release dedup.
+        if (aux == nullptr) aux = &aux_of(this);
+        std::shared_ptr<ComputeReadbackDedup::ScopedRelease> lease;
+        if (lease_idx < aux->compute_readback_leases.size() && aux->compute_readback_leases[lease_idx]) {
+            lease = std::make_shared<ComputeReadbackDedup::ScopedRelease>(std::move(aux->compute_readback_leases[lease_idx]));
+        }
+        ++lease_idx;
         const size_t scratch_bytes = static_cast<size_t>(r.retile_plan.linear_bytes);
         readback_guard::Guard& guard = readback_guard::global();
         uint64_t guard_gen = 0;
         std::shared_ptr<uint8_t> scratch;
         if (guard.enabled()) {
-            scratch = guard.allocate(scratch_bytes,
-                                     reinterpret_cast<const std::atomic<uint32_t>*>(device_->readbacks().done_address()),
-                                     &guard_gen);
+            const auto* nb_done = reinterpret_cast<const std::atomic<uint32_t>*>(device_->readbacks().nonblocking_done_address());
+            scratch = guard.allocate(scratch_bytes, nb_done, &guard_gen);
         }
         if (!scratch) {
             auto vec = std::make_shared<std::vector<uint8_t>>(scratch_bytes);
@@ -3572,32 +3553,29 @@ void CommandList::issue_readbacks() {
         const uint64_t cpu_va = r.retile_cpu_va;
         Device* const dev = device_.get();
         const uint32_t tex_id = r.retile_texture_id;
-        const uint32_t seq = device_->readbacks().issue_with_completion(
-            0, 0, ReadbackKind::Texture, 0u, [scratch, scratch_bytes, guard_gen, plan, cpu_va, dev, tex_id]() {
-                if (guard_gen != 0) {
-                    readback_guard::global().note_completed(guard_gen);
-                }
+        const uint32_t seq = device_->readbacks().issue_nonblocking_with_completion(
+            0, scratch_bytes, ReadbackKind::SpeculativeComputeTexture, tex_id,
+            [scratch, scratch_bytes, guard_gen, plan, cpu_va, dev, tex_id, lease = std::move(lease)]() {
+                if (guard_gen != 0) readback_guard::global().note_completed(guard_gen);
                 void* host = com::guest_to_host(cpu_va, static_cast<size_t>(plan.surface_bytes));
                 if (host != nullptr &&
                     compute_readback::retile_into_guest(plan, scratch.get(), scratch_bytes,
                                                         static_cast<uint8_t*>(host),
                                                         static_cast<size_t>(plan.surface_bytes))) {
                     os::guest_window::mark_written(cpu_va, static_cast<size_t>(plan.surface_bytes));
-                    // Host-originated write: remember its hash so it is not mistaken for a guest write.
                     dev->note_texture_readback_retiled(tex_id, cpu_va, static_cast<size_t>(plan.surface_bytes));
                     count_work(Work::ComputeTextureRetiled);
                 } else {
                     count_work(Work::ComputeTextureRetileDiscarded);
                 }
+                if (lease) lease->reset();
+                else dev->readbacks().compute_dedup().release(tex_id, plan.mip);
             });
         encoder_.patch(r.seq_offset, &seq, sizeof(seq));
-        if (guard_gen != 0) {
-            guard.set_seq(guard_gen, seq);
-        }
+        if (guard_gen != 0) guard.set_seq(guard_gen, seq);
     }
-    if (!readbacks_.empty()) {
-        readback_guard::global().sweep();
-    }
+    if (aux != nullptr) aux->compute_readback_leases.clear();
+    if (!readbacks_.empty()) readback_guard::global().sweep();
 }
 
 // Backlog 8: a compute pass wrote a float texture the title reads on the CPU (ocean height /
@@ -3611,6 +3589,9 @@ void CommandList::emit_compute_texture_readbacks() {
     if (compute_written_.empty()) {
         return;
     }
+    device_->readbacks().poll_nonblocking();
+    ComputeReadbackDedup& dedup = device_->readbacks().compute_dedup();
+    const uint64_t present_epoch = std::max(device_->presents(), device_->present_epoch());
     constexpr size_t kMaxPerList = 4;
     constexpr uint64_t kMaxBytesPerList = 2ull << 20;
     std::vector<bridge::CommandListBridge::WrittenTexture> written;
@@ -3643,6 +3624,10 @@ void CommandList::emit_compute_texture_readbacks() {
         if (cpu_va == 0 || com::guest_to_host(cpu_va, static_cast<size_t>(plan.surface_bytes)) == nullptr) {
             continue;
         }
+        if (!dedup.try_acquire(tt.resource_id, plan.mip, present_epoch)) {
+            continue;
+        }
+        ComputeReadbackDedup::ScopedRelease lease(&dedup, tt.resource_id, plan.mip);
         GpuReadbackTexturePayload p{};
         p.texture_id = tt.resource_id;
         p.mip_level = plan.mip;
@@ -3652,7 +3637,7 @@ void CommandList::emit_compute_texture_readbacks() {
         p.bytes_per_row = plan.row_bytes;
         p.rows_per_image = plan.mip_height;
         p.dst_size = plan.linear_bytes;
-        p.done_addr = device_->readbacks().done_address();
+        p.done_addr = device_->readbacks().nonblocking_done_address();
         const size_t at = bridge_.Readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tt.resource_id);
         if (at == SIZE_MAX) {
             continue;
@@ -3664,6 +3649,7 @@ void CommandList::emit_compute_texture_readbacks() {
         r.retile_cpu_va = cpu_va;
         r.retile_texture_id = tt.resource_id;
         readbacks_.push_back(r);
+        aux_of(this).compute_readback_leases.push_back(std::move(lease));
         device_->note_texture_readback_pending(tt.resource_id);
         count_work(Work::ComputeTextureReadbacks);
         total += plan.linear_bytes;
@@ -3842,20 +3828,21 @@ void CommandList::ResolveSubresource(com::CallContext& ctx) {
     pin_unique(aux, pinned_, dst);
     const bool depth_resolve = is_depth_dxgi_format(format) || is_depth_dxgi_format(dst->desc().Format);
     if (depth_resolve) {
-        aux.depth_twin.note_depth_copied(dst->id(), dst_sub.mip, 1u, dst_sub.layer, 1u);
-        aux.note_depth_modified();
+        note_depth_copied_both(aux, bridge_, dst->id(), dst_sub.mip, 1u, dst_sub.layer, 1u);
     }
     device_->note_texture_copy_destination(dst->id());
 
     // Flush pending clears and close any active render pass before emitting the resolve pass.
     bridge_.ResourceBarrier(0, nullptr);
 
-    const bool src_sampleable = (src->desc().Flags & ResourceFlags::DenyShaderResource) == 0u;
+    const bool src_sampleable = (src->desc().Flags & ResourceFlags::DenyShaderResource) == 0u ||
+                                src->desc().SampleCount > 1u || is_depth_dxgi_format(src->desc().Format);
     const bool dst_attachable =
         depth_resolve ? ((dst->desc().Flags & ResourceFlags::AllowDepthStencil) != 0u)
                       : ((dst->desc().Flags & ResourceFlags::AllowRenderTarget) != 0u);
-    if (src->desc().SampleCount > 1u && src_sub.mip == 0u && src_sampleable && dst_attachable &&
-        device_->emit_msaa_resolve(dst->id(), dst_sub.mip, dst_sub.layer, src->id(), src_sub.layer, format, encoder_)) {
+    if (src->desc().SampleCount > 1u && src_sub.mip == 0u && src_sampleable &&
+        device_->emit_msaa_resolve(dst->id(), dst_sub.mip, dst_sub.layer, src->id(), src_sub.layer, format, encoder_,
+                                   dst_attachable)) {
         ++aux.resolves_emitted;
         return;
     }
@@ -4317,9 +4304,9 @@ void CommandList::WriteValue64(uint64_t address, uint32_t a2, uint64_t value, ui
         note("ID3D12GraphicsCommandList Xbox slot 74: invalid address " + hex(address));
         return;
     }
-    if (a2 != 7 || a4 != 1) {
+    if (a2 != 7 || (a4 != 0 && a4 != 1)) {
         note("ID3D12GraphicsCommandList Xbox slot 74: arguments " + hex(a2) + ", " + hex(a4) +
-             " differ from the observed (7, 1); not interpreted");
+             " differ from the observed (7, 0)/(7, 1); not interpreted");
     }
     immediate_writes_.push_back(ImmediateWrite{address, value, 8});
 }
@@ -5122,12 +5109,16 @@ void CommandList::ClearDepthStencilView(uint64_t dsv, uint32_t flags, float dept
         }
     }
 
-    if ((flags & bridge::DepthTwinTracker::kClearFlagDepth) != 0u && dv != nullptr && dv->resource_id != 0) {
+    if (dv != nullptr && dv->resource_id != 0) {
         const uint32_t layers = dv->array_size != 0 ? dv->array_size : 1u;
-        CommandListAux& aux = aux_of(this);
-        aux.depth_twin.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice,
-                                          layers, /*full_subresource=*/rect_count == 0u);
-        aux.note_depth_modified();
+        const bool full_sub = rect_count == 0u;
+        if ((flags & bridge::DepthTwinTracker::kClearFlagDepth) != 0u) {
+            CommandListAux& aux = aux_of(this);
+            aux.depth_twin.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice,
+                                              layers, full_sub);
+            aux.note_depth_modified();
+        }
+        bridge_.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice, layers, full_sub);
     }
 
     bridge_.ClearDepthStencilView(d3d::CpuDescriptorHandle{dsv}, flags, clean_depth, stencil,
@@ -5250,7 +5241,7 @@ constexpr com::MethodDesc kCommandListMethods[] = {
     CL::method<&H::RSSetShadingRate>("RSSetShadingRate"),                             // 126
     CL::method<&H::RSSetShadingRateImage>("RSSetShadingRateImage"),                   // 127
     CL::method<&H::XboxSlot<128>>("Xbox slot 128"),                                   // 128
-    CL::method<&H::XboxSlot<129>>("Xbox slot 129"),                                   // 129
+    CL::method<&H::DispatchMesh>("DispatchMesh (Xbox slot 129)"),                     // 129
     CL::stub(nullptr),                                                                // 130
     CL::method<&H::XboxSlot<131>>("Xbox slot 131 (register write)"),                  // 131
     CL::method<&H::XboxSlot<132>>("Xbox slot 132 (register write)"),                  // 132
