@@ -1709,8 +1709,12 @@ def _discover_shader_pack_name_in_dir(shaders_dir: Path) -> str | None:
 
 
 def can_serve_shader_pack_in_place(shader_pack: Path) -> bool:
-    """Return True when `serve_local.py --shaders <shader_pack.parent>` selects `shader_pack` directly."""
-    if not shader_pack.is_file():
+    """True when `shader_pack` is named `splash.wgsl.pack` and `serve_local.py --shaders <parent>` selects it.
+
+    The loader only asks for `splash.wgsl.pack` (then the bundled fallback), so a pack under any other
+    name must be staged under that name, however large it is.
+    """
+    if shader_pack.name != shader_pack_guard.CANONICAL_PACK_NAME or not shader_pack.is_file():
         return False
     discovered = _discover_shader_pack_name_in_dir(shader_pack.parent)
     return discovered == shader_pack.name
@@ -1851,19 +1855,27 @@ def prepare_shader_serving_dir(
     """Resolve the `/shaders/` serving directory without copying multi-GB packs unnecessarily.
 
     - When `prefer_in_place=True` (e.g. WGPK v2 / large packs > 64 MiB), serves `shader_pack.parent`
-      directly in place whenever `serve_local.py` would discover `shader_pack` as the active pack
+      directly in place when the pack is already `splash.wgsl.pack` and `serve_local.py` selects it
       (zero copy, works across drives).
-    - Otherwise stages into `stage_dir` using zero-copy hardlinks first (`os.link`); if a cross-volume
-      hardlink fails and in-place serving is unambiguous, serves `shader_pack.parent` in place rather
-      than copying multi-GB packs; only falls back to `atomic_copy_file` when isolated staging is required.
+    - Otherwise stages it as `splash.wgsl.pack` into `stage_dir` using zero-copy hardlinks first
+      (`os.link`); a failed cross-volume hardlink serves in place when that is allowed (above), else
+      copies. A pack under another name is never served in place: the loader would not ask for it.
+    - Either way, verifies by file size that the served `splash.wgsl.pack` is the given pack.
     """
     if not shader_pack.is_file():
         raise RunnerError(f"shader pack not found: {basename_label(shader_pack)}")
 
+    def verified(served_dir: Path, staged: list[dict[str, Any]]) -> tuple[Path, list[dict[str, Any]]]:
+        try:
+            shader_pack_guard.verify_staged(served_dir, shader_pack)
+        except shader_pack_guard.PackGuardError as exc:
+            raise RunnerError(str(exc)) from exc
+        return served_dir, staged
+
     in_place_ok = can_serve_shader_pack_in_place(shader_pack)
     if prefer_in_place and in_place_ok:
         planned = plan_shader_staging(shader_pack, stage_dir, prefer_in_place=True)
-        return (
+        return verified(
             shader_pack.parent,
             [
                 {
@@ -1908,7 +1920,7 @@ def prepare_shader_serving_dir(
             except OSError:
                 # Avoid copying a multi-GB pack across drives when in-place serving is unambiguous.
                 if idx == 0 and in_place_ok:
-                    return (
+                    return verified(
                         shader_pack.parent,
                         [
                             {
@@ -1933,7 +1945,7 @@ def prepare_shader_serving_dir(
                 "method": method,
             }
         )
-    return stage_dir, staged
+    return verified(stage_dir, staged)
 
 
 def atomic_write_bytes(payload: bytes, dst: Path) -> None:

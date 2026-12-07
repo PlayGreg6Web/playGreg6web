@@ -5495,20 +5495,23 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
             touch(pack, fx.base, "WGPKv2-payload")
             touch(sidecar, fx.base, '{"schema":"playgta6-stage-reflection","stages":{}}')
 
-            # 1. With prefer_in_place=True, unambiguous pack dir is served directly in place (zero copy!)
+            # 1. prefer_in_place=True never serves a pack under another name than splash.wgsl.pack in place:
+            #    the loader only asks for splash/fallback, so it would quietly boot the bundled pack.
             copy_calls: list[tuple[Path, Path]] = []
 
             def fail_if_copied(src: Path, dst: Path) -> None:
                 copy_calls.append((src, dst))
                 raise AssertionError("multi-GB shader pack must not be copied")
 
-            stage_dir = fx.build / "staged-shaders"
+            self.assertFalse(rbb.can_serve_shader_pack_in_place(pack))
+            stage_dir1 = fx.build / "staged-shaders-preferred"
             served_dir, staged = rbb.prepare_shader_serving_dir(
-                pack, stage_dir, prefer_in_place=True, copy_fn=fail_if_copied
+                pack, stage_dir1, prefer_in_place=True, copy_fn=fail_if_copied
             )
-            self.assertEqual(served_dir, pack_dir)
+            self.assertEqual(served_dir, stage_dir1)
             self.assertEqual(copy_calls, [])
-            self.assertTrue(all(item["method"] == "in_place" and not item["copied"] for item in staged))
+            self.assertEqual((staged[0]["name"], staged[0]["method"]), ("splash.wgsl.pack", "hardlink"))
+            stage_dir = fx.build / "staged-shaders"
 
             # 2. With prefer_in_place=False, same-volume staging uses hardlinks (zero copy!) and prunes stale packs
             stale = stage_dir / "stale_old.wgsl.pack"
@@ -5526,19 +5529,27 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
             self.assertFalse(staged2[0]["copied"])
             self.assertTrue(staged2[0]["linked"])
 
-            # 3. Cross-volume hardlink OSError falls back to in-place when unambiguous (still zero copy!)
+            # 3. Cross-volume hardlink OSError: a non-canonical name is copied as splash.wgsl.pack (never
+            #    served in place); a pack already named splash.wgsl.pack is served in place (zero copy).
             stage_dir3 = fx.build / "staged-shaders-xdev"
 
             def fake_xdev_link(_src: Path, _dst: Path) -> None:
                 raise OSError("EXDEV cross-device link")
 
             served_dir3, staged3 = rbb.prepare_shader_serving_dir(
-                pack, stage_dir3, prefer_in_place=False, link_fn=fake_xdev_link, copy_fn=fail_if_copied
+                pack, stage_dir3, prefer_in_place=False, link_fn=fake_xdev_link
             )
-            self.assertEqual(served_dir3, pack_dir)
+            self.assertEqual(served_dir3, stage_dir3)
+            self.assertEqual((staged3[0]["name"], staged3[0]["method"]), ("splash.wgsl.pack", "copy"))
+            canon_dir = Path(d) / "canon_pack_dir"
+            canon = canon_dir / "splash.wgsl.pack"
+            touch(canon, fx.base, "WGPKv2-payload")
+            served_dir3b, staged3b = rbb.prepare_shader_serving_dir(
+                canon, fx.build / "staged-xdev-canon", link_fn=fake_xdev_link, copy_fn=fail_if_copied
+            )
+            self.assertEqual(served_dir3b, canon_dir)
             self.assertEqual(copy_calls, [])
-            self.assertEqual(staged3[0]["method"], "in_place")
-            self.assertEqual(staged3[0]["name"], pack.name)
+            self.assertEqual((staged3b[0]["name"], staged3b[0]["method"]), ("splash.wgsl.pack", "in_place"))
 
             # 4. Multiple packs where splash.wgsl.pack would shadow target pack -> cannot serve in place;
             #    uses hardlink into isolated stage_dir (still zero copy on same volume!)

@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Shader-pack staging and post-boot verification for `run_browser_boot.py`.
 
-The server hands the page `splash.wgsl.pack` first, then `fallback.wgsl.pack`, then the first
-`*.wgsl.pack` in sorted order. A `--shader-pack` with any other file name therefore lost silently to
-the bundled pack while the run still reported `ok`. This module closes that gap:
+The runtime only asks for `splash.wgsl.pack` (then the bundled `fallback.wgsl.pack`). A `--shader-pack`
+with any other file name, staged or served in place under that name, therefore lost silently to the
+bundled pack while the run still reported `ok`. This module closes that gap:
 
-* `plan_staging` stages the given pack under the canonical name (with its sidecars renamed to match), or
-  serves it in place only when the server would discover that very file; `read_pack_identity` fails fast
-  on a missing/non-WGPK pack.
-* `evaluate_run` checks the finished run: the loaded pack (name, entry count, byte size, as far as the
-  console/probe expose them) must match the given pack, else status `pack_mismatch`; a smoke demo in a
-  run that did not ask for one is status `smoke_demo`. Both are never `ok`.
+* `plan_staging` stages the given pack as `splash.wgsl.pack` (with its sidecars renamed to match); only a
+  pack already named so may be served in place. `verify_staged` checks, by file size, that the file the
+  loader will fetch is the given pack. `read_pack_identity` fails fast on a missing/non-WGPK pack.
+* `evaluate_run` checks the finished run: the loaded pack (file name from the probe URLs / pack-load
+  console lines, entry count and byte size from the probe's `shaderPackStats`) must match the given
+  pack's WGPK header, else status `pack_mismatch`; a smoke demo in a run that did not ask for one is
+  status `smoke_demo`. Both are never `ok`. Counts in console prose or `key=<n>` fields (GPU stall
+  lines: `frame=`, `shaders=`, `wgslBytes=`) are never read as pack counts.
 """
 
 from __future__ import annotations
@@ -45,14 +47,10 @@ STATUS_SMOKE_DEMO = "smoke_demo"
 GUARD_STATUSES = (STATUS_PACK_MISMATCH, STATUS_SMOKE_DEMO)
 
 _PACK_NAME_RE = re.compile(r"([A-Za-z0-9_.\-]+\.wgsl\.pack)\b", re.IGNORECASE)
-_PACK_LOG_LINE_RE = re.compile(r"wgsl|wgpk|shader\s*pack", re.IGNORECASE)
 _PACK_LOAD_LINE_RE = re.compile(r"load|fetch|using|preferred|served|GET /", re.IGNORECASE)
-# A count in prose ("99 shaders"), not a `key=<n> shaders=...` field such as the worker's GPU stall lines.
-_LOG_ENTRIES_RE = re.compile(r"(?<![=\w])(\d+)\s+(?:shaders?|entries|entry)\b(?!\s*=)", re.IGNORECASE)
-_LOG_BYTES_RE = re.compile(r"(?<![=\w])(\d+)\s+bytes\b(?!\s*=)", re.IGNORECASE)
+_PACK_MISS_LINE_RE = re.compile(r"\b404\b|not found|failed|error", re.IGNORECASE)
 _SMOKE_LOG_RE = re.compile(r"running_smoke|Starting WebGPU smoke demo", re.IGNORECASE)
-_ENTRY_KEYS = ("shaderCount", "shaderPackShaders", "entryCount")
-_BYTE_KEYS = ("totalPackBytes",)
+_PACK_STATS_KEY = "shaderPackStats"  # wgsl_pack_loader getStats() as the loader telemetry carries it
 _URL_KEYS = ("preferredShaderPackUrl", "shaderPackUrl")
 
 
@@ -89,6 +87,18 @@ def read_pack_identity(pack: Path, served_name: str = CANONICAL_PACK_NAME) -> Pa
     if len(head) < WGPK_HEADER_BYTES or head[:4] != WGPK_MAGIC:
         raise PackGuardError(f"shader pack is not a WGPK pack (bad magic/short header): {pack.name}")
     return PackIdentity(pack.name, size, struct.unpack_from("<I", head, 8)[0], served_name)
+
+
+def verify_staged(serving_dir: Path, pack: Path) -> None:
+    """The file the loader fetches (`splash.wgsl.pack` in `serving_dir`) must be the given pack: same size."""
+    served = serving_dir / CANONICAL_PACK_NAME
+    try:
+        want = pack.stat().st_size
+        got = served.stat().st_size
+    except OSError as exc:
+        raise PackGuardError(f"shader pack not staged: no {CANONICAL_PACK_NAME} in the served directory") from exc
+    if got != want:
+        raise PackGuardError(f"staged {CANONICAL_PACK_NAME} is {got} bytes, the given pack {pack.name} is {want} bytes")
 
 
 def _sidecar_source(pack: Path, suffix: str) -> Path | None:
@@ -157,31 +167,38 @@ def _walk(node: Any, depth: int = 0):
             yield from _walk(value, depth + 1)
 
 
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 def collect_observed(console_lines: Sequence[str] | None, probe: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Pack names / entry counts / byte sizes the page reported, from the probe and console log."""
+    """Loaded pack names (probe URLs, pack-load console lines) and the probe's `shaderPackStats` counts.
+
+    `entries` holds (count, exact) pairs: `staticShaderCount` (or `shaderCount` with `dynamicCount` 0) is the
+    pack's own entry count; a plain `shaderCount` also counts runtime-added dynamic shaders, so it is only
+    a lower bound for the header's entry count.
+    """
     names: set[str] = set()
-    entries: set[int] = set()
+    entries: set[tuple[int, bool]] = set()
     sizes: set[int] = set()
     pack_count = 1
     for key, value in _walk(probe or {}):
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, str):
-            if key in _URL_KEYS:
-                names.update(m.lower() for m in _PACK_NAME_RE.findall(value))
-        elif isinstance(value, int) and value > 0:
-            if key in _ENTRY_KEYS:
-                entries.add(value)
-            elif key in _BYTE_KEYS:
-                sizes.add(value)
-            elif key == "packCount":
-                pack_count = max(pack_count, value)
+        if key in _URL_KEYS and isinstance(value, str):
+            names.update(m.lower() for m in _PACK_NAME_RE.findall(value))
+        elif key == _PACK_STATS_KEY and isinstance(value, Mapping):
+            pack_count = max(pack_count, _int(value.get("packCount")) or 1)
+            static = _int(value.get("staticShaderCount"))
+            total = _int(value.get("shaderCount"))
+            if static:
+                entries.add((static, True))
+            elif total:
+                entries.add((total, _int(value.get("dynamicCount")) == 0))
+            size = _int(value.get("totalPackBytes"))
+            if size and value.get("mode", "buffer") == "buffer":
+                sizes.add(size)
     for line in console_lines or ():
-        if _PACK_LOAD_LINE_RE.search(line):
+        if _PACK_LOAD_LINE_RE.search(line) and not _PACK_MISS_LINE_RE.search(line):
             names.update(m.lower() for m in _PACK_NAME_RE.findall(line))
-        if _PACK_LOG_LINE_RE.search(line):
-            entries.update(int(v) for v in _LOG_ENTRIES_RE.findall(line) if int(v) > 0)
-            sizes.update(int(v) for v in _LOG_BYTES_RE.findall(line) if int(v) > 0)
     return {"names": names, "entries": entries, "bytes": sizes, "pack_count": pack_count}
 
 
@@ -215,8 +232,9 @@ def evaluate_run(
     if other_names:
         problems.append(f"loaded pack file(s) {', '.join(other_names)} instead of served {expected.served_name}")
     if seen["pack_count"] <= 1:
-        if seen["entries"] and expected.entries not in seen["entries"]:
-            problems.append(f"entry count {sorted(seen['entries'])} != given pack {expected.entries}")
+        wrong = sorted(n for n, exact in seen["entries"] if n < expected.entries or (exact and n != expected.entries))
+        if wrong:
+            problems.append(f"loaded entry count {wrong} != given pack header {expected.entries}")
         if seen["bytes"] and expected.bytes not in seen["bytes"]:
             problems.append(f"pack size {sorted(seen['bytes'])} != given pack {expected.bytes} bytes")
     if problems:
