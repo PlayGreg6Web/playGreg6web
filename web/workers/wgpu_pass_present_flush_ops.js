@@ -674,6 +674,9 @@
             }
             break;
           }
+          case 'copyBuffer':
+            i = this.encodeCopyBufferRun(processor, cmds, i, rsExt);
+            break;
           case 'visualProbePendingSkip': {
             if (visualProbe && this._visualProbePass) {
               this._recordVisualProbeEarlySkip(processor, cmd.pipelineId);

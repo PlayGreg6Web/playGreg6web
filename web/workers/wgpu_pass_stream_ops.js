@@ -28,6 +28,7 @@
       OPCODE_COPY_TEXTURE,
       OPCODE_NAMES,
       OPCODE_SUBMIT_SPLIT,
+      OPCODE_COPY_BUFFER,
       REPLAY_OPCODE_MASK,
       opcodeLabel,
       readUint64AsNumber,
@@ -1262,6 +1263,9 @@
           break;
         case OPCODE_SUBMIT_SPLIT:
           this.submitSplit(processor);
+          break;
+        case OPCODE_COPY_BUFFER:
+          this.queueCopyBuffer(processor, view, payloadOffset, payloadBytes);
           break;
         default:
           flushCoalescedBufferWrites(processor);

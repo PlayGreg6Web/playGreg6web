@@ -19,6 +19,7 @@
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "gpu/pipeline_prewarm.h"
+#include "gpu/ro_pack_bridge.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/stage_reflection.h"
@@ -866,7 +867,6 @@ void wasm_off_thread_fault() {
     std::abort();
 }
 
-
 std::string sanitize_shader_pack_env_path(std::string_view raw) {
     size_t start = 0;
     while (start < raw.size() &&
@@ -1479,6 +1479,7 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
 #endif
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;
+    gpu::ro_pack::ScopedCopyBufferPacket gpu_buffer_copy_guard;
     const guest::BootResult boot = guest::run_boot(program_boot.config);
     if (const auto active_bcpack = os::bcpack::active_tables()) {
         result.bcpack_tables_loaded = true;
@@ -1634,6 +1635,7 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
 #endif
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;
+    gpu::ro_pack::ScopedCopyBufferPacket gpu_buffer_copy_guard;
     const guest::BootResult boot = guest::run_boot(boot_cfg);
     if (const auto active_bcpack = os::bcpack::active_tables()) {
         result.bcpack_tables_loaded = true;
