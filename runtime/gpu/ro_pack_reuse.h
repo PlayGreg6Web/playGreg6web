@@ -30,10 +30,10 @@
 #include <functional>
 #include <list>
 #include <map>
-#include <set>
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gpu/ro_pack_bridge.h"
@@ -47,9 +47,16 @@ void set_enabled(bool enabled) noexcept;
 bool enabled() noexcept;
 
 inline constexpr uint64_t kPageBytes = 4096;
+inline constexpr uint64_t kSliceAlign = ro_pack::kSliceAlignBytes;  // slices start and grow in 256 B steps
 inline constexpr uint64_t kSlabBytes = 16ull << 20;  // one set's cap (ro_pack::kDefaultMaxSlabBytes)
-inline constexpr uint32_t kMaxSlabs = 8;             // 128 MiB of cached sets
+inline constexpr uint32_t kDefaultStoreMb = 128;     // cap of cached sets' slabs (PG6_RO_PACK_REUSE_MB)
+inline constexpr uint32_t kMaxStoreMb = 1024;
+inline constexpr uint32_t kAutoSlabs = 0xffffffffu;  // Store: max slabs from store_mb() at first use
 inline constexpr uint32_t kMaxEntries = 16384;
+
+// Store cap in MiB (boot option `ro_pack_reuse_mb`, PG6_RO_PACK_REUSE_MB; clamped to 16..kMaxStoreMb).
+void set_store_mb(uint32_t mb) noexcept;
+uint32_t store_mb() noexcept;
 
 // The exact identity of a packed set's bytes: total size, header words, and per copy the source
 // buffer, offset and length and the destination word offset.
@@ -59,7 +66,7 @@ void build_key(const ro_pack::PackPlan& plan, std::vector<uint32_t>* out);
 
 struct Placement {
     uint32_t buffer_id = 0;  // slab buffer
-    uint64_t offset = 0;     // slice offset inside the slab (4 KiB aligned)
+    uint64_t offset = 0;     // slice offset inside the slab (kSliceAlign aligned)
     uint64_t size = 0;       // slice bytes (the plan's total_bytes)
     uint64_t gen = 0;        // Store entry identity (never reused)
     bool hit = false;        // the Store already held this key
@@ -69,22 +76,47 @@ struct StoreStats {
     uint64_t hits = 0;
     uint64_t inserts = 0;
     uint64_t evictions = 0;
-    uint64_t refused = 0;  // too large, or no room after evicting
+    uint64_t refused = 0;      // too large, or no room without evicting a set of the current present
+    uint64_t reinserts = 0;    // inserts of a key evicted before (capacity misses)
     uint64_t slabs = 0;
     uint64_t entries = 0;
+    uint64_t live_bytes = 0;   // allocated slice bytes (256 B rounded)
+    // First use of an entry in a present: the per-present working set, its exact bytes and what
+    // power-of-two blocks (4 KiB ..) would take.
+    uint64_t distinct = 0;
+    uint64_t distinct_bytes = 0;
+    uint64_t distinct_pow2_bytes = 0;
+    // New keys whose layout (total size, header, per copy length and destination) matches an earlier
+    // key: how many of their copies read another source buffer or offset than that key's.
+    uint64_t layout_matches = 0;
+    uint64_t layout_copies = 0;
+    uint64_t layout_copies_buffer = 0;   // another source buffer
+    uint64_t layout_copies_offset = 0;   // same buffer, another offset
+    uint64_t layout_bytes = 0;
+    uint64_t layout_changed_bytes = 0;
+    uint64_t layout_one_copy = 0;        // exactly one copy differs
 };
 
-// Slices for cached sets: buddy blocks (4 KiB .. kSlabBytes) in up to `max_slabs` slabs, least
-// recently used entry evicted first. Not thread-safe (the caller locks).
+// Slices for cached sets: 256 B aligned best-fit ranges in up to `max_slabs` slabs of `slab_bytes`
+// (free ranges coalesce). When no free range fits: evict least recently used entries not used in
+// this present or the previous one, then add a slab while under the cap, then evict entries of
+// the previous present; an entry used in the current present is never evicted (the set is refused
+// and gets a one-off slice instead), so when the working set exceeds the cap, a stable subset of
+// it stays cached across presents instead of LRU cycling through all of it. Not thread-safe (the
+// caller locks).
 class Store {
 public:
-    explicit Store(uint64_t slab_bytes = kSlabBytes, uint32_t max_slabs = kMaxSlabs,
+    explicit Store(uint64_t slab_bytes = kSlabBytes, uint32_t max_slabs = kAutoSlabs,
                    uint32_t max_entries = kMaxEntries);
-    // The slice for `key` (`bytes` long): its entry's (hit) or a new one. `new_slab()` returns the
-    // buffer id of a new `slab_bytes` slab (0: none). False: not cached (use a one-off slice).
-    bool place(std::span<const uint32_t> key, uint64_t bytes, const std::function<uint32_t()>& new_slab,
-               Placement* out);
+    // The slice for `key` (`bytes` long) at record-time present `present`: its entry's (hit) or a
+    // new one. `new_slab()` returns the buffer id of a new `slab_bytes` slab (0: none). False: not
+    // cached (use a one-off slice).
+    bool place(std::span<const uint32_t> key, uint64_t bytes, uint64_t present,
+               const std::function<uint32_t()>& new_slab, Placement* out);
     const StoreStats& stats() const noexcept { return stats_; }
+    // Free bytes and largest free range over all slabs (tests).
+    uint64_t free_bytes() const noexcept;
+    uint64_t largest_free() const noexcept;
 
 private:
     struct Entry {
@@ -92,30 +124,35 @@ private:
         uint64_t hash = 0;
         uint32_t slab = 0;
         uint64_t offset = 0;
-        uint32_t order = 0;
+        uint64_t alloc = 0;  // allocated bytes (size rounded up to kSliceAlign)
         uint64_t gen = 0;
         uint64_t size = 0;
+        uint64_t last_present = 0;
         std::list<uint32_t>::iterator lru;
         bool live = false;
     };
     struct Slab {
         uint32_t buffer_id = 0;
-        std::vector<std::set<uint64_t>> free;  // per order: free block offsets
+        std::map<uint64_t, uint64_t> free;  // offset -> bytes, coalesced
     };
 
-    uint32_t order_for(uint64_t bytes) const noexcept;
-    bool alloc_block(uint32_t order, uint32_t* slab, uint64_t* offset);
-    void free_block(uint32_t slab, uint64_t offset, uint32_t order);
+    void note_use(Entry& e, uint64_t present, bool fresh = false);
+    void note_layout(std::span<const uint32_t> key);
+    bool alloc_range(uint64_t bytes, uint32_t* slab, uint64_t* offset);
+    void free_range(uint32_t slab, uint64_t offset, uint64_t bytes);
     void evict(uint32_t idx);
+    // Evicts LRU entries last used before `before` until `bytes` fit (true) or none is left.
+    bool evict_until_fits(uint64_t bytes, uint64_t before, uint32_t* slab, uint64_t* offset);
 
     uint64_t slab_bytes_;
     uint32_t max_slabs_;
     uint32_t max_entries_;
-    uint32_t max_order_ = 0;
     std::vector<Slab> slabs_;
     std::vector<Entry> entries_;
     std::vector<uint32_t> free_entries_;
     std::unordered_multimap<uint64_t, uint32_t> by_hash_;
+    std::unordered_set<uint64_t> evicted_;  // key hashes evicted (reinserts), bounded
+    std::unordered_map<uint64_t, std::vector<uint32_t>> layouts_;  // layout hash -> last key, bounded
     std::list<uint32_t> lru_;  // front = most recent
     uint64_t next_gen_ = 1;
     StoreStats stats_;
@@ -220,6 +257,7 @@ private:
 
 struct SubmitStats {
     uint64_t segments = 0;
+    uint64_t copies = 0;
     uint64_t skipped = 0;
     uint64_t skipped_same_present = 0;
     uint64_t skipped_prev_present = 0;
