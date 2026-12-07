@@ -868,6 +868,45 @@ fn s_and_saveexec_b32_execz_if_else_diamond_models_single_lane_exec_mask() {
 }
 
 #[test]
+fn nested_loop_exit_past_outer_loop_lowers_without_dispatcher() {
+    // OUTER: s_add_u32 s0, s0, 1
+    // INNER: v_add_f32 v1, 1.0, v1 ; s_cmp_lt_u32 s0, 4 ; s_cbranch_scc0 FAR (leaves both loops)
+    //   s_cmp_lt_u32 s0, 3 ; s_cbranch_scc1 INNER ; s_cmp_lt_u32 s0, 2 ; s_cbranch_scc1 OUTER
+    //   v_mov_b32 v1, 2.0 ; s_branch JOIN
+    // FAR: v_mov_b32 v1, 4.0
+    // JOIN: exp mrt0 v1 x4 ; s_endpgm
+    let mut words = vec![
+        enc_vop1(0x01, 1, 128),
+        enc_sop1(0x03, 0, 128),
+        enc_sop2(0x00, 0, 0, 129),
+        enc_vop2(0x03, 1, 242, 1),
+        enc_sopc(0x0A, 0, 132),
+        enc_sopp(0x04, branch_simm(20, 48)),
+        enc_sopc(0x0A, 0, 131),
+        enc_sopp(0x05, branch_simm(28, 12)),
+        enc_sopc(0x0A, 0, 130),
+        enc_sopp(0x05, branch_simm(36, 8)),
+        enc_vop1(0x01, 1, 244),
+        enc_sopp(0x02, branch_simm(44, 52)),
+        enc_vop1(0x01, 1, 246),
+    ];
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [1, 1, 1, 1]));
+    words.push(enc_sopp(0x01, 0));
+
+    let tree = structured_tree(&words);
+    assert!(tree.is_fully_structured(), "{tree:?}");
+    assert!(tree.uses_selector(), "{tree:?}");
+    let out = translate_as(&words, Rdna2StageOverride::Pixel);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:
+{}", out.wgsl);
+    assert!(!out.wgsl.contains("switch"), "WGSL:
+{}", out.wgsl);
+    assert!(out.wgsl.contains("_pg6_sel"), "WGSL:
+{}", out.wgsl);
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
 fn backward_s_cbranch_scc1_loop_reloads_accumulators_every_iteration() {
     //   v_mov_b32 v1, 0 ; s_mov_b32 s0, 0
     // LOOP: v_add_f32 v1, 1.0, v1 ; s_add_u32 s0, s0, 1

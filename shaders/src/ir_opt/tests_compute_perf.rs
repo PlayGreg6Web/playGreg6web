@@ -1039,3 +1039,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         "workgroupBarrier must be preserved:\n{wgsl}"
     );
 }
+
+#[test]
+fn deep_one_shot_loop_nest_keeps_dse_linear_and_exact() {
+    // 40 nested one-shot `loop { ...; break; }` blocks with early breaks (the shape the RDNA2
+    // CFG structurer emits for multi-level exits). A per-loop liveness fixpoint that re-runs
+    // every nested loop twice would take 2^40 steps here.
+    const DEPTH: u32 = 40;
+    let mut body = String::new();
+    for k in 0..DEPTH {
+        body.push_str(&format!(
+            "loop {{\nif (in_u[{k}u] == {k}u) {{ x = {}u; break; }}\n",
+            k + 1000
+        ));
+    }
+    for _ in 0..DEPTH {
+        body.push_str("break;\n}\n");
+    }
+    let src = format!(
+        "@group(0) @binding(0) var<storage, read> in_u: array<u32, 64>;\n\
+         @group(0) @binding(1) var<storage, read_write> out_u: array<u32>;\n\
+         @compute @workgroup_size(1)\nfn main() {{\nvar x: u32 = 7u;\n{body}out_u[0] = x;\n}}\n"
+    );
+    let mut module = parse_wgsl(&src);
+    optimize_module(&mut module);
+    let wgsl = validate_scopes_and_roundtrip_wgsl(&module);
+    for k in [1000u32, 1020, 1039] {
+        assert!(wgsl.contains(&format!("{k}u")), "store of {k}u must stay live:\n{wgsl}");
+    }
+}
