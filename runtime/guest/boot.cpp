@@ -5047,6 +5047,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "dynamic_descriptors_mb", u32)) {
         config.dynamic_descriptors_mb = u32;
     }
+    if (const std::string_view ep = json_value(json, "eager_pso"); ep == "true" || ep == "false") {
+        config.eager_pso = ep == "true";
+    }
     if (json_uint(json, "section_open_va", n)) {
         config.section_open_va = n;
     }
@@ -5576,6 +5579,9 @@ BootResult run_boot(const BootConfig& config) {
                  static_cast<unsigned long long>(gpu::dyn_heap::options().arena_bytes >> 20));
         }
     }
+    const char* eager_env = std::getenv("PG6_EAGER_PSO");  // #2419: gpu/eager_pso.h
+    gpu::eager_pso::configure({config.eager_pso || (eager_env != nullptr && std::strtoul(eager_env, nullptr, 10) != 0),
+                               [](const std::string& line) { os::log(line); }});
     {
         gpu::writer_trace::configure_from_boot(config.indirect_writer_trace, config.indirect_writer_trace_from_ms,
                                                config.indirect_writer_trace_cs,

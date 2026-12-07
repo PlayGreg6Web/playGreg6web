@@ -85,6 +85,8 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
     gpu/state_bridge_mesh_indirect.cpp
+    gpu/state_bridge_eager.cpp
+    gpu/eager_pso.cpp
     gpu/state_bridge_prune.cpp
     gpu/depth_twin_helpers.cpp
     gpu/msaa_resolve_helpers.cpp
@@ -758,6 +760,9 @@ else()
     add_executable(test_storage_texture_census ../tests/test_storage_texture_census.cpp)
     target_link_libraries(test_storage_texture_census PRIVATE playgta6_core)
     add_test(NAME playgta6_storage_texture_census_tests COMMAND test_storage_texture_census)
+    add_executable(test_eager_pso ../tests/test_eager_pso.cpp)
+    target_link_libraries(test_eager_pso PRIVATE playgta6_core)
+    add_test(NAME playgta6_eager_pso_tests COMMAND test_eager_pso)
     add_executable(test_pipeline_prewarm ../tests/test_pipeline_prewarm.cpp)
     target_link_libraries(test_pipeline_prewarm PRIVATE playgta6_core)
     add_test(NAME playgta6_pipeline_prewarm_tests COMMAND test_pipeline_prewarm)

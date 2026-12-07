@@ -6945,6 +6945,9 @@ HResult Device::create_graphics_pso_from(GraphicsPsoSource source, const Guid& r
     }
     state->initialize_guest_payload();
     state->graphics_ = bridge_->create_graphics_pipeline_state(d, rs ? &rs->signature() : nullptr);
+    if (eager_pso::enabled()) {
+        bridge_->emit_eager_pipeline(*state->graphics_, [this](CommandEncoder& enc) { submit(enc); });
+    }
     state->identities_ = {d.vs, d.ps};
     state->resolved_ = (state->graphics_->diagnostics() & bridge::BridgeDiag::UnknownShaderModule) == 0;
     if (!state->resolved_) {
@@ -7376,6 +7379,9 @@ HResult Device::create_compute_pso(const GuestComputePipelineStateDesc& g, const
     }
     state->initialize_guest_payload();
     state->compute_ = bridge_->create_compute_pipeline_state(d, rs ? &rs->signature() : nullptr);
+    if (eager_pso::enabled()) {
+        bridge_->emit_eager_pipeline(*state->compute_, [this](CommandEncoder& enc) { submit(enc); });
+    }
     state->identities_ = {d.cs};
     state->resolved_ = (state->compute_->diagnostics() & bridge::BridgeDiag::UnknownShaderModule) == 0;
     if (!state->resolved_ && !shader_known(d.cs)) {

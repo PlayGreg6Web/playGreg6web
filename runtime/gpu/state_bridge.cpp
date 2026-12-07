@@ -5402,6 +5402,9 @@ void CommandListBridge::drain_events() {
                 device_.note_pipeline_reached(e.pipeline_id, graphics_pso_->layout_, &rebuild_key)) {
                 key = &rebuild_key;
             }
+            if (graphics_pso_ != nullptr && graphics_pso_->eager_.first_use()) {
+                eager_pso::note_graphics_first_use(graphics_pso_->eager_, e.pipeline_id, key);
+            }
             if (key != nullptr && graphics_pso_ != nullptr) {
                 GpuCreateRenderPipeline2Payload payload{};
                 payload.id = e.pipeline_id;
@@ -8770,8 +8773,12 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         return nullptr;
     }
     // A pipeline the prewarm built (with another layout than this state's: created again) or a new one.
-    if (device_.claim_compute_creation(state->pipeline_id_) ||
-        device_.note_pipeline_reached(state->pipeline_id_, state->layout_)) {
+    const bool create = device_.claim_compute_creation(state->pipeline_id_) ||
+                        device_.note_pipeline_reached(state->pipeline_id_, state->layout_);
+    if (state->eager_.first_use()) {
+        eager_pso::note_compute_first_use(!create);
+    }
+    if (create) {
         GpuCreateComputePipeline2Payload payload{};
         payload.id = state->pipeline_id_;
         payload.cs_module_id = state->cs_module_id_;
