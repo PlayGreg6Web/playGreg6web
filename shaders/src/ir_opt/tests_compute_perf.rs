@@ -939,8 +939,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wgsl = validate_scopes_and_roundtrip_wgsl(&module);
 
     assert!(
-        wgsl.contains("var v_int: u32"),
-        "integer-heavy `v_int` should be retyped from `f32` to `u32`:\n{wgsl}"
+        wgsl.contains("var v_int: u32")
+            || (!wgsl.contains("var v_int: f32") && wgsl.contains("select((b | 2147483648u), (a ^ 2143363909u)")),
+        "integer-heavy `v_int` should be retyped from `f32` to `u32` (or promoted to bitcast-free u32 select):\n{wgsl}"
     );
     assert!(
         wgsl.contains("var v_flt: f32"),

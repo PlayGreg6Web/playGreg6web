@@ -870,9 +870,23 @@ impl IrEmitter {
                 let Some(sel) = locals.sel else {
                     return;
                 };
+                if crate::rdna2_cfg::cascade_opt::is_branchless_sel_clear(*value, then_branch) {
+                    let cur = self.load_local(sel);
+                    let want = self.lit_u32(*value);
+                    let is_target = self.emit_bin(BinaryOperator::Equal, cur, want);
+                    let zero = self.lit_u32(0);
+                    let next = self.emit_select(is_target, zero, cur);
+                    self.store_local(sel, next);
+                    return;
+                }
                 let cur = self.load_local(sel);
                 let want = self.lit_u32(*value);
-                let condition = self.emit_bin(BinaryOperator::Equal, cur, want);
+                let op = if *value == 0 {
+                    BinaryOperator::NotEqual
+                } else {
+                    BinaryOperator::Equal
+                };
+                let condition = self.emit_bin(op, cur, want);
                 let entry_state = *exec_state;
                 let mut then_state = entry_state;
                 let mut then_terminated = false;

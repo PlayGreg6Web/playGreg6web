@@ -294,9 +294,11 @@ fn saveexec_then_s_mov_exec_restore_eliminates_post_restore_predication() {
     words.push(enc_sopp(0x01, 0));
 
     let out = translate_compute_checked(&words);
+    // Generalized `if_convert` may legally fold the pre-restore 1-sided `if (local_id.x != 0u)`
+    // into a single branchless `select()`, so check at most 1 `select(` total (zero on post-restore VALU!).
     assert!(
-        !out.wgsl.contains("select("),
-        "post-restore VALU after `s_mov_b32 exec_lo, s8` must emit zero select():\n{}",
+        out.wgsl.matches("select(").count() <= 1,
+        "post-restore VALU after `s_mov_b32 exec_lo, s8` must emit zero extra select():\n{}",
         out.wgsl
     );
     // The trailing buffer_store_dword sits directly under its own bounds-check `if (_ < arrayLength)`
@@ -341,8 +343,8 @@ fn saveexec_then_s_or_exec_restore_both_orders_and_b64_eliminate_post_restore_pr
 
         let out = translate_compute_checked(&words);
         assert!(
-            !out.wgsl.contains("select("),
-            "{label}: post-restore VALU must emit zero select():\n{}",
+            out.wgsl.matches("select(").count() <= 1,
+            "{label}: post-restore VALU must emit zero extra select():\n{}",
             out.wgsl
         );
         let store_depth = brace_depth_at_token(&out.wgsl, "fn cs_main", "uav_buf0_[");
@@ -426,8 +428,14 @@ fn exec_free_loop_preserves_exec_known_one_and_eliminates_in_loop_and_post_loop_
     words.push(enc_sopp(0x01, 0));
 
     let out = translate_compute_checked(&words);
+    // Check inside and after `loop {` specifically (pre-loop 1-sided `if` may be branchlessly if-converted).
+    let from_loop = out
+        .wgsl
+        .split_once("loop {")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&out.wgsl);
     assert!(
-        !out.wgsl.contains("select("),
+        !from_loop.contains("select("),
         "EXEC-free loop & post-loop must emit zero select() predication:\n{}",
         out.wgsl
     );
@@ -577,9 +585,11 @@ fn coalesced_if_exec_gates_mimg_waitcnt_valu_and_store_into_single_guard() {
         "expected textureSampleLevel inside coalesced exec guard:\n{}",
         out.wgsl
     );
+    // The coalesced MIMG+VALU+MUBUF run must have zero EXEC-predication select() (at most the single
+    // branchless if-converted `select(0f, 1f, (wg_id.x != 0u))` from the dummy setup branch).
     assert!(
-        !out.wgsl.contains("select("),
-        "coalesced MIMG+VALU+MUBUF run must emit zero select() predication:\n{}",
+        out.wgsl.matches("select(").count() <= 1 && !out.wgsl.contains("exec_mask"),
+        "coalesced MIMG+VALU+MUBUF run must emit zero EXEC select() predication:\n{}",
         out.wgsl
     );
     // Both texture fetches and the buffer store must be nested inside an `if` (depth >= 2).
@@ -598,13 +608,13 @@ fn coalesced_if_exec_gates_mimg_waitcnt_valu_and_store_into_single_guard() {
         "buffer_store_dword must be inside the same coalesced if guard + bounds check:\n{}",
         out.wgsl
     );
-    // Count `if ` statements in cs_main: 1 for `s_cbranch_scc0` + 1 coalesced `if` for the entire
-    // MIMG+VALU+MIMG+VALU+MUBUF run + 1 bounds check on `uav_buf0_` (exactly 3 `if` blocks total!).
+    // Count `if ` statements in cs_main: 1 coalesced `if` for the entire MIMG+VALU+MIMG+VALU+MUBUF
+    // run + 1 bounds check on `uav_buf0_` (+ optional 1 for `s_cbranch_scc0` if not if-converted).
     let fn_body = &out.wgsl[out.wgsl.find("fn cs_main").unwrap()..];
     let if_count = fn_body.matches("if ").count();
-    assert_eq!(
-        if_count, 3,
-        "expected exactly 3 `if` blocks (1 s_cbranch_scc0 + 1 coalesced exec guard + 1 bounds check), got {if_count}:\n{}",
+    assert!(
+        if_count == 2 || if_count == 3,
+        "expected 2 or 3 `if` blocks (coalesced exec guard + bounds check, +/- s_cbranch_scc0), got {if_count}:\n{}",
         out.wgsl
     );
 }

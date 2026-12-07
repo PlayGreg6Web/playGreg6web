@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use super::block_order;
+use super::cascade_opt::{self, CascadePlan};
 
 use super::{
     BlockId, ControlFlowGraph, DEFAULT_DISPATCH_MAX_ITERATIONS, MAX_STRUCTURE_BUDGET,
@@ -25,7 +26,7 @@ pub fn structure_cfg(cfg: &ControlFlowGraph) -> StructuredNode {
     };
     let n = s.order.len();
     match s.region(0, n, None, Lo::Plain, 0) {
-        Ok(nodes) => seq(nodes),
+        Ok(nodes) => cascade_opt::optimize_structured(seq(nodes)),
         Err(_) => s.dispatch(0, n),
     }
 }
@@ -303,10 +304,18 @@ impl<'a> Structurer<'a> {
     }
 
     /// Statements after a construct opened at stack depth `d` that forward the multi-level
-    /// exits taken inside `body` to their targets.
+    /// exits taken inside `body` to their targets in `O(1)` selector checks per depth.
     fn cascade(&self, body: &StructuredNode, d: usize, out: &mut Vec<StructuredNode>) {
+        if d == 0 {
+            return;
+        }
         let mut codes = BTreeSet::new();
         collect_codes(body, &mut codes);
+        let mut plan = CascadePlan {
+            break_code: None,
+            cont_code: None,
+            has_outer: false,
+        };
         for code in codes {
             let (id, cont) = sel_target(code);
             let Some(&td) = self.ctx_depth.get(id as usize) else {
@@ -315,22 +324,20 @@ impl<'a> Structurer<'a> {
             if td >= d {
                 continue;
             }
-            let then = if td + 1 == d {
-                StructuredNode::Seq(vec![
-                    StructuredNode::SetSel(0),
-                    if cont {
-                        StructuredNode::Continue
-                    } else {
-                        StructuredNode::Break
-                    },
-                ])
+            if td + 1 == d {
+                if cont {
+                    debug_assert!(plan.cont_code.is_none() || plan.cont_code == Some(code));
+                    plan.cont_code = Some(code);
+                } else {
+                    debug_assert!(plan.break_code.is_none() || plan.break_code == Some(code));
+                    plan.break_code = Some(code);
+                }
             } else {
-                StructuredNode::Break
-            };
-            out.push(StructuredNode::IfSel {
-                value: code,
-                then_branch: Box::new(then),
-            });
+                plan.has_outer = true;
+            }
+        }
+        if let Some(node) = cascade_opt::collapse_cascade(plan) {
+            out.push(node);
         }
     }
 
@@ -452,6 +459,15 @@ impl<'a> Structurer<'a> {
         if !nodes.iter().any(breaks_here) && !codes.contains(&sel_code(id, false)) {
             // Nothing leaves early: the block is redundant.
             return Ok(Some((nodes, e)));
+        }
+        let has_outer_or_self_sel = codes.iter().any(|&code| {
+            let (tid, _) = sel_target(code);
+            self.ctx_depth.get(tid as usize).is_some_and(|&td| td <= d)
+        });
+        if !has_outer_or_self_sel
+            && let Some(eliminated) = cascade_opt::try_eliminate_trivial_breakable(&body)
+        {
+            return Ok(Some((eliminated, e)));
         }
         let mut out = vec![StructuredNode::Breakable {
             body: Box::new(body.clone()),

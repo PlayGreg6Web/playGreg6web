@@ -78,19 +78,24 @@ mod dead_module_items;
 mod dead_stores;
 mod dispatch_cfg;
 mod dispatch_loops;
+mod expr_canon;
 mod expr_depth;
 mod hoist;
 mod hoist_ro_loads;
+mod if_convert;
 mod ir_helpers;
 mod known_bits;
 mod licm;
 mod local_forward;
 mod math_casts;
+mod oneshot_loop_opt;
+mod post_bounds_cleanup;
 mod promote_ro_private;
 mod retype_locals;
 mod retype_u32_to_f32;
 mod scoped_single_def;
 mod simplify;
+mod ssa_promote;
 mod tint_robust_clamps;
 mod type_infer;
 mod wgsl_safety;
@@ -104,7 +109,17 @@ mod tests_dispatch_loops_coalesce;
 #[cfg(test)]
 mod tests_bounds_guard_opt;
 #[cfg(test)]
+mod tests_expr_canon;
+#[cfg(test)]
+mod tests_if_convert;
+#[cfg(test)]
+mod tests_oneshot_loop_opt;
+#[cfg(test)]
+mod tests_post_bounds_cleanup;
+#[cfg(test)]
 mod tests_scoped_single_def;
+#[cfg(test)]
+mod tests_ssa_promote;
 
 pub use self::bool_bitwise::{
     lower_function_logical_ops_to_bitwise, lower_module_logical_ops_to_bitwise,
@@ -690,9 +705,16 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         //    constant folding.
         simplify_expressions(ctx, func, &mut pass);
 
+        // 1b. Exact IEEE-754 f32 literal comparisons, nested select/v_bfi recombination,
+        //     integer min/max/clamp normalization, and cast-in-equality elimination.
+        let _ = expr_canon::canonicalize_expressions(ctx, func, &mut pass);
+
         // 2. Path-sensitive & constant-condition dead-branch folding, constant `Switch` folding,
         //    single-iteration `Loop` unwrapping & unreachable statement trimming (#2178, #663).
         fold_dead_branches_and_trim_unreachable(ctx, func, &mut pass);
+
+        // 2b. Unwrap barrier-free one-shot `Statement::Loop`s (1..=3 early breaks) into `If`/`Else`.
+        pass.dead_branches_folded += oneshot_loop_opt::unwrap_one_shot_loops(ctx, func);
 
         // 3. Branch-free diamond `If/Else -> Select` if-conversion for same-local single-store
         //    diamonds (e.g. dispatcher `_pg6_pc` transfers).
@@ -702,8 +724,10 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         structure_dispatch_switches(ctx, func, &mut pass);
 
         // 4. Cross-block, branch-condition, switch-case & loop-invariant Store-to-Load local
-        //    forwarding (including self-updating `lv = f(old_lv)` stores) (#2164).
+        //    forwarding (including self-updating `lv = f(old_lv)` stores) (#2164), plus
+        //    multi-def reaching-definitions & baked-SSA leaf promotion.
         forward_local_loads(ctx, func, &mut pass);
+        pass.locals_forwarded += ssa_promote::promote_reaching_local_defs(ctx, func);
 
         // 4b. Write-once / single-dominating-def local SSA promotion (#2419).
         let single_def_promoted = promote_single_def_locals(ctx.global_variables, func);
@@ -752,6 +776,10 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
             retype_u32_locals_to_f32(ctx, func, f32_ty, &mut pass);
         }
 
+        // 10b. Generalized branchless if-conversion for f32/vecN, 1-sided predicated `If`s, and
+        //      small pure-ALU diamonds (after `retype_*` so bitcast-free u32 locals stay u32).
+        pass.dead_branches_folded += if_convert::convert_small_pure_ifs_to_select(ctx, func);
+
         // 11. Dead pure-expression & dead local-load Emit trimming and order-preserving
         //     expression arena compaction.
         compact_live_expressions_and_emits(func, &mut pass);
@@ -762,6 +790,7 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         }
     }
     bounds_guard_opt::optimize_function_bounds_guards(ctx, func, &mut total);
+    let _ = post_bounds_cleanup::run_post_bounds_cleanup(ctx, func, &mut total);
 
     // Post-fixpoint pass: coalesce trivial copy pairs and non-interfering same-type locals AFTER
     // all forwarding, DSE, and scalar retyping have converged (#2419).

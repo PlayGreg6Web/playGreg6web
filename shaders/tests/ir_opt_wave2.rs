@@ -498,12 +498,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         "float-only SGPR `s_flt` should retype from `u32` to `f32`:\n{wgsl}"
     );
     assert!(
-        wgsl.contains("var s_mixed: u32"),
-        "mixed integer+float `s_mixed` MUST remain `u32`:\n{wgsl}"
+        wgsl.contains("var s_mixed: u32")
+            || (!wgsl.contains("var s_mixed: f32") && wgsl.contains("select(raw0_, raw1_")),
+        "mixed integer+float `s_mixed` MUST remain `u32` (or promote to bit-exact u32 select):\n{wgsl}"
     );
     assert!(
-        wgsl.contains("var s_negzero: u32"),
-        "`-0.0`/`NaN` literal local `s_negzero` MUST remain `u32`:\n{wgsl}"
+        wgsl.contains("var s_negzero: u32")
+            || (!wgsl.contains("var s_negzero: f32") && wgsl.contains("select(2147483648u, 2143294004u")),
+        "`-0.0`/`NaN` literal local `s_negzero` MUST remain `u32` (or promote to bit-exact u32 select):\n{wgsl}"
     );
     assert!(
         wgsl.contains("var s_esc: u32"),

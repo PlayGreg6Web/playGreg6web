@@ -23,47 +23,62 @@
 //!   memory safety.
 
 use naga::{
-    ArraySize, BinaryOperator, Expression, Function, GlobalVariable, Handle, Literal, MathFunction,
-    Module, TypeInner,
+    AddressSpace, Arena, ArraySize, BinaryOperator, Expression, Function, GlobalVariable, Handle,
+    Literal, MathFunction, Module, Type, TypeInner, UniqueArena,
 };
 
 use super::IrOptStats;
 use super::compact::compact_live_expressions_and_emits;
 
-/// Rewrite `buf[min(i, max(arrayLength(&buf), 1u) - 1u)]` to `buf[i]` for every runtime-sized
-/// array global in every function and entry point, then drop the dead temporaries. Returns the
-/// number of accesses rewritten.
+/// Canonical identity of a runtime-sized `AddressSpace::Storage` array pointer: either a bare
+/// `var<storage> buf: array<T>` or a struct-wrapped `var<storage> s: S` field `s.arr: array<T>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorageArrayTarget {
+    Direct(Handle<GlobalVariable>),
+    StructField {
+        global: Handle<GlobalVariable>,
+        field: u32,
+    },
+}
+
+#[inline]
+fn is_ro_pack_name(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n.starts_with("pg6_ro_pack"))
+}
+
+/// Rewrite `buf[min(i, max(arrayLength(&buf), 1u) - 1u)]` and
+/// `s.arr[min(i, max(arrayLength(&s.arr), 1u) - 1u)]` to `buf[i]` / `s.arr[i]` for every
+/// runtime-sized `AddressSpace::Storage` array (excluding `pg6_ro_pack`) in every function and
+/// entry point, then drop the dead temporaries. Returns the number of accesses rewritten.
 pub fn drop_tint_redundant_index_clamps(module: &mut Module) -> usize {
-    let runtime_array: Vec<bool> = module
-        .global_variables
-        .iter()
-        .map(|(_, g)| {
-            matches!(
-                module.types[g.ty].inner,
-                TypeInner::Array {
-                    size: ArraySize::Dynamic,
-                    ..
-                }
-            )
-        })
-        .collect();
+    let types = &module.types;
+    let globals = &module.global_variables;
     let mut total = 0;
     for (_, func) in module.functions.iter_mut() {
-        total += drop_in_function(func, &runtime_array);
+        if is_ro_pack_name(func.name.as_deref()) {
+            continue;
+        }
+        total += drop_in_function(func, types, globals);
     }
     for ep in module.entry_points.iter_mut() {
-        total += drop_in_function(&mut ep.function, &runtime_array);
+        if is_ro_pack_name(ep.function.name.as_deref()) {
+            continue;
+        }
+        total += drop_in_function(&mut ep.function, types, globals);
     }
     total
 }
 
-fn drop_in_function(func: &mut Function, runtime_array: &[bool]) -> usize {
+fn drop_in_function(
+    func: &mut Function,
+    types: &UniqueArena<Type>,
+    globals: &Arena<GlobalVariable>,
+) -> usize {
     let mut rewrites = Vec::new();
     for (h, expr) in func.expressions.iter() {
         if let Expression::Access { base, index } = *expr
-            && let Some(g) = global_of(func, base)
-            && runtime_array.get(g.index()).copied().unwrap_or(false)
-            && let Some(raw) = unclamped_index(func, index, g)
+            && let Some(target) = storage_runtime_array_target(func, types, globals, base)
+            && let Some(raw) = unclamped_index(func, types, globals, index, target)
         {
             rewrites.push((h, base, raw));
         }
@@ -77,9 +92,58 @@ fn drop_in_function(func: &mut Function, runtime_array: &[bool]) -> usize {
     rewrites.len()
 }
 
-fn global_of(func: &Function, h: Handle<Expression>) -> Option<Handle<GlobalVariable>> {
+/// Resolve `h` to a runtime-sized `AddressSpace::Storage` array target (direct global or
+/// struct-member `AccessIndex`), strictly excluding `pg6_ro_pack`, non-Storage globals, and
+/// fixed-size arrays.
+fn storage_runtime_array_target(
+    func: &Function,
+    types: &UniqueArena<Type>,
+    globals: &Arena<GlobalVariable>,
+    h: Handle<Expression>,
+) -> Option<StorageArrayTarget> {
     match func.expressions[h] {
-        Expression::GlobalVariable(g) => Some(g),
+        Expression::GlobalVariable(g) => {
+            let gv = &globals[g];
+            if !matches!(gv.space, AddressSpace::Storage { .. })
+                || is_ro_pack_name(gv.name.as_deref())
+            {
+                return None;
+            }
+            matches!(
+                types[gv.ty].inner,
+                TypeInner::Array {
+                    size: ArraySize::Dynamic,
+                    ..
+                }
+            )
+            .then_some(StorageArrayTarget::Direct(g))
+        }
+        Expression::AccessIndex { base, index } => {
+            let Expression::GlobalVariable(g) = func.expressions[base] else {
+                return None;
+            };
+            let gv = &globals[g];
+            if !matches!(gv.space, AddressSpace::Storage { .. })
+                || is_ro_pack_name(gv.name.as_deref())
+            {
+                return None;
+            }
+            let TypeInner::Struct { ref members, .. } = types[gv.ty].inner else {
+                return None;
+            };
+            let member = members.get(index as usize)?;
+            matches!(
+                types[member.ty].inner,
+                TypeInner::Array {
+                    size: ArraySize::Dynamic,
+                    ..
+                }
+            )
+            .then_some(StorageArrayTarget::StructField {
+                global: g,
+                field: index,
+            })
+        }
         _ => None,
     }
 }
@@ -88,11 +152,13 @@ fn is_u32(func: &Function, h: Handle<Expression>, v: u32) -> bool {
     matches!(func.expressions[h], Expression::Literal(Literal::U32(x)) if x == v)
 }
 
-/// `Some(i)` when `index` is `min(i, max(arrayLength(&g), 1u) - 1u)` (either operand order).
+/// `Some(i)` when `index` is `min(i, max(arrayLength(&target), 1u) - 1u)` (either operand order).
 fn unclamped_index(
     func: &Function,
+    types: &UniqueArena<Type>,
+    globals: &Arena<GlobalVariable>,
     index: Handle<Expression>,
-    g: Handle<GlobalVariable>,
+    target: StorageArrayTarget,
 ) -> Option<Handle<Expression>> {
     let Expression::Math {
         fun: MathFunction::Min,
@@ -104,17 +170,23 @@ fn unclamped_index(
     else {
         return None;
     };
-    if is_last_index_of(func, arg1, g) {
+    if is_last_index_of(func, types, globals, arg1, target) {
         Some(arg)
-    } else if is_last_index_of(func, arg, g) {
+    } else if is_last_index_of(func, types, globals, arg, target) {
         Some(arg1)
     } else {
         None
     }
 }
 
-/// `max(arrayLength(&g), 1u) - 1u`
-fn is_last_index_of(func: &Function, h: Handle<Expression>, g: Handle<GlobalVariable>) -> bool {
+/// `max(arrayLength(&target), 1u) - 1u`
+fn is_last_index_of(
+    func: &Function,
+    types: &UniqueArena<Type>,
+    globals: &Arena<GlobalVariable>,
+    h: Handle<Expression>,
+    target: StorageArrayTarget,
+) -> bool {
     let Expression::Binary {
         op: BinaryOperator::Subtract,
         left,
@@ -143,7 +215,10 @@ fn is_last_index_of(func: &Function, h: Handle<Expression>, g: Handle<GlobalVari
     } else {
         return false;
     };
-    matches!(func.expressions[len], Expression::ArrayLength(p) if global_of(func, p) == Some(g))
+    matches!(
+        func.expressions[len],
+        Expression::ArrayLength(p) if storage_runtime_array_target(func, types, globals, p) == Some(target)
+    )
 }
 
 #[cfg(test)]

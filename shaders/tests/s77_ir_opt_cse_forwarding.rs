@@ -285,8 +285,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         "untouched pure local across If/Loop/Switch should forward to 77u:\n{wgsl}"
     );
 
-    // `if_var`, `i`, `acc`, and `sw_var` MUST remain live variables!
-    assert!(wgsl.contains("var if_var"), "if_var must remain live:\n{wgsl}");
+    // `if_var` (or its branchless `select((idx + 9u), (idx + 5u), (sel != 0u))`), `i`, `acc`, and `sw_var` MUST preserve both dynamic paths!
+    assert!(
+        wgsl.contains("var if_var") || wgsl.contains("select((idx + 9u), (idx + 5u), (sel != 0u))"),
+        "if_var must remain live or fold into exact select:\n{wgsl}"
+    );
     assert!(wgsl.contains("var i"), "loop counter i must remain live:\n{wgsl}");
     assert!(wgsl.contains("var acc"), "loop accumulator acc must remain live:\n{wgsl}");
     assert!(wgsl.contains("var sw_var"), "sw_var must remain live:\n{wgsl}");

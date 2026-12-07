@@ -233,8 +233,9 @@ fn vs_visibility_pattern_seeds_instance_id_and_contiguous_scalar_root_constants_
         out.wgsl
     );
     assert!(
-        out.wgsl.contains("if ") && out.wgsl.contains("else"),
-        "both branch arms of `s_cmp_lg_i32 s10, 0` must be preserved:\n{}",
+        (out.wgsl.contains("if ") && out.wgsl.contains("else"))
+            || (out.wgsl.contains("select(") && out.wgsl.contains("fma(")),
+        "both branch arms of `s_cmp_lg_i32 s10, 0` must be preserved (either as if/else or branchless select):\n{}",
         out.wgsl
     );
     assert!(

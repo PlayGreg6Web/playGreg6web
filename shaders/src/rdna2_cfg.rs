@@ -1001,7 +1001,10 @@ impl StructuredNode {
 }
 
 mod block_order;
+pub(crate) mod cascade_opt;
 mod structurer;
+#[cfg(test)]
+mod tests_cascade_opt;
 pub use structurer::structure_cfg;
 
 fn seq(mut nodes: Vec<StructuredNode>) -> StructuredNode {
@@ -1155,10 +1158,16 @@ where
                 let _ = writeln!(self.out, "_pg6_sel = {v}u;");
             }
             StructuredNode::IfSel { value, then_branch } => {
-                self.write_indent(indent);
-                let _ = writeln!(self.out, "if (_pg6_sel == {value}u) {{");
-                self.node(then_branch, indent + 1, depth + 1);
-                self.line(indent, "}");
+                if cascade_opt::is_branchless_sel_clear(*value, then_branch) {
+                    self.write_indent(indent);
+                    let _ = writeln!(self.out, "_pg6_sel = select(_pg6_sel, 0u, _pg6_sel == {value}u);");
+                } else {
+                    self.write_indent(indent);
+                    let cmp = if *value == 0 { "!=" } else { "==" };
+                    let _ = writeln!(self.out, "if (_pg6_sel {cmp} {value}u) {{");
+                    self.node(then_branch, indent + 1, depth + 1);
+                    self.line(indent, "}");
+                }
             }
             StructuredNode::Break => self.line(indent, "break;"),
             StructuredNode::Continue => self.line(indent, "continue;"),
@@ -2032,7 +2041,7 @@ mod tests {
                     Flow::Normal
                 }
                 StructuredNode::IfSel { value, then_branch } => {
-                    if self.sel == *value {
+                    if (*value == 0 && self.sel != 0) || (*value != 0 && self.sel == *value) {
                         self.run(then_branch)
                     } else {
                         Flow::Normal

@@ -411,6 +411,24 @@ impl CfgLivenessCtx<'_> {
         live_after_loop: &LocalBits,
         loop_depth: usize,
     ) -> (LocalBits, LocalBits) {
+        // A one-shot loop (empty `continuing`, no `break_if`, no direct `Continue`, body
+        // unconditionally exits) has no back edge, so 1 backward pass is exact — eliminating
+        // `O(2^D)` blowup and `MAX_INNER_LOOP_LIVENESS_ITERS` conservative all-interfere
+        // fallbacks on nested `#3253` breakable ladders.
+        if super::oneshot_loop_opt::is_one_shot_loop(body, continuing, break_if) {
+            let live_cont_entry = LocalBits::new(self.num_words);
+            let mut live_body_entry = LocalBits::new(self.num_words);
+            self.walk_block(
+                body,
+                &mut live_body_entry,
+                Some(live_after_loop),
+                Some(&live_cont_entry),
+                loop_depth + 1,
+                None,
+            );
+            return (live_body_entry, live_cont_entry);
+        }
+
         let max_iters = if loop_depth == 0 {
             MAX_OUTER_LOOP_LIVENESS_ITERS
         } else {
@@ -596,39 +614,56 @@ impl CfgLivenessCtx<'_> {
                     break_if,
                 } => {
                     let live_after = live.clone();
-                    let (live_body_entry, live_cont_entry) = self.compute_loop_fixpoint(
-                        body,
-                        continuing,
-                        *break_if,
-                        &live_after,
-                        loop_depth,
-                    );
-                    if let Some(adj_buf) = adj.as_deref_mut() {
-                        let mut cont_live = live_body_entry.clone();
-                        if let Some(cond) = *break_if {
-                            cont_live.union_with(&live_after);
-                            self.mark_expr_reads(cond, &mut cont_live);
-                        }
-                        self.walk_block(
-                            continuing,
-                            &mut cont_live,
-                            Some(&live_after),
-                            None,
-                            loop_depth + 1,
-                            Some(adj_buf),
-                        );
-
-                        let mut body_live = live_cont_entry.clone();
+                    if super::oneshot_loop_opt::is_one_shot_loop(body, continuing, *break_if) {
+                        // One-shot loop has no back edge and empty `continuing`: a single
+                        // backward walk computes exact liveness and interference in strictly
+                        // linear `O(D)` time across nested breakable ladders.
+                        let empty_cont = LocalBits::new(self.num_words);
+                        let mut body_live = LocalBits::new(self.num_words);
                         self.walk_block(
                             body,
                             &mut body_live,
                             Some(&live_after),
-                            Some(&live_cont_entry),
+                            Some(&empty_cont),
                             loop_depth + 1,
-                            Some(adj_buf),
+                            adj.as_deref_mut(),
                         );
+                        *live = body_live;
+                    } else {
+                        let (live_body_entry, live_cont_entry) = self.compute_loop_fixpoint(
+                            body,
+                            continuing,
+                            *break_if,
+                            &live_after,
+                            loop_depth,
+                        );
+                        if let Some(adj_buf) = adj.as_deref_mut() {
+                            let mut cont_live = live_body_entry.clone();
+                            if let Some(cond) = *break_if {
+                                cont_live.union_with(&live_after);
+                                self.mark_expr_reads(cond, &mut cont_live);
+                            }
+                            self.walk_block(
+                                continuing,
+                                &mut cont_live,
+                                Some(&live_after),
+                                None,
+                                loop_depth + 1,
+                                Some(adj_buf),
+                            );
+
+                            let mut body_live = live_cont_entry.clone();
+                            self.walk_block(
+                                body,
+                                &mut body_live,
+                                Some(&live_after),
+                                Some(&live_cont_entry),
+                                loop_depth + 1,
+                                Some(adj_buf),
+                            );
+                        }
+                        *live = live_body_entry;
                     }
-                    *live = live_body_entry;
                 }
                 // `Kill` (WGSL `discard`) demotes to helper invocation and may continue executing
                 // subsequent statements; conservatively keep `live` intact (matching `dead_stores`).

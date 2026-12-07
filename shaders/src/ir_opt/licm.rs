@@ -219,7 +219,19 @@ impl LicmPlanner<'_> {
         }
     }
 
-    fn plan_loop(&mut self, loop_id: usize, body: &Block, continuing: &Block) {
+    fn plan_loop(
+        &mut self,
+        loop_id: usize,
+        body: &Block,
+        continuing: &Block,
+        break_if: Option<Handle<Expression>>,
+    ) {
+        // Hoisting out of a one-shot breakable block saves zero dynamic work and bloats VGPR live
+        // ranges across earlier branches.
+        if super::oneshot_loop_opt::is_one_shot_loop(body, continuing, break_if) {
+            return;
+        }
+
         let mut written = HashSet::new();
         collect_written_locals(body, self.origins, &mut written);
         collect_written_locals(continuing, self.origins, &mut written);
@@ -343,10 +355,14 @@ impl LicmPlanner<'_> {
                         self.pop_scope(base);
                     }
                 }
-                Statement::Loop { body, continuing, .. } => {
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
                     let loop_id = self.next_loop_id;
                     self.next_loop_id += 1;
-                    self.plan_loop(loop_id, body, continuing);
+                    self.plan_loop(loop_id, body, continuing, *break_if);
 
                     let base = self.scope_stack.len();
                     if let Some(hoisted) = self.plans.get(&loop_id) {
