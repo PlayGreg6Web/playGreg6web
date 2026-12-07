@@ -4081,8 +4081,8 @@ mod tests_mtbuf_and_ds {
             out.wgsl
         );
         assert!(
-            out.wgsl.contains("== 0u") && out.wgsl.contains("||"),
-            "expected `(old == 0u) || (old > limit)` wrap check for ds_dec_u32:\n{}",
+            out.wgsl.contains("== 0u) | ("),
+            "expected `(old == 0u) | (old > limit)` wrap check for ds_dec_u32:\n{}",
             out.wgsl
         );
         assert!(

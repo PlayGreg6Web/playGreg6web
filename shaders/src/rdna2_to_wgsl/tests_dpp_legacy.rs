@@ -156,6 +156,21 @@ fn v_fmac_legacy_and_v_mad_legacy_emit_zero_times_inf_guard() {
 }
 
 #[test]
+fn v_mul_legacy_zero_guard_uses_non_short_circuit_or() {
+    // Tint turns each WGSL `||` into an `if` plus a `bool` var (#2419); the guard must use `|`.
+    let mut words = Vec::new();
+    words.push(enc_vop2(0x07, 2, 256, 1)); // v_mul_legacy_f32 v2, v0, v1
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 2, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &Rdna2TranslateOptions::default())
+        .expect("legacy MUL shader must validate");
+    assert_eq!(out.unsupported_op_count, 0);
+    assert!(out.wgsl.contains("== 0f) | ("), "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("||") && !out.wgsl.contains("&&"), "WGSL:\n{}", out.wgsl);
+}
+
+#[test]
 fn v_madk_and_v_fmak_reuse_mandatory_literal_when_src0_is_0xff() {
     // GFX10 allows src0 == 0xFF on mandatory-literal VOP2 opcodes (v_madmk_f32 0x20,
     // v_madak_f32 0x21, v_fmamk_f32 0x2C, v_fmaak_f32 0x2D, v_fmamk_f16 0x37, v_fmaak_f16 0x38)

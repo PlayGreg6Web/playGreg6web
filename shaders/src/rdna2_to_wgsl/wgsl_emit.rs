@@ -14,7 +14,7 @@ use crate::binding_pack::{
 };
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::{
-    flatten_module_deep_expressions, optimize_module,
+    flatten_module_deep_expressions, lower_module_logical_ops_to_bitwise, optimize_module,
     sanitize_module_float_literals_and_const_bitcasts, validate_module_expression_scopes,
 };
 use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
@@ -1025,6 +1025,9 @@ pub fn translate_rdna2_to_wgsl(
     // Spill deeply nested inline expression trees to `let` temporaries so emitted WGSL stays
     // well below Dawn Tint's 128-open-bracket parser recursion limit (and Naga's frontend cap).
     flatten_module_deep_expressions(&mut module);
+
+    // Tint lowers each `||` / `&&` to an `if` plus a `bool` var; `|` / `&` stay flat (#2419).
+    lower_module_logical_ops_to_bitwise(&mut module);
 
     let uses_subgroups = module_uses_subgroups(&module);
 
