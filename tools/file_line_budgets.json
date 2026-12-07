@@ -82,7 +82,7 @@
     "shaders/src/lower.rs": 4473,
     "shaders/src/main.rs": 4221,
     "shaders/src/pack.rs": 2519,
-    "shaders/src/rdna2_cfg.rs": 3517,
+    "shaders/src/rdna2_cfg.rs": 3313,
     "shaders/src/rdna2_to_wgsl/alu_scalar.rs": 2370,
     "shaders/src/rdna2_to_wgsl/alu_vector.rs": 5553,
     "shaders/src/rdna2_to_wgsl/compute_tgid.rs": 1628,
