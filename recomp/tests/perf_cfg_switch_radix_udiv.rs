@@ -349,20 +349,16 @@ fn run_wasm(built: &BuiltWasm, cases: &[Case]) -> Vec<Outcome> {
         if line.trim().is_empty() {
             continue;
         }
+        let parts: Vec<&str> = line.split('\t').collect();
+        assert_eq!(parts.len(), 6, "malformed runner line: {line:?}");
         let mut regs = [0u64; 16];
-        let mut error = String::new();
-        for tok in line.split_whitespace() {
-            if let Some(err) = tok.strip_prefix("err=") {
-                error = err.to_string();
-            } else if let Some((k, v)) = tok.split_once('=')
-                && let Some(r) = k.strip_prefix('r')
-                && let Ok(idx) = r.parse::<usize>()
-                && idx < 16
-            {
-                let hex = v.strip_prefix("0x").unwrap_or(v);
-                regs[idx] = u64::from_str_radix(hex, 16).expect("hex reg");
+        for (idx, hex) in parts[1].split(',').enumerate() {
+            if idx < 16 && !hex.is_empty() {
+                let h = hex.strip_prefix("0x").unwrap_or(hex);
+                regs[idx] = u64::from_str_radix(h, 16).expect("hex reg");
             }
         }
+        let error = parts[5].to_string();
         results.push(Outcome { regs, error });
     }
     assert_eq!(results.len(), cases.len(), "output count mismatch:\n{stdout}");

@@ -508,7 +508,6 @@ impl FunctionLifter<'_> {
         let host = self.val(&format!(
             "phi i64 [ {flat_host}, %{pred} ], [ {win_host}, %{win_blk} ]"
         ));
-        let ptr = self.val(&format!("inttoptr i64 {host} to ptr"));
         let dirty = slot_win.map(|slot| {
             let in_win = self.val(&format!(
                 "phi i1 [ false, %{pred} ], [ true, %{win_blk} ]"
@@ -518,6 +517,7 @@ impl FunctionLifter<'_> {
             ));
             (in_win, dst_slot)
         });
+        let ptr = self.val(&format!("inttoptr i64 {host} to ptr"));
         (ptr, dirty)
     }
 

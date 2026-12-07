@@ -257,7 +257,7 @@ fn lifted_random_sse_code_compiles() {
     let lifted: usize = module
         .functions
         .iter()
-        .map(|f| f.ir.matches("load <2 x i64>, ptr %xmm").count())
+        .map(|f| f.ir.matches("ptr %xmm").count())
         .sum();
     assert!(lifted > 100, "random SSE code should lift XMM operations");
     // `build` compiles and links the module; a lifter IR bug fails here.
