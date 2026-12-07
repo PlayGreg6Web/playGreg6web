@@ -969,55 +969,47 @@ private:
         }
     };
     struct RuntimeGroup3Key {
-        bool rt_arena = false;
-        bool ro_pack = false;
-        bool st_spill = false;
-        uint32_t ro_pack_visibility = 0;
-        uint32_t st_spill_visibility = 0;
+        bool rt_arena = false, ro_pack = false, st_spill = false;
+        uint32_t ro_pack_visibility = 0, st_spill_visibility = 0;
         bool dyn_heap = false;
+        uint32_t mesh_spec = 0;
         bool operator==(const RuntimeGroup3Key& o) const noexcept {
             return rt_arena == o.rt_arena && ro_pack == o.ro_pack && st_spill == o.st_spill &&
                    ro_pack_visibility == o.ro_pack_visibility && st_spill_visibility == o.st_spill_visibility &&
-                   dyn_heap == o.dyn_heap;
+                   dyn_heap == o.dyn_heap && mesh_spec == o.mesh_spec;
         }
     };
     struct RuntimeGroup3KeyHash {
         size_t operator()(const RuntimeGroup3Key& k) const noexcept {
             const uint64_t flags = (k.rt_arena ? 1ull : 0ull) | (k.ro_pack ? 2ull : 0ull) |
                                    (k.st_spill ? 4ull : 0ull) | (k.dyn_heap ? 8ull : 0ull);
-            uint64_t h = splitmix64((flags << 32) | k.ro_pack_visibility);
-            h = hash_combine64(h, k.st_spill_visibility);
-            return static_cast<size_t>(h);
+            uint64_t h = hash_combine64(splitmix64((flags << 32) | k.ro_pack_visibility), k.st_spill_visibility);
+            return static_cast<size_t>(hash_combine64(h, k.mesh_spec));
         }
     };
     struct RuntimeGroup3BindGroupKey {
-        uint32_t layout_id = 0;
-        uint32_t ro_buffer_id = 0;
-        uint64_t ro_byte_offset = 0;
-        uint64_t ro_byte_size = 0;
+        uint32_t layout_id = 0, ro_buffer_id = 0;
+        uint64_t ro_byte_offset = 0, ro_byte_size = 0;
         uint32_t st_buffer_id = 0;
-        uint64_t st_byte_offset = 0;
-        uint64_t st_byte_size = 0;
+        uint64_t st_byte_offset = 0, st_byte_size = 0;
         bool rt_arena = false;
         uint32_t dyn_meta = 0, dyn_arena = 0, dyn_ctx = 0;
+        bool mesh_output = false;
         bool operator==(const RuntimeGroup3BindGroupKey& o) const noexcept {
             return layout_id == o.layout_id && ro_buffer_id == o.ro_buffer_id && ro_byte_offset == o.ro_byte_offset &&
                    ro_byte_size == o.ro_byte_size && st_buffer_id == o.st_buffer_id &&
                    st_byte_offset == o.st_byte_offset && st_byte_size == o.st_byte_size && rt_arena == o.rt_arena &&
-                   dyn_meta == o.dyn_meta && dyn_arena == o.dyn_arena && dyn_ctx == o.dyn_ctx;
+                   dyn_meta == o.dyn_meta && dyn_arena == o.dyn_arena && dyn_ctx == o.dyn_ctx &&
+                   mesh_output == o.mesh_output;
         }
     };
     struct RuntimeGroup3BindGroupKeyHash {
         size_t operator()(const RuntimeGroup3BindGroupKey& k) const noexcept {
-            uint64_t h = splitmix64((uint64_t{k.layout_id} << 32) | k.ro_buffer_id);
-            h = hash_combine64(h, k.ro_byte_offset);
+            uint64_t h = hash_combine64(splitmix64((uint64_t{k.layout_id} << 32) | k.ro_buffer_id), k.ro_byte_offset);
             h = hash_combine64(h, k.ro_byte_size);
-            h = hash_combine64(h, (uint64_t{k.st_buffer_id} << 1) | (k.rt_arena ? 1ull : 0ull));
-            h = hash_combine64(h, k.st_byte_offset);
-            h = hash_combine64(h, k.st_byte_size);
-            h = hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena);
-            h = hash_combine64(h, k.dyn_ctx);
-            return static_cast<size_t>(h);
+            h = hash_combine64(h, (uint64_t{k.st_buffer_id} << 2) | (k.rt_arena ? 1ull : 0ull) | (k.mesh_output ? 2ull : 0ull));
+            h = hash_combine64(hash_combine64(h, k.st_byte_offset), k.st_byte_size);
+            return static_cast<size_t>(hash_combine64(hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena), k.dyn_ctx));
         }
     };
     struct StSpillScatterGroupKey {
@@ -1264,7 +1256,8 @@ private:
                                  CommandEncoder& encoder, const std::vector<rt_residency::AddressSource>* sources = nullptr,
                                  const rt_residency::DispatchInputs* inputs = nullptr,
                                  const ro_pack::Slice* ro_pack_slice = nullptr,
-                                 const st_spill::Slice* st_spill_slice = nullptr);
+                                 const st_spill::Slice* st_spill_slice = nullptr,
+                                 bool include_mesh_output = false);
     // Phase 1 ro_pack helper compute copy pipeline, bounded copy/group-3 bind group caches, and
     // bounded pooled mega-buffer slice allocator (#2419, #663).
     struct RoPackCopyPipeline {
@@ -1276,10 +1269,10 @@ private:
     RoPackCopyPipeline uav_clear_pipeline(CommandEncoder& encoder);
     uint32_t uav_clear_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t dst_buffer, CommandEncoder& encoder);
     ro_pack::Slice ro_pack_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder, bool* out_wrapped);
-    // Unified runtime-owned group-3 bind group for any non-RT subset of {ro_pack, st_spill}.
+    // Unified runtime-owned group-3 bind group for any non-RT subset of {ms_out, ro_pack, st_spill, dyn_heap}.
     uint32_t runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
                                        const st_spill::Slice* st_slice, CommandEncoder& encoder,
-                                       const dyn_heap::Bindings* dyn = nullptr);
+                                       const dyn_heap::Bindings* dyn = nullptr, bool include_mesh_output = false);
     dyn_heap::DeviceState& dyn_heap_state();
     using SharedRoPackPlan = std::shared_ptr<const d3d::BindGroupPlan>;
     SharedRoPackPlan build_ro_pack_plan(const d3d::RootSignature& root_signature,
@@ -1965,7 +1958,8 @@ private:
     friend class StateBridgeDevice; friend struct prune::StateBridgePruner;
     // Applies the RT gate and binds the arena group (3) for an RT-class compute pipeline; false: skipped.
     bool prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice = nullptr,
-                             const st_spill::Slice* st_spill_slice = nullptr);
+                             const st_spill::Slice* st_spill_slice = nullptr, bool include_mesh_output = false,
+                             d3d::BindPoint bind_point = d3d::BindPoint::Compute);
     // Packs `ro_pack` entries into a pooled mega-buffer slice, writes the header, and emits GPU-side
     // copy passes strictly outside any open render pass; returns true with `*out_slice` populated.
     bool prepare_ro_pack(d3d::BindPoint bind_point,
@@ -2212,6 +2206,8 @@ private:
     bool storage_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id, const TextureInfo& info,
                           uint8_t own_format, const GpuTextureViewDesc& view, CommandEncoder& side,
                           bool allow_render_copy_out, StorageRedirect* out);
+    void mesh_compute_prologue(ComputePipelineState* stage, bool copy_in_write_only, std::vector<StorageRedirect>* active);
+    void mesh_compute_epilogue(ComputePipelineState* stage, std::vector<StorageRedirect>* active);
     // The census's idle count (StateBridgeDevice::note_intermediates_used): `active` is bound now.
     void note_redirects_used(const std::vector<StorageRedirect>& active);
     // Emits one conversion dispatch: real -> intermediate (`into_intermediate`) or back.

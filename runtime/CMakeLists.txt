@@ -468,6 +468,10 @@ else()
     target_link_libraries(test_mesh_remap_and_slot129 PRIVATE playgta6_core)
     add_test(NAME playgta6_mesh_remap_and_slot129_tests COMMAND test_mesh_remap_and_slot129)
 
+    add_executable(test_mesh_group3_and_home_copies ../tests/test_mesh_group3_and_home_copies.cpp)
+    target_link_libraries(test_mesh_group3_and_home_copies PRIVATE playgta6_core)
+    add_test(NAME playgta6_mesh_group3_and_home_copies_tests COMMAND test_mesh_group3_and_home_copies)
+
     add_executable(test_console_layout_sizes ../tests/test_console_layout_sizes.cpp)
     target_link_libraries(test_console_layout_sizes PRIVATE playgta6_core)
     add_test(NAME test_console_layout_sizes COMMAND test_console_layout_sizes)

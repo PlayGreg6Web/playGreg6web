@@ -1,4 +1,5 @@
 #include "gpu/state_bridge.h"
+#include "gpu/state_bridge_mesh_indirect.h"
 
 #include <algorithm>
 #include <bit>
@@ -1489,7 +1490,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             groups.push_back(empty_group_layout_);
         }
         const RuntimeGroup3Key g3_key{desc.rt_arena, desc.ro_pack, desc.st_spill, ro_pack_vis, st_spill_vis,
-                                      desc.dyn_heap};
+                                      desc.dyn_heap, 0u};
         GroupLayoutRecord*& g3 = runtime_group3_layouts_[g3_key];
         if (g3 == nullptr) {
             auto record = std::make_unique<GroupLayoutRecord>();
@@ -1778,7 +1779,8 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
                                                 const std::vector<rt_residency::AddressSource>* sources,
                                                 const rt_residency::DispatchInputs* inputs,
                                                 const ro_pack::Slice* ro_pack_slice,
-                                                const st_spill::Slice* st_spill_slice) {
+                                                const st_spill::Slice* st_spill_slice,
+                                                bool include_mesh_output) {
     uint32_t result_id = 0;
     std::vector<uint32_t> evicted;
     {
@@ -1879,7 +1881,13 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
     }
     const bool has_ro = ro_pack_slice != nullptr && ro_pack_slice->valid();
     const bool has_st = st_spill_slice != nullptr && st_spill_slice->valid();
-    if (has_ro || has_st) {
+    if (include_mesh_output && mesh_output_buffer_ == 0) {
+        mesh_output_buffer_ = allocate_id();
+        emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
+            dst.create_buffer(mesh_output_buffer_, GpuBufferUsage::Storage, kMeshOutputBytes);
+        });
+    }
+    if (has_ro || has_st || include_mesh_output) {
         const RuntimeGroup3BindGroupKey key{
             group.id,
             has_ro ? ro_pack_slice->buffer_id : 0u,
@@ -1889,12 +1897,20 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
             has_st ? st_spill_slice->byte_offset : 0ull,
             has_st ? st_spill_slice->byte_size : 0ull,
             true,
+            0u, 0u, 0u,
+            include_mesh_output,
         };
         BoundedGroupEntry& slot = runtime_group3_groups_[key];
         if (slot.id == 0) {
             slot.id = allocate_id();
-            GpuBindGroupEntry2 e[8]{};
+            GpuBindGroupEntry2 e[9]{};
             uint32_t count = 0;
+            if (include_mesh_output) {
+                e[count].binding = 0;
+                e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[count].resource_id = mesh_output_buffer_;
+                ++count;
+            }
             if (has_ro) {
                 e[count].binding = ro_pack::kBindBuffer;
                 e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
@@ -3066,84 +3082,7 @@ StateBridgeDevice::SharedMeshDrawState StateBridgeDevice::intern_mesh_draw_state
     return sp;
 }
 
-void StateBridgeDevice::ensure_mesh_pipeline_materialized(MeshPipelineState* state) {
-    if (state == nullptr || state->materialized_.load(std::memory_order_acquire)) [[likely]] {
-        return;
-    }
-    std::lock_guard lock(mesh_materialize_mutex_);
-    if (state->materialized_.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    // Build compute sub-object (`stage_`) with its mesh-extended layout and deduplicated plans.
-    std::unique_ptr<ComputePipelineState> stage(new ComputePipelineState());
-    pso::D3D12ComputePsoDesc stage_desc{};
-    stage_desc.cs = state->mesh_shader_;
-    stage_desc.root_signature_id = state->root_signature_id_;
-    stage->key_ = pso::make_compute_pipeline_key(stage_desc);
-    stage->root_signature_ = state->root_signature_;
-    stage->cs_module_id_ = state->stage_cs_module_id_;
-    stage->diagnostics_ = state->stage_diagnostics_;
-    if (state->stage_base_layout_ != nullptr) {
-        stage->layout_ = mesh_layout(state->stage_base_layout_, GpuShaderStageBits::Compute,
-                                     static_cast<uint8_t>(GpuBufferBindingType::Storage));
-        if (stage->layout_ != nullptr && state->root_signature_ != nullptr) {
-            stage->plans_ = intern_bind_group_plans(*state->root_signature_, stage->layout_, d3d::WebGpuStage::Compute);
-        }
-    }
-    if (stage->cs_module_id_ != 0) {
-        stage->pipeline_id_ = pipeline_cache_->acquire(stage->key_).pipeline_id;
-    }
-
-    // Build graphics sub-object (`draw_`) with its mesh-extended layout and deduplicated plans.
-    pso::D3D12GraphicsPsoDesc draw_desc{};
-    draw_desc.root_signature_id = state->root_signature_id_;
-    draw_desc.vs = state->draw_vs_;
-    draw_desc.ps = state->draw_ps_;
-    if (state->draw_state_ != nullptr) {
-        const MeshDrawState& ds = *state->draw_state_;
-        draw_desc.ds = ds.ds;
-        draw_desc.hs = ds.hs;
-        draw_desc.gs = ds.gs;
-        draw_desc.as = ds.as;
-        draw_desc.ms = ds.ms;
-        draw_desc.ps_output_mask = ds.ps_output_mask;
-        draw_desc.stream_output_enabled = ds.stream_output_enabled;
-        draw_desc.BlendState = ds.blend_state;
-        draw_desc.SampleMask = ds.sample_mask;
-        draw_desc.RasterizerState = ds.rasterizer_state;
-        draw_desc.DepthStencilState = ds.depth_stencil_state;
-        draw_desc.IBStripCutValue = ds.ib_strip_cut_value;
-        draw_desc.PrimitiveTopologyType = ds.primitive_topology_type;
-        draw_desc.NumRenderTargets = ds.num_render_targets;
-        for (uint32_t i = 0; i < pso::kD3D12SimultaneousRenderTargetCount; ++i) {
-            draw_desc.RTVFormats[i] = ds.rtv_formats[i];
-        }
-        draw_desc.DSVFormat = ds.dsv_format;
-        draw_desc.SampleDesc = ds.sample_desc;
-    }
-    pso::PipelineKeyOptions key_options;
-    key_options.features = options_.features;
-    key_options.max_color_attachment_bytes_per_sample = options_.max_color_attachment_bytes_per_sample;
-    std::unique_ptr<GraphicsPipelineState> draw(new GraphicsPipelineState(draw_desc, key_options));
-    draw->root_signature_ = state->root_signature_;
-    draw->vs_module_id_ = state->draw_vs_module_id_;
-    draw->fs_module_id_ = state->draw_fs_module_id_;
-    draw->diagnostics_ = state->draw_diagnostics_;
-    if (state->draw_base_layout_ != nullptr) {
-        draw->layout_ = mesh_layout(state->draw_base_layout_, GpuShaderStageBits::Vertex,
-                                    static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
-        if (draw->layout_ != nullptr && state->root_signature_ != nullptr) {
-            draw->plans_ = intern_bind_group_plans(*state->root_signature_, draw->layout_,
-                                                   d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
-        }
-    }
-
-    state->stage_ = std::move(stage);
-    state->draw_ = std::move(draw);
-    state->draw_state_.reset();
-    state->materialized_.store(true, std::memory_order_release);
-}
+    // ensure_mesh_pipeline_materialized lives in runtime/gpu/state_bridge_mesh_indirect.cpp.
 
 std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state(
     const pso::D3D12GraphicsPsoDesc& draw_desc, uint64_t mesh_shader, const MeshOutputLayout& output,
@@ -3185,7 +3124,10 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
         if (root_signature == nullptr) {
             state->stage_diagnostics_ |= BridgeDiag::BindGroupBuildFailed;
         }
-        if (state->stage_base_layout_->groups.size() > kMeshOutputGroup) {
+        const bool g3_rt = state->stage_base_layout_->groups.size() > kMeshOutputGroup &&
+                           state->stage_base_layout_->groups[kMeshOutputGroup] != nullptr &&
+                           state->stage_base_layout_->groups[kMeshOutputGroup]->runtime_owned;
+        if (!is_valid_mesh_base_group_count(state->stage_base_layout_->groups.size(), kMeshOutputGroup, g3_rt)) {
             state->stage_diagnostics_ |= BridgeDiag::MissingPipelineLayout;
             state->stage_base_layout_ = nullptr;
         }
@@ -3205,7 +3147,10 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
         if (root_signature == nullptr) {
             state->draw_diagnostics_ |= BridgeDiag::BindGroupBuildFailed;
         }
-        if (state->draw_base_layout_->groups.size() > kMeshOutputGroup) {
+        const bool g3_rt = state->draw_base_layout_->groups.size() > kMeshOutputGroup &&
+                           state->draw_base_layout_->groups[kMeshOutputGroup] != nullptr &&
+                           state->draw_base_layout_->groups[kMeshOutputGroup]->runtime_owned;
+        if (!is_valid_mesh_base_group_count(state->draw_base_layout_->groups.size(), kMeshOutputGroup, g3_rt)) {
             state->draw_diagnostics_ |= BridgeDiag::MissingPipelineLayout;
             state->draw_base_layout_ = nullptr;
         }
@@ -3237,6 +3182,9 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
                                          static_cast<uint8_t>(GpuBufferBindingType::Storage));
             if (stage->layout_ != nullptr && root_signature != nullptr) {
                 stage->plans_ = intern_bind_group_plans(*root_signature, stage->layout_, d3d::WebGpuStage::Compute);
+                stage->ro_pack_plan_ = build_ro_pack_plan(*root_signature, stage->layout_, d3d::WebGpuStage::Compute);
+                stage->st_spill_plan_ =
+                    build_st_spill_plan(*root_signature, stage->layout_, d3d::WebGpuStage::Compute);
             }
         }
         if (stage->cs_module_id_ != 0) {
@@ -3254,6 +3202,8 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
             if (draw->layout_ != nullptr && root_signature != nullptr) {
                 draw->plans_ = intern_bind_group_plans(*root_signature, draw->layout_,
                                                        d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
+                draw->ro_pack_plan_ = build_ro_pack_plan(*root_signature, draw->layout_,
+                                                         d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
             }
         }
         state->stage_ = std::move(stage);
@@ -3601,17 +3551,26 @@ ro_pack::Slice StateBridgeDevice::ro_pack_allocate_slice(uint64_t required_bytes
 
 uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
                                                       const st_spill::Slice* st_slice, CommandEncoder& encoder,
-                                                      const dyn_heap::Bindings* dyn) {
+                                                      const dyn_heap::Bindings* dyn, bool include_mesh_output) {
     const bool has_ro = ro_slice != nullptr && ro_slice->valid();
     const bool has_st = st_slice != nullptr && st_slice->valid();
     const bool has_dyn = dyn != nullptr && dyn->valid();
-    if (!has_ro && !has_st && !has_dyn) {
+    if (!has_ro && !has_st && !has_dyn && !include_mesh_output) {
         return 0;
+    }
+    if (include_mesh_output && !has_ro && !has_st && !has_dyn) {
+        return mesh_output_group(group, encoder);
     }
     uint32_t id = 0;
     std::vector<uint32_t> evicted;
     {
         std::lock_guard lock(objects_mutex_);
+        if (include_mesh_output && mesh_output_buffer_ == 0) {
+            mesh_output_buffer_ = allocate_id();
+            emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
+                dst.create_buffer(mesh_output_buffer_, GpuBufferUsage::Storage, kMeshOutputBytes);
+            });
+        }
         const RuntimeGroup3BindGroupKey key{
             group.id,
             has_ro ? ro_slice->buffer_id : 0u,
@@ -3624,12 +3583,19 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
             has_dyn ? dyn->meta : 0u,
             has_dyn ? dyn->arena : 0u,
             has_dyn ? dyn->ctx : 0u,
+            include_mesh_output,
         };
         BoundedGroupEntry& slot = runtime_group3_groups_[key];
         if (slot.id == 0) {
             slot.id = allocate_id();
-            GpuBindGroupEntry2 e[5]{};
+            GpuBindGroupEntry2 e[6]{};
             uint32_t count = 0;
+            if (include_mesh_output) {
+                e[count].binding = 0;
+                e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[count].resource_id = mesh_output_buffer_;
+                ++count;
+            }
             if (has_ro) {
                 e[count].binding = ro_pack::kBindBuffer;
                 e[count].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
@@ -7881,8 +7847,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         const auto& is_home = device_.options().relocation_home;
         const bool has_ext_home = static_cast<bool>(is_home) && static_cast<bool>(device_.options().storage_home_range);
         const bool has_pool_home = device_.storage_home_reloc().live_count() != 0u;
+        const bool is_compute_stage = !track_usage;
         const bool want_compute_scan =
-            bind_point == d3d::BindPoint::Compute && (trace_writes || dispatch_clamp_batch_.open());
+            is_compute_stage && (trace_writes || dispatch_clamp_batch_.open());
         if (cached != nullptr && (want_compute_scan || has_ext_home || has_pool_home)) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
@@ -7890,7 +7857,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 if (le.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
                     ce.kind == d3d::BindResourceKind::Buffer && ce.resource_id != 0) {
                     if (le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage)) {
-                        if (bind_point == d3d::BindPoint::Compute) {
+                        if (is_compute_stage) {
                             b.writable_storage.push(ce.resource_id);
                             if (trace_writes) {
                                 uint64_t bytes = ce.size;
@@ -7922,7 +7889,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     if ((has_pool_home && r.va == 0ull && device_.storage_home_reloc().is_pool_home(r.buffer_id)) ||
                         (has_ext_home && is_home(r.buffer_id))) {
                         b.home_writes.push_back({r.buffer_id, r.offset, r.size});
-                        if (bind_point == d3d::BindPoint::Compute) {
+                        if (is_compute_stage) {
                             b.writable_storage.push(r.buffer_id);
                         }
                     }
@@ -7932,7 +7899,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 }
             }
         }
-        if (bind_point == d3d::BindPoint::Compute && cached != nullptr) {
+        if (is_compute_stage && cached != nullptr) {
             for (size_t i = 0; i < group.entries.size() && i < cached->entries.size(); ++i) {
                 const GpuBindGroupLayoutEntry& le = group.entries[i];
                 const d3d::BindGroupEntry& ce = cached->entries[i];
@@ -8541,16 +8508,24 @@ bool CommandListBridge::prepare_render_draw() {
     sync_uav_dummy_target();
     ro_pack::Slice ro_pack_slice{};
     uint32_t ro_pack_bg = 0;
-    if (graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && graphics_pso_->layout_->ro_pack &&
-        graphics_pso_->layout_->groups.size() > ro_pack::kBindGroup) {
+    const bool has_layout_g3 = graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr &&
+                               graphics_pso_->layout_->groups.size() > ro_pack::kBindGroup;
+    const bool has_ro_pack = has_layout_g3 && graphics_pso_->layout_->ro_pack;
+    const bool has_mesh_output = has_layout_g3 && graphics_pso_->layout_->mesh_base != nullptr;
+    if (has_ro_pack) {
         if (!prepare_ro_pack(d3d::BindPoint::Graphics, graphics_pso_->layout_, graphics_pso_->ro_pack_plan_.get(),
                              /*end_open_render_pass=*/true, &ro_pack_slice)) {
             ++stats_.draws_skipped;
             diagnostics_ |= BridgeDiag::DrawSkipped;
             return false;
         }
-        ro_pack_bg = device_.runtime_group3_bind_group(*graphics_pso_->layout_->groups[ro_pack::kBindGroup],
-                                                       &ro_pack_slice, nullptr, encoder_);
+    } else if (has_mesh_output) {
+        device_.ensure_layout_emitted(graphics_pso_->layout_, encoder_);
+    }
+    if (has_ro_pack || has_mesh_output) {
+        ro_pack_bg = device_.runtime_group3_bind_group(
+            *graphics_pso_->layout_->groups[ro_pack::kBindGroup], has_ro_pack ? &ro_pack_slice : nullptr, nullptr,
+            encoder_, nullptr, has_mesh_output);
         if (ro_pack_bg == 0) {
             ++stats_.draws_skipped;
             diagnostics_ |= BridgeDiag::DrawSkipped;
@@ -8821,8 +8796,10 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     bool has_ro_pack_slice = false;
     st_spill::Slice st_spill_slice{};
     bool has_st_spill_slice = false;
-    const bool rt_active_and_disabled = bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr &&
-                                        state->layout_->rt_arena && !device_.options().rt_enabled;
+    const bool has_mesh_output = state->layout_ != nullptr && state->layout_->mesh_base != nullptr &&
+                                 state->layout_->groups.size() > kMeshOutputGroup;
+    const bool rt_active_and_disabled = state->layout_ != nullptr && state->layout_->rt_arena &&
+                                        !device_.options().rt_enabled;
     if (!rt_active_and_disabled && state->layout_ != nullptr && state->layout_->ro_pack &&
         state->layout_->groups.size() > ro_pack::kBindGroup) {
         if (!prepare_ro_pack(bind_point, state->layout_, state->ro_pack_plan_.get(),
@@ -8841,8 +8818,8 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         has_st_spill_slice = true;
     }
     dyn_heap::Bindings dyn_bindings{};
-    const bool has_dyn_heap = bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr &&
-                              state->layout_->dyn_heap && state->layout_->groups.size() > dyn_heap::kBindGroup;
+    const bool has_dyn_heap = state->layout_ != nullptr && state->layout_->dyn_heap &&
+                              state->layout_->groups.size() > dyn_heap::kBindGroup;
     if (has_dyn_heap && !prepare_dyn_heap(&dyn_bindings)) {
         pending_st_spill_active_ = false;
         return nullptr;
@@ -8860,16 +8837,17 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         pending_st_spill_active_ = false;
         return nullptr;
     }
-    if (bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr && state->layout_->rt_arena) {
+    if (state->layout_ != nullptr && state->layout_->rt_arena) {
         if (!prepare_rt_dispatch(state, has_ro_pack_slice ? &ro_pack_slice : nullptr,
-                                 has_st_spill_slice ? &st_spill_slice : nullptr)) {
+                                 has_st_spill_slice ? &st_spill_slice : nullptr, has_mesh_output, bind_point)) {
             pending_st_spill_active_ = false;
             return nullptr;
         }
-    } else if (has_ro_pack_slice || has_st_spill_slice || has_dyn_heap) {
+    } else if (has_ro_pack_slice || has_st_spill_slice || has_dyn_heap || has_mesh_output) {
         const uint32_t group = device_.runtime_group3_bind_group(
             *state->layout_->groups[ro_pack::kBindGroup], has_ro_pack_slice ? &ro_pack_slice : nullptr,
-            has_st_spill_slice ? &st_spill_slice : nullptr, encoder_, has_dyn_heap ? &dyn_bindings : nullptr);
+            has_st_spill_slice ? &st_spill_slice : nullptr, encoder_, has_dyn_heap ? &dyn_bindings : nullptr,
+            has_mesh_output);
         if (group == 0) {
             pending_st_spill_active_ = false;
             return nullptr;
@@ -8888,15 +8866,16 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
 }
 
 bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice,
-                                            const st_spill::Slice* st_spill_slice) {
+                                            const st_spill::Slice* st_spill_slice, bool include_mesh_output,
+                                            d3d::BindPoint bind_point) {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     ranges.swap(rt_ranges_);
     const std::vector<rt_residency::AddressSource>& sources = state->layout_->rt_address_sources;
     rt_residency::DispatchInputs in;
     if (!sources.empty()) {
-        constexpr d3d::BindPoint kBp = d3d::BindPoint::Compute;
+        const d3d::BindPoint kBp = bind_point;
         const d3d::RootSignature* rs = root_args_.root_signature(kBp);
-        in.root_param = [this, rs](uint32_t index, uint64_t* va) {
+        in.root_param = [this, rs, kBp](uint32_t index, uint64_t* va) {
             if (rs == nullptr || index >= rs->parameter_count()) {
                 return false;
             }
@@ -8907,7 +8886,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
             *va = a.gpu_address;
             return true;
         };
-        in.root_constant = [this, rs](uint32_t index, uint32_t dword, uint32_t* value) {
+        in.root_constant = [this, rs, kBp](uint32_t index, uint32_t dword, uint32_t* value) {
             if (rs == nullptr || index >= rs->parameter_count()) {
                 return false;
             }
@@ -8919,7 +8898,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
             return true;
         };
         // User SGPR dword -> root signature slot (compute user data starts at kComputeUserDataBase).
-        in.user_data = [this, rs](uint32_t sgpr, uint32_t* value) {
+        in.user_data = [this, rs, kBp](uint32_t sgpr, uint32_t* value) {
             uint32_t dword = 0;
             if (rs == nullptr) return false;
             const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
@@ -8949,7 +8928,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
         };
         // A user_data dword holding a descriptor table: its slots sit in guest descriptor memory
         // (heap cpu_address + index * increment), 32-byte GFX10 descriptors.
-        in.descriptor_table = [this, rs](uint32_t sgpr, rt_residency::DescriptorTableRef* t) {
+        in.descriptor_table = [this, rs, kBp](uint32_t sgpr, rt_residency::DescriptorTableRef* t) {
             uint32_t dword = 0;
             if (rs == nullptr) return false;
             const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
@@ -8977,7 +8956,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
     const uint32_t group =
         device_.rt_prepare_dispatch(*state->layout_->groups[rt_arena::kBindGroup], ranges, encoder_,
                                     sources.empty() ? nullptr : &sources, sources.empty() ? nullptr : &in,
-                                    ro_pack_slice, st_spill_slice);
+                                    ro_pack_slice, st_spill_slice, include_mesh_output);
     if (group == 0) {
         ++stats_.rt_skipped;
         return false;
@@ -8999,79 +8978,8 @@ void CommandListBridge::RtRequireRange(uint64_t addr, uint64_t size) {
     rt_ranges_.emplace_back(addr, size);
 }
 
-bool CommandListBridge::prepare_mesh_stage() {
-    device_.ensure_mesh_pipeline_materialized(mesh_pso_);
-    ComputePipelineState* stage = mesh_pso_->stage_.get();
-    if (stage == nullptr || stage->layout_ == nullptr || stage->plans_ == nullptr ||
-        stage->plans_->size() != stage->layout_->groups.size() ||
-        prepare_compute_dispatch(stage, d3d::BindPoint::Graphics) == nullptr) {
-        return false;
-    }
-    const uint32_t group = device_.mesh_output_group(*stage->layout_->groups[kMeshOutputGroup], encoder_);
-    const GpuSetBindGroup2Payload set{kMeshOutputGroup, group, 0u, 0u};
-    encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
-    compute_groups_[kMeshOutputGroup].bind_group_id = group;
-    return true;
-}
-
-bool CommandListBridge::prepare_mesh_draw() {
-    device_.ensure_mesh_pipeline_materialized(mesh_pso_);
-    GraphicsPipelineState* draw = mesh_pso_->draw_.get();
-    if (draw == nullptr || draw->layout_ == nullptr || draw->plans_ == nullptr ||
-        draw->plans_->size() != draw->layout_->groups.size()) {
-        return false;
-    }
-    if (graphics_pso_ != draw) {
-        graphics_pso_ = draw;
-        tracker_.SetPipelineState(&draw->pso_);
-    }
-    // The emulated mesh output is a triangle list whatever topology the list has set.
-    const pso::D3DPrimitiveTopology topology = tracker_.variant_state().topology;
-    tracker_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
-    const bool ok = prepare_render_draw();
-    tracker_.IASetPrimitiveTopology(topology);
-    if (!ok) {
-        return false;
-    }
-    const uint32_t group = device_.mesh_output_group(*draw->layout_->groups[kMeshOutputGroup], encoder_);
-    const GpuSetBindGroup2Payload set{kMeshOutputGroup, group, 0u, 0u};
-    encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
-    if (render_groups_.size() > kMeshOutputGroup) {
-        render_groups_[kMeshOutputGroup].bind_group_id = group;
-    }
-    return true;
-}
-
-bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
-    if (!writable()) {
-        return false;
-    }
-    const uint64_t groups = uint64_t{x} * y * z;
-    if (mesh_pso_ == nullptr || x > kMaxIndirectWorkgroups || y > kMaxIndirectWorkgroups ||
-        z > kMaxIndirectWorkgroups || groups > mesh_max_groups(mesh_pso_->output_)) {
-        ++stats_.mesh_skipped;
-        diagnostics_ |= BridgeDiag::DrawSkipped;
-        return false;
-    }
-    if (groups == 0) {
-        return true;  // no groups
-    }
-    if (!prepare_mesh_stage()) {
-        ++stats_.mesh_skipped;
-        diagnostics_ |= BridgeDiag::DrawSkipped;
-        return false;
-    }
-    encoder_.dispatch_compute(x, y, z);
-    ++stats_.dispatches;
-    if (!prepare_mesh_draw()) {
-        ++stats_.mesh_skipped;
-        return false;
-    }
-    encoder_.draw(static_cast<uint32_t>(groups) * mesh_pso_->output_.max_primitives * 3u, 1, 0, 0);
-    ++stats_.draws;
-    ++stats_.mesh_dispatches;
-    return true;
-}
+// prepare_mesh_stage, prepare_mesh_draw, mesh_compute_prologue/epilogue, and DispatchMesh
+// live in runtime/gpu/state_bridge_mesh_indirect.cpp.
 
 void CommandListBridge::trace_indirect_sample(const IndirectExecution& e) {
     writer_trace::Trace& trace = writer_trace::global();
@@ -9120,92 +9028,7 @@ bool CommandListBridge::drop_null_storage_dispatch(uint32_t pipeline_id) {
     return true;
 }
 
-namespace {
-
-template <typename BoundGroups, typename RedirectMap, typename RedirectVec>
-void collect_active_compute_redirects(const BoundGroups& compute_groups,
-                                      const RedirectMap& redirects,
-                                      RedirectVec* active) {
-    active->clear();
-    for (const auto& b : compute_groups) {
-        if (const auto it = redirects.find(b.bind_group_id); it != redirects.end()) {
-            active->insert(active->end(), it->second.begin(), it->second.end());
-        }
-    }
-}
-
-template <typename BoundGroups>
-void rebind_compute_pipeline_and_groups(CommandEncoder& encoder,
-                                        uint32_t pipeline_id,
-                                        const BoundGroups& compute_groups) {
-    encoder.set_compute_pipeline(pipeline_id);
-    for (size_t g = 0; g < compute_groups.size(); ++g) {
-        const auto& b = compute_groups[g];
-        if (b.bind_group_id == 0) {
-            continue;
-        }
-        const GpuSetBindGroup2Payload header{static_cast<uint32_t>(g), b.bind_group_id, b.offsets_size(), 0u};
-        if (b.offsets_size() == 0) {
-            encoder.emit_pod(GpuOpcode::SetBindGroup2, header);
-        } else {
-            encoder.emit_pod_with_tail(GpuOpcode::SetBindGroup2, header, b.offsets_data(),
-                                       static_cast<uint32_t>(b.offsets_size() * sizeof(uint32_t)));
-        }
-    }
-}
-
-template <typename BoundGroups, typename WrittenVec>
-void record_compute_written_textures(const BoundGroups& compute_groups, WrittenVec* dispatch_written) {
-    for (const auto& b : compute_groups) {
-        for (const auto& w : b.written) {
-            if (dispatch_written->size() < 64 &&
-                std::find(dispatch_written->begin(), dispatch_written->end(), w) == dispatch_written->end()) {
-                dispatch_written->push_back(w);
-            }
-        }
-    }
-}
-
-template <typename RedirectVec, typename StencilInFn, typename DepthInFn, typename ConvInFn>
-bool emit_compute_redirects_in(const RedirectVec& active,
-                               bool copy_in_write_only,
-                               StencilInFn&& emit_stencil_in,
-                               DepthInFn&& emit_depth_in,
-                               ConvInFn&& emit_conv_in) {
-    bool copied_in = false;
-    for (const auto& r : active) {
-        if (r.depth_twin) {
-            // Backlog 35: the twin must hold the depth plane (unwritten texels survive the copy
-            // back), whatever the stage's access; only while it may differ.
-            copied_in |= r.stencil_twin ? emit_stencil_in(r) : emit_depth_in(r);
-        } else if (copy_in_write_only || r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) ||
-                   is_int_format(r.format)) {
-            emit_conv_in(r);  // real texture -> intermediate
-            copied_in = true;
-        }
-    }
-    return copied_in;
-}
-
-template <typename RedirectVec, typename StencilOutFn, typename DepthOutFn, typename ConvOutFn>
-void emit_compute_redirects_out(const RedirectVec& active,
-                                StencilOutFn&& emit_stencil_out,
-                                DepthOutFn&& emit_depth_out,
-                                ConvOutFn&& emit_conv_out) {
-    for (const auto& r : active) {
-        if (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::ReadOnly)) {
-            if (r.depth_twin && r.stencil_twin) {
-                emit_stencil_out(r);
-            } else if (r.depth_twin) {
-                emit_depth_out(r);
-            } else {
-                emit_conv_out(r);
-            }
-        }
-    }
-}
-
-}  // namespace
+// Compute redirect/rebind helpers live in runtime/gpu/state_bridge_mesh_indirect.h.
 
 void CommandListBridge::trace_compute_writes(const ComputePipelineState* state, bool indirect, bool emitted) {
     if (emitted && dyn_heap::enabled()) {
@@ -9603,6 +9426,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (e.kind == IndirectKind::DispatchMesh) {
         auto& overrides = root_override_[static_cast<uint32_t>(d3d::BindPoint::Graphics) & 1u];
         const uint32_t first_slot = constants ? 4u * indirect_constants_first_slot_word(e.constant_count) : 0u;
+        std::vector<StorageRedirect> active_mesh_redirects;
         bool ok = true;
         for (uint32_t i = 0; i < count && ok; ++i) {
             if (constants) {
@@ -9611,7 +9435,13 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             }
             const uint64_t at = uint64_t{base} + uint64_t{i} * out_record;
             ok = prepare_mesh_stage();
-            if (ok) { encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at); ok = prepare_mesh_draw(); }
+            if (ok) {
+                ComputePipelineState* stage = mesh_pso_->stage_.get();
+                mesh_compute_prologue(stage, /*copy_in_write_only=*/true, &active_mesh_redirects);
+                encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at);
+                mesh_compute_epilogue(stage, &active_mesh_redirects);
+                ok = prepare_mesh_draw();
+            }
             if (ok) { encoder_.indirect(GpuOpcode::DrawIndirect, ring, at + 12u); ++stats_.mesh_dispatches; }
         }
         if (constants) { for (uint32_t j = 0; j < e.constant_count; ++j) overrides[e.constants[j].root_parameter] = {}; }
