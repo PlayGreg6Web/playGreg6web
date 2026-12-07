@@ -29,6 +29,29 @@ bool same_bytes_simd(const uint8_t* a, const uint8_t* b, size_t n) noexcept;
 // True iff every byte in `[data, data + size)` is 0, with Wasm SIMD128 and x86 SSE2 fast paths.
 bool all_zero_bytes_simd(const void* data, size_t size) noexcept;
 
+// Streaming 64-bit content hash for internal change detection (100% lossless, never persisted).
+// Produces bit-identical results across Wasm SIMD128, x86 SSE2, portable scalar, and arbitrary
+// chunking (including `update_zeros()` for unmapped split-window slots). Never returns 0.
+class ContentHasher {
+public:
+    ContentHasher() noexcept;
+    void update(const void* data, size_t size) noexcept;
+    void update_zeros(size_t size) noexcept;
+    uint64_t finish() const noexcept;
+
+private:
+    alignas(16) uint64_t acc_[4];
+    uint8_t buf_[32];
+    uint32_t buf_len_ = 0;
+    uint64_t total_len_ = 0;
+};
+
+// One-shot SIMD-accelerated content hash (bit-identical to ContentHasher::update + finish).
+uint64_t content_hash_simd(const void* data, size_t size) noexcept;
+
+// Portable scalar reference implementation (for unit tests verifying SIMD/scalar bit-exact parity).
+uint64_t content_hash_scalar_ref(const void* data, size_t size) noexcept;
+
 // Scans `[0, length)` comparing `old_bytes` (nullptr = all zeros) against `new_bytes` at 4-byte
 // dword granularity (16-byte SIMD fast-skip over equal stretches) and appends coalesced dirty
 // spans shifted by `base_offset` to `out_spans`.

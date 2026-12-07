@@ -9,6 +9,7 @@
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_block_diff.h"
 #include "gpu/streamed_texture_residency.h"
+#include "gpu/texture_band_upload.h"
 #include "gpu/texture_budget.h"
 #include "gpu/upload_diff_helpers.h"
 #include "gpu/xbox_embedded_native.h"
@@ -718,12 +719,6 @@ uint64_t shader_identity(const void* data, size_t size) {
 
 namespace {
 
-inline uint64_t load_u64(const uint8_t* p) {
-    uint64_t v;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
 inline uint64_t rotl64(uint64_t v, int r) {
     return (v << r) | (v >> (64 - r));
 }
@@ -738,30 +733,7 @@ inline uint64_t content_round(uint64_t acc, uint64_t word) {
 }  // namespace
 
 uint64_t content_hash(const void* data, size_t size) {
-    // Four independent lanes (xxHash64-style rounds) so the multiplies overlap.
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint64_t a = kContentPrime1 + kContentPrime2;
-    uint64_t b = kContentPrime2;
-    uint64_t c = 0;
-    uint64_t d = 0 - kContentPrime1;
-    size_t i = 0;
-    for (; i + 32 <= size; i += 32) {
-        a = content_round(a, load_u64(p + i));
-        b = content_round(b, load_u64(p + i + 8));
-        c = content_round(c, load_u64(p + i + 16));
-        d = content_round(d, load_u64(p + i + 24));
-    }
-    uint64_t h = rotl64(a, 1) + rotl64(b, 7) + rotl64(c, 12) + rotl64(d, 18) + static_cast<uint64_t>(size);
-    for (; i + 8 <= size; i += 8) {
-        h = rotl64(h ^ content_round(0, load_u64(p + i)), 27) * kContentPrime1 + 0x85EBCA77C2B2AE63ull;
-    }
-    for (; i < size; ++i) {
-        h = rotl64(h ^ (p[i] * 0x27D4EB2F165667C5ull), 11) * kContentPrime1;
-    }
-    h ^= h >> 33;
-    h *= kContentPrime2;
-    h ^= h >> 29;
-    return h;
+    return upload_diff::content_hash_simd(data, size);
 }
 
 bool all_zero_bytes(const void* data, size_t size) {
@@ -982,25 +954,6 @@ const void* texture_slot_key(uint32_t resource_id) {
     return reinterpret_cast<const void*>(static_cast<uintptr_t>(resource_id));
 }
 
-bool any_window_slot_marked(uint64_t va, uint64_t len) {
-    if (!os::guest_window::translated(va) || len == 0) {
-        return false;
-    }
-    constexpr uint64_t kSlotBytes = os::guest_window::kSlotBytes;
-    const uint64_t max_va = os::guest_window::kWindowBase + os::guest_window::kWindowMaxSize - 1;
-    const uint64_t last_va = len - 1 > max_va - va ? max_va : va + (len - 1);
-    const uint64_t last_slot_base = last_va & ~(kSlotBytes - 1);
-    for (uint64_t addr = va & ~(kSlotBytes - 1);; addr += kSlotBytes) {
-        if (os::guest_window::write_marked(addr)) {
-            return true;
-        }
-        if (addr >= last_slot_base) {
-            break;
-        }
-    }
-    return false;
-}
-
 }  // namespace
 
 void Device::track_guest_texture(const TrackedTexture& tex) {
@@ -1201,7 +1154,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 lock.lock();
                 readback_owned_.erase(resource_id);
                 if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
-                    it->second.window_dirty = true;
+                    it->second.dirty_slots.mark_all();
                     it->second.window_checked = false;
                     it->second.view_checked = false;
                     it->second.last_upload_hash = 0;
@@ -1440,7 +1393,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     const bool verify_marks = in_window && os::guest_window::write_marks_verified();
     bool unmarked = false;
     bool needs_window_checked = false;
+    texture_dirty_slots::DirtySlotMask active_dirty;
     if (in_window && primary_size > 0) {
+        const texture_dirty_slots::SlotSpan slot_span =
+            texture_dirty_slots::slot_span_for_window_range(cpu_va, primary_size);
         std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
         const auto it = tracked_textures_.find(resource_id);
         if (it == tracked_textures_.end()) {
@@ -1449,8 +1405,6 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         TrackedTexture& cur = it->second;
         const bool same_range = cur.window_indexed && cur.window_indexed_va == cpu_va &&
                                 cur.window_indexed_size == primary_size;
-        const bool dirty_now = cur.host_evicted || !same_range || cur.window_dirty ||
-                               any_window_slot_marked(cpu_va, primary_size) || host_unsettled(cur);
         if (!same_range) {
             texture_slot_index_.add(texture_slot_key(resource_id), cpu_va, primary_size);
             cur.window_indexed = true;
@@ -1458,7 +1412,15 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             cur.window_indexed_size = primary_size;
             cur.window_checked = false;
             cur.streaming_full_frames = 0;
+            cur.dirty_slots.reset_for_range(slot_span.slot_count, /*mark_all_dirty=*/true);
+        } else if (cur.dirty_slots.slot_count != slot_span.slot_count) {
+            cur.dirty_slots.reset_for_range(slot_span.slot_count, /*mark_all_dirty=*/true);
         }
+        active_dirty = cur.dirty_slots;
+        if (!active_dirty.is_all_dirty()) {
+            texture_dirty_slots::collect_live_window_dirty_slots(cpu_va, primary_size, &active_dirty);
+        }
+        const bool dirty_now = cur.host_evicted || !same_range || active_dirty.any() || host_unsettled(cur);
         if (!dirty_now && cur.window_checked) {
             unmarked = true;
             if (!verify_marks) {
@@ -1466,7 +1428,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             }
         } else {
             // Clear before reading so a write racing with the scan re-marks the slot for the next sync.
-            cur.window_dirty = false;
+            cur.dirty_slots.clear();
         }
         needs_window_checked = !cur.window_checked;
     }
@@ -1556,41 +1518,20 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         }
     };
 
-    // G68 (#663): inspect contiguous guest memory in place (zero allocation / copy when unchanged),
-    // falling back to a segmented com::read_guest copy only when window slots are non-adjacent.
-    // The copy goes to a per-thread scratch kept between calls (up to kMaxRetainedSyncScratch): a fresh
-    // zero-filled vector per call (up to 64 MiB) cost more than the copy itself in the ebh1 run, its
-    // pages faulted in again after each free (#2419).
-    struct SyncScratch {
-        std::unique_ptr<uint8_t[]> data;
-        size_t capacity = 0;
-        size_t size = 0;
-
-        uint8_t* assign(size_t bytes) {
-            if (bytes > capacity) {
-                data.reset(new uint8_t[bytes]);
-                capacity = bytes;
-            }
-            size = bytes;
-            return data.get();
-        }
-    };
-    constexpr size_t kMaxRetainedSyncScratch = 16u << 20;
-    thread_local SyncScratch sync_scratch;
-    struct SyncScratchTrim {
-        SyncScratch& s;
-        ~SyncScratchTrim() {
-            if (s.capacity > kMaxRetainedSyncScratch) {
-                s.data.reset();
-                s.capacity = 0;
-            }
-            s.size = 0;
-        }
-    } sync_scratch_trim{sync_scratch};
+    // G68 / R14 Fixes 1, 3, 5 + R13 Task 4 (#663, #2419):
+    //  - Inspect contiguous guest memory in place under a short arena ReadHold (`view`), or inspect
+    //    split-window ranges segment-by-segment in place before allocating or copying scratch.
+    //  - For single-subresource 2D linear / console-linear surfaces, compute dirty band runs and emit
+    //    WriteTexture packets directly from guest memory (0 SyncScratch copies!).
+    //  - Back SyncScratch / PadScratch with the bounded device-wide pool (max 4 buffers / 24 MiB,
+    //    auto-releasing > 2 MiB buffers on return).
+    texture_sync_scratch::Lease sync_scratch(&texture_sync_scratch_pool_);
+    texture_sync_scratch::Lease pad_scratch(&texture_sync_scratch_pool_);
     std::optional<com::GuestRangeView> view;  // arena lock held while src_data points into guest memory
     const uint8_t* src_data = nullptr;
     size_t src_size = 0;
-    auto try_map_or_read = [&](uint64_t size) -> bool {
+    bool split_window_in_place = false;
+    auto try_map_or_read_native = [&](uint64_t size) -> bool {
         if (size == 0) {
             return false;
         }
@@ -1601,46 +1542,32 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             return true;
         }
         view.reset();
-        // Partial-page best-effort read (#2419): streamed/tiled textures often have resident lower
-        // mip tails while mip 0 pages are still unmapped. Pre-scan avoids scratch allocation when
-        // nothing is mapped, and copies all readable pages (zero-filling only unmapped pages).
+        if (in_window) {
+            if (!streamed_residency::has_any_readable_guest_page(cpu_va, static_cast<size_t>(size))) {
+                return false;
+            }
+            split_window_in_place = true;
+            src_size = static_cast<size_t>(size);
+            return true;
+        }
         streamed_residency::PartialReadResult partial{};
         if (streamed_residency::read_texture_memory_best_effort(
-                cpu_va, static_cast<size_t>(size), [&](size_t n) { return sync_scratch.assign(n); }, &src_data,
+                cpu_va, static_cast<size_t>(size), [&](size_t n) { return sync_scratch.ensure(n); }, &src_data,
                 &src_size, &partial)) {
             texture_budget().note_sync_copy(size);
             return true;
         }
-        sync_scratch.size = 0;
+        sync_scratch.reset_size();
         return false;
     };
-    bool read_ok = try_map_or_read(primary_size);
+    bool read_ok = try_map_or_read_native(primary_size);
     if (!read_ok && fallback_size != primary_size) {
-        read_ok = try_map_or_read(fallback_size);
+        read_ok = try_map_or_read_native(fallback_size);
     }
     if (!read_ok) {
         return false;
     }
 
-    if (!tt.ever_uploaded && all_zero_bytes(src_data, src_size)) {
-        if (tt.host_evicted) {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
-            if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
-                it->second.host_evicted = false;
-            }
-        }
-        note_window_checked();
-        return false;
-    }
-
-    // G72 (#663): For a single tightly-packed linear surface (whether or not tight_row_bytes is
-    // 256B-aligned, e.g., 4K Bink2 Y/U/V planes), hash its 64-row bands once in place over tight
-    // rows and derive the surface hash from them so the surface is never hashed twice or eagerly
-    // copied/zero-filled into an intermediate staging buffer.
-    // G73 (#663): For a single-subresource console-linear surface (layout == 0x100, mips=1,
-    // layers=1, d=1) using the built-in GFX10 detiler, addrlib ADDR_SW_LINEAR already places mip 0
-    // at offset 0 with 256B-aligned row pitch (`aligned_row_pitch * blocks_y` bytes). Borrow
-    // `src_data` directly with single-pass band hashing and skip detile + staging copy.
     const uint64_t aligned_row_pitch = align_up(tight_row_bytes, 256u);
     const uint64_t console_linear_bytes = aligned_row_pitch * blocks_y;
     const bool single_linear_direct =
@@ -1649,42 +1576,107 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         using_default_detile && tt.layout == gfx10::kConsoleLinearLayout && whole_surface &&
         subs.size() == 1u && mips == 1u && layers == 1u && d == 1u && !convert_norm16 && !convert_widen &&
         tiled_bytes == console_linear_bytes && src_size >= console_linear_bytes;
-    // G75 (#663): Streaming full-frame textures (e.g. 4K Bink2 Y/U/V planes) modify >= 75% of
-    // bands every dirty frame. After 3 consecutive full-surface dirty updates in a write-marked
-    // translated window, skip per-band content_hash() while dirty marks keep arriving.
-    const bool streaming_eligible =
-        in_window && !verify_marks && (single_console_linear_direct || single_linear_direct) &&
-        d == 1u && blocks_y > kUploadBandRows;
+    const bool direct_2d_linear = (single_linear_direct || single_console_linear_direct) && d == 1u;
+    // G75 (#663, #2419): guard streaming hash-skip with dirty_slots.fraction_dirty() >= 0.75f so a
+    // single shared-slot mark on a held Bink2 frame never blindly re-uploads a 4K plane.
+    const bool streaming_eligible = in_window && !verify_marks && direct_2d_linear && blocks_y > kUploadBandRows;
     const bool skip_streaming_hash =
-        streaming_eligible && tt.ever_uploaded && tt.streaming_full_frames >= 3u;
+        streaming_eligible && tt.ever_uploaded && tt.streaming_full_frames >= 3u &&
+        active_dirty.fraction_dirty() >= 0.75f;
+    const uint64_t direct_row_stride = single_console_linear_direct ? aligned_row_pitch : tight_row_bytes;
+    const uint32_t direct_num_bands = (blocks_y + kUploadBandRows - 1u) / kUploadBandRows;
+    const bool can_partial_bands =
+        in_window && !verify_marks && !skip_streaming_hash && direct_2d_linear && blocks_y > kUploadBandRows &&
+        tt.ever_uploaded && !tt.host_evicted && !host_unsettled(tt) && !active_dirty.is_all_dirty() &&
+        !tt.subresource_bands.empty() && tt.subresource_bands[0].size() == direct_num_bands;
+    texture_dirty_slots::DirtyBandMask dirty_band_mask;
+    if (can_partial_bands) {
+        texture_dirty_slots::map_dirty_slots_to_bands(active_dirty, cpu_va, direct_row_stride, blocks_y,
+                                                      kUploadBandRows, &dirty_band_mask);
+    }
+
+    auto clear_host_evicted_if_zero = [&]() {
+        if (tt.host_evicted) {
+            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
+                it->second.host_evicted = false;
+            }
+        }
+        note_window_checked();
+    };
+
     std::vector<uint64_t> direct_bands;
     uint64_t hash = 0;
-    if (skip_streaming_hash) {
-        // Streaming fast path: skip content_hash() and emit full surface directly.
-    } else if (single_linear_direct && d == 1u && blocks_y > kUploadBandRows) {
-        direct_bands.reserve((blocks_y + kUploadBandRows - 1u) / kUploadBandRows);
-        for (uint32_t r = 0; r < blocks_y; r += kUploadBandRows) {
-            const uint32_t n = std::min(kUploadBandRows, blocks_y - r);
-            direct_bands.push_back(
-                content_hash(src_data + size_t{r} * tight_row_bytes, size_t{n} * tight_row_bytes));
+    uint64_t scanned_bytes = 0;
+    bool partial_unchanged = false;
+    if (split_window_in_place) {
+        if (skip_streaming_hash) {
+            // Streaming fast path: emit full surface directly without hashing.
+        } else if (direct_2d_linear && blocks_y > kUploadBandRows) {
+            const auto probe = texture_band_upload::inspect_split_window_linear_bands(
+                cpu_va, blocks_y, kUploadBandRows, direct_row_stride,
+                can_partial_bands ? &tt.subresource_bands[0] : nullptr,
+                can_partial_bands ? &dirty_band_mask : nullptr, !tt.ever_uploaded, &direct_bands);
+            if (!probe.any_readable) {
+                return false;
+            }
+            if (!tt.ever_uploaded && probe.all_zero) {
+                clear_host_evicted_if_zero();
+                return false;
+            }
+            scanned_bytes = probe.scanned_bytes;
+            if (can_partial_bands && !probe.any_band_changed) {
+                partial_unchanged = true;
+            } else {
+                hash = probe.surface_hash;
+            }
+        } else {
+            const size_t inspect_bytes =
+                single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+            const auto probe = texture_band_upload::inspect_split_window_surface(cpu_va, inspect_bytes, true);
+            if (!probe.any_readable) {
+                return false;
+            }
+            if (!tt.ever_uploaded && probe.all_zero) {
+                clear_host_evicted_if_zero();
+                return false;
+            }
+            scanned_bytes = probe.scanned_bytes;
+            hash = probe.hash;
         }
-        hash = content_hash(direct_bands.data(), direct_bands.size() * sizeof(uint64_t));
-    } else if (single_console_linear_direct && blocks_y > kUploadBandRows) {
-        direct_bands.reserve((blocks_y + kUploadBandRows - 1u) / kUploadBandRows);
-        for (uint32_t r = 0; r < blocks_y; r += kUploadBandRows) {
-            const uint32_t n = std::min(kUploadBandRows, blocks_y - r);
-            direct_bands.push_back(
-                content_hash(src_data + size_t{r} * aligned_row_pitch, size_t{n} * aligned_row_pitch));
-        }
-        hash = content_hash(direct_bands.data(), direct_bands.size() * sizeof(uint64_t));
-    } else if (single_console_linear_direct) {
-        hash = content_hash(src_data, static_cast<size_t>(console_linear_bytes));
     } else {
-        hash = content_hash(src_data, src_size);
+        const size_t initial_zero_bytes =
+            single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+        if (!tt.ever_uploaded && all_zero_bytes(src_data, initial_zero_bytes)) {
+            clear_host_evicted_if_zero();
+            return false;
+        }
+        if (skip_streaming_hash) {
+            // Streaming fast path: skip content_hash() and emit full surface directly.
+        } else if (direct_2d_linear && blocks_y > kUploadBandRows) {
+            const auto bres = texture_band_upload::hash_contiguous_linear_bands(
+                src_data, blocks_y, kUploadBandRows, direct_row_stride,
+                can_partial_bands ? &tt.subresource_bands[0] : nullptr,
+                can_partial_bands ? &dirty_band_mask : nullptr, &direct_bands);
+            scanned_bytes = bres.scanned_bytes;
+            if (can_partial_bands && !bres.any_band_changed) {
+                partial_unchanged = true;
+            } else {
+                hash = bres.surface_hash;
+            }
+        } else if (single_console_linear_direct) {
+            hash = content_hash(src_data, static_cast<size_t>(console_linear_bytes));
+            scanned_bytes = console_linear_bytes;
+        } else {
+            hash = content_hash(src_data, src_size);
+            scanned_bytes = src_size;
+        }
     }
-    if (!skip_streaming_hash && !tt.host_evicted && tt.ever_uploaded && tt.last_upload_hash != 0 &&
-        hash == tt.last_upload_hash && !host_unsettled(tt)) {
-        texture_budget().note_sync_unchanged(src_size);
+
+    if (partial_unchanged ||
+        (!skip_streaming_hash && !tt.host_evicted && tt.ever_uploaded && tt.last_upload_hash != 0 &&
+         hash == tt.last_upload_hash && !host_unsettled(tt))) {
+        texture_budget().note_sync_unchanged_split(scanned_bytes, in_window);
         if (streaming_eligible && tt.streaming_full_frames != 0) {
             std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
             if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
@@ -1694,14 +1686,151 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         note_window_checked();
         return false;
     }
-    if (unmarked && verify_marks && !any_window_slot_marked(cpu_va, primary_size)) {
+    if (unmarked && verify_marks && !texture_dirty_slots::any_window_slot_marked(cpu_va, primary_size)) {
         os::guest_window::note_verify_miss(cpu_va);
     }
 
-    // Past the check: the staging below runs long, so take a private copy and release the arena lock
-    // (a concurrent decommit must not fault the detile / upload reads).
-    if (view && view->held()) {
-        uint8_t* copy = sync_scratch.assign(src_size);
+    // R14 Fix 1 (#2419): direct band emission for single-subresource 2D linear / console-linear
+    // surfaces (Bink2 Y/U/V/A planes, linear UI atlases). Compute dirty runs and emit WriteTexture
+    // straight from guest memory while holding the short arena ReadHold (0 SyncScratch copies!).
+    if (direct_2d_linear) {
+        std::vector<DirtyBandRun> runs;
+        uint32_t held_floor = 0;
+        uint32_t host_floor_now = 0;
+        bool should_emit = false;
+        {
+            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            const auto it = tracked_textures_.find(resource_id);
+            if (it == tracked_textures_.end()) {
+                return false;
+            }
+            TrackedTexture& cur = it->second;
+            if (cur.recreate_submission != 0 && t_submission != 0) {
+                cur.dirty_slots.mark_all();
+                cur.view_checked = false;
+                cur.last_upload_hash = 0;
+                return false;
+            }
+            host_floor_now = cur.has_create ? cur.host_floor : 0u;
+            if (!skip_streaming_hash && !cur.host_evicted && cur.ever_uploaded && cur.last_upload_hash != 0 &&
+                cur.last_upload_hash == hash) {
+                if (streaming_eligible) {
+                    cur.streaming_full_frames = 0;
+                }
+                if (view_tracked) {
+                    cur.view_checked = true;
+                    cur.view_checked_cap = texture_budget().current_cap();
+                    cur.view_gpu_map_gen = gpu_map_gen_before_read;
+                }
+                if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
+                    cur.window_indexed_size == primary_size) {
+                    cur.window_checked = true;
+                }
+                return false;
+            }
+            cur.last_upload_hash = skip_streaming_hash ? 0 : hash;
+            cur.ever_uploaded = true;
+            cur.host_evicted = false;
+            if (view_tracked) {
+                cur.view_checked = true;
+                cur.view_checked_cap = texture_budget().current_cap();
+                cur.view_gpu_map_gen = gpu_map_gen_before_read;
+            }
+            if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
+                cur.window_indexed_size == primary_size) {
+                cur.window_checked = true;
+            }
+            cur.subresource_hashes.resize(size_t{mips} * layers, 0);
+            cur.subresource_bands.resize(size_t{mips} * layers);
+            uint64_t& seen = cur.subresource_hashes[0];
+            std::vector<uint64_t>& prev = cur.subresource_bands[0];
+            if (skip_streaming_hash) {
+                prev.clear();
+                seen = 0;
+                runs.push_back(DirtyBandRun{0u, blocks_y});
+                should_emit = true;
+            } else if (seen == hash) {
+                if (streaming_eligible) {
+                    cur.streaming_full_frames = 0;
+                }
+            } else {
+                if (!direct_bands.empty() && seen != 0 && prev.size() == direct_bands.size()) {
+                    const uint32_t changed_bands = compute_dirty_band_runs(
+                        prev, direct_bands, blocks_y, kUploadBandRows, /*zero_mask=*/nullptr, &runs);
+                    if (streaming_eligible) {
+                        if (changed_bands * 4u >= direct_bands.size() * 3u) {
+                            cur.streaming_full_frames = static_cast<uint8_t>(
+                                std::min<uint32_t>(uint32_t{cur.streaming_full_frames} + 1u, 8u));
+                        } else {
+                            cur.streaming_full_frames = 0;
+                        }
+                    }
+                }
+                if (runs.empty()) {
+                    runs.push_back(DirtyBandRun{0u, blocks_y});
+                }
+                prev = std::move(direct_bands);
+                seen = hash;
+                should_emit = true;
+            }
+            if (should_emit && (cur.has_create || cur.evictable_placed) && t_submission != 0) {
+                ++cur.inflight_writers;
+                t_inflight_textures.push_back(resource_id);
+            }
+            held_floor = bridge::held_mip_floor(cur.subresource_hashes, mips, layers, cur.streamable);
+        }
+        if (should_emit && host_floor_now == 0u) {
+            texture_band_upload::LinearEmitDesc emit_desc{};
+            emit_desc.resource_id = resource_id;
+            emit_desc.mip_level = 0u;
+            emit_desc.array_slice = 0u;
+            emit_desc.copy_w = blocks_x * l.block_width;
+            emit_desc.copy_h = blocks_y * l.block_height;
+            emit_desc.copy_d = 1u;
+            emit_desc.rows = blocks_y;
+            emit_desc.block_height = l.block_height;
+            emit_desc.row_pitch = static_cast<uint32_t>(aligned_row_pitch);
+            emit_desc.src_row_bytes = static_cast<uint32_t>(tight_row_bytes);
+            emit_desc.needs_row_pad = !single_console_linear_direct && aligned_row_pitch != tight_row_bytes;
+            emit_desc.band_is_z = false;
+            const size_t emit_src_size =
+                single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+            uint64_t split_copied_bytes = 0;
+            for (const DirtyBandRun& run : runs) {
+                const texture_band_upload::EmitResult em =
+                    split_window_in_place
+                        ? texture_band_upload::emit_split_window_linear_run(encoder, emit_desc, cpu_va, run.first,
+                                                                            run.count, pad_scratch, &split_copied_bytes)
+                        : texture_band_upload::emit_linear_run(encoder, emit_desc, src_data, emit_src_size, run.first,
+                                                               run.count, pad_scratch);
+                if (em.runs_emitted != 0) {
+                    count_work(Work::TextureUploads);
+                    note_upload(em.total_bytes);
+                    note_texture_upload();
+                }
+            }
+            if (split_copied_bytes != 0) {
+                texture_budget().note_sync_copy(split_copied_bytes);
+            }
+        }
+        view.reset();
+        bridge_->set_resident_mip_floor(resource_id, held_floor);
+        return should_emit;
+    }
+
+    // Past the check for tiled / multi-subresource / converted / 3D textures: staging runs long,
+    // so take a private copy into the bounded scratch pool (only after confirming non-zero &
+    // changed) and release the arena lock.
+    if (split_window_in_place) {
+        streamed_residency::PartialReadResult partial{};
+        if (!streamed_residency::read_texture_memory_best_effort(
+                cpu_va, src_size, [&](size_t n) { return sync_scratch.ensure(n); }, &src_data, &src_size, &partial)) {
+            sync_scratch.reset_size();
+            return false;
+        }
+        texture_budget().note_sync_copy(src_size);
+    } else if (view && view->held()) {
+        uint8_t* copy = sync_scratch.ensure(src_size);
         std::memcpy(copy, src_data, src_size);
         texture_budget().note_sync_copy(src_size);
         src_data = copy;
@@ -1756,8 +1885,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         }
         // Fast path for unstreamed standard (non-tail) console-layout 2D/array/cubemap mips:
         // inspect the contiguous tiled/console-linear macro-block span in place before detiling.
-        if (using_default_detile && is_tiled && whole_surface && d == 1u && prev_sub_hash == 0u &&
-            !skip_streaming_hash && !single_console_linear_direct) {
+        if (using_default_detile && is_tiled && whole_surface && d == 1u && prev_sub_hash == 0u) {
             const gfx10::MipPlacement mp = gfx10::mip_placement(surface_desc, sub.mip);
             if (mp.ok && !mp.in_tail && mp.slice_bytes > 0u && layers > 0u) {
                 const uint64_t slice_stride = mp.surface_bytes / layers;
@@ -1777,32 +1905,6 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         const uint64_t row_pitch = align_up(row_bytes, 256u);
         Staged st{sub, bx * l.block_width, by * l.block_height, md, static_cast<uint32_t>(row_pitch), by, 0, {},
                   nullptr, 0, 0, false, false, {}, {}};
-        if (skip_streaming_hash) {
-            if (single_console_linear_direct) {
-                st.borrowed = src_data;
-                st.borrowed_size = static_cast<size_t>(console_linear_bytes);
-                st.row_pitch = static_cast<uint32_t>(aligned_row_pitch);
-            } else {
-                st.borrowed = src_data;
-                st.borrowed_size = src_size;
-                if (row_pitch != row_bytes) {
-                    st.src_row_bytes = static_cast<uint32_t>(row_bytes);
-                    st.needs_row_pad = true;
-                }
-            }
-            st.runs.push_back(DirtyBandRun{0u, by});
-            staged.push_back(std::move(st));
-            continue;
-        }
-        if (single_console_linear_direct) {
-            st.borrowed = src_data;
-            st.borrowed_size = static_cast<size_t>(console_linear_bytes);
-            st.row_pitch = static_cast<uint32_t>(aligned_row_pitch);
-            st.bands = std::move(direct_bands);
-            st.hash = hash;
-            staged.push_back(std::move(st));
-            continue;
-        }
         bool detiled = false;
         if (is_tiled && detile_fn) {
             st.bytes.assign(static_cast<size_t>(row_pitch * by * md), 0);
@@ -1890,12 +1992,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             st.bytes = std::move(converted);
             st.row_pitch = static_cast<uint32_t>(out_pitch);
         }
-        if (single_linear_direct && !direct_bands.empty()) {
-            st.bands = std::move(direct_bands);
-            st.hash = hash;
-        } else if (single_linear_direct && st.copy_d == 1u && !(st.rows > kUploadBandRows)) {
-            st.hash = hash;
-        } else if (st.copy_d > 1u) {
+        if (st.copy_d > 1u) {
             // 3D subresource: per-depth-slice dirty tracking so sparse 3D volume updates only upload
             // the modified Z slices (#1747).
             st.band_is_z = true;
@@ -1933,7 +2030,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             // Another submission re-created the host texture and is not submitted yet: writes made for
             // the new allocation could reach the executor first and name levels the old one lacks
             // (WriteTexture mipLevel out of bounds), or land shifted. A pass after it uploads them.
-            cur.window_dirty = true;
+            cur.dirty_slots.mark_all();
             cur.view_checked = false;
             cur.last_upload_hash = 0;
             return false;
@@ -1978,11 +2075,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         // Backlog 37: the size cap loosened since the last pass, so dropped top levels are due again.
         const bool cap_restore = cap_floor < cur.cap_floor_applied;
         const bool was_ever_uploaded = cur.ever_uploaded;
-        if (!skip_streaming_hash && !cur.host_evicted && cur.ever_uploaded && cur.last_upload_hash != 0 &&
+        if (!cur.host_evicted && cur.ever_uploaded && cur.last_upload_hash != 0 &&
             cur.last_upload_hash == hash && !cap_restore) {
-            if (streaming_eligible) {
-                cur.streaming_full_frames = 0;
-            }
             if (view_tracked) {
                 cur.view_checked = true;
                 cur.view_checked_cap = texture_budget().current_cap();
@@ -1994,7 +2088,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             }
             return false;
         }
-        cur.last_upload_hash = skip_streaming_hash ? 0 : hash;
+        cur.last_upload_hash = hash;
         cur.ever_uploaded = true;
         cur.host_evicted = false;
         if (view_tracked) {
@@ -2021,22 +2115,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 continue;  // dropped top level under memory pressure: lower resolution, never uploaded
             }
             std::vector<uint64_t>& prev = cur.subresource_bands[index];
-            if (skip_streaming_hash) {
-                prev.clear();
-                seen = 0;
-                if (st.runs.empty()) {
-                    st.runs.push_back(DirtyBandRun{0u, st.band_is_z ? st.copy_d : st.rows});
-                }
-                if (&*out != &st) {
-                    *out = std::move(st);
-                }
-                ++out;
-                continue;
-            }
             if (seen == st.hash) {
-                if (streaming_eligible) {
-                    cur.streaming_full_frames = 0;
-                }
                 continue;  // unchanged
             }
             if (seen == 0 && !(was_ever_uploaded && subs.size() == 1u) && !single_known_nonzero &&
@@ -2047,16 +2126,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             const uint32_t band_units = st.band_is_z ? 1u : kUploadBandRows;
             if (!st.bands.empty()) {
                 if (seen != 0 && prev.size() == st.bands.size()) {
-                    const uint32_t changed_bands = compute_dirty_band_runs(prev, st.bands, total_units, band_units,
-                                                                           /*zero_mask=*/nullptr, &st.runs);
-                    if (streaming_eligible && !st.band_is_z) {
-                        if (changed_bands * 4u >= st.bands.size() * 3u) {
-                            cur.streaming_full_frames =
-                                static_cast<uint8_t>(std::min<uint32_t>(uint32_t{cur.streaming_full_frames} + 1u, 8u));
-                        } else {
-                            cur.streaming_full_frames = 0;
-                        }
-                    }
+                    compute_dirty_band_runs(prev, st.bands, total_units, band_units, /*zero_mask=*/nullptr, &st.runs);
                 } else if (st.band_is_z && seen == 0 && (!was_ever_uploaded || host_recreate)) {
                     // Initial upload of a freshly zero-initialized 3D GPU texture: skip all-zero Z slices
                     // while still recording every slice hash in `prev` so future writes trigger uploads.
@@ -2112,95 +2182,32 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // G66 partly-held mip chains: views of the texture start at its first held level.
     bridge_->set_resident_mip_floor(resource_id, held_floor);
 
-    struct PadScratch {
-        std::unique_ptr<uint8_t[]> data;
-        size_t capacity = 0;
-
-        uint8_t* ensure(size_t bytes) {
-            if (bytes > capacity) {
-                data.reset(new uint8_t[bytes]);
-                capacity = bytes;
-            }
-            return data.get();
-        }
-
-        void release() {
-            data.reset();
-            capacity = 0;
-        }
-    };
-    constexpr size_t kMaxRetainedPadScratch = 16u << 20;
-    thread_local PadScratch pad_scratch;
-    bool used_pad_scratch = false;
-
     for (const Staged& st : staged) {
         if (st.sub.mip < host_floor_now) {
             continue;  // a level the capped host texture lacks
         }
+        texture_band_upload::LinearEmitDesc emit_desc{};
+        emit_desc.resource_id = resource_id;
+        emit_desc.mip_level = st.sub.mip - host_floor_now;
+        emit_desc.array_slice = st.sub.slice;
+        emit_desc.copy_w = st.copy_w;
+        emit_desc.copy_h = st.copy_h;
+        emit_desc.copy_d = st.copy_d;
+        emit_desc.rows = st.rows;
+        emit_desc.block_height = st.rows != 0 ? (st.copy_h / st.rows) : 1u;
+        emit_desc.row_pitch = st.row_pitch;
+        emit_desc.src_row_bytes = st.src_row_bytes;
+        emit_desc.needs_row_pad = st.needs_row_pad;
+        emit_desc.band_is_z = st.band_is_z;
         for (const DirtyBandRun& run : st.runs) {
-            const uint32_t first = run.first;
-            const uint32_t count = run.count;
-            const uint8_t* data = nullptr;
-            uint32_t len = 0;
-            if (st.band_is_z) {
-                if (st.needs_row_pad) {
-                    const size_t total_rows = size_t{st.rows} * count;
-                    const size_t padded_bytes = total_rows * st.row_pitch;
-                    const size_t src_row_bytes = st.src_row_bytes;
-                    const size_t pad_tail = st.row_pitch - src_row_bytes;
-                    uint8_t* scratch = pad_scratch.ensure(padded_bytes);
-                    const uint8_t* src_base = st.borrowed + size_t{first} * st.rows * src_row_bytes;
-                    uint8_t* dst = scratch;
-                    for (size_t r = 0; r < total_rows; ++r) {
-                        std::memcpy(dst, src_base, src_row_bytes);
-                        std::memset(dst + src_row_bytes, 0, pad_tail);
-                        src_base += src_row_bytes;
-                        dst += st.row_pitch;
-                    }
-                    data = scratch;
-                    len = static_cast<uint32_t>(padded_bytes);
-                    used_pad_scratch = true;
-                } else {
-                    const size_t slice_bytes = size_t{st.rows} * st.row_pitch;
-                    data = st.data() + size_t{first} * slice_bytes;
-                    len = static_cast<uint32_t>(size_t{count} * slice_bytes);
-                }
-                encoder.write_texture(resource_id, st.sub.mip - host_floor_now, 0u, 0u, first, st.copy_w, st.copy_h,
-                                      count, st.row_pitch, st.rows, data, len);
-            } else {
-                const uint32_t bh = st.copy_h / st.rows;  // block height (copy_h is whole blocks)
-                if (st.needs_row_pad) {
-                    const size_t total_rows = size_t{count} * st.copy_d;
-                    const size_t padded_bytes = total_rows * st.row_pitch;
-                    const size_t src_row_bytes = st.src_row_bytes;
-                    const size_t pad_tail = st.row_pitch - src_row_bytes;
-                    uint8_t* scratch = pad_scratch.ensure(padded_bytes);
-                    const uint8_t* src_base = st.borrowed + size_t{first} * src_row_bytes;
-                    uint8_t* dst = scratch;
-                    for (size_t r = 0; r < total_rows; ++r) {
-                        std::memcpy(dst, src_base, src_row_bytes);
-                        std::memset(dst + src_row_bytes, 0, pad_tail);
-                        src_base += src_row_bytes;
-                        dst += st.row_pitch;
-                    }
-                    data = scratch;
-                    len = static_cast<uint32_t>(padded_bytes);
-                    used_pad_scratch = true;
-                } else {
-                    data = st.data() + size_t{first} * st.row_pitch;
-                    len = static_cast<uint32_t>(
-                        count == st.rows ? st.size() : size_t{count} * st.row_pitch);
-                }
-                encoder.write_texture(resource_id, st.sub.mip - host_floor_now, 0u, first * bh, st.sub.slice,
-                                      st.copy_w, count * bh, st.copy_d, st.row_pitch, count, data, len);
+            const auto em = texture_band_upload::emit_linear_run(encoder, emit_desc, st.data(), st.size(), run.first,
+                                                                 run.count, pad_scratch);
+            if (em.runs_emitted != 0) {
+                count_work(Work::TextureUploads);
+                note_upload(em.total_bytes);
+                note_texture_upload();
             }
-            count_work(Work::TextureUploads);
-            note_upload(len);
-            note_texture_upload();
         }
-    }
-    if (used_pad_scratch && pad_scratch.capacity > kMaxRetainedPadScratch) {
-        pad_scratch.release();
     }
     return !staged.empty();
 }
@@ -2360,7 +2367,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                                 tt.subresource_hashes.clear();
                                 tt.subresource_bands.clear();
                                 tt.window_checked = false;
-                                tt.window_dirty = true;
+                                tt.dirty_slots.mark_all();
                                 tt.streaming_full_frames = 0;
                                 tt.view_checked = false;
                                 can_evict_placed = true;
@@ -2498,7 +2505,7 @@ void Device::reset_evicted_texture_upload_state(uint32_t resource_id) {
     tt.subresource_hashes.clear();
     tt.subresource_bands.clear();
     tt.window_checked = false;
-    tt.window_dirty = true;
+    tt.dirty_slots.mark_all();
     tt.streaming_full_frames = 0;
     tt.view_checked = false;
 }
@@ -3419,9 +3426,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                                                                 std::chrono::steady_clock::now() - buffers_t0)
                                                                 .count()));
     }
-    // G68 (#663): propagate the same submission MarkPass's dirty slots to tracked window textures
-    // so textures sharing a 64 KiB slot with buffers (or written during a submission that did not
-    // bind them) never lose write marks.
+    // G68 / R14 Fix 3 (#663, #2419): propagate the same submission MarkPass's exact dirty 64 KiB
+    // slots to tracked window textures so textures sharing a slot with buffers never lose marks
+    // and only re-hash bands overlapping those exact dirty slots.
     {
         std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
         if (!scanned) {
@@ -3430,16 +3437,27 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 for (auto& [id, tex] : tracked_textures_) {
                     tex.window_indexed = false;
                     tex.window_checked = false;
-                    tex.window_dirty = true;
+                    tex.streaming_full_frames = 0;
+                    tex.dirty_slots.mark_all();
                 }
             }
         } else if (!flush_dirty_slots_.empty() && texture_slot_index_.size() != 0) {
+            if (!std::is_sorted(flush_dirty_slots_.begin(), flush_dirty_slots_.end())) {
+                std::sort(flush_dirty_slots_.begin(), flush_dirty_slots_.end());
+            }
             flush_visit_keys_.clear();
             texture_slot_index_.collect(flush_dirty_slots_, &flush_visit_keys_);
             for (const void* key : flush_visit_keys_) {
                 const uint32_t tex_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key));
                 if (auto it = tracked_textures_.find(tex_id); it != tracked_textures_.end()) {
-                    it->second.window_dirty = true;
+                    TrackedTexture& tex = it->second;
+                    if (tex.window_indexed && tex.window_indexed_size != 0) {
+                        texture_dirty_slots::record_sorted_dirty_slots(
+                            tex.dirty_slots, tex.window_indexed_va, tex.window_indexed_size,
+                            flush_dirty_slots_.data(), flush_dirty_slots_.size());
+                    } else {
+                        tex.dirty_slots.mark_all();
+                    }
                 }
             }
         }
@@ -4218,6 +4236,34 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     }
     if (flush_bytes_scratch_.capacity() > (uint64_t{1u} << 20)) {
         std::vector<uint8_t>().swap(flush_bytes_scratch_);
+    }
+    // R13 Task 4 (#2419): trim inactive flush_storage_jobs_ vectors and large flush_unmapped_bytes_.
+    constexpr size_t kMaxRetainedBlockHashes = 4096;
+    for (size_t i = flush_storage_job_count_; i < flush_storage_jobs_.size(); ++i) {
+        std::vector<uint64_t>().swap(flush_storage_jobs_[i].prev_blocks);
+        std::vector<uint64_t>().swap(flush_storage_jobs_[i].blocks);
+    }
+    for (size_t i = 0; i < flush_storage_job_count_; ++i) {
+        if (flush_storage_jobs_[i].prev_blocks.capacity() > kMaxRetainedBlockHashes) {
+            std::vector<uint64_t>().swap(flush_storage_jobs_[i].prev_blocks);
+        } else {
+            flush_storage_jobs_[i].prev_blocks.clear();
+        }
+        if (flush_storage_jobs_[i].blocks.capacity() > kMaxRetainedBlockHashes) {
+            std::vector<uint64_t>().swap(flush_storage_jobs_[i].blocks);
+        } else {
+            flush_storage_jobs_[i].blocks.clear();
+        }
+    }
+    if (flush_storage_jobs_.size() > 64 && flush_storage_jobs_.size() > flush_storage_job_count_ * 2) {
+        flush_storage_jobs_.resize(std::max<size_t>(flush_storage_job_count_, 64));
+        flush_storage_jobs_.shrink_to_fit();
+    }
+    flush_storage_job_count_ = 0;
+    if (flush_unmapped_bytes_.capacity() > (size_t{1u} << 20)) {
+        std::vector<uint8_t>().swap(flush_unmapped_bytes_);
+    } else {
+        flush_unmapped_bytes_.clear();
     }
 }
 
@@ -7128,17 +7174,17 @@ bool Device::read_native_stage(const xbox::NativeStage& s, bool index, NativeSta
 
 bool Device::find_native_stage(const DxilDigest& digest, NativeStageRecord* out) const {
     std::lock_guard<std::mutex> lock(shader_mutex_);
-    auto it = native_by_digest_.find(digest);
-    if (it == native_by_digest_.end()) {
-        return false;
-    }
-    *out = it->second;
-    return true;
+    return native_by_digest_.find_and_touch(digest, out);
 }
 
 size_t Device::native_index_size() const {
     std::lock_guard<std::mutex> lock(shader_mutex_);
     return indexed_native_.size();
+}
+
+size_t Device::native_by_digest_size() const {
+    std::lock_guard<std::mutex> lock(shader_mutex_);
+    return native_by_digest_.size();
 }
 
 bool Device::find_cached_embedded_native(uint64_t identity, uint8_t want, NativeStageRecord* out) const {

@@ -265,6 +265,213 @@ bool all_zero_bytes_simd(const void* data, size_t size) noexcept {
     return true;
 }
 
+namespace {
+
+inline constexpr uint64_t kHashPrime1 = 0x9E3779B185EBCA87ull;
+inline constexpr uint64_t kHashPrime2 = 0xC2B2AE3D27D4EB4Full;
+inline constexpr uint64_t kHashPrime3 = 0x165667B19E3779F9ull;
+inline constexpr uint64_t kHashPrime4 = 0x85EBCA77C2B2AE63ull;
+
+inline constexpr uint64_t kSecret0 = 0xB492B66FBE98F273ull;
+inline constexpr uint64_t kSecret1 = 0x9AE16A3B2F90404Full;
+inline constexpr uint64_t kSecret2 = 0xC3A5C85C97CB3127ull;
+inline constexpr uint64_t kSecret3 = 0x9E3779B97F4A7C15ull;
+
+inline uint64_t rotl64(uint64_t v, int r) noexcept {
+    return (v << r) | (v >> (64 - r));
+}
+
+inline uint64_t avalanche64(uint64_t h) noexcept {
+    h ^= h >> 33;
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ull;
+    h ^= h >> 33;
+    return h;
+}
+
+inline void hash_stripes_scalar(uint64_t acc[4], const uint8_t* p, size_t stripe_count) noexcept {
+    uint64_t a0 = acc[0];
+    uint64_t a1 = acc[1];
+    uint64_t a2 = acc[2];
+    uint64_t a3 = acc[3];
+    for (size_t s = 0; s < stripe_count; ++s, p += 32) {
+        const uint64_t w0 = load_u64(p);
+        const uint64_t w1 = load_u64(p + 8);
+        const uint64_t w2 = load_u64(p + 16);
+        const uint64_t w3 = load_u64(p + 24);
+        const uint64_t dk0 = w0 ^ kSecret0;
+        const uint64_t dk1 = w1 ^ kSecret1;
+        const uint64_t dk2 = w2 ^ kSecret2;
+        const uint64_t dk3 = w3 ^ kSecret3;
+        const uint64_t p0 = static_cast<uint64_t>(static_cast<uint32_t>(dk0)) * static_cast<uint64_t>(dk0 >> 32);
+        const uint64_t p1 = static_cast<uint64_t>(static_cast<uint32_t>(dk1)) * static_cast<uint64_t>(dk1 >> 32);
+        const uint64_t p2 = static_cast<uint64_t>(static_cast<uint32_t>(dk2)) * static_cast<uint64_t>(dk2 >> 32);
+        const uint64_t p3 = static_cast<uint64_t>(static_cast<uint32_t>(dk3)) * static_cast<uint64_t>(dk3 >> 32);
+        a0 = rotl64(a0, 7) + w1 + p0;
+        a1 = rotl64(a1, 7) + w0 + p1;
+        a2 = rotl64(a2, 7) + w3 + p2;
+        a3 = rotl64(a3, 7) + w2 + p3;
+    }
+    acc[0] = a0;
+    acc[1] = a1;
+    acc[2] = a2;
+    acc[3] = a3;
+}
+
+inline void hash_stripes_simd(uint64_t acc[4], const uint8_t* p, size_t stripe_count) noexcept {
+    if (stripe_count == 0) {
+        return;
+    }
+#if defined(__wasm_simd128__)
+    const v128_t sec0 = wasm_u64x2_make(kSecret0, kSecret1);
+    const v128_t sec1 = wasm_u64x2_make(kSecret2, kSecret3);
+    const v128_t mask32 = wasm_u64x2_const_splat(0xFFFFFFFFull);
+    v128_t v0 = wasm_v128_load(acc);
+    v128_t v1 = wasm_v128_load(acc + 2);
+    for (size_t s = 0; s < stripe_count; ++s, p += 32) {
+        const v128_t x0 = wasm_v128_load(p);
+        const v128_t x1 = wasm_v128_load(p + 16);
+        const v128_t dk0 = wasm_v128_xor(x0, sec0);
+        const v128_t dk1 = wasm_v128_xor(x1, sec1);
+        const v128_t p0 = wasm_i64x2_mul(wasm_v128_and(dk0, mask32), wasm_u64x2_shr(dk0, 32));
+        const v128_t p1 = wasm_i64x2_mul(wasm_v128_and(dk1, mask32), wasm_u64x2_shr(dk1, 32));
+        const v128_t sw0 = wasm_i64x2_shuffle(x0, x0, 1, 0);
+        const v128_t sw1 = wasm_i64x2_shuffle(x1, x1, 1, 0);
+        const v128_t r0 = wasm_v128_or(wasm_i64x2_shl(v0, 7), wasm_u64x2_shr(v0, 57));
+        const v128_t r1 = wasm_v128_or(wasm_i64x2_shl(v1, 7), wasm_u64x2_shr(v1, 57));
+        v0 = wasm_i64x2_add(wasm_i64x2_add(r0, sw0), p0);
+        v1 = wasm_i64x2_add(wasm_i64x2_add(r1, sw1), p1);
+    }
+    wasm_v128_store(acc, v0);
+    wasm_v128_store(acc + 2, v1);
+#elif defined(__SSE2__) || defined(_M_X64)
+    const __m128i sec0 = _mm_set_epi64x(static_cast<long long>(kSecret1), static_cast<long long>(kSecret0));
+    const __m128i sec1 = _mm_set_epi64x(static_cast<long long>(kSecret3), static_cast<long long>(kSecret2));
+    __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(acc));
+    __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(acc + 2));
+    for (size_t s = 0; s < stripe_count; ++s, p += 32) {
+        const __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+        const __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+        const __m128i dk0 = _mm_xor_si128(x0, sec0);
+        const __m128i dk1 = _mm_xor_si128(x1, sec1);
+        const __m128i p0 = _mm_mul_epu32(dk0, _mm_srli_epi64(dk0, 32));
+        const __m128i p1 = _mm_mul_epu32(dk1, _mm_srli_epi64(dk1, 32));
+        const __m128i sw0 = _mm_shuffle_epi32(x0, _MM_SHUFFLE(1, 0, 3, 2));
+        const __m128i sw1 = _mm_shuffle_epi32(x1, _MM_SHUFFLE(1, 0, 3, 2));
+        const __m128i r0 = _mm_or_si128(_mm_slli_epi64(v0, 7), _mm_srli_epi64(v0, 57));
+        const __m128i r1 = _mm_or_si128(_mm_slli_epi64(v1, 7), _mm_srli_epi64(v1, 57));
+        v0 = _mm_add_epi64(_mm_add_epi64(r0, sw0), p0);
+        v1 = _mm_add_epi64(_mm_add_epi64(r1, sw1), p1);
+    }
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(acc), v0);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(acc + 2), v1);
+#else
+    hash_stripes_scalar(acc, p, stripe_count);
+#endif
+}
+
+inline uint64_t finalize_hash_state(const uint64_t acc[4], const uint8_t* tail, size_t tail_len,
+                                    uint64_t total_len) noexcept {
+    uint64_t h = avalanche64(acc[0] ^ kHashPrime1) ^
+                 rotl64(avalanche64(acc[1] ^ kHashPrime2), 13) ^
+                 rotl64(avalanche64(acc[2] ^ kHashPrime3), 29) ^
+                 rotl64(avalanche64(acc[3] ^ kHashPrime4), 47);
+    h ^= total_len * kHashPrime1;
+    size_t i = 0;
+    for (; i + 8 <= tail_len; i += 8) {
+        h = rotl64(h ^ avalanche64(load_u64(tail + i) ^ kHashPrime2), 27) * kHashPrime1 + kHashPrime3;
+    }
+    for (; i < tail_len; ++i) {
+        h = rotl64(h ^ (static_cast<uint64_t>(tail[i]) * kHashPrime4), 11) * kHashPrime1 + 1u;
+    }
+    h = avalanche64(h ^ (total_len >> 32));
+    return h != 0 ? h : 1u;
+}
+
+}  // namespace
+
+ContentHasher::ContentHasher() noexcept
+    : acc_{kHashPrime1 + kHashPrime2, kHashPrime2, kHashPrime3, 0u - kHashPrime1}, buf_{} {}
+
+void ContentHasher::update(const void* data, size_t size) noexcept {
+    if (size == 0 || data == nullptr) {
+        return;
+    }
+    const auto* p = static_cast<const uint8_t*>(data);
+    total_len_ += size;
+    if (buf_len_ > 0) {
+        const size_t need = 32u - buf_len_;
+        if (size < need) {
+            std::memcpy(buf_ + buf_len_, p, size);
+            buf_len_ += static_cast<uint32_t>(size);
+            return;
+        }
+        std::memcpy(buf_ + buf_len_, p, need);
+        hash_stripes_simd(acc_, buf_, 1u);
+        p += need;
+        size -= need;
+        buf_len_ = 0;
+    }
+    const size_t stripes = size >> 5;
+    if (stripes > 0) {
+        hash_stripes_simd(acc_, p, stripes);
+        p += stripes << 5;
+        size &= 31u;
+    }
+    if (size > 0) {
+        std::memcpy(buf_, p, size);
+        buf_len_ = static_cast<uint32_t>(size);
+    }
+}
+
+void ContentHasher::update_zeros(size_t size) noexcept {
+    alignas(16) static constexpr uint8_t kZeroBlock[4096] = {};
+    while (size > 0) {
+        const size_t step = std::min(size, sizeof(kZeroBlock));
+        update(kZeroBlock, step);
+        size -= step;
+    }
+}
+
+uint64_t ContentHasher::finish() const noexcept {
+    return finalize_hash_state(acc_, buf_, buf_len_, total_len_);
+}
+
+uint64_t content_hash_simd(const void* data, size_t size) noexcept {
+    alignas(16) uint64_t acc[4] = {
+        kHashPrime1 + kHashPrime2,
+        kHashPrime2,
+        kHashPrime3,
+        0u - kHashPrime1,
+    };
+    const auto* p = static_cast<const uint8_t*>(data);
+    const size_t stripes = (p != nullptr) ? (size >> 5) : 0u;
+    if (stripes > 0) {
+        hash_stripes_simd(acc, p, stripes);
+        p += stripes << 5;
+    }
+    const size_t tail = (p != nullptr) ? (size & 31u) : 0u;
+    return finalize_hash_state(acc, p, tail, static_cast<uint64_t>(p != nullptr ? size : 0u));
+}
+
+uint64_t content_hash_scalar_ref(const void* data, size_t size) noexcept {
+    alignas(16) uint64_t acc[4] = {
+        kHashPrime1 + kHashPrime2,
+        kHashPrime2,
+        kHashPrime3,
+        0u - kHashPrime1,
+    };
+    const auto* p = static_cast<const uint8_t*>(data);
+    const size_t stripes = (p != nullptr) ? (size >> 5) : 0u;
+    if (stripes > 0) {
+        hash_stripes_scalar(acc, p, stripes);
+        p += stripes << 5;
+    }
+    const size_t tail = (p != nullptr) ? (size & 31u) : 0u;
+    return finalize_hash_state(acc, p, tail, static_cast<uint64_t>(p != nullptr ? size : 0u));
+}
+
 void append_dirty_spans(uint64_t base_offset,
                         const uint8_t* old_bytes,
                         const uint8_t* new_bytes,
