@@ -99,6 +99,7 @@ void build_plan(std::span<const ro_pack::ResolvedEntry> entries,
         if (words < view_words) {
             ++plan->truncated_entries;
             plan->truncated_bytes += (view_words - words) * 4ull;
+            ++plan->direct_truncated_entries;
         }
     }
     out->count = static_cast<uint32_t>(picked);
