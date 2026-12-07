@@ -47,8 +47,24 @@
   const DEFAULT_MAX_TRACKED_TEXTURES = 16384; // Bounded ID-keyed texture metadata/format tracking cap
   const DEFAULT_MAX_PENDING_STAGED_TEXTURES = 4096; // Bounded per-encoder staged texture set cap
   const GPU_BUFFER_USAGE_COPY_SRC_DST = 0x0004 | 0x0008;
+  const GPU_BUFFER_USAGE_STORAGE = 0x0080;
+  const DEFAULT_GPU_ROW_REPACK_MIN_ROWS = 8;
   const EMPTY_UINT8 = new Uint8Array(0);
   const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
+  function resolveGpuRowRepackerApi() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6GpuRowRepacker) {
+      return globalThis.PlayGta6GpuRowRepacker;
+    }
+    if (typeof require === 'function') {
+      try {
+        return require('./gpu_row_repacker.js');
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
 
   // Compatible WebGPU sRGB <-> linear viewFormat sibling pairs.
   const SRGB_SIBLING_FORMATS = Object.freeze({
@@ -2718,6 +2734,17 @@
       this._deviceLostResets = 0;
       this._sharedDirectQueue = null;
       this._sharedDirectSupported = null;
+      this._gpuRowRepackMinRows =
+        Number.isInteger(opts.gpuRowRepackMinRows) && opts.gpuRowRepackMinRows >= 1
+          ? opts.gpuRowRepackMinRows
+          : DEFAULT_GPU_ROW_REPACK_MIN_ROWS;
+      this._gpuRowRepacker = null;
+      this._gpuRowRepackerDevice = null;
+      this._gpuRowRepackDispatches = 0;
+      this._reusableRowRepackResult = {
+        ok: false, usedCompute: false, fallback: false, rowCopies: 0,
+        workgroupsX: 0, workgroupsY: 0, dynamicOffset: 0, reason: null,
+      };
 
       this.stats = this._createEmptyStats();
       this.lastError = null;
@@ -2981,8 +3008,11 @@
      * Reset all telemetry counters to zero while preserving live texture
      * metadata, fallback tracking, and reusable scratch/descriptor pools.
      */
+    get gpuRowRepackDispatches() { return this._gpuRowRepackDispatches; }
+
     resetStats() {
       this.stats = this._createEmptyStats();
+      this._gpuRowRepackDispatches = 0;
       this.lastError = null;
     }
 
@@ -3101,6 +3131,11 @@
       this._pendingStagedEncoder = null;
       this._sharedDirectQueue = null;
       this._sharedDirectSupported = null;
+      if (this._gpuRowRepacker) {
+        if (typeof this._gpuRowRepacker.destroy === 'function') this._gpuRowRepacker.destroy();
+        this._gpuRowRepacker = null; this._gpuRowRepackerDevice = null;
+      }
+      this._gpuRowRepackDispatches = 0;
       this._clearReusableDescriptorRefs();
       this.lastError = null;
     }
@@ -3182,9 +3217,7 @@
     }
 
     _acquireRawPacketSlice(buffer, byteOffset, byteLength) {
-      if (byteLength <= 0) {
-        return EMPTY_UINT8;
-      }
+      if (byteLength <= 0) return EMPTY_UINT8;
       if (
         this._lastRawSliceBuffer === buffer &&
         this._lastRawSliceOffset === byteOffset &&
@@ -3193,7 +3226,11 @@
       ) {
         return this._lastRawSliceView;
       }
-      const view = new Uint8Array(buffer, byteOffset, byteLength);
+      const baseBytes = this._getCachedViewBytes(buffer);
+      const view =
+        byteOffset === 0 && byteLength === baseBytes.byteLength
+          ? baseBytes
+          : baseBytes.subarray(byteOffset, byteOffset + byteLength);
       this._lastRawSliceBuffer = buffer;
       this._lastRawSliceOffset = byteOffset;
       this._lastRawSliceLen = byteLength;
@@ -3245,7 +3282,7 @@
       return { buffer: acquired.buffer, reused: acquired.reused };
     }
 
-    _prepareDirectWriteDataInto(out, input) {
+    _prepareDirectWriteDataInto(out, input, rangeOffset = 0, rangeLength = -1) {
       const src = toUint8Array(input, 'writeTexture');
       if (!isSharedBuffer(src.buffer)) {
         out.data = src;
@@ -3253,23 +3290,27 @@
         out.reusedScratch = false;
         return out;
       }
-      if (src.byteLength === 0) {
+      const off = rangeOffset > 0 ? Math.min(rangeOffset, src.byteLength) : 0;
+      const avail = src.byteLength - off;
+      const copyLen = rangeLength >= 0 ? Math.min(avail, rangeLength) : avail;
+      if (copyLen <= 0) {
         out.data = EMPTY_UINT8;
         out.copiedFromSab = true;
         out.reusedScratch = false;
         return out;
       }
-      const scratch = this._acquireScratchSlot0(src.byteLength);
+      const srcSlice = off === 0 && copyLen === src.byteLength ? src : src.subarray(off, off + copyLen);
+      const scratch = this._acquireScratchSlot0(copyLen);
       if (scratch.buffer) {
-        const dst = this._getCachedScratchView(scratch.buffer, src.byteLength);
-        dst.set(src, 0);
+        const dst = this._getCachedScratchView(scratch.buffer, copyLen);
+        dst.set(srcSlice, 0);
         out.data = dst;
         out.copiedFromSab = true;
         out.reusedScratch = scratch.reused;
         return out;
       }
-      const copy = new Uint8Array(src.byteLength);
-      copy.set(src, 0);
+      const copy = new Uint8Array(copyLen);
+      copy.set(srcSlice, 0);
       out.data = copy;
       out.copiedFromSab = true;
       out.reusedScratch = false;
@@ -3612,20 +3653,25 @@
 
     _writeBufferChunked(device, buffer, bufferOffset, bytes) {
       const len = bytes.byteLength;
-      if (len === 0) {
-        return;
-      }
+      if (len === 0) return;
       const chunkMax = Math.max(
         4,
         Math.floor(Math.min(this._maxWriteChunkBytes, DEFAULT_MAX_WRITE_BUFFER_CHUNK_BYTES) / 4) * 4
       );
+      const q = device.queue;
       if (len <= chunkMax) {
-        device.queue.writeBuffer(buffer, bufferOffset, bytes);
+        q.writeBuffer(buffer, bufferOffset, bytes);
         return;
       }
+      const use5Arg =
+        (typeof GPUQueue !== 'undefined' && q instanceof GPUQueue) || q.writeBuffer.length >= 5;
       for (let off = 0; off < len; off += chunkMax) {
         const chunkLen = Math.min(chunkMax, len - off);
-        device.queue.writeBuffer(buffer, bufferOffset + off, bytes.subarray(off, off + chunkLen));
+        if (use5Arg) {
+          q.writeBuffer(buffer, bufferOffset + off, bytes, off, chunkLen);
+        } else {
+          q.writeBuffer(buffer, bufferOffset + off, bytes.subarray(off, off + chunkLen));
+        }
       }
       this.stats.chunkedWrites += 1;
     }
@@ -3875,13 +3921,41 @@
         this._sharedDirectQueue = queue;
         this._sharedDirectSupported = null;
       }
+      // Compute exact needed upload byte span so oversized SAB views never copy full src.byteLength.
+      let neededCopyLen = srcAvailBytes;
+      if (hasSize && effW > 0 && effH > 0 && effD >= 1) {
+        if (blockInfo) {
+          const bx = Math.ceil(effW / blockInfo.blockWidth);
+          const by = Math.ceil(effH / blockInfo.blockHeight);
+          const rb = bx * blockInfo.bytesPerBlock;
+          if (Number.isInteger(layoutBytesPerRow) && layoutBytesPerRow > 0) {
+            const rpi = Number.isInteger(layoutRowsPerImage) && layoutRowsPerImage >= by ? layoutRowsPerImage : by;
+            const req = calcMinTexelCopyBytes(layoutBytesPerRow, rpi, by, effD, rb);
+            if (req > 0 && req < neededCopyLen) neededCopyLen = req;
+          } else if (by === 1 && effD === 1 && rb > 0 && rb < neededCopyLen) {
+            neededCopyLen = rb;
+          }
+        } else if (Number.isInteger(layoutBytesPerRow) && layoutBytesPerRow > 0) {
+          const rpi = Number.isInteger(layoutRowsPerImage) && layoutRowsPerImage >= effH ? layoutRowsPerImage : effH;
+          const req = effD * rpi * layoutBytesPerRow;
+          if (req > 0 && req < neededCopyLen) neededCopyLen = req;
+        }
+      }
+
+      const isSabSrc = isSharedBuffer(src.buffer);
       let wroteShared = false;
-      if (src.byteLength <= chunkMax && isSharedBuffer(src.buffer) && this._sharedDirectSupported !== false) {
+      if (neededCopyLen <= chunkMax && isSabSrc && this._sharedDirectSupported !== false) {
+        const directSrc =
+          src.byteLength > chunkMax && neededCopyLen < src.byteLength
+            ? src.subarray(layoutOffset, layoutOffset + neededCopyLen)
+            : src;
+        if (directSrc !== src) reusedLayout.offset = 0;
         try {
-          queue.writeTexture(reusedDest, src, reusedLayout, reusedSize);
+          queue.writeTexture(reusedDest, directSrc, reusedLayout, reusedSize);
           this._sharedDirectSupported = true;
           wroteShared = true;
         } catch (error) {
+          if (directSrc !== src) reusedLayout.offset = layoutOffset;
           if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) throw error;
           this._sharedDirectSupported = false;
         }
@@ -3892,14 +3966,17 @@
         prepared.copiedFromSab = false;
         prepared.reusedScratch = false;
       } else {
-        this._prepareDirectWriteDataInto(prepared, src);
-        if (prepared.copiedFromSab) this.stats.sabCopyCount += 1;
+        this._prepareDirectWriteDataInto(prepared, src, layoutOffset, neededCopyLen);
+        if (prepared.copiedFromSab) {
+          this.stats.sabCopyCount += 1;
+          reusedLayout.offset = 0;
+        }
         queue.writeTexture(reusedDest, prepared.data, reusedLayout, reusedSize);
       }
 
       this.stats.reusedDescriptorCount += 1;
       this._recordUploadCount();
-      this._recordUploadBytes(prepared.data.byteLength);
+      this._recordUploadBytes(wroteShared ? neededCopyLen : prepared.data.byteLength);
       if (!prepared.copiedFromSab) {
         this.stats.directZeroCopyUploads += 1;
         this.stats.zeroCopyUploads += 1;
@@ -4979,92 +5056,74 @@
 
       const alignedBytesPerRow = alignBytesPerRow256(rawBytesPerRow);
       const repackedTotalBytes = alignedBytesPerRow * totalRows;
+      const repackerApi =
+        totalRows >= this._gpuRowRepackMinRows && typeof encoder.beginComputePass === 'function'
+          ? resolveGpuRowRepackerApi() : null;
+      const canTryComputeRepack = Boolean(
+        srcBuffer && repackerApi && typeof repackerApi.GpuRowRepacker === 'function' &&
+        device && typeof device.createBuffer === 'function' && typeof device.createComputePipeline === 'function' &&
+        (typeof srcBuffer.usage !== 'number' || srcBuffer.usage === 0 || (srcBuffer.usage & GPU_BUFFER_USAGE_STORAGE) !== 0)
+      );
       if (
-        srcBuffer &&
-        rawBytesPerRow % 4 === 0 &&
-        typeof encoder.copyBufferToBuffer === 'function' &&
-        device &&
-        typeof device.createBuffer === 'function'
+        srcBuffer && device && typeof device.createBuffer === 'function' &&
+        (canTryComputeRepack || (rawBytesPerRow % 4 === 0 && typeof encoder.copyBufferToBuffer === 'function'))
       ) {
-        let dstBuffer;
-        let dstOffset = 0;
-        if (
-          p &&
-          p.stagingPool &&
-          !p.stagingPool._destroyed &&
-          typeof p.stagingPool.allocate === 'function'
-        ) {
-          const slice = p.stagingPool.allocate(
-            Math.max(4, repackedTotalBytes),
-            WEBGPU_BYTES_PER_ROW_ALIGNMENT
-          );
-          dstBuffer = slice.buffer;
-          dstOffset = slice.offset;
+        let dstBuffer, dstOffset = 0, dstHasStorage = false;
+        if (!canTryComputeRepack && p && p.stagingPool && !p.stagingPool._destroyed && typeof p.stagingPool.allocate === 'function') {
+          const slice = p.stagingPool.allocate(Math.max(4, repackedTotalBytes), WEBGPU_BYTES_PER_ROW_ALIGNMENT);
+          dstBuffer = slice.buffer; dstOffset = slice.offset;
         } else {
           dstBuffer = device.createBuffer({
             label: 'playgta6-texture-repack-gpu',
             size: Math.max(4, repackedTotalBytes),
-            usage: GPU_BUFFER_USAGE_COPY_SRC_DST,
+            usage: canTryComputeRepack ? GPU_BUFFER_USAGE_COPY_SRC_DST | GPU_BUFFER_USAGE_STORAGE : GPU_BUFFER_USAGE_COPY_SRC_DST,
           });
+          dstHasStorage = canTryComputeRepack;
         }
-
-        const srcBufSize =
-          typeof srcBuffer.size === 'number' && Number.isFinite(srcBuffer.size) && srcBuffer.size > 0
-            ? srcBuffer.size
-            : Infinity;
-        for (let row = 0; row < totalRows; row += 1) {
-          const rowSrcOff = srcOffset + row * rawBytesPerRow;
-          if (rowSrcOff >= srcBufSize) {
-            break;
+        const srcBufSize = typeof srcBuffer.size === 'number' && Number.isFinite(srcBuffer.size) && srcBuffer.size > 0
+          ? srcBuffer.size : Infinity;
+        let usedComputeRepack = false;
+        if (canTryComputeRepack && dstHasStorage) {
+          if (!this._gpuRowRepacker || this._gpuRowRepackerDevice !== device) {
+            if (this._gpuRowRepacker && typeof this._gpuRowRepacker.destroy === 'function') this._gpuRowRepacker.destroy();
+            this._gpuRowRepacker = new repackerApi.GpuRowRepacker(device);
+            this._gpuRowRepackerDevice = device;
           }
-          let copySize = rawBytesPerRow;
-          if (rowSrcOff + copySize > srcBufSize) {
-            const avail = Math.max(0, srcBufSize - rowSrcOff);
-            copySize = Math.floor(avail / 4) * 4;
+          const rr = this._gpuRowRepacker.repackBufferRows(encoder, {
+            srcBuffer, srcOffset, dstBuffer, dstOffset, srcRowPitch: rawBytesPerRow, dstRowPitch: alignedBytesPerRow,
+            copyRowBytes: rawBytesPerRow, totalRows, srcByteLimit: Number.isFinite(srcBufSize) ? srcBufSize : undefined,
+          }, this._reusableRowRepackResult);
+          if (rr.ok && rr.usedCompute) { usedComputeRepack = true; this._gpuRowRepackDispatches += 1; }
+        }
+        if (!usedComputeRepack) {
+          if (rawBytesPerRow % 4 !== 0 || typeof encoder.copyBufferToBuffer !== 'function') {
+            this._error(`copyBufferToTexture: unaligned bytesPerRow ${rawBytesPerRow} cannot be repacked without CPU bytes or 4-byte-aligned copyBufferToBuffer`);
+            return { repacked: false, copiedFromSab: false, bytesPerRow: rawBytesPerRow, originalBytesPerRow: rawBytesPerRow, error: this.lastError };
           }
-          if (copySize > 0) {
-            encoder.copyBufferToBuffer(
-              srcBuffer,
-              rowSrcOff,
-              dstBuffer,
-              dstOffset + row * alignedBytesPerRow,
-              copySize
-            );
+          for (let row = 0; row < totalRows; row += 1) {
+            const rowSrcOff = srcOffset + row * rawBytesPerRow;
+            if (rowSrcOff >= srcBufSize) break;
+            let copySize = rawBytesPerRow;
+            if (rowSrcOff + copySize > srcBufSize) copySize = Math.floor(Math.max(0, srcBufSize - rowSrcOff) / 4) * 4;
+            if (copySize > 0) encoder.copyBufferToBuffer(srcBuffer, rowSrcOff, dstBuffer, dstOffset + row * alignedBytesPerRow, copySize);
           }
         }
-        const reusedSrc = this._fillBufferSource(
-          dstBuffer,
-          dstOffset,
-          alignedBytesPerRow,
-          rowsPerImage
+        encoder.copyBufferToTexture(
+          this._fillBufferSource(dstBuffer, dstOffset, alignedBytesPerRow, rowsPerImage),
+          this._fillCopyTexture(dstTexture, effMip, effOx, effOy, effOz, dstAspect),
+          this._fillCopySize(effW, effH, effD)
         );
-        const reusedDest = this._fillCopyTexture(
-          dstTexture,
-          effMip,
-          effOx,
-          effOy,
-          effOz,
-          dstAspect
-        );
-        const reusedSize = this._fillCopySize(effW, effH, effD);
-        encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
         this._markTwinWritten(0, dstTexture);
         this.stats.reusedDescriptorCount += 1;
         this._recordUploadCount();
         this.stats.rowPitchRepackCount += 1;
         this.stats.repackedUploads += 1;
         this._recordUploadBytes(repackedTotalBytes);
-        if (isR8) {
-          this.stats.r8unormUploads += 1;
-        }
+        if (isR8) this.stats.r8unormUploads += 1;
         return {
-          repacked: true,
-          copiedFromSab: false,
-          bytesPerRow: alignedBytesPerRow,
-          originalBytesPerRow: rawBytesPerRow,
-          stagingBuffer: dstBuffer,
-          staged: true,
-          clamped: clampedSubRegion,
+          repacked: true, copiedFromSab: false, bytesPerRow: alignedBytesPerRow,
+          originalBytesPerRow: rawBytesPerRow, stagingBuffer: dstBuffer, staged: true,
+          clamped: clampedSubRegion, usedComputeRepack,
         };
       }
 
@@ -5095,17 +5154,25 @@
         return;
       }
 
-      const textureId = view.getUint32(payloadOffset, true);
-      const mipLevel = view.getUint32(payloadOffset + 4, true);
-      const originX = view.getUint32(payloadOffset + 8, true);
-      const originY = view.getUint32(payloadOffset + 12, true);
-      const originZ = view.getUint32(payloadOffset + 16, true);
-      const width = view.getUint32(payloadOffset + 20, true);
-      const rawHeight = view.getUint32(payloadOffset + 24, true);
-      const depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 28, true));
-      const bytesPerRow = view.getUint32(payloadOffset + 32, true);
-      const rowsPerImage = view.getUint32(payloadOffset + 36, true);
-      const dataLen = view.getUint32(payloadOffset + 40, true);
+      let textureId, mipLevel, originX, originY, originZ, width, rawHeight, rawDepth, bytesPerRow, rowsPerImage, dataLen;
+      const absHdrOff = view.byteOffset + payloadOffset;
+      this._getCachedViewBytes(view.buffer);
+      const hdrU32 = IS_LITTLE_ENDIAN && (absHdrOff & 3) === 0 ? this._lastViewU32 : null;
+      if (hdrU32 !== null) {
+        const b = absHdrOff >>> 2;
+        textureId = hdrU32[b]; mipLevel = hdrU32[b + 1]; originX = hdrU32[b + 2];
+        originY = hdrU32[b + 3]; originZ = hdrU32[b + 4]; width = hdrU32[b + 5];
+        rawHeight = hdrU32[b + 6]; rawDepth = hdrU32[b + 7]; bytesPerRow = hdrU32[b + 8];
+        rowsPerImage = hdrU32[b + 9]; dataLen = hdrU32[b + 10];
+      } else {
+        textureId = view.getUint32(payloadOffset, true); mipLevel = view.getUint32(payloadOffset + 4, true);
+        originX = view.getUint32(payloadOffset + 8, true); originY = view.getUint32(payloadOffset + 12, true);
+        originZ = view.getUint32(payloadOffset + 16, true); width = view.getUint32(payloadOffset + 20, true);
+        rawHeight = view.getUint32(payloadOffset + 24, true); rawDepth = view.getUint32(payloadOffset + 28, true);
+        bytesPerRow = view.getUint32(payloadOffset + 32, true); rowsPerImage = view.getUint32(payloadOffset + 36, true);
+        dataLen = view.getUint32(payloadOffset + 40, true);
+      }
+      const depthOrArrayLayers = rawDepth > 1 ? rawDepth : 1;
       if (WRITE_TEXTURE_HEADER_BYTES + dataLen > payloadBytes) {
         return;
       }
@@ -5641,7 +5708,7 @@
         promoted1DTo2D = true;
       }
 
-      if (isReusableDecodeDesc) {
+      if (isReusableDecodeDesc && effectiveDescriptor === descriptor) {
         const copy = {
           size: {
             width: effectiveDescriptor.size.width,

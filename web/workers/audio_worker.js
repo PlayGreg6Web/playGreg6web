@@ -509,6 +509,7 @@
         stats: this._dmStats,
       };
       this._rsStats = {
+        outputFrames: 0,
         resampledFrames: 0,
         nanSanitizedSamples: 0,
         clippedSamples: 0,
@@ -517,6 +518,7 @@
         frameCount: 0,
         overflowPolicy: this._overflowPolicy,
         maxFillFrames: undefined,
+        preSanitized: false,
       };
       this._pullPlanarResult = {
         framesRead: 0,
@@ -653,6 +655,8 @@
         stats: this._rsStats,
         softClip: false,
         limiterKnee: this._limiterKnee,
+        output: null,
+        returnBacking: false,
       };
       this._onDrainTimerTick = () => {
         try {
@@ -950,10 +954,14 @@
       this._activeTimerIntervalMs = null;
     }
 
-    _resetDirectResampleState() {
+    _resetGuestResamplerState() {
       this._guestResamplerState.phase = 0.0;
       this._guestResamplerState.prevCount = 0;
       this._guestResamplerState.prevChannels = 0;
+    }
+
+    _resetDirectResampleState() {
+      this._resetGuestResamplerState();
       this._directResampleFadeOutPos = 0;
       this._directResampleFadeOutTotal = 0;
       this._directResampleFadeInPos = 0;
@@ -1147,6 +1155,7 @@
       if (trimmed > 0) {
         this._guestTrimmedFrames += trimmed;
         this._guestTrimCount += 1;
+        this._resetGuestResamplerState();
       }
       return trimmed;
     }
@@ -1350,6 +1359,7 @@
         : null;
       if (free <= 0) {
         let shouldEvictOldest = false;
+        let stalledMs = 0;
         if (this._overflowPolicy === OVERFLOW_POLICIES.DROP_OLDEST) {
           shouldEvictOldest = true;
         } else {
@@ -1363,10 +1373,10 @@
             this._stalledFullSinceMs = now;
             this._lastObservedReadCursor = curRead;
           }
-          const stalledMs =
+          stalledMs =
             this._stalledFullSinceMs !== null ? now - this._stalledFullSinceMs : 0;
           if (
-            stalledMs >= ACTIVE_STALL_EVICT_MS ||
+            (stalledMs >= ACTIVE_STALL_EVICT_MS && this._stalledFullTicks >= 3) ||
             this._stalledFullTicks >= ACTIVE_STALL_EVICT_MAX_TICKS
           ) {
             shouldEvictOldest = true;
@@ -1375,11 +1385,21 @@
         if (!shouldEvictOldest) {
           return 0;
         }
-        const outputStep = Math.min(
+        let outputStep = Math.min(
           this.ring.capacityFrames,
           Math.max(1, Math.floor((targetRate * Math.max(elapsedMs, 1)) / 1000)),
           tickCap
         );
+        if (
+          this._overflowPolicy !== OVERFLOW_POLICIES.DROP_OLDEST &&
+          stalledMs < ACTIVE_STALL_EVICT_MS * 4
+        ) {
+          const softCap = Math.max(
+            128,
+            Math.min(this._guestRingQuantumFrames, this.ring.capacityFrames >>> 2)
+          );
+          if (outputStep > softCap) outputStep = softCap;
+        }
         // Require expectedReadCursor === curRead for stall eviction so a concurrent
         // AudioWorklet wakeup immediately aborts producer-side read-cursor mutation.
         const evicted =
@@ -1867,6 +1887,33 @@
       };
     }
 
+    _runResample(src, ch, srcRate, dstRate, srcFrames, state, maxOut, targetOut, softClip, knee, outBuf) {
+      const rsStats = this._rsStats;
+      rsStats.outputFrames = 0;
+      rsStats.resampledFrames = 0;
+      rsStats.nanSanitizedSamples = 0;
+      rsStats.clippedSamples = 0;
+      const rsOpts = this._resampleOpts;
+      rsOpts.srcFrames = srcFrames;
+      rsOpts.state = state;
+      rsOpts.maxOutputFrames = maxOut;
+      rsOpts.targetOutputFrames = targetOut;
+      rsOpts.scratch = this._scratchPool;
+      rsOpts.stats = rsStats;
+      rsOpts.softClip = softClip;
+      rsOpts.limiterKnee = knee;
+      rsOpts.output = outBuf !== null ? outBuf : this._scratchPool.acquireFloat32Backing('resample', Math.min(maxOut, Math.ceil((srcFrames * dstRate) / srcRate) + 4) * ch);
+      rsOpts.returnBacking = true;
+      const res = resampleLinear(src, ch, srcRate, dstRate, rsOpts);
+      rsOpts.output = null;
+      rsOpts.returnBacking = false;
+      this._resampledFrames += rsStats.resampledFrames;
+      this._sanitizedSamples += rsStats.nanSanitizedSamples;
+      this._clippedSamples += rsStats.clippedSamples;
+      if (softClip) this._softClippedSamples += rsStats.clippedSamples;
+      return res;
+    }
+
     /**
      * Reads stereo interleaved float32 PCM frames from the attached guest PCM ring
      * with atomic cursor handling, soft-clipping into [-1, 1], optional resampling,
@@ -2101,6 +2148,7 @@
         if (readRes.overrun) {
           this._guestOverruns += 1;
           this._guestOverrunFrames += readRes.overrunDroppedFrames;
+          this._resetGuestResamplerState();
         }
         this._clippedSamples += readRes.clippedSamples;
         this._softClippedSamples += readRes.softClippedSamples;
@@ -2111,47 +2159,16 @@
         let totalSanitized = readRes.sanitizedSamples;
         let totalSoftClipped = readRes.softClippedSamples;
         if (readRes.framesRead > 0) {
-          const rsStats = this._rsStats;
-          rsStats.resampledFrames = 0;
-          rsStats.nanSanitizedSamples = 0;
-          rsStats.clippedSamples = 0;
-          const rsOpts = this._resampleOpts;
-          rsOpts.srcFrames = readRes.framesRead;
-          rsOpts.state = this._guestResamplerState;
-          rsOpts.maxOutputFrames = maxScratchFrames;
-          rsOpts.targetOutputFrames = requestedFrames;
-          rsOpts.scratch = this._scratchPool;
-          rsOpts.stats = rsStats;
-          rsOpts.softClip = softClip;
-          rsOpts.limiterKnee = limiterKnee;
-          const resampled = resampleLinear(
-            srcScratch,
-            GUEST_PCM_RING_CHANNELS,
-            guestRate,
-            targetRate,
-            rsOpts
-          );
-          this._resampledFrames += rsStats.resampledFrames;
-          this._sanitizedSamples += rsStats.nanSanitizedSamples;
-          this._clippedSamples += rsStats.clippedSamples;
-          if (softClip) {
-            this._softClippedSamples += rsStats.clippedSamples;
-            totalSoftClipped += rsStats.clippedSamples;
-          }
-          totalSanitized += rsStats.nanSanitizedSamples;
+          this._runResample(srcScratch, GUEST_PCM_RING_CHANNELS, guestRate, targetRate, readRes.framesRead, this._guestResamplerState, maxScratchFrames, requestedFrames, softClip, limiterKnee, output);
+          if (softClip) totalSoftClipped += this._rsStats.clippedSamples;
+          totalSanitized += this._rsStats.nanSanitizedSamples;
 
-          const resampledFrames = Math.floor(resampled.length / GUEST_PCM_RING_CHANNELS);
+          const resampledFrames = this._rsStats.outputFrames;
           outFramesWritten =
             resampledFrames <= requestedFrames ? resampledFrames : requestedFrames;
-          const samplesToCopy = outFramesWritten * GUEST_PCM_RING_CHANNELS;
-          for (let i = 0; i < samplesToCopy; i++) {
-            let v = resampled[i];
-            if (v - v !== 0) {
-              v = 0.0;
-              totalSanitized += 1;
-              this._sanitizedSamples += 1;
-            }
-            output[i] = v;
+          const samplesToScan = outFramesWritten * GUEST_PCM_RING_CHANNELS;
+          for (let i = 0; i < samplesToScan; i++) {
+            const v = output[i];
             const absV = v < 0 ? -v : v;
             if (absV > peakLevel) {
               peakLevel = absV;
@@ -2329,6 +2346,7 @@
           }
           this._guestUnderruns += 1;
           this._guestUnderrunFrames += underrunFrames;
+          this._resetGuestResamplerState();
         } else if (outFramesWritten > 0) {
           const lastBase = (outFramesWritten - 1) * GUEST_PCM_RING_CHANNELS;
           this._directResampleLastFrame[0] = output[lastBase];
@@ -2398,6 +2416,7 @@
       if (readRes.overrun) {
         this._guestOverruns += 1;
         this._guestOverrunFrames += readRes.overrunDroppedFrames;
+        this._resetGuestResamplerState();
       }
       if (readRes.peakLevel > this._guestPeakLevel) {
         this._guestPeakLevel = readRes.peakLevel;
@@ -2419,35 +2438,13 @@
       let framesToPush = sourceFramesToPump;
 
       if (needsResample && sourceFramesToPump > 0) {
-        const rsStats = this._rsStats;
-        rsStats.resampledFrames = 0;
-        rsStats.nanSanitizedSamples = 0;
-        rsStats.clippedSamples = 0;
-        const rsOpts = this._resampleOpts;
-        rsOpts.srcFrames = sourceFramesToPump;
-        rsOpts.state = this._guestResamplerState;
-        rsOpts.maxOutputFrames = maxScratchFrames;
-        rsOpts.targetOutputFrames = 0;
-        rsOpts.scratch = this._scratchPool;
-        rsOpts.stats = rsStats;
-        rsOpts.softClip = softClip;
-        rsOpts.limiterKnee = limiterKnee;
-        pcmToPush = resampleLinear(
-          scratchBuf,
-          GUEST_PCM_RING_CHANNELS,
-          guestRate,
-          targetRate,
-          rsOpts
-        );
-        framesToPush = Math.floor(pcmToPush.length / GUEST_PCM_RING_CHANNELS);
-        this._resampledFrames += rsStats.resampledFrames;
-        this._sanitizedSamples += rsStats.nanSanitizedSamples;
-        this._clippedSamples += rsStats.clippedSamples;
-        if (softClip) {
-          this._softClippedSamples += rsStats.clippedSamples;
-          totalSoftClipped += rsStats.clippedSamples;
-        }
-        totalSanitized += rsStats.nanSanitizedSamples;
+        pcmToPush = this._runResample(scratchBuf, GUEST_PCM_RING_CHANNELS, guestRate, targetRate, sourceFramesToPump, this._guestResamplerState, maxScratchFrames, 0, softClip, limiterKnee, null);
+        framesToPush = this._rsStats.outputFrames;
+        if (softClip) totalSoftClipped += this._rsStats.clippedSamples;
+        totalSanitized += this._rsStats.nanSanitizedSamples;
+      }
+      if (readRes.underrun && needsResample) {
+        this._resetGuestResamplerState();
       }
 
       let pushedFrames = 0;
@@ -2479,6 +2476,7 @@
         this._pushOpts.frameCount = framesToPush;
         this._pushOpts.overflowPolicy = this._overflowPolicy;
         this._pushOpts.maxFillFrames = this._effectiveMaxFillFrames();
+        this._pushOpts.preSanitized = true;
 
         pushedFrames = this.ring.pushSamples(pcmToPush, this._pushOpts);
         droppedFrames = this.ring._lastPushDroppedFrames;
@@ -3263,24 +3261,8 @@
               1,
               Math.floor(this._maxPcmBytes / (this.channels * Float32Array.BYTES_PER_ELEMENT))
             );
-            const rsStats = this._rsStats;
-            rsStats.resampledFrames = 0;
-            rsStats.nanSanitizedSamples = 0;
-            rsStats.clippedSamples = 0;
-            const rsOpts = this._resampleOpts;
-            rsOpts.srcFrames = pcmFrames;
-            rsOpts.state = this._resamplerState;
-            rsOpts.maxOutputFrames = maxOutputFrames;
-            rsOpts.targetOutputFrames = 0;
-            rsOpts.scratch = this._scratchPool;
-            rsOpts.stats = rsStats;
-            rsOpts.softClip = false;
-            rsOpts.limiterKnee = this._limiterKnee;
-            pcm = resampleLinear(pcm, this.channels, srcSampleRate, this.sampleRate, rsOpts);
-            pcmFrames = Math.floor(pcm.length / this.channels);
-            this._resampledFrames += rsStats.resampledFrames;
-            this._sanitizedSamples += rsStats.nanSanitizedSamples;
-            this._clippedSamples += rsStats.clippedSamples;
+            pcm = this._runResample(pcm, this.channels, srcSampleRate, this.sampleRate, pcmFrames, this._resamplerState, maxOutputFrames, 0, false, this._limiterKnee, null);
+            pcmFrames = this._rsStats.outputFrames;
           } else if (this._lastResampleSrcRate !== null) {
             this._resamplerState.phase = 0.0;
             this._resamplerState.prevCount = 0;
@@ -3328,6 +3310,7 @@
           this._pushOpts.frameCount = inputFrames;
           this._pushOpts.overflowPolicy = pktPolicy;
           this._pushOpts.maxFillFrames = this._effectiveMaxFillFrames();
+          this._pushOpts.preSanitized = true;
 
           const pushedFrames =
             inputFrames > 0 ? this.ring.pushSamples(pcm, this._pushOpts) : 0;

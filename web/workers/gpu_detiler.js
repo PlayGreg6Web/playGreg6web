@@ -11,9 +11,13 @@
   const DETILE_WORKGROUP_SIZE_Y = 8;
   const DETILE_UNIFORM_U32_COUNT = 12;
   const DETILE_UNIFORM_BYTE_SIZE = DETILE_UNIFORM_U32_COUNT * 4; // 48 bytes (16-byte aligned)
+  const DETILE_UNIFORM_RING_STRIDE = 256;
+  const DETILE_UNIFORM_RING_SLOTS = 128; // 128 * 256 = 32 KiB
+  const DETILE_UNIFORM_RING_BYTES = DETILE_UNIFORM_RING_STRIDE * DETILE_UNIFORM_RING_SLOTS;
+  const MAX_RETIRED_UNIFORM_BUFFERS = 4;
   const DEFAULT_MAX_WORKGROUPS_PER_DIM = 65535;
   const DEFAULT_STAGING_GRANULARITY = 4096;
-  const DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES = 16;
+  const DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES = 64;
 
   /**
    * Documented AMD GFX10 2D thin SWIZZLE_MODE_ENUM values matching runtime/gpu/gfx10_detile.h.
@@ -110,20 +114,11 @@
    * @returns {number}
    */
   function bppToLog2(bytesPerBlock) {
-    switch (bytesPerBlock) {
-      case 1:
-        return 0;
-      case 2:
-        return 1;
-      case 4:
-        return 2;
-      case 8:
-        return 3;
-      case 16:
-        return 4;
-      default:
-        return -1;
-    }
+    if (bytesPerBlock === 1) return 0;
+    if (bytesPerBlock === 2) return 1;
+    if (bytesPerBlock === 4) return 2;
+    if (bytesPerBlock === 8) return 3;
+    return bytesPerBlock === 16 ? 4 : -1;
   }
 
   /**
@@ -161,118 +156,34 @@
    * @param {number} d3d12Layout
    * @returns {number}
    */
+  const D3D12_LOW5_TO_SWIZZLE = Object.freeze({
+    0: GFX10_SWIZZLE_MODE.LINEAR, 1: GFX10_SWIZZLE_MODE.SW_256B_S, 2: GFX10_SWIZZLE_MODE.SW_256B_D,
+    5: GFX10_SWIZZLE_MODE.SW_4KB_S, 6: GFX10_SWIZZLE_MODE.SW_4KB_D, 9: GFX10_SWIZZLE_MODE.SW_64KB_S,
+    10: GFX10_SWIZZLE_MODE.SW_64KB_D, 13: GFX10_SWIZZLE_MODE.SW_VAR_S, 14: GFX10_SWIZZLE_MODE.SW_VAR_D,
+    25: GFX10_SWIZZLE_MODE.SW_64KB_S_X, 26: GFX10_SWIZZLE_MODE.SW_64KB_D_X,
+    29: GFX10_SWIZZLE_MODE.SW_VAR_S_X, 30: GFX10_SWIZZLE_MODE.SW_VAR_D_X,
+  });
+
   function decodeD3d12Layout(d3d12Layout) {
-    if (!Number.isInteger(d3d12Layout) || d3d12Layout < 0) {
-      return GFX10_SWIZZLE_MODE.UNSUPPORTED;
-    }
-    if (d3d12Layout === 0 || d3d12Layout === 1) {
-      return GFX10_SWIZZLE_MODE.LINEAR;
-    }
+    if (!Number.isInteger(d3d12Layout) || d3d12Layout < 0) return GFX10_SWIZZLE_MODE.UNSUPPORTED;
+    if (d3d12Layout === 0 || d3d12Layout === 1) return GFX10_SWIZZLE_MODE.LINEAR;
     if (d3d12Layout >= 0x100 && d3d12Layout <= 0x11f) {
-      switch (d3d12Layout & 0x1f) {
-        case 0:
-          return GFX10_SWIZZLE_MODE.LINEAR;
-        case 1:
-          return GFX10_SWIZZLE_MODE.SW_256B_S;
-        case 2:
-          return GFX10_SWIZZLE_MODE.SW_256B_D;
-        case 5:
-          return GFX10_SWIZZLE_MODE.SW_4KB_S;
-        case 6:
-          return GFX10_SWIZZLE_MODE.SW_4KB_D;
-        case 9:
-          return GFX10_SWIZZLE_MODE.SW_64KB_S;
-        case 10:
-          return GFX10_SWIZZLE_MODE.SW_64KB_D;
-        case 13:
-          return GFX10_SWIZZLE_MODE.SW_VAR_S;
-        case 14:
-          return GFX10_SWIZZLE_MODE.SW_VAR_D;
-        case 25:
-          return GFX10_SWIZZLE_MODE.SW_64KB_S_X;
-        case 26:
-          return GFX10_SWIZZLE_MODE.SW_64KB_D_X;
-        case 29:
-          return GFX10_SWIZZLE_MODE.SW_VAR_S_X;
-        case 30:
-          return GFX10_SWIZZLE_MODE.SW_VAR_D_X;
-        default:
-          return GFX10_SWIZZLE_MODE.UNSUPPORTED;
-      }
+      const m = D3D12_LOW5_TO_SWIZZLE[d3d12Layout & 0x1f];
+      return m !== undefined ? m : GFX10_SWIZZLE_MODE.UNSUPPORTED;
     }
     return GFX10_SWIZZLE_MODE.UNSUPPORTED;
   }
 
-  const TRAITS_INVALID = Object.freeze({
-    valid: false,
-    isLinear: false,
-    isDisplay: false,
-    blkSizeLog2: 0,
-    isXor: false,
-  });
-  const TRAITS_LINEAR = Object.freeze({
-    valid: true,
-    isLinear: true,
-    isDisplay: false,
-    blkSizeLog2: 0,
-    isXor: false,
-  });
-  const TRAITS_256B_S = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: false,
-    blkSizeLog2: 8,
-    isXor: false,
-  });
-  const TRAITS_256B_D = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: true,
-    blkSizeLog2: 8,
-    isXor: false,
-  });
-  const TRAITS_4KB_S = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: false,
-    blkSizeLog2: 12,
-    isXor: false,
-  });
-  const TRAITS_4KB_D = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: true,
-    blkSizeLog2: 12,
-    isXor: false,
-  });
-  const TRAITS_64KB_S = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: false,
-    blkSizeLog2: 16,
-    isXor: false,
-  });
-  const TRAITS_64KB_D = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: true,
-    blkSizeLog2: 16,
-    isXor: false,
-  });
-  const TRAITS_64KB_S_X = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: false,
-    blkSizeLog2: 16,
-    isXor: true,
-  });
-  const TRAITS_64KB_D_X = Object.freeze({
-    valid: true,
-    isLinear: false,
-    isDisplay: true,
-    blkSizeLog2: 16,
-    isXor: true,
-  });
+  const TRAITS_INVALID = Object.freeze({ valid: false, isLinear: false, isDisplay: false, blkSizeLog2: 0, isXor: false });
+  const TRAITS_LINEAR = Object.freeze({ valid: true, isLinear: true, isDisplay: false, blkSizeLog2: 0, isXor: false });
+  const TRAITS_256B_S = Object.freeze({ valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 8, isXor: false });
+  const TRAITS_256B_D = Object.freeze({ valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 8, isXor: false });
+  const TRAITS_4KB_S = Object.freeze({ valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 12, isXor: false });
+  const TRAITS_4KB_D = Object.freeze({ valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 12, isXor: false });
+  const TRAITS_64KB_S = Object.freeze({ valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 16, isXor: false });
+  const TRAITS_64KB_D = Object.freeze({ valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 16, isXor: false });
+  const TRAITS_64KB_S_X = Object.freeze({ valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 16, isXor: true });
+  const TRAITS_64KB_D_X = Object.freeze({ valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 16, isXor: true });
 
   // O(1) zero-allocation lookup table indexed by swizzleMode in [0..31].
   const SWIZZLE_TRAITS_LUT = new Array(32).fill(TRAITS_INVALID);
@@ -833,6 +744,61 @@
     return null;
   }
 
+  // Lazily populated 1D separable X/Y intra-tile offset LUTs (exact: intra = xLut[lx] | yLut[ly]).
+  const DETILE_2D_LUT_CACHE = new Array(32 * 5).fill(null);
+  function getDetile2DLut(mode, bppLog2, shape) {
+    const key = mode * 5 + bppLog2;
+    let lut = DETILE_2D_LUT_CACHE[key];
+    if (lut !== null) return lut;
+    const eq = shape.isDisplay ? EQ_DISPLAY[bppLog2] : EQ_STANDARD[bppLog2];
+    const blkSizeLog2 = shape.blkSizeLog2;
+    const xLut = new Uint16Array(shape.tileW);
+    const yLut = new Uint16Array(shape.tileH);
+    for (let i = 0; i < blkSizeLog2; i += 1) {
+      const term = eq[i];
+      if (term === 0) continue;
+      const axis = term >>> 4;
+      const bitMask = 1 << (term & 0xf);
+      const outBit = 1 << i;
+      if (axis === 1) {
+        for (let x = 0; x < shape.tileW; x += 1) if ((x & bitMask) !== 0) xLut[x] |= outBit;
+      } else {
+        for (let y = 0; y < shape.tileH; y += 1) if ((y & bitMask) !== 0) yLut[y] |= outBit;
+      }
+    }
+    lut = { xLut, yLut };
+    DETILE_2D_LUT_CACHE[key] = lut;
+    return lut;
+  }
+
+  function packDetileModeInfo(shape, bppLog2, pipeBankXor) {
+    return (
+      0x80000000 |
+      (pipeBankXor & 0xff) |
+      (shape.isDisplay ? 1 << 8 : 0) |
+      (shape.isXor ? 1 << 9 : 0) |
+      ((shape.blkSizeLog2 & 0x1f) << 10) |
+      ((W256_LOG2[bppLog2] & 7) << 15) |
+      ((H256_LOG2[bppLog2] & 7) << 18) |
+      ((shape.wLog2 & 0xf) << 21) |
+      ((shape.hLog2 & 0xf) << 25)
+    ) >>> 0;
+  }
+
+  function resolveDetileUniformStride(device) {
+    const raw =
+      device &&
+      device.limits &&
+      typeof device.limits.minUniformBufferOffsetAlignment === 'number' &&
+      device.limits.minUniformBufferOffsetAlignment >= 32 &&
+      (device.limits.minUniformBufferOffsetAlignment &
+        (device.limits.minUniformBufferOffsetAlignment - 1)) ===
+        0
+        ? device.limits.minUniformBufferOffsetAlignment
+        : DETILE_UNIFORM_RING_STRIDE;
+    return Math.max(DETILE_UNIFORM_RING_STRIDE, alignUp(DETILE_UNIFORM_BYTE_SIZE, raw));
+  }
+
   function resolveSwizzleMode(params) {
     if (!params || typeof params !== 'object') {
       return GFX10_SWIZZLE_MODE.UNSUPPORTED;
@@ -856,209 +822,154 @@
    * @param {Uint8Array | ArrayBufferView | ArrayBuffer} srcBytes
    * @param {Uint8Array | ArrayBufferView | ArrayBuffer} [dstBytes]
    */
+  function failDetile2D(error) {
+    return { ok: false, error, bytesWritten: 0, rowPitchBytes: 0, dstBytes: null };
+  }
+
   function detile2DReference(params, srcBytes, dstBytes) {
-    if (!params || typeof params !== 'object') {
-      return { ok: false, error: 'missing params', bytesWritten: 0, rowPitchBytes: 0, dstBytes: null };
-    }
+    if (!params || typeof params !== 'object') return failDetile2D('missing params');
     const src = toUint8View(srcBytes);
-    if (!src) {
-      return { ok: false, error: 'invalid srcBytes', bytesWritten: 0, rowPitchBytes: 0, dstBytes: null };
-    }
+    if (!src) return failDetile2D('invalid srcBytes');
 
     const mode = resolveSwizzleMode(params);
-    const blocksX = params.blocksX;
-    const blocksY = params.blocksY;
-    const bytesPerBlock = params.bytesPerBlock;
+    const blocksX = params.blocksX, blocksY = params.blocksY, bytesPerBlock = params.bytesPerBlock;
     const shape = getTileShapeFast(mode, bytesPerBlock);
-
-    if (!shape.valid) {
-      return {
-        ok: false,
-        error: 'unsupported swizzleMode or bytesPerBlock',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
-    }
+    if (!shape.valid) return failDetile2D('unsupported swizzleMode or bytesPerBlock');
     if (!Number.isInteger(blocksX) || !Number.isInteger(blocksY) || blocksX < 1 || blocksY < 1) {
-      return {
-        ok: false,
-        error: 'blocksX and blocksY must be positive integers',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
+      return failDetile2D('blocksX and blocksY must be positive integers');
     }
 
-    const pitchInBlocks =
-      params.pitchInBlocks !== undefined && params.pitchInBlocks !== 0
-        ? params.pitchInBlocks
-        : blocksX;
-    if (!Number.isInteger(pitchInBlocks) || pitchInBlocks < blocksX) {
-      return {
-        ok: false,
-        error: 'pitchInBlocks must be an integer >= blocksX',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
-    }
+    const pitchInBlocks = params.pitchInBlocks !== undefined && params.pitchInBlocks !== 0 ? params.pitchInBlocks : blocksX;
+    if (!Number.isInteger(pitchInBlocks) || pitchInBlocks < blocksX) return failDetile2D('pitchInBlocks must be an integer >= blocksX');
 
     const srcByteOffset = params.srcByteOffset !== undefined ? params.srcByteOffset : 0;
     const dstByteOffset = params.dstByteOffset !== undefined ? params.dstByteOffset : 0;
-    if (
-      !Number.isInteger(srcByteOffset) ||
-      srcByteOffset < 0 ||
-      !Number.isInteger(dstByteOffset) ||
-      dstByteOffset < 0
-    ) {
-      return {
-        ok: false,
-        error: 'srcByteOffset and dstByteOffset must be non-negative integers',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
+    if (!Number.isInteger(srcByteOffset) || srcByteOffset < 0 || !Number.isInteger(dstByteOffset) || dstByteOffset < 0) {
+      return failDetile2D('srcByteOffset and dstByteOffset must be non-negative integers');
     }
 
     const tightRowBytes = blocksX * bytesPerBlock;
-    const dstRowPitchBytes =
-      params.dstRowPitchBytes !== undefined && params.dstRowPitchBytes !== 0
-        ? params.dstRowPitchBytes
-        : tightRowBytes;
+    const dstRowPitchBytes = params.dstRowPitchBytes !== undefined && params.dstRowPitchBytes !== 0 ? params.dstRowPitchBytes : tightRowBytes;
     if (!Number.isInteger(dstRowPitchBytes) || dstRowPitchBytes < tightRowBytes) {
-      return {
-        ok: false,
-        error: 'dstRowPitchBytes must be an integer >= blocksX * bytesPerBlock',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
+      return failDetile2D('dstRowPitchBytes must be an integer >= blocksX * bytesPerBlock');
     }
 
-    const rawSrcLimit =
-      params.srcByteLimit !== undefined ? params.srcByteLimit : src.byteLength;
-    if (!Number.isInteger(rawSrcLimit) || rawSrcLimit < 0) {
-      return {
-        ok: false,
-        error: 'srcByteLimit must be a non-negative integer',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
-    }
+    const rawSrcLimit = params.srcByteLimit !== undefined ? params.srcByteLimit : src.byteLength;
+    if (!Number.isInteger(rawSrcLimit) || rawSrcLimit < 0) return failDetile2D('srcByteLimit must be a non-negative integer');
     const tailX = params.tailX !== undefined ? params.tailX : 0;
     const tailY = params.tailY !== undefined ? params.tailY : 0;
-    if (
-      !Number.isInteger(tailX) ||
-      tailX < 0 ||
-      tailX > 0xffff ||
-      !Number.isInteger(tailY) ||
-      tailY < 0 ||
-      tailY > 0xffff
-    ) {
-      return {
-        ok: false,
-        error: 'tailX and tailY must be integers in [0, 65535]',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
+    if (!Number.isInteger(tailX) || tailX < 0 || tailX > 0xffff || !Number.isInteger(tailY) || tailY < 0 || tailY > 0xffff) {
+      return failDetile2D('tailX and tailY must be integers in [0, 65535]');
     }
     if ((tailX > 0 || tailY > 0) && (shape.isLinear || tailX + blocksX > shape.tileW || tailY + blocksY > shape.tileH)) {
-      return {
-        ok: false,
-        error: 'mip tail coordinates exceed single tiled block',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
+      return failDetile2D('mip tail coordinates exceed single tiled block');
     }
 
     const srcByteLimit = Math.min(rawSrcLimit, src.byteLength);
     const pipeBankXor = shape.isXor ? (params.pipeBankXor || 0) & 0xff : 0;
-
     const requiredDstSize = dstByteOffset + dstRowPitchBytes * blocksY;
     let dst = dstBytes !== undefined && dstBytes !== null ? toUint8View(dstBytes) : null;
-    if (dstBytes !== undefined && dstBytes !== null && !dst) {
-      return { ok: false, error: 'invalid dstBytes', bytesWritten: 0, rowPitchBytes: 0, dstBytes: null };
-    }
-    if (!dst) {
-      dst = new Uint8Array(requiredDstSize);
-    } else if (dst.byteLength < requiredDstSize) {
-      return {
-        ok: false,
-        error: 'dstBytes too small for output footprint',
-        bytesWritten: 0,
-        rowPitchBytes: 0,
-        dstBytes: null,
-      };
-    }
+    if (dstBytes !== undefined && dstBytes !== null && !dst) return failDetile2D('invalid dstBytes');
+    if (!dst) dst = new Uint8Array(requiredDstSize);
+    else if (dst.byteLength < requiredDstSize) return failDetile2D('dstBytes too small for output footprint');
 
     if (shape.isLinear) {
+      const srcRowStride = pitchInBlocks * bytesPerBlock;
       for (let by = 0; by < blocksY; by += 1) {
         const dstRowBase = dstByteOffset + by * dstRowPitchBytes;
-        const srcRowBase = srcByteOffset + by * pitchInBlocks * bytesPerBlock;
-        for (let bx = 0; bx < blocksX; bx += 1) {
-          const absSrcOff = srcRowBase + bx * bytesPerBlock;
-          const dstOff = dstRowBase + bx * bytesPerBlock;
-          if (absSrcOff + bytesPerBlock <= srcByteLimit) {
-            for (let b = 0; b < bytesPerBlock; b += 1) {
-              dst[dstOff + b] = src[absSrcOff + b];
-            }
-          } else {
-            for (let b = 0; b < bytesPerBlock; b += 1) {
-              dst[dstOff + b] = 0;
+        const srcRowBase = srcByteOffset + by * srcRowStride;
+        if (srcRowBase + tightRowBytes <= srcByteLimit) {
+          dst.set(src.subarray(srcRowBase, srcRowBase + tightRowBytes), dstRowBase);
+        } else {
+          for (let bx = 0; bx < blocksX; bx += 1) {
+            const absSrcOff = srcRowBase + bx * bytesPerBlock;
+            const dstOff = dstRowBase + bx * bytesPerBlock;
+            if (absSrcOff + bytesPerBlock <= srcByteLimit) {
+              for (let b = 0; b < bytesPerBlock; b += 1) dst[dstOff + b] = src[absSrcOff + b];
+            } else {
+              for (let b = 0; b < bytesPerBlock; b += 1) dst[dstOff + b] = 0;
             }
           }
         }
       }
     } else {
       const bppLog2 = bppToLog2(bytesPerBlock);
-      const eq = shape.isDisplay ? EQ_DISPLAY[bppLog2] : EQ_STANDARD[bppLog2];
-      const blkSizeLog2 = shape.blkSizeLog2;
+      const { xLut, yLut } = getDetile2DLut(mode, bppLog2, shape);
       const blockBytes = shape.blockBytes;
       const tileW = shape.tileW;
-      const tileH = shape.tileH;
       const wLog2 = shape.wLog2;
       const hLog2 = shape.hLog2;
       const tileWMask = tileW - 1;
-      const tileHMask = tileH - 1;
+      const tileHMask = shape.tileH - 1;
       const effPitch = pitchInBlocks > 0 ? pitchInBlocks : tileW;
       const tilesPerRow = Math.floor((effPitch + tileW - 1) / tileW);
       const isXor = shape.isXor;
+      const useU32 =
+        bytesPerBlock >= 4 &&
+        (src.byteOffset & 3) === 0 &&
+        (dst.byteOffset & 3) === 0 &&
+        (srcByteOffset & 3) === 0 &&
+        (dstByteOffset & 3) === 0 &&
+        (dstRowPitchBytes & 3) === 0 &&
+        (src.byteLength & 3) === 0 &&
+        (dst.byteLength & 3) === 0;
+      const sU32 = useU32 ? new Uint32Array(src.buffer, src.byteOffset, src.byteLength >>> 2) : null;
+      const dU32 = useU32 ? new Uint32Array(dst.buffer, dst.byteOffset, dst.byteLength >>> 2) : null;
 
       for (let by = 0; by < blocksY; by += 1) {
         const dstRowBase = dstByteOffset + by * dstRowPitchBytes;
         const sy = by + tailY;
         const tileY = sy >>> hLog2;
-        const localY = sy & tileHMask;
+        const yBase = yLut[sy & tileHMask];
         const tileRowBase = tileY * tilesPerRow;
-        for (let bx = 0; bx < blocksX; bx += 1) {
-          const sx = bx + tailX;
-          const tileX = sx >>> wLog2;
-          const localX = sx & tileWMask;
-          let intra = 0;
-          for (let i = 0; i < blkSizeLog2; i += 1) {
-            const term = eq[i];
-            if (term === 0) continue;
-            const coord = (term >>> 4) === 1 ? localX : localY;
-            if (((coord >>> (term & 0xf)) & 1) !== 0) {
-              intra |= 1 << i;
+        if (useU32) {
+          const dstRowW = dstRowBase >>> 2;
+          const wordsPerBlk = bytesPerBlock >>> 2;
+          for (let bx = 0; bx < blocksX; bx += 1) {
+            const sx = bx + tailX;
+            let intra = xLut[sx & tileWMask] | yBase;
+            if (isXor) intra = applyGfx10Xor64k(intra, pipeBankXor);
+            const absSrcOff = srcByteOffset + (tileRowBase + (sx >>> wLog2)) * blockBytes + intra;
+            const dW = dstRowW + bx * wordsPerBlk;
+            if (absSrcOff + bytesPerBlock <= srcByteLimit) {
+              const sW = absSrcOff >>> 2;
+              dU32[dW] = sU32[sW];
+              if (wordsPerBlk > 1) {
+                dU32[dW + 1] = sU32[sW + 1];
+                if (wordsPerBlk === 4) {
+                  dU32[dW + 2] = sU32[sW + 2];
+                  dU32[dW + 3] = sU32[sW + 3];
+                }
+              }
+            } else {
+              dU32[dW] = 0;
+              if (wordsPerBlk > 1) {
+                dU32[dW + 1] = 0;
+                if (wordsPerBlk === 4) {
+                  dU32[dW + 2] = 0;
+                  dU32[dW + 3] = 0;
+                }
+              }
             }
           }
-          if (isXor) {
-            intra = applyGfx10Xor64k(intra, pipeBankXor);
-          }
-          const absSrcOff = srcByteOffset + (tileRowBase + tileX) * blockBytes + intra;
-          const dstOff = dstRowBase + bx * bytesPerBlock;
-          if (absSrcOff + bytesPerBlock <= srcByteLimit) {
-            for (let b = 0; b < bytesPerBlock; b += 1) {
-              dst[dstOff + b] = src[absSrcOff + b];
-            }
-          } else {
-            for (let b = 0; b < bytesPerBlock; b += 1) {
-              dst[dstOff + b] = 0;
+        } else {
+          for (let bx = 0; bx < blocksX; bx += 1) {
+            const sx = bx + tailX;
+            let intra = xLut[sx & tileWMask] | yBase;
+            if (isXor) intra = applyGfx10Xor64k(intra, pipeBankXor);
+            const absSrcOff = srcByteOffset + (tileRowBase + (sx >>> wLog2)) * blockBytes + intra;
+            const dstOff = dstRowBase + bx * bytesPerBlock;
+            if (absSrcOff + bytesPerBlock <= srcByteLimit) {
+              if (bytesPerBlock === 1) {
+                dst[dstOff] = src[absSrcOff];
+              } else if (bytesPerBlock === 2) {
+                dst[dstOff] = src[absSrcOff];
+                dst[dstOff + 1] = src[absSrcOff + 1];
+              } else {
+                for (let b = 0; b < bytesPerBlock; b += 1) dst[dstOff + b] = src[absSrcOff + b];
+              }
+            } else {
+              for (let b = 0; b < bytesPerBlock; b += 1) dst[dstOff + b] = 0;
             }
           }
         }
@@ -1178,15 +1089,13 @@
       }
     } else {
       const bppLog2 = bppToLog2(bytesPerBlock);
-      const eq = shape.isDisplay ? EQ_DISPLAY[bppLog2] : EQ_STANDARD[bppLog2];
-      const blkSizeLog2 = shape.blkSizeLog2;
+      const { xLut, yLut } = getDetile2DLut(mode, bppLog2, shape);
       const blockBytes = shape.blockBytes;
       const tileW = shape.tileW;
-      const tileH = shape.tileH;
       const wLog2 = shape.wLog2;
       const hLog2 = shape.hLog2;
       const tileWMask = tileW - 1;
-      const tileHMask = tileH - 1;
+      const tileHMask = shape.tileH - 1;
       const effPitch = pitchInBlocks > 0 ? pitchInBlocks : tileW;
       const tilesPerRow = Math.floor((effPitch + tileW - 1) / tileW);
       const isXor = shape.isXor;
@@ -1194,30 +1103,15 @@
       for (let by = 0; by < blocksY; by += 1) {
         const linRow = linearByteOffset + by * linearRowPitchBytes;
         const sy = by + tailY;
-        const tileY = sy >>> hLog2;
-        const localY = sy & tileHMask;
-        const tileRowBase = tileY * tilesPerRow;
+        const yBase = yLut[sy & tileHMask];
+        const tileRowBase = (sy >>> hLog2) * tilesPerRow;
         for (let bx = 0; bx < blocksX; bx += 1) {
           const sx = bx + tailX;
-          const tileX = sx >>> wLog2;
-          const localX = sx & tileWMask;
-          let intra = 0;
-          for (let i = 0; i < blkSizeLog2; i += 1) {
-            const term = eq[i];
-            if (term === 0) continue;
-            const coord = (term >>> 4) === 1 ? localX : localY;
-            if (((coord >>> (term & 0xf)) & 1) !== 0) {
-              intra |= 1 << i;
-            }
-          }
-          if (isXor) {
-            intra = applyGfx10Xor64k(intra, pipeBankXor);
-          }
-          const dstOff = tiledByteOffset + (tileRowBase + tileX) * blockBytes + intra;
+          let intra = xLut[sx & tileWMask] | yBase;
+          if (isXor) intra = applyGfx10Xor64k(intra, pipeBankXor);
+          const dstOff = tiledByteOffset + (tileRowBase + (sx >>> wLog2)) * blockBytes + intra;
           const srcOff = linRow + bx * bytesPerBlock;
-          for (let b = 0; b < bytesPerBlock; b += 1) {
-            out[dstOff + b] = lin[srcOff + b];
-          }
+          for (let b = 0; b < bytesPerBlock; b += 1) out[dstOff + b] = lin[srcOff + b];
         }
       }
     }
@@ -1748,35 +1642,34 @@ fn computeGfx10TiledOffset2D(bx: u32, by: u32) -> u32 {
     return (by * params.pitchInBlocks + bx) * bpb;
   }
 
-  let isDisplay = (mode == 2u) || (mode == 6u) || (mode == 10u) || (mode == 14u) || (mode == 26u) || (mode == 30u);
-  let isXor = (mode == 25u) || (mode == 26u) || (mode == 29u) || (mode == 30u);
-
+  let modeInfo = params.pipeBankXor;
+  var isDisplay: bool = false;
+  var isXor: bool = false;
   var blkSizeLog2: u32 = 16u;
-  if (mode == 1u || mode == 2u) {
-    blkSizeLog2 = 8u;
-  } else if (mode == 5u || mode == 6u) {
-    blkSizeLog2 = 12u;
-  }
-
   var w256: u32 = 2u;
   var h256: u32 = 2u;
-  if (bpb == 1u) {
-    w256 = 4u;
-    h256 = 4u;
-  } else if (bpb == 2u) {
-    w256 = 4u;
-    h256 = 3u;
-  } else if (bpb == 4u) {
-    w256 = 3u;
-    h256 = 3u;
-  } else if (bpb == 8u) {
-    w256 = 3u;
-    h256 = 2u;
+  var wLog2: u32 = 0u;
+  var hLog2: u32 = 0u;
+  if ((modeInfo & 0x80000000u) != 0u) {
+    isDisplay = ((modeInfo >> 8u) & 1u) != 0u;
+    isXor = ((modeInfo >> 9u) & 1u) != 0u;
+    blkSizeLog2 = (modeInfo >> 10u) & 0x1Fu;
+    w256 = (modeInfo >> 15u) & 7u;
+    h256 = (modeInfo >> 18u) & 7u;
+    wLog2 = (modeInfo >> 21u) & 0xFu;
+    hLog2 = (modeInfo >> 25u) & 0xFu;
+  } else {
+    isDisplay = (mode == 2u) || (mode == 6u) || (mode == 10u) || (mode == 14u) || (mode == 26u) || (mode == 30u);
+    isXor = (mode == 25u) || (mode == 26u) || (mode == 29u) || (mode == 30u);
+    if (mode == 1u || mode == 2u) { blkSizeLog2 = 8u; } else if (mode == 5u || mode == 6u) { blkSizeLog2 = 12u; }
+    if (bpb == 1u) { w256 = 4u; h256 = 4u; }
+    else if (bpb == 2u) { w256 = 4u; h256 = 3u; }
+    else if (bpb == 4u) { w256 = 3u; h256 = 3u; }
+    else if (bpb == 8u) { w256 = 3u; h256 = 2u; }
+    let extraLog2 = (blkSizeLog2 - 8u) >> 1u;
+    wLog2 = w256 + extraLog2;
+    hLog2 = h256 + extraLog2;
   }
-
-  let extraLog2 = (blkSizeLog2 - 8u) >> 1u;
-  let wLog2 = w256 + extraLog2;
-  let hLog2 = h256 + extraLog2;
   let tileWMask = (1u << wLog2) - 1u;
   let tileHMask = (1u << hLog2) - 1u;
 
@@ -1931,9 +1824,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     constructor(deviceOrOptions) {
       let device = null;
       let labelPrefix = 'playgta6-gfx10-detile';
-      let maxStagingBytes = 64 * 1024 * 1024; // 64 MiB safety cap for internal staging buffer
+      let maxStagingBytes = 64 * 1024 * 1024;
       let maxBindGroupCacheEntries = DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES;
       let onRetireBuffer = null;
+      let useDynamicRingOpt = undefined;
+      let ringSlots = DETILE_UNIFORM_RING_SLOTS;
 
       if (deviceOrOptions && typeof deviceOrOptions === 'object') {
         if ('device' in deviceOrOptions) {
@@ -1941,20 +1836,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (typeof deviceOrOptions.labelPrefix === 'string' && deviceOrOptions.labelPrefix.length > 0) {
             labelPrefix = deviceOrOptions.labelPrefix;
           }
-          if (
-            Number.isInteger(deviceOrOptions.maxStagingBytes) &&
-            deviceOrOptions.maxStagingBytes > 0
-          ) {
+          if (Number.isInteger(deviceOrOptions.maxStagingBytes) && deviceOrOptions.maxStagingBytes > 0) {
             maxStagingBytes = deviceOrOptions.maxStagingBytes;
           }
-          if (
-            Number.isInteger(deviceOrOptions.maxBindGroupCacheEntries) &&
-            deviceOrOptions.maxBindGroupCacheEntries > 0
-          ) {
+          if (Number.isInteger(deviceOrOptions.maxBindGroupCacheEntries) && deviceOrOptions.maxBindGroupCacheEntries > 0) {
             maxBindGroupCacheEntries = deviceOrOptions.maxBindGroupCacheEntries;
           }
           if (typeof deviceOrOptions.onRetireBuffer === 'function') {
             onRetireBuffer = deviceOrOptions.onRetireBuffer;
+          }
+          if (typeof deviceOrOptions.useDynamicUniformRing === 'boolean') {
+            useDynamicRingOpt = deviceOrOptions.useDynamicUniformRing;
+          }
+          if (Number.isInteger(deviceOrOptions.uniformRingSlots) && deviceOrOptions.uniformRingSlots >= 1) {
+            ringSlots = deviceOrOptions.uniformRingSlots;
           }
         } else {
           device = deviceOrOptions;
@@ -1966,6 +1861,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._maxStagingBytes = maxStagingBytes;
       this._maxBindGroupCacheEntries = maxBindGroupCacheEntries;
       this._onRetireBuffer = onRetireBuffer;
+      this._useDynamicRingOpt = useDynamicRingOpt;
+      this._uniformRingSlots = ringSlots;
+      this._useDynamicUniformRing = this._resolveDynamicRingEnabled(device);
+      this._uniformRingStride = resolveDetileUniformStride(device);
+      this._uniformRingSlot = 0;
+      this._retiredUniformBuffers = [];
       this._destroyed = false;
 
       // Lazily created WebGPU pipeline & reusable uniform/staging resources.
@@ -1979,9 +1880,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._stagingBuffer = null;
       this._stagingBufferSize = 0;
 
-      // Bounded O(1)-touch/evict LRU bind-group cache (flat parallel arrays; zero allocations on hit).
+      // Bounded O(1)-touch/evict LRU bind-group cache keyed by (src, srcSize, dst, dstSize).
       this._bgCacheSrc = new Array(maxBindGroupCacheEntries).fill(null);
+      this._bgCacheSrcSize = new Float64Array(maxBindGroupCacheEntries).fill(-1);
       this._bgCacheDst = new Array(maxBindGroupCacheEntries).fill(null);
+      this._bgCacheDstSize = new Float64Array(maxBindGroupCacheEntries).fill(-1);
       this._bgCacheGroup = new Array(maxBindGroupCacheEntries).fill(null);
       this._bgCachePrev = new Int32Array(maxBindGroupCacheEntries).fill(-1);
       this._bgCacheNext = new Int32Array(maxBindGroupCacheEntries).fill(-1);
@@ -1991,28 +1894,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       // Pre-allocated scratch & descriptor objects (zero allocations per dispatch in steady state).
       this._checkedScratch = {
-        ok: false,
-        reason: null,
-        swizzleMode: 0,
-        bytesPerBlock: 0,
-        blocksX: 0,
-        blocksY: 0,
-        pitchInBlocks: 0,
-        pipeBankXor: 0,
-        srcByteOffset: 0,
-        dstByteOffset: 0,
-        dstRowPitchBytes: 0,
-        srcByteLimit: undefined,
-        tilesPerRow: 0,
-        tailX: 0,
-        tailY: 0,
-        workgroupsX: 0,
-        workgroupsY: 0,
-        tightRowBytes: 0,
-        srcFootprintBytes: 0,
-        dstFootprintBytes: 0,
+        ok: false, reason: null, swizzleMode: 0, bytesPerBlock: 0, blocksX: 0, blocksY: 0,
+        pitchInBlocks: 0, pipeBankXor: 0, srcByteOffset: 0, dstByteOffset: 0, dstRowPitchBytes: 0,
+        srcByteLimit: undefined, tilesPerRow: 0, tailX: 0, tailY: 0, workgroupsX: 0, workgroupsY: 0,
+        tightRowBytes: 0, srcFootprintBytes: 0, dstFootprintBytes: 0,
       };
       this._uniformScratch = new Uint32Array(DETILE_UNIFORM_U32_COUNT);
+      this._dynamicOffsetScratch = [0];
       this._computePassDesc = { label: `${this._labelPrefix}-pass` };
       this._bgEntry0 = { binding: 0, resource: { buffer: null } };
       this._bgEntry1 = { binding: 1, resource: { buffer: null } };
@@ -2022,43 +1910,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         layout: null,
         entries: [this._bgEntry0, this._bgEntry1, this._bgEntry2],
       };
-      this._copySrcDesc = {
-        buffer: null,
-        offset: 0,
-        bytesPerRow: 0,
-        rowsPerImage: 0,
-      };
+      this._copySrcDesc = { buffer: null, offset: 0, bytesPerRow: 0, rowsPerImage: 0 };
       this._copyOrigin = { x: 0, y: 0, z: 0 };
-      this._copyDstDesc = {
-        texture: null,
-        mipLevel: 0,
-        origin: this._copyOrigin,
-        aspect: 'all',
-      };
-      this._copyExtent = {
-        width: 0,
-        height: 0,
-        depthOrArrayLayers: 1,
-      };
+      this._copyDstDesc = { texture: null, mipLevel: 0, origin: this._copyOrigin, aspect: 'all' };
+      this._copyExtent = { width: 0, height: 0, depthOrArrayLayers: 1 };
       this._dispatchScratch = {
-        ok: false,
-        fallback: false,
-        reason: null,
-        workgroupsX: 0,
-        workgroupsY: 0,
-        dstRowPitchBytes: 0,
-        srcByteLimit: 0,
-        bytesDetiled: 0,
+        ok: false, fallback: false, reason: null, workgroupsX: 0, workgroupsY: 0,
+        dstRowPitchBytes: 0, srcByteLimit: 0, bytesDetiled: 0, dynamicOffset: 0,
       };
 
       // Sanitized telemetry counters.
       this._gpuDetileDispatches = 0;
       this._gpuDetileBytes = 0;
       this._gpuDetileFallbackCount = 0;
+      this._uniformRingOverflows = 0;
       this._bgCacheHits = 0;
       this._bgCacheMisses = 0;
       this._bgCacheEvictions = 0;
       this._deviceLostResets = 0;
+    }
+
+    _resolveDynamicRingEnabled(device) {
+      if (this._useDynamicRingOpt === true) return true;
+      if (this._useDynamicRingOpt === false) return false;
+      return Boolean(
+        device &&
+          device.limits &&
+          typeof device.limits.minUniformBufferOffsetAlignment === 'number' &&
+          device.limits.minUniformBufferOffsetAlignment >= 32
+      );
     }
 
     get isDestroyed() {
@@ -2274,30 +2154,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
 
       const device = this._device;
+      this._useDynamicUniformRing = this._resolveDynamicRingEnabled(device);
+      this._uniformRingStride = resolveDetileUniformStride(device);
+      const useDyn = this._useDynamicUniformRing;
       let uniformBuffer = null;
       try {
-        const shaderModule = device.createShaderModule({
-          label: `${this._labelPrefix}-wgsl`,
-          code: GFX10_DETILE_WGSL,
-        });
+        const shaderModule = device.createShaderModule({ label: `${this._labelPrefix}-wgsl`, code: GFX10_DETILE_WGSL });
         const bindGroupLayout = device.createBindGroupLayout({
           label: `${this._labelPrefix}-bgl`,
           entries: [
             {
               binding: 0,
               visibility: SHADER_STAGE.COMPUTE,
-              buffer: { type: 'uniform' },
+              buffer: useDyn
+                ? { type: 'uniform', hasDynamicOffset: true, minBindingSize: DETILE_UNIFORM_BYTE_SIZE }
+                : { type: 'uniform' },
             },
-            {
-              binding: 1,
-              visibility: SHADER_STAGE.COMPUTE,
-              buffer: { type: 'read-only-storage' },
-            },
-            {
-              binding: 2,
-              visibility: SHADER_STAGE.COMPUTE,
-              buffer: { type: 'storage' },
-            },
+            { binding: 1, visibility: SHADER_STAGE.COMPUTE, buffer: { type: 'read-only-storage' } },
+            { binding: 2, visibility: SHADER_STAGE.COMPUTE, buffer: { type: 'storage' } },
           ],
         });
         const pipelineLayout = device.createPipelineLayout({
@@ -2307,14 +2181,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const pipeline = device.createComputePipeline({
           label: `${this._labelPrefix}-pipeline`,
           layout: pipelineLayout,
-          compute: {
-            module: shaderModule,
-            entryPoint: 'main',
-          },
+          compute: { module: shaderModule, entryPoint: 'main' },
         });
         uniformBuffer = device.createBuffer({
-          label: `${this._labelPrefix}-uniform`,
-          size: DETILE_UNIFORM_BYTE_SIZE,
+          label: useDyn ? `${this._labelPrefix}-uniform-ring` : `${this._labelPrefix}-uniform`,
+          size: useDyn ? this._uniformRingStride * this._uniformRingSlots : DETILE_UNIFORM_BYTE_SIZE,
           usage: BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST,
         });
 
@@ -2327,20 +2198,70 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         this._pipelineLayout = pipelineLayout;
         this._pipeline = pipeline;
         this._uniformBuffer = uniformBuffer;
-        this._bgEntry0.resource.buffer = uniformBuffer;
+        this._uniformRingSlot = 0;
+        this._bgEntry0.resource = useDyn
+          ? { buffer: uniformBuffer, offset: 0, size: DETILE_UNIFORM_BYTE_SIZE }
+          : { buffer: uniformBuffer };
         this._bgDesc.layout = bindGroupLayout;
         this._pipelineCompiled = true;
         return true;
       } catch (_) {
         if (uniformBuffer && typeof uniformBuffer.destroy === 'function') {
-          try {
-            uniformBuffer.destroy();
-          } catch (__) {
-            // ignore cleanup error
-          }
+          try { uniformBuffer.destroy(); } catch (__) { /* ignore cleanup error */ }
         }
         return false;
       }
+    }
+
+    _destroyRetiredUniformBuffers() {
+      const retired = this._retiredUniformBuffers;
+      for (let i = 0; i < retired.length; i += 1) {
+        const b = retired[i];
+        if (b && typeof b.destroy === 'function') {
+          try { b.destroy(); } catch (_) { /* ignore */ }
+        }
+      }
+      retired.length = 0;
+    }
+
+    _allocateUniformSlot() {
+      if (!this._useDynamicUniformRing) return 0;
+      if (this._uniformRingSlot < this._uniformRingSlots) {
+        const offset = this._uniformRingSlot * this._uniformRingStride;
+        this._uniformRingSlot += 1;
+        return offset;
+      }
+      this._uniformRingOverflows += 1;
+      let nextBuf = null;
+      try {
+        nextBuf = this._device.createBuffer({
+          label: `${this._labelPrefix}-uniform-ring`,
+          size: this._uniformRingStride * this._uniformRingSlots,
+          usage: BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST,
+        });
+      } catch (_) {
+        return -1;
+      }
+      if (!nextBuf) return -1;
+      if (this._uniformBuffer) {
+        if (this._retiredUniformBuffers.length >= MAX_RETIRED_UNIFORM_BUFFERS) {
+          const oldest = this._retiredUniformBuffers.shift();
+          if (oldest && typeof oldest.destroy === 'function') {
+            try { oldest.destroy(); } catch (_) { /* ignore */ }
+          }
+        }
+        this._retiredUniformBuffers.push(this._uniformBuffer);
+      }
+      this._uniformBuffer = nextBuf;
+      this._bgEntry0.resource.buffer = nextBuf;
+      this._clearBindGroupCache();
+      this._uniformRingSlot = 1;
+      return 0;
+    }
+
+    flushUniformRing() {
+      this._uniformRingSlot = 0;
+      this._destroyRetiredUniformBuffers();
     }
 
     _bgCachePromoteToHead(idx) {
@@ -2372,14 +2293,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._bgCachePrev[idx] = -1;
       this._bgCacheNext[idx] = -1;
       this._bgCacheSrc[idx] = null;
+      this._bgCacheSrcSize[idx] = -1;
       this._bgCacheDst[idx] = null;
+      this._bgCacheDstSize[idx] = -1;
       this._bgCacheGroup[idx] = null;
       this._bgCacheCount -= 1;
     }
 
     _clearBindGroupCache() {
       this._bgCacheSrc.fill(null);
+      this._bgCacheSrcSize.fill(-1);
       this._bgCacheDst.fill(null);
+      this._bgCacheDstSize.fill(-1);
       this._bgCacheGroup.fill(null);
       this._bgCachePrev.fill(-1);
       this._bgCacheNext.fill(-1);
@@ -2415,11 +2340,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     _getOrCreateBindGroup(srcBuffer, dstBuffer) {
       const srcArr = this._bgCacheSrc;
       const dstArr = this._bgCacheDst;
+      const srcSizeArr = this._bgCacheSrcSize;
+      const dstSizeArr = this._bgCacheDstSize;
       const grpArr = this._bgCacheGroup;
       const nextArr = this._bgCacheNext;
+      const srcSize = typeof srcBuffer.size === 'number' ? srcBuffer.size : -1;
+      const dstSize = typeof dstBuffer.size === 'number' ? dstBuffer.size : -1;
 
-      // Walk MRU->LRU chain (O(1) hit for recently used pairs, zero allocations).
-      // Opportunistically prune any dead entries whose buffers or bindGroup were destroyed.
       let idx = this._bgCacheHead;
       while (idx !== -1) {
         const next = nextArr[idx];
@@ -2436,7 +2363,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           idx = next;
           continue;
         }
-        if (slotSrc === srcBuffer && slotDst === dstBuffer) {
+        if (slotSrc === srcBuffer && slotDst === dstBuffer && srcSizeArr[idx] === srcSize && dstSizeArr[idx] === dstSize) {
           this._bgCachePromoteToHead(idx);
           this._bgCacheHits += 1;
           return cached;
@@ -2456,19 +2383,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         this._bgEntry1.resource.buffer = null;
         this._bgEntry2.resource.buffer = null;
       }
-      if (!bindGroup) {
-        return null;
-      }
+      if (!bindGroup) return null;
 
-      // Select slot: reuse free slot if below capacity, else evict LRU tail in O(1).
       const cap = this._maxBindGroupCacheEntries;
       let slot = -1;
       if (this._bgCacheCount < cap) {
         for (let i = 0; i < cap; i += 1) {
-          if (grpArr[i] === null) {
-            slot = i;
-            break;
-          }
+          if (grpArr[i] === null) { slot = i; break; }
         }
       } else {
         slot = this._bgCacheTail;
@@ -2480,15 +2401,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       if (slot !== -1 && bindGroup) {
         srcArr[slot] = srcBuffer;
+        srcSizeArr[slot] = srcSize;
         dstArr[slot] = dstBuffer;
+        dstSizeArr[slot] = dstSize;
         grpArr[slot] = bindGroup;
         this._bgCachePrev[slot] = -1;
         this._bgCacheNext[slot] = this._bgCacheHead;
-        if (this._bgCacheHead !== -1) {
-          this._bgCachePrev[this._bgCacheHead] = slot;
-        } else {
-          this._bgCacheTail = slot;
-        }
+        if (this._bgCacheHead !== -1) this._bgCachePrev[this._bgCacheHead] = slot;
+        else this._bgCacheTail = slot;
         this._bgCacheHead = slot;
         this._bgCacheCount += 1;
       }
@@ -2670,30 +2590,25 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return this._recordFallbackInto(out, 'failed to compile WebGPU detile compute pipeline');
       }
 
+      const dynamicOffset = this._allocateUniformSlot();
+      if (dynamicOffset < 0) {
+        return this._recordFallbackInto(out, 'failed to allocate detile uniform ring slot');
+      }
       const bindGroup = this._getOrCreateBindGroup(srcBuffer, dstBuffer);
       if (!bindGroup) {
         return this._recordFallbackInto(out, 'failed to create detile bind group');
       }
 
-      const u = this._uniformScratch;
-      u[0] = checked.blocksX >>> 0;
-      u[1] = checked.blocksY >>> 0;
-      u[2] = checked.bytesPerBlock >>> 0;
-      u[3] = checked.pitchInBlocks >>> 0;
-      u[4] = checked.swizzleMode >>> 0;
-      u[5] = checked.pipeBankXor >>> 0;
-      u[6] = checked.srcByteOffset >>> 0;
-      u[7] = checked.dstByteOffset >>> 0;
-      u[8] = checked.dstRowPitchBytes >>> 0;
-      u[9] = srcByteLimit >>> 0;
-      u[10] = checked.tilesPerRow >>> 0;
-      u[11] = ((checked.tailX & 0xffff) | ((checked.tailY & 0xffff) << 16)) >>> 0;
-
-      this._device.queue.writeBuffer(this._uniformBuffer, 0, u);
+      this._writeDetileUniforms(checked, srcByteLimit, dynamicOffset);
 
       const pass = encoder.beginComputePass(this._computePassDesc);
       pass.setPipeline(this._pipeline);
-      pass.setBindGroup(0, bindGroup);
+      if (this._useDynamicUniformRing) {
+        this._dynamicOffsetScratch[0] = dynamicOffset;
+        pass.setBindGroup(0, bindGroup, this._dynamicOffsetScratch);
+      } else {
+        pass.setBindGroup(0, bindGroup);
+      }
       pass.dispatchWorkgroups(checked.workgroupsX, checked.workgroupsY, 1);
       pass.end();
 
@@ -2710,18 +2625,35 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         out.dstRowPitchBytes = checked.dstRowPitchBytes;
         out.srcByteLimit = srcByteLimit;
         out.bytesDetiled = bytesDetiled;
+        out.dynamicOffset = dynamicOffset;
         return out;
       }
 
       return {
-        ok: true,
-        fallback: false,
-        workgroupsX: checked.workgroupsX,
-        workgroupsY: checked.workgroupsY,
-        dstRowPitchBytes: checked.dstRowPitchBytes,
-        srcByteLimit,
-        bytesDetiled,
+        ok: true, fallback: false, workgroupsX: checked.workgroupsX, workgroupsY: checked.workgroupsY,
+        dstRowPitchBytes: checked.dstRowPitchBytes, srcByteLimit, bytesDetiled, dynamicOffset,
       };
+    }
+
+    _writeDetileUniforms(checked, srcByteLimit, dynamicOffset) {
+      const shape = getTileShapeFast(checked.swizzleMode, checked.bytesPerBlock);
+      const bppLog2 = bppToLog2(checked.bytesPerBlock);
+      const u = this._uniformScratch;
+      u[0] = checked.blocksX >>> 0;
+      u[1] = checked.blocksY >>> 0;
+      u[2] = checked.bytesPerBlock >>> 0;
+      u[3] = checked.pitchInBlocks >>> 0;
+      u[4] = checked.swizzleMode >>> 0;
+      u[5] = shape.isLinear
+        ? checked.pipeBankXor >>> 0
+        : packDetileModeInfo(shape, bppLog2, checked.pipeBankXor);
+      u[6] = checked.srcByteOffset >>> 0;
+      u[7] = checked.dstByteOffset >>> 0;
+      u[8] = checked.dstRowPitchBytes >>> 0;
+      u[9] = srcByteLimit >>> 0;
+      u[10] = checked.tilesPerRow >>> 0;
+      u[11] = ((checked.tailX & 0xffff) | ((checked.tailY & 0xffff) << 16)) >>> 0;
+      this._device.queue.writeBuffer(this._uniformBuffer, dynamicOffset, u);
     }
 
     _detileBufferToBufferChecked(encoder, srcBuffer, dstBuffer, checked) {
@@ -2932,15 +2864,158 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       };
     }
 
-    /**
-     * Sanitized telemetry snapshot (defensive plain object).
-     */
+    detileBatchToTexture(encoder, items, outResults = null) {
+      const results = Array.isArray(outResults) ? outResults : [];
+      results.length = 0;
+      if (!Array.isArray(items) || items.length === 0) {
+        return { ok: true, count: 0, dispatches: 0, computePasses: 0, results };
+      }
+      if (
+        !this._useDynamicUniformRing ||
+        items.length === 1 ||
+        !encoder ||
+        typeof encoder.beginComputePass !== 'function' ||
+        !this._ensurePipeline()
+      ) {
+        let dispatches = 0;
+        for (let i = 0; i < items.length; i += 1) {
+          const r = this.detileToTexture(encoder, items[i]);
+          results.push(r);
+          if (r.ok) dispatches += 1;
+        }
+        return { ok: dispatches === items.length, count: items.length, dispatches, computePasses: dispatches, results };
+      }
+
+      // Pack all batch items into non-overlapping 256B-aligned staging regions for 1 compute pass.
+      const plan = [];
+      let totalInternalBytes = 0;
+      for (let i = 0; i < items.length; i += 1) {
+        const params = items[i];
+        const c = { ...this._checkedScratch };
+        if (!this._validateDescInto(c, params, true, true) || !params.srcBuffer) {
+          plan.push({ ok: false, reason: !params || !params.srcBuffer ? 'missing srcBuffer' : c.reason });
+          continue;
+        }
+        const dstTexture = params.dstTexture || null;
+        if (dstTexture && typeof encoder.copyBufferToTexture !== 'function') {
+          plan.push({ ok: false, reason: 'encoder lacks copyBufferToTexture' });
+          continue;
+        }
+        let copyW = 0, copyH = 0, ox = 0, oy = 0, oz = 0, mip = 0, aspect = 'all';
+        if (dstTexture) {
+          const bw = Number.isInteger(params.blockWidth) && params.blockWidth > 0 ? params.blockWidth : 1;
+          const bh = Number.isInteger(params.blockHeight) && params.blockHeight > 0 ? params.blockHeight : 1;
+          const maxW = c.blocksX * bw, maxH = c.blocksY * bh;
+          const rw = Number.isInteger(params.copyWidth) && params.copyWidth > 0 ? params.copyWidth : maxW;
+          const rh = Number.isInteger(params.copyHeight) && params.copyHeight > 0 ? params.copyHeight : maxH;
+          copyW = bw > 1 ? Math.ceil(rw / bw) * bw : rw;
+          copyH = bh > 1 ? Math.ceil(rh / bh) * bh : rh;
+          const o = params.origin;
+          ox = o && Number.isInteger(o.x) ? o.x : 0;
+          oy = o && Number.isInteger(o.y) ? o.y : 0;
+          oz = o && Number.isInteger(o.z) ? o.z : Number.isInteger(params.arrayLayer) && params.arrayLayer >= 0 ? params.arrayLayer : 0;
+          if (copyW > maxW || copyH > maxH || ox < 0 || oy < 0 || oz < 0 || (bw > 1 && ox % bw !== 0) || (bh > 1 && oy % bh !== 0)) {
+            plan.push({ ok: false, reason: 'invalid batch texture copy geometry' });
+            continue;
+          }
+          mip = Number.isInteger(params.mipLevel) && params.mipLevel >= 0 ? params.mipLevel : 0;
+          aspect = typeof params.aspect === 'string' ? params.aspect : 'all';
+        }
+        const customStaging = params.stagingBuffer || null;
+        if (!customStaging) {
+          c.dstByteOffset = totalInternalBytes;
+          totalInternalBytes += alignUp(c.dstFootprintBytes, WEBGPU_BYTES_PER_ROW_ALIGNMENT);
+        }
+        plan.push({ ok: true, params, checked: c, customStaging, dstTexture, copyW, copyH, ox, oy, oz, mip, aspect });
+      }
+
+      const internalStaging = totalInternalBytes > 0 ? this._ensureStagingBuffer(totalInternalBytes) : null;
+      if (totalInternalBytes > 0 && !internalStaging) {
+        let dispatches = 0;
+        for (let i = 0; i < items.length; i += 1) {
+          const r = this.detileToTexture(encoder, items[i]);
+          results.push(r);
+          if (r.ok) dispatches += 1;
+        }
+        return { ok: dispatches === items.length, count: items.length, dispatches, computePasses: dispatches, results };
+      }
+
+      let pass = null;
+      let dispatches = 0;
+      const copies = [];
+      for (let i = 0; i < plan.length; i += 1) {
+        const entry = plan[i];
+        if (!entry.ok) {
+          results.push(this._recordFallback(entry.reason));
+          continue;
+        }
+        const srcBuf = entry.params.srcBuffer;
+        const dstBuf = entry.customStaging || internalStaging;
+        const c = entry.checked;
+        const srcBufSize = typeof srcBuf.size === 'number' && Number.isInteger(srcBuf.size) && srcBuf.size >= 0
+          ? srcBuf.size : c.srcByteOffset + c.srcFootprintBytes;
+        const srcLimit = c.srcByteLimit !== undefined ? Math.min(c.srcByteLimit, srcBufSize) : srcBufSize;
+        const dynOff = this._allocateUniformSlot();
+        const bg = dynOff >= 0 ? this._getOrCreateBindGroup(srcBuf, dstBuf) : null;
+        if (dynOff < 0 || !bg) {
+          results.push(this._recordFallback('failed to prepare batch detile dispatch'));
+          continue;
+        }
+        this._writeDetileUniforms(c, srcLimit, dynOff);
+        if (!pass) {
+          pass = encoder.beginComputePass(this._computePassDesc);
+          pass.setPipeline(this._pipeline);
+        }
+        this._dynamicOffsetScratch[0] = dynOff;
+        pass.setBindGroup(0, bg, this._dynamicOffsetScratch);
+        pass.dispatchWorkgroups(c.workgroupsX, c.workgroupsY, 1);
+        const bytesDetiled = c.tightRowBytes * c.blocksY;
+        this._gpuDetileDispatches += 1;
+        this._gpuDetileBytes += bytesDetiled;
+        dispatches += 1;
+        if (entry.dstTexture) copies.push({ entry, dstBuf });
+        results.push({
+          ok: true, fallback: false, stagingBuffer: dstBuf, bytesPerRow: c.dstRowPitchBytes,
+          rowsPerImage: c.blocksY, copiedToTexture: Boolean(entry.dstTexture),
+          workgroupsX: c.workgroupsX, workgroupsY: c.workgroupsY, bytesDetiled, dynamicOffset: dynOff,
+        });
+      }
+      if (pass) pass.end();
+      for (let i = 0; i < copies.length; i += 1) {
+        const { entry, dstBuf } = copies[i];
+        this._copySrcDesc.buffer = dstBuf;
+        this._copySrcDesc.offset = entry.checked.dstByteOffset;
+        this._copySrcDesc.bytesPerRow = entry.checked.dstRowPitchBytes;
+        this._copySrcDesc.rowsPerImage = entry.checked.blocksY;
+        this._copyOrigin.x = entry.ox;
+        this._copyOrigin.y = entry.oy;
+        this._copyOrigin.z = entry.oz;
+        this._copyDstDesc.texture = entry.dstTexture;
+        this._copyDstDesc.mipLevel = entry.mip;
+        this._copyDstDesc.aspect = entry.aspect;
+        this._copyExtent.width = entry.copyW;
+        this._copyExtent.height = entry.copyH;
+        this._copyExtent.depthOrArrayLayers = 1;
+        try {
+          encoder.copyBufferToTexture(this._copySrcDesc, this._copyDstDesc, this._copyExtent);
+        } finally {
+          this._copySrcDesc.buffer = null;
+          this._copyDstDesc.texture = null;
+        }
+      }
+      return { ok: dispatches === items.length, count: items.length, dispatches, computePasses: pass ? 1 : 0, results };
+    }
+
     getStats() {
       return {
         gpuDetileDispatches: this._gpuDetileDispatches,
         gpuDetileBytes: this._gpuDetileBytes,
         gpuDetileFallbackCount: this._gpuDetileFallbackCount,
         pipelineCompiled: this._pipelineCompiled,
+        useDynamicUniformRing: this._useDynamicUniformRing,
+        uniformRingSlot: this._uniformRingSlot,
+        uniformRingSlots: this._uniformRingSlots,
+        uniformRingOverflows: this._uniformRingOverflows,
         stagingBufferBytes: this._stagingBufferSize,
         maxStagingBytes: this._maxStagingBytes,
         bindGroupCacheSize: this._bgCacheCount,
@@ -2953,13 +3028,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       };
     }
 
-    /**
-     * Reset telemetry counters to zero without releasing compiled pipeline or staging buffers.
-     */
     resetStats() {
       this._gpuDetileDispatches = 0;
       this._gpuDetileBytes = 0;
       this._gpuDetileFallbackCount = 0;
+      this._uniformRingOverflows = 0;
       this._bgCacheHits = 0;
       this._bgCacheMisses = 0;
       this._bgCacheEvictions = 0;
@@ -2967,30 +3040,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     _releaseGpuResources() {
       if (this._uniformBuffer && typeof this._uniformBuffer.destroy === 'function') {
-        try {
-          this._uniformBuffer.destroy();
-        } catch (_) {
-          // ignore cleanup error
-        }
+        try { this._uniformBuffer.destroy(); } catch (_) { /* ignore */ }
       }
+      this._destroyRetiredUniformBuffers();
       if (this._stagingBuffer && typeof this._stagingBuffer.destroy === 'function') {
-        try {
-          this._stagingBuffer.destroy();
-        } catch (_) {
-          // ignore cleanup error
-        }
+        try { this._stagingBuffer.destroy(); } catch (_) { /* ignore */ }
       }
-
       this._shaderModule = null;
       this._bindGroupLayout = null;
       this._pipelineLayout = null;
       this._pipeline = null;
       this._uniformBuffer = null;
+      this._uniformRingSlot = 0;
       this._stagingBuffer = null;
       this._stagingBufferSize = 0;
       this._pipelineCompiled = false;
       this._clearBindGroupCache();
-      this._bgEntry0.resource.buffer = null;
+      this._bgEntry0.resource = { buffer: null };
       this._bgEntry1.resource.buffer = null;
       this._bgEntry2.resource.buffer = null;
       this._bgDesc.layout = null;
@@ -2998,43 +3064,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._copyDstDesc.texture = null;
     }
 
-    /**
-     * Handle WebGPU `device.lost` recovery: immediately release all pre-loss compute pipelines,
-     * uniform/staging GPU buffers, and cached bind groups while keeping the detiler alive.
-     * Optionally rebinds a replacement `GPUDevice` immediately.
-     *
-     * @param {GPUDevice | null} [newDevice]
-     */
     onDeviceLost(newDevice) {
       this._releaseGpuResources();
       this._deviceLostResets += 1;
       this._device = arguments.length > 0 ? newDevice || null : null;
+      this._useDynamicUniformRing = this._resolveDynamicRingEnabled(this._device);
+      this._uniformRingStride = resolveDetileUniformStride(this._device);
       this._destroyed = false;
     }
 
-    /**
-     * Tear down device-scoped GPU resources & bind-group cache for device-lost recovery,
-     * optionally rebinding a replacement `GPUDevice` and keeping the detiler active.
-     *
-     * @param {GPUDevice | null} [newDevice]
-     */
     reset(newDevice) {
       this._releaseGpuResources();
       this.resetStats();
       if (arguments.length > 0) {
         this._device = newDevice || null;
+        this._useDynamicUniformRing = this._resolveDynamicRingEnabled(this._device);
+        this._uniformRingStride = resolveDetileUniformStride(this._device);
         this._destroyed = false;
       }
     }
 
-    /**
-     * Idempotent GPU resource cleanup. Destroys owned uniform & staging buffers without touching
-     * caller-owned buffers.
-     */
     destroy() {
-      if (this._destroyed) {
-        return;
-      }
+      if (this._destroyed) return;
       this._destroyed = true;
       this._releaseGpuResources();
       this._device = null;
@@ -3047,6 +3098,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     DETILE_WORKGROUP_SIZE_Y,
     DETILE_UNIFORM_U32_COUNT,
     DETILE_UNIFORM_BYTE_SIZE,
+    DETILE_UNIFORM_RING_STRIDE,
+    DETILE_UNIFORM_RING_SLOTS,
+    DETILE_UNIFORM_RING_BYTES,
     DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES,
     GFX10_SWIZZLE_MODE,
     BUFFER_USAGE,

@@ -199,6 +199,11 @@
     }
     if (typeof importScripts === 'function') {
       try {
+        importScripts('./gpu_row_repacker.js');
+      } catch (_) {
+        // Optional gpu_row_repacker.js unavailable in this worker environment.
+      }
+      try {
         importScripts('./gpu_detiler.js');
         if (
           typeof globalThis !== 'undefined' &&

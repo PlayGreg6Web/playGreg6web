@@ -121,6 +121,103 @@
     return n > MAX_TRIM_CROSSFADE_FRAMES ? MAX_TRIM_CROSSFADE_FRAMES : n;
   }
 
+  /**
+   * Zero-allocation planar fade helper unifying graceful stop fade-out (mode 0),
+   * recovery fade-in from silence (mode 1), and crossfade fade-in from an
+   * interrupted fade-out offset (mode 2) with exact half-cosine recurrence resync.
+   */
+  function applyPlanarFadeCurve(
+    output,
+    outChannels,
+    trackedChannels,
+    srcSamples,
+    dstStart,
+    startPos,
+    total,
+    count,
+    useCosine,
+    mode
+  ) {
+    if (count <= 0 || total <= 0) {
+      return;
+    }
+    let cosVal = 1.0;
+    let cosDelta = 0.0;
+    let k = 0.0;
+    let fadeStep = 0.0;
+    if (useCosine) {
+      fadeStep = Math.PI / total;
+      const sinHalf = Math.sin(0.5 * fadeStep);
+      const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
+      k = 2.0 * twoSinHalfSq;
+      if (mode === 0) {
+        if (startPos === 0) {
+          cosVal = 1.0 - twoSinHalfSq;
+          cosDelta = -twoSinHalfSq - k * cosVal;
+        } else {
+          cosVal = Math.cos((startPos + 1) * fadeStep);
+          cosDelta = Math.cos((startPos + 2) * fadeStep) - cosVal;
+        }
+      } else if (startPos === 0) {
+        cosVal = 1.0;
+        cosDelta = -twoSinHalfSq;
+      } else {
+        cosVal = Math.cos(startPos * fadeStep);
+        cosDelta = Math.cos((startPos + 1) * fadeStep) - cosVal;
+      }
+    }
+
+    for (let i = 0; i < count; i++) {
+      const stepIdx = startPos + i;
+      const dst = dstStart + i;
+      if (mode === 0) {
+        const scale = useCosine
+          ? stepIdx === total - 1
+            ? 0.0
+            : 0.5 * (1.0 + cosVal)
+          : (total - 1 - stepIdx) / total;
+        if (scale === 0.0) {
+          for (let c = 0; c < outChannels; c++) output[c][dst] = 0.0;
+        } else {
+          for (let c = 0; c < trackedChannels; c++) output[c][dst] = srcSamples[c] * scale;
+          for (let c = trackedChannels; c < outChannels; c++) output[c][dst] = 0.0;
+        }
+      } else {
+        const alpha = useCosine
+          ? stepIdx === 0
+            ? 0.0
+            : 0.5 * (1.0 - cosVal)
+          : stepIdx / total;
+        if (mode === 2) {
+          if (alpha === 0.0) {
+            for (let c = 0; c < trackedChannels; c++) output[c][dst] = srcSamples[c];
+            for (let c = trackedChannels; c < outChannels; c++) output[c][dst] = 0.0;
+          } else {
+            const invAlpha = 1.0 - alpha;
+            for (let c = 0; c < trackedChannels; c++) {
+              output[c][dst] = srcSamples[c] * invAlpha + output[c][dst] * alpha;
+            }
+            for (let c = trackedChannels; c < outChannels; c++) output[c][dst] *= alpha;
+          }
+        } else if (alpha === 0.0) {
+          for (let c = 0; c < outChannels; c++) output[c][dst] = 0.0;
+        } else {
+          for (let c = 0; c < outChannels; c++) output[c][dst] *= alpha;
+        }
+      }
+      if (useCosine && i + 1 < count) {
+        if (((i + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          const nextStep = mode === 0 ? startPos + i + 2 : stepIdx + 1;
+          cosVal = Math.cos(nextStep * fadeStep);
+          cosDelta = Math.cos((nextStep + 1) * fadeStep) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
+        }
+      }
+    }
+  }
+
   function softLimitPositive(absVal, knee, headroom) {
     if (headroom <= 0.0) {
       return 1.0;
@@ -1736,53 +1833,18 @@
           const startPos = this._declickPos;
           const remainingFade = total - startPos;
           const fadeCount = quantumFrames < remainingFade ? quantumFrames : remainingFade;
-          const useCosine = this._fadeCurve === 'cosine';
-          let cosVal = 1.0;
-          let cosDelta = 0.0;
-          let k = 0.0;
-          let fadeStep = 0.0;
-          if (useCosine && total > 0) {
-            fadeStep = Math.PI / total;
-            const sinHalf = Math.sin(0.5 * fadeStep);
-            const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
-            k = 2.0 * twoSinHalfSq;
-            if (startPos === 0) {
-              cosVal = 1.0 - twoSinHalfSq;
-              cosDelta = -twoSinHalfSq - k * cosVal;
-            } else {
-              cosVal = Math.cos((startPos + 1) * fadeStep);
-              cosDelta = Math.cos((startPos + 2) * fadeStep) - cosVal;
-            }
-          }
-          for (let i = 0; i < fadeCount; i++) {
-            const stepIdx = startPos + i;
-            const scale = useCosine
-              ? stepIdx === total - 1
-                ? 0.0
-                : 0.5 * (1.0 + cosVal)
-              : (total - 1 - stepIdx) / total;
-            if (scale === 0.0) {
-              for (let c = 0; c < outChannels; c++) {
-                output[c][i] = 0.0;
-              }
-            } else {
-              for (let c = 0; c < trackedChannels; c++) {
-                output[c][i] = lastSamples[c] * scale;
-              }
-              for (let c = trackedChannels; c < outChannels; c++) {
-                output[c][i] = 0.0;
-              }
-            }
-            if (useCosine && i + 1 < fadeCount) {
-              if (((i + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
-                cosVal = Math.cos((startPos + i + 2) * fadeStep);
-                cosDelta = Math.cos((startPos + i + 3) * fadeStep) - cosVal;
-              } else {
-                cosVal += cosDelta;
-                cosDelta -= k * cosVal;
-              }
-            }
-          }
+          applyPlanarFadeCurve(
+            output,
+            outChannels,
+            trackedChannels,
+            lastSamples,
+            0,
+            startPos,
+            total,
+            fadeCount,
+            this._fadeCurve === 'cosine',
+            0
+          );
           this._declickPos = startPos + fadeCount;
           if (fadeCount < quantumFrames) {
             for (let c = 0; c < outChannels; c++) {
@@ -2404,63 +2466,31 @@
               const outL = output[0];
               const outR = output[1];
               let src = readSlot * 2;
-              for (let f = 0; f < firstFrames; f++) {
-                let sL = samples[src];
-                let sR = samples[src + 1];
-                if (sL - sL !== 0) {
-                  sL = 0.0;
-                  sanitized++;
-                } else {
-                  if (softLimit) {
-                    if (sL > softKnee) {
-                      sL = softLimitPositive(sL, softKnee, softHeadroom);
-                      softClipped++;
-                    } else if (sL < negSoftKnee) {
-                      sL = -softLimitPositive(-sL, softKnee, softHeadroom);
-                      softClipped++;
-                    }
-                  }
-                  if (clampLimit > 0.0) {
-                    if (sL > clampLimit) {
-                      sL = clampLimit;
-                      clamped++;
-                    } else if (sL < negClampLimit) {
-                      sL = negClampLimit;
-                      clamped++;
-                    }
+              if (!softLimit && clampLimit === 0.0) {
+                for (let f = 0; f < firstFrames; f++) {
+                  let sL = samples[src];
+                  let sR = samples[src + 1];
+                  if (sL - sL !== 0) { sL = 0.0; sanitized++; }
+                  if (sR - sR !== 0) { sR = 0.0; sanitized++; }
+                  outL[f] = sL;
+                  outR[f] = sR;
+                  src += 2;
+                }
+                if (secondFrames > 0) {
+                  src = 0;
+                  for (let f = 0; f < secondFrames; f++) {
+                    const dst = firstFrames + f;
+                    let sL = samples[src];
+                    let sR = samples[src + 1];
+                    if (sL - sL !== 0) { sL = 0.0; sanitized++; }
+                    if (sR - sR !== 0) { sR = 0.0; sanitized++; }
+                    outL[dst] = sL;
+                    outR[dst] = sR;
+                    src += 2;
                   }
                 }
-                if (sR - sR !== 0) {
-                  sR = 0.0;
-                  sanitized++;
-                } else {
-                  if (softLimit) {
-                    if (sR > softKnee) {
-                      sR = softLimitPositive(sR, softKnee, softHeadroom);
-                      softClipped++;
-                    } else if (sR < negSoftKnee) {
-                      sR = -softLimitPositive(-sR, softKnee, softHeadroom);
-                      softClipped++;
-                    }
-                  }
-                  if (clampLimit > 0.0) {
-                    if (sR > clampLimit) {
-                      sR = clampLimit;
-                      clamped++;
-                    } else if (sR < negClampLimit) {
-                      sR = negClampLimit;
-                      clamped++;
-                    }
-                  }
-                }
-                outL[f] = sL;
-                outR[f] = sR;
-                src += 2;
-              }
-              if (secondFrames > 0) {
-                src = 0;
-                for (let f = 0; f < secondFrames; f++) {
-                  const dst = firstFrames + f;
+              } else {
+                for (let f = 0; f < firstFrames; f++) {
                   let sL = samples[src];
                   let sR = samples[src + 1];
                   if (sL - sL !== 0) {
@@ -2468,22 +2498,12 @@
                     sanitized++;
                   } else {
                     if (softLimit) {
-                      if (sL > softKnee) {
-                        sL = softLimitPositive(sL, softKnee, softHeadroom);
-                        softClipped++;
-                      } else if (sL < negSoftKnee) {
-                        sL = -softLimitPositive(-sL, softKnee, softHeadroom);
-                        softClipped++;
-                      }
+                      if (sL > softKnee) { sL = softLimitPositive(sL, softKnee, softHeadroom); softClipped++; }
+                      else if (sL < negSoftKnee) { sL = -softLimitPositive(-sL, softKnee, softHeadroom); softClipped++; }
                     }
                     if (clampLimit > 0.0) {
-                      if (sL > clampLimit) {
-                        sL = clampLimit;
-                        clamped++;
-                      } else if (sL < negClampLimit) {
-                        sL = negClampLimit;
-                        clamped++;
-                      }
+                      if (sL > clampLimit) { sL = clampLimit; clamped++; }
+                      else if (sL < negClampLimit) { sL = negClampLimit; clamped++; }
                     }
                   }
                   if (sR - sR !== 0) {
@@ -2491,27 +2511,54 @@
                     sanitized++;
                   } else {
                     if (softLimit) {
-                      if (sR > softKnee) {
-                        sR = softLimitPositive(sR, softKnee, softHeadroom);
-                        softClipped++;
-                      } else if (sR < negSoftKnee) {
-                        sR = -softLimitPositive(-sR, softKnee, softHeadroom);
-                        softClipped++;
-                      }
+                      if (sR > softKnee) { sR = softLimitPositive(sR, softKnee, softHeadroom); softClipped++; }
+                      else if (sR < negSoftKnee) { sR = -softLimitPositive(-sR, softKnee, softHeadroom); softClipped++; }
                     }
                     if (clampLimit > 0.0) {
-                      if (sR > clampLimit) {
-                        sR = clampLimit;
-                        clamped++;
-                      } else if (sR < negClampLimit) {
-                        sR = negClampLimit;
-                        clamped++;
-                      }
+                      if (sR > clampLimit) { sR = clampLimit; clamped++; }
+                      else if (sR < negClampLimit) { sR = negClampLimit; clamped++; }
                     }
                   }
-                  outL[dst] = sL;
-                  outR[dst] = sR;
+                  outL[f] = sL;
+                  outR[f] = sR;
                   src += 2;
+                }
+                if (secondFrames > 0) {
+                  src = 0;
+                  for (let f = 0; f < secondFrames; f++) {
+                    const dst = firstFrames + f;
+                    let sL = samples[src];
+                    let sR = samples[src + 1];
+                    if (sL - sL !== 0) {
+                      sL = 0.0;
+                      sanitized++;
+                    } else {
+                      if (softLimit) {
+                        if (sL > softKnee) { sL = softLimitPositive(sL, softKnee, softHeadroom); softClipped++; }
+                        else if (sL < negSoftKnee) { sL = -softLimitPositive(-sL, softKnee, softHeadroom); softClipped++; }
+                      }
+                      if (clampLimit > 0.0) {
+                        if (sL > clampLimit) { sL = clampLimit; clamped++; }
+                        else if (sL < negClampLimit) { sL = negClampLimit; clamped++; }
+                      }
+                    }
+                    if (sR - sR !== 0) {
+                      sR = 0.0;
+                      sanitized++;
+                    } else {
+                      if (softLimit) {
+                        if (sR > softKnee) { sR = softLimitPositive(sR, softKnee, softHeadroom); softClipped++; }
+                        else if (sR < negSoftKnee) { sR = -softLimitPositive(-sR, softKnee, softHeadroom); softClipped++; }
+                      }
+                      if (clampLimit > 0.0) {
+                        if (sR > clampLimit) { sR = clampLimit; clamped++; }
+                        else if (sR < negClampLimit) { sR = negClampLimit; clamped++; }
+                      }
+                    }
+                    outL[dst] = sL;
+                    outR[dst] = sR;
+                    src += 2;
+                  }
                 }
               }
             } else if (inChannels === 1) {
@@ -2658,63 +2705,31 @@
               const outL = output[0];
               const outR = output[1];
               let src = readSlot * 2;
-              for (let f = 0; f < firstFrames; f++) {
-                let sL = samples[src];
-                let sR = samples[src + 1];
-                if (sL - sL !== 0) {
-                  sL = 0.0;
-                  sanitized++;
-                } else {
-                  if (softLimit) {
-                    if (sL > softKnee) {
-                      sL = softLimitPositive(sL, softKnee, softHeadroom);
-                      softClipped++;
-                    } else if (sL < negSoftKnee) {
-                      sL = -softLimitPositive(-sL, softKnee, softHeadroom);
-                      softClipped++;
-                    }
-                  }
-                  if (clampLimit > 0.0) {
-                    if (sL > clampLimit) {
-                      sL = clampLimit;
-                      clamped++;
-                    } else if (sL < negClampLimit) {
-                      sL = negClampLimit;
-                      clamped++;
-                    }
+              if (!softLimit && clampLimit === 0.0) {
+                for (let f = 0; f < firstFrames; f++) {
+                  let sL = samples[src];
+                  let sR = samples[src + 1];
+                  if (sL - sL !== 0) { sL = 0.0; sanitized++; }
+                  if (sR - sR !== 0) { sR = 0.0; sanitized++; }
+                  outL[f] = sL * gain;
+                  outR[f] = sR * gain;
+                  src += 2;
+                }
+                if (secondFrames > 0) {
+                  src = 0;
+                  for (let f = 0; f < secondFrames; f++) {
+                    const dst = firstFrames + f;
+                    let sL = samples[src];
+                    let sR = samples[src + 1];
+                    if (sL - sL !== 0) { sL = 0.0; sanitized++; }
+                    if (sR - sR !== 0) { sR = 0.0; sanitized++; }
+                    outL[dst] = sL * gain;
+                    outR[dst] = sR * gain;
+                    src += 2;
                   }
                 }
-                if (sR - sR !== 0) {
-                  sR = 0.0;
-                  sanitized++;
-                } else {
-                  if (softLimit) {
-                    if (sR > softKnee) {
-                      sR = softLimitPositive(sR, softKnee, softHeadroom);
-                      softClipped++;
-                    } else if (sR < negSoftKnee) {
-                      sR = -softLimitPositive(-sR, softKnee, softHeadroom);
-                      softClipped++;
-                    }
-                  }
-                  if (clampLimit > 0.0) {
-                    if (sR > clampLimit) {
-                      sR = clampLimit;
-                      clamped++;
-                    } else if (sR < negClampLimit) {
-                      sR = negClampLimit;
-                      clamped++;
-                    }
-                  }
-                }
-                outL[f] = sL * gain;
-                outR[f] = sR * gain;
-                src += 2;
-              }
-              if (secondFrames > 0) {
-                src = 0;
-                for (let f = 0; f < secondFrames; f++) {
-                  const dst = firstFrames + f;
+              } else {
+                for (let f = 0; f < firstFrames; f++) {
                   let sL = samples[src];
                   let sR = samples[src + 1];
                   if (sL - sL !== 0) {
@@ -2722,22 +2737,12 @@
                     sanitized++;
                   } else {
                     if (softLimit) {
-                      if (sL > softKnee) {
-                        sL = softLimitPositive(sL, softKnee, softHeadroom);
-                        softClipped++;
-                      } else if (sL < negSoftKnee) {
-                        sL = -softLimitPositive(-sL, softKnee, softHeadroom);
-                        softClipped++;
-                      }
+                      if (sL > softKnee) { sL = softLimitPositive(sL, softKnee, softHeadroom); softClipped++; }
+                      else if (sL < negSoftKnee) { sL = -softLimitPositive(-sL, softKnee, softHeadroom); softClipped++; }
                     }
                     if (clampLimit > 0.0) {
-                      if (sL > clampLimit) {
-                        sL = clampLimit;
-                        clamped++;
-                      } else if (sL < negClampLimit) {
-                        sL = negClampLimit;
-                        clamped++;
-                      }
+                      if (sL > clampLimit) { sL = clampLimit; clamped++; }
+                      else if (sL < negClampLimit) { sL = negClampLimit; clamped++; }
                     }
                   }
                   if (sR - sR !== 0) {
@@ -2745,27 +2750,54 @@
                     sanitized++;
                   } else {
                     if (softLimit) {
-                      if (sR > softKnee) {
-                        sR = softLimitPositive(sR, softKnee, softHeadroom);
-                        softClipped++;
-                      } else if (sR < negSoftKnee) {
-                        sR = -softLimitPositive(-sR, softKnee, softHeadroom);
-                        softClipped++;
-                      }
+                      if (sR > softKnee) { sR = softLimitPositive(sR, softKnee, softHeadroom); softClipped++; }
+                      else if (sR < negSoftKnee) { sR = -softLimitPositive(-sR, softKnee, softHeadroom); softClipped++; }
                     }
                     if (clampLimit > 0.0) {
-                      if (sR > clampLimit) {
-                        sR = clampLimit;
-                        clamped++;
-                      } else if (sR < negClampLimit) {
-                        sR = negClampLimit;
-                        clamped++;
-                      }
+                      if (sR > clampLimit) { sR = clampLimit; clamped++; }
+                      else if (sR < negClampLimit) { sR = negClampLimit; clamped++; }
                     }
                   }
-                  outL[dst] = sL * gain;
-                  outR[dst] = sR * gain;
+                  outL[f] = sL * gain;
+                  outR[f] = sR * gain;
                   src += 2;
+                }
+                if (secondFrames > 0) {
+                  src = 0;
+                  for (let f = 0; f < secondFrames; f++) {
+                    const dst = firstFrames + f;
+                    let sL = samples[src];
+                    let sR = samples[src + 1];
+                    if (sL - sL !== 0) {
+                      sL = 0.0;
+                      sanitized++;
+                    } else {
+                      if (softLimit) {
+                        if (sL > softKnee) { sL = softLimitPositive(sL, softKnee, softHeadroom); softClipped++; }
+                        else if (sL < negSoftKnee) { sL = -softLimitPositive(-sL, softKnee, softHeadroom); softClipped++; }
+                      }
+                      if (clampLimit > 0.0) {
+                        if (sL > clampLimit) { sL = clampLimit; clamped++; }
+                        else if (sL < negClampLimit) { sL = negClampLimit; clamped++; }
+                      }
+                    }
+                    if (sR - sR !== 0) {
+                      sR = 0.0;
+                      sanitized++;
+                    } else {
+                      if (softLimit) {
+                        if (sR > softKnee) { sR = softLimitPositive(sR, softKnee, softHeadroom); softClipped++; }
+                        else if (sR < negSoftKnee) { sR = -softLimitPositive(-sR, softKnee, softHeadroom); softClipped++; }
+                      }
+                      if (clampLimit > 0.0) {
+                        if (sR > clampLimit) { sR = clampLimit; clamped++; }
+                        else if (sR < negClampLimit) { sR = negClampLimit; clamped++; }
+                      }
+                    }
+                    outL[dst] = sL * gain;
+                    outR[dst] = sR * gain;
+                    src += 2;
+                  }
                 }
               }
             } else if (inChannels === 1) {
@@ -2944,9 +2976,11 @@
         }
         if (typeof Atomics.compareExchange === 'function') {
           let expected = rawRead;
-          for (let attempt = 0; attempt < 4; attempt++) {
+          let committed = false;
+          for (let attempt = 0; attempt < 16; attempt++) {
             const observed = Atomics.compareExchange(ctrl, HDR_READ_CURSOR, expected, nextRead);
             if (observed === expected) {
+              committed = true;
               break;
             }
             let obsNorm = observed;
@@ -2958,9 +2992,13 @@
               ahead += modulus;
             }
             if (ahead === 0 || ahead > cap) {
+              committed = true;
               break;
             }
             expected = observed;
+          }
+          if (!committed) {
+            Atomics.store(ctrl, HDR_READ_CURSOR, nextRead);
           }
         } else {
           Atomics.store(ctrl, HDR_READ_CURSOR, nextRead);
@@ -2972,88 +3010,18 @@
           const startPos = this._fadeInPos;
           const remaining = total - startPos;
           const rampCount = framesToRead < remaining ? framesToRead : remaining;
-          let cosVal = 1.0;
-          let cosDelta = 0.0;
-          let k = 0.0;
-          let fadeStep = 0.0;
-          if (useCosine && rampCount > 0) {
-            fadeStep = Math.PI / total;
-            const sinHalf = Math.sin(0.5 * fadeStep);
-            const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
-            k = 2.0 * twoSinHalfSq;
-            if (startPos === 0) {
-              cosVal = 1.0;
-              cosDelta = -twoSinHalfSq;
-            } else {
-              cosVal = Math.cos(startPos * fadeStep);
-              cosDelta = Math.cos((startPos + 1) * fadeStep) - cosVal;
-            }
-          }
-
-          if (this._fadeInHasOffset) {
-            const fadeInFrom = this._fadeInFrom;
-            for (let f = 0; f < rampCount; f++) {
-              const stepIdx = startPos + f;
-              const alpha = useCosine
-                ? stepIdx === 0
-                  ? 0.0
-                  : 0.5 * (1.0 - cosVal)
-                : stepIdx / total;
-              if (alpha === 0.0) {
-                for (let c = 0; c < trackedChannels; c++) {
-                  output[c][f] = fadeInFrom[c];
-                }
-                for (let c = trackedChannels; c < outChannels; c++) {
-                  output[c][f] = 0.0;
-                }
-              } else {
-                const invAlpha = 1.0 - alpha;
-                for (let c = 0; c < trackedChannels; c++) {
-                  output[c][f] = fadeInFrom[c] * invAlpha + output[c][f] * alpha;
-                }
-                for (let c = trackedChannels; c < outChannels; c++) {
-                  output[c][f] *= alpha;
-                }
-              }
-              if (useCosine && f + 1 < rampCount) {
-                if (((f + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
-                  cosVal = Math.cos((stepIdx + 1) * fadeStep);
-                  cosDelta = Math.cos((stepIdx + 2) * fadeStep) - cosVal;
-                } else {
-                  cosVal += cosDelta;
-                  cosDelta -= k * cosVal;
-                }
-              }
-            }
-          } else {
-            for (let f = 0; f < rampCount; f++) {
-              const stepIdx = startPos + f;
-              const alpha = useCosine
-                ? stepIdx === 0
-                  ? 0.0
-                  : 0.5 * (1.0 - cosVal)
-                : stepIdx / total;
-              if (alpha === 0.0) {
-                for (let c = 0; c < outChannels; c++) {
-                  output[c][f] = 0.0;
-                }
-              } else {
-                for (let c = 0; c < outChannels; c++) {
-                  output[c][f] *= alpha;
-                }
-              }
-              if (useCosine && f + 1 < rampCount) {
-                if (((f + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
-                  cosVal = Math.cos((stepIdx + 1) * fadeStep);
-                  cosDelta = Math.cos((stepIdx + 2) * fadeStep) - cosVal;
-                } else {
-                  cosVal += cosDelta;
-                  cosDelta -= k * cosVal;
-                }
-              }
-            }
-          }
-
+          applyPlanarFadeCurve(
+            output,
+            outChannels,
+            trackedChannels,
+            this._fadeInFrom,
+            0,
+            startPos,
+            total,
+            rampCount,
+            useCosine,
+            this._fadeInHasOffset ? 2 : 1
+          );
           this._fadeInPos = startPos + rampCount;
           if (this._fadeInPos >= total) {
             this._fadeInPos = 0;
@@ -3104,55 +3072,18 @@
             const startPos = this._declickPos;
             const remainingFade = total - startPos;
             const fadeCount = missingFrames < remainingFade ? missingFrames : remainingFade;
-            let cosVal = 1.0;
-            let cosDelta = 0.0;
-            let k = 0.0;
-            let fadeStep = 0.0;
-            if (useCosine && fadeCount > 0) {
-              fadeStep = Math.PI / total;
-              const sinHalf = Math.sin(0.5 * fadeStep);
-              const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
-              k = 2.0 * twoSinHalfSq;
-              if (startPos === 0) {
-                cosVal = 1.0 - twoSinHalfSq;
-                cosDelta = -twoSinHalfSq - k * cosVal;
-              } else {
-                cosVal = Math.cos((startPos + 1) * fadeStep);
-                cosDelta = Math.cos((startPos + 2) * fadeStep) - cosVal;
-              }
-            }
-
-            for (let i = 0; i < fadeCount; i++) {
-              const stepIdx = startPos + i;
-              const scale = useCosine
-                ? stepIdx === total - 1
-                  ? 0.0
-                  : 0.5 * (1.0 + cosVal)
-                : (total - 1 - stepIdx) / total;
-              const dst = framesToRead + i;
-              if (scale === 0.0) {
-                for (let c = 0; c < outChannels; c++) {
-                  output[c][dst] = 0.0;
-                }
-              } else {
-                for (let c = 0; c < trackedChannels; c++) {
-                  output[c][dst] = lastSamples[c] * scale;
-                }
-                for (let c = trackedChannels; c < outChannels; c++) {
-                  output[c][dst] = 0.0;
-                }
-              }
-              if (useCosine && i + 1 < fadeCount) {
-                if (((i + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
-                  cosVal = Math.cos((startPos + i + 2) * fadeStep);
-                  cosDelta = Math.cos((startPos + i + 3) * fadeStep) - cosVal;
-                } else {
-                  cosVal += cosDelta;
-                  cosDelta -= k * cosVal;
-                }
-              }
-            }
-
+            applyPlanarFadeCurve(
+              output,
+              outChannels,
+              trackedChannels,
+              lastSamples,
+              framesToRead,
+              startPos,
+              total,
+              fadeCount,
+              useCosine,
+              0
+            );
             this._declickPos = startPos + fadeCount;
             if (this._declickPos >= total) {
               this._declickPos = 0;

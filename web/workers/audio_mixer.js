@@ -204,33 +204,6 @@
   }
 
   /**
-   * Decodes one 4-bit IMA-ADPCM nibble and advances predictor + stepIndex in place.
-   *
-   * @param {number} nibble 4-bit value (0..15).
-   * @param {{ predictor: number, stepIndex: number }} state
-   * @returns {number} Decoded signed 16-bit PCM sample in [-32768, 32767].
-   */
-  function decodeImaNibble(nibble, state) {
-    const step = IMA_STEP_TABLE[state.stepIndex];
-    let diff = step >> 3;
-    if (nibble & 1) diff += step >> 2;
-    if (nibble & 2) diff += step >> 1;
-    if (nibble & 4) diff += step;
-
-    let predictor = (nibble & 8) ? state.predictor - diff : state.predictor + diff;
-    if (predictor > 32767) predictor = 32767;
-    else if (predictor < -32768) predictor = -32768;
-
-    let stepIndex = state.stepIndex + IMA_INDEX_TABLE[nibble & 0x0f];
-    if (stepIndex < 0) stepIndex = 0;
-    else if (stepIndex > 88) stepIndex = 88;
-
-    state.predictor = predictor;
-    state.stepIndex = stepIndex;
-    return predictor;
-  }
-
-  /**
    * Decodes standard IMA / DVI ADPCM 4-bit compressed audio into normalized Float32 PCM in [-1, 1].
    *
    * Supports two layouts:
@@ -262,6 +235,8 @@
     }
 
     const scale = 1.0 / 32768.0;
+    const stepTable = IMA_STEP_TABLE;
+    const indexTable = IMA_INDEX_TABLE;
 
     // Mode 1: Block-framed IMA-ADPCM (WAV / XAudio2 / AWC block format).
     if (blockAlign > 0) {
@@ -290,10 +265,8 @@
       }
 
       const out = new Float32Array(totalFrames * channels);
-      const states = new Array(channels);
-      for (let ch = 0; ch < channels; ch++) {
-        states[ch] = { predictor: 0, stepIndex: 0 };
-      }
+      const predictors = channels > 1 ? new Int32Array(channels) : null;
+      const stepIndices = channels > 1 ? new Int32Array(channels) : null;
 
       let outFrame = 0;
       for (let offset = 0; offset < data.byteLength; offset += blockAlign) {
@@ -303,39 +276,65 @@
           break;
         }
 
-        // Read 4-byte header per channel directly from bytes (no DataView allocation).
-        for (let ch = 0; ch < channels; ch++) {
-          const hdrOff = offset + (ch << 2);
-          const predictor = ((data[hdrOff] | (data[hdrOff + 1] << 8)) << 16) >> 16;
-          const stepIndex = clamp(data[hdrOff + 2], 0, 88);
-          states[ch].predictor = predictor;
-          states[ch].stepIndex = stepIndex;
-          out[outFrame * channels + ch] = predictor * scale;
-        }
-        outFrame += 1;
-
         let pos = offset + headerBytes;
         const blockEnd = offset + blockLen;
 
         if (channels === 1) {
-          const st = states[0];
+          let pred = ((data[offset] | (data[offset + 1] << 8)) << 16) >> 16;
+          let idx = data[offset + 2];
+          if (idx > 88) idx = 88;
+          out[outFrame++] = pred * scale;
           while (pos < blockEnd) {
             const byte = data[pos++];
-            out[outFrame++] = decodeImaNibble(byte & 0x0f, st) * scale;
-            out[outFrame++] = decodeImaNibble((byte >> 4) & 0x0f, st) * scale;
+            for (let half = 0; half < 2; half++) {
+              const nib = half === 0 ? (byte & 0x0f) : (byte >>> 4);
+              const step = stepTable[idx];
+              let diff = step >> 3;
+              if (nib & 1) diff += step >> 2;
+              if (nib & 2) diff += step >> 1;
+              if (nib & 4) diff += step;
+              pred = (nib & 8) ? pred - diff : pred + diff;
+              if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+              idx += indexTable[nib];
+              if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+              out[outFrame++] = pred * scale;
+            }
           }
         } else {
+          for (let ch = 0; ch < channels; ch++) {
+            const hdrOff = offset + (ch << 2);
+            const pred = ((data[hdrOff] | (data[hdrOff + 1] << 8)) << 16) >> 16;
+            let idx = data[hdrOff + 2];
+            if (idx > 88) idx = 88;
+            predictors[ch] = pred;
+            stepIndices[ch] = idx;
+            out[outFrame * channels + ch] = pred * scale;
+          }
+          outFrame += 1;
+
           while (pos + chunkBytes <= blockEnd) {
             for (let ch = 0; ch < channels; ch++) {
-              const st = states[ch];
-              let frameIdx = outFrame;
+              let pred = predictors[ch], idx = stepIndices[ch];
+              let outIdx = outFrame * channels + ch;
               for (let k = 0; k < 4; k++) {
                 const byte = data[pos++];
-                out[frameIdx * channels + ch] = decodeImaNibble(byte & 0x0f, st) * scale;
-                frameIdx += 1;
-                out[frameIdx * channels + ch] = decodeImaNibble((byte >> 4) & 0x0f, st) * scale;
-                frameIdx += 1;
+                for (let half = 0; half < 2; half++) {
+                  const nib = half === 0 ? (byte & 0x0f) : (byte >>> 4);
+                  const step = stepTable[idx];
+                  let diff = step >> 3;
+                  if (nib & 1) diff += step >> 2;
+                  if (nib & 2) diff += step >> 1;
+                  if (nib & 4) diff += step;
+                  pred = (nib & 8) ? pred - diff : pred + diff;
+                  if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+                  idx += indexTable[nib];
+                  if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+                  out[outIdx] = pred * scale;
+                  outIdx += channels;
+                }
               }
+              predictors[ch] = pred;
+              stepIndices[ch] = idx;
             }
             outFrame += 8;
           }
@@ -351,19 +350,75 @@
     const totalSamples = totalFrames * channels;
     const out = new Float32Array(totalSamples);
 
-    const states = new Array(channels);
-    for (let ch = 0; ch < channels; ch++) {
-      states[ch] = { predictor: 0, stepIndex: 0 };
+    if (channels === 1) {
+      let pred = 0, idx = 0, sampleIdx = 0;
+      for (let i = 0; i < data.byteLength && sampleIdx < totalSamples; i++) {
+        const byte = data[i];
+        for (let half = 0; half < 2 && sampleIdx < totalSamples; half++) {
+          const nib = half === 0 ? (byte & 0x0f) : (byte >>> 4);
+          const step = stepTable[idx];
+          let diff = step >> 3;
+          if (nib & 1) diff += step >> 2;
+          if (nib & 2) diff += step >> 1;
+          if (nib & 4) diff += step;
+          pred = (nib & 8) ? pred - diff : pred + diff;
+          if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+          idx += indexTable[nib];
+          if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+          out[sampleIdx++] = pred * scale;
+        }
+      }
+      return out;
     }
 
-    let sampleIdx = 0;
+    if (channels === 2) {
+      let p0 = 0, i0 = 0, p1 = 0, i1 = 0, sampleIdx = 0;
+      for (let i = 0; i < data.byteLength && sampleIdx < totalSamples; i++) {
+        const byte = data[i];
+        let nib = byte & 0x0f, step = stepTable[i0], diff = step >> 3;
+        if (nib & 1) diff += step >> 2;
+        if (nib & 2) diff += step >> 1;
+        if (nib & 4) diff += step;
+        p0 = (nib & 8) ? p0 - diff : p0 + diff;
+        if (p0 > 32767) p0 = 32767; else if (p0 < -32768) p0 = -32768;
+        i0 += indexTable[nib];
+        if (i0 < 0) i0 = 0; else if (i0 > 88) i0 = 88;
+        out[sampleIdx++] = p0 * scale;
+
+        nib = byte >>> 4; step = stepTable[i1]; diff = step >> 3;
+        if (nib & 1) diff += step >> 2;
+        if (nib & 2) diff += step >> 1;
+        if (nib & 4) diff += step;
+        p1 = (nib & 8) ? p1 - diff : p1 + diff;
+        if (p1 > 32767) p1 = 32767; else if (p1 < -32768) p1 = -32768;
+        i1 += indexTable[nib];
+        if (i1 < 0) i1 = 0; else if (i1 > 88) i1 = 88;
+        out[sampleIdx++] = p1 * scale;
+      }
+      return out;
+    }
+
+    const predictors = new Int32Array(channels);
+    const stepIndices = new Int32Array(channels);
+    let sampleIdx = 0, ch = 0;
     for (let i = 0; i < data.byteLength && sampleIdx < totalSamples; i++) {
       const byte = data[i];
-      const ch0 = sampleIdx % channels;
-      out[sampleIdx++] = decodeImaNibble(byte & 0x0f, states[ch0]) * scale;
-      if (sampleIdx < totalSamples) {
-        const ch1 = sampleIdx % channels;
-        out[sampleIdx++] = decodeImaNibble((byte >> 4) & 0x0f, states[ch1]) * scale;
+      for (let half = 0; half < 2 && sampleIdx < totalSamples; half++) {
+        const nib = half === 0 ? (byte & 0x0f) : (byte >>> 4);
+        let idx = stepIndices[ch], pred = predictors[ch];
+        const step = stepTable[idx];
+        let diff = step >> 3;
+        if (nib & 1) diff += step >> 2;
+        if (nib & 2) diff += step >> 1;
+        if (nib & 4) diff += step;
+        pred = (nib & 8) ? pred - diff : pred + diff;
+        if (pred > 32767) pred = 32767; else if (pred < -32768) pred = -32768;
+        idx += indexTable[nib];
+        if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+        predictors[ch] = pred;
+        stepIndices[ch] = idx;
+        out[sampleIdx++] = pred * scale;
+        if (++ch === channels) ch = 0;
       }
     }
 
@@ -3275,9 +3330,10 @@
       }
       const step = Math.PI / lastIdx;
       const sinHalf = Math.sin(0.5 * step);
-      const k = 4.0 * sinHalf * sinHalf;
-      let cosVal = Math.cos(startPos * step);
-      let cosDelta = Math.cos((startPos + 1) * step) - cosVal;
+      const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
+      const k = 2.0 * twoSinHalfSq;
+      let cosVal = startPos === 0 ? 1.0 : Math.cos(startPos * step);
+      let cosDelta = startPos === 0 ? -twoSinHalfSq : Math.cos((startPos + 1) * step) - cosVal;
       for (let f = 0; f < rampCount; f++) {
         const idx = startPos + f;
         let gain;
@@ -3326,9 +3382,10 @@
       }
       const step = Math.PI / lastIdx;
       const sinHalf = Math.sin(0.5 * step);
-      const k = 4.0 * sinHalf * sinHalf;
-      let cosVal = Math.cos(startPos * step);
-      let cosDelta = Math.cos((startPos + 1) * step) - cosVal;
+      const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
+      const k = 2.0 * twoSinHalfSq;
+      let cosVal = startPos === 0 ? 1.0 : Math.cos(startPos * step);
+      let cosDelta = startPos === 0 ? -twoSinHalfSq : Math.cos((startPos + 1) * step) - cosVal;
       for (let f = 0; f < rampCount; f++) {
         const idx = startPos + f;
         let gain;
@@ -3746,19 +3803,21 @@
                 const i0 = Math.floor(pos);
                 const frac = pos - i0;
                 const base0 = i0 * 2;
-                let rawL;
-                let rawR;
-                if (frac === 0) {
-                  rawL = src[base0];
-                  rawR = src[base0 + 1];
-                } else {
+                let l0 = src[base0], r0 = src[base0 + 1];
+                if (l0 - l0 !== 0) { l0 = 0.0; sanitized += 1; }
+                if (r0 - r0 !== 0) { r0 = 0.0; sanitized += 1; }
+                let rawL = l0, rawR = r0;
+                if (frac !== 0) {
                   const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
                   const base1 = i1 * 2;
-                  rawL = src[base0] + (src[base1] - src[base0]) * frac;
-                  rawR = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
+                  let l1 = src[base1], r1 = src[base1 + 1];
+                  if (l1 - l1 !== 0) { l1 = 0.0; sanitized += 1; }
+                  if (r1 - r1 !== 0) { r1 = 0.0; sanitized += 1; }
+                  rawL = l0 + (l1 - l0) * frac;
+                  rawR = r0 + (r1 - r0) * frac;
+                  if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                  if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
                 }
-                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
-                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
                 busL[f] += rawL * curGain;
                 busR[f] += rawR * curGain;
                 voiceRendered += 1;
@@ -3782,19 +3841,21 @@
                 const i0 = Math.floor(pos);
                 const frac = pos - i0;
                 const base0 = i0 * 2;
-                let rawL;
-                let rawR;
-                if (frac === 0) {
-                  rawL = src[base0];
-                  rawR = src[base0 + 1];
-                } else {
+                let l0 = src[base0], r0 = src[base0 + 1];
+                if (l0 - l0 !== 0) { l0 = 0.0; sanitized += 1; }
+                if (r0 - r0 !== 0) { r0 = 0.0; sanitized += 1; }
+                let rawL = l0, rawR = r0;
+                if (frac !== 0) {
                   const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
                   const base1 = i1 * 2;
-                  rawL = src[base0] + (src[base1] - src[base0]) * frac;
-                  rawR = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
+                  let l1 = src[base1], r1 = src[base1 + 1];
+                  if (l1 - l1 !== 0) { l1 = 0.0; sanitized += 1; }
+                  if (r1 - r1 !== 0) { r1 = 0.0; sanitized += 1; }
+                  rawL = l0 + (l1 - l0) * frac;
+                  rawR = r0 + (r1 - r0) * frac;
+                  if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                  if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
                 }
-                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
-                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
                 busL[f] += rawL * gLL + rawR * gLR;
                 busR[f] += rawL * gRL + rawR * gRR;
                 voiceRendered += 1;
@@ -3826,28 +3887,23 @@
               const i0 = Math.floor(pos);
               const frac = pos - i0;
               const base0 = i0 * 2;
-              let rawL;
-              let rawR;
-              if (frac === 0) {
-                rawL = src[base0];
-                rawR = src[base0 + 1];
-              } else {
+              let l0 = src[base0], r0 = src[base0 + 1];
+              if (l0 - l0 !== 0) { l0 = 0.0; sanitized += 1; }
+              if (r0 - r0 !== 0) { r0 = 0.0; sanitized += 1; }
+              let rawL = l0, rawR = r0;
+              if (frac !== 0) {
                 let i1 = i0 + 1;
                 if (i1 >= srcFrames) {
                   i1 = loop ? 0 : srcFrames - 1;
                 }
                 const base1 = i1 * 2;
-                rawL = src[base0] + (src[base1] - src[base0]) * frac;
-                rawR = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
-              }
-
-              if (rawL - rawL !== 0) {
-                rawL = 0.0;
-                sanitized += 1;
-              }
-              if (rawR - rawR !== 0) {
-                rawR = 0.0;
-                sanitized += 1;
+                let l1 = src[base1], r1 = src[base1 + 1];
+                if (l1 - l1 !== 0) { l1 = 0.0; sanitized += 1; }
+                if (r1 - r1 !== 0) { r1 = 0.0; sanitized += 1; }
+                rawL = l0 + (l1 - l0) * frac;
+                rawR = r0 + (r1 - r0) * frac;
+                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
               }
 
               const sL = rawL * curGain;
@@ -4009,26 +4065,24 @@
                 const i0 = Math.floor(pos);
                 const frac = pos - i0;
                 const base0 = i0 * 6;
-                let fl, fr, fc, lfe, bl, br;
-                if (frac === 0) {
-                  fl = src[base0]; fr = src[base0 + 1]; fc = src[base0 + 2];
-                  lfe = src[base0 + 3]; bl = src[base0 + 4]; br = src[base0 + 5];
-                } else {
-                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
-                  const base1 = i1 * 6;
-                  fl = src[base0] + (src[base1] - src[base0]) * frac;
-                  fr = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
-                  fc = src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
-                  lfe = src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
-                  bl = src[base0 + 4] + (src[base1 + 4] - src[base0 + 4]) * frac;
-                  br = src[base0 + 5] + (src[base1 + 5] - src[base0 + 5]) * frac;
-                }
+                let fl = src[base0], fr = src[base0 + 1], fc = src[base0 + 2];
+                let lfe = src[base0 + 3], bl = src[base0 + 4], br = src[base0 + 5];
                 if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
                 if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
                 if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
                 if (lfe - lfe !== 0) { lfe = 0.0; sanitized += 1; }
                 if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
                 if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                if (frac !== 0) {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 6;
+                  let t = src[base1]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fl += (t - fl) * frac;
+                  t = src[base1 + 1]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fr += (t - fr) * frac;
+                  t = src[base1 + 2]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fc += (t - fc) * frac;
+                  t = src[base1 + 3]; if (t - t !== 0) { t = 0.0; sanitized += 1; } lfe += (t - lfe) * frac;
+                  t = src[base1 + 4]; if (t - t !== 0) { t = 0.0; sanitized += 1; } bl += (t - bl) * frac;
+                  t = src[base1 + 5]; if (t - t !== 0) { t = 0.0; sanitized += 1; } br += (t - br) * frac;
+                }
                 let rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
                 let rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
                 if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
@@ -4054,23 +4108,8 @@
                 const i0 = Math.floor(pos);
                 const frac = pos - i0;
                 const base0 = i0 * 8;
-                let fl, fr, fc, lfe, bl, br, sl, sr;
-                if (frac === 0) {
-                  fl = src[base0]; fr = src[base0 + 1]; fc = src[base0 + 2];
-                  lfe = src[base0 + 3]; bl = src[base0 + 4]; br = src[base0 + 5];
-                  sl = src[base0 + 6]; sr = src[base0 + 7];
-                } else {
-                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
-                  const base1 = i1 * 8;
-                  fl = src[base0] + (src[base1] - src[base0]) * frac;
-                  fr = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
-                  fc = src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
-                  lfe = src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
-                  bl = src[base0 + 4] + (src[base1 + 4] - src[base0 + 4]) * frac;
-                  br = src[base0 + 5] + (src[base1 + 5] - src[base0 + 5]) * frac;
-                  sl = src[base0 + 6] + (src[base1 + 6] - src[base0 + 6]) * frac;
-                  sr = src[base0 + 7] + (src[base1 + 7] - src[base0 + 7]) * frac;
-                }
+                let fl = src[base0], fr = src[base0 + 1], fc = src[base0 + 2], lfe = src[base0 + 3];
+                let bl = src[base0 + 4], br = src[base0 + 5], sl = src[base0 + 6], sr = src[base0 + 7];
                 if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
                 if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
                 if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
@@ -4079,6 +4118,18 @@
                 if (br - br !== 0) { br = 0.0; sanitized += 1; }
                 if (sl - sl !== 0) { sl = 0.0; sanitized += 1; }
                 if (sr - sr !== 0) { sr = 0.0; sanitized += 1; }
+                if (frac !== 0) {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 8;
+                  let t = src[base1]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fl += (t - fl) * frac;
+                  t = src[base1 + 1]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fr += (t - fr) * frac;
+                  t = src[base1 + 2]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fc += (t - fc) * frac;
+                  t = src[base1 + 3]; if (t - t !== 0) { t = 0.0; sanitized += 1; } lfe += (t - lfe) * frac;
+                  t = src[base1 + 4]; if (t - t !== 0) { t = 0.0; sanitized += 1; } bl += (t - bl) * frac;
+                  t = src[base1 + 5]; if (t - t !== 0) { t = 0.0; sanitized += 1; } br += (t - br) * frac;
+                  t = src[base1 + 6]; if (t - t !== 0) { t = 0.0; sanitized += 1; } sl += (t - sl) * frac;
+                  t = src[base1 + 7]; if (t - t !== 0) { t = 0.0; sanitized += 1; } sr += (t - sr) * frac;
+                }
                 let rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
                 let rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
                 if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
@@ -4104,21 +4155,19 @@
                 const i0 = Math.floor(pos);
                 const frac = pos - i0;
                 const base0 = i0 * 4;
-                let fl, fr, bl, br;
-                if (frac === 0) {
-                  fl = src[base0]; fr = src[base0 + 1]; bl = src[base0 + 2]; br = src[base0 + 3];
-                } else {
-                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
-                  const base1 = i1 * 4;
-                  fl = src[base0] + (src[base1] - src[base0]) * frac;
-                  fr = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
-                  bl = src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
-                  br = src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
-                }
+                let fl = src[base0], fr = src[base0 + 1], bl = src[base0 + 2], br = src[base0 + 3];
                 if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
                 if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
                 if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
                 if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                if (frac !== 0) {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 4;
+                  let t = src[base1]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fl += (t - fl) * frac;
+                  t = src[base1 + 1]; if (t - t !== 0) { t = 0.0; sanitized += 1; } fr += (t - fr) * frac;
+                  t = src[base1 + 2]; if (t - t !== 0) { t = 0.0; sanitized += 1; } bl += (t - bl) * frac;
+                  t = src[base1 + 3]; if (t - t !== 0) { t = 0.0; sanitized += 1; } br += (t - br) * frac;
+                }
                 let rawL = fl + bl * surroundGain;
                 let rawR = fr + br * surroundGain;
                 if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
@@ -4601,15 +4650,28 @@
           this._recoveryFadeRemaining = 0;
           this._recoveryFadeTotal = 0;
         }
-        for (let f = 0; f < frameCount; f++) {
-          const sL = isPlanar ? leftOut[f] : interleavedOut[f * 2];
-          const sR = isPlanar ? rightOut[f] : interleavedOut[f * 2 + 1];
-          const absL = sL < 0 ? -sL : sL;
-          const absR = sR < 0 ? -sR : sR;
-          if (absL > peakL) peakL = absL;
-          if (absR > peakR) peakR = absR;
-          sumSqL += sL * sL;
-          sumSqR += sR * sR;
+        if (isPlanar) {
+          for (let f = 0; f < frameCount; f++) {
+            const sL = leftOut[f];
+            const sR = rightOut[f];
+            const absL = sL < 0 ? -sL : sL;
+            const absR = sR < 0 ? -sR : sR;
+            if (absL > peakL) peakL = absL;
+            if (absR > peakR) peakR = absR;
+            sumSqL += sL * sL;
+            sumSqR += sR * sR;
+          }
+        } else {
+          for (let f = 0, outIdx = 0; f < frameCount; f++, outIdx += 2) {
+            const sL = interleavedOut[outIdx];
+            const sR = interleavedOut[outIdx + 1];
+            const absL = sL < 0 ? -sL : sL;
+            const absR = sR < 0 ? -sR : sR;
+            if (absL > peakL) peakL = absL;
+            if (absR > peakR) peakR = absR;
+            sumSqL += sL * sL;
+            sumSqR += sR * sR;
+          }
         }
       }
 

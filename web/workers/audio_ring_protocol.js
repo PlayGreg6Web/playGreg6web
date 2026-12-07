@@ -335,6 +335,13 @@
     if (!Array.isArray(transfer) || transfer.length === 0) {
       return [];
     }
+    if (transfer.length === 1) {
+      const item = transfer[0];
+      if (!item || typeof item !== 'object' || isSharedArrayBuffer(item) || ArrayBuffer.isView(item) || (item instanceof ArrayBuffer && isDetachedArrayBuffer(item))) {
+        return [];
+      }
+      return [item];
+    }
     const out = [];
     const seen = new Set();
     for (let i = 0; i < transfer.length; i++) {
@@ -818,6 +825,23 @@
    * - Non-finite sanitization, smooth soft-clipping into [-1, 1], underrun
    *   silence fill, and overrun drop accounting.
    */
+  function copyTrimXfadeSpan(ringData, srcStart, dst, dstStart, count, xKnee, negXKnee, xHeadroom) {
+    if (xHeadroom <= 0.0) {
+      for (let i = 0; i < count; i++) {
+        let v = ringData[srcStart + i];
+        dst[dstStart + i] = v - v !== 0 ? 0.0 : v > xKnee ? 1.0 : v < negXKnee ? -1.0 : v;
+      }
+      return;
+    }
+    for (let i = 0; i < count; i++) {
+      let v = ringData[srcStart + i];
+      if (v - v !== 0) v = 0.0;
+      else if (v > xKnee) { const c = xKnee + xHeadroom * Math.tanh((v - xKnee) / xHeadroom); v = c > 1.0 ? 1.0 : c; }
+      else if (v < negXKnee) { const c = xKnee + xHeadroom * Math.tanh((-v - xKnee) / xHeadroom); v = c > 1.0 ? -1.0 : -c; }
+      dst[dstStart + i] = v;
+    }
+  }
+
   class GuestPcmRingReader {
     constructor(descriptor) {
       const sab = resolveGuestRingSab(descriptor);
@@ -1134,31 +1158,9 @@
         const xKnee = DEFAULT_SOFT_CLIP_KNEE;
         const negXKnee = -xKnee;
         const xHeadroom = 1.0 - xKnee;
-        for (let i = 0; i < firstSamples; i++) {
-          let v = ringData[startSlot + i];
-          if (v - v !== 0) {
-            v = 0.0;
-          } else if (v > xKnee) {
-            const c = xKnee + xHeadroom * Math.tanh((v - xKnee) / xHeadroom);
-            v = c > 1.0 ? 1.0 : c;
-          } else if (v < negXKnee) {
-            const c = xKnee + xHeadroom * Math.tanh((-v - xKnee) / xHeadroom);
-            v = c > 1.0 ? -1.0 : -c;
-          }
-          dst[i] = v;
-        }
-        for (let i = 0; i < secondSamples; i++) {
-          let v = ringData[i];
-          if (v - v !== 0) {
-            v = 0.0;
-          } else if (v > xKnee) {
-            const c = xKnee + xHeadroom * Math.tanh((v - xKnee) / xHeadroom);
-            v = c > 1.0 ? 1.0 : c;
-          } else if (v < negXKnee) {
-            const c = xKnee + xHeadroom * Math.tanh((-v - xKnee) / xHeadroom);
-            v = c > 1.0 ? -1.0 : -c;
-          }
-          dst[firstSamples + i] = v;
+        copyTrimXfadeSpan(ringData, startSlot, dst, 0, firstSamples, xKnee, negXKnee, xHeadroom);
+        if (secondSamples > 0) {
+          copyTrimXfadeSpan(ringData, 0, dst, firstSamples, secondSamples, xKnee, negXKnee, xHeadroom);
         }
         this._pendingTrimXfadeFrames = xf;
       } else if (requestedXfade === 0) {
@@ -2024,6 +2026,7 @@
       let frameCountOpt;
       let policyOpt = this._overflowPolicy;
       let maxFillOpt;
+      let preSanitized = false;
 
       if (typeof optionsOrFrameCount === 'number') {
         frameCountOpt = optionsOrFrameCount;
@@ -2039,6 +2042,9 @@
         }
         if (optionsOrFrameCount.maxFillFrames !== undefined) {
           maxFillOpt = optionsOrFrameCount.maxFillFrames;
+        }
+        if (optionsOrFrameCount.preSanitized === true) {
+          preSanitized = true;
         }
       }
 
@@ -2059,7 +2065,8 @@
       const cap = this._capacityFrames;
       const maxFillFrames = this._effectiveMaxFillFrames(maxFillOpt);
       const write = this._normalizeCursor(Atomics.load(this._ctrl, HDR_WRITE_CURSOR));
-      let read = this._normalizeCursor(Atomics.load(this._ctrl, HDR_READ_CURSOR));
+      const rawReadInit = Atomics.load(this._ctrl, HDR_READ_CURSOR);
+      let read = this._normalizeCursor(rawReadInit);
       let used = write - read;
       if (used < 0) {
         used += this._modulus;
@@ -2097,12 +2104,13 @@
           framesToWrite = inputFrames;
         }
         if (toEvict > 0) {
-          // Bounded CAS eviction so a concurrent SPSC consumer advancing
+          // Converging CAS eviction so a concurrent SPSC consumer advancing
           // HDR_READ_CURSOR is never rolled backwards.
-          let expectedRead = read;
+          let expectedRaw = rawReadInit;
           let actualEvicted = 0;
-          for (let attempt = 0; attempt < 4; attempt++) {
-            let curUsed = write - expectedRead;
+          for (let attempt = 0; attempt < 16; attempt++) {
+            const normRead = this._normalizeCursor(expectedRaw);
+            let curUsed = write - normRead;
             if (curUsed < 0) curUsed += this._modulus;
             if (curUsed > cap) curUsed = cap;
             const need = inputFrames >= maxFillFrames
@@ -2110,28 +2118,32 @@
               : Math.max(0, curUsed + inputFrames - maxFillFrames);
             const evictNow = need > curUsed ? curUsed : need;
             if (evictNow <= 0) {
-              read = expectedRead;
+              read = normRead;
               used = curUsed;
               actualEvicted = 0;
               break;
             }
-            let nextRead = expectedRead + evictNow;
+            let nextRead = normRead + evictNow;
             if (nextRead >= this._modulus) {
               nextRead -= this._modulus;
             }
             const observed = Atomics.compareExchange(
               this._ctrl,
               HDR_READ_CURSOR,
-              expectedRead,
+              expectedRaw,
               nextRead
             );
-            if (observed === expectedRead) {
+            if (observed === expectedRaw) {
               read = nextRead;
               used = curUsed - evictNow;
               actualEvicted = evictNow;
               break;
             }
-            expectedRead = this._normalizeCursor(observed);
+            expectedRaw = observed;
+            read = this._normalizeCursor(observed);
+            used = write - read;
+            if (used < 0) used += this._modulus;
+            if (used > cap) used = cap;
           }
           toEvict = actualEvicted;
           const availNow = maxFillFrames > used ? maxFillFrames - used : 0;
@@ -2161,25 +2173,41 @@
         const ringSamples = this._samples;
         let sanitizedWrite = 0;
 
-        for (let i = 0; i < firstSampleCount; i++) {
-          const v = pcm[srcBase + i];
-          if (v - v === 0) {
-            ringSamples[dstBase + i] = v;
+        if (preSanitized) {
+          if (secondSampleCount === 0 && srcBase === 0 && firstSampleCount === pcm.length) {
+            ringSamples.set(pcm, dstBase);
           } else {
-            ringSamples[dstBase + i] = 0.0;
-            sanitizedWrite += 1;
+            for (let i = 0; i < firstSampleCount; i++) {
+              ringSamples[dstBase + i] = pcm[srcBase + i];
+            }
+            if (secondSampleCount > 0) {
+              const srcSecondBase = srcBase + firstSampleCount;
+              for (let i = 0; i < secondSampleCount; i++) {
+                ringSamples[i] = pcm[srcSecondBase + i];
+              }
+            }
           }
-        }
-
-        if (secondSampleCount > 0) {
-          const srcSecondBase = srcBase + firstSampleCount;
-          for (let i = 0; i < secondSampleCount; i++) {
-            const v = pcm[srcSecondBase + i];
+        } else {
+          for (let i = 0; i < firstSampleCount; i++) {
+            const v = pcm[srcBase + i];
             if (v - v === 0) {
-              ringSamples[i] = v;
+              ringSamples[dstBase + i] = v;
             } else {
-              ringSamples[i] = 0.0;
+              ringSamples[dstBase + i] = 0.0;
               sanitizedWrite += 1;
+            }
+          }
+
+          if (secondSampleCount > 0) {
+            const srcSecondBase = srcBase + firstSampleCount;
+            for (let i = 0; i < secondSampleCount; i++) {
+              const v = pcm[srcSecondBase + i];
+              if (v - v === 0) {
+                ringSamples[i] = v;
+              } else {
+                ringSamples[i] = 0.0;
+                sanitizedWrite += 1;
+              }
             }
           }
         }
@@ -2343,18 +2371,24 @@
         }
         if (typeof Atomics.compareExchange === 'function') {
           let expected = rawRead;
-          for (let attempt = 0; attempt < 4; attempt++) {
+          let committed = false;
+          for (let attempt = 0; attempt < 16; attempt++) {
             const observed = Atomics.compareExchange(this._ctrl, HDR_READ_CURSOR, expected, nextRead);
             if (observed === expected) {
+              committed = true;
               break;
             }
             const obsNorm = this._normalizeCursor(observed);
             let ahead = nextRead - obsNorm;
             if (ahead < 0) ahead += this._modulus;
             if (ahead === 0 || ahead > cap) {
+              committed = true;
               break;
             }
             expected = observed;
+          }
+          if (!committed) {
+            Atomics.store(this._ctrl, HDR_READ_CURSOR, nextRead);
           }
         } else {
           Atomics.store(this._ctrl, HDR_READ_CURSOR, nextRead);
@@ -2673,7 +2707,7 @@
       const requireExpected =
         typeof expectedReadCursor === 'number' && Number.isFinite(expectedReadCursor);
       const hasCas = typeof Atomics.compareExchange === 'function';
-      const maxAttempts = requireExpected ? 1 : 4;
+      const maxAttempts = requireExpected ? 1 : 16;
       let rawRead = requireExpected
         ? expectedReadCursor | 0
         : Atomics.load(this._ctrl, HDR_READ_CURSOR);

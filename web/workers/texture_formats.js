@@ -18,6 +18,17 @@
   const BGRA8UNORM_STORAGE_FEATURE = 'bgra8unorm-storage';
   const RG11B10UFLOAT_RENDERABLE_FEATURE = 'rg11b10ufloat-renderable';
   const FLOAT32_FILTERABLE_FEATURE = 'float32-filterable';
+  const EMPTY_UINT8 = new Uint8Array(0);
+  const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const FEAT_BC = 1 << 0;
+  const FEAT_BC_SLICED_3D = 1 << 1;
+  const FEAT_TIER1 = 1 << 2;
+  const FEAT_CHROMIUM_UNORM16 = 1 << 3;
+  const FEAT_D32S8 = 1 << 4;
+  const FEAT_BGRA8_STORAGE = 1 << 5;
+  const FEAT_RG11_RENDERABLE = 1 << 6;
+  const FEAT_F32_FILTERABLE = 1 << 7;
+  const FEATURE_MASK_CACHE = new WeakMap();
 
   const SRGB_SIBLING_FORMATS = Object.freeze({
     rgba8unorm: 'rgba8unorm-srgb',
@@ -1232,6 +1243,9 @@
     if (!buf || typeof buf !== 'object') {
       return false;
     }
+    if (buf instanceof ArrayBuffer) {
+      return false;
+    }
     if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
       return true;
     }
@@ -1412,9 +1426,8 @@
         copied: false,
       };
       if (requiredBytes === 0) {
-        const empty = new Uint8Array(0);
-        dst.buffer = empty;
-        dst.view = empty;
+        dst.buffer = EMPTY_UINT8;
+        dst.view = EMPTY_UINT8;
         dst.reused = false;
         dst.pooled = false;
         dst.oversized = false;
@@ -1526,7 +1539,7 @@
     dst.oversized = false;
 
     if (requiredBytes === 0) {
-      dst.view = new Uint8Array(0);
+      dst.view = EMPTY_UINT8;
       return dst;
     }
     if (!scratchOrOptions) {
@@ -1612,24 +1625,16 @@
   function selectDxgiDescriptorForFeatures(code, supportedFeatures) {
     const entry = DXGI_FORMAT_TABLE[code];
     const req = entry.requiresFeature;
-    if (req === null) {
-      return entry;
-    }
+    if (req === null) return entry;
+    const mask = computeFeatureMask(supportedFeatures);
     if (req === TEXTURE_COMPRESSION_BC_FEATURE) {
-      return hasSupportedFeature(supportedFeatures, TEXTURE_COMPRESSION_BC_FEATURE)
-        ? entry
-        : DXGI_FALLBACK_TABLE[code];
+      return (mask & FEAT_BC) !== 0 ? entry : DXGI_FALLBACK_TABLE[code];
     }
     if (req === DEPTH32FLOAT_STENCIL8_FEATURE) {
-      return hasSupportedFeature(supportedFeatures, DEPTH32FLOAT_STENCIL8_FEATURE)
-        ? entry
-        : DXGI_FALLBACK_TABLE[code];
+      return (mask & FEAT_D32S8) !== 0 ? entry : DXGI_FALLBACK_TABLE[code];
     }
     if (req === TEXTURE_FORMATS_TIER1_FEATURE) {
-      return hasSupportedFeature(supportedFeatures, TEXTURE_FORMATS_TIER1_FEATURE) ||
-        hasSupportedFeature(supportedFeatures, CHROMIUM_UNORM16_FEATURE)
-        ? entry
-        : DXGI_FALLBACK_TABLE[code];
+      return (mask & (FEAT_TIER1 | FEAT_CHROMIUM_UNORM16)) !== 0 ? entry : DXGI_FALLBACK_TABLE[code];
     }
     return entry;
   }
@@ -1697,23 +1702,17 @@
       (info !== null && info.requiresFeature === TEXTURE_COMPRESSION_BC_FEATURE) ||
       (info === null && BC_FORMAT_PATTERN.test(normalized))
     ) {
+      const mask = computeFeatureMask(deviceFeatures);
       if (dimension === '3d') {
-        return hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_SLICED_3D_FEATURE)
-          ? SUPPORT_BC3D_OK
-          : SUPPORT_BC3D_MISSING;
+        return (mask & FEAT_BC_SLICED_3D) !== 0 ? SUPPORT_BC3D_OK : SUPPORT_BC3D_MISSING;
       }
-      return hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_FEATURE)
-        ? SUPPORT_BC_OK
-        : SUPPORT_BC_MISSING;
+      return (mask & FEAT_BC) !== 0 ? SUPPORT_BC_OK : SUPPORT_BC_MISSING;
     }
 
     if (NORM16_TEXTURE_FORMATS.has(normalized)) {
-      if (hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE)) {
-        return SUPPORT_NORM16_TIER1_OK;
-      }
-      if (hasSupportedFeature(deviceFeatures, CHROMIUM_UNORM16_FEATURE)) {
-        return SUPPORT_NORM16_CHROMIUM_OK;
-      }
+      const mask = computeFeatureMask(deviceFeatures);
+      if ((mask & FEAT_TIER1) !== 0) return SUPPORT_NORM16_TIER1_OK;
+      if ((mask & FEAT_CHROMIUM_UNORM16) !== 0) return SUPPORT_NORM16_CHROMIUM_OK;
       return normalized.startsWith('rgba')
         ? SUPPORT_NORM16_MISSING_RGBA
         : normalized.startsWith('rg')
@@ -1722,7 +1721,7 @@
     }
 
     if (normalized === 'depth32float-stencil8') {
-      return hasSupportedFeature(deviceFeatures, DEPTH32FLOAT_STENCIL8_FEATURE)
+      return (computeFeatureMask(deviceFeatures) & FEAT_D32S8) !== 0
         ? SUPPORT_D32S8_OK
         : SUPPORT_D32S8_MISSING;
     }
@@ -1813,13 +1812,13 @@
     }
 
     if (normalized === 'bgra8unorm') {
-      return hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)
+      return (computeFeatureMask(deviceFeatures) & FEAT_BGRA8_STORAGE) !== 0
         ? STORAGE_OK_BY_FORMAT.bgra8unorm
         : STORAGE_MISSING_BGRA;
     }
 
     if (TIER1_STORAGE_TEXTURE_FORMATS.has(normalized)) {
-      return hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE)
+      return (computeFeatureMask(deviceFeatures) & FEAT_TIER1) !== 0
         ? STORAGE_OK_MAP.get(normalized)
         : STORAGE_MISSING_TIER1;
     }
@@ -1830,7 +1829,7 @@
         return STORAGE_SRGB_RGBA8;
       }
       if (linearSibling === 'bgra8unorm') {
-        return hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)
+        return (computeFeatureMask(deviceFeatures) & FEAT_BGRA8_STORAGE) !== 0
           ? STORAGE_SRGB_BGRA8
           : STORAGE_MISSING_BGRA;
       }
@@ -1885,15 +1884,12 @@
   function buildTextureFormatCapabilities(fmt, info, dimension, deviceFeatures) {
     const support = classifyTextureFormatSupportCore(fmt, info, dimension, deviceFeatures);
     const storageRes = resolveStorageCompatibleFormatCore(fmt, info, deviceFeatures);
-    const hasTier1 = hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE);
-    const hasNorm16 =
-      hasTier1 || hasSupportedFeature(deviceFeatures, CHROMIUM_UNORM16_FEATURE);
-    const hasRg11Renderable = hasSupportedFeature(deviceFeatures, RG11B10UFLOAT_RENDERABLE_FEATURE);
-    const hasFloat32Filterable = hasSupportedFeature(deviceFeatures, FLOAT32_FILTERABLE_FEATURE);
-    const hasBcSliced3d = hasSupportedFeature(
-      deviceFeatures,
-      TEXTURE_COMPRESSION_BC_SLICED_3D_FEATURE
-    );
+    const mask = computeFeatureMask(deviceFeatures);
+    const hasTier1 = (mask & FEAT_TIER1) !== 0;
+    const hasNorm16 = (mask & (FEAT_TIER1 | FEAT_CHROMIUM_UNORM16)) !== 0;
+    const hasRg11Renderable = (mask & FEAT_RG11_RENDERABLE) !== 0;
+    const hasFloat32Filterable = (mask & FEAT_F32_FILTERABLE) !== 0;
+    const hasBcSliced3d = (mask & FEAT_BC_SLICED_3D) !== 0;
 
     const renderable =
       fmt === 'rg11b10ufloat'
@@ -1960,25 +1956,43 @@
   }
 
   function computeFeatureMask(deviceFeatures) {
-    if (!deviceFeatures) return 0;
+    if (!deviceFeatures || typeof deviceFeatures !== 'object') return 0;
+    const isSetLike = typeof deviceFeatures.has === 'function';
+    const isArr = !isSetLike && Array.isArray(deviceFeatures);
+    const trackLen = isSetLike
+      ? typeof deviceFeatures.size === 'number'
+        ? deviceFeatures.size
+        : -2
+      : isArr
+        ? deviceFeatures.length
+        : -2;
+    if (trackLen >= 0) {
+      const cached = FEATURE_MASK_CACHE.get(deviceFeatures);
+      if (cached !== undefined && cached.len === trackLen) {
+        return cached.mask;
+      }
+    }
     let mask = 0;
-    if (hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_FEATURE)) mask |= 1 << 0;
-    if (hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_SLICED_3D_FEATURE)) mask |= 1 << 1;
-    if (hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE)) mask |= 1 << 2;
-    if (hasSupportedFeature(deviceFeatures, CHROMIUM_UNORM16_FEATURE)) mask |= 1 << 3;
-    if (hasSupportedFeature(deviceFeatures, DEPTH32FLOAT_STENCIL8_FEATURE)) mask |= 1 << 4;
-    if (hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)) mask |= 1 << 5;
-    if (hasSupportedFeature(deviceFeatures, RG11B10UFLOAT_RENDERABLE_FEATURE)) mask |= 1 << 6;
-    if (hasSupportedFeature(deviceFeatures, FLOAT32_FILTERABLE_FEATURE)) mask |= 1 << 7;
+    if (hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_FEATURE)) mask |= FEAT_BC;
+    if (hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_SLICED_3D_FEATURE)) mask |= FEAT_BC_SLICED_3D;
+    if (hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE)) mask |= FEAT_TIER1;
+    if (hasSupportedFeature(deviceFeatures, CHROMIUM_UNORM16_FEATURE)) mask |= FEAT_CHROMIUM_UNORM16;
+    if (hasSupportedFeature(deviceFeatures, DEPTH32FLOAT_STENCIL8_FEATURE)) mask |= FEAT_D32S8;
+    if (hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)) mask |= FEAT_BGRA8_STORAGE;
+    if (hasSupportedFeature(deviceFeatures, RG11B10UFLOAT_RENDERABLE_FEATURE)) mask |= FEAT_RG11_RENDERABLE;
+    if (hasSupportedFeature(deviceFeatures, FLOAT32_FILTERABLE_FEATURE)) mask |= FEAT_F32_FILTERABLE;
+    if (trackLen >= 0) {
+      FEATURE_MASK_CACHE.set(deviceFeatures, { len: trackLen, mask });
+    }
     return mask;
   }
 
   function isFormatMultisampleable(fmt, info, deviceFeatures, supportSupported) {
     if (fmt === 'rg11b10ufloat') {
-      return hasSupportedFeature(deviceFeatures, RG11B10UFLOAT_RENDERABLE_FEATURE);
+      return (computeFeatureMask(deviceFeatures) & FEAT_RG11_RENDERABLE) !== 0;
     }
     if (NORM16_TEXTURE_FORMATS.has(fmt)) {
-      return hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE);
+      return (computeFeatureMask(deviceFeatures) & FEAT_TIER1) !== 0;
     }
     if (fmt === 'depth32float-stencil8') {
       return supportSupported;
@@ -3680,14 +3694,55 @@
     dest.view = null;
 
     if (alignedBytesPerRow === unalignedBytesPerRow) {
-      dst.set(src.subarray(0, dstBytes), 0);
+      if (src.byteLength === dstBytes) {
+        dst.set(src, 0);
+      } else {
+        dst.set(src.subarray(0, dstBytes), 0);
+      }
+      return dst;
+    }
+
+    if (
+      rowCount >= 2 &&
+      unalignedBytesPerRow >= 16 &&
+      (unalignedBytesPerRow & 3) === 0 &&
+      (alignedBytesPerRow & 3) === 0 &&
+      (src.byteOffset & 3) === 0 &&
+      (dst.byteOffset & 3) === 0 &&
+      (src.byteLength & 3) === 0 &&
+      (dst.byteLength & 3) === 0
+    ) {
+      const sU32 = new Uint32Array(src.buffer, src.byteOffset, src.byteLength >>> 2);
+      const dU32 = new Uint32Array(dst.buffer, dst.byteOffset, dst.byteLength >>> 2);
+      const srcRowW = unalignedBytesPerRow >>> 2;
+      const dstRowW = alignedBytesPerRow >>> 2;
+      const w4 = srcRowW & ~3;
+      for (let row = 0; row < rowCount; row += 1) {
+        const sBase = row * srcRowW;
+        const dBase = row * dstRowW;
+        let w = 0;
+        for (; w < w4; w += 4) {
+          dU32[dBase + w] = sU32[sBase + w];
+          dU32[dBase + w + 1] = sU32[sBase + w + 1];
+          dU32[dBase + w + 2] = sU32[sBase + w + 2];
+          dU32[dBase + w + 3] = sU32[sBase + w + 3];
+        }
+        for (; w < srcRowW; w += 1) {
+          dU32[dBase + w] = sU32[sBase + w];
+        }
+        if (usingScratch) {
+          dU32.fill(0, dBase + srcRowW, dBase + dstRowW);
+        }
+      }
       return dst;
     }
 
     for (let row = 0; row < rowCount; row += 1) {
       const srcOffset = row * unalignedBytesPerRow;
       const dstOffset = row * alignedBytesPerRow;
-      dst.set(src.subarray(srcOffset, srcOffset + unalignedBytesPerRow), dstOffset);
+      for (let i = 0; i < unalignedBytesPerRow; i += 1) {
+        dst[dstOffset + i] = src[srcOffset + i];
+      }
       if (usingScratch) {
         dst.fill(0, dstOffset + unalignedBytesPerRow, dstOffset + alignedBytesPerRow);
       }
@@ -3738,21 +3793,49 @@
     dest.view = null;
     const hasTrailingPad = bytesPerRow > unalignedBytesPerRow;
 
-    for (let z = 0; z < depthOrLayers; z += 1) {
-      const srcSliceBase = z * srcSliceBytes;
-      const dstSliceBase = z * rowsPerImage * bytesPerRow;
-      for (let y = 0; y < height; y += 1) {
-        const srcRow = srcSliceBase + y * srcBytesPerRow;
-        const dstRow = dstSliceBase + y * bytesPerRow;
-        for (let x = 0; x < width; x += 1) {
-          const outOff = dstRow + (x << 2);
-          dst[outOff] = 0;
-          dst[outOff + 1] = 0;
-          dst[outOff + 2] = 0;
-          dst[outOff + 3] = src[srcRow + x];
+    if (IS_LITTLE_ENDIAN && (dst.byteOffset & 3) === 0 && (bytesPerRow & 3) === 0 && (totalBytes & 3) === 0) {
+      const dstU32 = new Uint32Array(dst.buffer, dst.byteOffset, totalBytes >>> 2);
+      const strideU32 = bytesPerRow >>> 2;
+      const sliceStrideU32 = rowsPerImage * strideU32;
+      const w4 = width & ~3;
+      for (let z = 0; z < depthOrLayers; z += 1) {
+        const srcSliceBase = z * srcSliceBytes;
+        const dstSliceU32 = z * sliceStrideU32;
+        for (let y = 0; y < height; y += 1) {
+          const srcRow = srcSliceBase + y * srcBytesPerRow;
+          const dstRowU32 = dstSliceU32 + y * strideU32;
+          let x = 0;
+          for (; x < w4; x += 4) {
+            dstU32[dstRowU32 + x] = (src[srcRow + x] << 24) >>> 0;
+            dstU32[dstRowU32 + x + 1] = (src[srcRow + x + 1] << 24) >>> 0;
+            dstU32[dstRowU32 + x + 2] = (src[srcRow + x + 2] << 24) >>> 0;
+            dstU32[dstRowU32 + x + 3] = (src[srcRow + x + 3] << 24) >>> 0;
+          }
+          for (; x < width; x += 1) {
+            dstU32[dstRowU32 + x] = (src[srcRow + x] << 24) >>> 0;
+          }
+          if (usingScratch && hasTrailingPad) {
+            dstU32.fill(0, dstRowU32 + width, dstRowU32 + strideU32);
+          }
         }
-        if (usingScratch && hasTrailingPad) {
-          dst.fill(0, dstRow + unalignedBytesPerRow, dstRow + bytesPerRow);
+      }
+    } else {
+      for (let z = 0; z < depthOrLayers; z += 1) {
+        const srcSliceBase = z * srcSliceBytes;
+        const dstSliceBase = z * rowsPerImage * bytesPerRow;
+        for (let y = 0; y < height; y += 1) {
+          const srcRow = srcSliceBase + y * srcBytesPerRow;
+          const dstRow = dstSliceBase + y * bytesPerRow;
+          for (let x = 0; x < width; x += 1) {
+            const outOff = dstRow + (x << 2);
+            dst[outOff] = 0;
+            dst[outOff + 1] = 0;
+            dst[outOff + 2] = 0;
+            dst[outOff + 3] = src[srcRow + x];
+          }
+          if (usingScratch && hasTrailingPad) {
+            dst.fill(0, dstRow + unalignedBytesPerRow, dstRow + bytesPerRow);
+          }
         }
       }
     }

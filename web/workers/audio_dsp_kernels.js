@@ -2215,6 +2215,40 @@
     return out;
   }
 
+  function catmullRomBoundary(s0, s1, s2, atLast, i0, prevCount, prevFrames, src, ch, c, frac) {
+    let sm = 0.0, hasSm = false;
+    if (i0 >= 2) {
+      const v = src[(i0 - 2) * ch + c];
+      sm = v - v === 0 ? v : 0.0;
+      hasSm = true;
+    } else if (i0 === 1 && prevCount >= 1) {
+      sm = prevFrames[ch + c]; hasSm = true;
+    } else if (i0 === 0 && prevCount >= 2) {
+      sm = prevFrames[c]; hasSm = true;
+    }
+    const hasSm2 = i0 >= 3;
+    const rawSm2 = hasSm2 ? src[(i0 - 3) * ch + c] : 0.0;
+    const sm2 = rawSm2 - rawSm2 === 0 ? rawSm2 : 0.0;
+    const y2 = atLast
+      ? hasSm2 ? 4.0 * s1 - 6.0 * s0 + 4.0 * sm - sm2 : hasSm ? 3.0 * s1 - 3.0 * s0 + sm : 2.0 * s1 - s0
+      : s2;
+    const y3 = hasSm2
+      ? 5.0 * y2 - 10.0 * s1 + 10.0 * s0 - 5.0 * sm + sm2
+      : hasSm ? 4.0 * y2 - 6.0 * s1 + 4.0 * s0 - sm : 3.0 * y2 - 3.0 * s1 + s0;
+    return catmullRom(s0, s1, y2, y3, frac);
+  }
+
+  function resolveResampleOut(opts, sampleCount, returnBacking) {
+    if (opts.output instanceof Float32Array && opts.output.length >= sampleCount) {
+      return returnBacking || opts.output.length === sampleCount ? opts.output : opts.output.subarray(0, sampleCount);
+    }
+    if (opts.scratch) {
+      if (returnBacking && typeof opts.scratch.acquireFloat32Backing === 'function') return opts.scratch.acquireFloat32Backing('resample', sampleCount);
+      if (typeof opts.scratch.acquireFloat32 === 'function') return opts.scratch.acquireFloat32('resample', sampleCount);
+    }
+    return new Float32Array(sampleCount);
+  }
+
   function saveResamplerCarryFrames(state, src, srcFrames, channels) {
     const needed = channels * 2;
     let prev = state.prevFrames;
@@ -2340,10 +2374,13 @@
       opts.srcFrames !== undefined
         ? Math.min(sanitizeNonNegInt(opts.srcFrames, 0), maxSrcFrames)
         : maxSrcFrames;
+    const statsObj = opts.stats && typeof opts.stats === 'object' ? opts.stats : null;
     if (srcFrames <= 0) {
-      return EMPTY_FLOAT32;
+      if (statsObj) statsObj.outputFrames = 0;
+      return opts.returnBacking === true && opts.output instanceof Float32Array ? opts.output : EMPTY_FLOAT32;
     }
 
+    const returnBacking = Boolean(opts.returnBacking);
     const state = opts.state && typeof opts.state === 'object' ? opts.state : null;
     const EPS = 1e-12;
     let clipped = 0;
@@ -2377,52 +2414,32 @@
         );
       }
       const totalSamples = srcFrames * channels;
-      let out;
-      if (opts.output instanceof Float32Array && opts.output.length >= totalSamples) {
-        out =
-          opts.output.length === totalSamples
-            ? opts.output
-            : opts.output.subarray(0, totalSamples);
-      } else if (opts.scratch && typeof opts.scratch.acquireFloat32 === 'function') {
-        out = opts.scratch.acquireFloat32('resample', totalSamples);
-      } else {
-        out = new Float32Array(totalSamples);
-      }
+      const out = resolveResampleOut(opts, totalSamples, returnBacking);
       const negKnee = -knee;
       const headroom = 1.0 - knee;
       if (softClip) {
         for (let i = 0; i < totalSamples; i++) {
           let v = src[i];
-          if (v - v !== 0) {
-            v = 0.0;
-            nanSanitized += 1;
-          } else if (v > knee) {
-            clipped += 1;
-            v = softLimitPositive(v, knee, headroom);
-          } else if (v < negKnee) {
-            clipped += 1;
-            v = -softLimitPositive(-v, knee, headroom);
-          }
+          if (v - v !== 0) { v = 0.0; nanSanitized += 1; }
+          else if (v > knee) { clipped += 1; v = softLimitPositive(v, knee, headroom); }
+          else if (v < negKnee) { clipped += 1; v = -softLimitPositive(-v, knee, headroom); }
           out[i] = v;
         }
       } else {
         for (let i = 0; i < totalSamples; i++) {
           const v = src[i];
-          if (v - v === 0) {
-            out[i] = v;
-          } else {
-            out[i] = 0.0;
-            nanSanitized += 1;
-          }
+          if (v - v === 0) out[i] = v;
+          else { out[i] = 0.0; nanSanitized += 1; }
         }
       }
       if (state) {
         saveResamplerCarryFrames(state, src, srcFrames, channels);
         state.phase = 0.0;
       }
-      if (opts.stats && typeof opts.stats === 'object') {
-        opts.stats.nanSanitizedSamples = (opts.stats.nanSanitizedSamples || 0) + nanSanitized;
-        opts.stats.clippedSamples = (opts.stats.clippedSamples || 0) + clipped;
+      if (statsObj) {
+        statsObj.outputFrames = srcFrames;
+        statsObj.nanSanitizedSamples = (statsObj.nanSanitizedSamples || 0) + nanSanitized;
+        statsObj.clippedSamples = (statsObj.clippedSamples || 0) + clipped;
       }
       return out;
     }
@@ -2435,11 +2452,13 @@
         saveResamplerCarryFrames(state, src, srcFrames, channels);
         const rem = startPhase - srcFrames;
         state.phase = Math.abs(rem) < EPS ? 0.0 : rem;
+        if (statsObj) statsObj.outputFrames = 0;
         return EMPTY_FLOAT32;
       }
       outFrames = Math.floor((lastFrame - startPhase + EPS) / step) + 1;
     } else {
       if (srcFrames - startPhase <= EPS) {
+        if (statsObj) statsObj.outputFrames = 0;
         return EMPTY_FLOAT32;
       }
       outFrames = Math.floor((srcFrames - startPhase - EPS) / step) + 1;
@@ -2460,21 +2479,11 @@
     }
 
     const outSampleCount = outFrames * channels;
-    let out;
-    if (opts.output instanceof Float32Array && opts.output.length >= outSampleCount) {
-      out =
-        opts.output.length === outSampleCount
-          ? opts.output
-          : opts.output.subarray(0, outSampleCount);
-    } else if (opts.scratch && typeof opts.scratch.acquireFloat32 === 'function') {
-      out = opts.scratch.acquireFloat32('resample', outSampleCount);
-    } else {
-      out = new Float32Array(outSampleCount);
-    }
+    const out = resolveResampleOut(opts, outSampleCount, returnBacking);
     const negKnee = -knee;
     const headroom = 1.0 - knee;
 
-    if (channels === 2 && !softClip) {
+    if (channels === 2) {
       for (let f = 0; f < outFrames; f++) {
         const pos = startPhase + f * step;
         let i0 = Math.floor(pos);
@@ -2493,44 +2502,49 @@
           if (l1 - l1 !== 0) { l1 = 0.0; nanSanitized += 1; }
           if (r1 - r1 !== 0) { r1 = 0.0; nanSanitized += 1; }
         }
-        const outBase = f << 1;
-        if (frac <= 0 || i0 >= lastFrame) {
-          out[outBase] = l1;
-          out[outBase + 1] = r1;
+        let vL, vR;
+        if (frac <= 0 || (i0 >= lastFrame && lastFrame < 1 && prevCount < 1)) {
+          vL = l1; vR = r1;
         } else {
-          const b2 = (i0 + 1) << 1;
-          let l2 = src[b2], r2 = src[b2 + 1];
-          if (l2 - l2 !== 0) { l2 = 0.0; nanSanitized += 1; }
-          if (r2 - r2 !== 0) { r2 = 0.0; nanSanitized += 1; }
-          let l0, r0;
+          let l0, r0, l2 = 0.0, r2 = 0.0, l3, r3;
+          const atLast = i0 >= lastFrame;
+          if (!atLast) {
+            const b2 = (i0 + 1) << 1;
+            l2 = src[b2]; r2 = src[b2 + 1];
+            if (l2 - l2 !== 0) { l2 = 0.0; nanSanitized += 1; }
+            if (r2 - r2 !== 0) { r2 = 0.0; nanSanitized += 1; }
+          }
           if (i0 >= 1) {
             const b0 = (i0 - 1) << 1;
             l0 = src[b0]; r0 = src[b0 + 1];
             if (l0 - l0 !== 0) l0 = 0.0;
             if (r0 - r0 !== 0) r0 = 0.0;
-          } else if (i0 === 0 && prevCount >= 1) {
-            l0 = prevFrames[2]; r0 = prevFrames[3];
-          } else if (i0 === -1 && prevCount >= 2) {
-            l0 = prevFrames[0]; r0 = prevFrames[1];
-          } else {
-            l0 = 2.0 * l1 - l2; r0 = 2.0 * r1 - r2;
-          }
-          let l3, r3;
-          if (i0 + 2 <= lastFrame) {
+          } else if (i0 === 0 && prevCount >= 1) { l0 = prevFrames[2]; r0 = prevFrames[3]; }
+          else if (i0 === -1 && prevCount >= 2) { l0 = prevFrames[0]; r0 = prevFrames[1]; }
+          else { l0 = 2.0 * l1 - l2; r0 = 2.0 * r1 - r2; }
+          if (!atLast && i0 + 2 <= lastFrame) {
             const b3 = (i0 + 2) << 1;
             l3 = src[b3]; r3 = src[b3 + 1];
             if (l3 - l3 !== 0) l3 = 0.0;
             if (r3 - r3 !== 0) r3 = 0.0;
+            vL = catmullRom(l0, l1, l2, l3, frac);
+            vR = catmullRom(r0, r1, r2, r3, frac);
           } else {
-            l3 = 2.0 * l2 - l1; r3 = 2.0 * r2 - r1;
+            vL = catmullRomBoundary(l0, l1, l2, atLast, i0, prevCount, prevFrames, src, 2, 0, frac);
+            vR = catmullRomBoundary(r0, r1, r2, atLast, i0, prevCount, prevFrames, src, 2, 1, frac);
           }
-          let vL = catmullRom(l0, l1, l2, l3, frac);
-          let vR = catmullRom(r0, r1, r2, r3, frac);
           if (vL - vL !== 0) { vL = 0.0; nanSanitized += 1; }
           if (vR - vR !== 0) { vR = 0.0; nanSanitized += 1; }
-          out[outBase] = vL;
-          out[outBase + 1] = vR;
         }
+        if (softClip) {
+          if (vL > knee) { clipped += 1; vL = softLimitPositive(vL, knee, headroom); }
+          else if (vL < negKnee) { clipped += 1; vL = -softLimitPositive(-vL, knee, headroom); }
+          if (vR > knee) { clipped += 1; vR = softLimitPositive(vR, knee, headroom); }
+          else if (vR < negKnee) { clipped += 1; vR = -softLimitPositive(-vR, knee, headroom); }
+        }
+        const outBase = f << 1;
+        out[outBase] = vL;
+        out[outBase + 1] = vR;
       }
     } else {
       for (let f = 0; f < outFrames; f++) {
@@ -2541,6 +2555,7 @@
         if (i0 === -1 && prevCount < 1) i0 = 0;
         const frac = pos - i0;
         const outBase = f * channels;
+        const atLast = i0 >= lastFrame;
         const b1 = i0 >= 0 ? i0 * channels : 0;
         const b2 = (i0 + 1) * channels;
         const b0 = i0 >= 1 ? (i0 - 1) * channels : 0;
@@ -2549,12 +2564,14 @@
           let s1 = i0 < 0 ? prevFrames[channels + c] : src[b1 + c];
           if (i0 >= 0 && s1 - s1 !== 0) { s1 = 0.0; nanSanitized += 1; }
           let val;
-          if (frac <= 0 || i0 >= lastFrame) {
+          if (frac <= 0 || (atLast && lastFrame < 1 && prevCount < 1)) {
             val = s1;
           } else {
-            let s2 = src[b2 + c];
-            if (s2 - s2 !== 0) { s2 = 0.0; nanSanitized += 1; }
-            let s0;
+            let s0, s2 = 0.0;
+            if (!atLast) {
+              s2 = src[b2 + c];
+              if (s2 - s2 !== 0) { s2 = 0.0; nanSanitized += 1; }
+            }
             if (i0 >= 1) {
               s0 = src[b0 + c];
               if (s0 - s0 !== 0) s0 = 0.0;
@@ -2565,14 +2582,13 @@
             } else {
               s0 = 2.0 * s1 - s2;
             }
-            let s3;
-            if (i0 + 2 <= lastFrame) {
-              s3 = src[b3 + c];
+            if (!atLast && i0 + 2 <= lastFrame) {
+              let s3 = src[b3 + c];
               if (s3 - s3 !== 0) s3 = 0.0;
+              val = catmullRom(s0, s1, s2, s3, frac);
             } else {
-              s3 = 2.0 * s2 - s1;
+              val = catmullRomBoundary(s0, s1, s2, atLast, i0, prevCount, prevFrames, src, channels, c, frac);
             }
-            val = catmullRom(s0, s1, s2, s3, frac);
             if (val - val !== 0) { val = 0.0; nanSanitized += 1; }
           }
           if (softClip) {
@@ -2593,10 +2609,11 @@
       state.phase = nextPhase;
     }
 
-    if (opts.stats && typeof opts.stats === 'object') {
-      opts.stats.resampledFrames = (opts.stats.resampledFrames || 0) + outFrames;
-      opts.stats.nanSanitizedSamples = (opts.stats.nanSanitizedSamples || 0) + nanSanitized;
-      opts.stats.clippedSamples = (opts.stats.clippedSamples || 0) + clipped;
+    if (statsObj) {
+      statsObj.outputFrames = outFrames;
+      statsObj.resampledFrames = (statsObj.resampledFrames || 0) + outFrames;
+      statsObj.nanSanitizedSamples = (statsObj.nanSanitizedSamples || 0) + nanSanitized;
+      statsObj.clippedSamples = (statsObj.clippedSamples || 0) + clipped;
     }
 
     return out;
