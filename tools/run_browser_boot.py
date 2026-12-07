@@ -2768,8 +2768,8 @@ def build_chrome_args(
         f"--user-data-dir={user_data_dir}",
         f"--remote-debugging-port={cdp_port}",
         "--enable-unsafe-webgpu",
-        "--no-first-run",
-        "--no-default-browser-check",
+        "--no-first-run", "--no-default-browser-check",
+        "--gpu-disk-cache-size-kb=524288",  # Dawn blob cache (DXIL + PSOs): LRU, 6 MiB by default
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
