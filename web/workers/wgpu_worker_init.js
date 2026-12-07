@@ -1212,6 +1212,7 @@
         stallVramPressureBytes: initPayload.stallVramPressureBytes ?? options.stallVramPressureBytes,
         stallTextureChurnInterval: initPayload.stallTextureChurnInterval ?? options.stallTextureChurnInterval,
         lazyPso: initPayload.lazyPso ?? options.lazyPso,
+        pipelineBudget: initPayload.pipelineBudget ?? options.pipelineBudget, // #2419 ?pipelineBudget=N (0 = off)
         prioritizeGraphics:
           initPayload.prioritizeGraphics !== undefined
             ? initPayload.prioritizeGraphics

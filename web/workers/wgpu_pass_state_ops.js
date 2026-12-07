@@ -509,6 +509,7 @@
       }
       pass.setPipeline(pipeline);
       s.pipeline = pipeline;
+      if (processor._pipelineBudget) processor._pipelineBudget.noteUsedObject(pipeline);
       return true;
     };
 

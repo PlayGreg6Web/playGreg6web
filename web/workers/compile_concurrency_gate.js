@@ -62,6 +62,21 @@
     return null;
   }
 
+  // Compiled-pipeline memory budget (#2419, pipeline_memory_budget.js); null when unavailable.
+  function resolvePipelineBudgetModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6PipelineMemoryBudget) return globalThis.PlayGta6PipelineMemoryBudget;
+    try {
+      if (typeof importScripts === 'function') {
+        importScripts('./pipeline_memory_budget.js');
+        return (typeof globalThis !== 'undefined' && globalThis.PlayGta6PipelineMemoryBudget) || null;
+      }
+      if (typeof require === 'function') return require('./pipeline_memory_budget.js');
+    } catch (_) {
+      // Optional sibling module.
+    }
+    return null;
+  }
+
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
     PREWARM: -10,
@@ -1264,6 +1279,12 @@
     }
     const lazyPsoMod = resolveLazyPsoModule();
     if (lazyPsoMod) lazyPsoMod.applyLazyPsoCompile(asyncCacheOpts, opts, { isBrowser, hasExplicitConcurrency });
+    const budgetMod = host && typeof host === 'object' ? resolvePipelineBudgetModule() : null;
+    const budget = budgetMod ? budgetMod.createForProcessor(host, opts, { isBrowser }) : null;
+    if (budget) {
+      asyncCacheOpts.pipelineBudget = budget;
+      host._pipelineBudget = budget;
+    }
     return asyncCacheOpts;
   }
 

@@ -749,6 +749,8 @@
     proc._inFlightRangedShaders.clear();
     proc._clearRangedShaderCompileQueue();
     proc._pendingRangedPipelines.clear();
+    if (proc._releasedPipelines) proc._releasedPipelines.clear();
+    if (proc._pipelineBudget) proc._pipelineBudget.reset();
     proc.pipelines.clear();
     proc._pipelineMeta.clear();
     if (proc._diagnosticsTracker && typeof proc._diagnosticsTracker.reset === 'function') {

@@ -39,6 +39,7 @@
 
     TargetProto._bindRenderPipelineOnPass = function _bindRenderPipelineOnPass(processor, pass, pipelineId, fallbackPipeline, renderStateExt) {
       const ps = processor._presentState;
+      if (processor._pipelineBudget) processor._pipelineBudget.noteUsed('render', pipelineId);
       ps.activePipelineId = pipelineId;
       ps.activePipelineMeta = processor._pipelineMeta.get(pipelineId) || null;
       ps.specializedActiveKey = null;
@@ -536,6 +537,7 @@
               }
               const pipeline = processor.computePipelines.get(cmd.pipelineId);
               if (pipeline && pipeline.destroyed !== true && pass) {
+                if (processor._pipelineBudget) processor._pipelineBudget.noteUsed('compute', cmd.pipelineId);
                 try {
                   processor._passSetPipeline(pass, pipeline);
                   ps.activeComputePipeline = pipeline;

@@ -2198,6 +2198,9 @@
       if (kind === 'bindGroup' && bgStage.stageCreate(processor, this, kind, id, opcode, phase, view, payloadOffset, payloadBytes)) {
         return;
       }
+      if ((kindCode === REPLAY_KIND_RENDER_PIPELINE || kindCode === REPLAY_KIND_COMPUTE_PIPELINE) && processor._releasedPipelines) {
+        processor._releasedPipelines.delete(id); // the guest re-created a released id (pipeline_memory_budget.js)
+      }
       const key = makeReplayDepKey(kindCode, id);
       const previous = processor._replayLog.get(key);
       if (previous) {
@@ -2905,6 +2908,8 @@
       processor._inFlightRangedShaders.clear();
       processor._clearRangedShaderCompileQueue();
       processor._pendingRangedPipelines.clear();
+      if (processor._releasedPipelines) processor._releasedPipelines.clear(); // the replay recreates them
+      if (processor._pipelineBudget) processor._pipelineBudget.reset();
       processor.pipelines.clear();
       processor._pipelineMeta.clear();
       processor._specializedFallbackPipelines.clear();

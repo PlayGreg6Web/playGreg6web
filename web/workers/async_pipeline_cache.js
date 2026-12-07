@@ -845,6 +845,7 @@ class AsyncPipelineCache {
     slowCompileThresholdMs,
     shouldDeferStart = null,
     lazyPsoPolicy = null,
+    pipelineBudget = null,
     slotPolicy = null,
     deferStartRetryMs,
     maxDeferStartMs,
@@ -906,6 +907,8 @@ class AsyncPipelineCache {
     this._shouldDeferStart = typeof shouldDeferStart === 'function' ? shouldDeferStart : null;
     // lazy_pso_compile.js (#2419): holds speculative starts behind DEMAND work when enabled, logs `[pso_compile]`.
     this._lazyPso = lazyPsoPolicy && typeof lazyPsoPolicy.holdSpeculative === 'function' ? lazyPsoPolicy : null;
+    // pipeline_memory_budget.js (#2419): over budget or with a deep demand queue only fresh-demand compiles start.
+    this._pipelineBudget = pipelineBudget && typeof pipelineBudget.shouldHold === 'function' ? pipelineBudget : null;
     this._deferStartRetryMs = Math.max(1, normalizePacingMs(deferStartRetryMs, 16));
     this._maxDeferStartMs = normalizePacingMs(maxDeferStartMs, 250);
     this._setTimeoutFn = typeof setTimeoutFn === 'function' ? setTimeoutFn : (typeof setTimeout === 'function' ? setTimeout : null);
@@ -1127,6 +1130,7 @@ class AsyncPipelineCache {
   _promoteJobOnDraw(job, opts) {
     const wasSwap = job.isSwapchainTarget;
     if (opts && (opts.swapchainTarget || opts.isSwapchainPass)) job.isSwapchainTarget = true;
+    if (this._pipelineBudget !== null) this._pipelineBudget.stampDemand(job);
     this._markQueuedJobDrawn(job);
     if (job.started) return false;
     if (this._promoteQueuedJob(job, this._resolveDemandPriority(job, opts))) { this._drawPreemptions += 1; return true; }
@@ -1781,6 +1785,7 @@ class AsyncPipelineCache {
           (fallbackOptions && (fallbackOptions.drawn === true || fallbackOptions.demand === true))
         ) {
           existing.job.drawn = true;
+          if (this._pipelineBudget !== null) this._pipelineBudget.stampDemand(existing.job);
         }
         return existing.promise;
       }
@@ -1887,7 +1892,7 @@ class AsyncPipelineCache {
       if (existing.job) {
         if (isSwapchainTarget) existing.job.isSwapchainTarget = true;
         if (!noFailRetry && existing.job.noFailRetry) existing.job.noFailRetry = false;
-        if (isDrawnDemand) this._markQueuedJobDrawn(existing.job);
+        if (isDrawnDemand) { if (this._pipelineBudget !== null) this._pipelineBudget.stampDemand(existing.job); this._markQueuedJobDrawn(existing.job); }
         if (!existing.job.started && isMegaShader && !existing.job.isMegaShader) {
           this._markQueuedJobMega(existing.job, estimatedWgslBytes);
         }
@@ -1998,6 +2003,7 @@ class AsyncPipelineCache {
       dedupeMapKey,
       priority,
       drawn: isDrawnDemand,
+      demandFrame: isDrawnDemand && this._pipelineBudget !== null ? this._pipelineBudget.currentFrame() : -1,
       wgslBytes: estimatedWgslBytes,
       isMegaShader,
       isSwapchainTarget,
@@ -2347,18 +2353,20 @@ class AsyncPipelineCache {
     return bestNonMega;
   }
 
-  _pickBestDemandJob(heap, nonMegaOnly = false, deferMegaCompute = false) {
+  _pickBestDemandJob(heap, nonMegaOnly = false, deferMegaCompute = false, freshOnly = false) {
     const preferNonMega = nonMegaOnly || this._queuedDemandNonMegaCount > 0;
+    const budget = freshOnly ? this._pipelineBudget : null;
     let bestDemand = null;
     for (let i = 0; i < heap.length; i += 1) {
       const cand = heap[i];
       if (!isDemandJob(cand)) continue;
+      if (budget !== null && !budget.isFreshDemand(cand)) continue;
       if (deferMegaCompute && isMegaComputeJob(cand)) continue;
       if (cand.isMegaShader && (preferNonMega || this._megaBlocked())) continue;
       if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) bestDemand = cand;
     }
     if (bestDemand === null) return null;
-    const fair = this._maybePickSymmetricFairCounterpart(heap, bestDemand);
+    const fair = budget === null ? this._maybePickSymmetricFairCounterpart(heap, bestDemand) : null;
     if (fair !== null) return fair;
     this._removeQueuedJob(bestDemand);
     this._updateFairRenderCounter(bestDemand);
@@ -2369,6 +2377,8 @@ class AsyncPipelineCache {
     const heap = this._queue;
     if (heap.length === 0) return null;
     const deferMegaCompute = this._queuedMegaCount > 0 && this._shouldDeferMegaCompute();
+
+    if (this._pipelineBudget !== null && this._pipelineBudget.shouldHold(this)) return this._queuedDemandCount > 0 ? this._pickBestDemandJob(heap, false, deferMegaCompute, true) : null;
 
     const lazyHold = this._lazyPso !== null && this._lazyPso.holdSpeculative(this);
     if (lazyHold || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {

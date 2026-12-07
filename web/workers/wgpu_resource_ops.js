@@ -1551,6 +1551,8 @@
           processor._computePipelineBindGroupLayouts.delete(id); processor._computePipelineReflectionGroups.delete(id);
         }
         if (processor._pendingRangedPipelines.size > 0) processor._pendingRangedPipelines.delete(id);
+        if (processor._releasedPipelines && processor._releasedPipelines.size > 0) processor._releasedPipelines.delete(id);
+        if (processor._pipelineBudget) processor._pipelineBudget.noteRemoved(id);
         if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') processor.asyncPipelineCache.delete(id);
       }
       if (destroyedBuffer || destroyedTexture) this._maybeTrimStagingHelperAfterDestroy(processor);

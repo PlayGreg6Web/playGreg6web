@@ -2854,6 +2854,10 @@ class WgpuCommandProcessor {
   isAsyncPipelinePending(id) {
     const hasLivePipeline = this.pipelines.has(id) || this.computePipelines.has(id);
     if (!hasLivePipeline) {
+      if (this._releasedPipelines && this._releasedPipelines.size > 0 && this._releasedPipelines.has(id)) {
+        this._requestReleasedPipelineRebuild(id);
+        return true;
+      }
       if (this._pendingRangedPipelines && this._pendingRangedPipelines.has(id)) {
         return true;
       }
@@ -3740,6 +3744,12 @@ class WgpuCommandProcessor {
 
   _invalidateActivePassBindGroup(slot) {
     return this._passDispatch.invalidateActivePassBindGroup(this, slot);
+  }
+
+  /** pipeline_memory_budget.js: a draw needs a released pipeline; rebuild it from its create packet. */
+  _requestReleasedPipelineRebuild(id) {
+    const mod = typeof globalThis !== 'undefined' ? globalThis.PlayGta6PipelineMemoryBudget : null;
+    return Boolean(mod && mod.requestRebuild(this, id));
   }
 
   _passSetPipeline(pass, pipeline) {

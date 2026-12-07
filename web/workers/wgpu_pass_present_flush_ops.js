@@ -217,6 +217,7 @@
               );
             }
             if (basePipeline) {
+              if (processor._pipelineBudget) processor._pipelineBudget.noteUsed('render', cmd.pipelineId);
               const compatRes = this._resolvePassCompatibleRenderPipeline(processor, cmd.pipelineId, basePipeline, rsExt, this._scratchPassCompatResult);
               ps.activePipelinePassFormatsChecked = ps.activePassFormats;
               if (compatRes.status === 'pending') {
@@ -438,6 +439,7 @@
               );
             }
             if (pipeline && pipeline.destroyed !== true && pass) {
+              if (processor._pipelineBudget) processor._pipelineBudget.noteUsed('compute', cmd.pipelineId);
               try {
                 processor._passSetPipeline(pass, pipeline);
                 ps.activeComputePipeline = pipeline;
@@ -930,6 +932,7 @@
         const presentTs = processor._getNowMs();
         processor.frameCount += 1;
         processor._presentCount += 1;
+        if (processor._pipelineBudget) processor._pipelineBudget.onFrame();
         if (processor._bgTrace) processor._bgTrace.noteFrame(processor);
         const curWidth =
           (swapchainTexture &&

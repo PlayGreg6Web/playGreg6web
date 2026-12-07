@@ -3625,6 +3625,15 @@
       return true;
     }
     const proc = handler.processor;
+    // pipeline_memory_budget.js: a released pipeline reads as pending; this setPipeline asks for its rebuild.
+    if (proc && proc._releasedPipelines && proc._releasedPipelines.size > 0) {
+      const rel = proc._releasedPipelines.get(id);
+      const live = isCompute ? proc.computePipelines : proc.pipelines;
+      if (rel !== undefined && (rel.kind === 'compute') === Boolean(isCompute) && !(live && live.has(id))) {
+        if (typeof proc._requestReleasedPipelineRebuild === 'function') proc._requestReleasedPipelineRebuild(id);
+        return true;
+      }
+    }
     if (proc && proc._pendingRangedPipelines && proc._pendingRangedPipelines.has(id)) {
       const live = isCompute ? proc.computePipelines : proc.pipelines;
       if (!live || !live.has(id)) {
@@ -3991,6 +4000,7 @@
   function installRenderPipeline(handler, id, pipeline, descriptor, info) {
     const { vsId, fsId, layoutId } = info;
     handler.processor.pipelines.set(id, pipeline);
+    if (handler.processor._pipelineBudget) handler.processor._pipelineBudget.noteReady('render', id, pipeline);
     invalidatePassCompatibleRenderPipelines(handler, id);
     handler._invalidateRemappedBindGroupsForPipeline(id, false);
     handler._invalidatePresentXCacheForResource(id);
@@ -4454,6 +4464,7 @@
       handler.telemetry.rootSigGroup0Layouts += 1;
     }
     handler.processor.computePipelines.set(id, pipeline);
+    if (handler.processor._pipelineBudget) handler.processor._pipelineBudget.noteReady('compute', id, pipeline);
     if (pipeline && typeof pipeline === 'object') {
       _computePipelineInstallMetaByObj.set(pipeline, {
         entryPoint: info.entryPoint,
