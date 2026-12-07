@@ -118,12 +118,14 @@ test('installIfEnabled is off by default and getStats has no churn field', () =>
   assert.equal(lru.getStats().churn, undefined);
 });
 
-test('worker budget: 48 MiB / 1024 modules by default, 24 MiB below 8 GiB device memory', () => {
-  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 8), 48 * MIB);
-  assert.equal(resolveWorkerMaxLiveModules(undefined, 8), 1024);
-  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 4), 24 * MIB);
-  assert.equal(resolveWorkerMaxLiveModules(undefined, 4), 1024);
-  assert.equal(resolveWorkerWgslBudgetBytes(null, undefined), 48 * MIB); // unknown memory: default
+test('worker budget: 256 MiB / 4096 modules by default (>= 8 GiB), 96 MiB / 1536 at 4..8 GiB, 48 MiB / 1024 below 4 GiB', () => {
+  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 8), 256 * MIB);
+  assert.equal(resolveWorkerMaxLiveModules(undefined, 8), 4096);
+  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 4), 96 * MIB);
+  assert.equal(resolveWorkerMaxLiveModules(undefined, 4), 1536);
+  assert.equal(resolveWorkerWgslBudgetBytes(undefined, 2), 48 * MIB);
+  assert.equal(resolveWorkerMaxLiveModules(undefined, 2), 1024);
+  assert.equal(resolveWorkerWgslBudgetBytes(null, undefined), 256 * MIB); // unknown memory: default
   assert.equal(resolveWorkerMaxLiveModules(16, 8), 1024); // never below 1024
   assert.equal(resolveWorkerMaxLiveModules(96, 2), 1536);
 });

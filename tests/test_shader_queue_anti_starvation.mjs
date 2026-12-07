@@ -640,8 +640,8 @@ test('wgpu_worker_init defaults ShaderModuleLru to 256 live modules and 24 MiB W
   try {
     await workerHandler.handleMessage({ init: true, canvas: fakeCanvas, width: 1280, height: 720 });
     const stats = workerHandler.processor.getShaderModuleLruStats();
-    assert.equal(stats.maxLive, 1024);
-    assert.equal(stats.maxWgslBytes, 48 * 1024 * 1024);
+    assert.equal(stats.maxLive, 4096);
+    assert.equal(stats.maxWgslBytes, 256 * 1024 * 1024);
   } finally {
     if (workerHandler.processor) workerHandler.processor.destroy();
     if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);

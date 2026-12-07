@@ -742,10 +742,10 @@ struct VsOut {
 });
 
 // =============================================================================
-// 6. Fix 3: wgpu_worker_init defaults maxLivePackShaderModules=1024 & maxResidentWgslBytes=48 MiB
+// 6. Fix 3: wgpu_worker_init defaults maxLivePackShaderModules=4096 & maxResidentWgslBytes=256 MiB
 // =============================================================================
 
-test('Fix 3: wgpu_worker_init passes maxLivePackShaderModules=1024 and 48 MiB WGSL cap by default while preserving explicit overrides', async () => {
+test('Fix 3: wgpu_worker_init passes maxLivePackShaderModules=4096 and 256 MiB WGSL cap by default while preserving explicit overrides', async () => {
   // Standalone ShaderModuleLru default remains untouched (32, 12 MiB).
   assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 32);
   assert.equal(DEFAULT_MAX_WGSL_BYTES, 12 * 1024 * 1024);
@@ -794,8 +794,8 @@ test('Fix 3: wgpu_worker_init passes maxLivePackShaderModules=1024 and 48 MiB WG
 
   const defaultProc = await makeInit();
   const defaultStats = defaultProc.getShaderModuleLruStats();
-  assert.equal(defaultStats.maxLive, 1024, 'live worker init should default ShaderModuleLru maxLive to 1024');
-  assert.equal(defaultStats.maxWgslBytes, 48 * 1024 * 1024, 'live worker init should default WGSL byte budget to 48 MiB');
+  assert.equal(defaultStats.maxLive, 4096, 'live worker init should default ShaderModuleLru maxLive to 4096');
+  assert.equal(defaultStats.maxWgslBytes, 256 * 1024 * 1024, 'live worker init should default WGSL byte budget to 256 MiB');
   defaultProc.destroy();
 
   const unlimitedProc = await makeInit({ maxLivePackShaderModules: null, maxResidentWgslBytes: null });

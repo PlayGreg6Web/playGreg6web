@@ -79,15 +79,25 @@
   // modules (~70 KiB WGSL each on average). At 256 modules / 48 MiB the module count bound first
   // (24 MiB resident) and ~360 evicted modules per run were re-created, each a synchronous WGSL parse
   // on Chrome's GPU main thread; #3099 raised the count to 1024 so the byte budget binds. The byte
-  // budget sets both bounds here: 48 MiB (1024 modules) by default, 24 MiB when navigator.deviceMemory
-  // reports < 8 GiB (each live module keeps its parsed AST in the GPU process: one run at ~770 live
-  // modules used ~3.4 GB more GPU-process memory than at 256). `?shaderModuleMb=N` (8..1024) overrides;
-  // the module bound is then MODULES_PER_MIB per MiB, at least 1024.
+  // budget sets both bounds here, by navigator.deviceMemory (each live module keeps its parsed AST in the
+  // GPU process: one run at ~770 live modules used ~3.4 GB more GPU-process memory than at 256):
+  // >= 8 GiB (or unknown) 256 MiB / 4096 modules, 4..8 GiB 96 MiB / 1536, < 4 GiB 48 MiB / 1024.
+  // `?shaderModuleMb=N` (8..1024) overrides; the module bound is then MODULES_PER_MIB per MiB, at least 1024.
+  // In game the budget still bound: Chrome's GPU main thread spent ~2/3 of its time re-creating evicted
+  // modules. Pack metadata averages ~66 KiB WGSL per module (median ~53 KiB, p99 ~245 KiB), so the
+  // ~1.3k-module in-game working set needs ~86 MiB. A later in-game run held ~144 MiB of modules in
+  // use, so 96 MiB / 1536 kept evicting and recreating (~51% of GPU-process main-thread time in
+  // createShaderModule, ~51% of worker time in V8 GC); at 512 MiB there were 0 recreates and GC was ~3%.
+  // Hence 256 MiB / 4096 on >= 8 GiB devices. WORKER_LRU_POLICY also keeps modules a pipeline create used in the last PROTECT_FRAMES
+  // presents, up to HARD_CEILING_FACTOR x the budget, so a burst of new pipelines doesn't evict
+  // modules that are still being referenced.
   const MIB = 1024 * 1024;
-  const WORKER_WGSL_BUDGET_MIB = 48;
-  const WORKER_WGSL_BUDGET_MIB_LOW_MEMORY = 24;
+  const WORKER_WGSL_BUDGET_MIB = 256;
+  const WORKER_WGSL_BUDGET_MIB_MID_MEMORY = 96;
+  const WORKER_WGSL_BUDGET_MIB_LOW_MEMORY = 48;
   const MODULES_PER_MIB = 16;
   const DEFAULT_WORKER_MAX_LIVE = 1024;
+  const WORKER_LRU_POLICY = Object.freeze({ protectFrames: 300, hardCeilingFactor: 1.5, windowMs: 10000 });
 
   function resolveWorkerWgslBudgetMib(shaderModuleMb, deviceMemoryGb) {
     const mb = typeof shaderModuleMb === 'string' ? Number(shaderModuleMb) : shaderModuleMb;
@@ -100,7 +110,11 @@
         : typeof navigator !== 'undefined' && navigator
           ? navigator.deviceMemory
           : undefined;
-    return typeof mem === 'number' && mem > 0 && mem < 8 ? WORKER_WGSL_BUDGET_MIB_LOW_MEMORY : WORKER_WGSL_BUDGET_MIB;
+    if (typeof mem === 'number' && mem > 0) {
+      if (mem < 4) return WORKER_WGSL_BUDGET_MIB_LOW_MEMORY;
+      if (mem < 8) return WORKER_WGSL_BUDGET_MIB_MID_MEMORY;
+    }
+    return WORKER_WGSL_BUDGET_MIB;
   }
 
   /**
@@ -189,6 +203,79 @@
       this._evictions = 0;
       this._byteEvictions = 0;
       this._rematerializations = 0;
+      // Recency guard (off unless `protectFrames` > 0): an entry touched within the last
+      // `protectFrames` frames is only evicted above `hardCeilingFactor` x the caps.
+      const policy = options && typeof options === 'object' ? options : null;
+      this._protectFrames = normalizeMaxLive(policy && policy.protectFrames, 0);
+      const factor = policy && policy.hardCeilingFactor;
+      this._hardCeilingFactor = typeof factor === 'number' && factor >= 1 ? factor : 1;
+      this._frame = 0;
+      this._lastUseFrame = new Map();
+      this._protectedSkips = 0;
+      // Windowed counter line (off unless `windowMs` > 0 and `log` is a function).
+      this._windowMs = normalizeMaxLive(policy && policy.windowMs, 0);
+      this._windowLog = policy && typeof policy.log === 'function' ? policy.log : null;
+      this._windowStart = -1;
+      this._winCreates = 0;
+      this._winHits = 0;
+      this._winEvictions = 0;
+      this._winRecreates = 0;
+      this._winProtectedSkips = 0;
+    }
+
+    get protectFrames() {
+      return this._protectFrames;
+    }
+
+    get protectedSkips() {
+      return this._protectedSkips;
+    }
+
+    /** Current frame (present count) used by the recency guard. */
+    setFrame(frame) {
+      if (typeof frame === 'number' && frame > this._frame) {
+        this._frame = frame;
+      }
+    }
+
+    /**
+     * Close the counter window once `windowMs` has elapsed and log one line when it saw any
+     * create, eviction or recreate: `[shader-module-lru] t=a-bs creates= hits= evictions= recreates= ...`.
+     * A recreate is a create of an id this LRU evicted before.
+     *
+     * @param {number} nowMs
+     * @returns {boolean} True if a window was closed
+     */
+    tickWindow(nowMs) {
+      if (this._windowMs <= 0 || typeof nowMs !== 'number') {
+        return false;
+      }
+      if (this._windowStart < 0) {
+        this._windowStart = nowMs;
+        return false;
+      }
+      if (nowMs - this._windowStart < this._windowMs) {
+        return false;
+      }
+      if (
+        this._windowLog !== null &&
+        (this._winCreates > 0 || this._winEvictions > 0 || this._winRecreates > 0)
+      ) {
+        const t0 = Math.round(this._windowStart / 1000);
+        this._windowLog(
+          `[shader-module-lru] t=${t0}-${Math.round(nowMs / 1000)}s creates=${this._winCreates} ` +
+            `hits=${this._winHits} evictions=${this._winEvictions} recreates=${this._winRecreates} ` +
+            `protectedSkips=${this._winProtectedSkips} live=${this._entries.size} ` +
+            `wgslMiB=${(this._residentBytes / MIB).toFixed(1)} capMiB=${Math.round(this._maxBytes / MIB)}`
+        );
+      }
+      this._windowStart = nowMs;
+      this._winCreates = 0;
+      this._winHits = 0;
+      this._winEvictions = 0;
+      this._winRecreates = 0;
+      this._winProtectedSkips = 0;
+      return true;
     }
 
     get maxLive() {
@@ -305,9 +392,13 @@
       if (this._evictedIds.size > 0) {
         this._evictedIds.delete(id);
       }
+      if (this._protectFrames > 0) {
+        this._lastUseFrame.set(id, this._frame);
+      }
       const prevBytes = this._entries.get(id);
       if (prevBytes !== undefined) {
         this._hits += 1;
+        this._winHits += 1;
         const nextBytes = byteSize !== undefined ? normalizeByteSize(byteSize) : prevBytes;
         if (nextBytes !== prevBytes) {
           this._residentBytes += nextBytes - prevBytes;
@@ -332,6 +423,7 @@
         return;
       }
       this._misses += 1;
+      this._winCreates += 1;
       const bytes = byteSize !== undefined ? normalizeByteSize(byteSize) : 0;
       this._entries.set(id, bytes);
       this._tailId = id;
@@ -370,6 +462,7 @@
         this._evictedIds.delete(id);
       }
       this._rematerializations += 1;
+      this._winRecreates += 1;
       this.touch(id, byteSize);
     }
 
@@ -422,6 +515,9 @@
       if (this._evictedIds.size > 0) {
         this._evictedIds.delete(id);
       }
+      if (this._lastUseFrame.size > 0) {
+        this._lastUseFrame.delete(id);
+      }
       const bytes = this._entries.get(id);
       if (bytes === undefined) {
         return false;
@@ -464,6 +560,7 @@
       let targetMaxBytes = this._maxBytes;
       let canEvict = null;
       let onEvict = null;
+      let ignoreRecency = false;
 
       if (typeof maxLiveOrOpts === 'number') {
         targetMax = normalizeMaxLive(maxLiveOrOpts, this._maxLive);
@@ -492,12 +589,27 @@
         }
         canEvict = typeof maxLiveOrOpts.canEvict === 'function' ? maxLiveOrOpts.canEvict : null;
         onEvict = typeof maxLiveOrOpts.onEvict === 'function' ? maxLiveOrOpts.onEvict : null;
+        ignoreRecency = maxLiveOrOpts.ignoreRecency === true;
       }
 
       if (this._entries.size <= targetMax && this._residentBytes <= targetMaxBytes) {
         return 0;
       }
+      if (this._protectFrames === 0 || ignoreRecency) {
+        return this._evictPass(targetMax, targetMaxBytes, canEvict, onEvict, false);
+      }
+      // Unreferenced LRU entries first; recently used ones only down to the hard ceiling.
+      let evicted = this._evictPass(targetMax, targetMaxBytes, canEvict, onEvict, true);
+      const f = this._hardCeilingFactor;
+      const ceilMax = targetMax === Infinity ? Infinity : Math.floor(targetMax * f);
+      const ceilBytes = targetMaxBytes === Infinity ? Infinity : Math.floor(targetMaxBytes * f);
+      if (this._entries.size > ceilMax || this._residentBytes > ceilBytes) {
+        evicted += this._evictPass(ceilMax, ceilBytes, canEvict, onEvict, false);
+      }
+      return evicted;
+    }
 
+    _evictPass(targetMax, targetMaxBytes, canEvict, onEvict, honorRecency) {
       let evicted = 0;
       for (const id of this._entries.keys()) {
         if (this._entries.size <= targetMax && this._residentBytes <= targetMaxBytes) {
@@ -505,6 +617,14 @@
         }
         if (this._pins.size > 0 && this._pins.has(id)) {
           continue;
+        }
+        if (honorRecency) {
+          const last = this._lastUseFrame.get(id);
+          if (last !== undefined && this._frame - last < this._protectFrames) {
+            this._protectedSkips += 1;
+            this._winProtectedSkips += 1;
+            continue;
+          }
         }
         const byteOnly = this._entries.size <= targetMax && this._residentBytes > targetMaxBytes;
         const entryBytes = this._entries.get(id) || 0;
@@ -526,6 +646,9 @@
         if (this._tailId === id) {
           this._tailId = undefined;
         }
+        if (this._lastUseFrame.size > 0) {
+          this._lastUseFrame.delete(id);
+        }
         if (this._evictedIds.size >= MAX_TRACKED_EVICTED_IDS && !this._evictedIds.has(id)) {
           const oldestEvicted = this._evictedIds.keys().next().value;
           if (oldestEvicted !== undefined) {
@@ -534,6 +657,7 @@
         }
         this._evictedIds.add(id);
         this._evictions += 1;
+        this._winEvictions += 1;
         if (byteOnly) {
           this._byteEvictions += 1;
         }
@@ -555,6 +679,7 @@
       this._entries.clear();
       this._pins.clear();
       this._evictedIds.clear();
+      this._lastUseFrame.clear();
       this._tailId = undefined;
       this._residentBytes = 0;
       if (options && typeof options === 'object' && options.resetCounters === true) {
@@ -613,6 +738,7 @@
         maxBytes: { value: this._maxBytes, enumerable: false, configurable: true },
         maxWgslBytes: { value: this._maxBytes, enumerable: false, configurable: true },
         byteEvictions: { value: this._byteEvictions, enumerable: false, configurable: true },
+        protectedSkips: { value: this._protectedSkips, enumerable: false, configurable: true },
       });
       if (this._churn) {
         stats.churn = this._churn.getStats(); // opt-in ?shaderChurn=1 (shader_module_churn.js)
@@ -648,6 +774,8 @@
         byteEvictions: this._byteEvictions,
         rematerializations: this._rematerializations,
         evictedPendingCount: this._evictedIds.size,
+        protectFrames: this._protectFrames,
+        protectedSkips: this._protectedSkips,
       };
     }
   }
@@ -1004,12 +1132,29 @@
     if (opts.shaderModuleLru && typeof opts.shaderModuleLru === 'object') {
       processor._shaderModuleLru = opts.shaderModuleLru;
     } else {
-      processor._shaderModuleLru = new ShaderModuleLru(opts);
+      const policy = opts.shaderModuleLruPolicy;
+      processor._shaderModuleLru = new ShaderModuleLru(
+        policy && typeof policy === 'object'
+          ? {
+              ...opts,
+              protectFrames: policy.protectFrames,
+              hardCeilingFactor: policy.hardCeilingFactor,
+              windowMs: policy.windowMs,
+              log:
+                typeof policy.log === 'function'
+                  ? policy.log
+                  : typeof console !== 'undefined'
+                    ? (line) => console.info(line)
+                    : null,
+            }
+          : opts
+      );
     }
     processor.shaderModuleLru = processor._shaderModuleLru;
     processor._shaderModuleLruEvictOpts = {
       maxLive: processor._shaderModuleLru.maxLive,
       maxBytes: processor._shaderModuleLru.maxBytes,
+      ignoreRecency: false,
       canEvict: (id) => {
         if (
           processor._slotAwaitedRangedShaders &&
@@ -1097,9 +1242,29 @@
     return true;
   }
 
-  function evictColdShaderModulesForProcessor(processor, maxLive, maxBytes) {
+  function nowMs() {
+    return typeof performance !== 'undefined' && performance && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  /**
+   * Evict cold modules down to the caps. Also advances the LRU's recency frame from
+   * `processor.frameCount` (presents) and closes its counter window. `ignoreRecency` (memory
+   * pressure) evicts recently used modules too; pins and `canEvict` always hold.
+   */
+  function evictColdShaderModulesForProcessor(processor, maxLive, maxBytes, ignoreRecency) {
     const lru = processor && processor._shaderModuleLru;
-    if (!lru || lru.liveCount === 0) {
+    if (!lru) {
+      return 0;
+    }
+    if (lru._protectFrames > 0 && typeof processor.frameCount === 'number') {
+      lru.setFrame(processor.frameCount);
+    }
+    if (lru._windowMs > 0) {
+      lru.tickWindow(nowMs());
+    }
+    if (lru.liveCount === 0) {
       return 0;
     }
     const targetMax =
@@ -1120,6 +1285,7 @@
     const opts = processor._shaderModuleLruEvictOpts;
     opts.maxLive = targetMax;
     opts.maxBytes = targetMaxBytes;
+    opts.ignoreRecency = ignoreRecency === true;
     return lru.evictIfNeeded(opts);
   }
 
@@ -1253,7 +1419,7 @@
           0,
           Math.floor((Number(targetBytes) || 0) / ESTIMATED_SHADER_MODULE_AST_BYTES)
         );
-        const evicted = evictColdShaderModulesForProcessor(processor, targetCount);
+        const evicted = evictColdShaderModulesForProcessor(processor, targetCount, undefined, true);
         return evicted * ESTIMATED_SHADER_MODULE_AST_BYTES;
       },
     });
@@ -1267,6 +1433,7 @@
     resolveMaxWgslBytes,
     resolveWorkerWgslBudgetBytes,
     resolveWorkerMaxLiveModules,
+    WORKER_LRU_POLICY,
     ShaderModuleLru,
     createShaderModuleLru,
     isEvictablePackShaderEntry,

@@ -1371,19 +1371,19 @@
           initPayload.maxConcurrentShaderCompiles !== undefined
             ? initPayload.maxConcurrentShaderCompiles
             : options.maxConcurrentShaderCompiles,
-        disableShaderModuleLru: initPayload.disableShaderModuleLru ?? options.disableShaderModuleLru,
+        disableShaderModuleLru: initPayload.disableShaderModuleLru ?? options.disableShaderModuleLru, shaderModuleLruPolicy: options.shaderModuleLruPolicy ?? resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js')?.WORKER_LRU_POLICY, // #2419 recency guard + 10 s counters
         maxLivePackShaderModules:
           initPayload.maxLivePackShaderModules !== undefined ? initPayload.maxLivePackShaderModules
             : options.maxLivePackShaderModules !== undefined ? options.maxLivePackShaderModules
               : initPayload.maxLiveShaderModules !== undefined ? initPayload.maxLiveShaderModules
                 : options.maxLiveShaderModules !== undefined ? options.maxLiveShaderModules
                   : initPayload.maxLive !== undefined ? initPayload.maxLive
-                    : options.maxLive !== undefined ? options.maxLive : resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js')?.resolveWorkerMaxLiveModules?.(initPayload.shaderModuleMb ?? options.shaderModuleMb) ?? 1024,
+                    : options.maxLive !== undefined ? options.maxLive : resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js')?.resolveWorkerMaxLiveModules?.(initPayload.shaderModuleMb ?? options.shaderModuleMb) ?? 4096,
         maxResidentWgslBytes:
           initPayload.maxResidentWgslBytes !== undefined ? initPayload.maxResidentWgslBytes
             : options.maxResidentWgslBytes !== undefined ? options.maxResidentWgslBytes
               : initPayload.maxWgslBytes !== undefined ? initPayload.maxWgslBytes
-                : options.maxWgslBytes !== undefined ? options.maxWgslBytes : resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js')?.resolveWorkerWgslBudgetBytes?.(initPayload.shaderModuleMb ?? options.shaderModuleMb) ?? 48 * 1024 * 1024,
+                : options.maxWgslBytes !== undefined ? options.maxWgslBytes : resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js')?.resolveWorkerWgslBudgetBytes?.(initPayload.shaderModuleMb ?? options.shaderModuleMb) ?? 256 * 1024 * 1024,
         shaderCompileSliceBudgetMs:
           initPayload.shaderCompileSliceBudgetMs !== undefined
             ? initPayload.shaderCompileSliceBudgetMs
