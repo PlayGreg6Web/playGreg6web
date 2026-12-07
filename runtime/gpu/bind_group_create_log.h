@@ -8,6 +8,11 @@
 // bounded set, so a group created again with content created before (destroyed in between) is
 // counted. Every window a `[bg_create]` line carries the deltas of these and of the caller's totals.
 //
+// A refresh at execution (refresh_memory_bind_groups) that rebuilds a memory group is also classified
+// against the entries the group had before (what a dynamic-offset CBV group could have absorbed): a
+// `[bg_refresh_class]` line follows each `[bg_create]` line, with the per-window class counts and the
+// aggregate of the pipeline layouts' dynamic uniform needs (CBVs plus root constants, WebGPU takes 8).
+//
 // Off: enabled() is one relaxed load and nothing else runs.
 
 #include <atomic>
@@ -87,6 +92,35 @@ uint64_t aligned_offsetless_hash(std::span<const GpuBindGroupEntry2> entries, ui
 // window has elapsed since the previous line (or `force`). Returns true when a line was logged.
 bool maybe_log(std::span<const std::pair<const char*, uint64_t>> totals, bool force = false);
 
+// What a refresh at execution changed in a memory group's entries against the entries it had before.
+enum class RefreshClass : uint8_t {
+    First = 0,   // no previous entries known
+    Same,        // the refresh rebuilt identical entries
+    CbvOnly,     // only uniform-buffer entries (buffer / offset / size)
+    TexSampler,  // only texture / sampler entries
+    Storage,     // only storage-buffer entries
+    Mixed,       // several kinds (or another entry count / order)
+    kCount,
+};
+inline constexpr uint32_t kRefreshClasses = static_cast<uint32_t>(RefreshClass::kCount);
+const char* refresh_class_name(uint32_t index) noexcept;
+
+// `layout[i]` is the group layout entry of entry i (its buffer binding type tells uniform from storage;
+// a missing one counts as storage).
+RefreshClass classify_refresh(bool first, std::span<const GpuBindGroupEntry2> prev,
+                              std::span<const GpuBindGroupEntry2> cur,
+                              std::span<const GpuBindGroupLayoutEntry> layout) noexcept;
+
+// One refresh rebuilt a memory group; `created`: it emitted a CreateBindGroup2 (else it patched the
+// recorded one in place).
+void note_refresh(RefreshClass c, bool created);
+
+// One pipeline layout seen: its uniform-buffer bindings that still need a dynamic offset (`cbvs`) and its
+// root-constant bindings (`root_constants`, dynamic already); together they must fit
+// kMaxDynamicUniformBuffers for CBV groups to become dynamic-offset groups.
+inline constexpr uint32_t kMaxDynamicUniformBuffers = 8;
+void note_layout(uint32_t cbvs, uint32_t root_constants);
+
 struct Stats {
     uint64_t creates = 0;
     uint64_t by_bit[kDiffBits] = {};
@@ -95,6 +129,12 @@ struct Stats {
     uint64_t rangeless_seen_before = 0;
     uint64_t aligned_offsetless_seen_before = 0;  // repeats were the 256-aligned offsets dynamic
     uint64_t lines = 0;
+    uint64_t refreshes[kRefreshClasses] = {};        // every classified refresh
+    uint64_t refresh_creates[kRefreshClasses] = {};  // ... of which emitted a CreateBindGroup2
+    uint64_t layouts = 0;
+    uint64_t layouts_le8 = 0;         // cbvs + root_constants <= kMaxDynamicUniformBuffers
+    uint64_t layout_buckets[5] = {};  // cbvs + root_constants: 0, 1-4, 5-8, 9-12, 13+
+    uint32_t layout_max = 0;
 };
 Stats stats();
 

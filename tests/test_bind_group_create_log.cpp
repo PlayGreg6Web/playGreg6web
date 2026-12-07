@@ -114,7 +114,7 @@ void test_counts_and_windowed_lines() {
     const std::pair<const char*, uint64_t> t1[] = {{"dispatches", 100}};
     CHECK(!cl::maybe_log(t1));  // the window has not elapsed
     CHECK(cl::maybe_log(t1, true));
-    CHECK(lines.size() == 1);
+    CHECK(lines.size() == 2 && lines[1].rfind("[bg_refresh_class]", 0) == 0);
     CHECK(lines[0].find("\"creates\": 5") != std::string::npos);
     CHECK(lines[0].find("\"content_seen_before\": 1") != std::string::npos);
     CHECK(lines[0].find("\"buffer_offset\": 4") != std::string::npos);
@@ -124,10 +124,10 @@ void test_counts_and_windowed_lines() {
     cl::note_create(cl::kSame, 9);
     const std::pair<const char*, uint64_t> t2[] = {{"dispatches", 130}};
     CHECK(cl::maybe_log(t2, true));
-    CHECK(lines.size() == 2);
-    CHECK(lines[1].find("\"creates\": 1") != std::string::npos);
-    CHECK(lines[1].find("\"same\": 1") != std::string::npos);
-    CHECK(lines[1].find("\"dispatches\": 30") != std::string::npos);
+    CHECK(lines.size() == 4);
+    CHECK(lines[2].find("\"creates\": 1") != std::string::npos);
+    CHECK(lines[2].find("\"same\": 1") != std::string::npos);
+    CHECK(lines[2].find("\"dispatches\": 30") != std::string::npos);
     cl::disable();
 }
 
@@ -183,13 +183,109 @@ void test_aligned_offsetless_hash() {
     CHECK(cl::stats().aligned_offsetless_seen_before == 1);
     const std::pair<const char*, uint64_t> t[] = {{"x", 1}};
     CHECK(cl::maybe_log(t, true));
-    CHECK(lines.size() == 1 && lines[0].find("\"aligned_offsetless_seen_before\": 1") != std::string::npos);
+    CHECK(lines.size() == 2 && lines[0].find("\"aligned_offsetless_seen_before\": 1") != std::string::npos);
     cl::disable();
+}
+
+GpuBindGroupLayoutEntry layout_entry(uint32_t binding, GpuBufferBindingType type) {
+    GpuBindGroupLayoutEntry l{};
+    l.binding = binding;
+    l.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+    l.binding_type = static_cast<uint8_t>(type);
+    return l;
+}
+
+GpuBindGroupEntry2 sampler(uint32_t binding, uint32_t id) {
+    GpuBindGroupEntry2 e{};
+    e.binding = binding;
+    e.resource_type = static_cast<uint32_t>(GpuBindResourceType::Sampler);
+    e.resource_id = id;
+    return e;
+}
+
+void test_classify_refresh() {
+    using RC = cl::RefreshClass;
+    // 0, 1: uniform buffers; 2: storage buffer; 3: texture; 4: sampler.
+    const std::vector<GpuBindGroupLayoutEntry> layout = {
+        layout_entry(0, GpuBufferBindingType::Uniform), layout_entry(1, GpuBufferBindingType::Uniform),
+        layout_entry(2, GpuBufferBindingType::ReadOnlyStorage), {}, {}};
+    const std::vector<GpuBindGroupEntry2> a = {buffer(0, 10, 0, 64), buffer(1, 11, 0, 64), buffer(2, 12, 0, 4096),
+                                               texture(3, 20), sampler(4, 30)};
+    CHECK(cl::classify_refresh(true, {}, a, layout) == RC::First);
+    CHECK(cl::classify_refresh(false, a, a, layout) == RC::Same);
+    std::vector<GpuBindGroupEntry2> b = a;
+    b[0].offset = 256;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::CbvOnly);
+    b[1].resource_id = 99;  // another CBV buffer and a CBV size: still CBV only
+    b[1].size = 128;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::CbvOnly);
+    b = a;
+    b[3].resource_id = 21;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::TexSampler);
+    b = a;
+    b[3].view.base_mip_level = 1;  // a view change of the same texture
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::TexSampler);
+    b = a;
+    b[4].resource_id = 31;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::TexSampler);
+    b = a;
+    b[2].offset = 4096;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::Storage);
+    b = a;
+    b[0].offset = 256;
+    b[2].offset = 4096;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::Mixed);
+    b = a;
+    b[0].offset = 256;
+    b[3].resource_id = 21;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::Mixed);
+    // Another entry count or binding order.
+    b = a;
+    b.pop_back();
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::Mixed);
+    b = a;
+    b[0].binding = 7;
+    CHECK(cl::classify_refresh(false, a, b, layout) == RC::Mixed);
+    // A buffer entry without a layout entry counts as storage.
+    CHECK(cl::classify_refresh(false, a, std::vector<GpuBindGroupEntry2>{buffer(0, 10, 256, 64), a[1], a[2], a[3], a[4]},
+                               std::span<const GpuBindGroupLayoutEntry>{}) == RC::Storage);
+
+    std::vector<std::string> lines;
+    cl::enable([&](const std::string& l) { lines.push_back(l); }, 3600000);
+    cl::note_refresh(RC::CbvOnly, true);
+    cl::note_refresh(RC::CbvOnly, false);
+    cl::note_refresh(RC::Mixed, true);
+    cl::note_layout(2, 1);  // 3
+    cl::note_layout(8, 0);  // 8
+    cl::note_layout(6, 3);  // 9
+    cl::note_layout(0, 0);
+    const cl::Stats st = cl::stats();
+    CHECK(st.refreshes[static_cast<size_t>(RC::CbvOnly)] == 2 && st.refresh_creates[static_cast<size_t>(RC::CbvOnly)] == 1);
+    CHECK(st.layouts == 4 && st.layouts_le8 == 3 && st.layout_max == 9);
+    const std::pair<const char*, uint64_t> t[] = {{"x", 1}};
+    CHECK(cl::maybe_log(t, true));
+    CHECK(lines.size() == 2);
+    const std::string& c = lines[1];
+    CHECK(c.rfind("[bg_refresh_class] {", 0) == 0);
+    CHECK(c.find("\"refreshes\": 3, \"created\": 2") != std::string::npos);
+    CHECK(c.find("\"class\": {\"first\": 0, \"same\": 0, \"cbv_only\": 2, \"tex_sampler\": 0, \"storage\": 0, \"mixed\": 1}") !=
+          std::string::npos);
+    CHECK(c.find("\"class_created\": {\"first\": 0, \"same\": 0, \"cbv_only\": 1") != std::string::npos);
+    CHECK(c.find("\"layouts\": 4, \"layouts_le8\": 3, \"layouts_gt8\": 1") != std::string::npos);
+    CHECK(c.find("\"layout_need\": {\"0\": 1, \"1-4\": 1, \"5-8\": 1, \"9-12\": 1, \"13+\": 0}") != std::string::npos);
+    // The refresh counts are per window: the next line starts from zero.
+    CHECK(cl::maybe_log(t, true));
+    CHECK(lines[3].find("\"refreshes\": 0, \"created\": 0") != std::string::npos);
+    cl::disable();
+    cl::note_refresh(RC::Same, true);  // off: nothing recorded
+    cl::note_layout(1, 1);
+    CHECK(cl::stats().refreshes[static_cast<size_t>(RC::Same)] == 0 && cl::stats().layouts == 4);
 }
 
 }  // namespace
 
 int main() {
+    test_classify_refresh();
     test_diff_classifies_entry_changes();
     test_off_records_nothing();
     test_counts_and_windowed_lines();

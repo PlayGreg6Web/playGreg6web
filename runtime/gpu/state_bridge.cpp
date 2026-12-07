@@ -1702,6 +1702,19 @@ void StateBridgeDevice::ensure_layout_emitted_impl(PipelineLayoutRecord* layout,
                         static_cast<uint32_t>(n * sizeof(uint32_t)));
     };
     emit_device_object(layout->id, encoder, emit_pl);
+    if (bind_group_create_log::enabled()) [[unlikely]] {
+        // What dynamic-offset CBV groups would take of this layout: its uniform buffers plus root constants.
+        uint32_t cbvs = 0, root_constants = 0;
+        for (const GroupLayoutRecord* g : layout->groups) {
+            for (size_t k = 0; k < g->entries.size(); ++k) {
+                if (g->entries[k].type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
+                    g->entries[k].binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform)) {
+                    (k < g->joins.size() && g->joins[k].root_constants ? root_constants : cbvs) += 1;
+                }
+            }
+        }
+        bind_group_create_log::note_layout(cbvs, root_constants);
+    }
     layout->emitted_by_prewarm = by_prewarm;
     layout->emitted.store(true, std::memory_order_release);
 }
@@ -5895,7 +5908,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
                 stats_.bind_groups_memory_created += cached->from_memory ? 1u : 0u;
             }
             if (cached->from_memory && plan != nullptr) {
-                note_memory_group(group, plans, plan_index, *cached, kNoPacket);
+                note_memory_group(group, plans, plan_index, *cached, kNoPacket, &entries);
             }
             return true;
         }
@@ -5909,7 +5922,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
                 device_.bind_group_budget().touch(it->second);
                 ++stats_.bind_groups_shared;
                 if (cached->from_memory && plan != nullptr) {
-                    note_memory_group(group, plans, plan_index, *cached, kNoPacket);
+                    note_memory_group(group, plans, plan_index, *cached, kNoPacket, &entries);
                 }
                 return true;
             }
@@ -5944,7 +5957,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
         pending_redirects_.clear();
     }
     if (cached->from_memory && plan != nullptr) {
-        note_memory_group(group, plans, plan_index, *cached, encoder_.size() - entry_bytes);
+        note_memory_group(group, plans, plan_index, *cached, encoder_.size() - entry_bytes, &entries);
     }
     return true;
 }
@@ -6168,7 +6181,8 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
                                             const StateBridgeDevice::SharedBindGroupPlans& plans,
                                             size_t plan_index,
                                             const d3d::CachedBindGroup& cached,
-                                            size_t entries_offset) {
+                                            size_t entries_offset, const std::vector<GpuBindGroupEntry2>* entries) {
+    const bool log_entries = entries != nullptr && bind_group_create_log::enabled();
     // One per cache entry and gpu id (a shared gpu id has one per entry naming it, #663).
     const auto rit = redirects_.find(cached.gpu_id);
     const uint64_t ident = hash_combine64(cached.key_hash, cached.gpu_id);
@@ -6177,6 +6191,9 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
         if (entries_offset != kNoPacket) {
             m.entries_offset = entries_offset;
             m.built = cached;
+            if (log_entries) {
+                m.logged_entries = *entries;
+            }
             note_memory_group_ids(m.built);
             // Keep the home list in step with the entries (binds_home stays as it was).
             std::vector<std::pair<uint32_t, uint64_t>> homes;
@@ -6199,6 +6216,9 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
     m.binds_home = binds_relocation_home(cached, &m.homes);
     m.relocation_epoch = cached.relocation_epoch;
     m.key_hash = cached.key_hash;
+    if (log_entries) {
+        m.logged_entries = *entries;
+    }
     m.shader_hash = shader_hash_for_visibility(
         compute_pass_valid_ ? d3d::BindPoint::Compute : d3d::BindPoint::Graphics, 0u);
     if (rit != redirects_.end()) {
@@ -6616,6 +6636,12 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                 }
             }
             pending_redirects_.clear();
+            const bool log_refresh = bind_group_create_log::enabled();
+            const bind_group_create_log::RefreshClass refresh_class =
+                log_refresh ? bind_group_create_log::classify_refresh(m.logged_entries.empty(), m.logged_entries, entries,
+                                                                        m.group->entries)
+                            : bind_group_create_log::RefreshClass::First;
+            bool refresh_created = false;
             const size_t bytes = entries.size() * sizeof(GpuBindGroupEntry2);
             const uint32_t old_id = m.built.gpu_id;
             const uint32_t flags = (m.group->header.flags & GpuLayoutFlags::BindingArrays) != 0
@@ -6642,6 +6668,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                 } else {
                     ++stats_.bind_groups_refresh_created;
                     ++stats_.bind_groups_refresh_split;
+                    refresh_created = true;
                 }
             } else {
                 const auto shared = shared_groups_.find(old_id);
@@ -6668,6 +6695,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                     device_.bind_group_budget().track(header.id, budget_owner_id_);
                     ++stats_.bind_groups_refresh_created;
                     ++stats_.bind_groups_refresh_split;
+                    refresh_created = true;
                 } else {
                     if (shared != shared_groups_.end()) {
                         // Its only entry rewrites it below: no later miss may share the old content.
@@ -6689,8 +6717,13 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                         prelude.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(),
                                             static_cast<uint32_t>(bytes));
                         ++stats_.bind_groups_refresh_created;
+                        refresh_created = true;
                     }
                 }
+            }
+            if (log_refresh) {
+                bind_group_create_log::note_refresh(refresh_class, refresh_created);
+                m.logged_entries = entries;
             }
             ++refreshed;
             ++stats_.memory_bind_groups_refreshed;

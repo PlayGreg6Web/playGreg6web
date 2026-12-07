@@ -2279,6 +2279,7 @@ private:
         uint64_t shader_hash = 0;
         std::vector<size_t> set_offsets;
         std::vector<StorageRedirect> recorded_redirects;
+        std::vector<GpuBindGroupEntry2> logged_entries;  // bind_group_create_log: entries before the next refresh
     };
     std::vector<MemoryBindGroup> memory_groups_;
     std::unordered_map<uint64_t, size_t> memory_group_index_;  // (key hash, gpu id) -> memory_groups_ index
@@ -2382,7 +2383,7 @@ private:
                              const StateBridgeDevice::SharedBindGroupPlans& plans,
                              size_t plan_index,
                              const d3d::CachedBindGroup& cached,
-                             size_t entries_offset);
+                             size_t entries_offset, const std::vector<GpuBindGroupEntry2>* entries = nullptr);
 
     // Input assembler state.
     std::array<VertexBinding, pso::kMaxVertexBuffers> vertex_buffers_{};
