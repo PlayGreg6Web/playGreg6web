@@ -706,6 +706,39 @@ void test_per_copy() {
     CHECK(submit(st, l3) == expected(l3, false, 0));
 }
 
+// A WebGPU device-loss recovery recreates the slabs zeroed: when the worker's device generation
+// grows, every set's next use sends all of its copies (whole and per-copy builds alike).
+void test_device_generation() {
+    SubmitState st;
+    setup(st);
+    Store store(64u << 10, 1, 64);
+    auto new_slab = []() { return kSlab; };
+    std::vector<uint32_t> k;
+    const ro_pack::PackPlan p1 = three_copies(kSrc, 128u << 10);
+    ro_pack_reuse::build_key(p1, &k);
+    Placement a{};
+    CHECK(store.place(k, p1.total_bytes, 1, new_slab, &a));
+    const ListStream l1 = split_stream(a, p1);
+    const ListStream whole = list_stream(Placement{kSlab, a.offset + (32u << 10), 4096, 999, false}, 0);
+    const std::vector<uint8_t> whole_all(whole.enc.data(), whole.enc.data() + whole.enc.size());
+    CHECK(submit(st, l1) == expected(l1, true, 7));
+    CHECK(submit(st, l1) == expected(l1, false, 0));
+    submit(st, whole);
+    CHECK(submit(st, whole).size() < whole_all.size());
+
+    st.note_device_generation(0);  // unchanged: still left out
+    CHECK(submit(st, l1) == expected(l1, false, 0));
+    st.note_device_generation(1);
+    CHECK(st.stats().device_resets == 1);
+    CHECK(submit(st, l1) == expected(l1, true, 7));
+    CHECK(submit(st, whole) == whole_all);
+    CHECK(submit(st, l1) == expected(l1, false, 0));  // built again on the new device
+    st.note_device_generation(0);  // a thread with no ring reads 0: not a bump
+    st.note_device_generation(1);
+    CHECK(st.stats().device_resets == 1);
+    CHECK(submit(st, l1) == expected(l1, false, 0));
+}
+
 // A new key with an earlier key's layout: its copies are told apart by what changed.
 void test_layout_stats() {
     Store store(64u << 10, 1, 64);
@@ -776,6 +809,7 @@ int main() {
     test_key();
     test_layout_stats();
     test_per_copy();
+    test_device_generation();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

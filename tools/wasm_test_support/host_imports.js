@@ -12,4 +12,5 @@ addToLibrary({
   host_httpfs_close: (handle) => {},
   host_httpfs_readv: (items, count) => -1,
   host_wgpu_submit: (ptr, len) => {},
+  host_wgpu_device_generation: () => 0,
 });
