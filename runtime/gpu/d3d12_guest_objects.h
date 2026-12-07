@@ -99,6 +99,7 @@
 #include "gpu/texture_sync_scratch.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
+#include "gpu/device_loss_reupload.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
@@ -1131,6 +1132,9 @@ public:
     // to the caller and lasts for the rest of the submission (the bound-texture takes of the append
     // phase are then served from it, see texture_watch_index_).
     void flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch = nullptr);
+    // Device-loss re-upload (gpu/device_loss_reupload.h): its counters, and the bytes reset per flush (tests).
+    device_loss_reupload::Stats device_loss_reupload_stats();
+    void set_device_loss_reupload_budget(uint64_t bytes);
     // Dirty-tracked guest texture memory upload (G49b, G64): tracks FNV-1a 64 hashes of the whole
     // source surface and of each subresource, plus layout metadata, for guest-memory-backed GPU
     // textures, and emits one WriteTexture per changed subresource (every mip and array slice of a
@@ -1188,6 +1192,9 @@ public:
         const size_t i = static_cast<size_t>(kind);
         res_kind_count_[i].fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
         res_kind_bytes_[i].fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
+        if (guest_res_kind_is_buffer(i) && device_loss_reupload::lost_by_replay(static_cast<uint64_t>(bytes < 0 ? -bytes : bytes))) {
+            large_buffers_.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);  // device_loss_reupload
+        }
     }
     void note_texture_upload(uint64_t count = 1) { textures_uploaded_.fetch_add(count, std::memory_order_relaxed); }
     void note_skipped_draw() { skipped_draws_.fetch_add(1, std::memory_order_relaxed); }
@@ -1633,6 +1640,11 @@ private:
     // tracked buffers and the relocated ranges (under flush_mutex_).
     std::mutex flush_mutex_;
     os::guest_window::MarkPass mark_pass_;
+    // Live guest buffers the device-loss replay does not restore (over its limit), and the re-upload state
+    // (under flush_mutex_): flush_cpu_buffers resets a budget of the queued buffers' upload state per flush.
+    std::atomic<uint64_t> large_buffers_{0};
+    device_loss_reupload::State reupload_;
+    void reupload_after_device_loss();
     // Reusable scratch buffers for flush_cpu_buffers (under flush_mutex_) to avoid per-submission
     // heap allocations in steady state.
     std::vector<uint64_t> flush_marked_;

@@ -3020,6 +3020,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
         storage_reclaim_last_present_ = cur_present;
         reclaim_cold_storage_homes(cur_present, encoder);
     }
+    reupload_after_device_loss();  // before the marks are taken: this flush uploads what it resets
     // O36: one pass over the translated window's write marks for the buffers and the relocated
     // ranges below. A relocated range in the window whose slots are unmarked has not been written
     // since its bytes were last read (the same protocol as the buffers: marks taken before the

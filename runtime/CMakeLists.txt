@@ -88,6 +88,7 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_eager.cpp
     gpu/eager_pso.cpp
     gpu/device_generation.cpp
+    gpu/device_loss_reupload.cpp
     gpu/state_bridge_prune.cpp
     gpu/depth_twin_helpers.cpp
     gpu/msaa_resolve_helpers.cpp
@@ -764,6 +765,9 @@ else()
     add_executable(test_device_generation ../tests/test_device_generation.cpp)
     target_link_libraries(test_device_generation PRIVATE playgta6_core)
     add_test(NAME playgta6_device_generation_tests COMMAND test_device_generation)
+    add_executable(test_device_loss_reupload ../tests/test_device_loss_reupload.cpp)
+    target_link_libraries(test_device_loss_reupload PRIVATE playgta6_core)
+    add_test(NAME playgta6_device_loss_reupload_tests COMMAND test_device_loss_reupload)
     add_executable(test_eager_pso ../tests/test_eager_pso.cpp)
     target_link_libraries(test_eager_pso PRIVATE playgta6_core)
     add_test(NAME playgta6_eager_pso_tests COMMAND test_eager_pso)

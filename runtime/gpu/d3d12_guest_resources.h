@@ -222,6 +222,10 @@ public:
     // #1963: a flush that found no page of this buffer written since the cursor's position moves the
     // buffer's own cursor there (a later take of its own then reports only newer writes).
     void advance_write_cursor(const os::WriteCursor& c) { write_cursor_ = c; }
+    // Device loss (gpu/device_loss_reupload.h): the GPU buffer came back zeroed. Drops the shadow (zeros,
+    // what the buffer now holds) and the write tracking, so the next flush_shadow compares all of it and
+    // uploads every non-zero byte. Returns the bytes it covers.
+    uint64_t forget_shadow_after_device_loss();
     // #1963 page-index state (under Device::tracked_mutex_): indexed by host range, and primed (its
     // bytes were compared after a successful flush take covering them, so it is only flushed when a
     // take reports one of its pages written).
