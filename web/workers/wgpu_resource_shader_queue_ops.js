@@ -853,13 +853,43 @@
       return processor._pumpRangedShaderCompileQueue();
     };
 
-    TargetProto._hasPendingReadbacksForShaderDefer = function _hasPendingReadbacksForShaderDefer(processor) {
-      return Boolean(
-        processor &&
-          (processor._inFlightReadbackMaps > 0 ||
-            processor._readbackFlushWanted === true ||
-            (Array.isArray(processor._recordedReadbacks) && processor._recordedReadbacks.length > 0))
-      );
+    TargetProto._hasPendingReadbacksForShaderDefer = function _hasPendingReadbacksForShaderDefer(processor, nextJob) {
+      if (
+        !processor ||
+        !(
+          processor._inFlightReadbackMaps > 0 ||
+          processor._readbackFlushWanted === true ||
+          (Array.isArray(processor._recordedReadbacks) && processor._recordedReadbacks.length > 0)
+        )
+      ) {
+        return false;
+      }
+      // #2419: Do not perpetually stall demand-priority (actively bound/drawn or slot-awaited)
+      // non-mega ranged shader compiles while continuous 3D readbacks are in flight. Keep
+      // deferring speculative/background and mega (>= 256 KiB) compiles, and bound concurrent
+      // active shader compiles during readbacks so Dawn's GPU process still drains mapAsync.
+      let job = nextJob;
+      if (
+        job === undefined &&
+        Array.isArray(processor._rangedShaderCompileQueue) &&
+        processor._rangedShaderCompileQueue.length > 0
+      ) {
+        const bestIdx = this._selectNextRangedShaderIndex(processor);
+        if (bestIdx >= 0) {
+          job = processor._rangedShaderCompileQueue[bestIdx];
+        }
+      }
+      if (job && typeof job === 'object' && !(processor._activeRangedShaderCompiles > 0)) {
+        const bytes =
+          typeof job.byteLength === 'number' && Number.isFinite(job.byteLength)
+            ? job.byteLength
+            : 0;
+        const isNonMega = bytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
+        if (job.slotAwaited === true || (job.demandPromoted === true && isNonMega)) {
+          return false;
+        }
+      }
+      return true;
     };
 
     TargetProto._hasAsyncPipelineWork = function _hasAsyncPipelineWork(processor) {
@@ -1029,7 +1059,7 @@
         const nextUrgent = isUrgentComputeJob(nextJob, processor._getNowMs());
         // #2419 / #663: Yield ranged shader compiles while GPU readbacks (`mapAsync`) are active so
         // heavy `createShaderModule` calls never starve guest readback fences into 2s timeouts.
-        if (!nextUrgent && this._hasPendingReadbacksForShaderDefer(processor)) {
+        if (!nextUrgent && this._hasPendingReadbacksForShaderDefer(processor, nextJob)) {
           const nowRb = processor._getNowMs();
           if (!processor._rangedShaderReadbackYieldStartMs) {
             processor._rangedShaderReadbackYieldStartMs = nowRb;

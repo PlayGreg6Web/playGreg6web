@@ -147,6 +147,10 @@ const AUDIO_FRAMES_DRAINED_KEYS = Object.freeze([
   'totalPulledFrames',
   'pulledFrames',
 ]);
+const AUDIO_GUEST_FRAMES_DRAINED_KEYS = Object.freeze([
+  'guestFramesDrained',
+  'guest_frames_drained',
+]);
 const AUDIO_UNDERRUNS_KEYS = Object.freeze(['underruns', 'underrunCount']);
 const AUDIO_OVERRUNS_KEYS = Object.freeze([
   'overruns',
@@ -890,8 +894,20 @@ export function createWorkerTelemetryRouter({
     }
 
     const framesDrainedField = pickFirstDefinedField(sources, AUDIO_FRAMES_DRAINED_KEYS);
-    if (framesDrainedField.found) {
-      audioTelemetry.framesDrained = toSafeNonNegativeInt(framesDrainedField.value, 0);
+    let nextFramesDrained = framesDrainedField.found
+      ? toSafeNonNegativeInt(framesDrainedField.value, 0)
+      : null;
+    if (audioTelemetry.outputState === 'running' || audioTelemetry.outputState === 'active') {
+      const guestFramesField = pickFirstDefinedField(sources, AUDIO_GUEST_FRAMES_DRAINED_KEYS);
+      if (guestFramesField.found) {
+        const guestDrained = toSafeNonNegativeInt(guestFramesField.value, 0);
+        if (guestDrained > 0 || nextFramesDrained === null) {
+          nextFramesDrained = guestDrained;
+        }
+      }
+    }
+    if (nextFramesDrained !== null) {
+      audioTelemetry.framesDrained = nextFramesDrained;
     }
 
     const underrunsField = pickFirstDefinedField(sources, AUDIO_UNDERRUNS_KEYS);

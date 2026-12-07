@@ -276,8 +276,9 @@ void test_multi_root_constants_and_dword_offset() {
         for (const Packet& p : pkts) {
             if (p.opcode == GpuOpcode::WriteBuffer) {
                 const auto hdr = pod<GpuWriteBufferPayload>(p);
-                if (hdr.dst_offset == ring_offset && hdr.data_len >= 256u) {
-                    std::memcpy(out.data(), p.payload.data() + sizeof(GpuWriteBufferPayload), sizeof(out));
+                if (ring_offset >= hdr.dst_offset && ring_offset + 256u <= hdr.dst_offset + hdr.data_len) {
+                    const size_t rel = static_cast<size_t>(ring_offset - hdr.dst_offset);
+                    std::memcpy(out.data(), p.payload.data() + sizeof(GpuWriteBufferPayload) + rel, sizeof(out));
                     found = true;
                 }
             }

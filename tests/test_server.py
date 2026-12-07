@@ -218,6 +218,7 @@ class TestServeLocal(unittest.TestCase):
             "dataDirConfigured",
             "hasManifest",
             "hasBootset",
+            "hasBcpackTables",
             "hasWasmBinary",
             "sideModuleCount",
             "sideModuleUrls",
@@ -238,6 +239,7 @@ class TestServeLocal(unittest.TestCase):
         self.assertTrue(data["dataDirConfigured"])
         self.assertFalse(data["hasManifest"])
         self.assertFalse(data["hasBootset"])
+        self.assertFalse(data["hasBcpackTables"])
         self.assertFalse(data["hasWasmBinary"])
         self.assertEqual(data["sideModuleCount"], 0)
         self.assertEqual(data["sideModuleUrls"], [])

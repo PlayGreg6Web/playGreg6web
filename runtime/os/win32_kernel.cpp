@@ -622,6 +622,7 @@ bool lookup_httpfs_size(const std::string& key, uint64_t& out_size) {
 }
 
 void remember_httpfs_size(const FileObject& file, uint64_t size) {
+    if (file.httpfs_client != nullptr && file.httpfs_handle >= 0) file.httpfs_client->set_handle_file_size(file.httpfs_handle, size);
     if (file.httpfs_key.empty() || file.httpfs_client != g_httpfs_client.load(std::memory_order_acquire)) {
         return;
     }
@@ -641,6 +642,7 @@ bool resolve_httpfs_file_size_locked(FileObject& file, uint64_t& out_size) {
     if (!file.httpfs_key.empty() && lookup_httpfs_size(file.httpfs_key, out_size)) {
         file.cached_size = out_size;
         file.has_cached_size = true;
+        file.httpfs_client->set_handle_file_size(file.httpfs_handle, out_size);
         return true;
     }
 
@@ -834,6 +836,9 @@ Handle create_file_impl_inner(std::string_view raw_path,
     file->httpfs_client = client;
     file->httpfs_handle = hfs_handle;
     file->httpfs_key = normalized;
+    if (uint64_t sz = 0; lookup_httpfs_size(normalized, sz)) {
+        file->cached_size = sz; file->has_cached_size = true; client->set_handle_file_size(hfs_handle, sz);
+    }
     SetLastError(ERROR_SUCCESS);
     return handle_table().insert(KernelObjectKind::File, std::move(file));
 }
@@ -921,6 +926,7 @@ void set_httpfs_client(HttpfsMailboxClient* client) {
     // Seqlock-style generation: odd during transition, even once the new client is visible.
     g_httpfs_client_generation.fetch_add(1, std::memory_order_acq_rel);
     cache.sizes.clear();
+    if (client != nullptr) client->clear_block_cache();
     g_httpfs_client.store(client, std::memory_order_release);
     g_httpfs_client_generation.fetch_add(1, std::memory_order_acq_rel);
 }

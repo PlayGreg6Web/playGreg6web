@@ -541,13 +541,13 @@ test('web/loader.js coordinator broadcasts lane+sabs, pools coordinator httpfsCl
   const ctx = vm.createContext(vmGlobals);
   vm.runInContext(fs.readFileSync(LOADER_PATH, 'utf8'), ctx, { filename: LOADER_PATH });
 
-  // Initialize coordinator with 8-lane pool.
+  // Initialize coordinator with 16-lane pool.
   workerSelf.onmessage({
     data: { canvas: { id: 'c0' }, width: 1280, height: 720, dataBase: '/data/' },
   });
-  assert.deepEqual(poolClientEvents, [{ type: 'create', lanes: 8, preferredLane: 0 }]);
+  assert.deepEqual(poolClientEvents, [{ type: 'create', lanes: 16, preferredLane: 0 }]);
 
-  // Request SABs over BroadcastChannel: replies must include sab, lane (0..7), and full 8-element sabs.
+  // Request SABs over BroadcastChannel: replies must include sab, lane (0..15), and full 16-element sabs.
   const bcReplies = [];
   const reqCh = new bus.BusBroadcastChannel(ctx.PlayGta6Loader.PTHREAD_HTTPFS_SAB_CHANNEL_NAME);
   reqCh.onmessage = (ev) => {
@@ -555,16 +555,16 @@ test('web/loader.js coordinator broadcasts lane+sabs, pools coordinator httpfsCl
       bcReplies.push(ev.data);
     }
   };
-  for (let i = 0; i < 9; i += 1) {
+  for (let i = 0; i < 17; i += 1) {
     reqCh.postMessage({ type: 'request-httpfs-sab' });
   }
   reqCh.close();
-  assert.equal(bcReplies.length, 9);
-  for (let i = 0; i < 9; i += 1) {
-    assert.equal(bcReplies[i].lane, i % 8);
+  assert.equal(bcReplies.length, 17);
+  for (let i = 0; i < 17; i += 1) {
+    assert.equal(bcReplies[i].lane, i % 16);
     assert.equal(Array.isArray(bcReplies[i].sabs), true);
-    assert.equal(bcReplies[i].sabs.length, 8);
-    assert.strictEqual(bcReplies[i].sab, bcReplies[i].sabs[i % 8]);
+    assert.equal(bcReplies[i].sabs.length, 16);
+    assert.strictEqual(bcReplies[i].sab, bcReplies[i].sabs[i % 16]);
   }
 
   // load-bcpack-tables must release raw buffer reference from msg immediately.
@@ -581,7 +581,7 @@ test('web/loader.js coordinator broadcasts lane+sabs, pools coordinator httpfsCl
   // Teardown must destroy coordinator httpfsClient and clear mailbox lanes cleanly.
   workerSelf.onmessage({ data: { type: 'teardown' } });
   assert.deepEqual(poolClientEvents, [
-    { type: 'create', lanes: 8, preferredLane: 0 },
+    { type: 'create', lanes: 16, preferredLane: 0 },
     { type: 'destroy' },
   ]);
   assert.equal(ctx.PlayGta6Loader.getLoaderStatus().httpfsMailboxLanes, 0);

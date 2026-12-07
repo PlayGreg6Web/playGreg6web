@@ -119,6 +119,7 @@ import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
 import artifact_stamps  # noqa: E402
 import shader_pack_freshness  # noqa: E402
+import bcpack_browser_config  # noqa: E402
 
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
 SOURCE_SUFFIXES = {".cpp", ".h", ".hpp", ".c", ".cmake", ".txt", ".rs", ".toml"}
@@ -414,12 +415,8 @@ _MILESTONE_FIRST_VISIBLE_AT_RE = re.compile(
     r"\bFIRST_VISIBLE_FRAME\b[^\r\n]{0,64}?\bat\s+(\d+(?:\.\d+)?)\s*(ms|s)\b",
     re.IGNORECASE,
 )
-_BLACK_LOADING_MS_RE = re.compile(
-    r"\b(?:black_loading_ms|blackLoadingMs)\s*[=:]\s*(\d+(?:\.\d+)?)\b"
-)
-_BLACK_LOADING_S_RE = re.compile(
-    r"\b(?:black_loading_s|blackLoadingS)\s*[=:]\s*(\d+(?:\.\d+)?)\b"
-)
+_BLACK_LOADING_MS_RE = re.compile(r"\b(?:black_loading_ms|blackLoadingMs)\s*[=:]\s*(\d+(?:\.\d+)?)\b")
+_BLACK_LOADING_S_RE = re.compile(r"\b(?:black_loading_s|blackLoadingS)\s*[=:]\s*(\d+(?:\.\d+)?)\b")
 _AUDIO_RING_CONTEXT_RE = re.compile(
     r"audio_worker|audio_ring|guest[\s_-]*pcm[\s_-]*ring|guestRing|guestFramesDrained|playgta6_audio_ring",
     re.IGNORECASE,
@@ -443,9 +440,7 @@ _AUDIO_RING_DETACHED_EVENT_RE = re.compile(
 _AUDIO_GUEST_FRAMES_DRAINED_KV_RE = re.compile(
     r"\b(?:audio_frames_drained|audioFramesDrained|guest_frames_drained|guestFramesDrained)\s*[=:]\s*(\d+)\b"
 )
-_AUDIO_GENERIC_FRAMES_DRAINED_KV_RE = re.compile(
-    r"\b(?:frames_drained|framesDrained)\s*[=:]\s*(\d+)\b"
-)
+_AUDIO_GENERIC_FRAMES_DRAINED_KV_RE = re.compile(r"\b(?:frames_drained|framesDrained)\s*[=:]\s*(\d+)\b")
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
@@ -507,7 +502,7 @@ BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
 BOOT_OPTIONS_PROBES_KEY = "probes"
 _PROBES_RE = re.compile(r"[0-9A-Za-z_.:,+=; -]{1,4096}")
 BOOT_OPTIONS_ALLOWED_KEYS: frozenset[str] = (
-    BOOT_OPTIONS_UINT_KEYS | BOOT_OPTIONS_BOOL_KEYS | BOOT_OPTIONS_STR_KEYS | {BOOT_OPTIONS_PROBES_KEY}
+    BOOT_OPTIONS_UINT_KEYS | BOOT_OPTIONS_BOOL_KEYS | BOOT_OPTIONS_STR_KEYS | {BOOT_OPTIONS_PROBES_KEY, bcpack_browser_config.BOOT_OPTIONS_BCPACK_TABLES_KEY}
 )
 _UINT64_MAX = (1 << 64) - 1
 
@@ -1056,7 +1051,6 @@ class ProcessTreeGuard:
                 pass
             self._job = None
         ProcessTreeGuard._live.discard(self)
-
 
 atexit.register(ProcessTreeGuard.kill_live)
 
@@ -2082,9 +2076,7 @@ def validate_hold_until_visible(raw: str | None) -> str | None:
         raise RunnerError("--hold-until-visible must be one of: auto, on, off")
     cleaned = raw.strip().lower()
     if cleaned not in HOLD_UNTIL_VISIBLE_CHOICES:
-        raise RunnerError(
-            f"invalid --hold-until-visible {sanitize_text(raw)!r} (allowed: auto, on, off)"
-        )
+        raise RunnerError(f"invalid --hold-until-visible {sanitize_text(raw)!r} (allowed: auto, on, off)")
     return cleaned
 
 
@@ -2097,9 +2089,7 @@ def normalize_shader_hash(raw: str) -> str:
     cleaned = raw.strip()
     match = _SHADER_HASH_HEX_RE.fullmatch(cleaned)
     if not match:
-        raise RunnerError(
-            f"invalid --skip-shader {sanitize_text(raw)!r} (expected 0x plus 1..16 hex digits)"
-        )
+        raise RunnerError(f"invalid --skip-shader {sanitize_text(raw)!r} (expected 0x plus 1..16 hex digits)")
     val = int(match.group(1), 16)
     return f"0x{val:016x}"
 
@@ -2476,6 +2466,8 @@ def parse_and_validate_boot_options(
                     "(letters, digits, '_.:,+=-', spaces; at most 4096 characters)"
                 )
             validated[key] = value
+        elif key == bcpack_browser_config.BOOT_OPTIONS_BCPACK_TABLES_KEY:
+            validated[key] = bcpack_browser_config.require_boot_options_bcpack_tables(value, RunnerError)
 
     if report_to_log:
         validated["report_to_log"] = True
@@ -2768,8 +2760,8 @@ def build_chrome_args(
         f"--user-data-dir={user_data_dir}",
         f"--remote-debugging-port={cdp_port}",
         "--enable-unsafe-webgpu",
-        "--no-first-run",
-        "--no-default-browser-check",
+        "--no-first-run", "--no-default-browser-check",
+        "--gpu-disk-cache-size-kb=524288",  # Dawn blob cache (DXIL + PSOs): LRU, 6 MiB by default
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
@@ -3051,18 +3043,18 @@ class CdpClient:
                 ready, _, _ = select.select([self._sock], [], [], rem)
                 if not ready:
                     return None
-            head = self._read_exact(2, deadline)
+            head = self._read_exact(2, deadline)  # a begun frame is read to its end, never cut at the poll deadline
             b0, b1 = head[0], head[1]
             fin = bool(b0 & 0x80)
             opcode = b0 & 0x0F
             masked = bool(b1 & 0x80)
             length = b1 & 0x7F
             if length == 126:
-                length = struct.unpack("!H", self._read_exact(2, deadline))[0]
+                length = struct.unpack("!H", self._read_exact(2, None))[0]
             elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
-            mask_key = self._read_exact(4, deadline) if masked else b""
-            payload = self._read_exact(length, deadline) if length else b""
+                length = struct.unpack("!Q", self._read_exact(8, None))[0]
+            mask_key = self._read_exact(4, None) if masked else b""
+            payload = self._read_exact(length, None) if length else b""
             if masked and payload:
                 payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
 
@@ -4019,9 +4011,7 @@ def _extract_input_script_state(probe: Mapping[str, Any] | None) -> dict[str, An
     active = _sanitize_optional_bool(raw.get("active"))
     if active is not None:
         out["active"] = active
-    preset = sanitize_input_script_preset(
-        raw.get("preset") or raw.get("activePreset") or raw.get("name")
-    )
+    preset = sanitize_input_script_preset(raw.get("preset") or raw.get("activePreset") or raw.get("name"))
     if preset is not None:
         out["preset"] = preset
     presses = _sanitize_optional_non_negative_int(raw.get("scriptedPressesSent"))
@@ -5492,7 +5482,6 @@ def format_loader_marks_digest_line(marks: Mapping[str, Any] | None) -> str | No
     return f"loader: {'; '.join(parts)}" if parts else None
 
 
-
 def sanitize_audio_context_state(raw: Any) -> str | None:
     """Sanitize a W377/W370 AudioContext state label."""
     if not isinstance(raw, str):
@@ -6763,6 +6752,7 @@ def run_browser_session(
     cleanup_user_data_dir: bool = True,
     log_prefix: str = "",
     web_dir: Path | None = None,
+    bcpack_tables_path: Path | None = None,
     runner: CommandRunner = run_command,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     cdp_factory: Callable[[str], CdpClient] = CdpClient,
@@ -6989,10 +6979,8 @@ def run_browser_session(
 
         server_log_fh = server_log_path.open("wb")
         server_proc = popen_fn(
-            server_cmd,
-            cwd=repo,
-            stdout=server_log_fh,
-            stderr=subprocess.STDOUT,
+            server_cmd, cwd=repo, stdout=server_log_fh, stderr=subprocess.STDOUT,
+            **bcpack_browser_config.server_popen_kwargs(bcpack_tables_path),
         )
         proc_guard.adopt(server_proc)
         result.server_ready = wait_server_fn(host, server_port, timeout_s=SERVER_READY_TIMEOUT_S, proc=server_proc)
@@ -7077,7 +7065,7 @@ def run_browser_session(
                 cpu_profile_window,
                 run_dir,
                 cdp_port,
-                cdp_factory=cdp_factory,
+                cdp_factory=cdp_factory, run_duration_s=duration_s,
                 log=lambda msg: print(msg, file=sys.stderr, flush=True),
             )
         if chrome_trace_window is not None:
@@ -7085,7 +7073,7 @@ def run_browser_session(
                 chrome_trace_window,
                 run_dir,
                 cdp_port,
-                cdp_factory=cdp_factory,
+                cdp_factory=cdp_factory, run_duration_s=duration_s,
                 log=lambda msg: print(msg, file=sys.stderr, flush=True),
             )
         next_poll = nav_start + min(DEFAULT_POLL_INTERVAL_S, duration_s)
@@ -8728,13 +8716,9 @@ def digest(
         ghr_parts.append(f"rangedPackActive={'true' if ranged_pack_active else 'false'}")
     if ghr_parts:
         lines.append(f"gpu_hang_recovery: {', '.join(ghr_parts)}")
-    first_visible_frame_s = _sanitize_non_negative_float(
-        report.get("first_visible_frame_s"), digits=3
-    )
+    first_visible_frame_s = _sanitize_non_negative_float(report.get("first_visible_frame_s"), digits=3)
     if first_visible_frame_s is None:
-        first_visible_frame_s = _sanitize_non_negative_float(
-            summary.get("first_visible_frame_s"), digits=3
-        )
+        first_visible_frame_s = _sanitize_non_negative_float(summary.get("first_visible_frame_s"), digits=3)
     if first_visible_frame_s is None:
         for ms_val in (
             report.get("first_visible_frame_ms"),
@@ -9289,7 +9273,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="record a Chrome trace with V8's sampling CPU profiler (~1 ms, every thread: page, workers, "
                         "pthreads) from START to END seconds after navigation, e.g. 9-30; writes cpu-trace.json.gz "
                         "and a per-thread self-time digest cpu-profile.txt (tools/browser_cpu_profile.py). Pair with "
-                        "--wasm-symbols so wasm frames are named")
+                        "--wasm-symbols so wasm frames are named. Env PLAYGTA6_TRACE_COLLECT_TIMEOUT_S sets how long to wait for the trace flush")
     p.add_argument("--chrome-trace", metavar="START-END", type=_cpu_profile_window_arg,
                    help="record a Chrome trace of the GPU process (gpu, gpu.dawn, gpu.service, ipc, mojom, toplevel; "
                         "no V8) from START to END seconds after navigation and end it explicitly at END, so it is saved "
@@ -9596,6 +9580,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="warm-reload pass duration in seconds when --warm-boot-check is set (default: same as --duration-s)",
     )
+    p.add_argument("--bcpack-tables", type=Path, default=None, metavar="FILE", help="user-supplied BCPack .pg6bcpak tables (docs/BCPACK.md)")
     return p
 
 
@@ -9818,6 +9803,7 @@ def _run(
     elif env.get("PLAYGTA6_EXE"):
         exe = resolve_against_repo(env["PLAYGTA6_EXE"], repo)
     game_dir = None if args.smoke else _resolve_game_dir(args, env, repo)
+    bcpack_cfg = bcpack_browser_config.resolve_for_browser_boot(args.bcpack_tables, env, repo, RunnerError, sys.stderr)
     shader_pack = resolve_against_repo(args.shader_pack, repo) if args.shader_pack else None
     if low_ram_enabled and shader_pack is None and not args.smoke:
         env_v2_raw = (env.get("PLAYGTA6_NATIVE_SHADER_PACK") or "").strip()
@@ -10035,6 +10021,7 @@ def _run(
                     {"kind": s["kind"], "name": s["name"], "method": s["method"]} for s in shader_plan
                 ],
                 "server_command": sanitize_cmd(server_preview, repo),
+                "bcpack_tables": bcpack_cfg.to_sanitized_dict(),
                 "url": preview_url,
             }
         )
@@ -10045,9 +10032,7 @@ def _run(
         raise RunnerError("stale stages with --no-build: " + ", ".join(s["stage"] for s in plan.steps))
 
     if chrome_path is None and not args.build_only:
-        raise RunnerError(
-            "Chrome/Chromium/Edge executable not found (pass --chrome PATH or set CHROME_PATH)"
-        )
+        raise RunnerError("Chrome/Chromium/Edge executable not found (pass --chrome PATH or set CHROME_PATH)")
 
     for step in plan.steps:
         sanitized_step_cmd = " ".join(sanitize_cmd(step["cmd"], repo))
@@ -10194,6 +10179,8 @@ def _run(
             cold_kwargs["visual_probe"] = True
         if args.compute_no_skip:
             cold_kwargs["compute_no_skip"] = True
+        if bcpack_cfg.active_path is not None:
+            cold_kwargs["bcpack_tables_path"] = bcpack_cfg.active_path
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
@@ -10310,6 +10297,8 @@ def _run(
                 warm_kwargs["visual_probe"] = True
             if args.compute_no_skip:
                 warm_kwargs["compute_no_skip"] = True
+            if bcpack_cfg.active_path is not None:
+                warm_kwargs["bcpack_tables_path"] = bcpack_cfg.active_path
             warm_session = session_runner(**warm_kwargs)
             if args.smoke:
                 _classify_smoke_session(warm_session)

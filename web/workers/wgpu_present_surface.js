@@ -21,6 +21,24 @@
     COPY_DST: 0x0008,
   });
 
+  function resolveReadbackStagingPoolModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6ReadbackStagingPool) {
+      return globalThis.PlayGta6ReadbackStagingPool;
+    }
+    try {
+      if (typeof importScripts === 'function') {
+        importScripts('./readback_staging_pool.js');
+        return (typeof globalThis !== 'undefined' && globalThis.PlayGta6ReadbackStagingPool) || null;
+      }
+      if (typeof require === 'function') {
+        return require('./readback_staging_pool.js');
+      }
+    } catch (_) {
+      // Optional sibling module; falls back to direct createBuffer/destroy.
+    }
+    return null;
+  }
+
   const TEXTURE_USAGE_FALLBACK = Object.freeze({
     COPY_SRC: 0x0001,
     RENDER_ATTACHMENT: 0x0010,
@@ -2658,6 +2676,19 @@
     // GPU -> CPU readback orchestration (G66)
     // -------------------------------------------------------------------------
 
+    _getReadbackStagingPool(host) {
+      const target = host || this;
+      if (target._readbackStagingPool) {
+        return target._readbackStagingPool;
+      }
+      const mod = resolveReadbackStagingPoolModule();
+      if (!mod || typeof mod.createReadbackStagingPool !== 'function') {
+        return null;
+      }
+      target._readbackStagingPool = mod.createReadbackStagingPool();
+      return target._readbackStagingPool;
+    }
+
     recordReadbackCopy(host, pc, req) {
       pc.endPass();
       if (host._recordedReadbacks.length >= MAX_PENDING_READBACKS) {
@@ -2668,6 +2699,7 @@
           if (evicted.staging) {
             defaultSafeDestroy(evicted.staging);
             evicted.staging = null;
+            evicted.stagingBucketSize = 0;
             evicted.layout = null;
           }
           this.failReadback(host, evicted.req);
@@ -2676,9 +2708,10 @@
           }
         }
       }
-      const entry = { req, staging: null, layout: null };
+      const entry = { req, staging: null, stagingBucketSize: 0, layout: null };
       host._recordedReadbacks.push(entry);
       const encoder = pc.encoder;
+      const pool = this._getReadbackStagingPool(host);
       const usage =
         (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.MAP_READ : BUFFER_USAGE_FALLBACK.MAP_READ) |
         (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : BUFFER_USAGE_FALLBACK.COPY_DST);
@@ -2690,9 +2723,13 @@
           layout.stagingSize = Math.max(0, src.size - layout.copyOffset) & ~3;
         }
         if (layout.stagingSize <= 0 || layout.skip + req.size > layout.stagingSize) return;
-        const staging = host.device.createBuffer({ size: layout.stagingSize, usage });
+        const staging = pool
+          ? pool.acquire(host.device, layout.stagingSize)
+          : host.device.createBuffer({ size: layout.stagingSize, usage });
+        if (!staging) return;
         encoder.copyBufferToBuffer(src, layout.copyOffset, staging, 0, layout.stagingSize);
         entry.staging = staging;
+        entry.stagingBucketSize = typeof staging.size === 'number' ? staging.size : layout.stagingSize;
         entry.layout = layout;
         return;
       }
@@ -2700,13 +2737,17 @@
       if (!tex || tex.destroyed === true || !encoder) return;
       const layout = readbackStagingLayout(req, textureFormatBlockHeight(tex.format));
       if (!(layout.rowBytes > 0) || layout.rowBytes > req.bytesPerRow) return;
-      const staging = host.device.createBuffer({ size: layout.stagingSize, usage });
+      const staging = pool
+        ? pool.acquire(host.device, layout.stagingSize)
+        : host.device.createBuffer({ size: layout.stagingSize, usage });
+      if (!staging) return;
       encoder.copyTextureToBuffer(
         { texture: tex, mipLevel: req.mipLevel, origin: { x: req.originX, y: req.originY, z: req.originZ } },
         { buffer: staging, bytesPerRow: layout.stagingRow, rowsPerImage: layout.stagingRowsPerImage },
         { width: req.width, height: req.height, depthOrArrayLayers: Math.max(1, req.depthOrLayers) }
       );
       entry.staging = staging;
+      entry.stagingBucketSize = typeof staging.size === 'number' ? staging.size : layout.stagingSize;
       entry.layout = layout;
     }
 
@@ -2716,6 +2757,7 @@
         return;
       }
       host._recordedReadbacks = [];
+      const stagingPool = host._readbackStagingPool || null;
       const mapRead = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
@@ -2760,7 +2802,9 @@
           }
         };
         const staging = entry.staging;
+        const stagingBucketSize = entry.stagingBucketSize || 0;
         entry.staging = null;
+        entry.stagingBucketSize = 0;
         if (!submitted || !staging || typeof staging.mapAsync !== 'function') {
           entry.layout = null;
           finish(null);
@@ -2777,13 +2821,7 @@
         try {
           mapPromise = staging.mapAsync(mapRead);
         } catch (_) {
-          try {
-            if (typeof staging.destroy === 'function') {
-              staging.destroy();
-            }
-          } catch (__) {
-            // Ignore teardown errors on failed readback staging buffers.
-          }
+          defaultSafeDestroy(staging);
           finish(null);
           continue;
         }
@@ -2800,21 +2838,21 @@
               }
               finish(null);
             }
+            let unmapped = false;
             try {
               staging.unmap();
-              staging.destroy();
+              unmapped = true;
             } catch (_) {
               // Ignore teardown errors.
             }
+            if (unmapped && stagingPool) {
+              stagingPool.release(staging, stagingBucketSize);
+            } else {
+              defaultSafeDestroy(staging);
+            }
           },
           () => {
-            try {
-              if (typeof staging.destroy === 'function') {
-                staging.destroy();
-              }
-            } catch (_) {
-              // Ignore teardown errors on failed readback staging buffers.
-            }
+            defaultSafeDestroy(staging);
             finish(null);
           }
         );
@@ -2845,6 +2883,9 @@
           if (entry) this.failReadback(target, entry.req);
         }
         target._recordedReadbacks = [];
+      }
+      if (target._readbackStagingPool && typeof target._readbackStagingPool.destroyAll === 'function') {
+        target._readbackStagingPool.destroyAll(destroyFn);
       }
     }
 

@@ -3262,7 +3262,7 @@ void test_readbacks_host_addresses(NativeExecutor& ex) {
 
 // Swapchain blit (WgpuSwapchain intermediate texture + blit, letterboxed): a 64x32 stream presented to a
 // 128x128 canvas lands in a 128x64 band with black bars; a non-canvas (sRGB) stream format goes through the
-// same path and comes out as the colour that was cleared (sampler decode, no re-encode).
+// same path and applies exact IEC 61966-2-1 linear -> sRGB encoding onto the non-sRGB SDR canvas.
 bool px_near(const FrameImage& img, uint32_t x, uint32_t y, int b, int g, int r, int a, int tol) {
     const uint8_t* p = &img.pixels[(size_t{y} * img.width + x) * 4];
     auto close_to = [&](int got, int want) { return got >= want - tol && got <= want + tol; };
@@ -3304,7 +3304,8 @@ void test_blit() {
         CHECK(px_near(img, 125, 90, 0, 0, 255, 255, 1));
     }
 
-    // sRGB stream format (code 28 bgra8unorm-srgb): clear 0.5 is stored encoded and sampled decoded.
+    // sRGB stream format (code 28 bgra8unorm-srgb): linear clear 0.5 is stored sRGB-encoded,
+    // sampled linear, and re-encoded via IEC 61966-2-1 onto bgra8unorm (~0.735 -> 188, no crush).
     GpuBeginRenderPassPayload bp = swapchain_pass(GpuLoadOp::Clear, 0.5f, 0.5f, 0.5f, 1.0f);
     bp.color[0].view.format = 28;
     gpu::CommandEncoder g;
@@ -3318,7 +3319,7 @@ void test_blit() {
     CHECK(ex->read_last_frame(&img, &error));
     if (img.pixels.size() == 128u * 128u * 4u) {
         CHECK(px_near(img, 64, 5, 0, 0, 0, 255, 0));
-        CHECK(px_near(img, 64, 64, 128, 128, 128, 255, 2));
+        CHECK(px_near(img, 64, 64, 188, 188, 188, 255, 2));
     }
     CHECK(ex->stats().device_errors == 0);
     CHECK(ex->stats().device_lost == 0);

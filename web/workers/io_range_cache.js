@@ -113,25 +113,38 @@
     'PlayGta6IoAdaptiveSlab',
     './io_adaptive_slab.js',
   );
+  const initialRangeBatchMod = resolveSiblingModule(
+    'PlayGta6IoRangeBatchClient',
+    './io_range_batch_client.js',
+  );
+  function getRangeBatchModule() {
+    return (
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6IoRangeBatchClient) ||
+      (globalScope && globalScope.PlayGta6IoRangeBatchClient) ||
+      initialRangeBatchMod
+    );
+  }
   const IO_PRIORITY =
     (defaultIoSchedulerMod && defaultIoSchedulerMod.IO_PRIORITY) || FALLBACK_IO_PRIORITY;
 
   const GAME_PACKAGE_EXT_RE = /\.(?:rpf|ttpf|dll|png|xvd|xvc|bin|pri|bk2|bik)$/i;
   const IMMUTABLE_HTTPFS_EXT_RE = /\.(?:rpf|pgim|dll|ttpf|pack|reflect\.json|bk2|bik)$/i;
   const VIDEO_STREAM_EXT_RE = /\.(?:bk2|bik)$/i;
+  const RPF_ARCHIVE_URL_RE = /\.rpf(?:[?#]|$)/i;
 
   const DEFAULT_IMMUTABLE_CHUNK_SIZE = 64 * 1024; // 64 KiB aligned chunks
   const DEFAULT_IMMUTABLE_MAX_BYTES = 128 * 1024 * 1024; // 128 MiB RAM cap
   const DEFAULT_SLAB_SIZE = 2 * 1024 * 1024; // 2 MiB aligned read-ahead slabs
-  const DEFAULT_SLAB_MAX_BYTES = 192 * 1024 * 1024; // 192 MiB bounded LRU cap (96 x 2 MiB slabs; holds ~115 MB shaders.rpf working set without thrashing)
+  const DEFAULT_SLAB_MAX_BYTES = 256 * 1024 * 1024; // 256 MiB bounded LRU cap (128 x 2 MiB slabs; low-ram stays 64 MiB)
+  const LOW_RAM_SLAB_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB cap preserved for low-ram profile
+  const RPF_HEADER_PROTECT_BYTES = 4 * 1024 * 1024; // Protect first-4 MiB RPF header/TOC ranges in SLRU Protected tier
   const MAX_SLAB_SIZE = 16 * 1024 * 1024; // 16 MiB upper safety cap per slab
   const MAX_SLAB_CACHE_BYTES = 256 * 1024 * 1024; // 256 MiB upper safety cap for worker slab RAM
   const DEFAULT_SLAB_PREFETCH_AHEAD = 1; // Lightweight +1 sequential read-ahead slab (opt-out via prefetchAheadSlabs: 0)
   const DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE = 512 * 1024; // Enable default +1 sequential prefetch for production >=512 KiB aligned slabs
   const MAX_SLAB_PREFETCH_AHEAD = 8;
-  // Keep default slab fetch concurrency below Chrome's 6-connection per-origin HTTP/1.1 limit
-  // so wgpu_worker shader range fetches always have uncontested socket headroom.
-  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES = 4;
+  // Default 8 concurrent slab fetches (P0.3/P2.1: feeds 16 SAB lanes + binary range batcher while prefetch is capped <= 1 under demand).
+  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES = 8;
   const MAX_CONCURRENT_SLAB_FETCHES = 16;
   const DEFAULT_SEQUENTIAL_THRESHOLD_READS = 3;
   const MAX_STREAM_TRACKER_ENTRIES = 64;
@@ -634,6 +647,8 @@
       base = SLAB_TUNING_PROFILES.video4k;
     } else if (rawProfile === 'low-memory' || rawProfile === 'low_memory') {
       base = SLAB_TUNING_PROFILES['low-memory'];
+    } else if (rawProfile === 'low-ram' || rawProfile === 'low_ram' || rawProfile === '16gb') {
+      base = Object.assign({}, SLAB_TUNING_PROFILES.default, { slabMaxBytes: LOW_RAM_SLAB_MAX_BYTES });
     }
 
     const rawSlabSize =
@@ -740,6 +755,9 @@
         ? Math.min(rawSlabSize, MAX_SLAB_SIZE)
         : DEFAULT_SLAB_SIZE;
 
+    const isLowRamProfile =
+      typeof options.memoryProfile === 'string' &&
+      /^(?:low|low-ram|low_ram|16gb)$/i.test(options.memoryProfile.trim());
     const rawSlabMaxBytes =
       options.slabMaxBytes !== undefined
         ? options.slabMaxBytes
@@ -749,7 +767,9 @@
             ? options.recommendedSlabMaxBytes
             : profileDefaults
               ? profileDefaults.slabMaxBytes
-              : DEFAULT_SLAB_MAX_BYTES;
+              : isLowRamProfile
+                ? LOW_RAM_SLAB_MAX_BYTES
+                : DEFAULT_SLAB_MAX_BYTES;
     const slabMaxBytes = !slabEnabled
       ? 0
       : Number.isFinite(rawSlabMaxBytes) && rawSlabMaxBytes >= 0
@@ -1458,6 +1478,27 @@
       this._streamTrackers = new Map(); // url -> { lastOffset, lastEndOffset, lastSlabIndex, frontierEndOffset, frontierSlabIndex, sequentialCount }
       this._activeSlabFetches = 0;
       this._activeDemandSlabFetches = 0;
+      this._activePrefetchSlabFetches = 0;
+      this.rpfHeaderProtectBytes =
+        Number.isFinite(options.rpfHeaderProtectBytes) && options.rpfHeaderProtectBytes >= 0
+          ? Math.floor(options.rpfHeaderProtectBytes)
+          : this.slabMaxBytes >= RPF_HEADER_PROTECT_BYTES * 2
+            ? RPF_HEADER_PROTECT_BYTES
+            : 0;
+      const rbMod = getRangeBatchModule();
+      const rbInit =
+        rbMod && typeof rbMod.createAutoRangeBatchClient === 'function'
+          ? rbMod.createAutoRangeBatchClient(options, globalScope, () => this.fetchImpl)
+          : { client: options.rangeBatchClient || null, owned: false };
+      this._rangeBatchClient = rbInit.client;
+      this._ownsRangeBatchClient = rbInit.owned;
+      this._rangeBatchHooks = {
+        onMeta: (u, sz, tag) => this._recordObservedHttpMeta(u, sz, tag),
+        onNegative: (u, errno, st) => this._putNegative(u, errno, st),
+        onBytes: (n) => { this._stats.bytesFetched += n; },
+        getFileSize: (u) => this.getFileSize(u),
+        makeHttpError: (st, u, lbl) => this._makeHttpError(st, u, lbl),
+      };
       this._demandWaitQueue = new SlabWaitQueue(); // O(1) demand slab waiters (priority 0)
       this._prefetchWaitQueue = new SlabWaitQueue(); // O(1) background prefetch slab waiters (priority 1)
       this._pendingPrefetches = new Set();
@@ -1535,6 +1576,9 @@
               maxPendingOpfsL2WriteBytes: options.maxPendingOpfsL2WriteBytes,
               maxOpfsL2WriteConcurrency: options.maxOpfsL2WriteConcurrency,
               opfsL2MaxBytes: options.opfsL2MaxBytes,
+              allowLoopbackOpfsL2: options.allowLoopbackOpfsL2,
+              bypassSmallL2OnLoopback: options.bypassSmallL2OnLoopback,
+              bypassGameArchiveL2OnLoopback: options.bypassGameArchiveL2OnLoopback,
               storageEstimate: options.storageEstimate,
               stats: this._stats,
               hitBuffers: this._opfsL2HitBuffers,
@@ -2841,9 +2885,21 @@
       this._indexSlabKey(key);
       this._slabBytesCached += owned.byteLength;
       if (this._isSlruEnabled()) {
-        this._probationSlabs.set(key, owned);
-        this._probationSlabMruKey = key;
-        this._probationSlabBytes += owned.byteLength;
+        const protectHeader = Boolean(options && options.protectHeader);
+        if (
+          !isPrefetch &&
+          protectHeader &&
+          this._protectedSlabBytes + owned.byteLength <= this._protectedSlabBudgetBytes()
+        ) {
+          this._protectedSlabs.set(key, owned);
+          this._protectedSlabMruKey = key;
+          this._protectedSlabBytes += owned.byteLength;
+          this._stats.slabProtectedPromotions += 1;
+        } else {
+          this._probationSlabs.set(key, owned);
+          this._probationSlabMruKey = key;
+          this._probationSlabBytes += owned.byteLength;
+        }
       }
       // Only demand-inserted slabs record an initial demand switch epoch; prefetched slabs wait
       // until their first demand read before becoming eligible for Protected promotion.
@@ -2957,6 +3013,9 @@
       }
 
       this._stats.networkFetches += 1;
+      if (this._rangeBatchClient && this._rangeBatchClient.isAvailableForUrl(url)) {
+        return this._rangeBatchClient.fetchRangeNormalized(url, reqStart, reqEnd, this._rangeBatchHooks);
+      }
       // no-store: Chrome's HTTP cache serializes concurrent requests to one URL behind its cache
       // entry lock, so random range reads of one big archive ran one at a time (~700 req/s at any
       // concurrency); the bytes are cached here and in OPFS anyway (#2419).
@@ -3427,13 +3486,23 @@
       }
     }
 
+    _canStartPrefetchSlot(limit) {
+      if (this._activeSlabFetches >= limit || this._demandWaitQueue.length > 0) return false;
+      // Cap background prefetch occupancy to <= 1 slot whenever demand reads are active/queued.
+      return !(this._activeDemandSlabFetches > 0 && this._activePrefetchSlabFetches >= 1);
+    }
+
     _acquireSlabSlot(isPrefetch = false, meta = null) {
-      const limit = Math.max(
-        1,
-        this.maxConcurrentSlabFetches || DEFAULT_MAX_CONCURRENT_SLAB_FETCHES,
-      );
-      if (this._activeSlabFetches < limit) {
+      const limit = Math.max(1, this.maxConcurrentSlabFetches || DEFAULT_MAX_CONCURRENT_SLAB_FETCHES);
+      if (isPrefetch ? this._canStartPrefetchSlot(limit) : this._activeSlabFetches < limit) {
         this._activeSlabFetches += 1;
+        if (isPrefetch) {
+          this._activePrefetchSlabFetches += 1;
+          if (meta) meta.countedPrefetchSlot = true;
+        } else {
+          this._activeDemandSlabFetches += 1;
+          if (meta) meta.countedDemandSlot = true;
+        }
         if (this._activeSlabFetches > this._stats.peakConcurrentSlabFetches) {
           this._stats.peakConcurrentSlabFetches = this._activeSlabFetches;
         }
@@ -3441,23 +3510,13 @@
       }
       return new Promise((resolve) => {
         const waiter = {
-          resolve,
-          priority: isPrefetch ? 1 : 0,
-          url: meta ? meta.url : null,
-          key: meta ? meta.key : null,
-          cancelled: false,
-          _prev: null,
-          _next: null,
-          _queue: null,
+          resolve, priority: isPrefetch ? 1 : 0, meta: meta || null,
+          url: meta ? meta.url : null, key: meta ? meta.key : null,
+          cancelled: false, _prev: null, _next: null, _queue: null,
         };
-        if (meta) {
-          meta.waiter = waiter;
-        }
-        if (waiter.priority === 0) {
-          this._demandWaitQueue.push(waiter);
-        } else {
-          this._prefetchWaitQueue.push(waiter);
-        }
+        if (meta) meta.waiter = waiter;
+        if (waiter.priority === 0) this._demandWaitQueue.push(waiter);
+        else this._prefetchWaitQueue.push(waiter);
       });
     }
 
@@ -3466,9 +3525,7 @@
     }
 
     _cancelQueuedPrefetchesForUrl(url) {
-      if (!url || this._prefetchWaitQueue.length === 0) {
-        return 0;
-      }
+      if (!url || this._prefetchWaitQueue.length === 0) return 0;
       let cancelled = 0;
       let node = this._prefetchWaitQueue.head;
       while (node !== null) {
@@ -3486,56 +3543,65 @@
     }
 
     _promoteSlabWaiter(waiter) {
-      if (!waiter || waiter.priority === 0 || waiter.cancelled) {
-        return;
-      }
-      if (!this._prefetchWaitQueue.remove(waiter)) {
-        return;
-      }
+      if (!waiter || waiter.priority === 0 || waiter.cancelled) return;
+      if (!this._prefetchWaitQueue.remove(waiter)) return;
       waiter.priority = 0;
-      this._demandWaitQueue.push(waiter);
-    }
-
-    _shiftNextSlabWaiter() {
-      if (this._demandWaitQueue.length > 0) {
-        return this._demandWaitQueue.shift();
-      }
-      if (this._prefetchWaitQueue.length > 0) {
-        return this._prefetchWaitQueue.shift();
-      }
-      return null;
-    }
-
-    _releaseSlabSlot() {
-      const limit = Math.max(
-        1,
-        this.maxConcurrentSlabFetches || DEFAULT_MAX_CONCURRENT_SLAB_FETCHES,
-      );
-      if (
-        (this._demandWaitQueue.length > 0 || this._prefetchWaitQueue.length > 0) &&
-        this._activeSlabFetches <= limit
-      ) {
-        const next = this._shiftNextSlabWaiter();
-        if (next !== null) {
-          next.resolve(true);
-          return;
-        }
-      }
-      if (this._activeSlabFetches > 0) {
-        this._activeSlabFetches -= 1;
-      }
-      while (
-        (this._demandWaitQueue.length > 0 || this._prefetchWaitQueue.length > 0) &&
-        this._activeSlabFetches < limit
-      ) {
+      const limit = Math.max(1, this.maxConcurrentSlabFetches || DEFAULT_MAX_CONCURRENT_SLAB_FETCHES);
+      if (this._activeSlabFetches < limit) {
         this._activeSlabFetches += 1;
+        this._activeDemandSlabFetches += 1;
         if (this._activeSlabFetches > this._stats.peakConcurrentSlabFetches) {
           this._stats.peakConcurrentSlabFetches = this._activeSlabFetches;
         }
-        const next = this._shiftNextSlabWaiter();
-        if (next !== null) {
-          next.resolve(true);
+        if (waiter.meta) {
+          waiter.meta.countedPrefetchSlot = false;
+          waiter.meta.countedDemandSlot = true;
         }
+        waiter.resolve(true);
+        return;
+      }
+      this._demandWaitQueue.push(waiter);
+    }
+
+    _releaseSlabSlot(wasPrefetchSlot = false, wasDemandSlot = false) {
+      const limit = Math.max(1, this.maxConcurrentSlabFetches || DEFAULT_MAX_CONCURRENT_SLAB_FETCHES);
+      if (this._activeSlabFetches > 0) this._activeSlabFetches -= 1;
+      if (wasPrefetchSlot && this._activePrefetchSlabFetches > 0) this._activePrefetchSlabFetches -= 1;
+      if (wasDemandSlot && this._activeDemandSlabFetches > 0) this._activeDemandSlabFetches -= 1;
+      while (this._activeSlabFetches < limit) {
+        if (this._demandWaitQueue.length > 0) {
+          const next = this._demandWaitQueue.shift();
+          if (next !== null) {
+            this._activeSlabFetches += 1;
+            this._activeDemandSlabFetches += 1;
+            if (this._activeSlabFetches > this._stats.peakConcurrentSlabFetches) {
+              this._stats.peakConcurrentSlabFetches = this._activeSlabFetches;
+            }
+            if (next.meta) {
+              next.meta.countedPrefetchSlot = false;
+              next.meta.countedDemandSlot = true;
+            }
+            next.resolve(true);
+            continue;
+          }
+        }
+        if (this._prefetchWaitQueue.length > 0 && this._canStartPrefetchSlot(limit)) {
+          const next = this._prefetchWaitQueue.shift();
+          if (next !== null) {
+            this._activeSlabFetches += 1;
+            this._activePrefetchSlabFetches += 1;
+            if (this._activeSlabFetches > this._stats.peakConcurrentSlabFetches) {
+              this._stats.peakConcurrentSlabFetches = this._activeSlabFetches;
+            }
+            if (next.meta) {
+              next.meta.countedPrefetchSlot = true;
+              next.meta.countedDemandSlot = false;
+            }
+            next.resolve(true);
+            continue;
+          }
+        }
+        break;
       }
     }
 
@@ -3569,10 +3635,14 @@
         return existing;
       }
 
-      const meta = { isPrefetch, prefetchHitCounted: false, promoted: false, waiter: null, url, key };
+      const meta = { isPrefetch, prefetchHitCounted: false, promoted: false, countedPrefetchSlot: false, countedDemandSlot: false, waiter: null, url, key };
 
       const promise = (async () => {
         const slabStart = slabIndex * unitSize;
+        const protectHeader =
+          this.rpfHeaderProtectBytes > 0 &&
+          slabStart < this.rpfHeaderProtectBytes &&
+          RPF_ARCHIVE_URL_RE.test(url);
         const knownSizeBefore = this.getFileSize(url);
         if (knownSizeBefore !== null && slabStart >= knownSizeBefore) {
           return new Uint8Array(0);
@@ -3582,7 +3652,7 @@
           const l2Hit = await this._tryReadOpfsL2(url, slabStart, unitSize, knownSizeBefore);
           if (l2Hit !== null) {
             this._evictCoveredSubSlabs(url, slabStart, unitSize);
-            this._putSlab(key, l2Hit, { isPrefetch: meta.isPrefetch && !meta.prefetchHitCounted });
+            this._putSlab(key, l2Hit, { isPrefetch: meta.isPrefetch && !meta.prefetchHitCounted, protectHeader });
             if (!isSubSlab && meta.isPrefetch && !meta.prefetchHitCounted && this._slabs.has(key)) {
               this._prefetchedSlabKeys.add(key);
             }
@@ -3595,10 +3665,6 @@
         if (!acquired) {
           // Prefetch waiter was cancelled before obtaining a network slot (e.g. distant random seek).
           return new Uint8Array(0);
-        }
-        const countedDemand = !meta.isPrefetch || meta.promoted;
-        if (countedDemand) {
-          this._activeDemandSlabFetches += 1;
         }
         try {
           const knownSize = this.getFileSize(url);
@@ -3650,6 +3716,7 @@
                 this._evictCoveredSubSlabs(url, slabStart, unitSize);
                 this._putSlab(key, slabBytes, {
                   isPrefetch: meta.isPrefetch && !meta.prefetchHitCounted,
+                  protectHeader,
                 });
                 if (!isSubSlab && meta.isPrefetch && !meta.prefetchHitCounted && this._slabs.has(key)) {
                   this._prefetchedSlabKeys.add(key);
@@ -3705,6 +3772,7 @@
               this._evictCoveredSubSlabs(url, slabStart, unitSize);
               this._putSlab(key, combined, {
                 isPrefetch: meta.isPrefetch && !meta.prefetchHitCounted,
+                protectHeader,
               });
               if (!isSubSlab && meta.isPrefetch && !meta.prefetchHitCounted && this._slabs.has(key)) {
                 this._prefetchedSlabKeys.add(key);
@@ -3719,10 +3787,7 @@
           return new Uint8Array(0);
         } finally {
           meta.waiter = null;
-          if (countedDemand) {
-            this._activeDemandSlabFetches = Math.max(0, this._activeDemandSlabFetches - 1);
-          }
-          this._releaseSlabSlot();
+          this._releaseSlabSlot(Boolean(meta.countedPrefetchSlot), Boolean(meta.countedDemandSlot));
           if (
             this._activeDemandSlabFetches === 0 &&
             this._opfsStore &&
@@ -5744,6 +5809,10 @@
       this._inFlightOpen.clear();
       this._pendingPrefetches.clear();
       this.clear();
+      this._activePrefetchSlabFetches = 0;
+      if (this._ownsRangeBatchClient && this._rangeBatchClient && typeof this._rangeBatchClient.destroy === 'function') {
+        this._rangeBatchClient.destroy();
+      }
       if (this._opfsStore && typeof this._opfsStore.destroy === 'function') {
         this._opfsStore.destroy();
       }
@@ -5824,6 +5893,7 @@
         adaptiveSlabMinBytes: this._subSlabSmallSize,
         adaptiveSlabMidBytes: this._subSlabMidSize,
         ...(this._adaptiveSlabPolicy ? { adaptiveSlab: this._adaptiveSlabPolicy.getStats() } : {}),
+        ...(this._rangeBatchClient ? { rangeBatch: this._rangeBatchClient.getStats() } : {}),
       };
     }
   }
@@ -5835,6 +5905,8 @@
     DEFAULT_IMMUTABLE_MAX_BYTES,
     DEFAULT_SLAB_SIZE,
     DEFAULT_SLAB_MAX_BYTES,
+    LOW_RAM_SLAB_MAX_BYTES,
+    RPF_HEADER_PROTECT_BYTES,
     MAX_SLAB_SIZE,
     MAX_SLAB_CACHE_BYTES,
     DEFAULT_SLAB_PREFETCH_AHEAD,

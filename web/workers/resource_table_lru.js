@@ -201,6 +201,9 @@
     table._destroyedObjects = typeof WeakSet === 'function' ? new WeakSet() : null;
     table._destroyedBuffers = 0;
     table._destroyedTextures = 0;
+    table._workDoneFenceIssuedCount = 0;
+    table._workDoneFenceReusedCount = 0;
+    table._workDoneFenceSkippedCount = 0;
 
     // W371 (#1077): Live & peak GPU buffer/texture byte accounting.
     table._liveBufferBytes = 0;
@@ -869,41 +872,113 @@
     }
   }
 
-  function endFrameOnTable(table, queue) {
+  function endFrameOnTable(table, queueOrFence, sharedFence) {
     table._inFrame = false;
-    if (table._deferredDestroys.length === 0) {
+    const deferredItems = table._deferredDestroys;
+    if (deferredItems.length === 0) {
+      table._workDoneFenceSkippedCount = (table._workDoneFenceSkippedCount || 0) + 1;
       return 0;
     }
-    if (queue && typeof queue.onSubmittedWorkDone === 'function') {
-      let workPromise;
-      try {
-        workPromise = queue.onSubmittedWorkDone();
-      } catch (_err) {
-        workPromise = null;
+    // Wave 7H (#2419): Skip scheduling queue.onSubmittedWorkDone() when no live destroyable
+    // resource remains in the deferred queue (e.g. already destroyed synchronously).
+    const destroyedSet = table._destroyedObjects;
+    let hasLiveDeferred = false;
+    for (let i = 0; i < deferredItems.length; i += 1) {
+      const res = deferredItems[i];
+      if (
+        res &&
+        typeof res.destroy === 'function' &&
+        (destroyedSet === null || !destroyedSet.has(res))
+      ) {
+        hasLiveDeferred = true;
+        break;
       }
-      if (workPromise && typeof workPromise.then === 'function') {
-        const batch =
-          Array.isArray(table._deferredBatchPool) && table._deferredBatchPool.length > 0
-            ? table._deferredBatchPool.pop()
-            : { items: [], kinds: [], _cursor: 0 };
-        const nextItems = batch.items;
-        const nextKinds = batch.kinds;
-        batch.items = table._deferredDestroys;
-        batch.kinds = table._deferredDestroyKinds;
-        batch._cursor = 0;
-        table._deferredDestroys = nextItems;
-        table._deferredDestroyKinds = nextKinds;
-        table._inFlightDeferredBatches.add(batch);
-        const finalize = () => {
-          if (!table._inFlightDeferredBatches.delete(batch)) {
-            return 0;
+    }
+    if (!hasLiveDeferred) {
+      for (let i = 0; i < deferredItems.length; i += 1) {
+        const res = deferredItems[i];
+        if (res && table._deferredDestroySet.delete(res) && table._deferredResourceBytes !== null) {
+          const queuedBytes = table._deferredResourceBytes.get(res) || 0;
+          if (queuedBytes > 0) {
+            table._pendingDeferredDestroyBytes = Math.max(
+              0,
+              table._pendingDeferredDestroyBytes - queuedBytes
+            );
           }
-          const count = destroyBatchNowOnTable(table, batch);
-          releaseDeferredBatchOnTable(table, batch);
-          return count;
-        };
-        return workPromise.then(finalize, finalize).catch(() => 0);
+        }
       }
+      deferredItems.length = 0;
+      table._deferredDestroyKinds.length = 0;
+      table._workDoneFenceSkippedCount = (table._workDoneFenceSkippedCount || 0) + 1;
+      return 0;
+    }
+
+    // Wave 7H (#2419): Consolidate duplicate queue.onSubmittedWorkDone() IPC round-trips by
+    // accepting an already-issued frame workDoneFence thenable (directly, via 3rd arg, or via
+    // { workDoneFence | fence, queue }) and only invoking queue.onSubmittedWorkDone() when no
+    // shared fence was supplied.
+    let workPromise = null;
+    let reusedFence = false;
+    if (sharedFence && typeof sharedFence.then === 'function') {
+      workPromise = sharedFence;
+      reusedFence = true;
+    } else if (queueOrFence && typeof queueOrFence.then === 'function') {
+      workPromise = queueOrFence;
+      reusedFence = true;
+    } else if (queueOrFence && typeof queueOrFence === 'object') {
+      if (queueOrFence.workDoneFence && typeof queueOrFence.workDoneFence.then === 'function') {
+        workPromise = queueOrFence.workDoneFence;
+        reusedFence = true;
+      } else if (queueOrFence.fence && typeof queueOrFence.fence.then === 'function') {
+        workPromise = queueOrFence.fence;
+        reusedFence = true;
+      }
+    }
+    if (workPromise === null) {
+      const queue =
+        queueOrFence && typeof queueOrFence.onSubmittedWorkDone === 'function'
+          ? queueOrFence
+          : queueOrFence &&
+              queueOrFence.queue &&
+              typeof queueOrFence.queue.onSubmittedWorkDone === 'function'
+            ? queueOrFence.queue
+            : null;
+      if (queue !== null) {
+        try {
+          workPromise = queue.onSubmittedWorkDone();
+        } catch (_err) {
+          workPromise = null;
+        }
+        if (workPromise && typeof workPromise.then === 'function') {
+          table._workDoneFenceIssuedCount = (table._workDoneFenceIssuedCount || 0) + 1;
+        }
+      }
+    } else if (reusedFence) {
+      table._workDoneFenceReusedCount = (table._workDoneFenceReusedCount || 0) + 1;
+    }
+
+    if (workPromise && typeof workPromise.then === 'function') {
+      const batch =
+        Array.isArray(table._deferredBatchPool) && table._deferredBatchPool.length > 0
+          ? table._deferredBatchPool.pop()
+          : { items: [], kinds: [], _cursor: 0 };
+      const nextItems = batch.items;
+      const nextKinds = batch.kinds;
+      batch.items = table._deferredDestroys;
+      batch.kinds = table._deferredDestroyKinds;
+      batch._cursor = 0;
+      table._deferredDestroys = nextItems;
+      table._deferredDestroyKinds = nextKinds;
+      table._inFlightDeferredBatches.add(batch);
+      const finalize = () => {
+        if (!table._inFlightDeferredBatches.delete(batch)) {
+          return 0;
+        }
+        const count = destroyBatchNowOnTable(table, batch);
+        releaseDeferredBatchOnTable(table, batch);
+        return count;
+      };
+      return workPromise.then(finalize, finalize).catch(() => 0);
     }
     const syncBatch = table._syncDestroyBatch || { items: null, kinds: null, _cursor: 0 };
     syncBatch.items = table._deferredDestroys;

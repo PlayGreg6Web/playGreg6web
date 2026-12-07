@@ -66,6 +66,8 @@
 //!      `@group/@binding` and non-{`WorkGroup`, `Private`} globals.
 
 mod algebraic;
+mod cfg_coalesce;
+mod coalesce_locals;
 mod compact;
 mod cse;
 mod dead_branch;
@@ -73,11 +75,13 @@ mod dead_locals;
 mod dead_module_items;
 mod dead_stores;
 mod dispatch_cfg;
+mod dispatch_loops;
 mod expr_depth;
 mod hoist;
 mod hoist_ro_loads;
 mod ir_helpers;
 mod known_bits;
+mod licm;
 mod local_forward;
 mod math_casts;
 mod promote_ro_private;
@@ -89,12 +93,19 @@ mod wgsl_safety;
 
 #[cfg(test)]
 mod tests_compute_perf;
+#[cfg(test)]
+mod tests_dispatch_loops_coalesce;
 
+pub use self::cfg_coalesce::CfgCoalesceStats;
+pub use self::coalesce_locals::{
+    CoalesceLocalsStats, coalesce_function_locals, coalesce_module_locals,
+};
 pub use self::dead_module_items::{DeadModuleItemsStats, prune_dead_module_items};
 pub use self::expr_depth::{
     MAX_WGSL_NESTING_BUDGET, flatten_function_deep_expressions, flatten_module_deep_expressions,
     wgsl_max_nesting_depth,
 };
+pub use self::licm::{LicmStats, hoist_function_loop_invariants, hoist_module_loop_invariants};
 pub use self::promote_ro_private::{PromoteRoPrivateStats, promote_readonly_private_globals};
 pub use self::wgsl_safety::{
     sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
@@ -102,10 +113,12 @@ pub use self::wgsl_safety::{
 };
 
 use naga::{
-    Arena, Constant, Function, GlobalVariable, Handle, Module, Override, Scalar, Span, Type,
-    TypeInner, UniqueArena,
+    Arena, ArraySize, Block, Constant, Expression, Function, GlobalVariable, Handle, LocalVariable,
+    Module, Override, Scalar, Span, Statement, Type, TypeInner, UniqueArena,
 };
 
+use self::cfg_coalesce::coalesce_cfg_non_interfering_locals;
+use self::coalesce_locals::{coalesce_non_interfering_locals, promote_single_def_locals};
 use self::compact::compact_live_expressions_and_emits;
 use self::cse::eliminate_common_subexpressions;
 use self::dead_branch::fold_dead_branches_and_trim_unreachable;
@@ -119,6 +132,8 @@ use self::hoist::{
     hoist_dispatch_invariant_array_lengths,
 };
 use self::hoist_ro_loads::hoist_dispatch_invariant_ro_loads;
+use self::ir_helpers::compute_local_ptr_origins;
+use self::licm::hoist_loop_invariant_code_with_ctx;
 use self::local_forward::forward_local_loads;
 use self::retype_locals::retype_f32_locals_to_u32;
 use self::retype_u32_to_f32::retype_u32_locals_to_f32;
@@ -126,6 +141,11 @@ use self::simplify::{collapse_single_use_chained_bitcasts, simplify_expressions}
 
 /// Maximum fixed-point optimization iterations per function.
 const MAX_OPT_PASSES: usize = 12;
+
+/// Minimum surviving `LocalVariable` count before running full structured-CFG interference-graph
+/// coloring (`cfg_coalesce`). Functions with fewer than 6 locals have zero GPU VGPR spill
+/// pressure, so skipping coloring avoids unnecessary WAR/WAW serialization on tiny kernels.
+const CFG_COALESCE_MIN_LOCALS: usize = 6;
 
 /// Sanitized counters summarizing Naga IR optimizations applied to a shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -229,31 +249,261 @@ pub(super) struct ModuleContext<'a> {
     pub(super) f32_ty: Option<Handle<Type>>,
 }
 
+/// Returns `true` for Naga-validation placeholder stubs whose bodies are stripped and replaced
+/// with side-effecting / global-memory runtime prelude implementations after WGSL emission
+/// (e.g. `pg6_load32_stub` / `pg6_bvh_intersect` in `rdna2_to_wgsl/wgsl_emit.rs`).
+fn is_external_prelude_stub_name(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some("pg6_load32_stub" | "pg6_bvh_intersect" | "pg6_load32")
+    ) || name.is_some_and(|n| n.ends_with("_stub"))
+}
+
+/// Returns `true` iff `ty` is a pure value type (scalar, vector, matrix, fixed-size array of pure
+/// value types, or non-I/O struct of pure value types — never pointers, handles, textures,
+/// samplers, atomics, ray queries, acceleration structures, or runtime-sized arrays).
+fn is_pure_value_type(types: &UniqueArena<Type>, ty: Handle<Type>, depth: usize) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    match &types[ty].inner {
+        TypeInner::Scalar(_) | TypeInner::Vector { .. } | TypeInner::Matrix { .. } => true,
+        TypeInner::Array {
+            base,
+            size: ArraySize::Constant(_),
+            ..
+        } => is_pure_value_type(types, *base, depth + 1),
+        TypeInner::Struct { members, .. } => members
+            .iter()
+            .all(|m| m.binding.is_none() && is_pure_value_type(types, m.ty, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `func` could be speculatively hoisted to function entry by
+/// `hoist::deduplicate_pure_const_helper_calls` (1 scalar `u32`/`i32`/`f32` argument).
+/// Such helpers must also be transitively loop-free to guarantee termination under speculative
+/// hoisting; multi-argument or vector-argument helpers (such as `pg6_byte_perm`, `pg6_perm_b32`,
+/// `pg6_pack_half_pair`) are only deduplicated at strictly dominated call sites by `cse`.
+fn is_speculatively_hoistable_signature(types: &UniqueArena<Type>, func: &Function) -> bool {
+    func.arguments.len() == 1
+        && matches!(
+            types[func.arguments[0].ty].inner,
+            TypeInner::Scalar(Scalar::U32 | Scalar::I32 | Scalar::F32)
+        )
+}
+
+fn check_helper_body_purity(
+    block: &Block,
+    func_handle: Handle<Function>,
+    local_origins: &[Option<Handle<LocalVariable>>],
+    pure_callees: &[bool],
+    loop_free_callees: &[bool],
+) -> (bool, bool) {
+    let mut loop_free = true;
+    let mut stack: Vec<&Block> = vec![block];
+    while let Some(cur) = stack.pop() {
+        for stmt in cur.iter() {
+            match stmt {
+                Statement::Emit(_)
+                | Statement::Break
+                | Statement::Continue
+                | Statement::Return { .. } => {}
+                Statement::Block(inner) => stack.push(inner),
+                Statement::If { accept, reject, .. } => {
+                    stack.push(accept);
+                    stack.push(reject);
+                }
+                Statement::Switch { cases, .. } => {
+                    for case in cases {
+                        stack.push(&case.body);
+                    }
+                }
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    loop_free = false;
+                    stack.push(body);
+                    stack.push(continuing);
+                }
+                Statement::Store { pointer, .. } => {
+                    if local_origins
+                        .get(pointer.index())
+                        .copied()
+                        .flatten()
+                        .is_none()
+                    {
+                        return (false, false);
+                    }
+                }
+                Statement::Call {
+                    function,
+                    arguments,
+                    ..
+                } => {
+                    if *function == func_handle
+                        || !pure_callees.get(function.index()).copied().unwrap_or(false)
+                    {
+                        return (false, false);
+                    }
+                    if arguments.iter().any(|arg| {
+                        local_origins
+                            .get(arg.index())
+                            .copied()
+                            .flatten()
+                            .is_some()
+                    }) {
+                        return (false, false);
+                    }
+                    if !loop_free_callees
+                        .get(function.index())
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        loop_free = false;
+                    }
+                }
+                // Forbids Kill, ControlBarrier, MemoryBarrier, ImageStore, ImageAtomic,
+                // Atomic, WorkGroupUniformLoad, RayQuery, Subgroup*, CooperativeStore,
+                // RayPipelineFunction.
+                _ => return (false, false),
+            }
+        }
+    }
+    (true, loop_free)
+}
+
+fn check_helper_exprs_purity(
+    func: &Function,
+    func_handle: Handle<Function>,
+    local_origins: &[Option<Handle<LocalVariable>>],
+    pure_callees: &[bool],
+) -> bool {
+    for (_, expr) in func.expressions.iter() {
+        let ok = match expr {
+            Expression::Literal(_)
+            | Expression::Constant(_)
+            | Expression::ZeroValue(_)
+            | Expression::FunctionArgument(_)
+            | Expression::LocalVariable(_)
+            | Expression::Access { .. }
+            | Expression::AccessIndex { .. }
+            | Expression::Splat { .. }
+            | Expression::Swizzle { .. }
+            | Expression::Compose { .. }
+            | Expression::Unary { .. }
+            | Expression::Binary { .. }
+            | Expression::Select { .. }
+            | Expression::Relational { .. }
+            | Expression::Math { .. }
+            | Expression::As { .. } => true,
+            Expression::Load { pointer } => local_origins
+                .get(pointer.index())
+                .copied()
+                .flatten()
+                .is_some(),
+            Expression::CallResult(callee) => {
+                *callee != func_handle
+                    && pure_callees.get(callee.index()).copied().unwrap_or(false)
+            }
+            // Forbids GlobalVariable, Override, ImageSample, ImageLoad, ImageQuery,
+            // Derivative, ArrayLength, AtomicResult, WorkGroupUniformLoadResult,
+            // Subgroup*, RayQuery*, Cooperative*.
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Dynamically analyze every helper function in `module.functions` to identify 100% pure,
+/// side-effect-free, deterministic value helpers safe for CSE (`ir_opt::cse`) and constant-arg
+/// deduplication (`ir_opt::hoist`).
+///
+/// A helper is pure iff:
+/// - It is not an external/post-emission-replaced RT prelude stub (`pg6_load32_stub`,
+///   `pg6_bvh_intersect`, `pg6_load32`, `*_stub`).
+/// - It returns a non-binding pure value type (`f.result.is_some()`) and takes only non-binding
+///   pure value arguments (never pointers, handles, textures, samplers, atomics, or ray queries),
+///   and all local variables have pure value types.
+/// - Its expressions and statements perform zero global reads/writes (`GlobalVariable`,
+///   `ArrayLength`, `Override`), zero barriers (`ControlBarrier`, `MemoryBarrier`,
+///   `WorkGroupUniformLoad`), zero atomics, zero subgroup/derivative/texture/ray-query/cooperative
+///   ops, zero `Kill`/`discard`, and all `Load`/`Store` ops target strictly function-local
+///   variables.
+/// - Any nested `Statement::Call` targets another verified pure helper (propagated bottom-up to
+///   a bounded fixpoint, rejecting recursion).
+/// - 1-argument scalar-hoistable helpers (`u32`/`i32`/`f32`) are additionally required to be
+///   transitively loop-free so `hoist::deduplicate_pure_const_helper_calls` never speculatively
+///   hoists a loop to function entry.
+///
+/// This automatically recognizes all emitted pure runtime helpers — including
+/// `pg6_u32_bits_to_float`, `pg6_unpack_half_pair`, `pg6_pack_half_pair`, `pg6_byte_perm`,
+/// `pg6_perm_b32`, `pg6_runtime_*`, `pg6_unpack_half_lo/hi`, `pg6_f32_to_f16`, `pg6_f16_to_f32`,
+/// and `pg6_bitfield_extract*` — while staying strictly bit-exact for `NaN`, `-0.0`, and `INT_MIN`.
 fn compute_pure_const_helpers(module: &Module) -> Vec<bool> {
-    module
-        .functions
-        .iter()
-        .map(|(_, f)| {
-            f.arguments.len() == 1
-                && f.result.is_some()
-                && matches!(
-                    f.name.as_deref(),
-                    Some(
-                        "pg6_u32_bits_to_float"
-                            | "pg6_unpack_half_pair"
-                            | "pg6_runtime_float"
-                            | "pg6_runtime_uint"
-                            | "pg6_runtime_sint"
-                            | "pg6_runtime_vec2u"
-                            | "pg6_runtime_vec3u"
-                            | "pg6_runtime_vec4u"
-                            | "pg6_runtime_vec2i"
-                            | "pg6_runtime_vec3i"
-                            | "pg6_runtime_vec4i"
-                    )
-                )
-        })
-        .collect()
+    let n = module.functions.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut eligible = vec![false; n];
+    let mut hoistable_sig = vec![false; n];
+    let mut all_local_origins: Vec<Vec<Option<Handle<LocalVariable>>>> = Vec::with_capacity(n);
+
+    for (fh, f) in module.functions.iter() {
+        let idx = fh.index();
+        let sig_ok = !is_external_prelude_stub_name(f.name.as_deref())
+            && !f.body.is_empty()
+            && f.result
+                .as_ref()
+                .is_some_and(|r| r.binding.is_none() && is_pure_value_type(&module.types, r.ty, 0))
+            && f.arguments
+                .iter()
+                .all(|a| a.binding.is_none() && is_pure_value_type(&module.types, a.ty, 0))
+            && f.local_variables
+                .iter()
+                .all(|(_, lv)| is_pure_value_type(&module.types, lv.ty, 0));
+        eligible[idx] = sig_ok;
+        hoistable_sig[idx] = sig_ok && is_speculatively_hoistable_signature(&module.types, f);
+        all_local_origins.push(if sig_ok {
+            compute_local_ptr_origins(f)
+        } else {
+            Vec::new()
+        });
+    }
+
+    // Bottom-up fixpoint: start conservative (`false`) and mark pure only once every callee is
+    // already proven pure (automatically rejects recursion / cycles).
+    let mut pure = vec![false; n];
+    let mut loop_free = vec![false; n];
+    for _ in 0..n.min(32) {
+        let mut changed = false;
+        for (fh, f) in module.functions.iter() {
+            let idx = fh.index();
+            if !eligible[idx] || pure[idx] {
+                continue;
+            }
+            let local_origins = &all_local_origins[idx];
+            if !check_helper_exprs_purity(f, fh, local_origins, &pure) {
+                continue;
+            }
+            let (body_pure, body_loop_free) =
+                check_helper_body_purity(&f.body, fh, local_origins, &pure, &loop_free);
+            if body_pure && (!hoistable_sig[idx] || body_loop_free) {
+                pure[idx] = true;
+                loop_free[idx] = body_loop_free;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    pure
 }
 
 /// Optimize every entry point and helper function in `module` in place.
@@ -440,11 +690,19 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         //    forwarding (including self-updating `lv = f(old_lv)` stores) (#2164).
         forward_local_loads(ctx, func, &mut pass);
 
+        // 4b. Write-once / single-dominating-def local SSA promotion (#2419).
+        let single_def_promoted = promote_single_def_locals(ctx.global_variables, func);
+        pass.locals_forwarded += single_def_promoted;
+
         // 5. Dispatch-invariant `arrayLength` / clamp hoisting.
         hoist_dispatch_invariant_array_lengths(ctx, func, &mut pass);
 
         // 5b. Dispatch-invariant constant-index read-only Uniform & clamped Storage(LOAD) hoisting.
         hoist_dispatch_invariant_ro_loads(ctx, func, &mut pass);
+
+        // 5c. Loop-Invariant Code Motion (LICM) for pure ALU, bitcasts & safe Uniform loads (#2419).
+        let licm_stats = hoist_loop_invariant_code_with_ctx(ctx, func);
+        let extra_changed = !licm_stats.is_zero();
 
         // 6. Scoped Common Subexpression Elimination (CSE) for pure expressions, `arrayLength`,
         //    immutable read-only global loads, and path-sensitive `Select` folding (#2164, #2178).
@@ -455,7 +713,7 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
 
         // Trim newly-unreferenced pure expressions and dead local `Load`s BEFORE DSE so
         // `eliminate_dead_stores` immediately observes exact liveness in the same iteration.
-        if !pass.is_zero() {
+        if !pass.is_zero() || extra_changed {
             compact_live_expressions_and_emits(func, &mut pass);
         }
 
@@ -480,9 +738,23 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         compact_live_expressions_and_emits(func, &mut pass);
 
         total.merge_from(pass);
-        if pass.is_zero() {
+        if pass.is_zero() && !extra_changed {
             break;
         }
+    }
+
+    // Post-fixpoint pass: coalesce trivial copy pairs and non-interfering same-type locals AFTER
+    // all forwarding, DSE, and scalar retyping have converged (#2419).
+    let coalesce_stats = coalesce_non_interfering_locals(func);
+    let cfg_coalesce_stats = if func.local_variables.len() >= CFG_COALESCE_MIN_LOCALS {
+        coalesce_cfg_non_interfering_locals(ctx.types, func)
+    } else {
+        CfgCoalesceStats::default()
+    };
+    if !coalesce_stats.is_zero() || !cfg_coalesce_stats.is_zero() {
+        let mut coalesce_cleanup = IrOptStats::default();
+        compact_live_expressions_and_emits(func, &mut coalesce_cleanup);
+        total.merge_from(coalesce_cleanup);
     }
 
     // Final post-fixpoint pass: deduplicate repeated (`count >= 2`) pure constant-arg helper

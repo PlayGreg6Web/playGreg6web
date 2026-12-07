@@ -19,8 +19,11 @@
 
 #pragma once
 
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace playgta6::os::thread_state {
 
@@ -33,6 +36,91 @@ inline constexpr uint32_t kSlotBytes = 128 + kStackBytes;
 inline constexpr uint32_t kKindBytes = 16;
 inline constexpr uint32_t kNameBytes = 32;
 inline constexpr double kFutexSliceMs = 2000.0;
+// Finite futex waits that time out after at least this duration refresh the cached wall clock
+// so hang durations stay accurate even when the coordinator heartbeat is paused.
+inline constexpr double kClockRefreshTimeoutMs = 250.0;
+
+// Lock-free monotonic wall-clock cache used on __EMSCRIPTEN__ to eliminate Wasm->JS Date.now()
+// crossings on hot futex/scope paths (#2419). Advances from Header::coordinator_heartbeat_ms
+// (written every ~500 ms by web/loader.js) or via explicit refresh_clock_ms() on cold paths
+// (init, thread creation, sliced/long futex timeouts, and a per-thread stride fallback when no
+// heartbeat is ticking). Pure logic; testable on both native and Emscripten builds.
+class CachedWallClock {
+public:
+    static constexpr uint32_t kFallbackRefreshStride = 4096u;
+    // Reject implausible forward jumps (e.g. a torn non-atomic JS DataView float64 write) while
+    // accepting real coordinator heartbeats and browser tab throttling up to 60 s.
+    static constexpr double kMaxHeartbeatJumpMs = 60000.0;
+
+    double publish(double sample_ms) noexcept {
+        if (!std::isfinite(sample_ms) || sample_ms <= 0.0) {
+            return load();
+        }
+        const uint64_t next_bits = double_to_bits(sample_ms);
+        uint64_t cur_bits = cached_bits_.load(std::memory_order_relaxed);
+        for (;;) {
+            const double cur = bits_to_double(cur_bits);
+            if (sample_ms <= cur) {
+                return cur;
+            }
+            if (cached_bits_.compare_exchange_weak(cur_bits, next_bits, std::memory_order_relaxed)) {
+                return sample_ms;
+            }
+        }
+    }
+
+    double load() const noexcept {
+        return bits_to_double(cached_bits_.load(std::memory_order_relaxed));
+    }
+
+    void reset_for_testing() noexcept {
+        cached_bits_.store(0, std::memory_order_relaxed);
+    }
+
+    template <typename SampleFn>
+    double read(double heartbeat_ms, uint32_t& thread_ops, double& thread_last_hb,
+                SampleFn&& fallback_sample) noexcept {
+        const double cur = load();
+        if (cur == 0.0) {
+            thread_ops = 0;
+            if (std::isfinite(heartbeat_ms) && heartbeat_ms > 0.0) {
+                thread_last_hb = heartbeat_ms;
+            }
+            return publish(fallback_sample());
+        }
+        if (std::isfinite(heartbeat_ms) && heartbeat_ms > 0.0 && heartbeat_ms != thread_last_hb) {
+            thread_last_hb = heartbeat_ms;
+            thread_ops = 0;
+            if (heartbeat_ms > cur) {
+                if ((heartbeat_ms - cur) <= kMaxHeartbeatJumpMs) {
+                    return publish(heartbeat_ms);
+                }
+                // Suspect jump (torn write or >60 s OS sleep/resume): verify with a real sample.
+                return publish(fallback_sample());
+            }
+        }
+        if (++thread_ops >= kFallbackRefreshStride) {
+            thread_ops = 0;
+            return publish(fallback_sample());
+        }
+        return cur;
+    }
+
+private:
+    static uint64_t double_to_bits(double v) noexcept {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return bits;
+    }
+
+    static double bits_to_double(uint64_t bits) noexcept {
+        double v = 0.0;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
+
+    std::atomic<uint64_t> cached_bits_{0};
+};
 
 enum class State : uint32_t {
     Free = 0,
@@ -85,5 +173,7 @@ void note_readback_issued(uint64_t issued, const void* done_counter) noexcept;
 const uint8_t* table() noexcept;
 size_t table_bytes() noexcept;
 double now_ms() noexcept;
+// Samples the real wall clock and advances the cached monotonic clock (cold paths only on Emscripten).
+double refresh_clock_ms() noexcept;
 
 }  // namespace playgta6::os::thread_state
