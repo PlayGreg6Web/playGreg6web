@@ -48,7 +48,7 @@
   const MAX_CHANNELS = dsp ? dsp.MAX_CHANNELS : 8;
   const DEFAULT_FADE_CURVE = dsp ? dsp.DEFAULT_FADE_CURVE : 'linear';
   const MAX_DECLICK_FRAMES = dsp ? dsp.MAX_DECLICK_FRAMES : 4096;
-  const DEFAULT_SOFT_CLIP_KNEE = dsp ? dsp.DEFAULT_SOFT_CLIP_KNEE : 0.95;
+  const DEFAULT_SOFT_CLIP_KNEE = dsp ? dsp.DEFAULT_SOFT_CLIP_KNEE : 1.0;
 
   const clampVolume = dsp
     ? dsp.clampVolume
@@ -1219,10 +1219,10 @@
         res.underrunFrames = reqFrames;
         return res;
       }
-      const softClip = opts && opts.softClip !== undefined ? Boolean(opts.softClip) : true;
+      const softClip = opts && opts.softClip !== undefined ? Boolean(opts.softClip) : false;
       const rawKnee = opts && opts.limiterKnee !== undefined ? opts.limiterKnee : DEFAULT_SOFT_CLIP_KNEE;
       const knee =
-        typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee < 1.0
+        typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee <= 1.0
           ? rawKnee
           : DEFAULT_SOFT_CLIP_KNEE;
       const negKnee = -knee;
@@ -1280,13 +1280,21 @@
             } else if (v > knee) {
               clippedSamples += 1;
               softClippedSamples += 1;
-              const compressed = knee + headroom * Math.tanh((v - knee) / headroom);
-              v = compressed > 1.0 ? 1.0 : compressed;
+              if (headroom <= 0.0) {
+                v = 1.0;
+              } else {
+                const compressed = knee + headroom * Math.tanh((v - knee) / headroom);
+                v = compressed > 1.0 ? 1.0 : compressed;
+              }
             } else if (v < negKnee) {
               clippedSamples += 1;
               softClippedSamples += 1;
-              const compressed = knee + headroom * Math.tanh((-v - knee) / headroom);
-              v = compressed > 1.0 ? -1.0 : -compressed;
+              if (headroom <= 0.0) {
+                v = -1.0;
+              } else {
+                const compressed = knee + headroom * Math.tanh((-v - knee) / headroom);
+                v = compressed > 1.0 ? -1.0 : -compressed;
+              }
             }
             const absV = v < 0 ? -v : v;
             if (absV > peakLevel) {
@@ -1303,13 +1311,21 @@
             } else if (v > knee) {
               clippedSamples += 1;
               softClippedSamples += 1;
-              const compressed = knee + headroom * Math.tanh((v - knee) / headroom);
-              v = compressed > 1.0 ? 1.0 : compressed;
+              if (headroom <= 0.0) {
+                v = 1.0;
+              } else {
+                const compressed = knee + headroom * Math.tanh((v - knee) / headroom);
+                v = compressed > 1.0 ? 1.0 : compressed;
+              }
             } else if (v < negKnee) {
               clippedSamples += 1;
               softClippedSamples += 1;
-              const compressed = knee + headroom * Math.tanh((-v - knee) / headroom);
-              v = compressed > 1.0 ? -1.0 : -compressed;
+              if (headroom <= 0.0) {
+                v = -1.0;
+              } else {
+                const compressed = knee + headroom * Math.tanh((-v - knee) / headroom);
+                v = compressed > 1.0 ? -1.0 : -compressed;
+              }
             }
             const absV = v < 0 ? -v : v;
             if (absV > peakLevel) {
@@ -2230,7 +2246,8 @@
       }
 
       const cap = this._capacityFrames;
-      const read = this._normalizeCursor(Atomics.load(this._ctrl, HDR_READ_CURSOR));
+      const rawRead = Atomics.load(this._ctrl, HDR_READ_CURSOR);
+      const read = this._normalizeCursor(rawRead);
       const write = this._normalizeCursor(Atomics.load(this._ctrl, HDR_WRITE_CURSOR));
       let used = write - read;
       if (used < 0) {
@@ -2324,7 +2341,24 @@
         if (nextRead >= this._modulus) {
           nextRead -= this._modulus;
         }
-        Atomics.store(this._ctrl, HDR_READ_CURSOR, nextRead);
+        if (typeof Atomics.compareExchange === 'function') {
+          let expected = rawRead;
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const observed = Atomics.compareExchange(this._ctrl, HDR_READ_CURSOR, expected, nextRead);
+            if (observed === expected) {
+              break;
+            }
+            const obsNorm = this._normalizeCursor(observed);
+            let ahead = nextRead - obsNorm;
+            if (ahead < 0) ahead += this._modulus;
+            if (ahead === 0 || ahead > cap) {
+              break;
+            }
+            expected = observed;
+          }
+        } else {
+          Atomics.store(this._ctrl, HDR_READ_CURSOR, nextRead);
+        }
       }
 
       const afterFill = Math.max(0, used - framesToRead);
@@ -2615,7 +2649,7 @@
      * @param {number} [maxFrames] Maximum frames to discard (defaults to all available).
      * @returns {number} Actual number of frames discarded.
      */
-    discardFrames(maxFrames) {
+    discardFrames(maxFrames, expectedReadCursor) {
       if (this._destroyed || !this._ctrl) {
         return 0;
       }
@@ -2624,20 +2658,7 @@
         return 0;
       }
 
-      const read = this._normalizeCursor(Atomics.load(this._ctrl, HDR_READ_CURSOR));
-      const write = this._normalizeCursor(Atomics.load(this._ctrl, HDR_WRITE_CURSOR));
-      let used = write - read;
-      if (used < 0) {
-        used += this._modulus;
-      }
-      if (used <= 0) {
-        return 0;
-      }
-      if (used > cap) {
-        used = cap;
-      }
-
-      let toDiscard = used;
+      let limit = cap;
       if (maxFrames !== undefined && maxFrames !== null) {
         if (typeof maxFrames !== 'number' || !Number.isFinite(maxFrames) || maxFrames <= 0) {
           return 0;
@@ -2646,16 +2667,48 @@
         if (floored <= 0) {
           return 0;
         }
-        toDiscard = floored < used ? floored : used;
+        limit = floored;
       }
 
-      let nextRead = read + toDiscard;
-      if (nextRead >= this._modulus) {
-        nextRead -= this._modulus;
+      const requireExpected =
+        typeof expectedReadCursor === 'number' && Number.isFinite(expectedReadCursor);
+      const hasCas = typeof Atomics.compareExchange === 'function';
+      const maxAttempts = requireExpected ? 1 : 4;
+      let rawRead = requireExpected
+        ? expectedReadCursor | 0
+        : Atomics.load(this._ctrl, HDR_READ_CURSOR);
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const read = this._normalizeCursor(rawRead);
+        const write = this._normalizeCursor(Atomics.load(this._ctrl, HDR_WRITE_CURSOR));
+        let used = write - read;
+        if (used < 0) {
+          used += this._modulus;
+        }
+        if (used <= 0) {
+          return 0;
+        }
+        if (used > cap) {
+          used = cap;
+        }
+        const toDiscard = limit < used ? limit : used;
+        let nextRead = read + toDiscard;
+        if (nextRead >= this._modulus) {
+          nextRead -= this._modulus;
+        }
+        if (!hasCas) {
+          Atomics.store(this._ctrl, HDR_READ_CURSOR, nextRead);
+          this._recordFillTransition(used, Math.max(0, used - toDiscard));
+          return toDiscard;
+        }
+        const observed = Atomics.compareExchange(this._ctrl, HDR_READ_CURSOR, rawRead, nextRead);
+        if (observed === rawRead) {
+          this._recordFillTransition(used, Math.max(0, used - toDiscard));
+          return toDiscard;
+        }
+        rawRead = observed;
       }
-      Atomics.store(this._ctrl, HDR_READ_CURSOR, nextRead);
-      this._recordFillTransition(used, Math.max(0, used - toDiscard));
-      return toDiscard;
+      return 0;
     }
 
     reset() {

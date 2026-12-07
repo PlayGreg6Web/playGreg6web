@@ -58,6 +58,7 @@
     importWorkerScript('./perf_profile.js', 'PlayGta6PerfProfile', false);
     importWorkerScript('./io_adaptive_slab.js', 'PlayGta6IoAdaptiveSlab', false);
     importWorkerScript('./io_opfs_store.js', 'PlayGta6IoOpfsStore', false);
+    importWorkerScript('./io_range_batch_client.js', 'PlayGta6IoRangeBatchClient', false);
     importWorkerScript('./io_range_cache.js', 'PlayGta6IoRangeCache', false);
     importWorkerScript('./io_pgim_handoff.js', 'PlayGta6IoPgimHandoff', false);
   }
@@ -185,12 +186,12 @@
   const DEFAULT_IMMUTABLE_CHUNK_SIZE = ioRangeCacheMod.DEFAULT_IMMUTABLE_CHUNK_SIZE ?? 64 * 1024;
   const DEFAULT_IMMUTABLE_MAX_BYTES = ioRangeCacheMod.DEFAULT_IMMUTABLE_MAX_BYTES ?? 128 * 1024 * 1024;
   const DEFAULT_SLAB_SIZE = ioRangeCacheMod.DEFAULT_SLAB_SIZE ?? 2 * 1024 * 1024;
-  const DEFAULT_SLAB_MAX_BYTES = ioRangeCacheMod.DEFAULT_SLAB_MAX_BYTES ?? 192 * 1024 * 1024;
+  const DEFAULT_SLAB_MAX_BYTES = ioRangeCacheMod.DEFAULT_SLAB_MAX_BYTES ?? 256 * 1024 * 1024;
   const MAX_SLAB_SIZE = ioRangeCacheMod.MAX_SLAB_SIZE ?? 16 * 1024 * 1024;
   const MAX_SLAB_CACHE_BYTES = ioRangeCacheMod.MAX_SLAB_CACHE_BYTES ?? 256 * 1024 * 1024;
   const DEFAULT_SLAB_PREFETCH_AHEAD = ioRangeCacheMod.DEFAULT_SLAB_PREFETCH_AHEAD ?? 1;
   const DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE = ioRangeCacheMod.DEFAULT_AUTO_PREFETCH_MIN_SLAB_SIZE ?? 512 * 1024;
-  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES = ioRangeCacheMod.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES ?? 4;
+  const DEFAULT_MAX_CONCURRENT_SLAB_FETCHES = ioRangeCacheMod.DEFAULT_MAX_CONCURRENT_SLAB_FETCHES ?? 8;
   const DEFAULT_SEQUENTIAL_THRESHOLD_READS = ioRangeCacheMod.DEFAULT_SEQUENTIAL_THRESHOLD_READS ?? 3;
   const DEFAULT_NEGATIVE_CACHE_TTL_MS = ioRangeCacheMod.DEFAULT_NEGATIVE_CACHE_TTL_MS ?? 30 * 1000;
   const MAX_COALESCED_FETCH_BYTES = ioRangeCacheMod.MAX_COALESCED_FETCH_BYTES ?? 4 * 1024 * 1024;
@@ -1002,6 +1003,16 @@
         maxPendingOpfsL2WriteBytes: options.maxPendingOpfsL2WriteBytes,
         maxOpfsL2WriteConcurrency: options.maxOpfsL2WriteConcurrency,
         opfsL2MaxBytes: options.opfsL2MaxBytes,
+        allowLoopbackOpfsL2: options.allowLoopbackOpfsL2,
+        bypassSmallL2OnLoopback: options.bypassSmallL2OnLoopback,
+        bypassGameArchiveL2OnLoopback: options.bypassGameArchiveL2OnLoopback,
+        memoryProfile: options.memoryProfile,
+        rpfHeaderProtectBytes: options.rpfHeaderProtectBytes,
+        rangeBatchClient: options.rangeBatchClient,
+        rangeBatchEnabled: options.rangeBatchEnabled,
+        rangeBatchEndpoint: options.rangeBatchEndpoint,
+        rangeBatchMaxSize: options.rangeBatchMaxSize,
+        rangeBatchMinSize: options.rangeBatchMinSize,
         storageEstimate: typeof options.storageEstimate === 'function' ? options.storageEstimate : undefined,
         now: typeof options.now === 'function' ? options.now : undefined,
       };
@@ -1447,8 +1458,19 @@
       return this.rangeCache;
     }
 
+    _resolveAutoRangeBatchEnabled(explicitOpt, customFetchProvided) {
+      if (explicitOpt !== undefined) return Boolean(explicitOpt);
+      if (customFetchProvided) return false;
+      const loc = typeof globalThis !== 'undefined' && globalThis.location;
+      return Boolean(loc && typeof loc.origin === 'string' && /^https?:/i.test(loc.origin));
+    }
+
     ensureImmutableCache() {
       if (!this.immutableCache) {
+        const rbEnabled = this._resolveAutoRangeBatchEnabled(
+          this._immutableCacheOptions.rangeBatchEnabled,
+          typeof this.fetchImpl === 'function',
+        );
         this.immutableCache = new ImmutableHttpfsCache({
           chunkSize: this._immutableCacheOptions.chunkSize,
           maxBytes: this._immutableCacheOptions.maxBytes,
@@ -1474,6 +1496,16 @@
           maxPendingOpfsL2WriteBytes: this._immutableCacheOptions.maxPendingOpfsL2WriteBytes,
           maxOpfsL2WriteConcurrency: this._immutableCacheOptions.maxOpfsL2WriteConcurrency,
           opfsL2MaxBytes: this._immutableCacheOptions.opfsL2MaxBytes,
+          allowLoopbackOpfsL2: this._immutableCacheOptions.allowLoopbackOpfsL2,
+          bypassSmallL2OnLoopback: this._immutableCacheOptions.bypassSmallL2OnLoopback,
+          bypassGameArchiveL2OnLoopback: this._immutableCacheOptions.bypassGameArchiveL2OnLoopback,
+          memoryProfile: this._immutableCacheOptions.memoryProfile,
+          rpfHeaderProtectBytes: this._immutableCacheOptions.rpfHeaderProtectBytes,
+          rangeBatchClient: this._immutableCacheOptions.rangeBatchClient,
+          rangeBatchEnabled: rbEnabled,
+          rangeBatchEndpoint: this._immutableCacheOptions.rangeBatchEndpoint,
+          rangeBatchMaxSize: this._immutableCacheOptions.rangeBatchMaxSize,
+          rangeBatchMinSize: this._immutableCacheOptions.rangeBatchMinSize,
           storageEstimate: this._immutableCacheOptions.storageEstimate,
           perfProfile: this._perfProfile,
           now: this._immutableCacheOptions.now,
@@ -2362,7 +2394,11 @@
         if (hotImmutableBytes !== null) {
           return hotImmutableBytes;
         }
-        if (this.immutableCache.hasInFlightOverlap(group.route.url, group.offset, group.length)) {
+        if (
+          this.immutableCache.hasInFlightOverlap(group.route.url, group.offset, group.length) ||
+          (this.immutableCache._rangeBatchClient &&
+            this.immutableCache._rangeBatchClient.isAvailableForUrl(group.route.url))
+        ) {
           return this.immutableCache.read(group.route.url, group.offset, group.length);
         }
       }
@@ -5338,6 +5374,23 @@
           maxPendingOpfsL2WriteBytes: resolvedMaxPendingOpfsL2WriteBytes,
           maxOpfsL2WriteConcurrency: resolvedMaxOpfsL2WriteConcurrency,
           opfsL2MaxBytes: resolvedOpfsL2MaxBytes,
+          allowLoopbackOpfsL2:
+            opts.allowLoopbackOpfsL2 !== undefined ? opts.allowLoopbackOpfsL2 : this._immutableCacheOptions.allowLoopbackOpfsL2,
+          bypassSmallL2OnLoopback:
+            opts.bypassSmallL2OnLoopback !== undefined ? opts.bypassSmallL2OnLoopback : this._immutableCacheOptions.bypassSmallL2OnLoopback,
+          bypassGameArchiveL2OnLoopback:
+            opts.bypassGameArchiveL2OnLoopback !== undefined ? opts.bypassGameArchiveL2OnLoopback : this._immutableCacheOptions.bypassGameArchiveL2OnLoopback,
+          memoryProfile: opts.memoryProfile !== undefined ? opts.memoryProfile : this._immutableCacheOptions.memoryProfile,
+          rpfHeaderProtectBytes:
+            opts.rpfHeaderProtectBytes !== undefined ? opts.rpfHeaderProtectBytes : this._immutableCacheOptions.rpfHeaderProtectBytes,
+          rangeBatchClient: opts.rangeBatchClient !== undefined ? opts.rangeBatchClient : this._immutableCacheOptions.rangeBatchClient,
+          rangeBatchEnabled: this._resolveAutoRangeBatchEnabled(
+            opts.rangeBatchEnabled !== undefined ? opts.rangeBatchEnabled : this._immutableCacheOptions.rangeBatchEnabled,
+            typeof opts.fetchImpl === 'function' || typeof this.fetchImpl === 'function',
+          ),
+          rangeBatchEndpoint: opts.rangeBatchEndpoint !== undefined ? opts.rangeBatchEndpoint : this._immutableCacheOptions.rangeBatchEndpoint,
+          rangeBatchMaxSize: opts.rangeBatchMaxSize !== undefined ? opts.rangeBatchMaxSize : this._immutableCacheOptions.rangeBatchMaxSize,
+          rangeBatchMinSize: opts.rangeBatchMinSize !== undefined ? opts.rangeBatchMinSize : this._immutableCacheOptions.rangeBatchMinSize,
           storageEstimate: resolvedStorageEstimate,
           perfProfile: this._perfProfile,
           now:

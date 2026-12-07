@@ -433,6 +433,9 @@
       const fmt = effectiveTexFormat || texFormat;
       if (!fmt) return false;
       if (expectedSampleType === 'depth') return isFloatDepthSourceFormat(fmt);
+      if (expectedSampleType === 'unfilterable-float') {
+        return isUint32FloatSourceFormat(fmt) || isStencilFloatSourceFormat(fmt);
+      }
       if (expectedSampleType !== 'float') return false;
       return (
         isNorm16Format(fmt) ||
@@ -707,7 +710,7 @@
 
     getOrCreateTwinView(texId, texObj, texMeta, rawViewDesc, expectedSampleType) {
       if (this._destroyed || !this._device) return null;
-      if (expectedSampleType !== 'float' && expectedSampleType !== 'depth') return null;
+      if (expectedSampleType !== 'float' && expectedSampleType !== 'unfilterable-float' && expectedSampleType !== 'depth') return null;
       if (!Number.isInteger(texId) || texId <= 0) return null;
       if (!texObj || typeof texObj !== 'object' || texObj.destroyed === true) return null;
 
@@ -755,6 +758,23 @@
         return this._getOrCreateCachedView(entry, rawViewDesc);
       }
 
+      if (isUint32FloatSourceFormat(format)) {
+        if (geom.dimension !== '2d' && geom.dimension !== '3d') return null;
+        const twinFormat = getDepthTwinFormat(this._device);
+        const entry = this._getOrCreateTwinEntry(
+          'uint32-float',
+          texId,
+          texObj,
+          geom,
+          twinFormat,
+          format
+        );
+        if (!entry) return null;
+        return this._getOrCreateCachedView(entry, rawViewDesc);
+      }
+
+      if (expectedSampleType !== 'float') return null;
+
       const comps = norm16Components(format);
       if (comps > 0) {
         const twinFormat = getNorm16TwinFormat(this._device, comps);
@@ -767,21 +787,6 @@
         if (geom.dimension !== '2d') return null;
         const twinFormat = getDepthTwinFormat(this._device);
         const entry = this._getOrCreateTwinEntry('depth', texId, texObj, geom, twinFormat, format);
-        if (!entry) return null;
-        return this._getOrCreateCachedView(entry, rawViewDesc);
-      }
-
-      if (isUint32FloatSourceFormat(format)) {
-        if (geom.dimension !== '2d' && geom.dimension !== '3d') return null;
-        const twinFormat = getDepthTwinFormat(this._device);
-        const entry = this._getOrCreateTwinEntry(
-          'uint32-float',
-          texId,
-          texObj,
-          geom,
-          twinFormat,
-          format
-        );
         if (!entry) return null;
         return this._getOrCreateCachedView(entry, rawViewDesc);
       }

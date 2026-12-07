@@ -75,18 +75,17 @@
     buildGpuTelemetrySnapshot,
     buildGpuStatsReply,
   } = telemetrySnapshotMod;
+  const DEFAULT_RING_TELEMETRY_INTERVAL_MS = 1000;
 
   function createWgpuWorkerHandler(options = {}) {
-    const postMessage =
-      typeof options.postMessage === 'function' ? options.postMessage : () => {};
-    const injectedRingCtor =
-      typeof options.GpuRingBuffer === 'function' ? options.GpuRingBuffer : null;
-    const telemetryIntervalMs =
+    const postMessage = typeof options.postMessage === 'function' ? options.postMessage : () => {};
+    const injectedRingCtor = typeof options.GpuRingBuffer === 'function' ? options.GpuRingBuffer : null;
+    const hasExplicitTelemetryInterval =
       typeof options.telemetryIntervalMs === 'number' &&
       Number.isFinite(options.telemetryIntervalMs) &&
-      options.telemetryIntervalMs >= 0
-        ? options.telemetryIntervalMs
-        : DEFAULT_TELEMETRY_INTERVAL_MS;
+      options.telemetryIntervalMs >= 0;
+    const telemetryIntervalMs = hasExplicitTelemetryInterval ? options.telemetryIntervalMs : DEFAULT_TELEMETRY_INTERVAL_MS;
+    const ringTelemetryIntervalMs = hasExplicitTelemetryInterval ? options.telemetryIntervalMs : DEFAULT_RING_TELEMETRY_INTERVAL_MS;
     const telemetryMissingLimit =
       Number.isInteger(options.telemetryMissingLimit) && options.telemetryMissingLimit >= 0
         ? options.telemetryMissingLimit
@@ -371,7 +370,7 @@
       return snap;
     }
 
-    function maybeEmitFrameTelemetry(prevFrameCount, nextFrameCount) {
+    function maybeEmitFrameTelemetry(prevFrameCount, nextFrameCount, intervalMs = telemetryIntervalMs) {
       if (nextFrameCount <= prevFrameCount) {
         return false;
       }
@@ -379,7 +378,7 @@
       const reachedFirstFrame = prevFrameCount === 0 && nextFrameCount >= 1;
       const isFrameOne = nextFrameCount === 1;
       const throttleElapsed =
-        lastTelemetryEmitMs === -Infinity || nowMs - lastTelemetryEmitMs >= telemetryIntervalMs;
+        lastTelemetryEmitMs === -Infinity || nowMs - lastTelemetryEmitMs >= intervalMs;
 
       if (reachedFirstFrame || isFrameOne || throttleElapsed) {
         lastTelemetryEmitMs = nowMs;
@@ -554,7 +553,7 @@
           });
         }
         postMessage({ frame: result.frameCount });
-        maybeEmitFrameTelemetry(prevFrames, result.frameCount);
+        maybeEmitFrameTelemetry(prevFrames, result.frameCount, ringTelemetryIntervalMs);
         pumpWorkerPrewarmBridge();
       }
       return result;
@@ -1289,7 +1288,7 @@
               });
             }
             postMessage({ frame: result.frameCount });
-            maybeEmitFrameTelemetry(prevFrames, result.frameCount);
+            maybeEmitFrameTelemetry(prevFrames, result.frameCount, ringTelemetryIntervalMs);
             pumpWorkerPrewarmBridge();
           }
           if (state.processor._drainSlicer) state.processor._drainSlicer.afterDrain(result, drainRingAgain);
@@ -1484,6 +1483,7 @@
 
   const exportedApi = Object.freeze({
     createWgpuWorkerHandler,
+    DEFAULT_RING_TELEMETRY_INTERVAL_MS,
     RECYCLE_CMD_BUFFER_MIN_BYTES,
     RECYCLE_CMD_BUFFER_MAX_BYTES,
   });

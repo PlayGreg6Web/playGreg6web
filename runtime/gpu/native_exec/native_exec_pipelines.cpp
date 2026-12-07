@@ -165,16 +165,21 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
     ResolvedFragmentStage fs_resolved;
     if (fs) {
         ensure_shader(*fs);
+        const bool allow_dual_source = features.dual_source_blending && target_count <= 1;
         for (uint32_t i = 0; i < target_count; ++i) {
             const GpuColorTargetKey& t = key.color_targets[i];
             if (tcode[i] == 0 || i >= key_target_count || t.format == 0 || !t.blend_enabled) continue;
             if (!blendable(tcode[i], features)) continue;  // sanitizeColorTargetBlendState strips the blend
             blends[i].color.operation = wgpu_blend_op(t.color.operation);
-            blends[i].color.srcFactor = wgpu_blend_factor(t.color.src_factor);
-            blends[i].color.dstFactor = wgpu_blend_dst_factor(t.color.dst_factor);
+            blends[i].color.srcFactor =
+                sanitize_dual_source_blend_factor(wgpu_blend_factor(t.color.src_factor), allow_dual_source);
+            blends[i].color.dstFactor =
+                sanitize_dual_source_blend_factor(wgpu_blend_dst_factor(t.color.dst_factor), allow_dual_source);
             blends[i].alpha.operation = wgpu_blend_op(t.alpha.operation);
-            blends[i].alpha.srcFactor = wgpu_blend_factor(t.alpha.src_factor);
-            blends[i].alpha.dstFactor = wgpu_blend_dst_factor(t.alpha.dst_factor);
+            blends[i].alpha.srcFactor =
+                sanitize_dual_source_blend_factor(wgpu_blend_factor(t.alpha.src_factor), allow_dual_source);
+            blends[i].alpha.dstFactor =
+                sanitize_dual_source_blend_factor(wgpu_blend_dst_factor(t.alpha.dst_factor), allow_dual_source);
             targets[i].blend = &blends[i];
         }
         const std::string& ep = entry_point_of(*fs, "fragment");
@@ -245,9 +250,8 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
         rd.primitive.stripIndexFormat = pk.strip_index_format == 1   ? wgpu::IndexFormat::Uint16
                                         : pk.strip_index_format == 2 ? wgpu::IndexFormat::Uint32
                                                                      : wgpu::IndexFormat::Undefined;
-    // GPUPrimitiveState.unclippedDepth needs the depth-clip-control feature, which the replay
-    // page does not request: the worker's pipeline fails validation, and so does Dawn's.
-    if (pk.unclipped_depth) rd.primitive.unclippedDepth = true;
+    // GPUPrimitiveState.unclippedDepth requires the optional depth-clip-control feature.
+    if (pk.unclipped_depth && features.depth_clip_control) rd.primitive.unclippedDepth = true;
     rd.multisample.count = key.multisample.count ? key.multisample.count : 1;
     rd.multisample.mask = key.multisample.mask;
     rd.multisample.alphaToCoverageEnabled = key.multisample.alpha_to_coverage_enabled != 0;

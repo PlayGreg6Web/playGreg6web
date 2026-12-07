@@ -279,7 +279,7 @@
   const DEFAULT_DECLICK_FRAMES = dspMod ? dspMod.DEFAULT_DECLICK_FRAMES : 32;
   const MAX_DECLICK_FRAMES = dspMod ? dspMod.MAX_DECLICK_FRAMES : 4096;
   const DEFAULT_FADE_CURVE = dspMod ? dspMod.DEFAULT_FADE_CURVE : 'linear';
-  const DEFAULT_SOFT_CLIP_KNEE = dspMod ? dspMod.DEFAULT_SOFT_CLIP_KNEE : 0.95;
+  const DEFAULT_SOFT_CLIP_KNEE = dspMod ? dspMod.DEFAULT_SOFT_CLIP_KNEE : 1.0;
   const ITU_BS775_CENTER_GAIN = dspMod ? dspMod.ITU_BS775_CENTER_GAIN : Math.SQRT1_2;
   const ITU_BS775_SURROUND_GAIN = dspMod ? dspMod.ITU_BS775_SURROUND_GAIN : Math.SQRT1_2;
   const ITU_BS775_LFE_GAIN = dspMod ? dspMod.ITU_BS775_LFE_GAIN : 0.0;
@@ -463,7 +463,7 @@
             ? opts.softClipKnee
             : DEFAULT_SOFT_CLIP_KNEE;
       this._limiterKnee =
-        typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee < 1.0
+        typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee <= 1.0
           ? rawKnee
           : DEFAULT_SOFT_CLIP_KNEE;
 
@@ -552,19 +552,29 @@
       this._zeroAllocDrains = 0;
       this._fastCosineRamps = 0;
       this._activeVoicePeak = 0;
-      this._resamplerState = { phase: 0.0 };
+      this._resamplerState = {
+        phase: 0.0,
+        prevCount: 0,
+        prevChannels: 0,
+        prevFrames: new Float32Array(2 * MAX_CHANNELS),
+      };
       this._lastResampleSrcRate = null;
       this._drainTimer = null;
       this._lastDrainMs = null;
 
       // W235: Attached R40 host stereo PCM ring reader state & telemetry.
       this._guestRing = null;
-      this._guestRingSoftClip = true;
+      this._guestRingSoftClip = false;
       this._guestRingLimiterKnee = this._limiterKnee;
       this._guestRingQuantumFrames = GUEST_PCM_RING_DEFAULT_QUANTUM_FRAMES;
       this._guestRingExplicitQuantum = false;
       this._guestRingAutoPump = false;
-      this._guestResamplerState = { phase: 0.0 };
+      this._guestResamplerState = {
+        phase: 0.0,
+        prevCount: 0,
+        prevChannels: 0,
+        prevFrames: new Float32Array(2 * GUEST_PCM_RING_CHANNELS),
+      };
       this._guestFramesDrained = 0;
       this._guestUnderruns = 0;
       this._guestUnderrunFrames = 0;
@@ -638,9 +648,10 @@
         srcFrames: 0,
         state: null,
         maxOutputFrames: 0,
+        targetOutputFrames: 0,
         scratch: this._scratchPool,
         stats: this._rsStats,
-        softClip: true,
+        softClip: false,
         limiterKnee: this._limiterKnee,
       };
       this._onDrainTimerTick = () => {
@@ -658,7 +669,7 @@
         }
       };
       this._guestReadOpts = {
-        softClip: true,
+        softClip: false,
         limiterKnee: this._limiterKnee,
         fillSilence: true,
         declickFrames: this._declickFrames,
@@ -941,6 +952,8 @@
 
     _resetDirectResampleState() {
       this._guestResamplerState.phase = 0.0;
+      this._guestResamplerState.prevCount = 0;
+      this._guestResamplerState.prevChannels = 0;
       this._directResampleFadeOutPos = 0;
       this._directResampleFadeOutTotal = 0;
       this._directResampleFadeInPos = 0;
@@ -973,6 +986,8 @@
         this.sampleRate = nextRate;
         this._resetDirectResampleState();
         this._resamplerState.phase = 0.0;
+        this._resamplerState.prevCount = 0;
+        this._resamplerState.prevChannels = 0;
         this._lastResampleSrcRate = null;
         if (this._guestRing && this._guestRing.sampleRate !== nextRate) {
           const maxScratchFrames = Math.max(
@@ -1365,9 +1380,20 @@
           Math.max(1, Math.floor((targetRate * Math.max(elapsedMs, 1)) / 1000)),
           tickCap
         );
-        const evicted = this.ring.discardFrames(outputStep);
+        // Require expectedReadCursor === curRead for stall eviction so a concurrent
+        // AudioWorklet wakeup immediately aborts producer-side read-cursor mutation.
+        const evicted =
+          this._overflowPolicy === OVERFLOW_POLICIES.DROP_OLDEST
+            ? this.ring.discardFrames(outputStep)
+            : this.ring.discardFrames(outputStep, curRead);
         if (evicted > 0) {
           this.framesDrained += evicted;
+          this._lastObservedReadCursor = this.ring._ctrl
+            ? Atomics.load(this.ring._ctrl, HDR_READ_CURSOR)
+            : null;
+        } else if (this._overflowPolicy !== OVERFLOW_POLICIES.DROP_OLDEST) {
+          this._stalledFullTicks = 0;
+          this._stalledFullSinceMs = null;
           this._lastObservedReadCursor = this.ring._ctrl
             ? Atomics.load(this.ring._ctrl, HDR_READ_CURSOR)
             : null;
@@ -1690,15 +1716,15 @@
       }
 
       const softClip =
-        descriptor.softClip !== undefined ? Boolean(descriptor.softClip) : true;
+        descriptor.softClip !== undefined ? Boolean(descriptor.softClip) : false;
       const rawKnee =
         descriptor.limiterKnee !== undefined
           ? descriptor.limiterKnee
           : descriptor.softClipKnee !== undefined
             ? descriptor.softClipKnee
             : this._limiterKnee;
-      if (typeof rawKnee !== 'number' || !Number.isFinite(rawKnee) || rawKnee < 0 || rawKnee >= 1.0) {
-        throw new RangeError(`Guest PCM ring limiterKnee must be in [0, 1), got ${rawKnee}`);
+      if (typeof rawKnee !== 'number' || !Number.isFinite(rawKnee) || rawKnee < 0 || rawKnee > 1.0) {
+        throw new RangeError(`Guest PCM ring limiterKnee must be in [0, 1], got ${rawKnee}`);
       }
 
       const maxScratchFrames = Math.max(
@@ -1969,7 +1995,7 @@
             ? opts.softClipKnee
             : this._guestRingLimiterKnee;
       const limiterKnee =
-        typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee < 1.0
+        typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee <= 1.0
           ? rawKnee
           : this._guestRingLimiterKnee;
       const fillSilence =
@@ -2061,7 +2087,7 @@
         const startPhase = this._guestResamplerState.phase || 0.0;
         const neededSrcFrames = Math.min(
           maxScratchFrames,
-          Math.max(1, Math.ceil(startPhase + (requestedFrames - 1) * step + 1e-9))
+          Math.max(1, Math.ceil(startPhase + (requestedFrames - 1) * step - 1e-9) + 1)
         );
         const srcScratch = this._scratchPool.acquireFloat32Backing(
           'guestDrain',
@@ -2093,6 +2119,7 @@
           rsOpts.srcFrames = readRes.framesRead;
           rsOpts.state = this._guestResamplerState;
           rsOpts.maxOutputFrames = maxScratchFrames;
+          rsOpts.targetOutputFrames = requestedFrames;
           rsOpts.scratch = this._scratchPool;
           rsOpts.stats = rsStats;
           rsOpts.softClip = softClip;
@@ -2400,6 +2427,7 @@
         rsOpts.srcFrames = sourceFramesToPump;
         rsOpts.state = this._guestResamplerState;
         rsOpts.maxOutputFrames = maxScratchFrames;
+        rsOpts.targetOutputFrames = 0;
         rsOpts.scratch = this._scratchPool;
         rsOpts.stats = rsStats;
         rsOpts.softClip = softClip;
@@ -2527,6 +2555,8 @@
       this._fastCosineRamps = 0;
       this._activeVoicePeak = 0;
       this._resamplerState.phase = 0.0;
+      this._resamplerState.prevCount = 0;
+      this._resamplerState.prevChannels = 0;
       this._lastResampleSrcRate = null;
       this._lastDrainMs = null;
       this._stalledFullTicks = 0;
@@ -2898,7 +2928,7 @@
           if (msg.limiterKnee !== undefined || msg.softClipKnee !== undefined) {
             const rawKnee =
               msg.limiterKnee !== undefined ? msg.limiterKnee : msg.softClipKnee;
-            if (typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee < 1.0) {
+            if (typeof rawKnee === 'number' && Number.isFinite(rawKnee) && rawKnee >= 0 && rawKnee <= 1.0) {
               this._limiterKnee = rawKnee;
             }
           }
@@ -3179,7 +3209,7 @@
               typeof rawKnee === 'number' &&
               Number.isFinite(rawKnee) &&
               rawKnee >= 0 &&
-              rawKnee < 1.0
+              rawKnee <= 1.0
                 ? rawKnee
                 : this._limiterKnee;
             const negKnee = -knee;
@@ -3195,12 +3225,20 @@
                 sanitized += 1;
               } else if (v > knee) {
                 clipped += 1;
-                const c = knee + headroom * Math.tanh((v - knee) / headroom);
-                limited[i] = c > 1.0 ? 1.0 : c;
+                if (headroom <= 0.0) {
+                  limited[i] = 1.0;
+                } else {
+                  const c = knee + headroom * Math.tanh((v - knee) / headroom);
+                  limited[i] = c > 1.0 ? 1.0 : c;
+                }
               } else if (v < negKnee) {
                 clipped += 1;
-                const c = knee + headroom * Math.tanh((-v - knee) / headroom);
-                limited[i] = c > 1.0 ? -1.0 : -c;
+                if (headroom <= 0.0) {
+                  limited[i] = -1.0;
+                } else {
+                  const c = knee + headroom * Math.tanh((-v - knee) / headroom);
+                  limited[i] = c > 1.0 ? -1.0 : -c;
+                }
               } else {
                 limited[i] = v;
               }
@@ -3217,6 +3255,8 @@
           if (srcSampleRate !== this.sampleRate) {
             if (this._lastResampleSrcRate !== srcSampleRate) {
               this._resamplerState.phase = 0.0;
+              this._resamplerState.prevCount = 0;
+              this._resamplerState.prevChannels = 0;
               this._lastResampleSrcRate = srcSampleRate;
             }
             const maxOutputFrames = Math.max(
@@ -3231,6 +3271,7 @@
             rsOpts.srcFrames = pcmFrames;
             rsOpts.state = this._resamplerState;
             rsOpts.maxOutputFrames = maxOutputFrames;
+            rsOpts.targetOutputFrames = 0;
             rsOpts.scratch = this._scratchPool;
             rsOpts.stats = rsStats;
             rsOpts.softClip = false;
@@ -3242,6 +3283,8 @@
             this._clippedSamples += rsStats.clippedSamples;
           } else if (this._lastResampleSrcRate !== null) {
             this._resamplerState.phase = 0.0;
+            this._resamplerState.prevCount = 0;
+            this._resamplerState.prevChannels = 0;
             this._lastResampleSrcRate = null;
           }
 

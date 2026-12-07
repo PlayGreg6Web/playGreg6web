@@ -683,9 +683,9 @@ class WgpuCommandProcessor {
     this._diagnosticsTracker =
       typeof WgpuDiagnosticsTracker === 'function'
         ? new WgpuDiagnosticsTracker({
-            skipShaders: options.skipShaders,
-            safeSkips: options.safeSkips === true,
-            processor: this,
+            skipShaders: options.skipShaders, safeSkips: options.safeSkips === true,
+            enableDetailedPacketTiming: options.enableDetailedPacketTiming,
+            packetTimingSampleStride: options.packetTimingSampleStride, processor: this,
           })
         : null;
     const ResourceOpsCtor =
@@ -1436,15 +1436,11 @@ class WgpuCommandProcessor {
       enablePassTimerOpt === true ||
       (enablePassTimerOpt !== false && deviceSupportsTimestampQuery(device))
     ) {
-      const PassTimerCtor = resolveSubsystemCtor(
-        options.GpuPassTimer,
-        'PlayGta6GpuTimer',
-        'GpuPassTimer',
-        './gpu_timer.js'
-      );
+      const PassTimerCtor = resolveSubsystemCtor(options.GpuPassTimer, 'PlayGta6GpuTimer', 'GpuPassTimer', './gpu_timer.js');
       if (PassTimerCtor) {
+        const autoStride = enablePassTimerOpt === true || (passTimerOpts && passTimerOpts.sampleStride !== undefined) ? null : 60;
         this._ownedSubsystemFactories.passTimer = (dev) =>
-          new PassTimerCtor({ ...(passTimerOpts || {}), device: dev });
+          new PassTimerCtor({ ...(autoStride ? { sampleStride: autoStride } : {}), ...(passTimerOpts || {}), device: dev });
         this.passTimer = this._ownedSubsystemFactories.passTimer(device);
         this._ownsPassTimer = true;
       }
@@ -3817,11 +3813,11 @@ class WgpuCommandProcessor {
       this._skippedDrawCount += 1;
       return;
     }
-    const t0 = dt && typeof dt.recordPassCmdDraw === 'function' ? defaultNowMs() : 0;
+    const hasDrawRec = Boolean(dt && typeof dt.recordPassCmdDraw === 'function');
+    const wantTime = hasDrawRec && (typeof dt.needsDrawTiming !== 'function' || dt.needsDrawTiming());
+    const t0 = wantTime ? defaultNowMs() : 0;
     const res = this._passDispatch.executePresentRenderDraw(this, drawOpName, cmd, isIndexed, indirectBuffer);
-    if (dt && typeof dt.recordPassCmdDraw === 'function') {
-      dt.recordPassCmdDraw(defaultNowMs() - t0);
-    }
+    if (hasDrawRec) dt.recordPassCmdDraw(wantTime ? defaultNowMs() - t0 : 0);
     return res;
   }
 
