@@ -10,6 +10,8 @@
 
 use std::collections::BTreeSet;
 
+use super::block_order;
+
 use super::{
     BlockId, ControlFlowGraph, DEFAULT_DISPATCH_MAX_ITERATIONS, MAX_STRUCTURE_BUDGET,
     MAX_STRUCTURE_DEPTH, StructuredNode, Terminator, seq,
@@ -154,7 +156,7 @@ struct Structurer<'a> {
 impl<'a> Structurer<'a> {
     fn new(cfg: &'a ControlFlowGraph) -> Option<Self> {
         let reachable = cfg.reachable();
-        let order: Vec<BlockId> = cfg
+        let mut order: Vec<BlockId> = cfg
             .blocks
             .iter()
             .enumerate()
@@ -169,6 +171,26 @@ impl<'a> Structurer<'a> {
         let mut pos_of = vec![None; cfg.blocks.len()];
         for (p, &b) in order.iter().enumerate() {
             pos_of[b] = Some(p);
+        }
+        let succ_pos: Vec<Vec<usize>> = order
+            .iter()
+            .map(|&b| {
+                let mut v: Vec<usize> = cfg.blocks[b]
+                    .terminator
+                    .successors_inline()
+                    .as_slice()
+                    .iter()
+                    .filter_map(|&s| pos_of.get(s).copied().flatten())
+                    .collect();
+                v.dedup();
+                v
+            })
+            .collect();
+        if let Some(perm) = block_order::structuring_order(&succ_pos) {
+            order = perm.into_iter().map(|p| order[p]).collect();
+            for (p, &b) in order.iter().enumerate() {
+                pos_of[b] = Some(p);
+            }
         }
         let mut preds = vec![Vec::new(); order.len()];
         for (p, &b) in order.iter().enumerate() {
@@ -504,6 +526,87 @@ impl<'a> Structurer<'a> {
         Ok(nodes)
     }
 
+    /// Rotated loop: `i` jumps to the loop's condition block `p`, which branches back to the
+    /// body start `i + 1` (`goto cond; body: ...; cond: if (c) goto body`). The cycle
+    /// `[i + 1, p]` is entered only at `p`, so it becomes `loop { p; if (exit) break; body }`.
+    fn rotated_loop(
+        &mut self,
+        i: usize,
+        p: usize,
+        hi: usize,
+        follow: Option<usize>,
+        depth: usize,
+    ) -> Result<Option<(Vec<StructuredNode>, usize)>, Fail> {
+        let h = i + 1;
+        if !(h < p && p < hi) || self.preds[h].iter().filter(|&&q| q >= h).max() != Some(&p) {
+            return Ok(None);
+        }
+        let entered_only_at_p = (h..=p).all(|pos| {
+            self.preds[pos]
+                .iter()
+                .all(|&q| (h..=p).contains(&q) || (pos == p && q == i))
+        });
+        let pid = self.order[p];
+        let Terminator::CondBranch {
+            kind,
+            target,
+            fallthrough,
+        } = self.cfg.blocks[pid].terminator
+        else {
+            return Ok(None);
+        };
+        if !entered_only_at_p || !kind.is_conditional() {
+            return Ok(None);
+        }
+        let (tg, fg) = (self.tgt(target)?, self.tgt(fallthrough)?);
+        let (exit_edge, cond) = if tg == Tgt::Pos(h) && fg != Tgt::Pos(h) {
+            (fg, kind.negate().ok_or(Fail::Shape)?)
+        } else if fg == Tgt::Pos(h) && tg != Tgt::Pos(h) {
+            (tg, kind)
+        } else {
+            return Ok(None);
+        };
+        let end = p + 1;
+        let exit = if end < hi { Some(end) } else { follow };
+        let id = u32::try_from(self.ctx_depth.len()).map_err(|_| Fail::Budget)?;
+        let d = self.ctxs.len();
+        self.ctx_depth.push(d);
+        self.ctxs.push(Ctx {
+            header: Some(p),
+            exit,
+            id,
+        });
+        let r = (|| {
+            // `resolve` with an empty local region: only construct targets and program end.
+            let esc = self.resolve(exit_edge, h, h, None)?.ok_or(Fail::Shape)?;
+            let mut body = vec![
+                StructuredNode::Block(pid),
+                StructuredNode::If {
+                    cond_block: pid,
+                    cond,
+                    then_branch: Box::new(esc),
+                    else_branch: None,
+                },
+            ];
+            body.extend(self.region(h, p, Some(p), Lo::LoopHeader, depth + 1)?);
+            if !body.last().is_some_and(StructuredNode::escapes) {
+                body.push(StructuredNode::Continue);
+            }
+            Ok(seq(body))
+        })();
+        self.ctxs.pop();
+        let body = match r {
+            Ok(b) => b,
+            Err(Fail::Shape) => return Ok(None),
+            Err(Fail::Budget) => return Err(Fail::Budget),
+        };
+        let mut out = vec![StructuredNode::Loop {
+            body: Box::new(body.clone()),
+        }];
+        self.cascade(&body, d, &mut out);
+        Ok(Some((out, end)))
+    }
+
     /// Structure the node starting at position `i`; returns its statements and
     /// the position right after it.
     fn node_at(
@@ -549,6 +652,12 @@ impl<'a> Structurer<'a> {
             }
             Terminator::Fallthrough(t) | Terminator::Branch(t) => {
                 let tg = self.tgt(t)?;
+                if let Tgt::Pos(p) = tg
+                    && let Some((mut ns, end)) = self.rotated_loop(i, p, hi, follow, depth)?
+                {
+                    out.append(&mut ns);
+                    return Ok((out, end));
+                }
                 if let Some(esc) = self.resolve(tg, q, hi, follow)? {
                     out.push(esc);
                 }
@@ -600,9 +709,11 @@ impl<'a> Structurer<'a> {
             return Ok((out, q));
         }
 
-        // Forward branch over a structured region: if-skip or if/else diamond.
-        let tp = match (tg, fg) {
-            (Tgt::Pos(tp), Tgt::Pos(fp)) if fp == q && tp > q => tp,
+        // Forward branch over a structured region: if-skip or if/else diamond. `neg` is the
+        // condition that runs the region at `q` (the branch target may be the next block).
+        let (tp, neg) = match (tg, fg) {
+            (Tgt::Pos(tp), Tgt::Pos(fp)) if fp == q && tp > q => (tp, neg),
+            (Tgt::Pos(tp), Tgt::Pos(fp)) if tp == q && fp > q => (fp, kind),
             _ => return Err(Fail::Shape),
         };
         let (end, nf) = if tp < hi {
@@ -627,6 +738,7 @@ impl<'a> Structurer<'a> {
                 },
                 _ => None,
             }
+            .or_else(|| self.region_merge(q, tp, hi, follow))
         } else {
             None
         };
@@ -664,6 +776,38 @@ impl<'a> Structurer<'a> {
             else_branch: Some(Box::new(seq(else_nodes))),
         });
         Ok((out, else_end))
+    }
+
+    /// The single merge point `m > tp` that every edge leaving `[q, tp)` targets (besides
+    /// enclosing construct targets and program end), as `(else_end, follow)` for a diamond.
+    fn region_merge(
+        &self,
+        q: usize,
+        tp: usize,
+        hi: usize,
+        follow: Option<usize>,
+    ) -> Option<(usize, Option<usize>)> {
+        let mut merge = None;
+        for j in q..tp {
+            let succs = self.cfg.blocks[self.order[j]].terminator.successors_inline();
+            for &b in succs.as_slice() {
+                let Ok(Tgt::Pos(p)) = self.tgt(b) else {
+                    continue;
+                };
+                if (q..tp).contains(&p) || self.is_ctx_target(p) {
+                    continue;
+                }
+                if p <= tp || merge.is_some_and(|m| m != p) {
+                    return None;
+                }
+                merge = Some(p);
+            }
+        }
+        match merge? {
+            m if m < hi => Some((m, Some(m))),
+            m if Some(m) == follow => Some((hi, follow)),
+            _ => None,
+        }
     }
 
     /// `[i, hi)` can become a dispatcher iff every edge stays inside, leaves

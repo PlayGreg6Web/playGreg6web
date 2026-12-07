@@ -1000,6 +1000,7 @@ impl StructuredNode {
     }
 }
 
+mod block_order;
 mod structurer;
 pub use structurer::structure_cfg;
 
@@ -2887,6 +2888,71 @@ mod tests {
             End,           // 7
             Nop,           // 8: out-of-line path after the program end
             End,           // 9
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn rotated_while_loop_entered_at_its_condition() {
+        let ops = [
+            Br(Scc0, 6),           // 0: skip the loop
+            Br(Unconditional, 4),  // 1: jump to the loop condition
+            Nop,                   // 2: body
+            Br(Vccz, 6),           // 3: early break
+            Br(Scc1, 2),           // 4: condition: back to the body
+            Nop,                   // 5: after the loop
+            End,                   // 6
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn rotated_loop_inside_loop_breaks_to_outer_exit() {
+        let ops = [
+            Nop,                   // 0: outer header
+            Br(Unconditional, 5),  // 1: jump to the inner condition
+            Nop,                   // 2: inner body
+            Br(Execz, 8),          // 3: leave both loops
+            Br(Vccz, 0),           // 4: continue the outer loop
+            Br(Scc1, 2),           // 5: inner condition -> body
+            Nop,                   // 6
+            Br(Vccnz, 0),          // 7: outer latch
+            End,                   // 8
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn acyclic_jump_to_an_earlier_address_is_reordered() {
+        let ops = [
+            Br(Scc1, 3),           // 0: -> 3 or 1
+            Br(Scc1, 4),           // 1: -> 4 or 2
+            Br(Unconditional, 5),  // 2: -> join
+            Br(Scc0, 2),           // 3: -> 2 (earlier address, no cycle) or 4
+            Nop,                   // 4: falls into the join
+            End,                   // 5: join
+        ];
+        let (_, cfg) = build(&ops);
+        let node = lift_and_check(&cfg);
+        assert!(node.is_fully_structured(), "{node:#?}");
+    }
+
+    #[test]
+    fn then_arm_ending_in_a_loop_that_exits_to_the_merge() {
+        let ops = [
+            Br(Scc0, 5),  // 0: -> else (5) or then (1)
+            Nop,          // 1: then
+            Nop,          // 2: loop header
+            Br(Scc1, 6),  // 3: loop exit straight to the merge
+            Br(Unconditional, 2), // 4: latch
+            Nop,          // 5: else
+            End,          // 6: merge
         ];
         let (_, cfg) = build(&ops);
         let node = lift_and_check(&cfg);
