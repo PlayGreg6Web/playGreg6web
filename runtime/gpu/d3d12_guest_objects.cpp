@@ -254,6 +254,7 @@ std::u16string PrivateData::name() const {
 // ---------------------------------------------------------------------------------------------
 
 Device::Device(DeviceOptions options) : options_(std::move(options)) {
+    device_generation_seen_.store(device_generation::current(), std::memory_order_relaxed);
     readback_gate_ = std::make_unique<ReadbackGate>(options_.gpu_readback_hold,
                                                     std::chrono::milliseconds(options_.gpu_readback_timeout_ms));
     uint32_t readback_release_ms = options_.gpu_readback_release_ms;
@@ -599,6 +600,32 @@ void Device::submit_with_next(const CommandEncoder& encoder) {
     next_submission_.insert(next_submission_.end(), encoder.data(), encoder.data() + encoder.size());
 }
 
+size_t Device::forget_texture_uploads_after_device_recovery() {
+    size_t reset = 0;
+    {
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        for (auto& [id, tt] : tracked_textures_) {
+            if (tt.host_evicted || copy_destinations_.count(id) != 0u || readback_owned_.count(id) != 0u) {
+                continue;  // re-uploaded when re-materialized / content not from an upload
+            }
+            // As reset_evicted_texture_upload_state, keeping the host texture and its cap state.
+            tt.ever_uploaded = false;
+            tt.last_upload_hash = 0;
+            tt.synced_submission = 0;
+            tt.subresource_hashes.clear();
+            tt.subresource_bands.clear();
+            tt.slot_hashes.clear();
+            tt.window_checked = false;
+            tt.dirty_slots.mark_all();
+            tt.streaming_full_frames = 0;
+            tt.view_checked = false;
+            ++reset;
+        }
+    }
+    bump_texture_sync_generation();
+    return reset;
+}
+
 void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
     std::vector<uint8_t> next;
     {
@@ -611,6 +638,10 @@ void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
 void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts,
                           std::span<const RingLapRange> ring_laps) {
     device_generation::poll();  // a worker device recovery since the last submit tells its listeners first
+    if (const uint32_t gen = device_generation::current();
+        device_generation_seen_.exchange(gen, std::memory_order_acq_rel) != gen) {
+        forget_texture_uploads_after_device_recovery();
+    }
     MaterializedIds materialized;
     {
         os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);

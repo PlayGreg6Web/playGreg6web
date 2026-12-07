@@ -7,11 +7,13 @@
 //  - Fix 1C: SlotHashTable per-64-KiB-slot SIMD hashing (16 MiB -> 64 KiB on 1 dirty slot,
 //            1-byte flip lossless detection, unaligned start & partial tail slots) and end-to-end
 //            in-window tiled / mipmapped texture sync (contiguous & split-window).
+//  - Device recovery: a device_generation bump makes the next submit re-upload tracked textures once.
 
 #include "abi/playgta6_abi.h"
 #include "gpu/browser_diag_json.h"
 #include "gpu/cmd_encoder.h"
 #include "gpu/d3d12_guest_resources.h"
+#include "gpu/device_generation.h"
 #include "gpu/gfx10_detile.h"
 #include "gpu/texture_budget.h"
 #include "gpu/texture_dirty_slots.h"
@@ -349,6 +351,28 @@ void test_in_window_tiled_slot_hash_and_sync_generation() {
             CHECK(!sync_once(enc));
             CHECK(count_write_textures(enc, tex_id) == 0u);
             CHECK(gpu::texture_budget().stats().sync_unchanged_in_window_bytes - unch_after_refresh == k64K);
+        }
+
+        // Worker device recovery (gpu/device_generation.h): the host texture was recreated zeroed, so the next
+        // submit forgets its upload state and the unchanged guest bytes are uploaded again, once.
+        {
+            const uint64_t gen_before_rec = gen_cb(tex_id);
+            dev->submit_parts({}, {});
+            CHECK(gen_cb(tex_id) == gen_before_rec);  // no new generation: nothing forgotten
+            CHECK(gpu::device_generation::note(gpu::device_generation::current() + 1u));
+            dev->submit_parts({}, {});
+            CHECK(gen_cb(tex_id) != gen_before_rec);
+            dg::TrackedTexture info{};
+            CHECK(dev->tracked_texture_info(tex_id, &info) && !info.ever_uploaded && info.subresource_hashes.empty());
+            gpu::CommandEncoder enc;
+            CHECK(sync_once(enc));
+            CHECK(count_write_textures(enc, tex_id) >= 1u);
+            const uint64_t gen_after_upload = gen_cb(tex_id);
+            dev->submit_parts({}, {});  // the same generation again: no second reset
+            CHECK(gen_cb(tex_id) == gen_after_upload);
+            gpu::CommandEncoder again;
+            CHECK(!sync_once(again));
+            CHECK(count_write_textures(again, tex_id) == 0u);
         }
 
         // Invalidation via note_texture_copy_destination & untrack_guest_texture bumps generation.

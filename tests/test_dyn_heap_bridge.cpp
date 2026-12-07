@@ -1,7 +1,8 @@
 // Unit tests for the bridge side of the dynamic descriptor heap view (gpu/dyn_heap_bridge.h,
 // docs/DYNAMIC_DESCRIPTOR_ABI.md R2-R4): the `dyn_heap` reflection sources and their layout join,
 // the empty view when the boot option is off, and the device state's heap scan, residency, copies
-// on content changes (GPU writes, a new command list) and resource teardown. Synthetic descriptors.
+// on content changes (GPU writes, a new command list), resource teardown and a worker device recovery.
+// Synthetic descriptors.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "gpu/descriptor_heap.h"
+#include "gpu/device_generation.h"
 #include "gpu/dyn_heap_bridge.h"
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/stage_reflection.h"
@@ -203,12 +205,59 @@ void test_scan_residency_and_versions() {
     dh::configure(dh::Options{});
 }
 
+// A worker device recovery (gpu/device_generation.h) zeroed the arena and the meta: the next prepare rescans
+// the heap, copies every resident resource again and rewrites the header, into the same buffers.
+void test_device_recovery_refills_buffers() {
+    namespace gen = playgta6::gpu::device_generation;
+    dh::configure(dh::Options{true, 1u << 20});
+    d3d::DescriptorHeapRegistry reg;
+    d3d::DescriptorHeapDesc desc;
+    desc.type = d3d::DescriptorHeapType::CbvSrvUav;
+    desc.num_descriptors = 8;
+    desc.flags = d3d::DescriptorHeapFlags::ShaderVisible;
+    d3d::DescriptorHeap* heap = nullptr;
+    CHECK(reg.create_heap(desc, &heap) == d3d::Status::Ok && heap != nullptr);
+    std::vector<uint32_t> words(8 * dh::kSlotDwords, 0u);
+    put_buffer(words, 1, 0x40000, 512);
+    put_buffer(words, 3, 0x90000, 1024);
+    HeapWords source(heap, words);
+
+    FakeDevice dev;
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    const uint64_t list = state.next_serial();
+    const dh::Bindings b = state.prepare(heap, &source, list, false, enc, &copies);
+    CHECK(copies.size() == 2 && source.snapshots == 1);
+    state.prepare(heap, &source, list, false, enc, &copies);
+    CHECK(copies.empty());
+    const size_t before = enc.size();
+    state.prepare(heap, &source, list, false, enc, &copies);
+    CHECK(copies.empty() && enc.size() == before);  // steady state: nothing written
+    const size_t created = dev.created.size(), destroyed = dev.destroyed.size();
+
+    CHECK(gen::note(gen::current() + 1u));
+    const dh::Bindings after = state.prepare(heap, &source, list, false, enc, &copies);
+    CHECK(source.snapshots == 2);  // rescanned
+    CHECK(copies.size() == 2 && copies[0].resource_id == 7 && copies[1].resource_id == 8);
+    CHECK(enc.size() > before);  // heap words, header and ranges rewritten
+    CHECK(after.meta == b.meta && after.arena == b.arena && after.ctx == b.ctx);
+    CHECK(dev.created.size() == created && dev.destroyed.size() == destroyed);  // replay recreated them: no new ones
+    CHECK(contains(state.report_json(), "\"device_recoveries\": 1"));
+    // Told once per generation.
+    const size_t settled = enc.size();
+    state.prepare(heap, &source, list, false, enc, &copies);
+    CHECK(copies.empty() && enc.size() == settled && source.snapshots == 2);
+    dh::configure(dh::Options{});
+}
+
 }  // namespace
 
 int main() {
     test_reflection_and_join();
     test_off_is_an_empty_view();
     test_scan_residency_and_versions();
+    test_device_recovery_refills_buffers();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

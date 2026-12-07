@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "gpu/descriptor_heap.h"
+#include "gpu/device_generation.h"
 #include "gpu/dyn_index_join.h"
 
 namespace playgta6::gpu::dyn_heap {
@@ -42,7 +43,8 @@ Options options() {
 
 bool enabled() { return g_enabled.load(std::memory_order_acquire); }
 
-DeviceState::DeviceState(DeviceHooks hooks) : hooks_(std::move(hooks)), arena_(options().arena_bytes) {
+DeviceState::DeviceState(DeviceHooks hooks)
+    : hooks_(std::move(hooks)), arena_(options().arena_bytes), device_generation_(device_generation::current()) {
     std::lock_guard lock(g_report_mutex);
     g_report_state = this;
 }
@@ -158,12 +160,26 @@ void DeviceState::write_header_and_ranges_locked(CommandEncoder& encoder) {
     ranges_dirty_ = false;
 }
 
+void DeviceState::note_device_generation_locked() {
+    const uint32_t gen = device_generation::current();
+    if (gen == device_generation_) {
+        return;
+    }
+    device_generation_ = gen;
+    ++counters_.device_recoveries;
+    arena_.reset();                     // resident copies point at zeroed bytes: copy them again
+    words_.assign(words_.size(), 0u);  // the meta is zero (or stale): rewrite every non-zero word
+    heap_ = nullptr;                    // at the next rescan
+    ranges_dirty_ = true;
+}
+
 Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d12_state::DescriptorSlotSource* source,
                               uint64_t list_serial, bool table_base, CommandEncoder& encoder,
                               std::vector<CopyOp>* copies) {
     std::lock_guard lock(mutex_);
     copies->clear();
     ++counters_.dispatches;
+    note_device_generation_locked();
     ensure_buffers_locked(meta_bytes_for(heap_slots_), encoder);
     if (!enabled()) {
         ++counters_.dispatches_off;
@@ -232,7 +248,7 @@ std::string DeviceState::report_json() const {
     o << "}, \"meta_bytes\": " << buffers_.meta_bytes << ", \"meta_writes\": " << c.meta_writes
       << ", \"meta_write_bytes\": " << c.meta_write_bytes << ", \"meta_grows\": " << c.meta_grows
       << ", \"ranges_truncated\": " << c.ranges_truncated << ", \"gpu_writes_noted\": " << c.gpu_writes_noted
-      << ", \"table_bases\": " << c.table_bases << "}";
+      << ", \"table_bases\": " << c.table_bases << ", \"device_recoveries\": " << c.device_recoveries << "}";
     return o.str();
 }
 

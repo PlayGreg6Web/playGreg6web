@@ -19,6 +19,9 @@
 //     that bound the resource writable (note_gpu_write), so GPU-written inputs are seen;
 //   * the copies are returned to the caller, which encodes them in the command stream (the ro_pack
 //     compute copy pipeline) before the dispatch. The meta header and ranges are queue writes.
+// After a worker device recovery (gpu/device_generation.h) the replay recreates the three buffers
+// under their ids but not what was written into them (the arena is GPU-copied): the next prepare
+// empties the arena and rewrites the meta (heap rescan, every word, header and ranges).
 // Limits of the prototype: meta writes are queue-ordered (a later residency change in the same
 // submission is visible to earlier dispatches; no eviction happens while the candidates fit the
 // arena), render-pass storage writes do not bump versions, and a base that is a descriptor table
@@ -79,7 +82,7 @@ struct Counters {
     uint64_t dispatches = 0, dispatches_off = 0, no_heap = 0, unreadable_heap = 0;
     uint64_t heap_scans = 0, heap_slots = 0, heap_buffers = 0, heap_unmapped = 0, candidates = 0;
     uint64_t meta_writes = 0, meta_write_bytes = 0, meta_grows = 0, ranges_truncated = 0;
-    uint64_t gpu_writes_noted = 0, table_bases = 0;
+    uint64_t gpu_writes_noted = 0, table_bases = 0, device_recoveries = 0;
 };
 
 class DeviceState {
@@ -108,6 +111,7 @@ private:
     void scan_heap_locked(const d3d12_state::DescriptorHeap* heap, const d3d12_state::DescriptorSlotSource* source,
                           CommandEncoder& encoder);
     void write_header_and_ranges_locked(CommandEncoder& encoder);
+    void note_device_generation_locked();
 
     DeviceHooks hooks_;
     mutable std::mutex mutex_;
@@ -125,6 +129,7 @@ private:
     std::vector<uint32_t> meta_scratch_;
     std::unordered_map<uint32_t, uint64_t> write_serial_;
     bool ranges_dirty_ = true;
+    uint32_t device_generation_ = 0;  // device_generation::current() the buffers' contents belong to
     Plan plan_{};
     Counters counters_{};
 };

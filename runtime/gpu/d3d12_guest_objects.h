@@ -1140,6 +1140,11 @@ public:
     bool tracked_texture_info(uint32_t resource_id, TrackedTexture* out) const;
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
+    // Worker device recovery (gpu/device_generation.h): the replay recreates textures zeroed (texels are not in
+    // its shadows), so the upload state of each tracked texture is forgotten and its next sync uploads it again.
+    // Copy destinations and read-back owned textures are left alone (their content never came from an upload).
+    // submit_parts calls it once per generation this device has not seen. Returns the textures reset.
+    size_t forget_texture_uploads_after_device_recovery();
     // Monotonic texture content/residency generation for CommandListBridge::tex_sync_dedup_ (#2419).
     uint64_t texture_sync_generation() const noexcept;
     uint64_t texture_sync_generation_for(uint32_t resource_id) const;
@@ -1687,6 +1692,7 @@ private:
     mutable std::mutex tracked_textures_mutex_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
     std::atomic<uint64_t> texture_sync_gen_{1};
+    std::atomic<uint32_t> device_generation_seen_{0};  // device_generation::current() the uploads belong to
     mutable std::atomic<uint64_t> texture_sync_miss_nonce_{1};
     void bump_texture_sync_generation() noexcept { texture_sync_gen_.fetch_add(1, std::memory_order_release); }
     texture_sync_scratch::Pool texture_sync_scratch_pool_;
