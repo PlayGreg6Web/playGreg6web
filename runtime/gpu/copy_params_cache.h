@@ -60,6 +60,10 @@ public:
         if (op.word_len == 0u || copy_pipeline_id == 0u || copy_bind_group_id == 0u || params_ring_id == 0u) {
             return;
         }
+        if (ro_pack::copy_as_packet(op)) {
+            ro_pack::emit_copy_buffer(encoder, op);  // one packet, no params slot
+            return;
+        }
         bool write = true;
         const uint32_t offset = offset_for(ro_pack::copy_pass_params(op), alloc, &write);
         ro_pack::emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, offset, op, write);
@@ -72,6 +76,8 @@ public:
     // With `ranges` (ro_pack_reuse.h per-copy reuse): the pipeline is set right after the uploads and
     // every copy is a SetBindGroup2 + DispatchCompute of its own, whose stream range (begin, end) is
     // stored per op (empty when the op is not emitted), so a submit can leave out any of them.
+    // An op that goes out as a CopyBuffer packet (ro_pack::copy_as_packet) is that one packet: no
+    // params upload, no pipeline, and `bind_group` is not called for it.
     template <typename Alloc, typename BindGroupFor>
     void emit_batch(CommandEncoder& encoder, Alloc&& alloc, uint32_t copy_pipeline_id, uint32_t params_ring_id,
                     uint32_t slot_bytes, std::span<const ro_pack::CopyOp> ops, BindGroupFor&& bind_group,
@@ -83,11 +89,13 @@ public:
             return;
         }
         offsets_.clear();
+        bool any_dispatch = false;
         for (const ro_pack::CopyOp& op : ops) {
-            if (op.word_len == 0u) {
+            if (op.word_len == 0u || ro_pack::copy_as_packet(op)) {
                 offsets_.push_back(0u);
                 continue;
             }
+            any_dispatch = true;
             bool write = true;
             const ro_pack::CopyPassParams params = ro_pack::copy_pass_params(op);
             const uint32_t offset = offset_for(params, alloc, &write);
@@ -99,7 +107,7 @@ public:
             offsets_.push_back(offset);
         }
         bool pipeline_set = false;
-        if (ranges != nullptr) {
+        if (ranges != nullptr && any_dispatch) {
             encoder.set_compute_pipeline(copy_pipeline_id);
             pipeline_set = true;
         }
@@ -110,6 +118,13 @@ public:
                 ranges->emplace_back(begin, begin);
             }
             if (ops[i].word_len == 0u) {
+                continue;
+            }
+            if (ro_pack::copy_as_packet(ops[i])) {
+                ro_pack::emit_copy_buffer(encoder, ops[i]);
+                if (ranges != nullptr) {
+                    ranges->back().second = encoder.size();
+                }
                 continue;
             }
             const uint32_t group = bind_group(ops[i]);

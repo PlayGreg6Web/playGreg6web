@@ -281,7 +281,8 @@
           t === 'dispatchCompute' ||
           t === 'dispatchIndirect' ||
           t === 'copyTexture' ||
-          t === 'copyBufferToTexture'
+          t === 'copyBufferToTexture' ||
+          t === 'copyBuffer'
         ) {
           hasCoalescedGpuWork = true;
           break;
@@ -492,6 +493,14 @@
                   );
                 }
               }
+              continue;
+            }
+
+            if (cmd.type === 'copyBuffer') {
+              i = this.encodeCopyBufferRun(processor, cmds, i, renderStateExt);
+              inOffscreenRenderPass = false;
+              inSwapchainRenderPass = false;
+              encoder = ps.encoder;
               continue;
             }
 

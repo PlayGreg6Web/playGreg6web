@@ -790,6 +790,15 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
     default:
         break;
     }
+    if (op == static_cast<uint16_t>(kGpuOpcodeCopyBuffer)) {
+        if (len < sizeof(GpuCopyBufferPayload)) {
+            invalidate_all();
+            return;
+        }
+        write(rd32(p + offsetof(GpuCopyBufferPayload, dst_id)), rd64(p + offsetof(GpuCopyBufferPayload, dst_offset)),
+              rd64(p + offsetof(GpuCopyBufferPayload, size)));
+        return;
+    }
     if (op == static_cast<uint16_t>(kGpuOpcodeResolveQuery)) {
         if (len < sizeof(GpuResolveQueryPayload)) {
             invalidate_all();
