@@ -33,6 +33,21 @@ use super::types::LDS_WORKGROUP_DWORDS;
 /// Minimum power-of-2 LDS capacity (64 dwords = 256 B) when all LDS accesses are provably bounded.
 pub(super) const MIN_LDS_WORKGROUP_DWORDS: u32 = 64;
 
+/// GFX10.3 `COMPUTE_PGM_RSRC2.LDS_SIZE` (bits `[23:15]`) granularity: 128 dwords = 512 bytes.
+pub(crate) const RSRC2_LDS_GRANULARITY_BYTES: u32 = 512;
+
+/// Extract hardware LDS allocation size in bytes from GFX10.3 `COMPUTE_PGM_RSRC2.LDS_SIZE`
+/// (bits `[23:15]`, 9-bit granulated count in 512-byte blocks). Returns `None` when `LDS_SIZE == 0`.
+#[inline]
+pub(crate) fn rsrc2_lds_size_bytes(compute_pgm_rsrc2: u32) -> Option<u32> {
+    let blocks = (compute_pgm_rsrc2 >> 15) & 0x1FF;
+    if blocks == 0 {
+        None
+    } else {
+        blocks.checked_mul(RSRC2_LDS_GRANULARITY_BYTES)
+    }
+}
+
 /// Extended LDS capacity (32 KiB = 8192 u32 dwords) used when a compute shader addresses
 /// LDS offsets >= 16 KiB (`0x4000`) and does not also allocate `wave_lds`.
 pub(super) const EXTENDED_LDS_WORKGROUP_DWORDS: u32 = 8192;
@@ -349,14 +364,30 @@ fn ds_lds_offset_and_width(op: u8, offset0: u8, offset1: u8) -> Option<(u32, u32
 }
 
 /// Determine the power-of-2 LDS dword count required by `instructions` for a compute stage:
-/// - Shrinks to `64`, `128`, `256`, `512`, `1024`, or `2048` dwords ONLY when a sound static
+/// - Shrinks to `64`, `128`, `256`, `512`, `1024`, or `2048` dwords when a sound static
 ///   analysis proves every LDS access stays strictly within that size.
-/// - Keeps the full `4096` dwords (16 KiB) whenever ANY dynamic/unproven LDS address exists.
+/// - Otherwise keeps the full `4096` dwords (16 KiB) whenever any dynamic/unproven LDS address
+///   exists and no hardware LDS metadata is supplied.
 /// - Upgrades to `8192` dwords (32 KiB) when LDS offsets exceed 16 KiB and `uses_wave_lds` is false.
 pub(super) fn compute_lds_dwords(
     instructions: &[Rdna2Instruction],
     uses_lds: bool,
     uses_wave_lds: bool,
+) -> u32 {
+    compute_lds_dwords_with_hw_hint(instructions, uses_lds, uses_wave_lds, None)
+}
+
+/// Exact-fit compute LDS dword sizing with optional hardware `lds_size_bytes` metadata
+/// (e.g. from GFX10.3 `COMPUTE_PGM_RSRC2.LDS_SIZE` via [`rsrc2_lds_size_bytes`]).
+///
+/// When static analysis cannot bound every dynamic LDS address and `lds_size_bytes` is nonzero,
+/// sizes `var<workgroup> lds` to `lds_size_bytes.div_ceil(4)` rounded up to a power-of-2 dword
+/// count and clamped to `[min_static_dwords, LDS_WORKGROUP_DWORDS]` (`16384 / 4`).
+pub(crate) fn compute_lds_dwords_with_hw_hint(
+    instructions: &[Rdna2Instruction],
+    uses_lds: bool,
+    uses_wave_lds: bool,
+    lds_size_bytes: Option<u32>,
 ) -> u32 {
     if !uses_lds {
         return LDS_WORKGROUP_DWORDS;
@@ -442,6 +473,7 @@ pub(super) fn compute_lds_dwords(
     let mut all_bounded = !has_indirect_jump;
     let mut saw_lds_access = false;
     let mut max_dword_needed: u32 = 0;
+    let mut min_static_dwords: u32 = MIN_LDS_WORKGROUP_DWORDS;
 
     let mut prev_ended_block = false;
     for (idx, inst) in instructions.iter().enumerate() {
@@ -500,6 +532,7 @@ pub(super) fn compute_lds_dwords(
                 if let Some((max_off, width, uses_m0)) = ds_lds_offset_and_width(*op, *offset0, *offset1) {
                     saw_lds_access = true;
                     let static_end_byte = max_off.saturating_add(width);
+                    min_static_dwords = min_static_dwords.max(static_end_byte.div_ceil(4));
                     if static_end_byte > default_bytes {
                         needs_extended = true;
                     }
@@ -513,6 +546,7 @@ pub(super) fn compute_lds_dwords(
                     {
                         let needed = (max_eff_byte >> 2).saturating_add(1);
                         max_dword_needed = max_dword_needed.max(needed);
+                        min_static_dwords = min_static_dwords.max(needed);
                     } else {
                         all_bounded = false;
                     }
@@ -755,6 +789,14 @@ pub(super) fn compute_lds_dwords(
             .max(MIN_LDS_WORKGROUP_DWORDS)
             .next_power_of_two()
             .min(LDS_WORKGROUP_DWORDS);
+    }
+
+    if let Some(hw_bytes) = lds_size_bytes.filter(|&b| b > 0) {
+        let hw_dwords = hw_bytes.div_ceil(4);
+        let clamped = hw_dwords
+            .max(min_static_dwords)
+            .min(LDS_WORKGROUP_DWORDS);
+        return clamped.next_power_of_two().min(LDS_WORKGROUP_DWORDS);
     }
 
     LDS_WORKGROUP_DWORDS

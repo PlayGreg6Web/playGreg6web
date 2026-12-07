@@ -1478,13 +1478,14 @@ impl IrEmitter {
             } else {
                 None
             };
+            let is_compare = layout.compare_off.is_some();
             let single_tex = if two_way_sample.is_none() {
                 let key = self
                     .inst_tex_keys
                     .get(&inst_idx)
                     .copied()
                     .unwrap_or(ResourceKey::RawSlot(srsrc));
-                let Some(&entry) = self.tex_globals.get(&key) else {
+                let Some(entry) = self.resolve_sample_tex(key, !layout.is_load && is_compare) else {
                     return false;
                 };
                 Some(entry)
@@ -1565,10 +1566,9 @@ impl IrEmitter {
                 .get(&inst_idx)
                 .copied()
                 .unwrap_or(ResourceKey::RawSlot(ssamp));
-            let Some(&(samp_global, samp_is_cmp)) = self.samp_globals.get(&skey) else {
+            if !self.samp_globals.contains_key(&skey) {
                 return false;
-            };
-            let sampler = self.raw_expr(Expression::GlobalVariable(samp_global));
+            }
             // Adjust `uv_base` for 3D (6 grad VGPRs, +2) and 1D/1DArray (2 grad VGPRs, -2) vs 2D (4).
             let uv_base = if layout.grad_off.is_some() {
                 if inst_has_3d_grad {
@@ -1639,6 +1639,10 @@ impl IrEmitter {
                  precomputed_grad: Option<(Handle<Expression>, Handle<Expression>)>|
                  -> Handle<Expression> {
             let image = emitter.raw_expr(Expression::GlobalVariable(tex_global));
+            let (samp_global, samp_is_cmp) = emitter
+                .resolve_sample_sampler(skey, is_compare && tex_is_depth)
+                .unwrap();
+            let sampler = emitter.raw_expr(Expression::GlobalVariable(samp_global));
             let mut cube_face_u: Option<Handle<Expression>> = None;
             let (mut coord, array_index) = match tex_dim {
                 TexDim::D3 => {
@@ -2073,8 +2077,8 @@ impl IrEmitter {
             };
 
             if let Some((choice_id, keys)) = two_way_sample {
-                let (g0, d0, is_depth0) = self.tex_globals[&keys[0]];
-                let (g1, d1, is_depth1) = self.tex_globals[&keys[1]];
+                let (g0, d0, is_depth0) = self.resolve_sample_tex(keys[0], is_compare).unwrap();
+                let (g1, d1, is_depth1) = self.resolve_sample_tex(keys[1], is_compare).unwrap();
                 // Preserve 100% lossless fragment implicit derivatives across the 2-way `if/else`
                 // by computing `dpdx`/`dpdy` at uniform control flow before branching (`SampleLevel::Gradient`).
                 let pre_grad = if self.stage == ShaderStage::Fragment
@@ -2840,54 +2844,7 @@ impl IrEmitter {
                 true
             }
             (ShaderStage::Fragment, Rdna2ExportTarget::MrtZ) => {
-                let Some(out_local) = self.ps_out_local else {
-                    return false;
-                };
-                let Some(member_idx) = self.ps_depth_member_index else {
-                    return false;
-                };
-                let depth_val = if (en & 1) != 0 {
-                    if compr {
-                        let vf = self.load_vgpr_f32(vsrc[0]);
-                        let vu = self.bitcast_f32_to_u32(vf);
-                        let pair = self.emit_expr(Expression::Math {
-                            fun: MathFunction::Unpack2x16float,
-                            arg: vu,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        });
-                        self.emit_expr(Expression::AccessIndex {
-                            base: pair,
-                            index: 0,
-                        })
-                    } else {
-                        self.load_vgpr_f32(vsrc[0])
-                    }
-                } else {
-                    self.lit_f32(0.0)
-                };
-                let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
-                let field_ptr = self.emit_expr(Expression::AccessIndex {
-                    base: base_ptr,
-                    index: member_idx,
-                });
-                self.func.body.push(
-                    Statement::Store {
-                        pointer: field_ptr,
-                        value: depth_val,
-                    },
-                    Span::UNDEFINED,
-                );
-                if vm || (done && self.ps_pending_vm_discard) {
-                    if done {
-                        self.emit_fragment_exec_discard();
-                        self.ps_pending_vm_discard = false;
-                    } else {
-                        self.ps_pending_vm_discard = true;
-                    }
-                }
-                true
+                self.emit_mrtz_export(en, compr, done, vm, vsrc)
             }
             _ => false,
         }

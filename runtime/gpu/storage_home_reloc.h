@@ -155,15 +155,207 @@ private:
     std::atomic<uint32_t> live_count_{0};
 };
 
+// Zero-alloc, fixed-capacity command-list cache of relocation-home ranges currently known to be
+// synchronized (`home == real`) at the current point in the GPU command stream (Wave 6A / R20, #2419).
+// Survives render-pass boundaries (`PassTracker::clear_pass_only()`) and resets cleanly on
+// `CommandListBridge::Reset()` (`PassTracker::clear()`), `CopyBuffer`, UAV writes, or epoch bumps.
+class FreshnessCache {
+public:
+    static constexpr size_t kCapacity = 32u;
+
+    struct Entry {
+        bool valid = false;
+        uint32_t home_id = 0;
+        uint64_t home_offset = 0;
+        uint32_t real_id = 0;
+        uint64_t real_offset = 0;
+        uint64_t size_bytes = 0;
+        uint64_t tick = 0;
+    };
+
+    struct Stats {
+        uint64_t fresh_skips_in = 0;
+        uint64_t copies_emitted_in = 0;
+        uint64_t copies_emitted_out = 0;
+        uint64_t invalidations = 0;
+    };
+
+    bool empty() const noexcept { return live_count_ == 0u; }
+    uint32_t count() const noexcept { return live_count_; }
+    const Stats& stats() const noexcept { return stats_; }
+    uint64_t fresh_skips_in() const noexcept { return stats_.fresh_skips_in; }
+    uint64_t copies_emitted_in() const noexcept { return stats_.copies_emitted_in; }
+    uint64_t copies_emitted_out() const noexcept { return stats_.copies_emitted_out; }
+    uint64_t invalidations() const noexcept { return stats_.invalidations; }
+
+    bool is_fresh(uint32_t home_id,
+                  uint64_t home_offset,
+                  uint32_t real_id,
+                  uint64_t real_offset,
+                  uint64_t size_bytes) const noexcept {
+        if (live_count_ == 0u || home_id == 0u || real_id == 0u || size_bytes == 0ull) {
+            return false;
+        }
+        for (const Entry& e : entries_) {
+            if (!e.valid || e.home_id != home_id || e.real_id != real_id || size_bytes > e.size_bytes) {
+                continue;
+            }
+            if (home_offset >= e.home_offset && real_offset >= e.real_offset) {
+                const uint64_t rel = home_offset - e.home_offset;
+                if (rel == (real_offset - e.real_offset) && rel <= (e.size_bytes - size_bytes)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void mark_fresh(uint32_t home_id,
+                    uint64_t home_offset,
+                    uint32_t real_id,
+                    uint64_t real_offset,
+                    uint64_t size_bytes) noexcept {
+        if (home_id == 0u || real_id == 0u || size_bytes == 0ull) {
+            return;
+        }
+        size_t free_slot = kCapacity;
+        size_t lru_slot = 0u;
+        uint64_t lru_tick = UINT64_MAX;
+        for (size_t i = 0; i < kCapacity; ++i) {
+            Entry& e = entries_[i];
+            if (!e.valid) {
+                if (free_slot == kCapacity) {
+                    free_slot = i;
+                }
+                continue;
+            }
+            if (e.home_id == home_id && e.home_offset == home_offset && e.real_id == real_id &&
+                e.real_offset == real_offset) {
+                if (size_bytes > e.size_bytes) {
+                    e.size_bytes = size_bytes;
+                }
+                e.tick = ++tick_;
+                return;
+            }
+            if (e.tick < lru_tick) {
+                lru_tick = e.tick;
+                lru_slot = i;
+            }
+        }
+        const size_t dst = free_slot != kCapacity ? free_slot : lru_slot;
+        if (!entries_[dst].valid) {
+            ++live_count_;
+        }
+        entries_[dst] = Entry{true, home_id, home_offset, real_id, real_offset, size_bytes, ++tick_};
+    }
+
+    void invalidate_real(uint32_t real_id) noexcept {
+        if (live_count_ == 0u || real_id == 0u) {
+            return;
+        }
+        for (Entry& e : entries_) {
+            if (e.valid && e.real_id == real_id) {
+                e.valid = false;
+                --live_count_;
+                ++stats_.invalidations;
+            }
+        }
+    }
+
+    void invalidate_home(uint32_t home_id) noexcept {
+        if (live_count_ == 0u || home_id == 0u) {
+            return;
+        }
+        for (Entry& e : entries_) {
+            if (e.valid && e.home_id == home_id) {
+                e.valid = false;
+                --live_count_;
+                ++stats_.invalidations;
+            }
+        }
+    }
+
+    void invalidate_real_except(uint32_t real_id,
+                                uint32_t keep_home_id,
+                                uint64_t keep_home_offset,
+                                uint64_t keep_real_offset,
+                                uint64_t keep_size_bytes) noexcept {
+        if (live_count_ == 0u || real_id == 0u) {
+            return;
+        }
+        for (Entry& e : entries_) {
+            if (!e.valid || e.real_id != real_id) {
+                continue;
+            }
+            if (e.home_id == keep_home_id && e.home_offset == keep_home_offset &&
+                e.real_offset == keep_real_offset && e.size_bytes == keep_size_bytes) {
+                continue;
+            }
+            e.valid = false;
+            --live_count_;
+            ++stats_.invalidations;
+        }
+    }
+
+    void invalidate_all() noexcept {
+        if (live_count_ == 0u) {
+            return;
+        }
+        for (Entry& e : entries_) {
+            if (e.valid) {
+                e.valid = false;
+                ++stats_.invalidations;
+            }
+        }
+        live_count_ = 0u;
+    }
+
+    void sync_epoch(uint64_t epoch) noexcept {
+        if (!epoch_initialized_) {
+            epoch_ = epoch;
+            epoch_initialized_ = true;
+            return;
+        }
+        if (epoch_ != epoch) {
+            invalidate_all();
+            epoch_ = epoch;
+        }
+    }
+
+    void note_fresh_skip_in() noexcept { ++stats_.fresh_skips_in; }
+    void note_copy_in() noexcept { ++stats_.copies_emitted_in; }
+    void note_copy_out() noexcept { ++stats_.copies_emitted_out; }
+
+    void clear() noexcept {
+        for (Entry& e : entries_) {
+            e.valid = false;
+        }
+        live_count_ = 0u;
+        tick_ = 0ull;
+        epoch_ = 0ull;
+        epoch_initialized_ = false;
+    }
+
+private:
+    std::array<Entry, kCapacity> entries_{};
+    uint32_t live_count_ = 0u;
+    uint64_t tick_ = 0ull;
+    uint64_t epoch_ = 0ull;
+    bool epoch_initialized_ = false;
+    Stats stats_{};
+};
+
 // Zero-alloc inline tracker of relocated storage homes active in the currently open graphics
-// render pass. Tracks which homes have already been copied in before BeginRenderPass and which
-// writable homes must be copied back out after EndRenderPass.
+// render pass, plus a command-list-scoped FreshnessCache preserved across render-pass boundaries.
 class PassTracker {
 public:
     static constexpr size_t kMaxPassHomes = 32u;
 
     bool empty() const noexcept { return copied_in_count_ == 0u && write_count_ == 0u; }
     bool has_writes() const noexcept { return write_count_ != 0u; }
+
+    FreshnessCache& freshness() noexcept { return freshness_; }
+    const FreshnessCache& freshness() const noexcept { return freshness_; }
 
     bool is_copied_in(const HomeEntry& h) const noexcept {
         for (uint32_t i = 0; i < copied_in_count_; ++i) {
@@ -208,9 +400,16 @@ public:
         return std::span<const HomeEntry>(copied_in_.data(), copied_in_count_);
     }
 
-    void clear() noexcept {
+    // Clears per-render-pass tracking on EndRenderPass while preserving command-list FreshnessCache.
+    void clear_pass_only() noexcept {
         copied_in_count_ = 0u;
         write_count_ = 0u;
+    }
+
+    // Full command-list reset (called from CommandListBridge::Reset).
+    void clear() noexcept {
+        clear_pass_only();
+        freshness_.clear();
     }
 
 private:
@@ -218,6 +417,7 @@ private:
     std::array<HomeEntry, kMaxPassHomes> writes_{};
     uint32_t copied_in_count_ = 0u;
     uint32_t write_count_ = 0u;
+    FreshnessCache freshness_{};
 };
 
 // Zero-alloc inline list of writable Storage buffer IDs bound in one compute BoundGroup.

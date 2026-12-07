@@ -2216,11 +2216,9 @@ private:
     void note_redirects_used(const std::vector<StorageRedirect>& active);
     // Emits one conversion dispatch: real -> intermediate (`into_intermediate`) or back.
     void emit_storage_conversion(const StorageRedirect& r, bool into_intermediate);
-    // Copies `r.intermediate` back into `r.texture` via a fullscreen render pass (for renderable
-    // textures without STORAGE_BINDING).
+    // Copies `r.intermediate` back into `r.texture` via fullscreen render pass (no STORAGE_BINDING).
     void emit_storage_render_out(const StorageRedirect& r);
-    // Backlog 35: a compute storage binding of a depth texture bound to a colour twin. True (and
-    // `out` filled) when the binding can be twinned.
+    // Backlog 35: compute storage binding of a depth texture via colour twin (fills `out` on true).
     bool depth_twin_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id, const TextureInfo& info,
                              const GpuTextureViewDesc& view, CommandEncoder& side, StorageRedirect* out);
     // Depth plane -> twin (compute), skipped while the twin is known equal; twin -> depth plane (draw).
@@ -2258,8 +2256,7 @@ private:
     MeshPipelineState* mesh_pso_ = nullptr;
     uint64_t active_compute_shader_ = 0;
     std::unordered_map<uint32_t, uint32_t> empty_bind_groups_;  // group layout id -> bind group id
-    // Bind groups recorded over descriptor memory: where their entries sit in the encoder, what
-    // they were built from.
+    // Bind groups recorded over descriptor memory: encoder entry offsets and build inputs.
     struct MemoryBindGroup {
         size_t entries_offset = 0;  // byte offset of the GpuBindGroupEntry2 array in encoder_
         const StateBridgeDevice::GroupLayoutRecord* group = nullptr;
@@ -2267,14 +2264,12 @@ private:
         size_t plan_index = 0;
         d3d::CachedBindGroup built;
         bool invalidated = false;
-        // #663: binds a relocation home (BridgeOptions::relocation_home), and the relocation
-        // epoch its entries were resolved at.
+        // #663: binds a relocation home (BridgeOptions::relocation_home) and its resolved epoch.
         bool binds_home = false;
         uint64_t relocation_epoch = 0;
         std::vector<std::pair<uint32_t, uint64_t>> homes;  // the bound homes (buffer id, offset)
-        // #663: one per cache entry (key hash, gpu id): the encoder offsets of the bind_group_id field
-        // of every SetBindGroup2 that bound this entry. A shared group whose words changed for this
-        // entry only is re-created under a new id at execution and these packets are pointed at it.
+        // #663: per cache entry (key hash, gpu id), encoder offsets of SetBindGroup2 bind_group_id
+        // fields; shared groups with changed words are recreated under a new id and repointed.
         uint64_t key_hash = 0;
         uint64_t shader_hash = 0;
         std::vector<size_t> set_offsets;
@@ -2311,9 +2306,8 @@ private:
     std::unordered_set<uint32_t> null_storage_pipelines_;  // compute pipelines already counted
     // True (and counted) when a bound group has a null writable storage binding: the dispatch is dropped.
     bool drop_null_storage_dispatch(uint32_t pipeline_id);
-    // #2419 writer trace (indirect_writer_trace.h, opt-in): the bound compute groups' writable
-    // storage buffers of a dispatch of `state` (emitted or dropped), and an ExecuteIndirect's record
-    // read back before its clamp pass.
+    // #2419 writer trace (indirect_writer_trace.h, opt-in): bound compute groups' writable storage
+    // buffers for a dispatch of `state` (emitted/dropped), and ExecuteIndirect pre-clamp read-back.
     void trace_compute_writes(const ComputePipelineState* state, bool indirect, bool emitted);
     void trace_writer_after();  // the "after" read-backs of the writer samples trace_compute_writes began
     void trace_indirect_sample(const IndirectExecution& e);
@@ -2405,8 +2399,7 @@ private:
     RecordingTextureSyncDedup tex_sync_dedup_;
     RingWriteCoalescer ring_coalescer_;
     bool pending_unknown_texture_ = false;
-    // While an ExecuteIndirect with constant arguments emits its commands: the ring offset of the
-    // current command's slot per (bind point, root parameter), used instead of the CPU values.
+    // Active ExecuteIndirect constant-arg ring offset per (bind point, root param), overriding CPU values.
     struct RootConstantOverride {
         uint32_t offset = 0;
         bool valid = false;

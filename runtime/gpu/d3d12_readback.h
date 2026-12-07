@@ -49,6 +49,8 @@
 #include <thread>
 #include <vector>
 
+#include "gpu/compute_readback_dedup.h"
+
 namespace playgta6::gpu::d3d12_guest {
 
 // Categorises GPU -> CPU readbacks tracked in the non-blocking readback ring.
@@ -189,6 +191,10 @@ public:
     bool is_nonblocking_complete(uint64_t seq) const;
     bool try_poll_nonblocking(uint64_t seq);
     size_t poll_nonblocking();
+
+    // Per-device deduplicator for speculative compute-written texture read-backs (#2419).
+    ComputeReadbackDedup& compute_dedup() { return state_->compute_dedup_; }
+    const ComputeReadbackDedup& compute_dedup() const { return state_->compute_dedup_; }
 
     // Convenience typed issuers for non-blocking occlusion queries, GPU pass timestamps, and
     // compute readbacks (auto-exposure / GPU culling).
@@ -355,6 +361,7 @@ private:
         size_t completed_head_ = 0;
         size_t completed_count_ = 0;
         std::deque<Parked> parked_;
+        ComputeReadbackDedup compute_dedup_;
 
         State(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity)
             : timeout_(timeout),

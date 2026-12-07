@@ -43,6 +43,7 @@ from .constants import (
     SPLIT_INCOMING_MODULE_JS_API,
     SPLIT_RUNTIME_ARCHIVE_EXCLUDES,
     STACK_SIZE_PREFIX,
+    STRIP_ALL_LINK_FLAG,
     STRIP_LINK_FLAGS,
     V8_MAX_WASM_MODULE_BYTES,
     WASM_EXCEPTIONS_FLAG,
@@ -732,9 +733,18 @@ def resolve_link_flags(
             if export_flag not in flags:
                 flags.append(export_flag)
 
+    # Zero-overhead symbol map sidecar (`runtime.js.symbols`, #2419): emitted on stripped
+    # release links by default (or explicitly via --emit-symbol-map) without growing runtime.wasm.
+    effective_emit_symbol_map = strip if emit_symbol_map is None else emit_symbol_map
+    symbol_map_requested = effective_emit_symbol_map or EMIT_SYMBOL_MAP_FLAG in extra_link_flags
+
     if strip:
         for strip_flag in STRIP_LINK_FLAGS:
             if assertions_val is not None and strip_flag.startswith(ASSERTIONS_PREFIX):
+                continue
+            # emcc writes the symbol map from the name section after wasm-ld and strips that
+            # section itself; `-Wl,--strip-all` drops it first (emcc `assert names`, emsdk 7.0.1).
+            if symbol_map_requested and strip_flag == STRIP_ALL_LINK_FLAG:
                 continue
             if strip_flag not in flags:
                 flags.append(strip_flag)
@@ -751,9 +761,6 @@ def resolve_link_flags(
     if proxy_to_pthread and PROXY_TO_PTHREAD_FLAG not in flags:
         flags.append(PROXY_TO_PTHREAD_FLAG)
 
-    # Zero-overhead symbol map sidecar (`runtime.js.symbols`, #2419): emitted on stripped
-    # release links by default (or explicitly via --emit-symbol-map) without growing runtime.wasm.
-    effective_emit_symbol_map = strip if emit_symbol_map is None else emit_symbol_map
     if (
         effective_emit_symbol_map
         and EMIT_SYMBOL_MAP_FLAG not in flags

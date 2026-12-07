@@ -713,6 +713,7 @@ pub(super) fn plan_program(
     let mut has_param15_export = false;
     let mut ps_mrt_set: BTreeSet<u8> = BTreeSet::new();
     let mut ps_exports_depth = false;
+    let mut ps_exports_sample_mask = false;
 
     let mut vgprs: BTreeSet<u8> = BTreeSet::new();
     let mut sgprs: BTreeSet<u8> = BTreeSet::new();
@@ -2280,7 +2281,12 @@ pub(super) fn plan_program(
                         }
                     }
                     Rdna2ExportTarget::MrtZ if stage == ShaderStage::Fragment => {
-                        ps_exports_depth = true;
+                        if (*en & 0x1) != 0 {
+                            ps_exports_depth = true;
+                        }
+                        if (*en & 0x4) != 0 {
+                            ps_exports_sample_mask = true;
+                        }
                     }
                     _ => {}
                 }
@@ -2668,7 +2674,11 @@ pub(super) fn plan_program(
     };
 
     let mut ps_mrts: Vec<u8> = ps_mrt_set.into_iter().collect();
-    if stage == ShaderStage::Fragment && ps_mrts.is_empty() && !ps_exports_depth {
+    if stage == ShaderStage::Fragment
+        && ps_mrts.is_empty()
+        && !ps_exports_depth
+        && !ps_exports_sample_mask
+    {
         ps_mrts.push(0);
     }
     if stage == ShaderStage::Vertex {
@@ -3024,38 +3034,21 @@ pub(super) fn plan_program(
         }
     }
 
-    // Promote compare-only textures to `texture_depth_*` and compare-only samplers to
-    // `sampler_comparison` iff every compare pair `(tex, samp)` agrees via fixed-point closure.
-    let mut tex_is_depth: BTreeSet<ResourceKey> = tex_has_compare
-        .iter()
-        .copied()
-        .filter(|k| {
-            !tex_has_non_compare.contains(k)
-                && tex_dims.get(k).copied().unwrap_or(TexDim::D2).supports_depth()
-        })
-        .collect();
-    let mut samp_is_comparison: BTreeSet<ResourceKey> = samp_has_compare
-        .iter()
-        .copied()
-        .filter(|k| !samp_has_non_compare.contains(k))
-        .collect();
-    loop {
-        let mut changed = false;
-        for &(tk, sk) in &compare_tex_samp_pairs {
-            let t_depth = tex_is_depth.contains(&tk);
-            let s_cmp = samp_is_comparison.contains(&sk);
-            if t_depth && !s_cmp {
-                tex_is_depth.remove(&tk);
-                changed = true;
-            } else if !t_depth && s_cmp {
-                samp_is_comparison.remove(&sk);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    // Classify compare-used textures/samplers into pure depth/comparison bindings vs dual-use
+    // split bindings so 2D/2DArray/Cube/CubeArray shadow maps always get hardware comparison.
+    let super::shadow_split::ShadowComparePlan {
+        tex_is_depth,
+        tex_compare_split,
+        samp_is_comparison,
+        samp_compare_split,
+    } = super::shadow_split::plan_shadow_compare_split(
+        &tex_dims,
+        &tex_has_compare,
+        &tex_has_non_compare,
+        &samp_has_compare,
+        &samp_has_non_compare,
+        &compare_tex_samp_pairs,
+    );
 
     // Integer SRVs (the runtime's sample-type hints, mapped to their table slot by the packer):
     // `texture_*<u32|i32>`. WGSL cannot sample an integer texture, so the emitter lowers each
@@ -3282,8 +3275,10 @@ pub(super) fn plan_program(
         choice_count: desc_analysis.choice_count,
         tex_dims,
         tex_is_depth,
+        tex_compare_split,
         tex_int_types,
         samp_is_comparison,
+        samp_compare_split,
         storage_tex_dims,
         storage_tex_formats,
         vertex_storage_buf_insts,
@@ -3311,6 +3306,7 @@ pub(super) fn plan_program(
         ps_mrts,
         ps_mrt_types,
         ps_exports_depth,
+        ps_exports_sample_mask,
         vgprs,
         sgprs,
         lane_spill_slots,

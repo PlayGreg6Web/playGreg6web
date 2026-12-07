@@ -40,7 +40,7 @@ inline constexpr size_t kMaxLastUsePruneBatch = 4096;
 // Bucket-compaction floor and hysteresis (compact when empty or buckets > size * 8).
 inline constexpr size_t kHashBucketTrimFloor = 512;
 // High-water capacity trim floors for CommandList / CommandListBridge recordings.
-inline constexpr size_t kListEncoderByteFloor = size_t{256} << 10;
+inline constexpr size_t kListEncoderByteFloor = size_t{64} << 10;
 inline constexpr size_t kCmdListEntryFloor = 512;
 inline constexpr size_t kCmdListHashBucketFloor = 512;
 inline constexpr size_t kSharedVecCapTrimFloor = 64;

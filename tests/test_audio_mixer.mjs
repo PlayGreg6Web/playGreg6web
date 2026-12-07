@@ -1471,13 +1471,16 @@ test('W272: softLimitSample and sanitizeAndSoftLimitBuffer pass |x| <= 0.9 linea
   assert.equal(typeof workletSoftLimitSample, 'function');
   assert.equal(typeof workletSanitizeAndSoftLimitBuffer, 'function');
   assert.equal(DEFAULT_SOFT_LIMIT_KNEE, 0.9);
-  assert.equal(WORKLET_DEFAULT_SOFT_LIMIT_KNEE, 0.9);
+  assert.equal(WORKLET_DEFAULT_SOFT_LIMIT_KNEE, 1.0);
 
-  // 1. Bit-exact linear pass-through for |x| <= 0.9 (both mixer and worklet exports).
+  // 1. Bit-exact linear pass-through for |x| <= 0.9 (mixer) and |x| <= 1.0 (worklet).
   const normalSamples = [-0.9, -0.75, -0.5, -0.123456, -0.0, 0.0, 0.25, 0.65, 0.8999999, 0.9];
   for (const x of normalSamples) {
     assert.ok(Object.is(softLimitSample(x), x), `mixer softLimitSample(${x}) must be bit-exact`);
     assert.ok(Object.is(workletSoftLimitSample(x), x), `worklet softLimitSample(${x}) must be bit-exact`);
+  }
+  for (const x of [-1.0, -0.99, -0.95, 0.95, 0.99, 1.0]) {
+    assert.ok(Object.is(workletSoftLimitSample(x), x), `worklet lossless softLimitSample(${x}) must be bit-exact`);
   }
 
   // 2. Smooth monotonic soft-clipping for |x| > 0.9 and |x| > 1.0 strictly into [-1.0, 1.0].
@@ -1486,7 +1489,7 @@ test('W272: softLimitSample and sanitizeAndSoftLimitBuffer pass |x| <= 0.9 linea
   for (const x of hotInputs) {
     const pos = softLimitSample(x);
     const neg = softLimitSample(-x);
-    assert.equal(pos, workletSoftLimitSample(x));
+    assert.equal(pos, workletSoftLimitSample(x, 0.9));
     assert.ok(pos > prev && pos <= 1.0, `softLimitSample(${x})=${pos} must be monotonic in (${prev}, 1.0]`);
     assert.equal(neg, -pos, 'softLimitSample must be odd-symmetric');
     prev = pos;
@@ -1553,7 +1556,7 @@ test('W272: PlayGta6AudioWorkletProcessor applies cosine underrun fade-out, reco
   assert.equal(processor.declickFrames, 64);
   assert.equal(processor.fadeInFrames, 64);
   assert.equal(processor.softLimit, true);
-  assert.equal(processor.softLimitKnee, 0.9);
+  assert.equal(processor.softLimitKnee, 1.0);
 
   // 1. Steady-state quantum with normal samples (|x| <= 0.9), hot peaks (> 1.0), and NaN/Infinity.
   const q1Pcm = new Float32Array(128 * 2);
@@ -1628,7 +1631,7 @@ test('W272: PlayGta6AudioWorkletProcessor applies cosine underrun fade-out, reco
   assert.equal(stats.softClippedSamples, 2);
   assert.equal(stats.nonFiniteSanitized, 3);
   assert.equal(stats.softLimit, true);
-  assert.equal(stats.softLimitKnee, 0.9);
+  assert.equal(stats.softLimitKnee, 1.0);
 
   // Verify control messages toggle fadeCurve and softLimit cleanly.
   const replies = [];

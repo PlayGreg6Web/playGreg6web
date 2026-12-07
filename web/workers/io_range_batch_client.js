@@ -290,7 +290,7 @@
       const endpointUrl = originKey ? `${originKey}${this.endpoint}` : this.endpoint;
       const ranges = new Array(items.length);
       for (let i = 0; i < items.length; i += 1) {
-        ranges[i] = { path: items[i].path, start: items[i].start, end: items[i].end };
+        ranges[i] = { path: items[i].path, start: items[i].start, length: items[i].end - items[i].start + 1 };
       }
 
       let res;

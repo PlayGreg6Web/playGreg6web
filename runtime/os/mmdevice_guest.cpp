@@ -82,6 +82,9 @@ constexpr uint32_t kSampleRate = 48000;
 constexpr uint32_t kPeriodFrames = 480;                // 10 ms
 constexpr int64_t kPeriodHns = 100000;                 // 10 ms in 100 ns units
 constexpr uint32_t kRenderBufferFrames = kPeriodFrames * 2;
+// Brief frame/GC/shader stalls up to 120 ms past deadline (13 periods) are caught up in bounded
+// kAudioMaxCatchupPeriods (4-quantum) steps without discarding audio clock time.
+constexpr uint32_t kAudioMaxBoundedCatchupPeriods = 13;
 constexpr uint32_t kStaticObjectMask = 0x1FFE;         // AudioObjectType FrontLeft .. TopBackRight (7.1.4)
 constexpr uint32_t kAnyStaticObject = 0x3FFFE;         // FrontLeft .. BackCenter (not Dynamic)
 constexpr uint32_t kDeviceStateActive = 1;
@@ -237,7 +240,8 @@ void clear_clock_event(StreamClock& c) {
 void add_pending_passes(StreamClock& c, uint32_t count) {
     uint32_t cur = c.pending_passes.load(std::memory_order_relaxed);
     for (;;) {
-        const uint32_t next = (cur + count > kAudioMaxCatchupPeriods) ? kAudioMaxCatchupPeriods : (cur + count);
+        const uint32_t next =
+            (cur + count > kAudioMaxBoundedCatchupPeriods) ? kAudioMaxBoundedCatchupPeriods : (cur + count);
         if (c.pending_passes.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             break;
         }
@@ -350,9 +354,9 @@ public:
         }
         active_started_streams_.store(started_count, std::memory_order_release);
 
-        // Drain up to kAudioMaxCatchupPeriods ready periods so jitter-delayed guest passes never
-        // stay permanently stranded in the staging buffer while the browser ring starves.
-        const uint32_t flushed_frames = audio_downmix::flush_pending(kPeriodFrames, kAudioMaxCatchupPeriods);
+        // Drain up to kAudioMaxBoundedCatchupPeriods ready periods so jitter/stall catch-up passes
+        // never stay permanently stranded in the staging buffer while the browser ring starves.
+        const uint32_t flushed_frames = audio_downmix::flush_pending(kPeriodFrames, kAudioMaxBoundedCatchupPeriods);
         const uint32_t flushed_periods = flushed_frames / kPeriodFrames;
 
         if (!manual_atomic_.load(std::memory_order_acquire) && started_count > 0) {
@@ -385,7 +389,7 @@ public:
             active_started_streams_.load(std::memory_order_acquire) != 1) {
             return;
         }
-        for (uint32_t p = 0; p < kAudioMaxCatchupPeriods; ++p) {
+        for (uint32_t p = 0; p < kAudioMaxBoundedCatchupPeriods; ++p) {
             if (flush_deficit_.load(std::memory_order_acquire) == 0) {
                 return;
             }
@@ -475,7 +479,8 @@ private:
     void add_flush_deficit(uint32_t delta) {
         uint32_t cur = flush_deficit_.load(std::memory_order_relaxed);
         for (;;) {
-            const uint32_t next = (cur + delta > kAudioMaxCatchupPeriods) ? kAudioMaxCatchupPeriods : (cur + delta);
+            const uint32_t next =
+                (cur + delta > kAudioMaxBoundedCatchupPeriods) ? kAudioMaxBoundedCatchupPeriods : (cur + delta);
             if (flush_deficit_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 break;
             }
@@ -520,10 +525,13 @@ private:
             const int64_t now_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(now - origin).count();
             const uint32_t due = pacer.step(now_us);
-            const bool do_xma = xma_woken || have_xma;
+            const bool do_xma = xma_woken || (have_xma && now >= next_xma_deadline);
             lock.unlock();
             if (due > 0) {
                 tick_periods(due);
+                // Drive GameInput press-edge latching on the 10 ms audio tick (100 Hz) rather than
+                // every 2 ms XMA wakeup (500 Hz), eliminating the dedicated `pg6-gameinput` thread.
+                playgta6::os::scarlett::sample_game_input_presses();
             }
             if (do_xma) {
                 xma_active = playgta6::os::acp_hal_pump_once();
@@ -531,9 +539,6 @@ private:
             } else {
                 xma_active = playgta6::os::acp_hal_has_enabled_voices();
             }
-            // Drive GameInput press-edge latching on every service wake (<= 10 ms, or <= 2 ms
-            // while XMA voices are active), eliminating the dedicated `pg6-gameinput` thread.
-            playgta6::os::scarlett::sample_game_input_presses();
             lock.lock();
         }
     }
@@ -1936,12 +1941,17 @@ uint32_t AudioPacer::step(int64_t now_us) {
     const int64_t behind_us = now_us - next_deadline_us;
     const uint64_t due64 = 1u + static_cast<uint64_t>(behind_us / kAudioPeriodUs);
     uint32_t due = 0;
-    if (due64 > kAudioMaxCatchupPeriods) {
-        // Long stall (e.g. tab background or Wasm stall > 40 ms): clamp to a bounded catch-up
+    if (due64 > kAudioMaxBoundedCatchupPeriods) {
+        // Long stall (e.g. tab background or Wasm stall > 120 ms): clamp to a bounded catch-up
         // burst so the browser ring re-primes smoothly without bursting dozens of quanta at once.
         due = kAudioMaxCatchupPeriods;
         next_deadline_us = now_us + kAudioPeriodUs;
         ++stalls_clamped;
+    } else if (due64 > kAudioMaxCatchupPeriods) {
+        // Brief frame stall (40-120 ms): emit a bounded burst and preserve the remaining audio
+        // clock deadline so subsequent iterations catch up cleanly without AudioWorklet underruns.
+        due = kAudioMaxCatchupPeriods;
+        next_deadline_us += static_cast<int64_t>(due) * kAudioPeriodUs;
     } else {
         due = static_cast<uint32_t>(due64);
         next_deadline_us += static_cast<int64_t>(due) * kAudioPeriodUs;

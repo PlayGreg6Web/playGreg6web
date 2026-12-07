@@ -125,6 +125,7 @@ add_library(playgta6_core STATIC
     gpu/stage_reflection.cpp
     gpu/gpu_va_watch.cpp
     gpu/drop_table.cpp
+    gpu/indirect_clamp_batch_kernel.cpp
     gpu/indirect_dispatch_split.cpp
     gpu/indirect_skip_table.cpp
     gpu/indirect_view_args.cpp
@@ -359,6 +360,10 @@ else()
     target_link_libraries(runtime_tests PRIVATE playgta6_core)
     add_test(NAME runtime_abi_tests COMMAND runtime_tests)
 
+    add_executable(test_cmd_encoder_hysteresis_trim ../tests/test_cmd_encoder_hysteresis_trim.cpp)
+    target_link_libraries(test_cmd_encoder_hysteresis_trim PRIVATE playgta6_core)
+    add_test(NAME playgta6_cmd_encoder_hysteresis_trim_tests COMMAND test_cmd_encoder_hysteresis_trim)
+
     add_executable(os_shim_tests ../tests/test_os_shims.cpp)
     target_link_libraries(os_shim_tests PRIVATE playgta6_core)
     add_test(NAME os_shim_tests COMMAND os_shim_tests)
@@ -447,6 +452,10 @@ else()
     target_link_libraries(test_compute_readback_dedup PRIVATE playgta6_core)
     add_test(NAME playgta6_compute_readback_dedup_tests COMMAND test_compute_readback_dedup)
 
+    add_executable(test_wire_nonblocking_compute_readbacks ../tests/test_wire_nonblocking_compute_readbacks.cpp)
+    target_link_libraries(test_wire_nonblocking_compute_readbacks PRIVATE playgta6_core)
+    add_test(NAME playgta6_wire_nonblocking_compute_readbacks_tests COMMAND test_wire_nonblocking_compute_readbacks)
+
     add_executable(test_readback_scratch_guard ../tests/test_readback_scratch_guard.cpp)
     target_link_libraries(test_readback_scratch_guard PRIVATE playgta6_core)
     add_test(NAME test_readback_scratch_guard COMMAND test_readback_scratch_guard)
@@ -529,6 +538,10 @@ else()
     add_executable(test_indirect_clamp_zero_dim ../tests/test_indirect_clamp_zero_dim.cpp)
     target_link_libraries(test_indirect_clamp_zero_dim PRIVATE playgta6_core)
     add_test(NAME test_indirect_clamp_zero_dim COMMAND test_indirect_clamp_zero_dim)
+
+    add_executable(test_indirect_clamp_batched_kernel ../tests/test_indirect_clamp_batched_kernel.cpp)
+    target_link_libraries(test_indirect_clamp_batched_kernel PRIVATE playgta6_core)
+    add_test(NAME playgta6_indirect_clamp_batched_kernel_tests COMMAND test_indirect_clamp_batched_kernel)
 
     add_executable(test_gpu_va_watch ../tests/test_gpu_va_watch.cpp)
     target_link_libraries(test_gpu_va_watch PRIVATE playgta6_core)
@@ -888,6 +901,10 @@ else()
     target_link_libraries(test_audio_downmix PRIVATE playgta6_core)
     add_test(NAME playgta6_audio_downmix_tests COMMAND test_audio_downmix)
 
+    add_executable(test_audio_downmix_and_pacing ../tests/test_audio_downmix_and_pacing.cpp)
+    target_link_libraries(test_audio_downmix_and_pacing PRIVATE playgta6_core)
+    add_test(NAME playgta6_audio_downmix_and_pacing_tests COMMAND test_audio_downmix_and_pacing)
+
     add_executable(test_xma_decoder ../tests/test_xma_decoder.cpp)
     target_link_libraries(test_xma_decoder PRIVATE playgta6_core)
     add_test(NAME playgta6_xma_decoder_tests COMMAND test_xma_decoder)
@@ -931,6 +948,10 @@ else()
     add_executable(test_uav_home_reloc_and_clamp_batch ../tests/test_uav_home_reloc_and_clamp_batch.cpp)
     target_link_libraries(test_uav_home_reloc_and_clamp_batch PRIVATE playgta6_core)
     add_test(NAME playgta6_uav_home_reloc_and_clamp_batch_tests COMMAND test_uav_home_reloc_and_clamp_batch)
+
+    add_executable(test_home_writeback_freshness ../tests/test_home_writeback_freshness.cpp)
+    target_link_libraries(test_home_writeback_freshness PRIVATE playgta6_core)
+    add_test(NAME playgta6_home_writeback_freshness_tests COMMAND test_home_writeback_freshness)
 
     add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
     target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)
@@ -1022,6 +1043,10 @@ else()
     add_executable(test_d3d12_xs_exports ../tests/test_d3d12_xs_exports.cpp)
     target_link_libraries(test_d3d12_xs_exports PRIVATE playgta6_core)
     add_test(NAME playgta6_d3d12_xs_exports_tests COMMAND test_d3d12_xs_exports)
+
+    add_executable(test_presentx_hdr_tonemap ../tests/test_presentx_hdr_tonemap.cpp)
+    target_link_libraries(test_presentx_hdr_tonemap PRIVATE playgta6_core)
+    add_test(NAME playgta6_presentx_hdr_tonemap_tests COMMAND test_presentx_hdr_tonemap)
 
     add_executable(test_wasm_boot ../tests/test_wasm_boot.cpp)
     target_link_libraries(test_wasm_boot PRIVATE playgta6_core)
