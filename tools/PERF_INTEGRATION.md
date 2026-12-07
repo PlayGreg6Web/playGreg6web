@@ -1,0 +1,16 @@
+# perf/integration
+
+`origin/perf/integration` is `origin/main` plus the pending performance PRs, so a boot study measures them
+together instead of everyone re-merging them by hand. It is a branch only: never a PR, never merged to main,
+force-pushed on every rebuild (do not base work on it).
+
+- Boot on it: `git fetch origin perf/integration`, then run the boot from a worktree of that ref. The tip
+  commit message lists the merged PRs and their head SHAs.
+- The set lives in `tools/perf_integration_prs.txt` (ordered, one PR number per line, `#` comments). Drop a PR
+  once it is merged or closed; the script skips non-open PRs anyway.
+- Rebuild: `python tools/build_perf_integration.py [--workdir DIR] [--push]`. It starts from a fresh `origin/main`
+  in a detached worktree (default `<git-dir>/perf-integration-wt`), merges each PR head with `--no-ff` and
+  updates the local `perf/integration`. `--push` force-pushes that one branch and nothing else.
+- Conflicts: git rerere is on for the run, and its cache stays in your local `.git/rr-cache`. A conflict nobody
+  resolved yet stops the script (exit 2) and lists the files; resolve them in the worktree, `git add`,
+  `git commit`, re-run. Later rebuilds replay the resolution. A resolution recorded on another machine is not shared.

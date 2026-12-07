@@ -1,0 +1,25 @@
+# Ordered PR list for tools/build_perf_integration.py (one number per line, optional "# comment").
+# Chains are listed parent first. Drop a PR once it is merged or closed.
+
+# ro_pack chain
+3129
+3139
+3141
+3145
+3159
+3172
+3199
+
+# worker chain (stacked on #3172)
+3180
+3197
+3202
+
+# independent
+3195
+3218
+3253
+3255
+3256
+3259
+3116
