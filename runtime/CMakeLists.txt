@@ -46,6 +46,7 @@ add_library(playgta6_core STATIC
     os/thread_name.cpp
     os/thread_state_table.cpp
     os/game_input.cpp
+    os/httpfs_block_cache.cpp
     os/httpfs_mailbox.cpp
     os/httpfs_pgim_reader.cpp
     os/win32_kernel.cpp
@@ -354,6 +355,10 @@ else()
     add_executable(test_httpfs_mailbox ../tests/test_httpfs_mailbox.cpp)
     target_link_libraries(test_httpfs_mailbox PRIVATE playgta6_core)
     add_test(NAME playgta6_httpfs_mailbox_tests COMMAND test_httpfs_mailbox)
+
+    add_executable(test_httpfs_block_cache ../tests/test_httpfs_block_cache.cpp)
+    target_link_libraries(test_httpfs_block_cache PRIVATE playgta6_core)
+    add_test(NAME playgta6_httpfs_block_cache_tests COMMAND test_httpfs_block_cache)
 
     add_executable(test_xgameruntime ../tests/test_xgameruntime.cpp)
     target_link_libraries(test_xgameruntime PRIVATE playgta6_core)
@@ -1235,7 +1240,9 @@ if(EMSCRIPTEN AND PLAYGTA6_WASM_TESTS)
     # The browser's process arena is the whole 12 GiB guest pool, which leaves no room for the extra
     # arenas several tests create next to it (offset-arena, rebase and multi-arena checks): tests
     # get a 4 GiB process arena instead (vmem.h: sizes are build parameters), 8 GiB stay free.
-    target_compile_definitions(playgta6_core PUBLIC PLAYGTA6_PROCESS_GUEST_SPACE_SIZE=4294967296ULL)
+    target_compile_definitions(playgta6_core PUBLIC
+        PLAYGTA6_PROCESS_GUEST_SPACE_SIZE=4294967296ULL
+        PLAYGTA6_WASM_TESTS=1)
     get_directory_property(_pg6_wasm_targets BUILDSYSTEM_TARGETS)
     foreach(_t IN LISTS _pg6_wasm_targets)
         get_target_property(_type ${_t} TYPE)
