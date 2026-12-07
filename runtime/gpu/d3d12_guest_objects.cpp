@@ -1461,6 +1461,7 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
     }
     MaterializedIds materialized;
     uint32_t drawn = 0u;
+    const auto reuse_store = ro_pack_reuse::read_store(bridge_.get());  // before submit_mutex_ (#2419)
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
         SubmitLockGuard submit_held(submit_lock_held_);
@@ -1478,14 +1479,13 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
         const uint64_t presented = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
         va_watch::set_frame(presented);
         ring_bytes::on_present(presented);
-        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch());
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
         if (std::string line = ring_bytes_window_.on_present(presented, static_cast<uint64_t>(now_ms.count()),
                                                              ring_op_bytes_);
             !line.empty()) {
             os::log(line);
             os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
-            ro_pack_reuse::log_windows(ro_reuse_, presented, bridge_.get());
+            ro_pack_reuse::log_windows(ro_reuse_, presented, bridge_ ? &reuse_store : nullptr);
         }
         ring_span_guard_.end_span();
         const RingSpanStats& rs = ring_span_guard_.stats();
