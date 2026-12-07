@@ -1006,6 +1006,8 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._explicitUsage = resolvedExplicitUsage;
       this._usage = resolvedExplicitUsage !== null ? resolvedExplicitUsage : DEFAULT_USAGE;
       this._preserveCopySrcUntilVisible = Boolean(preserveCopySrcUntilVisible);
+      this._requireCopySrc = false;
+      this._pendingCopySrcReconfigure = false;
       this._copySrcSupported = null;
       this._appliedConfig = {
         device: null,
@@ -1511,6 +1513,10 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
 
     get isDestroyed() {
       return this._destroyed;
+    }
+
+    get requireCopySrc() {
+      return this._requireCopySrc;
     }
 
     _effectiveMaxDimension() {
@@ -2500,6 +2506,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._hasAppliedConfig = false;
       this._appliedConfig.device = null;
       this._copySrcSupported = null;
+      this._pendingCopySrcReconfigure = false;
 
       this._hookDeviceLost(newDevice);
       this._hookUncapturedError(newDevice);
@@ -2552,22 +2559,80 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       return true;
     }
 
+    setRequireCopySrc(enabled) {
+      const next = Boolean(enabled);
+      if (this._requireCopySrc === next) {
+        return this._requireCopySrc;
+      }
+      this._requireCopySrc = next;
+      if (!next) {
+        this._pendingCopySrcReconfigure = false;
+      }
+      return this._requireCopySrc;
+    }
+
     _resolveEffectiveUsage() {
       const baseUsage = this._explicitUsage !== null ? this._explicitUsage : DEFAULT_USAGE;
       if (
-        this._preserveCopySrcUntilVisible &&
-        !this._firstVisibleFired &&
-        this._copySrcSupported !== false
+        this._copySrcSupported !== false &&
+        (this._requireCopySrc || (this._preserveCopySrcUntilVisible && !this._firstVisibleFired))
       ) {
         return baseUsage | TEXTURE_USAGE_COPY_SRC;
       }
       return baseUsage;
     }
 
+    _flushPendingCopySrcReconfigure() {
+      if (!this._pendingCopySrcReconfigure) {
+        return false;
+      }
+      this._pendingCopySrcReconfigure = false;
+      if (
+        this._destroyed ||
+        this._isDeviceLost ||
+        !this._configured ||
+        !this._device ||
+        !this._context ||
+        this._copySrcSupported === false ||
+        (this._usage & TEXTURE_USAGE_COPY_SRC) !== 0
+      ) {
+        return false;
+      }
+      if (
+        !this._requireCopySrc &&
+        this._preserveCopySrcUntilVisible &&
+        (this._firstVisibleFired || this._hasVisibleContent)
+      ) {
+        return false;
+      }
+      const nextUsage = (this._usage || DEFAULT_USAGE) | TEXTURE_USAGE_COPY_SRC;
+      try {
+        this.configure({ usage: nextUsage });
+        return this.hasCopySrcUsage;
+      } catch (_) {
+        this._copySrcSupported = false;
+        return false;
+      }
+    }
+
+    _noteCurrentTextureAcquired(texture) {
+      if (!texture || texture.destroyed === true) {
+        return;
+      }
+      if (this._cachedCurrentTexture !== texture) {
+        this._cachedCurrentTexture = texture;
+        this._cachedCurrentTextureView = null;
+        this._cachedCurrentViewFormat = null;
+        this._cachedCurrentTextureFormattedView = null;
+      }
+    }
+
     /**
      * W350: Ensure `GPUTextureUsage.COPY_SRC` is enabled on the configured swapchain canvas
-     * texture (e.g. for async non-black luminance probing prior to first-visible-frame).
-     * Returns `true` when `COPY_SRC` is active, or `false` if unsupported/unconfigured.
+     * texture (e.g. for async non-black luminance probing prior to first-visible-frame or
+     * when `requireCopySrc` is pinned by PresentPolicy).
+     * If a canvas texture was already acquired mid-frame, defers the reconfigure to the start
+     * of the next frame (before `getCurrentTexture()`) so the in-flight texture is not invalidated.
      *
      * @returns {boolean}
      */
@@ -2582,6 +2647,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         return false;
       }
       if (
+        !this._requireCopySrc &&
         this._preserveCopySrcUntilVisible &&
         (this._firstVisibleFired || this._hasVisibleContent)
       ) {
@@ -2589,11 +2655,17 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       }
       if ((this._usage & TEXTURE_USAGE_COPY_SRC) !== 0) {
         this._copySrcSupported = true;
+        this._pendingCopySrcReconfigure = false;
         return true;
       }
       if (this._copySrcSupported === false) {
         return false;
       }
+      if (this._cachedCurrentTexture !== null) {
+        this._pendingCopySrcReconfigure = true;
+        return false;
+      }
+      this._pendingCopySrcReconfigure = false;
       const nextUsage = (this._usage || DEFAULT_USAGE) | TEXTURE_USAGE_COPY_SRC;
       try {
         this.configure({ usage: nextUsage });
@@ -2614,9 +2686,8 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       const effectiveViewFormats = this._resolveEffectiveViewFormats();
       const effectiveViewFormatsKey = this._resolveEffectiveViewFormatsKey();
       const autoPreservingCopySrc = Boolean(
-        this._preserveCopySrcUntilVisible &&
-        !this._firstVisibleFired &&
-        this._copySrcSupported !== false
+        this._copySrcSupported !== false &&
+          (this._requireCopySrc || (this._preserveCopySrcUntilVisible && !this._firstVisibleFired))
       );
       const explicitHasCopySrc = Boolean(
         this._explicitUsage !== null && (this._explicitUsage & TEXTURE_USAGE_COPY_SRC) !== 0
@@ -2705,6 +2776,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         }
       }
       this._configured = true;
+      this._pendingCopySrcReconfigure = false;
       this._usage = appliedUsage;
       this._activeViewFormats = appliedViewFormats;
       const applied = this._appliedConfig;
@@ -3395,6 +3467,9 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     }
 
     _getCurrentCanvasTextureView(viewDescriptor) {
+      if (this._pendingCopySrcReconfigure && this._cachedCurrentTexture === null) {
+        this._flushPendingCopySrcReconfigure();
+      }
       const currentTexture = this._context.getCurrentTexture();
       if (!currentTexture || currentTexture.destroyed === true) {
         this._clearCurrentTextureViewCache();
@@ -4245,6 +4320,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         this._consecutiveBlackPresents += 1;
       }
 
+      this._clearCurrentTextureViewCache();
       return this._fillTelemetry(this._liveTelemetry);
     }
 
@@ -4531,6 +4607,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       }
 
       this._destroyed = true;
+      this._pendingCopySrcReconfigure = false;
       this._deviceLostGeneration += 1;
       this._unhookUncapturedError();
       this._clearCurrentTextureViewCache();

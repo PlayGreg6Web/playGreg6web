@@ -91,6 +91,10 @@
     'PlayGta6RuntimeInternalPipelinePolicy',
     './runtime_internal_pipeline_policy.js'
   );
+  const passCompatAsync = resolveSiblingModule(
+    'PlayGta6PipelinePassCompatAsync',
+    './pipeline_pass_compat_async.js'
+  );
 
   function attachPatchedShaderMeta(mod, hash, code) {
     if (deferredStageWaiter && typeof deferredStageWaiter.attachPg6ShaderMeta === 'function') {
@@ -144,6 +148,9 @@
   const _parsedWgslStageEntriesCache = new Map();
   const _parsedWgslMinSizesCache = new Map();
   const _parsedWgslFragOutLocsCache = new Map();
+  // Auto-GC'd per-shader-entry memoization for `{ byGroup, minSizes }` so >32 KiB shaders are
+  // parsed at most once across PSOs without pinning raw WGSL strings in module-level Maps.
+  let _parsedShaderEntryCache = new WeakMap();
   // Auto-GC'd per-GPURenderPipeline attachment/template sidecar so sync CreateRenderPipeline2
   // calls survive downstream _pipelineMeta overwrites in wgpu_pass_dispatch.js (#2419, #663).
   const _renderPipelineTemplateByObj = new WeakMap();
@@ -187,6 +194,83 @@
     _parsedWgslStageEntriesCache.clear();
     _parsedWgslMinSizesCache.clear();
     _parsedWgslFragOutLocsCache.clear();
+    _parsedShaderEntryCache = new WeakMap();
+  }
+
+  function getFastShaderIdentityKey(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    if (typeof entry.packHashHex === 'string' && entry.packHashHex.length > 0) return entry.packHashHex;
+    if (typeof entry.resolvedHash === 'string' && entry.resolvedHash.length > 0) return entry.resolvedHash;
+    if (typeof entry.requestedHash === 'string' && entry.requestedHash.length > 0) return entry.requestedHash;
+    if (typeof entry.hashHex === 'string' && entry.hashHex.length > 0) return entry.hashHex;
+    if (typeof entry.codeKey === 'string' && entry.codeKey.length > 0) return entry.codeKey;
+    return null;
+  }
+
+  function getCachedShaderBindingsByGroup(entry, sourceText) {
+    const src = typeof sourceText === 'string' && sourceText.length > 0 ? sourceText : null;
+    if (entry && typeof entry === 'object') {
+      if (
+        entry._parsedWgslBindings &&
+        entry._parsedWgslBindings.byGroup instanceof Map &&
+        (!src || src === entry.code || entry._wasCompacted === true)
+      ) {
+        return entry._parsedWgslBindings.byGroup;
+      }
+      const fastKey = getFastShaderIdentityKey(entry);
+      const cached = _parsedShaderEntryCache.get(entry);
+      if (
+        cached &&
+        cached.byGroup instanceof Map &&
+        (!src || cached.sourceRef === src || (fastKey && cached.sourceKey === fastKey))
+      ) {
+        return cached.byGroup;
+      }
+      const effectiveSrc = src || getShaderSourceText(entry) || null;
+      if (!effectiveSrc) return null;
+      const byGroup = parseWgslBindingsByGroup(effectiveSrc);
+      const rec =
+        cached && (cached.sourceRef === effectiveSrc || (fastKey && cached.sourceKey === fastKey))
+          ? cached
+          : { sourceRef: effectiveSrc, sourceKey: fastKey, byGroup: null, minSizes: undefined };
+      rec.byGroup = byGroup;
+      _parsedShaderEntryCache.set(entry, rec);
+      return byGroup;
+    }
+    return src ? parseWgslBindingsByGroup(src) : null;
+  }
+
+  function getCachedShaderMinBindingSizes(entry, sourceText) {
+    const src = typeof sourceText === 'string' && sourceText.length > 0 ? sourceText : null;
+    if (entry && typeof entry === 'object') {
+      if (
+        entry._parsedWgslBindings &&
+        entry._parsedWgslBindings.minSizes !== undefined &&
+        (!src || src === entry.code || entry._wasCompacted === true)
+      ) {
+        return entry._parsedWgslBindings.minSizes;
+      }
+      const fastKey = getFastShaderIdentityKey(entry);
+      const cached = _parsedShaderEntryCache.get(entry);
+      if (
+        cached &&
+        cached.minSizes !== undefined &&
+        (!src || cached.sourceRef === src || (fastKey && cached.sourceKey === fastKey))
+      ) {
+        return cached.minSizes;
+      }
+      const effectiveSrc = src || getShaderSourceText(entry) || null;
+      if (!effectiveSrc) return null;
+      const minSizes = parseWgslBufferMinBindingSizes(effectiveSrc);
+      const rec =
+        cached && (cached.sourceRef === effectiveSrc || (fastKey && cached.sourceKey === fastKey))
+          ? cached
+          : { sourceRef: effectiveSrc, sourceKey: fastKey, byGroup: null, minSizes: undefined };
+      rec.minSizes = minSizes;
+      _parsedShaderEntryCache.set(entry, rec);
+      return minSizes;
+    }
+    return src ? parseWgslBufferMinBindingSizes(src) : null;
   }
 
   function isValidDataViewRange(view, offset, minBytes) {
@@ -1749,7 +1833,7 @@
   // Mirrors Native Dawn's `fill_remap_min_sizes` (native_executor.cpp:4792): populates
   // `minBindingSize` on buffer entries in `wgslBindings` from stage reflection and WGSL
   // struct/array size hints without mutating cached `parseWgslGroup0Bindings` arrays.
-  function fillRemapMinBindingSizes(wgslBindings, stageReflections, wgslSources) {
+  function fillRemapMinBindingSizes(wgslBindings, stageReflections, wgslSources, stageEntries = null) {
     if (!Array.isArray(wgslBindings) || wgslBindings.length === 0) return wgslBindings;
     let hasBuffer = false;
     for (let i = 0; i < wgslBindings.length; i += 1) {
@@ -1769,16 +1853,44 @@
         }
       }
     }
-    if (Array.isArray(wgslSources)) {
-      for (let i = 0; i < wgslSources.length; i += 1) {
-        const src = wgslSources[i];
-        if (typeof src !== 'string' || src.length === 0) continue;
-        const parsed = parseWgslBufferMinBindingSizes(src);
-        if (!parsed) continue;
-        for (const [binding, minBytes] of parsed.entries()) {
-          const prev = minByBinding.get(binding) || 0;
-          if (minBytes > prev) minByBinding.set(binding, minBytes);
+    const sourceCount = Math.max(
+      Array.isArray(wgslSources) ? wgslSources.length : 0,
+      Array.isArray(stageEntries) ? stageEntries.length : 0
+    );
+    for (let i = 0; i < sourceCount; i += 1) {
+      const entry = Array.isArray(stageEntries) ? stageEntries[i] || null : null;
+      const rawSrc = Array.isArray(wgslSources) ? wgslSources[i] : null;
+      let parsed = null;
+      if (entry && typeof entry === 'object') {
+        const fastKey = getFastShaderIdentityKey(entry);
+        const cached = _parsedShaderEntryCache.get(entry);
+        if (
+          entry._parsedWgslBindings &&
+          entry._parsedWgslBindings.minSizes !== undefined &&
+          (typeof rawSrc !== 'string' || rawSrc === entry.code || entry._wasCompacted === true)
+        ) {
+          parsed = entry._parsedWgslBindings.minSizes;
+        } else if (
+          cached &&
+          cached.minSizes !== undefined &&
+          (typeof rawSrc !== 'string' ||
+            cached.sourceRef === rawSrc ||
+            (fastKey && cached.sourceKey === fastKey))
+        ) {
+          parsed = cached.minSizes;
+        } else {
+          const src = typeof rawSrc === 'function' ? rawSrc() : rawSrc;
+          parsed = getCachedShaderMinBindingSizes(entry, src);
         }
+      } else {
+        const src = typeof rawSrc === 'function' ? rawSrc() : rawSrc;
+        if (typeof src !== 'string' || src.length === 0) continue;
+        parsed = parseWgslBufferMinBindingSizes(src);
+      }
+      if (!parsed) continue;
+      for (const [binding, minBytes] of parsed.entries()) {
+        const prev = minByBinding.get(binding) || 0;
+        if (minBytes > prev) minByBinding.set(binding, minBytes);
       }
     }
     if (minByBinding.size === 0) return wgslBindings;
@@ -1810,6 +1922,8 @@
 
   // Runs `patchInterstageWgsl` (FSSM semantic @location remap + VS->PS missing @location /
   // @interpolate / type compatibility patching) on (VS, FS) with a bounded LRU cache.
+  // Checks `_interstageCompatCache` by `(vsIdentity|fsIdentity|vsEp|fsEp)` BEFORE resolving
+  // full WGSL so `{ patched: false }` hits skip `resolveFullWgslForInterstage()` completely.
   function resolveInterstageCompatModules(
     handler,
     vsId,
@@ -1823,22 +1937,17 @@
     vsFullCode,
     fsFullCode
   ) {
+    const initialFsCode = typeof fsFullCode === 'string' && fsFullCode.length > 0 ? fsFullCode : null;
     const baseResult = {
       vertexModule: vs ? vs.module : null,
       fragmentModule: fs ? fs.module : null,
-      effectiveFsCode: fsFullCode || null,
+      effectiveFsCode: initialFsCode,
       patched: false,
     };
     if (!vs || !vs.module || !fs || !fs.module || !handler || !handler.device) {
       return baseResult;
     }
     if (!wgslCompat || typeof wgslCompat.patchInterstageWgsl !== 'function') {
-      return baseResult;
-    }
-    if (typeof vsFullCode !== 'string' || vsFullCode.length === 0) {
-      return baseResult;
-    }
-    if (typeof fsFullCode !== 'string' || fsFullCode.length === 0) {
       return baseResult;
     }
 
@@ -1848,21 +1957,6 @@
         : null;
     const vsOutputs = extractParams && vsRefl ? extractParams(vsRefl, 'vs_outputs', 'vsOutputs') : null;
     const psInputs = extractParams && fsRefl ? extractParams(fsRefl, 'ps_inputs', 'psInputs') : null;
-
-    const hashCode =
-      typeof wgslCompat.fnv1a64Hex === 'function'
-        ? wgslCompat.fnv1a64Hex
-        : (s) => `${s.length}`;
-    const vsKey =
-      (typeof vs.resolvedHash === 'string' && vs.resolvedHash) ||
-      (typeof vs.requestedHash === 'string' && vs.requestedHash) ||
-      (typeof vs.hashHex === 'string' && vs.hashHex) ||
-      hashCode(vsFullCode);
-    const fsKey =
-      (typeof fs.resolvedHash === 'string' && fs.resolvedHash) ||
-      (typeof fs.requestedHash === 'string' && fs.requestedHash) ||
-      (typeof fs.hashHex === 'string' && fs.hashHex) ||
-      hashCode(fsFullCode);
 
     let remapTag = '';
     if (
@@ -1883,7 +1977,9 @@
 
     const vsEp = vsEntryPoint || DEFAULT_ENTRY_POINTS.vertex;
     const fsEp = fsEntryPoint || DEFAULT_ENTRY_POINTS.fragment;
-    const cacheKey = `${vsKey}|${vsEp}|${fsKey}|${fsEp}|${remapTag}`;
+    const fastVsKey = getFastShaderIdentityKey(vs);
+    const fastFsKey = getFastShaderIdentityKey(fs);
+
     if (!handler._interstageCompatCache) {
       handler._interstageCompatCache = new Map();
     }
@@ -1896,11 +1992,18 @@
     if (typeof cache._codeBytes !== 'number') {
       cache._codeBytes = 0;
     }
-    if (cache.has(cacheKey)) {
-      const hit = cache.get(cacheKey);
+
+    const fastCacheKey =
+      fastVsKey && fastFsKey
+        ? remapTag
+          ? `${fastVsKey}|${fastFsKey}|${vsEp}|${fsEp}|${remapTag}`
+          : `${fastVsKey}|${fastFsKey}|${vsEp}|${fsEp}`
+        : null;
+    if (fastCacheKey && cache.has(fastCacheKey)) {
+      const hit = cache.get(fastCacheKey);
       if (cache.size > 1) {
-        cache.delete(cacheKey);
-        cache.set(cacheKey, hit);
+        cache.delete(fastCacheKey);
+        cache.set(fastCacheKey, hit);
       }
       if (!hit.patched) {
         return baseResult;
@@ -1914,21 +2017,78 @@
       return {
         vertexModule: hit.vertexModule || vs.module,
         fragmentModule: hit.fragmentModule || fs.module,
-        effectiveFsCode: hit.effectiveFsCode || fsFullCode,
+        effectiveFsCode: hit.effectiveFsCode || initialFsCode,
+        patched: true,
+      };
+    }
+
+    const resolvedVsCode =
+      typeof vsFullCode === 'function'
+        ? vsFullCode()
+        : vsFullCode !== undefined
+          ? vsFullCode
+          : resolveFullWgslForInterstage(handler.processor, vs, 'vertex');
+    const resolvedFsCode =
+      typeof fsFullCode === 'function'
+        ? fsFullCode()
+        : fsFullCode !== undefined
+          ? fsFullCode
+          : resolveFullWgslForInterstage(handler.processor, fs, 'fragment');
+    const fallbackResult = {
+      vertexModule: vs.module,
+      fragmentModule: fs.module,
+      effectiveFsCode: resolvedFsCode || null,
+      patched: false,
+    };
+    if (typeof resolvedVsCode !== 'string' || resolvedVsCode.length === 0) {
+      return fallbackResult;
+    }
+    if (typeof resolvedFsCode !== 'string' || resolvedFsCode.length === 0) {
+      return fallbackResult;
+    }
+
+    const hashCode =
+      typeof wgslCompat.fnv1a64Hex === 'function'
+        ? wgslCompat.fnv1a64Hex
+        : (s) => `${s.length}`;
+    const vsKey = fastVsKey || hashCode(resolvedVsCode);
+    const fsKey = fastFsKey || hashCode(resolvedFsCode);
+    const cacheKey =
+      fastCacheKey ||
+      (remapTag ? `${vsKey}|${fsKey}|${vsEp}|${fsEp}|${remapTag}` : `${vsKey}|${fsKey}|${vsEp}|${fsEp}`);
+    if (!fastCacheKey && cache.has(cacheKey)) {
+      const hit = cache.get(cacheKey);
+      if (cache.size > 1) {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, hit);
+      }
+      if (!hit.patched) {
+        return fallbackResult;
+      }
+      if (handler.telemetry) {
+        handler.telemetry.interstageRemapCacheHits =
+          (handler.telemetry.interstageRemapCacheHits || 0) + 1;
+        handler.telemetry.interstagePatchedPipelines =
+          (handler.telemetry.interstagePatchedPipelines || 0) + 1;
+      }
+      return {
+        vertexModule: hit.vertexModule || vs.module,
+        fragmentModule: hit.fragmentModule || fs.module,
+        effectiveFsCode: hit.effectiveFsCode || resolvedFsCode,
         patched: true,
       };
     }
 
     let patchResult = null;
     try {
-      patchResult = wgslCompat.patchInterstageWgsl(vsFullCode, fsFullCode, {
+      patchResult = wgslCompat.patchInterstageWgsl(resolvedVsCode, resolvedFsCode, {
         vsEntryPoint: vsEp,
         psEntryPoint: fsEp,
         vsOutputs,
         psInputs,
       });
     } catch (_) {
-      return baseResult;
+      return fallbackResult;
     }
 
     const setCompatCacheEntry = (entry) => {
@@ -1962,11 +2122,11 @@
         effectiveFsCode: null,
         codeBytes: 0,
       });
-      return baseResult;
+      return fallbackResult;
     }
 
     if (typeof handler.device.createShaderModule !== 'function') {
-      return baseResult;
+      return fallbackResult;
     }
 
     let patchedVsModule = null;
@@ -1974,7 +2134,7 @@
     if (
       (patchResult.patchedStage === 'vertex' || patchResult.patchedStage === 'both') &&
       typeof patchResult.vsCode === 'string' &&
-      patchResult.vsCode !== vsFullCode
+      patchResult.vsCode !== resolvedVsCode
     ) {
       try {
         patchedVsModule = handler.device.createShaderModule({
@@ -1989,7 +2149,7 @@
     if (
       (patchResult.patchedStage === 'fragment' || patchResult.patchedStage === 'both') &&
       typeof patchResult.psCode === 'string' &&
-      patchResult.psCode !== fsFullCode
+      patchResult.psCode !== resolvedFsCode
     ) {
       try {
         patchedFsModule = handler.device.createShaderModule({
@@ -2004,11 +2164,11 @@
 
     const anyCompiled = Boolean(patchedVsModule || patchedFsModule);
     if (!anyCompiled) {
-      return baseResult;
+      return fallbackResult;
     }
 
     const effectiveFsCode =
-      patchedFsModule && typeof patchResult.psCode === 'string' ? patchResult.psCode : fsFullCode;
+      patchedFsModule && typeof patchResult.psCode === 'string' ? patchResult.psCode : resolvedFsCode;
     const retainedFsCode =
       patchedFsModule &&
       typeof patchResult.psCode === 'string' &&
@@ -2076,19 +2236,19 @@
     fsEntryPoint,
     targets
   ) {
+    const initialFsCode = typeof effectiveFsCode === 'string' && effectiveFsCode.length > 0 ? effectiveFsCode : null;
     if (
       !fs ||
       !currentFragmentModule ||
       !handler ||
       !handler.device ||
-      typeof effectiveFsCode !== 'string' ||
-      effectiveFsCode.length === 0 ||
+      (!initialFsCode && typeof effectiveFsCode !== 'function') ||
       !Array.isArray(targets) ||
       targets.length === 0 ||
       !wgslCompat ||
       typeof wgslCompat.patchFragmentTargetsWgsl !== 'function'
     ) {
-      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+      return { fragmentModule: currentFragmentModule, effectiveFsCode: initialFsCode, patched: false };
     }
 
     let targetSig = '';
@@ -2104,20 +2264,11 @@
       }
     }
     if (!hasActiveTarget) {
-      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+      return { fragmentModule: currentFragmentModule, effectiveFsCode: initialFsCode, patched: false };
     }
 
-    const hashCode =
-      typeof wgslCompat.fnv1a64Hex === 'function'
-        ? wgslCompat.fnv1a64Hex
-        : (s) => `${s.length}`;
-    const fsKey =
-      (typeof fs.resolvedHash === 'string' && fs.resolvedHash) ||
-      (typeof fs.requestedHash === 'string' && fs.requestedHash) ||
-      (typeof fs.hashHex === 'string' && fs.hashHex) ||
-      `fs:${fsId}:${hashCode(effectiveFsCode)}`;
+    const fastFsKey = getFastShaderIdentityKey(fs);
     const ep = fsEntryPoint || DEFAULT_ENTRY_POINTS.fragment;
-    const cacheKey = `${fsKey}|${ep}|${targetSig}`;
     if (!handler._fragmentTargetCompatCache) {
       handler._fragmentTargetCompatCache = new Map();
     }
@@ -2130,18 +2281,46 @@
     if (typeof cache._codeBytes !== 'number') {
       cache._codeBytes = 0;
     }
-    if (cache.has(cacheKey)) {
+    const fastCacheKey = fastFsKey ? `${fastFsKey}|${ep}|${targetSig}` : null;
+    if (fastCacheKey && cache.has(fastCacheKey)) {
+      const hit = cache.get(fastCacheKey);
+      if (cache.size > 1) {
+        cache.delete(fastCacheKey);
+        cache.set(fastCacheKey, hit);
+      }
+      if (!hit.patched) {
+        return { fragmentModule: currentFragmentModule, effectiveFsCode: initialFsCode, patched: false };
+      }
+      return {
+        fragmentModule: hit.fragmentModule || currentFragmentModule,
+        effectiveFsCode: hit.effectiveFsCode || initialFsCode,
+        patched: true,
+      };
+    }
+
+    const resolvedFsCode = typeof effectiveFsCode === 'function' ? effectiveFsCode() : initialFsCode;
+    if (typeof resolvedFsCode !== 'string' || resolvedFsCode.length === 0) {
+      return { fragmentModule: currentFragmentModule, effectiveFsCode: null, patched: false };
+    }
+
+    const hashCode =
+      typeof wgslCompat.fnv1a64Hex === 'function'
+        ? wgslCompat.fnv1a64Hex
+        : (s) => `${s.length}`;
+    const fsKey = fastFsKey || `fs:${fsId}:${hashCode(resolvedFsCode)}`;
+    const cacheKey = fastCacheKey || `${fsKey}|${ep}|${targetSig}`;
+    if (!fastCacheKey && cache.has(cacheKey)) {
       const hit = cache.get(cacheKey);
       if (cache.size > 1) {
         cache.delete(cacheKey);
         cache.set(cacheKey, hit);
       }
       if (!hit.patched) {
-        return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+        return { fragmentModule: currentFragmentModule, effectiveFsCode: resolvedFsCode, patched: false };
       }
       return {
         fragmentModule: hit.fragmentModule || currentFragmentModule,
-        effectiveFsCode: hit.effectiveFsCode || effectiveFsCode,
+        effectiveFsCode: hit.effectiveFsCode || resolvedFsCode,
         patched: true,
       };
     }
@@ -2171,20 +2350,20 @@
 
     let patchResult = null;
     try {
-      patchResult = wgslCompat.patchFragmentTargetsWgsl(effectiveFsCode, targets, {
+      patchResult = wgslCompat.patchFragmentTargetsWgsl(resolvedFsCode, targets, {
         psEntryPoint: ep,
       });
     } catch (_) {
-      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+      return { fragmentModule: currentFragmentModule, effectiveFsCode: resolvedFsCode, patched: false };
     }
 
     if (!patchResult || !patchResult.patched || typeof patchResult.psCode !== 'string') {
       setMrtCacheEntry({ patched: false, fragmentModule: null, effectiveFsCode: null, codeBytes: 0 });
-      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+      return { fragmentModule: currentFragmentModule, effectiveFsCode: resolvedFsCode, patched: false };
     }
 
     if (typeof handler.device.createShaderModule !== 'function') {
-      return { fragmentModule: currentFragmentModule, effectiveFsCode, patched: false };
+      return { fragmentModule: currentFragmentModule, effectiveFsCode: resolvedFsCode, patched: false };
     }
 
     let patchedModule = null;
@@ -2392,8 +2571,24 @@
     let resolvedFsEntryPoint = fsEntryPoint;
     const vsRefl = resolveStageReflectionEntry(handler.processor, vsId, vs, 'vertex');
     let fsRefl = null;
-    const vsFullCode = resolveFullWgslForInterstage(handler.processor, vs, 'vertex');
-    let fsFullCode = null;
+    let vsFullCodeLoaded = false;
+    let vsFullCodeVal = null;
+    const getVsFullCode = () => {
+      if (!vsFullCodeLoaded) {
+        vsFullCodeLoaded = true;
+        vsFullCodeVal = resolveFullWgslForInterstage(handler.processor, vs, 'vertex');
+      }
+      return vsFullCodeVal;
+    };
+    let fsFullCodeLoaded = false;
+    let fsFullCodeVal = null;
+    const getFsFullCode = () => {
+      if (!fsFullCodeLoaded) {
+        fsFullCodeLoaded = true;
+        fsFullCodeVal = fs ? resolveFullWgslForInterstage(handler.processor, fs, 'fragment') : null;
+      }
+      return fsFullCodeVal;
+    };
     let interstagePatched = false;
     if (fsId !== 0) {
       fs = handler._ensureShaderModule(fsId);
@@ -2404,7 +2599,6 @@
       fragmentModule = fs.module;
       resolvedFsEntryPoint = handler._resolveEntryPoint(fs, 'fragment');
       fsRefl = resolveStageReflectionEntry(handler.processor, fsId, fs, 'fragment');
-      fsFullCode = resolveFullWgslForInterstage(handler.processor, fs, 'fragment');
 
       const compat = resolveInterstageCompatModules(
         handler,
@@ -2416,8 +2610,8 @@
         resolvedFsEntryPoint,
         vsRefl,
         fsRefl,
-        vsFullCode,
-        fsFullCode
+        getVsFullCode,
+        getFsFullCode
       );
       vertexModule = compat.vertexModule || vs.module;
       fragmentModule = compat.fragmentModule || fs.module;
@@ -2438,16 +2632,27 @@
           interstagePatched = true;
         }
       }
-      const effectiveFsCode = compat.effectiveFsCode || fsFullCode;
+      const getEffectiveFsCode = () => compat.effectiveFsCode || getFsFullCode();
       if (Array.isArray(targets) && targets.length > 0) {
         const targetCount = targets.length;
         const sanitizedTargets = new Array(targetCount);
-        const fsWrittenLocations = shouldClearUnwrittenWriteMasks(fs, fsRefl, effectiveFsCode)
-          ? (effectiveFsCode
-              ? parseWgslFragmentOutputLocations(effectiveFsCode, resolvedFsEntryPoint)
-              : null) ||
-            (fs._fragmentOutputLocations instanceof Set ? fs._fragmentOutputLocations : null)
-          : null;
+        let fsWrittenLocations = null;
+        if (fs._fragmentOutputLocations instanceof Set && !compat.patched) {
+          fsWrittenLocations = shouldClearUnwrittenWriteMasks(fs, fsRefl, getShaderSourceText(fs))
+            ? fs._fragmentOutputLocations
+            : null;
+        } else {
+          const effFsForLocs = compat.effectiveFsCode || (fsFullCodeLoaded ? fsFullCodeVal : getShaderSourceText(fs));
+          if (shouldClearUnwrittenWriteMasks(fs, fsRefl, effFsForLocs)) {
+            const fullEffFs = getEffectiveFsCode();
+            fsWrittenLocations =
+              (fullEffFs ? parseWgslFragmentOutputLocations(fullEffFs, resolvedFsEntryPoint) : null) ||
+              (fs._fragmentOutputLocations instanceof Set ? fs._fragmentOutputLocations : null);
+            if (!compat.patched && fsWrittenLocations instanceof Set) {
+              fs._fragmentOutputLocations = fsWrittenLocations;
+            }
+          }
+        }
         for (let idx = 0; idx < targetCount; idx += 1) {
           const t = targets[idx];
           if (!t) {
@@ -2484,7 +2689,7 @@
           fsId,
           fs,
           fragmentModule,
-          effectiveFsCode,
+          getEffectiveFsCode,
           resolvedFsEntryPoint,
           targets
         );
@@ -2494,11 +2699,11 @@
         }
         // src1 blend factors: MRT1 export -> @blend_src(1), else downgrade src1 -> src (#3253).
         if (dualSourceBlendCompat && wgslCompat && dualSourceBlendCompat.targetsUseDualSource(targets)) {
-          const dsbCode = mrtCompat.effectiveFsCode || effectiveFsCode;
+          const dsbCode = mrtCompat.effectiveFsCode || getEffectiveFsCode();
           const fsKey = fs.resolvedHash || fs.requestedHash || fs.hashHex || `fs:${fsId}`;
           const dsb = dualSourceBlendCompat.resolveDualSourceBlendStage(
             handler,
-            mrtCompat.patched ? `${fsKey}:mrt:${dsbCode.length}` : fsKey,
+            mrtCompat.patched ? `${fsKey}:mrt:${dsbCode ? dsbCode.length : 0}` : fsKey,
             fragmentModule,
             dsbCode,
             resolvedFsEntryPoint,
@@ -2547,25 +2752,27 @@
       handler.device
     );
 
-    const vsSource = vsFullCode || getShaderSourceText(vs) || null;
-    const fsSource = fs ? fsFullCode || getShaderSourceText(fs) || null : null;
-    const vsPreByGroup =
-      vs && !vsFullCode && vs._parsedWgslBindings && vs._parsedWgslBindings.byGroup instanceof Map
-        ? vs._parsedWgslBindings.byGroup
-        : null;
-    const fsPreByGroup =
-      fs && !fsFullCode && fs._parsedWgslBindings && fs._parsedWgslBindings.byGroup instanceof Map
-        ? fs._parsedWgslBindings.byGroup
-        : null;
-    const mergedByGroup = mergeWgslBindingsByGroup(
-      vsPreByGroup || (vsSource ? parseWgslBindingsByGroup(vsSource) : null),
-      fsPreByGroup || (fsSource ? parseWgslBindingsByGroup(fsSource) : null)
-    );
+    const vsKnownSource = (vsFullCodeLoaded ? vsFullCodeVal : null) || getShaderSourceText(vs) || null;
+    const fsKnownSource = fs ? (fsFullCodeLoaded ? fsFullCodeVal : null) || getShaderSourceText(fs) || null : null;
+    const vsByGroup =
+      getCachedShaderBindingsByGroup(vs, vsKnownSource) ||
+      (!vsFullCodeLoaded ? getCachedShaderBindingsByGroup(vs, getVsFullCode()) : null);
+    const fsByGroup = fs
+      ? getCachedShaderBindingsByGroup(fs, fsKnownSource) ||
+        (!fsFullCodeLoaded ? getCachedShaderBindingsByGroup(fs, getFsFullCode()) : null)
+      : null;
+    const mergedByGroup = mergeWgslBindingsByGroup(vsByGroup, fsByGroup);
     const rawWgslBindings = mergedByGroup.get(0) || [];
     const wgslBindings = fillRemapMinBindingSizes(
       rawWgslBindings,
       [vsRefl, fsRefl],
-      [vsFullCode || vsSource, fsFullCode || fsSource]
+      [
+        () => (vsFullCodeLoaded ? vsFullCodeVal : null) || getShaderSourceText(vs) || getVsFullCode(),
+        fs
+          ? () => (fsFullCodeLoaded ? fsFullCodeVal : null) || getShaderSourceText(fs) || getFsFullCode()
+          : null,
+      ],
+      [vs, fs]
     );
     let autoLayoutRemap = false;
     const layoutMeta = layoutId !== 0 ? handler.pipelineLayoutMeta.get(layoutId) : null;
@@ -2726,73 +2933,23 @@
   }
 
   function getPassCompatibleVariantCache(handlerOrProc, device, createIfMissing) {
-    const owner = (handlerOrProc && handlerOrProc.processor) || handlerOrProc;
-    if (!owner || typeof owner !== 'object') return null;
-    let cache = owner._passCompatibleRenderPipelines;
-    if (!cache) {
-      if (!createIfMissing) return null;
-      cache = {
-        device: device || null,
-        entries: new Map(),
-        byPipelineId: new Map(),
-      };
-      owner._passCompatibleRenderPipelines = cache;
-      return cache;
+    if (passCompatAsync && typeof passCompatAsync.getPassCompatibleVariantCache === 'function') {
+      return passCompatAsync.getPassCompatibleVariantCache(handlerOrProc, device, createIfMissing);
     }
-    if (device && cache.device !== device) {
-      cache.entries.clear();
-      cache.byPipelineId.clear();
-      cache.device = device;
-    }
-    return cache;
+    return null;
   }
 
   function invalidatePassCompatibleRenderPipelines(handlerOrProc, pipelineId) {
-    const cache = getPassCompatibleVariantCache(handlerOrProc, null, false);
-    if (!cache || cache.entries.size === 0) return 0;
-    const keys = cache.byPipelineId.get(pipelineId);
-    if (!keys || keys.size === 0) return 0;
-    let removed = 0;
-    for (const k of keys) {
-      if (cache.entries.delete(k)) removed += 1;
+    if (passCompatAsync && typeof passCompatAsync.invalidatePassCompatibleRenderPipelines === 'function') {
+      return passCompatAsync.invalidatePassCompatibleRenderPipelines(handlerOrProc, pipelineId);
     }
-    cache.byPipelineId.delete(pipelineId);
-    return removed;
+    return 0;
   }
 
   function clearPassCompatibleRenderPipelines(handlerOrProc) {
-    const cache = getPassCompatibleVariantCache(handlerOrProc, null, false);
-    if (!cache) return;
-    cache.entries.clear();
-    cache.byPipelineId.clear();
-    cache.device = null;
-  }
-
-  function setPassCompatibleVariantEntry(cache, pipelineId, variantKey, record) {
-    if (cache.entries.has(variantKey)) {
-      cache.entries.delete(variantKey);
-    } else {
-      while (cache.entries.size >= MAX_PASS_COMPATIBLE_PIPELINE_VARIANTS) {
-        const oldestKey = cache.entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        const oldestRec = cache.entries.get(oldestKey);
-        cache.entries.delete(oldestKey);
-        if (oldestRec) {
-          const oldSet = cache.byPipelineId.get(oldestRec.pipelineId);
-          if (oldSet) {
-            oldSet.delete(oldestKey);
-            if (oldSet.size === 0) cache.byPipelineId.delete(oldestRec.pipelineId);
-          }
-        }
-      }
+    if (passCompatAsync && typeof passCompatAsync.clearPassCompatibleRenderPipelines === 'function') {
+      passCompatAsync.clearPassCompatibleRenderPipelines(handlerOrProc);
     }
-    cache.entries.set(variantKey, record);
-    let keySet = cache.byPipelineId.get(pipelineId);
-    if (!keySet) {
-      keySet = new Set();
-      cache.byPipelineId.set(pipelineId, keySet);
-    }
-    keySet.add(variantKey);
   }
 
   function resolveStageModuleForVariant(handler, proc, cachedModule, shaderId, touchedPackState) {
@@ -2888,6 +3045,22 @@
     return reasons;
   }
 
+  const _passCompatDeps = Object.freeze({
+    renderPipelineTemplateByObj: _renderPipelineTemplateByObj,
+    alphaLessColorFormats: ALPHA_LESS_COLOR_FORMATS,
+    defaultFragmentEntryPoint: DEFAULT_ENTRY_POINTS.fragment,
+    emptyFragmentWgsl: EMPTY_FRAGMENT_WGSL,
+    hasStencilAspect,
+    doesDepthStencilWriteStencil,
+    getDedupeWeakId,
+    passVariantReasons,
+    resolveStageModuleForVariant,
+    cloneColorTargetDescriptor,
+    cloneDepthStencilDescriptor,
+    sanitizeColorTargetBlendState,
+    sanitizeRenderPipelineDepthStencil,
+  });
+
   function getOrCreatePassCompatibleRenderPipeline(
     handler,
     pipelineId,
@@ -2895,331 +3068,23 @@
     passDepthFormat = null,
     passSampleCount = 1,
     passDepthReadOnly = false,
-    passStencilReadOnly = false
+    passStencilReadOnly = false,
+    options = null
   ) {
-    if (!handler) return null;
-    const proc = handler.processor || handler;
-    const pipelines = proc && proc.pipelines;
-    const basePipeline = pipelines && typeof pipelines.get === 'function' ? pipelines.get(pipelineId) : null;
-    if (!basePipeline) return null;
-
-    const metaMap = proc && proc._pipelineMeta;
-    const meta = metaMap && typeof metaMap.get === 'function' ? metaMap.get(pipelineId) : null;
-    const sidecar =
-      typeof basePipeline === 'object' ? _renderPipelineTemplateByObj.get(basePipeline) || null : null;
-    if (!meta && !sidecar) return basePipeline;
-
-    const passColorCount = Array.isArray(passColorFormats) ? passColorFormats.length : 0;
-    const normDepth =
-      typeof passDepthFormat === 'string' && passDepthFormat.length > 0 ? passDepthFormat : null;
-    const normSamples =
-      typeof passSampleCount === 'number' && Number.isFinite(passSampleCount) && passSampleCount >= 1
-        ? Math.floor(passSampleCount)
-        : 1;
-    const needDepthReadOnly = Boolean(passDepthReadOnly);
-    const needStencilReadOnly = Boolean(passStencilReadOnly);
-
-    const tpl =
-      meta && 'descriptorTemplate' in meta
-        ? meta.descriptorTemplate
-        : sidecar
-          ? sidecar.descriptorTemplate
-          : null;
-    const metaDepthWriteEnabled =
-      meta && typeof meta.depthWriteEnabled === 'boolean'
-        ? meta.depthWriteEnabled
-        : sidecar && typeof sidecar.depthWriteEnabled === 'boolean'
-          ? sidecar.depthWriteEnabled
-          : Boolean(tpl && tpl.depthStencil && tpl.depthStencil.depthWriteEnabled === true);
-    const metaWritesStencil =
-      meta && typeof meta.writesStencil === 'boolean'
-        ? meta.writesStencil
-        : sidecar && typeof sidecar.writesStencil === 'boolean'
-          ? sidecar.writesStencil
-          : doesDepthStencilWriteStencil(tpl && tpl.depthStencil);
-    const needsDepthReadOnlyPatch = Boolean(normDepth && needDepthReadOnly && metaDepthWriteEnabled);
-    const needsStencilReadOnlyPatch = Boolean(
-      normDepth && needStencilReadOnly && metaWritesStencil && hasStencilAspect(normDepth)
-    );
-
-    // Zero-alloc O(1) fast path when attachment formats, depth format, sampleCount, and
-    // depth/stencil read-only requirements already match.
-    const metaColors =
-      meta && Array.isArray(meta.colorFormats)
-        ? meta.colorFormats
-        : sidecar && Array.isArray(sidecar.colorFormats)
-          ? sidecar.colorFormats
-          : null;
-    const metaDepth =
-      meta && 'depthFormat' in meta
-        ? meta.depthFormat || null
-        : sidecar
-          ? sidecar.depthFormat || null
-          : null;
-    const metaSamples =
-      meta && typeof meta.sampleCount === 'number' && meta.sampleCount >= 1
-        ? meta.sampleCount
-        : sidecar && typeof sidecar.sampleCount === 'number' && sidecar.sampleCount >= 1
-          ? sidecar.sampleCount
-          : 1;
-    if (
-      !needsDepthReadOnlyPatch &&
-      !needsStencilReadOnlyPatch &&
-      metaDepth === normDepth &&
-      metaSamples === normSamples &&
-      Array.isArray(metaColors) &&
-      metaColors.length === passColorCount
-    ) {
-      let allMatch = true;
-      for (let i = 0; i < passColorCount; i += 1) {
-        const pf = passColorFormats[i] || null;
-        const mf = metaColors[i] || null;
-        if (pf !== mf) {
-          allMatch = false;
-          break;
-        }
-      }
-      if (allMatch) return basePipeline;
-    }
-
-    // Mismatch: NEVER return the incompatible basePipeline.
-    const device = handler.device || (proc && proc.device) || null;
-    if (!tpl || !device) return null;
-
-    let colorSig = '';
-    for (let i = 0; i < passColorCount; i += 1) {
-      if (i > 0) colorSig += ',';
-      colorSig += passColorFormats[i] || '_';
-    }
-    const variantKey =
-      needsDepthReadOnlyPatch || needsStencilReadOnlyPatch
-        ? `${pipelineId}|${colorSig}|d:${normDepth || ''}|s:${normSamples}|dro:${needDepthReadOnly ? 1 : 0}|sro:${needStencilReadOnly ? 1 : 0}`
-        : `${pipelineId}|${colorSig}|d:${normDepth || ''}|s:${normSamples}`;
-    const cache = getPassCompatibleVariantCache(handler, device, true);
-    if (!cache) return null;
-
-    const existing = cache.entries.get(variantKey);
-    if (existing) {
-      if (existing.basePipeline !== basePipeline) {
-        invalidatePassCompatibleRenderPipelines(handler, pipelineId);
-      } else {
-        if (cache.entries.size > 1) {
-          cache.entries.delete(variantKey);
-          cache.entries.set(variantKey, existing);
-        }
-        if (existing.failed || existing.pending) return null;
-        return existing.pipeline || null;
-      }
-    }
-
-    if (handler._pipelineCensus) {
-      handler._pipelineCensus.recordPassVariant(
-        passVariantReasons(metaColors, passColorFormats, metaDepth, normDepth, metaSamples, normSamples)
-          .concat(needsDepthReadOnlyPatch ? ['depthReadOnly'] : [])
-          .concat(needsStencilReadOnlyPatch ? ['stencilReadOnly'] : [])
-      );
-    }
-
-    const vsShaderId = (meta && meta.vsShaderId) || (sidecar && sidecar.vsShaderId) || 0;
-    const fsShaderId = (meta && meta.fsShaderId) || (sidecar && sidecar.fsShaderId) || 0;
-    const touchedPackState = { touched: false };
-    const vsModule = resolveStageModuleForVariant(
-      handler,
-      proc,
-      tpl.vertex ? tpl.vertex.module : null,
-      vsShaderId,
-      touchedPackState
-    );
-    if (!vsModule) return null;
-
-    let fsModule = null;
-    let fsEntryPoint = DEFAULT_ENTRY_POINTS.fragment;
-    if (tpl.fragment) {
-      fsModule = resolveStageModuleForVariant(
+    if (passCompatAsync && typeof passCompatAsync.getOrCreatePassCompatibleRenderPipeline === 'function') {
+      return passCompatAsync.getOrCreatePassCompatibleRenderPipeline(
         handler,
-        proc,
-        tpl.fragment.module,
-        fsShaderId,
-        touchedPackState
-      );
-      if (!fsModule) return null;
-      fsEntryPoint = tpl.fragment.entryPoint || DEFAULT_ENTRY_POINTS.fragment;
-    } else if (passColorCount > 0) {
-      if (!handler.emptyFragment && typeof device.createShaderModule === 'function') {
-        handler.emptyFragment = device.createShaderModule({ code: EMPTY_FRAGMENT_WGSL });
-      }
-      fsModule = handler.emptyFragment || null;
-      if (!fsModule) return null;
-    }
-
-    let patchedTargets = null;
-    if (passColorCount > 0) {
-      const tplTargets =
-        tpl.fragment && Array.isArray(tpl.fragment.targets) ? tpl.fragment.targets : null;
-      patchedTargets = new Array(passColorCount);
-      for (let i = 0; i < passColorCount; i += 1) {
-        const pf = passColorFormats[i] || null;
-        if (!pf) {
-          patchedTargets[i] = null;
-          continue;
-        }
-        const orig = tplTargets && i < tplTargets.length ? tplTargets[i] : null;
-        if (orig) {
-          const cloned = cloneColorTargetDescriptor(orig, pf);
-          const checked = sanitizeColorTargetBlendState(cloned, device, passColorCount);
-          patchedTargets[i] = checked ? checked.target : cloned;
-        } else {
-          patchedTargets[i] = { format: pf, writeMask: 0 };
-        }
-      }
-    } else if (fsModule) {
-      patchedTargets = [];
-    }
-
-    const topology = (tpl.primitive && tpl.primitive.topology) || 'triangle-list';
-    let patchedDepthStencil = undefined;
-    if (normDepth) {
-      const rawDs = tpl.depthStencil
-        ? cloneDepthStencilDescriptor(tpl.depthStencil, normDepth)
-        : { format: normDepth, depthWriteEnabled: false, depthCompare: 'always' };
-      patchedDepthStencil = sanitizeRenderPipelineDepthStencil(
-        rawDs,
-        topology,
-        device,
         pipelineId,
-        null
+        passColorFormats,
+        passDepthFormat,
+        passSampleCount,
+        passDepthReadOnly,
+        passStencilReadOnly,
+        options,
+        _passCompatDeps
       );
-      if (!patchedDepthStencil) return null;
-      if (needsDepthReadOnlyPatch || needsStencilReadOnlyPatch) {
-        patchedDepthStencil = cloneDepthStencilDescriptor(patchedDepthStencil);
-        if (needsDepthReadOnlyPatch) {
-          patchedDepthStencil.depthWriteEnabled = false;
-        }
-        if (needsStencilReadOnlyPatch) {
-          patchedDepthStencil.stencilWriteMask = 0;
-          const sf = patchedDepthStencil.stencilFront;
-          const sb = patchedDepthStencil.stencilBack;
-          patchedDepthStencil.stencilFront = {
-            compare: (sf && sf.compare) || 'always',
-            failOp: 'keep',
-            depthFailOp: 'keep',
-            passOp: 'keep',
-          };
-          patchedDepthStencil.stencilBack = {
-            compare: (sb && sb.compare) || 'always',
-            failOp: 'keep',
-            depthFailOp: 'keep',
-            passOp: 'keep',
-          };
-        }
-      }
     }
-
-    const patchedMultisample = tpl.multisample
-      ? { ...tpl.multisample, count: normSamples }
-      : { count: normSamples, mask: 0xffffffff, alphaToCoverageEnabled: false };
-    if (patchedMultisample.alphaToCoverageEnabled) {
-      const target0 =
-        Array.isArray(patchedTargets) && patchedTargets.length > 0 ? patchedTargets[0] : null;
-      if (patchedMultisample.count <= 1 || !target0 || ALPHA_LESS_COLOR_FORMATS.has(target0.format)) {
-        patchedMultisample.alphaToCoverageEnabled = false;
-      }
-    }
-
-    const patchedDesc = {
-      layout: tpl.layout,
-      vertex: {
-        module: vsModule,
-        entryPoint: tpl.vertex.entryPoint,
-        buffers: tpl.vertex.buffers,
-      },
-      primitive: tpl.primitive ? { ...tpl.primitive } : { topology: 'triangle-list' },
-      multisample: patchedMultisample,
-    };
-    if (patchedDepthStencil) {
-      patchedDesc.depthStencil = patchedDepthStencil;
-    }
-    if (fsModule && patchedTargets !== null) {
-      patchedDesc.fragment = {
-        module: fsModule,
-        entryPoint: fsEntryPoint,
-        targets: patchedTargets,
-      };
-    }
-
-    try {
-      if (typeof device.createRenderPipeline === 'function') {
-        let variant = null;
-        try {
-          variant = device.createRenderPipeline(patchedDesc);
-        } catch (err) {
-          if (passColorCount === 0 && normDepth && patchedDesc.fragment) {
-            const depthOnlyDesc = { ...patchedDesc };
-            delete depthOnlyDesc.fragment;
-            try {
-              variant = device.createRenderPipeline(depthOnlyDesc);
-            } catch (_) {
-              variant = null;
-            }
-          } else {
-            variant = null;
-          }
-        }
-        if (!variant) {
-          setPassCompatibleVariantEntry(cache, pipelineId, variantKey, {
-            pipelineId,
-            basePipeline,
-            pipeline: null,
-            failed: true,
-            pending: false,
-          });
-          return null;
-        }
-        setPassCompatibleVariantEntry(cache, pipelineId, variantKey, {
-          pipelineId,
-          basePipeline,
-          pipeline: variant,
-          failed: false,
-          pending: false,
-        });
-        return variant;
-      }
-
-      if (typeof device.createRenderPipelineAsync === 'function') {
-        const pendingRec = {
-          pipelineId,
-          basePipeline,
-          pipeline: null,
-          failed: false,
-          pending: true,
-        };
-        setPassCompatibleVariantEntry(cache, pipelineId, variantKey, pendingRec);
-        Promise.resolve(device.createRenderPipelineAsync(patchedDesc)).then(
-          (variant) => {
-            if (cache.device !== device || cache.entries.get(variantKey) !== pendingRec) return;
-            if (variant) {
-              pendingRec.pipeline = variant;
-              pendingRec.pending = false;
-            } else {
-              pendingRec.failed = true;
-              pendingRec.pending = false;
-            }
-          },
-          () => {
-            if (cache.device !== device || cache.entries.get(variantKey) !== pendingRec) return;
-            pendingRec.failed = true;
-            pendingRec.pending = false;
-          }
-        );
-        return null;
-      }
-
-      return null;
-    } finally {
-      if (touchedPackState.touched && proc && typeof proc._evictColdShaderModules === 'function') {
-        proc._evictColdShaderModules();
-      }
-    }
+    return null;
   }
 
   function getDedupeWeakId(obj) {
@@ -3330,20 +3195,31 @@
     if (!depthStencil) {
       key += '|ds:0';
     } else {
+      const dsFormat = depthStencil.format || '';
+      const hasStencil = Boolean(dsFormat && hasStencilAspect(dsFormat));
       const readMask =
         depthStencil.stencilReadMask !== undefined ? depthStencil.stencilReadMask >>> 0 : 0xffffffff;
       const writeMask =
         depthStencil.stencilWriteMask !== undefined ? depthStencil.stencilWriteMask >>> 0 : 0xffffffff;
+      const frontStr = encodeStencilFaceDedupe(depthStencil.stencilFront);
+      const backStr = encodeStencilFaceDedupe(depthStencil.stencilBack);
+      const isNoOpStencil =
+        !hasStencil ||
+        (writeMask === 0 &&
+          frontStr === 'always/keep/keep/keep' &&
+          backStr === 'always/keep/keep/keep');
       key +=
-        `|ds:${depthStencil.format || ''},` +
+        `|ds:${dsFormat},` +
         `${depthStencil.depthWriteEnabled ? '1' : '0'},` +
         `${depthStencil.depthCompare || ''},` +
         `${depthStencil.depthBias || 0},` +
         `${encodeFloatDedupeVal(depthStencil.depthBiasSlopeScale)},` +
-        `${encodeFloatDedupeVal(depthStencil.depthBiasClamp)},` +
-        `${readMask},${writeMask},` +
-        `${encodeStencilFaceDedupe(depthStencil.stencilFront)},` +
-        `${encodeStencilFaceDedupe(depthStencil.stencilBack)}`;
+        `${encodeFloatDedupeVal(depthStencil.depthBiasClamp)}`;
+      if (isNoOpStencil) {
+        key += ',st:0';
+      } else {
+        key += `,${readMask},${writeMask},${frontStr},${backStr}`;
+      }
     }
 
     const msCount = (multisample && multisample.count) || 1;
@@ -3362,7 +3238,7 @@
       }
       const wm = t.writeMask !== undefined ? t.writeMask & 0xf : 0xf;
       key += `;${t.format || ''},${wm},`;
-      const b = t.blend;
+      const b = wm === 0 ? null : t.blend;
       if (!b || typeof b !== 'object') {
         key += '0';
       } else {
@@ -3600,8 +3476,17 @@
           deferredState.info = builtInfo;
           return { descriptor: builtDesc, fallbackDescriptor: builtFallback };
         };
+        const isDeferredSwapchainTarget =
+          passCompatAsync && typeof passCompatAsync.isSwapchainRenderTargetSpec === 'function'
+            ? passCompatAsync.isSwapchainRenderTargetSpec(
+                key.targets,
+                key.depthStencil ? key.depthStencil.format : null,
+                handler.processor
+              )
+            : false;
         const deferredDescriptor = {
           _dedupeKey: deferredDedupeKey,
+          _swapchainTarget: isDeferredSwapchainTarget,
           _deferredBuild: (ctx) => {
             if (
               deferredStageWaiter &&
@@ -3919,6 +3804,18 @@
     }
     if (estimatedWgslBytes > 0) {
       compileOpts.wgslBytes = estimatedWgslBytes;
+    }
+    if (!isCompute) {
+      const isSwapchainTarget = hasDeferredBuild
+        ? Boolean(descriptor && descriptor._swapchainTarget === true)
+        : Boolean(
+            passCompatAsync &&
+              typeof passCompatAsync.isSwapchainRenderDescriptor === 'function' &&
+              passCompatAsync.isSwapchainRenderDescriptor(descriptor, proc)
+          );
+      if (isSwapchainTarget) {
+        compileOpts.swapchainTarget = true;
+      }
     }
 
     let promise;
@@ -4330,15 +4227,13 @@
       cs && cs._parsedWgslBindings && cs._parsedWgslBindings.byGroup instanceof Map
         ? cs._parsedWgslBindings
         : null;
-    const csByGroup = csPreParsed
-      ? csPreParsed.byGroup
-      : csSource
-        ? parseWgslBindingsByGroup(csSource)
-        : new Map();
+    const csByGroup =
+      (csPreParsed ? csPreParsed.byGroup : getCachedShaderBindingsByGroup(cs, csSource)) || new Map();
     const wgslBindings = fillRemapMinBindingSizes(
       csByGroup.get(0) || [],
       [csRefl],
-      [csSource]
+      [csSource],
+      [cs]
     );
     let autoLayoutRemap = false;
     const layoutMeta = layoutId !== 0 ? handler.pipelineLayoutMeta.get(layoutId) : null;
@@ -4685,14 +4580,12 @@
       cs && cs._parsedWgslBindings && cs._parsedWgslBindings.byGroup instanceof Map
         ? cs._parsedWgslBindings
         : null;
+    const csByGroupV1 = csPreParsed ? csPreParsed.byGroup : getCachedShaderBindingsByGroup(cs, csSource);
     const wgslBindings = fillRemapMinBindingSizes(
-      csPreParsed
-        ? csPreParsed.byGroup.get(0) || []
-        : csSource
-          ? parseWgslGroup0Bindings(csSource)
-          : [],
+      (csByGroupV1 && csByGroupV1.get(0)) || [],
       [csRefl],
-      [csSource]
+      [csSource],
+      [cs]
     );
     const descriptor = built.descriptor;
     const fallbackDescriptor = wgslBindings.length > 0 ? { ...descriptor, layout: 'auto' } : null;

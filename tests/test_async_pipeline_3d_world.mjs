@@ -956,6 +956,7 @@ test('Classic Web Worker VM + Node CJS dual compatibility and zero unhandled rej
     'PlayGta6AsyncPipelineWatchdog',
     'PlayGta6CompileConcurrencyGate',
     'PlayGta6PipelineKeyCodec',
+    'PlayGta6SwapchainCompilePriority',
     'globalThis',
     'importScripts',
     'self',

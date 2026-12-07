@@ -445,7 +445,7 @@ test('#2419/#663 getOrCreatePassCompatibleRenderPipeline: fast-path O(1) match a
     'rg11b10ufloat',
     'rgba8unorm',
   ];
-  const variant = getOrCreatePassCompatibleRenderPipeline(handler, 100, gbufferPassFormats, 'depth32float', 1);
+  const variant = getOrCreatePassCompatibleRenderPipeline(handler, 100, gbufferPassFormats, 'depth32float', 1, false, false, { preferSync: true });
   assert.ok(variant, 'mismatch must compile a compatible variant');
   assert.notEqual(variant, basePipeline, 'must never return incompatible base pipeline');
   assert.equal(gpu.calls.createRenderPipeline.length, 1);
@@ -462,7 +462,7 @@ test('#2419/#663 getOrCreatePassCompatibleRenderPipeline: fast-path O(1) match a
   assert.equal(patchedDesc.multisample.count, 1);
 
   // Repeat call hits bounded LRU cache with zero recompiles.
-  const variantHit = getOrCreatePassCompatibleRenderPipeline(handler, 100, gbufferPassFormats, 'depth32float', 1);
+  const variantHit = getOrCreatePassCompatibleRenderPipeline(handler, 100, gbufferPassFormats, 'depth32float', 1, false, false, { preferSync: true });
   assert.equal(variantHit, variant);
   assert.equal(gpu.calls.createRenderPipeline.length, 1);
 
@@ -690,7 +690,7 @@ test('#2419/#663 getOrCreatePassCompatibleRenderPipeline: enforces 256-entry LRU
   // transparently re-materializes from pack and re-evicts cold modules cleanly!
   processor._evictColdShaderModules(0);
   assert.equal(processor.getShaderModuleLruStats().liveCount, 0);
-  const rematVariant = getOrCreatePassCompatibleRenderPipeline(handler, 77, ['rgba8unorm'], null, 1);
+  const rematVariant = getOrCreatePassCompatibleRenderPipeline(handler, 77, ['rgba8unorm'], null, 1, false, false, { preferSync: true });
   assert.ok(rematVariant, 'variant must re-materialize evicted pack shaders transparently');
   assert.ok(processor.getShaderModuleLruStats().liveCount <= 2);
 
@@ -716,7 +716,10 @@ test('#2419/#663 getOrCreatePassCompatibleRenderPipeline: enforces 256-entry LRU
           77,
           [formatsPool[a], formatsPool[b]],
           depthFmt,
-          1
+          1,
+          false,
+          false,
+          { preferSync: true }
         );
         assert.ok(v);
         created += 1;
@@ -736,14 +739,14 @@ test('#2419/#663 getOrCreatePassCompatibleRenderPipeline: enforces 256-entry LRU
   assert.equal(processor._passCompatibleRenderPipelines.entries.size, 0);
 
   // Re-populate one variant, then simulate device replacement (onDeviceLost) -> auto-clears stale variants!
-  const vBeforeLoss = getOrCreatePassCompatibleRenderPipeline(handler, 77, ['rgba8unorm'], null, 1);
+  const vBeforeLoss = getOrCreatePassCompatibleRenderPipeline(handler, 77, ['rgba8unorm'], null, 1, false, false, { preferSync: true });
   assert.ok(vBeforeLoss);
   assert.equal(processor._passCompatibleRenderPipelines.entries.size, 1);
 
   const gpu2 = createMockWebGpu();
   handler.device = gpu2.device;
   processor.device = gpu2.device;
-  const vAfterLoss = getOrCreatePassCompatibleRenderPipeline(handler, 77, ['rgba8unorm'], null, 1);
+  const vAfterLoss = getOrCreatePassCompatibleRenderPipeline(handler, 77, ['rgba8unorm'], null, 1, false, false, { preferSync: true });
   assert.ok(vAfterLoss);
   assert.notEqual(vAfterLoss, vBeforeLoss, 'device swap must clear stale variants and recompile on new device');
 

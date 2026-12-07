@@ -3149,7 +3149,7 @@
       return null;
     }
 
-    _promoteKeyOnDraw(key, kind = null, rawHint = undefined) {
+    _promoteKeyOnDraw(key, kind = null, rawHint = undefined, opts = null) {
       let promoted = false;
       if (key !== null && key !== undefined) {
         if (kind === null || kind === 'render') {
@@ -3194,12 +3194,12 @@
         const hasPromote = !hasPromoteOnDraw && typeof asyncCache.promote === 'function';
         if (hasPromoteOnDraw || hasPromote) {
           if (rawHint !== undefined && rawHint !== null) {
-            if (hasPromoteOnDraw ? asyncCache.promoteOnDraw(rawHint, kind) : asyncCache.promote(rawHint, 'critical', kind)) {
+            if (hasPromoteOnDraw ? (opts ? asyncCache.promoteOnDraw(rawHint, kind, opts) : asyncCache.promoteOnDraw(rawHint, kind)) : asyncCache.promote(rawHint, 'critical', kind)) {
               promoted = true;
             }
           }
           if (key !== null && key !== undefined && key !== rawHint) {
-            if (hasPromoteOnDraw ? asyncCache.promoteOnDraw(key, kind) : asyncCache.promote(key, 'critical', kind)) {
+            if (hasPromoteOnDraw ? (opts ? asyncCache.promoteOnDraw(key, kind, opts) : asyncCache.promoteOnDraw(key, kind)) : asyncCache.promote(key, 'critical', kind)) {
               promoted = true;
             }
           }
@@ -3221,15 +3221,20 @@
      * @param {'render' | 'compute' | null} [kind]
      * @returns {boolean}
      */
-    promoteOnDraw(keyOrDescriptor, keyHint, kind = null) {
+    promoteOnDraw(keyOrDescriptor, keyHint, kind = null, opts = null) {
       let resolvedKind = kind;
       let resolvedHint = keyHint;
-      if ((keyHint === 'render' || keyHint === 'compute') && kind === null) {
+      let resolvedOpts = opts;
+      if (resolvedKind && typeof resolvedKind === 'object') {
+        resolvedOpts = resolvedKind;
+        resolvedKind = null;
+      }
+      if ((keyHint === 'render' || keyHint === 'compute') && resolvedKind === null) {
         resolvedKind = keyHint;
         resolvedHint = undefined;
       }
       const key = this._resolveOptionalKey(keyOrDescriptor, resolvedHint);
-      let promoted = this._promoteKeyOnDraw(key, resolvedKind, resolvedHint !== undefined ? resolvedHint : keyOrDescriptor);
+      let promoted = this._promoteKeyOnDraw(key, resolvedKind, resolvedHint !== undefined ? resolvedHint : keyOrDescriptor, resolvedOpts);
       if (!promoted && keyOrDescriptor && typeof keyOrDescriptor === 'object' && !Array.isArray(keyOrDescriptor)) {
         try {
           if (
@@ -3239,7 +3244,7 @@
           ) {
             const norm = this.normalizeRenderDescriptor(keyOrDescriptor);
             const normKey = hashDescriptorKey(norm.descriptor);
-            if (normKey !== key && this._promoteKeyOnDraw(normKey, 'render', undefined)) {
+            if (normKey !== key && this._promoteKeyOnDraw(normKey, 'render', undefined, resolvedOpts)) {
               promoted = true;
             }
           }
@@ -3249,7 +3254,7 @@
           ) {
             const norm = normalizeComputePipelineDescriptor(keyOrDescriptor);
             const normKey = hashDescriptorKey(norm.descriptor);
-            if (normKey !== key && this._promoteKeyOnDraw(normKey, 'compute', undefined)) {
+            if (normKey !== key && this._promoteKeyOnDraw(normKey, 'compute', undefined, resolvedOpts)) {
               promoted = true;
             }
           }
@@ -3263,8 +3268,8 @@
     /**
      * W379: Alias for `promoteOnDraw` when notifying the cache of an actively drawn pipeline.
      */
-    markDrawn(keyOrDescriptor, keyHint, kind = null) {
-      return this.promoteOnDraw(keyOrDescriptor, keyHint, kind);
+    markDrawn(keyOrDescriptor, keyHint, kind = null, opts = null) {
+      return this.promoteOnDraw(keyOrDescriptor, keyHint, kind, opts);
     }
 
     /**
@@ -4249,7 +4254,7 @@
             priority === PIPELINE_PRIORITY_TIERS.CRITICAL ||
             Boolean(options && (options.drawn === true || options.demand === true))
           ) {
-            this._promoteKeyOnDraw(hintKey, 'render', keyHint);
+            this._promoteKeyOnDraw(hintKey, 'render', keyHint, options);
           }
           this._recordInFlightPriority('render', hintKey, priority);
           this._stats.inFlightDedupes += 1;
@@ -4302,7 +4307,7 @@
         priority === PIPELINE_PRIORITY_TIERS.CRITICAL ||
         Boolean(opts && (opts.drawn === true || opts.demand === true));
       if (isDrawnPriority) {
-        this._promoteKeyOnDraw(key, 'render', keyHint);
+        this._promoteKeyOnDraw(key, 'render', keyHint, opts);
       }
 
       const existing = this._inFlightRender.get(key);
@@ -4775,7 +4780,7 @@
             priority === PIPELINE_PRIORITY_TIERS.CRITICAL ||
             Boolean(options && (options.drawn === true || options.demand === true))
           ) {
-            this._promoteKeyOnDraw(hintKey, 'compute', keyHint);
+            this._promoteKeyOnDraw(hintKey, 'compute', keyHint, options);
           }
           this._recordInFlightPriority('compute', hintKey, priority);
           this._stats.inFlightDedupes += 1;
@@ -4823,7 +4828,7 @@
         priority === PIPELINE_PRIORITY_TIERS.CRITICAL ||
         Boolean(options && (options.drawn === true || options.demand === true));
       if (isDrawnPriority) {
-        this._promoteKeyOnDraw(key, 'compute', keyHint);
+        this._promoteKeyOnDraw(key, 'compute', keyHint, options);
       }
 
       const existing = this._inFlightCompute.get(key);

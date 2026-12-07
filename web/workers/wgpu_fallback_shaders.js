@@ -2333,18 +2333,24 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
       }
 
       const passSpec = resolveActivePassTargetSpecInto(processor, pipeMeta, _passTargetSpecScratch);
-      const cacheKey = `${pipeMeta.id}|${canonicalProfile}|${passSpec.passSig}`;
+      const vsOrig = processor.ensureShaderModule(pipeMeta.vsShaderId);
+      const fsOrig = pipeMeta.fsShaderId ? processor.ensureShaderModule(pipeMeta.fsShaderId) : null;
+      if (!vsOrig) {
+        return null;
+      }
+
+      const topology = pipeMeta.topology || 'triangle-list';
+      const allBuiltinStages =
+        vsOrig.source === 'builtin' && (!fsOrig || fsOrig.source === 'builtin');
+      const specFastKey = allBuiltinStages
+        ? `spec:${canonicalProfile}:${topology}:${fsOrig && !passSpec.isDepthOnly ? passSpec.passSig : `none|d:${passSpec.depthFormat || ''}|s:${passSpec.sampleCount}`}`
+        : `spec:${pipeMeta.id}:${canonicalProfile}:${topology}:${fsOrig && !passSpec.isDepthOnly ? passSpec.passSig : `none|d:${passSpec.depthFormat || ''}|s:${passSpec.sampleCount}`}`;
+      const cacheKey = specFastKey;
       if (processor._specializedFallbackPipelines.has(cacheKey)) {
         const hit = processor._specializedFallbackPipelines.get(cacheKey);
         processor._specializedFallbackPipelines.delete(cacheKey);
         processor._specializedFallbackPipelines.set(cacheKey, hit);
         return hit;
-      }
-
-      const vsOrig = processor.ensureShaderModule(pipeMeta.vsShaderId);
-      const fsOrig = pipeMeta.fsShaderId ? processor.ensureShaderModule(pipeMeta.fsShaderId) : null;
-      if (!vsOrig) {
-        return null;
       }
 
       const getOrCreateFallbackStageModule = (stageKey, code, extraKey = '') => {
@@ -2460,7 +2466,6 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         vertexBuffers = FALLBACK_VERTEX_BUFFERS_EMPTY;
       }
 
-      const topology = pipeMeta.topology || 'triangle-list';
       const descriptor = {
         layout: 'auto',
         vertex: {
@@ -2502,11 +2507,6 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         descriptor.multisample = { count: passSpec.sampleCount };
       }
 
-      const allBuiltinStages =
-        vsOrig.source === 'builtin' && (!fsOrig || fsOrig.source === 'builtin');
-      const specFastKey = allBuiltinStages
-        ? `spec:${canonicalProfile}:${topology}:${fsOrig && !passSpec.isDepthOnly ? passSpec.passSig : `none|d:${passSpec.depthFormat || ''}|s:${passSpec.sampleCount}`}`
-        : `spec:${pipeMeta.id}:${canonicalProfile}:${topology}:${fsOrig && !passSpec.isDepthOnly ? passSpec.passSig : `none|d:${passSpec.depthFormat || ''}|s:${passSpec.sampleCount}`}`;
       let pipeline;
       const pipeStallStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
       if (

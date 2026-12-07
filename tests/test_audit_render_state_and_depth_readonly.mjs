@@ -1156,11 +1156,11 @@ test('Fix 3b: getOrCreatePassCompatibleRenderPipeline creates & caches depthRead
   assert.equal(rwBgra.desc.depthStencil.stencilWriteMask, 0xff);
   assert.equal(rwBgra.desc.depthStencil.stencilFront.passOp, 'replace');
 
-  // Verify cache keys contain |dro:...|sro:...
+  // Verify cache keys contain |dro:...|sro:... (structural base pipeline key, not guest pipelineId)
   const cacheKeys = Array.from(proc._passCompatibleRenderPipelines.entries.keys());
-  assert.ok(cacheKeys.includes('200|rgba8unorm|d:depth24plus-stencil8|s:1|dro:1|sro:0'));
-  assert.ok(cacheKeys.includes('200|rgba8unorm|d:depth24plus-stencil8|s:1|dro:0|sro:1'));
-  assert.ok(cacheKeys.includes('200|rgba8unorm|d:depth24plus-stencil8|s:1|dro:1|sro:1'));
+  assert.ok(cacheKeys.some((k) => k.endsWith('|rgba8unorm|d:depth24plus-stencil8|s:1|dro:1|sro:0')));
+  assert.ok(cacheKeys.some((k) => k.endsWith('|rgba8unorm|d:depth24plus-stencil8|s:1|dro:0|sro:1')));
+  assert.ok(cacheKeys.some((k) => k.endsWith('|rgba8unorm|d:depth24plus-stencil8|s:1|dro:1|sro:1')));
 
   // 6) Overwrite _pipelineMeta with minimal object (simulating downstream overwrite) -> sidecar WeakMap still enforces depthReadOnly/stencilReadOnly!
   proc._pipelineMeta.set(200, { id: 200 });

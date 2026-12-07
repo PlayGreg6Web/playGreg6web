@@ -36,6 +36,7 @@
   const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
   const GPU_TEXTURE_USAGE_COPY_DST = 0x02;
   const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
+  const GPU_TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 
   const ACTION_CAPTURE = 'capture';
   const ACTION_RESTORE = 'restore';
@@ -81,7 +82,7 @@
     for (let i = 0; i < colors.length; i += 1) {
       const att = colors[i];
       if (!att) continue;
-      if (att.textureId === SWAPCHAIN_TEXTURE_ID) return true;
+      if (att.isSwapchain === true || att.textureId === SWAPCHAIN_TEXTURE_ID) return true;
       if (swapView !== null && att.view === swapView) return true;
     }
     return false;
@@ -130,6 +131,15 @@
     noteSkippedDraw(ps) {
       if (this.mode === MODE_ALWAYS) return;
       if (this.mode === MODE_LAST_GOOD_ANY || activePassWritesSwapchain(ps)) {
+        this._tainted = true;
+        this.stats.taintedDraws += 1;
+      }
+    }
+
+    /** Zero-alloc variant for flush-time pass filtering when `writesSwapchain` is already known. */
+    noteSkippedDrawInPass(writesSwapchain) {
+      if (this.mode === MODE_ALWAYS) return;
+      if (this.mode === MODE_LAST_GOOD_ANY || (this.mode === MODE_LAST_GOOD && Boolean(writesSwapchain))) {
         this._tainted = true;
         this.stats.taintedDraws += 1;
       }
@@ -213,7 +223,9 @@
     _restore(device, encoder, canvasTexture) {
       const key = `${canvasTexture.format}:${canvasTexture.width}x${canvasTexture.height}`;
       if (this._lastGood === null || this._lastGoodKey !== key) {
+        this._destroyLastGood();
         this._state.hasLastGood = false; // resized or reformatted: the copy no longer fits
+        this._state.holdStartMs = -1;
         return false;
       }
       const pipeline = this._ensurePipeline(device, canvasTexture.format);
@@ -288,6 +300,8 @@
       this._device = device || null;
       this._state.hasLastGood = false;
       this._state.holdStartMs = -1;
+      this._disabledReason = null;
+      this._copySrcMissKey = '';
     }
 
     snapshot() {
@@ -299,18 +313,83 @@
     }
   }
 
+  let _cachedPresentSurfaceConfigureCtx = null;
+
+  function resolveConfigureCanvasContextWithCopySrc() {
+    if (
+      root &&
+      typeof root === 'object' &&
+      root.PlayGta6WgpuPresentSurface &&
+      typeof root.PlayGta6WgpuPresentSurface.configureCanvasContextWithCopySrc === 'function'
+    ) {
+      return root.PlayGta6WgpuPresentSurface.configureCanvasContextWithCopySrc;
+    }
+    if (_cachedPresentSurfaceConfigureCtx !== null) {
+      return _cachedPresentSurfaceConfigureCtx || null;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./wgpu_present_surface.js');
+        if (mod && typeof mod.configureCanvasContextWithCopySrc === 'function') {
+          _cachedPresentSurfaceConfigureCtx = mod.configureCanvasContextWithCopySrc;
+          return _cachedPresentSurfaceConfigureCtx;
+        }
+      } catch (_) {
+        // Standalone load without wgpu_present_surface.js.
+      }
+    }
+    _cachedPresentSurfaceConfigureCtx = false;
+    return null;
+  }
+
   /**
-   * Makes COPY_SRC part of the processor's swapchain usage. WgpuSwapchain otherwise keeps it only until
-   * the first visible frame (`preserveCopySrcUntilVisible`), so the next resize reconfigure drops it;
-   * an explicit usage survives resize, format and device-recovery reconfigures. Returns true when the
-   * swapchain now has COPY_SRC.
+   * Makes COPY_SRC part of the processor's swapchain usage (or raw GPUCanvasContext when no
+   * WgpuSwapchain is attached). Arms `setRequireCopySrc(true)` when supported so resize/format/
+   * recovery reconfigures keep COPY_SRC permanently. Returns true when COPY_SRC is active.
    */
   function ensureSwapchainCopySrc(processor) {
-    const sc = processor && processor._swapchain;
-    if (!sc || typeof sc.configure !== 'function' || typeof sc.usage !== 'number') return false;
-    if ((sc.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0 && sc._explicitUsage != null && (sc._explicitUsage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0) return true;
-    sc.configure({ usage: sc.usage | GPU_TEXTURE_USAGE_COPY_SRC });
-    return (sc.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0;
+    if (!processor || processor._destroyed || processor._deviceLost) return false;
+    const sc = processor._swapchain;
+    if (sc) {
+      if (sc.isDestroyed || sc.isDeviceLost) return false;
+      if (typeof sc.setRequireCopySrc === 'function') {
+        sc.setRequireCopySrc(true);
+      }
+      if (typeof sc.ensureCopySrcUsage === 'function') {
+        return Boolean(sc.ensureCopySrcUsage());
+      }
+      if (typeof sc.configure !== 'function' || typeof sc.usage !== 'number') return false;
+      if ((sc.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0 && sc._explicitUsage != null && (sc._explicitUsage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0) return true;
+      sc.configure({ usage: sc.usage | GPU_TEXTURE_USAGE_COPY_SRC });
+      return (sc.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0;
+    }
+    const ctx = processor.ctx;
+    if (!ctx || typeof ctx.configure !== 'function' || !processor.device) return false;
+    const format =
+      typeof processor.format === 'string' && processor.format.length > 0
+        ? processor.format
+        : processor._presentSurface && typeof processor._presentSurface.format === 'string' && processor._presentSurface.format.length > 0
+          ? processor._presentSurface.format
+          : 'bgra8unorm';
+    const alphaMode =
+      typeof processor._alphaMode === 'string' && processor._alphaMode.length > 0
+        ? processor._alphaMode
+        : processor._presentSurface && typeof processor._presentSurface._alphaMode === 'string' && processor._presentSurface._alphaMode.length > 0
+          ? processor._presentSurface._alphaMode
+          : 'opaque';
+    const cfg = { device: processor.device, format, alphaMode };
+    const configureCtx = resolveConfigureCanvasContextWithCopySrc();
+    if (configureCtx && typeof GPUTextureUsage !== 'undefined') {
+      const res = configureCtx(ctx, cfg);
+      return Boolean(res && res.copySrcEnabled);
+    }
+    try {
+      ctx.configure({ ...cfg, usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT | GPU_TEXTURE_USAGE_COPY_SRC });
+      return true;
+    } catch (_) {
+      ctx.configure({ ...cfg, usage: GPU_TEXTURE_USAGE_RENDER_ATTACHMENT });
+      return false;
+    }
   }
 
   /**
@@ -325,6 +404,9 @@
     const ensureCopySrc = () => ensureSwapchainCopySrc(processor);
     const policy = new PresentPolicy({ mode: cfg.mode, maxHoldMs: cfg.maxHoldMs, log, ensureCopySrc });
     processor._presentPolicy = policy;
+    if (!processor._destroyed && processor._swapchain && typeof processor._swapchain.setRequireCopySrc === 'function') {
+      processor._swapchain.setRequireCopySrc(true);
+    }
     try { ensureCopySrc(); } catch (_) { /* raw-context canvases already request COPY_SRC on configure */ }
     if (log) log('info', `[present_policy] mode=${policy.mode} maxHoldMs=${policy.maxHoldMs}`);
     return policy;

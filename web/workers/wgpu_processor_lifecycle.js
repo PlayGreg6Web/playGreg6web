@@ -850,6 +850,10 @@
     if (proc.binkPresenter && typeof proc.binkPresenter.destroy === 'function') {
       proc.binkPresenter.destroy();
     }
+    if (proc._presentPolicy && typeof proc._presentPolicy.destroy === 'function') {
+      proc._presentPolicy.destroy();
+      proc._presentPolicy = null;
+    }
 
     proc._lastSplashPresentMs = null;
     proc._pendingTimerReadbacks.clear();

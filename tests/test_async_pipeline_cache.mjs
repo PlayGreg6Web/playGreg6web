@@ -2038,12 +2038,12 @@ test('#2419/#663: symmetric 2-way fairness interleaves DEMAND renders after 2 DE
   cache.promoteOnDraw('c_mega', 'compute');
   const cPromises = [];
   for (let i = 0; i < 6; i += 1) {
-    cPromises.push(cache.compileComputePipeline(`c${i}`, makeDesc(`c${i}`, 16 * 1024)));
+    cPromises.push(cache.compileComputePipeline(`c${i}`, makeDesc(`c${i}`, 48 * 1024)));
     cache.promoteOnDraw(`c${i}`, 'compute');
   }
   const rPromises = [];
   for (let i = 0; i < 4; i += 1) {
-    rPromises.push(cache.compileRenderPipeline(`r${i}`, makeRenderDesc(`r${i}`, 16 * 1024)));
+    rPromises.push(cache.compileRenderPipeline(`r${i}`, makeRenderDesc(`r${i}`, 48 * 1024)));
     cache.promoteOnDraw(`r${i}`, 'render');
   }
   const pNorm = cache.compileRenderPipeline('r_normal', makeRenderDesc('r_normal', 4096));

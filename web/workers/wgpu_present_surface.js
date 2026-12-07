@@ -329,15 +329,28 @@
       return { configured: false, copySrcEnabled: false };
     }
     const usageSpec = resolveSwapchainCopySrcUsage();
-    if (!usageSpec || (baseConfig && baseConfig.usage !== undefined)) {
+    if (!usageSpec) {
       ctx.configure(baseConfig);
-      const hasCopySrc = Boolean(
-        usageSpec &&
-          baseConfig &&
-          typeof baseConfig.usage === 'number' &&
-          (baseConfig.usage & usageSpec.withCopySrc) === usageSpec.withCopySrc
-      );
-      return { configured: true, copySrcEnabled: hasCopySrc };
+      return { configured: true, copySrcEnabled: false };
+    }
+    const copySrcBit = usageSpec.withCopySrc ^ usageSpec.renderOnly;
+    if (baseConfig && typeof baseConfig.usage === 'number') {
+      const baseUsage = baseConfig.usage;
+      if ((baseUsage & copySrcBit) !== 0) {
+        ctx.configure(baseConfig);
+        return { configured: true, copySrcEnabled: true };
+      }
+      try {
+        ctx.configure({ ...baseConfig, usage: baseUsage | copySrcBit });
+        return { configured: true, copySrcEnabled: true };
+      } catch (_) {
+        ctx.configure(baseConfig);
+        return { configured: true, copySrcEnabled: false };
+      }
+    }
+    if (baseConfig && baseConfig.usage !== undefined) {
+      ctx.configure(baseConfig);
+      return { configured: true, copySrcEnabled: false };
     }
     try {
       ctx.configure({ ...baseConfig, usage: usageSpec.withCopySrc });
@@ -374,16 +387,32 @@
   }
 
   function configureSwapchainWithCopySrc(targetSwapchain, config) {
+    if (!targetSwapchain || typeof targetSwapchain.configure !== 'function') {
+      return { copySrcEnabled: false };
+    }
     const usageSpec = resolveSwapchainCopySrcUsage();
-    if (!usageSpec || (config && config.usage !== undefined)) {
+    if (!usageSpec) {
       targetSwapchain.configure(config);
-      const hasCopySrc = Boolean(
-        usageSpec &&
-          config &&
-          typeof config.usage === 'number' &&
-          (config.usage & usageSpec.withCopySrc) === usageSpec.withCopySrc
-      );
-      return { copySrcEnabled: hasCopySrc };
+      return { copySrcEnabled: false };
+    }
+    const copySrcBit = usageSpec.withCopySrc ^ usageSpec.renderOnly;
+    if (config && typeof config.usage === 'number') {
+      const baseUsage = config.usage;
+      if ((baseUsage & copySrcBit) !== 0) {
+        targetSwapchain.configure(config);
+        return { copySrcEnabled: true };
+      }
+      try {
+        targetSwapchain.configure({ ...config, usage: baseUsage | copySrcBit });
+        return { copySrcEnabled: true };
+      } catch (_) {
+        targetSwapchain.configure(config);
+        return { copySrcEnabled: false };
+      }
+    }
+    if (config && config.usage !== undefined) {
+      targetSwapchain.configure(config);
+      return { copySrcEnabled: false };
     }
     try {
       targetSwapchain.configure({ ...config, usage: usageSpec.withCopySrc });
@@ -1029,8 +1058,12 @@
 
       // Lossless native resolution: set exact pixel dimensions on OffscreenCanvas without downscaling.
       if (this.canvas && typeof this.canvas === 'object') {
-        if (this._viewportWidth > 0) this.canvas.width = this._viewportWidth;
-        if (this._viewportHeight > 0) this.canvas.height = this._viewportHeight;
+        if (this._viewportWidth > 0 && this.canvas.width !== this._viewportWidth) {
+          this.canvas.width = this._viewportWidth;
+        }
+        if (this._viewportHeight > 0 && this.canvas.height !== this._viewportHeight) {
+          this.canvas.height = this._viewportHeight;
+        }
       }
 
       const activeSwapchain =
@@ -1235,9 +1268,24 @@
           activeSwapchain.isDeviceLost !== true &&
           typeof activeSwapchain.getRenderTargetView === 'function'
       );
+      if (
+        activeSwapchain &&
+        activeSwapchain._pendingCopySrcReconfigure &&
+        activeSwapchain._cachedCurrentTexture === null &&
+        typeof activeSwapchain._flushPendingCopySrcReconfigure === 'function'
+      ) {
+        activeSwapchain._flushPendingCopySrcReconfigure();
+      }
       let canvasTexture = null;
       if (ctx && typeof ctx.getCurrentTexture === 'function') {
         canvasTexture = ctx.getCurrentTexture();
+        if (
+          activeSwapchain &&
+          canvasTexture &&
+          typeof activeSwapchain._noteCurrentTextureAcquired === 'function'
+        ) {
+          activeSwapchain._noteCurrentTextureAcquired(canvasTexture);
+        }
       }
       let canvasView;
       if (!canvasTexture || canvasTexture.destroyed === true) {

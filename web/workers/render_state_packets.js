@@ -2825,6 +2825,8 @@ class RenderStatePackets {
     let activeComputePending = false;
     let overLimitRenderGroup0 = false;
     let overLimitComputeGroup0 = false;
+    let activePassIsSwapchain = true;
+    const presentPolicy = this.processor && this.processor._presentPolicy && typeof this.processor._presentPolicy.noteSkippedDrawInPass === 'function' ? this.processor._presentPolicy : null;
     const visualProbeEnabled = Boolean(
       this.processor && this.processor._visualProbe && this.processor._visualProbe.enabled
     );
@@ -2898,6 +2900,7 @@ class RenderStatePackets {
           hasPrePassIndexBuffer &&
           cmd._targetIsSwapchain !== true;
         inExplicitRenderPass = isBeginRenderPass;
+        activePassIsSwapchain = isBeginRenderPass ? cmd._targetIsSwapchain === true : true;
         hasPrePassIndexBuffer = false;
         activePassMode = isBeginRenderPass ? 'render' : null;
         activeComputePipelineId = null;
@@ -3067,7 +3070,7 @@ class RenderStatePackets {
           boundRenderGroupBglIds.fill(-1);
           hasIndexBufferInPass = false;
           hasPrePassIndexBuffer = false;
-          inExplicitRenderPass = false;
+          inExplicitRenderPass = false; activePassIsSwapchain = true;
         }
         activePassMode = 'compute';
         activeRenderPipelineId = null;
@@ -3427,6 +3430,7 @@ class RenderStatePackets {
         activeComputePending = false;
         if (activeRenderPending) {
           this.telemetry.pendingAsyncPipelineSkips += 1;
+          if (presentPolicy) presentPolicy.noteSkippedDrawInPass(activePassIsSwapchain);
           if (visualProbeEnabled) {
             const skipMarker = { type: 'visualProbePendingSkip', pipelineId: activeRenderPipelineId };
             if (scratchOut !== null) scratchOut.push(skipMarker);
@@ -3443,6 +3447,7 @@ class RenderStatePackets {
           (this._everSawSetIndexBuffer || deviceHasStrictValidation)
         ) {
           this.telemetry.skippedUnboundPassOps += 1;
+          if (presentPolicy) presentPolicy.noteSkippedDrawInPass(activePassIsSwapchain);
           this._recordTelemetryWarningOnce(
             `skip-draw:drawIndexed:no-index-buffer:${activeRenderPipelineId || 0}`,
             `skipped drawIndexed on pipeline ${activeRenderPipelineId || 0}: no valid index buffer bound in pass`
@@ -3464,6 +3469,7 @@ class RenderStatePackets {
           );
           if (!indirectCheck.valid) {
             this.telemetry.skippedInvalidIndirectOps += 1;
+            if (presentPolicy) presentPolicy.noteSkippedDrawInPass(activePassIsSwapchain);
             this._recordTelemetryWarningOnce(
               `skip-indirect:${cmd.type}:${indirectCheck.reason}:${cmd.bufferId}`,
               `skipped ${cmd.type} on buffer ${cmd.bufferId} offset ${cmd.offset}: ${indirectCheck.reason}`
@@ -3472,6 +3478,7 @@ class RenderStatePackets {
           }
           if (cmd.type === 'drawIndexedIndirect' && !hasIndexBufferInPass) {
             this.telemetry.skippedInvalidIndirectOps += 1;
+            if (presentPolicy) presentPolicy.noteSkippedDrawInPass(activePassIsSwapchain);
             this._recordTelemetryWarningOnce(
               `skip-indirect:drawIndexedIndirect:no-index-buffer:${activeRenderPipelineId || 0}`,
               `skipped drawIndexedIndirect on pipeline ${activeRenderPipelineId || 0}: no valid index buffer bound in pass`
@@ -3482,6 +3489,7 @@ class RenderStatePackets {
         let injectedRenderCmd = null;
         if (activeRenderAutoLayout && overLimitRenderGroup0) {
           this.telemetry.skippedUnboundPassOps += 1;
+          if (presentPolicy) presentPolicy.noteSkippedDrawInPass(activePassIsSwapchain);
           continue;
         }
         if (activeRenderAutoLayout && !group0BoundForRender) {
@@ -3506,6 +3514,7 @@ class RenderStatePackets {
           } else if (res.status === 'over_limit') {
             overLimitRenderGroup0 = true;
             this.telemetry.skippedUnboundPassOps += 1;
+            if (presentPolicy) presentPolicy.noteSkippedDrawInPass(activePassIsSwapchain);
             continue;
           } else if (res.status === 'empty') {
             overLimitRenderGroup0 = false;
@@ -3528,6 +3537,7 @@ class RenderStatePackets {
           }
           if (badMask !== 0) {
             this.telemetry.skippedUnboundPassOps += 1;
+            if (presentPolicy) presentPolicy.noteSkippedDrawInPass(activePassIsSwapchain);
             this._recordTelemetryWarningOnce(
               `skip-draw-unbound:${activeRenderPipelineId || 0}:${badMask}`,
               `skipped render draw on pipeline ${activeRenderPipelineId || 0}: required bind group mask 0x${badMask.toString(16)} failed to create, is mismatched, or is unbound`
