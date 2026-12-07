@@ -28,6 +28,7 @@
 #include "os/bcpack.h"
 #include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
+#include "os/host_memory.h"
 #include "os/httpfs_mailbox.h"
 #include "os/httpfs_pgim_reader.h"
 #include "os/guest_heap.h"
@@ -1265,6 +1266,7 @@ void finish_relaunch(WasmBootResult& result) {
 }  // namespace
 
 WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program& program) {
+    os::calibrate_heap_growth_profiler();
     WasmBootResult result;
     result.linked_guest_available = true;
     result.stage = "PGIM_LOAD";
@@ -1492,6 +1494,7 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
 }
 
 WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
+    os::calibrate_heap_growth_profiler();
 #if defined(PG6_BOOT_LINKED_GUEST) && defined(PG6_BOOT_PROGRAM)
     return run_wasm_program_boot(cfg, pg6_program);
 #else
@@ -1978,7 +1981,15 @@ std::string linear_memory_diagnostics_json() {
         in.shadow_covered = ds.shadow_bytes;
     }
     in.heap_growth = playgta6::os::runtime_heap_growth_json();
-    return playgta6::os::linear_memory_json(in);
+    std::string json = playgta6::os::linear_memory_json(in);
+    const std::string host_owners = playgta6::os::host_memory_nonzero_owners_json();
+    if (host_owners.size() > 2 && json.size() > 1 && json.back() == '}') {
+        json.pop_back();
+        json.append(",\"host_owners\":");
+        json.append(host_owners);
+        json.push_back('}');
+    }
+    return json;
 }
 }  // namespace
 

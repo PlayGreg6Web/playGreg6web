@@ -1,6 +1,7 @@
 // Host backing of VirtualMemoryArena (see vmem.h): the only file in runtime/os/ that talks to the
 // OS memory manager. One section per platform; nothing here leaks into headers.
 #include "os/vmem_backing.h"
+#include "os/host_memory.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -32,10 +33,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #else
@@ -2758,13 +2761,12 @@ bool grow_heap_to(uint64_t end) {
     return true;
 }
 
-// #2419: who grows the runtime heap. Every sbrk that moves the break up is charged to the first
-// frames above the allocator (the JS stack trace of the growing thread; the heap only grows, so the
-// sites' bytes add up to the break). Growth is rare (dlmalloc asks for what it lacks), so the
-// stack walk costs nothing measurable.
+// #2419: who grows the runtime heap. Every sbrk that moves the break up is counted in
+// g_growth_seen_bytes; stack traces are sampled (>= 256 KiB or once per 256 KiB accumulated per
+// thread) and keyed on the first frames above the allocator (including stripped wasm-function[N]
+// wrappers discovered by one-time init calibration).
 constexpr size_t kGrowthSites = 256;
 constexpr size_t kGrowthFrameBytes = 480;
-constexpr int kGrowthKeyFrames = 3;  // sites are told apart by their first frames above the allocator
 constexpr size_t kGrowthReportSites = 40;
 struct GrowthSite {
     uint64_t hash = 0;
@@ -2775,109 +2777,146 @@ struct GrowthSite {
 GrowthSite g_growth_sites[kGrowthSites];
 size_t g_growth_site_count = 0;
 uint64_t g_growth_other_bytes = 0;  // sites that found the table full
-std::atomic<uint64_t> g_growth_seen_bytes{0};  // every grow, walked or not (a nested grow is not)
+std::atomic<uint64_t> g_growth_seen_bytes{0};  // every grow, sampled or not
 std::atomic_flag g_growth_lock = ATOMIC_FLAG_INIT;
+HeapGrowthAllocatorSkipSet g_growth_skip_set;
+std::atomic<bool> g_growth_skip_ready{false};
 thread_local bool t_in_growth_walk = false;
+thread_local bool t_stack_limit_set = false;
+thread_local HeapGrowthThreadSampler t_growth_sampler;
+thread_local char* t_cal_stack_out = nullptr;
+thread_local size_t t_cal_stack_cap = 0;
+thread_local bool t_cal_captured = false;
+volatile uint32_t g_cal_sink = 0;
 
-bool allocator_frame(std::string_view name) {
-    static constexpr std::string_view kSkip[] = {"sbrk", "callstack", "alloc", "memalign", "operator new",
-                                                 "operator_new", "Error", "__wrap", "growth"};
-    for (const std::string_view skip : kSkip) {
-        if (name.find(skip) != std::string_view::npos) {
-            return true;
-        }
+size_t capture_raw_growth_stack(char* buf, size_t cap) {
+    if (cap == 0) {
+        return 0;
     }
-    return false;
-}
-
-// The first frames above the allocator: "a < b < c" (function names only, printable ASCII).
-// *key_len: the length of the first kGrowthKeyFrames of them (what tells sites apart).
-size_t growth_frames(char* out, size_t cap, size_t* key_len) {
-    static thread_local char raw[8192];
-    EM_ASM({ Error.stackTraceLimit = 32; });  // the default 10 frames end inside the allocator
-    const int n = emscripten_get_callstack(EM_LOG_C_STACK | EM_LOG_NO_PATHS, raw, static_cast<int>(sizeof(raw)));
-    size_t used = 0;
-    int kept = 0;
-    const char* p = raw;
-    const char* end = raw + (n > 0 ? std::min<size_t>(static_cast<size_t>(n), sizeof(raw) - 1) : 0);
-    while (p < end && kept < 6) {
-        const char* eol = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
-        if (eol == nullptr) {
-            eol = end;
-        }
-        const char* at = p;
-        while (at < eol && *at == ' ') {
-            ++at;
-        }
-        if (eol - at > 3 && std::memcmp(at, "at ", 3) == 0) {
-            at += 3;
-        }
-        const char* name_end = at;
-        while (name_end < eol && !(name_end[0] == ' ' && name_end + 1 < eol && name_end[1] == '(')) {
-            ++name_end;
-        }
-        const std::string_view name(at, static_cast<size_t>(name_end - at));
-        if (!name.empty() && (kept != 0 || !allocator_frame(name))) {
-            if (kept == kGrowthKeyFrames) {
-                *key_len = used;
-            }
-            if (kept != 0 && used + 3 < cap) {
-                std::memcpy(out + used, " < ", 3);
-                used += 3;
-            }
-            for (size_t i = 0; i < name.size() && used + 1 < cap; ++i) {
-                const char c = name[i];
-                out[used++] = (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') ? c : '?';
-            }
-            ++kept;
-        }
-        p = eol + 1;
+    if (!t_stack_limit_set) {
+        t_stack_limit_set = true;
+        EM_ASM({ Error.stackTraceLimit = 32; });  // once per worker thread; default 10 ends inside the allocator
     }
-    out[used] = '\0';
-    if (kept <= kGrowthKeyFrames) {
-        *key_len = used;
-    }
-    return used;
+    const int n = emscripten_get_callstack(EM_LOG_C_STACK | EM_LOG_NO_PATHS, buf, static_cast<int>(cap));
+    const size_t len = n > 0 ? std::min<size_t>(static_cast<size_t>(n), cap - 1) : 0;
+    buf[len] = '\0';
+    return len;
 }
 
 void note_heap_growth(intptr_t increment) {
-    g_growth_seen_bytes.fetch_add(static_cast<uint64_t>(increment), std::memory_order_relaxed);
+    const uint64_t inc = static_cast<uint64_t>(increment);
+    g_growth_seen_bytes.fetch_add(inc, std::memory_order_relaxed);
     if (t_in_growth_walk) {
         return;
     }
-    t_in_growth_walk = true;
-    char frames[kGrowthFrameBytes];
-    size_t key_len = 0;
-    const size_t len = growth_frames(frames, sizeof(frames), &key_len);
-    uint64_t hash = 1469598103934665603ull;
-    for (size_t i = 0; i < key_len; ++i) {
-        hash = (hash ^ static_cast<uint8_t>(frames[i])) * 1099511628211ull;
+    if (t_cal_stack_out != nullptr) {
+        if (!t_cal_captured) {
+            t_in_growth_walk = true;
+            capture_raw_growth_stack(t_cal_stack_out, t_cal_stack_cap);
+            t_cal_captured = true;
+            t_in_growth_walk = false;
+        }
+        return;
     }
+    const HeapGrowthSampleDecision sample = t_growth_sampler.observe(inc);
+    if (!sample.should_capture) {
+        return;
+    }
+    t_in_growth_walk = true;
+    static thread_local char raw[8192];
+    const size_t raw_len = capture_raw_growth_stack(raw, sizeof(raw));
+    char frames[kGrowthFrameBytes];
+    const HeapGrowthAllocatorSkipSet* skip =
+        g_growth_skip_ready.load(std::memory_order_acquire) ? &g_growth_skip_set : nullptr;
+    const HeapGrowthCallerKey key = extract_heap_growth_caller_key(
+        std::string_view(raw, raw_len), skip, frames, sizeof(frames));
     while (g_growth_lock.test_and_set(std::memory_order_acquire)) {
     }
     GrowthSite* site = nullptr;
     for (size_t i = 0; i < g_growth_site_count; ++i) {
-        if (g_growth_sites[i].hash == hash) {
+        if (g_growth_sites[i].hash == key.hash) {
             site = &g_growth_sites[i];
             break;
         }
     }
     if (site == nullptr && g_growth_site_count < kGrowthSites) {
         site = &g_growth_sites[g_growth_site_count++];
-        site->hash = hash;
-        std::memcpy(site->frames, frames, len + 1);
+        site->hash = key.hash;
+        std::memcpy(site->frames, frames, key.frames_len + 1);
     }
     if (site != nullptr) {
-        site->bytes += static_cast<uint64_t>(increment);
-        ++site->calls;
+        site->bytes += sample.attributed_bytes;
+        site->calls += sample.attributed_calls;
     } else {
-        g_growth_other_bytes += static_cast<uint64_t>(increment);
+        g_growth_other_bytes += sample.attributed_bytes;
     }
     g_growth_lock.clear(std::memory_order_release);
     t_in_growth_walk = false;
 }
 
+template <uint32_t Tag, int Kind>
+__attribute__((noinline)) void* cal_probe_alloc(size_t sz, void* seed) {
+    g_cal_sink = Tag;
+    void* p = nullptr;
+    if constexpr (Kind == 0) p = std::malloc(sz);
+    else if constexpr (Kind == 1) p = std::calloc(1, sz);
+    else if constexpr (Kind == 2) p = std::realloc(seed, sz);
+    else if constexpr (Kind == 3) p = ::operator new(sz);
+    else if constexpr (Kind == 4) p = ::operator new(sz, std::nothrow);
+    else if constexpr (Kind == 5) p = ::operator new[](sz);
+    else if constexpr (Kind == 6) p = ::operator new(sz, std::align_val_t{64});
+    if (p != nullptr) static_cast<volatile uint8_t*>(p)[0] = static_cast<uint8_t>(Tag);
+    g_cal_sink = Tag ^ 0x5a5a5a5au;
+    return p;
+}
+
 }  // namespace
+
+void calibrate_heap_growth_profiler_impl() {
+    static std::atomic_flag once = ATOMIC_FLAG_INIT;
+    if (once.test_and_set(std::memory_order_acq_rel)) {
+        return;
+    }
+    struct Held { void* ptr; int kind; };
+    Held held[40] = {};
+    size_t nheld = 0;
+    static char stack_a[8192], stack_b[8192];
+    auto run_one = [&](void* (*fn)(size_t, void*), int kind, char* out, size_t cap) -> bool {
+        size_t sz = 72u << 10;
+        for (int attempt = 0; attempt < 4 && nheld < 40; ++attempt) {
+            void* seed = (kind == 2) ? std::malloc(64) : nullptr;
+            t_cal_stack_out = out;
+            t_cal_stack_cap = cap;
+            t_cal_captured = false;
+            void* p = fn(sz, seed);
+            t_cal_stack_out = nullptr;
+            if (p != nullptr) held[nheld++] = Held{p, kind};
+            else if (seed != nullptr) std::free(seed);
+            if (t_cal_captured) return true;
+            sz <<= 1;
+        }
+        return false;
+    };
+    auto probe_pair = [&](void* (*a)(size_t, void*), void* (*b)(size_t, void*), int kind) {
+        if (run_one(a, kind, stack_a, sizeof(stack_a)) && run_one(b, kind, stack_b, sizeof(stack_b))) {
+            record_allocator_skip_ids_from_pair(stack_a, stack_b, &g_growth_skip_set);
+        }
+    };
+    probe_pair(&cal_probe_alloc<1, 0>, &cal_probe_alloc<2, 0>, 0);
+    probe_pair(&cal_probe_alloc<3, 1>, &cal_probe_alloc<4, 1>, 1);
+    probe_pair(&cal_probe_alloc<5, 2>, &cal_probe_alloc<6, 2>, 2);
+    probe_pair(&cal_probe_alloc<7, 3>, &cal_probe_alloc<8, 3>, 3);
+    probe_pair(&cal_probe_alloc<9, 4>, &cal_probe_alloc<10, 4>, 4);
+    probe_pair(&cal_probe_alloc<11, 5>, &cal_probe_alloc<12, 5>, 5);
+    probe_pair(&cal_probe_alloc<13, 6>, &cal_probe_alloc<14, 6>, 6);
+    for (size_t i = 0; i < nheld; ++i) {
+        if (held[i].kind <= 2) std::free(held[i].ptr);
+        else if (held[i].kind == 5) ::operator delete[](held[i].ptr);
+        else if (held[i].kind == 6) ::operator delete(held[i].ptr, std::align_val_t{64});
+        else ::operator delete(held[i].ptr);
+    }
+    g_growth_skip_ready.store(true, std::memory_order_release);
+}
 
 }  // namespace playgta6::os::backing
 
@@ -3381,3 +3420,13 @@ void unview_shared_page(uint8_t* view, uint64_t size) {
 #endif
 
 }  // namespace playgta6::os::backing
+
+namespace playgta6::os {
+
+void calibrate_heap_growth_profiler() {
+#if defined(__EMSCRIPTEN__)
+    backing::calibrate_heap_growth_profiler_impl();
+#endif
+}
+
+}  // namespace playgta6::os
