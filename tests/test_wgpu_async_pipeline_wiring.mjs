@@ -366,8 +366,16 @@ test('async compile failing even after the retry is reported once and leaves the
     new Stream().shader(1, 0, VS_WGSL).shader(2, 1, FS_WGSL).renderPipeline2(12, 1, 2, 0).bytes()
   );
   gpu.asyncCompiles[0].reject('GPUValidationError: bad blend state');
+  // #2419: the first failure is retried once when the compile queue is idle; the pipeline stays pending.
+  for (let i = 0; i < 200 && gpu.asyncCompiles.length < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(gpu.asyncCompiles.length, 2, 'failed compile retried once');
+  assert.equal(handler.isAsyncPipelinePending(12, false), true);
+  assert.equal(handler.telemetry.asyncPipelineFailures, 0);
+  gpu.asyncCompiles[1].reject('GPUValidationError: bad blend state');
   await processor.asyncPipelineCache.whenIdle();
   await settle();
+  assert.equal(gpu.asyncCompiles.length, 2, 'no second retry');
+  assert.equal(processor.asyncPipelineCache.getStats().failRetriesScheduled, 1);
   assert.equal(processor.pipelines.has(12), false);
   assert.equal(handler.isAsyncPipelinePending(12, false), false);
   assert.equal(handler.telemetry.asyncPipelineFailures, 1);

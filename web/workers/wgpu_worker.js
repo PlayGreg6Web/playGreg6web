@@ -1335,6 +1335,7 @@ class WgpuCommandProcessor {
           device,
           maxConcurrentCompiles,
           prioritizeGraphics,
+          failRetry: options.pipelineFailRetry !== false, // #2419 retry a failed compile once on queue idle
           logger: this._logger ? this._createAsyncPipelineLogger() : null,
           onStall: (ev) => {
             if (!ev || this._gpuStallWarnMs <= 0 || ev.elapsedMs <= this._gpuStallWarnMs) {
