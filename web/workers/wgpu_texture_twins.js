@@ -225,28 +225,22 @@
     return kind === 'depth' || kind === 'float-depth';
   }
 
-  function deviceHasFloat32Filterable(device) {
-    if (!device || typeof device !== 'object') return false;
-    const features = device.features;
+  function deviceHasFeature(device, name) {
+    const features = device && device.features;
     if (!features) return false;
-    if (typeof features.has === 'function') {
-      return features.has('float32-filterable') === true;
-    }
-    if (Array.isArray(features)) {
-      return features.includes('float32-filterable');
-    }
-    return false;
+    if (typeof features.has === 'function') return features.has(name) === true;
+    return Array.isArray(features) ? features.includes(name) : false;
   }
 
   function getNorm16TwinFormat(device, comps) {
-    if (deviceHasFloat32Filterable(device)) {
+    if (deviceHasFeature(device, 'float32-filterable')) {
       return comps === 4 ? 'rgba32float' : comps === 2 ? 'rg32float' : 'r32float';
     }
     return comps === 4 ? 'rgba16float' : comps === 2 ? 'rg16float' : 'r16float';
   }
 
   function getDepthTwinFormat(device) {
-    return deviceHasFloat32Filterable(device) ? 'r32float' : 'r16float';
+    return deviceHasFeature(device, 'float32-filterable') ? 'r32float' : 'r16float';
   }
 
   function positiveIntOr(a, b, c, fallback) {
@@ -647,6 +641,8 @@
       }
 
       const fmt = entry.twinFormat;
+      const rawSwz = rawViewDesc && typeof rawViewDesc.swizzle === 'string' && rawViewDesc.swizzle !== '' && rawViewDesc.swizzle !== 'rgba' ? rawViewDesc.swizzle : '';
+      const swizzle = rawSwz && entry.kind !== 'float-depth' && deviceHasFeature(this._device, 'texture-component-swizzle') ? rawSwz : '';
       const views = entry.views;
       // Zero-alloc linear lookup across bounded cache (<= 64 entries).
       for (let i = 0; i < views.length; i += 1) {
@@ -658,6 +654,7 @@
           v.baseLayer === baseLayer &&
           v.layerCount === layerCount &&
           v.format === fmt &&
+          v.swizzle === swizzle &&
           v.view &&
           v.view.destroyed !== true
         ) {
@@ -683,6 +680,10 @@
             baseArrayLayer: baseLayer,
             arrayLayerCount: layerCount,
           };
+      if (swizzle) {
+        desc.swizzle = swizzle;
+        desc.usage = GPU_TEXTURE_USAGE_TEXTURE_BINDING;
+      }
 
       let view = null;
       try {
@@ -703,6 +704,7 @@
         baseLayer,
         layerCount,
         format: fmt,
+        swizzle,
         view,
       });
       return view;

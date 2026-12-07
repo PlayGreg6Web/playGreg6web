@@ -287,6 +287,7 @@
   // Bounded intern table so reusable monomorphic scratch view descriptors never alias when
   // retained on bindGroupDescriptors[id].resources[i].viewDesc.
   const _internedViewDescs = new Map();
+  const _internedSwizzledDescs = new Map();
 
   function cloneCleanViewDesc(viewDesc) {
     if (!viewDesc || typeof viewDesc !== 'object') return EMPTY_FROZEN_VIEW_DESC;
@@ -320,7 +321,7 @@
       out.arrayLayerCount = viewDesc.arrayLayerCount;
       hasAny = true;
     }
-    if (typeof viewDesc.swizzle === 'string' && viewDesc.swizzle !== '') {
+    if (typeof viewDesc.swizzle === 'string' && viewDesc.swizzle !== '' && viewDesc.swizzle !== 'rgba') {
       out.swizzle = viewDesc.swizzle;
       hasAny = true;
     }
@@ -329,10 +330,7 @@
 
   function internTextureViewDesc(viewDesc) {
     if (!viewDesc || typeof viewDesc !== 'object') return EMPTY_FROZEN_VIEW_DESC;
-    // Swizzled views are rare; the packed intern key has no room for the swizzle.
-    if (typeof viewDesc.swizzle === 'string' && viewDesc.swizzle !== '') {
-      return cloneCleanViewDesc(viewDesc);
-    }
+    const swz = typeof viewDesc.swizzle === 'string' && viewDesc.swizzle !== '' && viewDesc.swizzle !== 'rgba' ? viewDesc.swizzle : '';
     const fmt = typeof viewDesc.format === 'string' && viewDesc.format !== 'undefined' ? viewDesc.format : '';
     const dim = typeof viewDesc.dimension === 'string' && viewDesc.dimension !== 'undefined' ? viewDesc.dimension : '';
     const asp = typeof viewDesc.aspect === 'string' && viewDesc.aspect !== 'undefined' ? viewDesc.aspect : '';
@@ -340,17 +338,13 @@
     const hasMCnt = typeof viewDesc.mipLevelCount === 'number' && Number.isFinite(viewDesc.mipLevelCount);
     const hasBLay = typeof viewDesc.baseArrayLayer === 'number' && Number.isFinite(viewDesc.baseArrayLayer);
     const hasLCnt = typeof viewDesc.arrayLayerCount === 'number' && Number.isFinite(viewDesc.arrayLayerCount);
-    if (!fmt && !dim && !asp && !hasBMip && !hasMCnt && !hasBLay && !hasLCnt) {
+    if (!fmt && !dim && !asp && !hasBMip && !hasMCnt && !hasBLay && !hasLCnt && !swz) {
       return EMPTY_FROZEN_VIEW_DESC;
     }
     const packed = packTextureViewKey(
-      fmt,
-      dim,
-      asp,
-      hasBMip ? viewDesc.baseMipLevel : 0,
-      hasMCnt ? viewDesc.mipLevelCount : 0,
-      hasBLay ? viewDesc.baseArrayLayer : 0,
-      hasLCnt ? viewDesc.arrayLayerCount : 0
+      fmt, dim, asp,
+      hasBMip ? viewDesc.baseMipLevel : 0, hasMCnt ? viewDesc.mipLevelCount : 0,
+      hasBLay ? viewDesc.baseArrayLayer : 0, hasLCnt ? viewDesc.arrayLayerCount : 0
     );
     // Distinguish explicit 0 vs omitted numeric fields via a 4-bit presence mask so interned
     // descriptors stay 100% lossless and bijective (never colliding between presenceMask=0 and !=0).
@@ -358,14 +352,18 @@
       (hasBMip ? 1 : 0) | (hasMCnt ? 2 : 0) | (hasBLay ? 4 : 0) | (hasLCnt ? 8 : 0);
     if (packed >= 0 && packed < 562949953421312) {
       const key = packed * 16 + presenceMask;
-      const hit = _internedViewDescs.get(key);
+      let cache = swz ? _internedSwizzledDescs.get(swz) : _internedViewDescs;
+      const hit = cache ? cache.get(key) : undefined;
       if (hit !== undefined) return hit;
       const frozen = cloneCleanViewDesc(viewDesc);
-      if (_internedViewDescs.size >= MAX_INTERNED_VIEW_DESCS) {
-        const oldest = _internedViewDescs.keys().next().value;
-        if (oldest !== undefined) _internedViewDescs.delete(oldest);
+      if (!cache) {
+        if (_internedSwizzledDescs.size >= 64) _internedSwizzledDescs.delete(_internedSwizzledDescs.keys().next().value);
+        cache = new Map();
+        _internedSwizzledDescs.set(swz, cache);
+      } else if (cache.size >= MAX_INTERNED_VIEW_DESCS) {
+        cache.delete(cache.keys().next().value);
       }
-      _internedViewDescs.set(key, frozen);
+      cache.set(key, frozen);
       return frozen;
     }
     return cloneCleanViewDesc(viewDesc);

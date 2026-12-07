@@ -1026,7 +1026,9 @@ test('W92 selectSupportedAdapterFeatures picks only supported optional features 
     'texture-formats-tier2',
     'float32-blendable',
     'dual-source-blending',
-    'depth-clip-control', 'indirect-first-instance',
+    'depth-clip-control',
+    'indirect-first-instance',
+    'texture-component-swizzle',
   ]);
   assert.equal(globalThis.PlayGta6Wgpu.OPTIONAL_ADAPTER_FEATURES, OPTIONAL_ADAPTER_FEATURES);
   assert.equal(

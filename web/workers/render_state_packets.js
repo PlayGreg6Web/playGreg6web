@@ -4083,12 +4083,10 @@ class RenderStatePackets {
     let effMipCount = desc.mipLevelCount !== undefined ? desc.mipLevelCount : undefined;
     let effBaseLayer = desc.baseArrayLayer !== undefined ? desc.baseArrayLayer : undefined;
     let effLayerCount = desc.arrayLayerCount !== undefined ? desc.arrayLayerCount : undefined;
-    // Channel swizzle (texture-component-swizzle): part of the view identity, never packed.
-    const effSwizzle =
-      typeof desc.swizzle === 'string' && desc.swizzle !== '' && desc.swizzle !== 'rgba'
-        ? desc.swizzle
-        : '';
-    let modified = false;
+    // Channel swizzle (texture-component-swizzle): feature-gated, never packed, requires TEXTURE_BINDING usage.
+    const rawSwizzle = typeof desc.swizzle === 'string' && desc.swizzle !== '' && desc.swizzle !== 'rgba' ? desc.swizzle : '';
+    const effSwizzle = rawSwizzle && deviceHasFeature(this.device || (this.processor && this.processor.device), 'texture-component-swizzle') ? rawSwizzle : '';
+    let modified = Boolean((desc.swizzle !== undefined && !effSwizzle) || (effSwizzle && desc.usage !== GPU_TEXTURE_USAGE_TEXTURE_BINDING));
 
     const actualTexFormat =
       (meta && typeof meta.format === 'string' ? meta.format : null) ||
@@ -4339,7 +4337,9 @@ class RenderStatePackets {
       let view;
       try {
         view = hasDesc
-          ? texture.createView(isMonomorphicTextureViewDesc(desc) ? EMPTY_TEXTURE_VIEW_DESC : desc)
+          ? texture.createView(
+              isMonomorphicTextureViewDesc(desc) || modified ? EMPTY_TEXTURE_VIEW_DESC : desc
+            )
           : texture.createView();
       } catch (err) {
         if (textureIdForError) {
@@ -4411,7 +4411,10 @@ class RenderStatePackets {
       if (effMipCount !== undefined) createDesc.mipLevelCount = effMipCount;
       if (effBaseLayer !== undefined) createDesc.baseArrayLayer = effBaseLayer;
       if (effLayerCount !== undefined) createDesc.arrayLayerCount = effLayerCount;
-      if (effSwizzle) createDesc.swizzle = effSwizzle;
+      if (effSwizzle) {
+        createDesc.swizzle = effSwizzle;
+        createDesc.usage = GPU_TEXTURE_USAGE_TEXTURE_BINDING;
+      }
     }
 
     let textureView;

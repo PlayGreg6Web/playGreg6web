@@ -254,7 +254,9 @@
       if (typeof base.mipLevelCount === 'number') out.mipLevelCount = base.mipLevelCount;
       if (typeof base.baseArrayLayer === 'number') out.baseArrayLayer = base.baseArrayLayer;
       if (typeof base.arrayLayerCount === 'number') out.arrayLayerCount = base.arrayLayerCount;
-      if (typeof base.swizzle === 'string') out.swizzle = base.swizzle;
+      if (typeof base.swizzle === 'string' && base.swizzle !== '' && base.swizzle !== 'rgba') {
+        out.swizzle = base.swizzle;
+      }
     }
     if (overrides) {
       if (overrides.format !== undefined) out.format = overrides.format;
@@ -264,7 +266,13 @@
       if (overrides.mipLevelCount !== undefined) out.mipLevelCount = overrides.mipLevelCount;
       if (overrides.baseArrayLayer !== undefined) out.baseArrayLayer = overrides.baseArrayLayer;
       if (overrides.arrayLayerCount !== undefined) out.arrayLayerCount = overrides.arrayLayerCount;
-      if (overrides.swizzle !== undefined) out.swizzle = overrides.swizzle;
+      if (overrides.swizzle !== undefined) {
+        if (typeof overrides.swizzle === 'string' && overrides.swizzle !== '' && overrides.swizzle !== 'rgba') {
+          out.swizzle = overrides.swizzle;
+        } else if ('swizzle' in out) {
+          delete out.swizzle;
+        }
+      }
     }
     return out;
   }

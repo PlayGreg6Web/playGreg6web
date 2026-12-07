@@ -948,7 +948,7 @@
         if (effectiveTexFormat) textureFormat = effectiveTexFormat;
         // GpuBindGroupEntry2 offset 14: the SRV's channel order (0 = identity).
         const swizzleCode = view.getUint16(o + 14, true);
-        if (swizzleCode !== 0 && viewSwizzle) {
+        if (swizzleCode !== 0 && viewSwizzle && expectedSampleType !== 'depth') {
           sampledViewDesc = viewSwizzle.applySampledViewSwizzle(
             handler, swizzleCode, sampledViewDesc, effectiveTexFormat, texObj, texMeta,
             copyViewDescWithOverrides
