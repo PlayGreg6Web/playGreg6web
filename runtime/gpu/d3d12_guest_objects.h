@@ -1144,10 +1144,8 @@ public:
     bool tracked_texture_info(uint32_t resource_id, TrackedTexture* out) const;
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
-    // Worker device recovery (gpu/device_generation.h): the replay recreates textures zeroed (texels are not in
-    // its shadows), so the upload state of each tracked texture is forgotten and its next sync uploads it again.
-    // Copy destinations and read-back owned textures are left alone (their content never came from an upload).
-    // submit_parts calls it once per generation this device has not seen. Returns the textures reset.
+    // Device recovery (gpu/device_generation.h) recreates textures zeroed: forget each tracked texture's upload state
+    // (not copy/read-back targets) so it uploads again. Called once per new generation; returns the textures reset.
     size_t forget_texture_uploads_after_device_recovery();
     // Monotonic texture content/residency generation for CommandListBridge::tex_sync_dedup_ (#2419).
     uint64_t texture_sync_generation() const noexcept;
