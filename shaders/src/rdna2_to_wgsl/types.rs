@@ -237,6 +237,15 @@ pub struct FssmStageMetadata {
     pub cs_pgm_rsrc2: Option<u32>,
     /// `COMPUTE_NUM_THREAD_X/Y/Z` of the compute record (`cs_rec + 0x54 + 0x28..0x34`).
     pub cs_num_threads: Option<[u32; 3]>,
+    /// Mesh-stage threads per workgroup from FSSM slot `0x48` (`ext + 0x44c & 0xFFFF`),
+    /// clamped to `1..=MAX_MESH_VERTICES` (ignoring `0`).
+    pub ms_num_threads: Option<u32>,
+    /// Mesh-stage max output vertices from FSSM slot `0x48` (`ext + 0x448 & 0xFFFF`),
+    /// clamped to `1..=MAX_MESH_VERTICES` (ignoring `0`).
+    pub ms_max_vertices: Option<u32>,
+    /// Mesh-stage max output primitives from FSSM slot `0x48` (`(ext + 0x448) >> 16`),
+    /// clamped to `1..=MAX_MESH_PRIMITIVES` (ignoring `0`).
+    pub ms_max_primitives: Option<u32>,
 }
 
 /// Parse an Xbox Series `FSSM` (`version == 0x101`) metadata blob into [`FssmStageMetadata`].
@@ -277,6 +286,28 @@ pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
     }
 
     let mut meta = FssmStageMetadata::default();
+    let parse_stage_outputs = |ext: usize, out: &mut Vec<WgslStageParamInfo>| {
+        if let Some(cnt_off) = ext.checked_add(0x188)
+            && let Some(out_cnt_raw) = read_u32(pl, cnt_off)
+        {
+            let out_cnt = (out_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
+            if let Some(table_start) = ext.checked_add(0xc8)
+                && let Some(table_end) = table_start.checked_add(out_cnt * 6)
+                && let Some(table) = pl.get(table_start..table_end)
+            {
+                for chunk in table.chunks_exact(6) {
+                    if chunk[0] == 0 {
+                        continue;
+                    }
+                    out.push(WgslStageParamInfo {
+                        semantic_reg: chunk[1],
+                        location: u32::from(chunk[2]),
+                        mask: None,
+                    });
+                }
+            }
+        }
+    };
 
     // VS slot at pl + 0x28
     let vs_rec_u64 = read_u64(pl, 0x28)?;
@@ -284,7 +315,9 @@ pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
         && let Ok(vs_rec) = usize::try_from(vs_rec_u64)
         && let Some(ext) = vs_rec.checked_add(FSSM_RECORD_BYTES)
     {
-        if let Some(in_cnt_raw) = read_u32(pl, ext.checked_add(0xc4)?) {
+        if let Some(in_cnt_off) = ext.checked_add(0xc4)
+            && let Some(in_cnt_raw) = read_u32(pl, in_cnt_off)
+        {
             let in_cnt = (in_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
             if let Some(table_start) = ext.checked_add(0x24)
                 && let Some(table_end) = table_start.checked_add(in_cnt * 5)
@@ -304,24 +337,7 @@ pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
                 }
             }
         }
-        if let Some(out_cnt_raw) = read_u32(pl, ext.checked_add(0x188)?) {
-            let out_cnt = (out_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
-            if let Some(table_start) = ext.checked_add(0xc8)
-                && let Some(table_end) = table_start.checked_add(out_cnt * 6)
-                && let Some(table) = pl.get(table_start..table_end)
-            {
-                for chunk in table.chunks_exact(6) {
-                    if chunk[0] == 0 {
-                        continue;
-                    }
-                    meta.vs_outputs.push(WgslStageParamInfo {
-                        semantic_reg: chunk[1],
-                        location: u32::from(chunk[2]),
-                        mask: None,
-                    });
-                }
-            }
-        }
+        parse_stage_outputs(ext, &mut meta.vs_outputs);
     }
 
     // PS slot at pl + 0x30
@@ -355,6 +371,37 @@ pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
             && ena != 0
         {
             meta.ps_input_ena = Some(ena);
+        }
+    }
+
+    // Mesh slot at pl + 0x48
+    let ms_rec_u64 = read_u64(pl, 0x48)?;
+    if ms_rec_u64 != FSSM_ABSENT
+        && let Ok(ms_rec) = usize::try_from(ms_rec_u64)
+        && let Some(ext) = ms_rec.checked_add(FSSM_RECORD_BYTES)
+    {
+        if vs_rec_u64 == FSSM_ABSENT {
+            parse_stage_outputs(ext, &mut meta.vs_outputs);
+        }
+        if let Some(off) = ext.checked_add(0x448)
+            && let Some(packed) = read_u32(pl, off)
+        {
+            let max_verts = packed & 0xFFFF;
+            if max_verts != 0 {
+                meta.ms_max_vertices = Some(max_verts.min(MAX_MESH_VERTICES));
+            }
+            let max_prims = packed >> 16;
+            if max_prims != 0 {
+                meta.ms_max_primitives = Some(max_prims.min(MAX_MESH_PRIMITIVES));
+            }
+        }
+        if let Some(off) = ext.checked_add(0x44c)
+            && let Some(word) = read_u32(pl, off)
+        {
+            let threads = word & 0xFFFF;
+            if threads != 0 {
+                meta.ms_num_threads = Some(threads.min(MAX_MESH_VERTICES));
+            }
         }
     }
 
