@@ -148,6 +148,7 @@ add_library(playgta6_core STATIC
     os/xmem_event_ring.cpp
     os/guest_window.cpp
     os/reader_epochs.cpp
+    os/xmem_slab_reclaim.cpp
     guest/guest_runtime.cpp
     guest/guest_exceptions.cpp
     guest/com_bridge.cpp
@@ -944,6 +945,10 @@ else()
     add_executable(test_reader_epochs tests/test_reader_epochs.cpp)
     target_link_libraries(test_reader_epochs PRIVATE playgta6_core)
     add_test(NAME playgta6_reader_epochs_tests COMMAND test_reader_epochs)
+
+    add_executable(test_xmem_slab_reclaim ../tests/test_xmem_slab_reclaim.cpp)
+    target_link_libraries(test_xmem_slab_reclaim PRIVATE playgta6_core)
+    add_test(NAME playgta6_xmem_slab_reclaim_tests COMMAND test_xmem_slab_reclaim)
 
     add_executable(test_vmem_window_stress ../tests/test_vmem_window_stress.cpp)
     target_link_libraries(test_vmem_window_stress PRIVATE playgta6_core)
