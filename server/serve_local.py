@@ -51,49 +51,46 @@ from typing import Any, Iterator
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
-def _import_range_stream_cache() -> Any:
-    """Import sibling `range_stream_cache.py` across package, sys.path, and standalone copy loads."""
+def _import_sibling_module(module_name: str) -> Any:
+    """Import sibling module across package, sys.path, and standalone copy loads."""
     try:
-        from . import range_stream_cache as mod  # type: ignore[no-redef]
-
-        return mod
+        return __import__(f"{__package__}.{module_name}", fromlist=[module_name]) if __package__ else __import__(module_name)
     except ImportError:
         pass
     try:
-        import range_stream_cache as mod  # type: ignore[no-redef]
-
-        return mod
+        return __import__(module_name)
     except ImportError:
         pass
-    existing = sys.modules.get("range_stream_cache")
+    existing = sys.modules.get(module_name)
     if existing is not None:
         return existing
 
-    candidates = [Path(__file__).resolve().with_name("range_stream_cache.py")]
-    # Support tools (e.g., preflight.py) that copy only `server/serve_local.py` into a temp skeleton.
+    filename = f"{module_name}.py"
+    candidates = [Path(__file__).resolve().with_name(filename)]
     if sys.argv and sys.argv[0]:
         try:
             argv_base = Path(sys.argv[0]).resolve()
-            candidates.append(argv_base.parent.parent / "server" / "range_stream_cache.py")
-            candidates.append(argv_base.parent / "server" / "range_stream_cache.py")
+            candidates.append(argv_base.parent.parent / "server" / filename)
+            candidates.append(argv_base.parent / filename)
         except OSError:
             pass
-    candidates.append(Path.cwd() / "server" / "range_stream_cache.py")
+    candidates.append(Path.cwd() / "server" / filename)
 
     for helper_path in candidates:
         if not helper_path.is_file():
             continue
-        spec = importlib.util.spec_from_file_location("range_stream_cache", helper_path)
+        spec = importlib.util.spec_from_file_location(module_name, helper_path)
         if spec is None or spec.loader is None:
             continue
         mod = importlib.util.module_from_spec(spec)
-        sys.modules["range_stream_cache"] = mod
+        sys.modules[module_name] = mod
         spec.loader.exec_module(mod)
         return mod
     raise ImportError(f"failed to load sibling module {candidates[0]}")
 
 
-_range_cache = _import_range_stream_cache()
+_range_cache = _import_sibling_module("range_stream_cache")
+_range_batch = _import_sibling_module("range_batch_handler")
 
 _EXTRA_CACHEABLE_SUFFIXES = (
     ".xvc",
@@ -133,9 +130,15 @@ DEFAULT_CONCURRENT_FD_POOL_SIZE = _range_cache.DEFAULT_CONCURRENT_FD_POOL_SIZE
 DEFAULT_MAX_TOTAL_OPEN_FDS = 384  # Global FD budget safely below default Windows 512 UCRT stdio cap
 DEFAULT_THREAD_LOCAL_FD_CACHE_SIZE = 16  # Per-worker bounded LRU for non-suffixed 206 Range assets
 DEFAULT_CONN_PATH_CACHE_SIZE = 64  # Per-connection zero-lock resolved-path cache bound
+DEFAULT_CONN_BORROWED_HANDLES_MAX = _range_cache.DEFAULT_CONN_BORROWED_HANDLES_MAX
+IMMUTABLE_STAT_TTL_SECONDS = _range_cache.IMMUTABLE_STAT_TTL_SECONDS
 DEFAULT_RESOLVED_PATH_CACHE_SIZE = _range_cache.DEFAULT_RESOLVED_PATH_CACHE_SIZE
 SOCKET_SNDBUF_BYTES = _range_cache.SOCKET_SNDBUF_BYTES
 SOCKET_RCVBUF_BYTES = 256 * 1024  # 256 KiB TCP receive buffer hint for keep-alive Range bursts
+CachedFileStat = _range_cache.CachedFileStat
+RANGE_BATCH_URL = _range_batch.RANGE_BATCH_URL
+RANGE_BATCH_MAGIC = _range_batch.RANGE_BATCH_MAGIC
+MAX_BATCH_RANGES = _range_batch.MAX_BATCH_RANGES
 FastHTTPHeaders = _range_cache.FastHTTPHeaders
 ReadOnlyFileHandleCache = _range_cache.ReadOnlyFileHandleCache
 _ResolvedPathCache = _range_cache.ResolvedPathCache
@@ -484,6 +487,7 @@ class ThreadLocalFileHandleCache:
         "_max_entries",
         "_lock",
         "_entries",
+        "_mru_key",
         "_closed",
         "_hits",
         "_misses",
@@ -498,6 +502,7 @@ class ThreadLocalFileHandleCache:
         self._max_entries = max_entries
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, _ThreadLocalFDEntry] = OrderedDict()
+        self._mru_key: str | None = None
         self._closed = False
         self._hits = 0
         self._misses = 0
@@ -548,11 +553,15 @@ class ThreadLocalFileHandleCache:
             existing = self._entries.get(realpath)
             if existing is not None:
                 if existing.identity == expected_identity and existing.fd >= 0 and not existing.retired:
-                    self._entries.move_to_end(realpath)
+                    if self._mru_key != realpath:
+                        self._entries.move_to_end(realpath)
+                        self._mru_key = realpath
                     existing.in_use += 1
                     self._hits += 1
                     return existing
                 self._entries.pop(realpath, None)
+                if self._mru_key == realpath:
+                    self._mru_key = None
                 self._invalidations += 1
                 self._retire_locked(existing, stale_fios, stale_fds)
 
@@ -591,10 +600,13 @@ class ThreadLocalFileHandleCache:
                     self._retire_locked(prev, fios_to_close, fds_to_close)
                 entry = _ThreadLocalFDEntry(realpath, expected_identity, fd, fio)
                 self._entries[realpath] = entry
+                self._mru_key = realpath
                 self._open_handles += 1
                 self._misses += 1
                 while len(self._entries) > self._max_entries:
-                    _, evicted = self._entries.popitem(last=False)
+                    ev_key, evicted = self._entries.popitem(last=False)
+                    if ev_key == self._mru_key:
+                        self._mru_key = None
                     self._evictions += 1
                     self._retire_locked(evicted, fios_to_close, fds_to_close)
 
@@ -627,6 +639,8 @@ class ThreadLocalFileHandleCache:
         fds: list[int] = []
         with self._lock:
             existing = self._entries.pop(realpath, None)
+            if self._mru_key == realpath:
+                self._mru_key = None
             if existing is not None:
                 self._invalidations += 1
                 self._retire_locked(existing, fios, fds)
@@ -639,6 +653,8 @@ class ThreadLocalFileHandleCache:
         with self._lock:
             if self._entries.get(entry.realpath) is entry:
                 self._entries.pop(entry.realpath, None)
+                if self._mru_key == entry.realpath:
+                    self._mru_key = None
                 self._invalidations += 1
             self._retire_locked(entry, fios, fds)
         if fios or fds:
@@ -649,6 +665,7 @@ class ThreadLocalFileHandleCache:
         fds: list[int] = []
         with self._lock:
             self._closed = True
+            self._mru_key = None
             while self._entries:
                 _, entry = self._entries.popitem(last=False)
                 self._retire_locked(entry, fios, fds)
@@ -756,7 +773,7 @@ _LOG_LOCK = threading.Lock()
 
 STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer for large full-file 200 OK reads
 STREAM_CHUNK_SIZE = STREAM_CHUNK_BYTES  # Backwards-compatible alias
-RANGE_STREAM_CHUNK_BYTES = 256 * 1024  # 256 KiB streaming buffer for 206 Partial Content (W368)
+RANGE_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming buffer for 206 Partial Content (R11 P1.2)
 SENDFILE_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB per POSIX os.sendfile syscall (64-bit safe)
 DEFAULT_RANGE_LOG_INTERVAL_SECONDS = 1.0  # Rate-limit 206 Range access logs to prevent _LOG_LOCK stalls
 MAX_METHOD_NOT_ALLOWED_DRAIN_BYTES = 65536  # Drain small bodies on 405 to prevent Windows RST races
@@ -1998,8 +2015,10 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             self.wfile = _SocketWriter(self.connection)
         else:
             self.wfile = self.connection.makefile("wb", self.wbufsize)
-        self._conn_path_cache: dict[str, tuple[Path, str, str, tuple[str, str], bool]] = {}
+        self._conn_path_cache: dict[str, tuple[Path, str, str, tuple[str, str], bool, bool, Any]] = {}
         self._conn_path_cache_epoch = -1
+        self._conn_borrowed_handles: OrderedDict[str, tuple[ReadOnlyFileHandleCache, _CachedFileHandle]] = OrderedDict()
+        self._conn_borrowed_mru_key: str | None = None
         self._conn_fd_cache: ThreadLocalFileHandleCache | None = None
         server = getattr(self, "server", None)
         if server is not None:
@@ -2015,6 +2034,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                     tl_cache.close_all()
 
     def finish(self) -> None:
+        _range_batch.release_all_conn_handles(self)
         conn_fd_cache = getattr(self, "_conn_fd_cache", None)
         if conn_fd_cache is not None:
             self._conn_fd_cache = None
@@ -2484,11 +2504,14 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 return
             method = getattr(self, mname)
             method()
+            if self.close_connection:
+                _range_batch.release_all_conn_handles(self)
             wfile = self.wfile
             if type(wfile) is not _SocketWriter or "flush" in wfile.__dict__:
                 wfile.flush()
         except OSError as exc:
             self.close_connection = True
+            _range_batch.release_all_conn_handles(self)
             if _is_client_disconnect_error(exc):
                 return
             if not self._headers_sent:
@@ -2500,6 +2523,7 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             raise
         except Exception:
             self.close_connection = True
+            _range_batch.release_all_conn_handles(self)
             if not self._headers_sent:
                 try:
                     self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -3306,7 +3330,24 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         self.end_headers()
         return None
 
-    def _serve_file(self, url_path: str, send_body: bool) -> None:
+    def _evict_resolved_path(
+        self, url_path: str, target: Any, target_realpath: str | None,
+        path_cache: Any, path_cache_key: tuple[str, str] | None,
+        cache: Any, conn_path_cache: dict[str, Any] | None, conn_fd_cache: Any,
+    ) -> None:
+        if conn_path_cache is not None:
+            conn_path_cache.pop(url_path, None)
+        if path_cache is not None and path_cache_key is not None:
+            path_cache.invalidate(path_cache_key)
+        if isinstance(target, Path):
+            if cache is not None:
+                cache.invalidate(target, realpath=target_realpath)
+            if conn_fd_cache is not None:
+                conn_fd_cache.invalidate(target, realpath=target_realpath)
+        _range_batch.unpin_conn_handle(self, target_realpath)
+
+    def _resolve_and_stat_path(self, url_path: str) -> tuple[Any, ...]:
+        """Resolve and stat `url_path` using `_conn_path_cache`, `resolved_path_cache`, and `/game/*` TTL stat."""
         path_cache = self._get_resolved_path_cache()
         use_fast_resolve = (
             type(self)._resolve_target is PlayGta6Handler._resolve_target
@@ -3318,173 +3359,135 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             server_epoch = getattr(server, "_resolved_path_cache_epoch", 0) if server is not None else 0
             if getattr(self, "_conn_path_cache_epoch", -1) != server_epoch:
                 conn_path_cache.clear()
+                _range_batch.release_all_conn_handles(self)
                 self._conn_path_cache_epoch = server_epoch
 
         if use_fast_resolve:
             conn_hit = conn_path_cache.get(url_path) if conn_path_cache is not None else None
             if conn_hit is not None:
-                target, target_realpath, content_type, path_cache_key, is_cacheable = conn_hit
-                from_path_cache = True
-                err_status = None
+                target, target_realpath, content_type, path_cache_key, is_cacheable, is_immutable_game = conn_hit[:6]
+                from_path_cache, err_status = True, None
             else:
-                (
-                    target,
-                    target_realpath,
-                    content_type,
-                    path_cache_key,
-                    from_path_cache,
-                    err_status,
-                    is_cacheable,
-                ) = self._resolve_target_fast(url_path)
+                target, target_realpath, content_type, path_cache_key, from_path_cache, err_status, is_cacheable = (
+                    self._resolve_target_fast(url_path)
+                )
+                is_immutable_game = bool(is_cacheable and url_path.startswith("/game/"))
                 if (
-                    from_path_cache
-                    and conn_path_cache is not None
-                    and target is not None
-                    and target_realpath is not None
-                    and content_type is not None
-                    and path_cache_key is not None
-                    and is_cacheable is not None
+                    from_path_cache and conn_path_cache is not None and target is not None
+                    and target_realpath is not None and content_type is not None
+                    and path_cache_key is not None and is_cacheable is not None
                 ):
                     if len(conn_path_cache) >= DEFAULT_CONN_PATH_CACHE_SIZE:
                         conn_path_cache.clear()
                     conn_path_cache[url_path] = (
-                        target,
-                        target_realpath,
-                        content_type,
-                        path_cache_key,
-                        is_cacheable,
+                        target, target_realpath, content_type, path_cache_key, is_cacheable, is_immutable_game, None
                     )
         else:
             resolved = self._resolve_target(url_path)
             if isinstance(resolved, tuple):
-                (
-                    target,
-                    target_realpath,
-                    content_type,
-                    path_cache_key,
-                    from_path_cache,
-                    err_status,
-                    is_cacheable,
-                ) = (None, None, None, None, False, resolved[1], None)
-            else:
-                target = resolved
-                target_realpath = (
-                    str(target) if (isinstance(target, Path) and target.is_absolute()) else None
-                )
-                content_type = None
-                path_cache_key = None
-                from_path_cache = False
-                err_status = None
-                is_cacheable = None
-        if err_status is not None:
-            self._send_empty(err_status)
-            return
-        if target is None:
-            self._send_empty(HTTPStatus.NOT_FOUND)
-            return
+                return (None, None, None, None, None, False, False, False, resolved[1])
+            target = resolved
+            target_realpath = str(target) if (isinstance(target, Path) and target.is_absolute()) else None
+            content_type, path_cache_key, from_path_cache, err_status, is_cacheable = None, None, False, None, None
+            is_immutable_game = bool(
+                isinstance(target, Path) and is_cacheable_file_path(target) and url_path.startswith("/game/")
+            )
+
+        if err_status is not None or target is None:
+            return (None, None, None, None, None, False, False, False, err_status)
 
         cache = self._get_file_handle_cache()
         conn_fd_cache = getattr(self, "_conn_fd_cache", None)
-        st: os.stat_result | None = None
-        if from_path_cache:
+        st: Any = None
+        used_ttl_stat = False
+        if from_path_cache and is_immutable_game and cache is not None and target_realpath is not None:
+            cached_st = cache.get_cached_stat(target_realpath)
+            if cached_st is not None:
+                st, used_ttl_stat = cached_st, True
+
+        if st is None and from_path_cache:
             try:
                 st = os.lstat(target_realpath if target_realpath is not None else target)
                 if stat.S_ISLNK(st.st_mode):
-                    # File was replaced by a symlink; evict cached path and re-resolve fully.
-                    if conn_path_cache is not None:
-                        conn_path_cache.pop(url_path, None)
-                    if path_cache is not None and path_cache_key is not None:
-                        path_cache.invalidate(path_cache_key)
-                    if cache is not None and isinstance(target, Path):
-                        cache.invalidate(target, realpath=target_realpath)
-                    if conn_fd_cache is not None and isinstance(target, Path):
-                        conn_fd_cache.invalidate(target, realpath=target_realpath)
-                    st = None
-                    from_path_cache = False
+                    self._evict_resolved_path(
+                        url_path, target, target_realpath, path_cache, path_cache_key, cache, conn_path_cache, conn_fd_cache
+                    )
+                    st, from_path_cache, path_cache_key = None, False, None
                     resolved = self._resolve_target(url_path)
                     if isinstance(resolved, tuple):
-                        self._send_empty(resolved[1])
-                        return
+                        return (None, None, None, None, None, False, False, False, resolved[1])
                     target = resolved
                     if target is None:
-                        self._send_empty(HTTPStatus.NOT_FOUND)
-                        return
-                    target_realpath = (
-                        str(target) if (isinstance(target, Path) and target.is_absolute()) else None
-                    )
-                    content_type, _ = mimetypes.guess_type(target_realpath or str(target))
-                    content_type = content_type or "application/octet-stream"
+                        return (None, None, None, None, None, False, False, False, None)
+                    target_realpath = str(target) if (isinstance(target, Path) and target.is_absolute()) else None
+                    content_type = mimetypes.guess_type(target_realpath or str(target))[0] or "application/octet-stream"
                     is_cacheable = is_cacheable_file_path(target) if isinstance(target, Path) else False
-                    path_cache_key = None
+                    is_immutable_game = bool(is_cacheable and url_path.startswith("/game/"))
             except OSError:
-                if conn_path_cache is not None:
-                    conn_path_cache.pop(url_path, None)
-                if path_cache is not None and path_cache_key is not None:
-                    path_cache.invalidate(path_cache_key)
-                if cache is not None and isinstance(target, Path):
-                    cache.invalidate(target, realpath=target_realpath)
-                if conn_fd_cache is not None and isinstance(target, Path):
-                    conn_fd_cache.invalidate(target, realpath=target_realpath)
-                if self._try_serve_dynamic_interstage(url_path, send_body):
-                    return
-                self._send_empty(HTTPStatus.NOT_FOUND)
-                return
+                self._evict_resolved_path(
+                    url_path, target, target_realpath, path_cache, path_cache_key, cache, conn_path_cache, conn_fd_cache
+                )
+                return (target, None, None, None, None, False, False, False, None)
 
         if st is None:
             try:
                 st = target.stat()
             except OSError:
-                if conn_path_cache is not None:
-                    conn_path_cache.pop(url_path, None)
-                if cache is not None and isinstance(target, Path):
-                    cache.invalidate(target, realpath=target_realpath)
-                if conn_fd_cache is not None and isinstance(target, Path):
-                    conn_fd_cache.invalidate(target, realpath=target_realpath)
-                if self._try_serve_dynamic_interstage(url_path, send_body):
-                    return
-                self._send_empty(HTTPStatus.NOT_FOUND)
-                return
+                self._evict_resolved_path(
+                    url_path, target, target_realpath, None, None, cache, conn_path_cache, conn_fd_cache
+                )
+                return (target, None, None, None, None, False, False, False, None)
 
         if not stat.S_ISREG(st.st_mode):
-            if conn_path_cache is not None:
-                conn_path_cache.pop(url_path, None)
-            if from_path_cache and path_cache is not None and path_cache_key is not None:
-                path_cache.invalidate(path_cache_key)
-            if cache is not None and isinstance(target, Path):
-                cache.invalidate(target, realpath=target_realpath)
-            if conn_fd_cache is not None and isinstance(target, Path):
-                conn_fd_cache.invalidate(target, realpath=target_realpath)
-            self._send_empty(HTTPStatus.NOT_FOUND)
-            return
-
-        if (
-            not from_path_cache
-            and path_cache is not None
-            and path_cache_key is not None
-            and target_realpath is not None
-            and content_type is not None
-        ):
-            path_cache.put(
-                path_cache_key,
-                target,
-                target_realpath,
-                content_type,
-                is_cacheable=is_cacheable,
+            self._evict_resolved_path(
+                url_path, target, target_realpath, path_cache if from_path_cache else None,
+                path_cache_key, cache, conn_path_cache, conn_fd_cache,
             )
+            return (target, None, None, None, None, False, False, False, HTTPStatus.NOT_FOUND)
+
+        cached_st_val = st if used_ttl_stat else None
+        if (
+            not used_ttl_stat and is_immutable_game and cache is not None
+            and target_realpath is not None and (from_path_cache or path_cache_key is not None)
+        ):
+            cached_st_val = cache.put_cached_stat(target_realpath, st)
+
+        if not from_path_cache and path_cache is not None and path_cache_key is not None and target_realpath and content_type:
+            path_cache.put(path_cache_key, target, target_realpath, content_type, is_cacheable=is_cacheable)
             if conn_path_cache is not None and is_cacheable is not None:
                 if len(conn_path_cache) >= DEFAULT_CONN_PATH_CACHE_SIZE:
                     conn_path_cache.clear()
                 conn_path_cache[url_path] = (
-                    target,
-                    target_realpath,
-                    content_type,
-                    path_cache_key,
-                    is_cacheable,
+                    target, target_realpath, content_type, path_cache_key, is_cacheable, is_immutable_game, cached_st_val
                 )
+        elif from_path_cache and conn_path_cache is not None and cached_st_val is not None and url_path in conn_path_cache:
+            prev = conn_path_cache[url_path]
+            if len(prev) >= 7 and prev[6] is not cached_st_val:
+                conn_path_cache[url_path] = (*prev[:6], cached_st_val)
 
         if content_type is None:
-            content_type, _ = mimetypes.guess_type(target_realpath or str(target))
-            content_type = content_type or "application/octet-stream"
+            content_type = mimetypes.guess_type(target_realpath or str(target))[0] or "application/octet-stream"
+        target_is_cacheable = (is_cacheable if is_cacheable is not None else is_cacheable_file_path(target)) if isinstance(target, Path) else False
+        return (target, target_realpath, content_type, path_cache_key, st, target_is_cacheable, is_immutable_game, used_ttl_stat, None)
+
+    def _serve_file(self, url_path: str, send_body: bool) -> None:
+        target, target_realpath, content_type, path_cache_key, st, target_is_cacheable, is_immutable_game, used_ttl_stat, err_status = (
+            self._resolve_and_stat_path(url_path)
+        )
+        if err_status is not None:
+            self._send_empty(err_status)
+            return
+        if target is None or st is None:
+            if target is not None and self._try_serve_dynamic_interstage(url_path, send_body):
+                return
+            self._send_empty(HTTPStatus.NOT_FOUND)
+            return
+
+        cache = self._get_file_handle_cache()
+        path_cache = self._get_resolved_path_cache()
+        conn_path_cache = getattr(self, "_conn_path_cache", None) if path_cache is not None else None
+        conn_fd_cache = getattr(self, "_conn_fd_cache", None)
+        assert content_type is not None
 
         headers_obj = self.headers
         if type(headers_obj) is _LazyFastHTTPHeaders:
@@ -3526,6 +3529,25 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                 if_range_header=if_range_header,
             )
         )
+        if action == "416" and used_ttl_stat:
+            fresh_st, recheck_err = _range_batch.recheck_stat_after_ttl_failure(
+                self, url_path, target, target_realpath, path_cache, path_cache_key, cache, conn_path_cache, conn_fd_cache
+            )
+            if recheck_err is not None or fresh_st is None:
+                self._send_empty(recheck_err or HTTPStatus.NOT_FOUND)
+                return
+            st = fresh_st
+            used_ttl_stat = False
+            action, file_size, etag, last_modified, start, end, length, status = (
+                self._evaluate_file_request(
+                    st,
+                    if_match=if_match,
+                    range_header=range_header,
+                    if_none_match=if_none_match,
+                    if_modified_since=if_modified_since,
+                    if_range_header=if_range_header,
+                )
+            )
         if action == "412":
             self._send_precondition_failed(etag, last_modified)
             return
@@ -3565,14 +3587,18 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             else self._get_stream_chunk_bytes()
         )
 
-        target_is_cacheable = (
-            (is_cacheable if is_cacheable is not None else is_cacheable_file_path(target))
-            if isinstance(target, Path)
-            else False
-        )
         if cache is not None and isinstance(target, Path) and target_is_cacheable:
-            cached_entry = cache.acquire(target, st, realpath=target_realpath)
+            cached_entry, is_pinned = _range_batch.acquire_pinned_or_cached_handle(
+                self,
+                target,
+                st,
+                target_realpath,
+                cache,
+                is_immutable_game=is_immutable_game,
+                file_identity_fn=_range_cache.file_identity,
+            )
             if cached_entry is not None:
+                released = False
                 try:
                     pending_hdrs = self._emit_file_headers(
                         status,
@@ -3596,14 +3622,27 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
                     )
                 except OSError as exc:
                     self.close_connection = True
-                    if _is_client_disconnect_error(exc):
-                        return
-                    raise
+                    if not _is_client_disconnect_error(exc):
+                        _range_batch.invalidate_immutable_stat(self, url_path, target_realpath, cache)
+                        if is_pinned:
+                            released = _range_batch.unpin_conn_handle(self, target_realpath, expected_entry=cached_entry)
+                            is_pinned = False
+                        raise
+                    return
                 except Exception:
                     self.close_connection = True
+                    _range_batch.invalidate_immutable_stat(self, url_path, target_realpath, cache)
+                    if is_pinned:
+                        released = _range_batch.unpin_conn_handle(self, target_realpath, expected_entry=cached_entry)
+                        is_pinned = False
                     raise
                 finally:
-                    cache.release(cached_entry)
+                    if is_pinned and cached_entry.retired:
+                        released = _range_batch.unpin_conn_handle(self, target_realpath, expected_entry=cached_entry)
+                        _range_batch.invalidate_immutable_stat(self, url_path, target_realpath, cache)
+                        is_pinned = False
+                    if not is_pinned and not released:
+                        cache.release(cached_entry)
                 return
         elif (
             status == HTTPStatus.PARTIAL_CONTENT
@@ -3975,6 +4014,13 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed_url = urlsplit(self.path)
+        if parsed_url.path == RANGE_BATCH_URL:
+            _range_batch.handle_range_batch_post(
+                self,
+                file_identity_fn=_range_cache.file_identity,
+                is_disconnect_fn=_is_client_disconnect_error,
+            )
+            return
         if parsed_url.path.startswith(DUMP_URL_PREFIX):
             self._handle_dump_post(parsed_url)
             return
@@ -3984,7 +4030,10 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         url_path = urlsplit(self.path).path
         allow = (
             DUMP_ALLOWED_METHODS
-            if (self.dump_root is not None and url_path.startswith(DUMP_URL_PREFIX))
+            if (
+                url_path == RANGE_BATCH_URL
+                or (self.dump_root is not None and url_path.startswith(DUMP_URL_PREFIX))
+            )
             else ALLOWED_METHODS
         )
         self.send_response(HTTPStatus.NO_CONTENT)
