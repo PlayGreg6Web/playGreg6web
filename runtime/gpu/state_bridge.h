@@ -69,6 +69,7 @@
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/ro_pack_direct.h"
 #include "gpu/rt_arena.h"
+#include "gpu/ro_pack_reuse.h"
 #include "gpu/uav_clear_bridge.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
@@ -550,8 +551,7 @@ inline constexpr uint32_t kMeshOutputGroup = 3;
 inline constexpr uint64_t kMeshOutputBytes = 32ull << 20;
 bool valid_mesh_output_layout(const MeshOutputLayout& layout) noexcept;
 uint32_t mesh_group_record_words(const MeshOutputLayout& layout) noexcept;
-// Groups (x * y * z) one mesh dispatch runs at most: what fits in the output buffer, at most
-// kMaxIndirectWorkgroups.
+// Groups (x * y * z) one mesh dispatch runs at most: what fits in the output buffer, at most kMaxIndirectWorkgroups.
 uint32_t mesh_max_groups(const MeshOutputLayout& layout) noexcept;
 // The pack key of a mesh stage's compute translation.
 inline constexpr uint64_t kMeshComputeKeySalt = 0x4d53435300000000ull;  // "MSCS"
@@ -1137,6 +1137,7 @@ public:
     size_t cached_bind_group_plan_count() const;
     size_t cached_mesh_draw_state_count() const;
     ro_pack::PoolStats ro_pack_pool_stats() const;
+    ro_pack_reuse::StoreStats ro_pack_reuse_stats() const;  // ro_pack_reuse.h: cached sets (#2419)
     st_spill::PoolStats st_spill_pool_stats() const;
 
     // Global guest-side bind-group budget across all command lists (#1077).
@@ -1193,8 +1194,7 @@ private:
     // Interns `desc` (sorts its bindings) into group / pipeline layout records; objects_mutex_ held.
     // Null when the layout is refused.
     PipelineLayoutRecord* intern_pipeline_layout_locked(PipelineLayoutDesc& desc);
-    // Title-side hand-off with the prewarm thread: waits for a build in progress (no-op without a
-    // prewarm warm list).
+    // Title-side hand-off with the prewarm thread: waits for a build in progress (no-op without a prewarm warm list).
     void prewarm_barrier();
     // The title reached pipeline `pipeline_id` without creating it: when the prewarm built it, counts the
     // hit and enters it into the observed list. True when the prewarm built it with another layout than the
@@ -1274,6 +1274,7 @@ private:
     RoPackCopyPipeline uav_clear_pipeline(CommandEncoder& encoder);
     uint32_t uav_clear_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t dst_buffer, CommandEncoder& encoder);
     ro_pack::Slice ro_pack_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder, bool* out_wrapped);
+    bool ro_pack_reuse_place(const ro_pack::PackPlan& plan, CommandEncoder& encoder, ro_pack_reuse::Placement* out);
     // Unified runtime-owned group-3 bind group for any non-RT subset of {ms_out, ro_pack, st_spill, dyn_heap}.
     uint32_t runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
                                        const st_spill::Slice* st_slice, CommandEncoder& encoder,
@@ -1311,8 +1312,7 @@ private:
     // followed by the runtime-owned output group (binding 0, `visibility`, `binding_type`); null
     // when `base` has more groups.
     PipelineLayoutRecord* mesh_layout(PipelineLayoutRecord* base, uint32_t visibility, uint8_t binding_type);
-    // The output buffer's bind group for runtime group layout `group` (created through `encoder`
-    // on first use).
+    // The output buffer's bind group for runtime group layout `group` (created through `encoder` on first use).
     uint32_t mesh_output_group(const GroupLayoutRecord& group, CommandEncoder& encoder);
     // #2419 / #663: interns immutable BindGroupPlan vectors across PSOs via weak_ptr table.
     SharedBindGroupPlans intern_bind_group_plans(const d3d::RootSignature& root_signature,
@@ -1493,6 +1493,7 @@ private:
     std::deque<std::pair<uint64_t, RuntimeGroup3BindGroupKey>> runtime_group3_lru_;
     uint64_t runtime_group3_tick_ = 0;
     ro_pack::MegaBufferPool ro_pack_pool_;
+    ro_pack_reuse::Store ro_reuse_store_;  // under objects_mutex_
     std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch
     std::unique_ptr<uav_clear::DeviceState> uav_clear_;  // GPU ClearUnorderedAccessView state (#2419)
     StSpillPipeline st_spill_clear_{};
@@ -1952,6 +1953,7 @@ public:
     const RingLapRange& ring_laps() const noexcept { return ring_laps_; }
     // Times the recording has executed since its Reset (refresh_memory_bind_groups counts them).
     uint32_t executions() const noexcept { return executions_; }
+    const ro_pack_reuse::Segments& ro_pack_segments() const noexcept { return ro_pack_segments_; }  // #2419
     // The unresolved entries of the last bind group bound with null_bound_unresolved (diagnostics).
     const std::string* last_unresolved_detail() const noexcept { return last_unresolved_detail_; }
     // Bitmask of UnresolvedReasonKind values from the last bind call that moved null_bound_unresolved.
@@ -1988,6 +1990,7 @@ private:
     ro_pack_direct::Scratch ro_direct_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;
     CopyParamsCache copy_params_;  // copy dispatch params already in the ring this recording (#2419)
+    ro_pack_reuse::Segments ro_pack_segments_;  // cached ro_pack sets' copies in encoder_ (ro_pack_reuse.h)
     // Dynamic descriptor heap view (dyn_heap_bridge.h): bindings and arena refreshes of a dyn_heap
     // dispatch, and this list's serial (taken on its first such dispatch after Reset).
     bool prepare_dyn_heap(dyn_heap::Bindings* out);
@@ -2182,8 +2185,7 @@ private:
                                  uint32_t* window_bytes);
     void apply_input_assembler(bool indexed);
 
-    // #482: a compute storage-texture binding redirected to an intermediate texture in the stage's
-    // storage format.
+    // #482: a compute storage-texture binding redirected to an intermediate texture in the stage's storage format.
     struct StorageRedirect {
         size_t entry = 0;            // index in the bind group's entries
         uint32_t texture = 0;        // real texture
