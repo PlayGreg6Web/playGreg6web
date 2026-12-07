@@ -53,6 +53,7 @@ struct CapCounters {
     std::atomic<uint64_t> max_set_bytes{0};    // largest set (sum of views) in the window
     std::atomic<uint64_t> direct{0};           // entries bound to a direct alternate (no copy)
     std::atomic<uint64_t> direct_bytes{0};
+    std::atomic<uint64_t> direct_truncated{0};  // of truncated: direct views larger than one binding
 };
 CapCounters& cap_counters() noexcept;
 
