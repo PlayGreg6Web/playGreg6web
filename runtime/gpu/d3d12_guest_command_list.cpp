@@ -2475,10 +2475,31 @@ void CommandList::describe_skipped_draw(const char* call, uint32_t count, uint32
     device_->add_skipped_draw_report(s);
 }
 
-void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t start_vertex, uint32_t start_instance) {
-    if (!usable()) {
-        return;
+namespace {
+template <typename RootArgs>
+void sync_graphics_depth_srvs(Device& dev, CommandListAux& aux, const d3d::RootSignature* bound,
+                              const PipelineState* pso, const RootArgs& args) {
+    const d3d::RootSignature* rs = bound != nullptr ? bound
+        : ((pso != nullptr && pso->graphics_source() != nullptr && pso->graphics_source()->root_signature)
+               ? &pso->graphics_source()->root_signature->signature() : nullptr);
+    sync_depth_srvs_for_tables(dev, aux, aux.graphics_srv_sync, rs, [&](size_t p) -> uint64_t {
+        return p < args.size() && args[p].kind == 1 ? args[p].value : 0ull;
+    });
+}
+void note_graphics_depth_written(CommandListAux& aux, const PipelineState* pso) {
+    if (aux.bound_dsv.resource_id == 0 || aux.bound_dsv.depth_read_only) { return; }
+    const GraphicsPsoSource* src = pso != nullptr ? pso->graphics_source() : nullptr;
+    if (src == nullptr || (src->desc.DepthStencilState.DepthEnable &&
+                           src->desc.DepthStencilState.DepthWriteMask != pso::D3D12DepthWriteMask::Zero)) {
+        aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
+                                          aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
+        aux.note_depth_modified();
     }
+}
+}  // namespace
+
+void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t start_vertex, uint32_t start_instance) {
+    if (!usable()) { return; }
     note_draw_for_dump();
     DrawOutcome outcome(bridge_);
     outcome.fallback = Work::DrawsRectList;
@@ -2491,16 +2512,7 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
         return;
     }
     CommandListAux& aux = aux_of(this);
-    const d3d::RootSignature* active_rs =
-        graphics_root_signature_ != nullptr
-            ? graphics_root_signature_
-            : ((graphics_pso_ != nullptr && graphics_pso_->graphics_source() != nullptr &&
-                graphics_pso_->graphics_source()->root_signature)
-                   ? &graphics_pso_->graphics_source()->root_signature->signature()
-                   : nullptr);
-    sync_depth_srvs_for_tables(*device_, aux, aux.graphics_srv_sync, active_rs, [&](size_t p) -> uint64_t {
-        return p < graphics_root_args_.size() && graphics_root_args_[p].kind == 1 ? graphics_root_args_[p].value : 0ull;
-    });
+    sync_graphics_depth_srvs(*device_, aux, graphics_root_signature_, graphics_pso_, graphics_root_args_);
     if (rect_list_) {
         aux.rect_why_scratch.clear();
         if (!expand_rect_list_draw(vertices, instances, start_vertex, start_instance, &aux.rect_why_scratch)) {
@@ -2511,19 +2523,8 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
     const uint64_t drawn_before = bridge_.stats().draws;
     const uint64_t dropped = bridge_.stats().draws_skipped;
     bridge_.DrawInstanced(vertices, instances, start_vertex, start_instance);
-    if (bridge_.stats().draws != drawn_before && aux.bound_dsv.resource_id != 0 && !aux.bound_dsv.depth_read_only) {
-        const GraphicsPsoSource* src = graphics_pso_ != nullptr ? graphics_pso_->graphics_source() : nullptr;
-        const bool depth_writes = src == nullptr || (src->desc.DepthStencilState.DepthEnable &&
-                                                     src->desc.DepthStencilState.DepthWriteMask != pso::D3D12DepthWriteMask::Zero);
-        if (depth_writes) {
-            aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
-                                              aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
-            aux.note_depth_modified();
-        }
-    }
-    if (bridge_.stats().draws_skipped != dropped) {
-        describe_dropped_draw("DrawInstanced", vertices, instances);
-    }
+    if (bridge_.stats().draws != drawn_before) { note_graphics_depth_written(aux, graphics_pso_); }
+    if (bridge_.stats().draws_skipped != dropped) { describe_dropped_draw("DrawInstanced", vertices, instances); }
 }
 
 namespace {
@@ -2863,16 +2864,7 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
         return;
     }
     CommandListAux& aux = aux_of(this);
-    const d3d::RootSignature* active_rs =
-        graphics_root_signature_ != nullptr
-            ? graphics_root_signature_
-            : ((graphics_pso_ != nullptr && graphics_pso_->graphics_source() != nullptr &&
-                graphics_pso_->graphics_source()->root_signature)
-                   ? &graphics_pso_->graphics_source()->root_signature->signature()
-                   : nullptr);
-    sync_depth_srvs_for_tables(*device_, aux, aux.graphics_srv_sync, active_rs, [&](size_t p) -> uint64_t {
-        return p < graphics_root_args_.size() && graphics_root_args_[p].kind == 1 ? graphics_root_args_[p].value : 0ull;
-    });
+    sync_graphics_depth_srvs(*device_, aux, graphics_root_signature_, graphics_pso_, graphics_root_args_);
     if (skip_rect_list_draw("DrawIndexedInstanced", indices, instances,
                             "indexed rectangle-list topology (not expanded; the title draws none)")) {
         return;
@@ -2880,19 +2872,8 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
     const uint64_t drawn_before = bridge_.stats().draws;
     const uint64_t dropped = bridge_.stats().draws_skipped;
     bridge_.DrawIndexedInstanced(indices, instances, start_index, base_vertex, start_instance);
-    if (bridge_.stats().draws != drawn_before && aux.bound_dsv.resource_id != 0 && !aux.bound_dsv.depth_read_only) {
-        const GraphicsPsoSource* src = graphics_pso_ != nullptr ? graphics_pso_->graphics_source() : nullptr;
-        const bool depth_writes = src == nullptr || (src->desc.DepthStencilState.DepthEnable &&
-                                                     src->desc.DepthStencilState.DepthWriteMask != pso::D3D12DepthWriteMask::Zero);
-        if (depth_writes) {
-            aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
-                                              aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
-            aux.note_depth_modified();
-        }
-    }
-    if (bridge_.stats().draws_skipped != dropped) {
-        describe_dropped_draw("DrawIndexedInstanced", indices, instances);
-    }
+    if (bridge_.stats().draws != drawn_before) { note_graphics_depth_written(aux, graphics_pso_); }
+    if (bridge_.stats().draws_skipped != dropped) { describe_dropped_draw("DrawIndexedInstanced", indices, instances); }
 }
 
 void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
@@ -2946,6 +2927,41 @@ void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
                 drop_table().record(id, DropTable::Reason::Bridge, true);
             }
         }
+    }
+}
+
+void CommandList::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
+    if (!usable()) { return; }
+    note_draw_for_dump();
+    if (graphics_pso_ == nullptr || graphics_pso_->mesh() == nullptr || !graphics_pso_->resolved()) {
+        DrawOutcome outcome(bridge_);
+        outcome.identities = graphics_pso_ != nullptr ? &graphics_pso_->shader_identities() : nullptr;
+        outcome.fallback = (graphics_pso_ != nullptr && !graphics_pso_->resolved() &&
+                            graphics_pso_->unsupported_reason().empty())
+                               ? Work::DrawsNoShaderModule : Work::DrawsMeshPipeline;
+        device_->note_skipped_draw();
+        describe_skipped_draw("DispatchMesh", x, y,
+                              graphics_pso_ == nullptr ? "no mesh pipeline state bound"
+                              : (!graphics_pso_->resolved() ? "pipeline state without shader modules"
+                                                            : "bound pipeline state is not a mesh pipeline"));
+        return;
+    }
+    if ((x == 0 || y == 0 || z == 0) && x <= bridge::kMaxIndirectWorkgroups && y <= bridge::kMaxIndirectWorkgroups &&
+        z <= bridge::kMaxIndirectWorkgroups) {
+        (void)bridge_.DispatchMesh(x, y, z);
+        return;
+    }
+    DrawOutcome outcome(bridge_);
+    outcome.identities = &graphics_pso_->shader_identities();
+    CommandListAux& aux = aux_of(this);
+    sync_graphics_depth_srvs(*device_, aux, graphics_root_signature_, graphics_pso_, graphics_root_args_);
+    const uint64_t drawn_before = bridge_.stats().draws;
+    const va_watch::ScopedWork work("DispatchMesh", outcome.identities->empty() ? 0 : outcome.identities->front());
+    const bool ok = bridge_.DispatchMesh(x, y, z);
+    if (bridge_.stats().draws != drawn_before) { note_graphics_depth_written(aux, graphics_pso_); }
+    if (!ok) {
+        device_->note_skipped_draw();
+        describe_dropped_draw("DispatchMesh", x, y);
     }
 }
 
@@ -5223,7 +5239,7 @@ constexpr com::MethodDesc kCommandListMethods[] = {
     CL::method<&H::RSSetShadingRate>("RSSetShadingRate"),                             // 126
     CL::method<&H::RSSetShadingRateImage>("RSSetShadingRateImage"),                   // 127
     CL::method<&H::XboxSlot<128>>("Xbox slot 128"),                                   // 128
-    CL::method<&H::XboxSlot<129>>("Xbox slot 129"),                                   // 129
+    CL::method<&H::DispatchMesh>("DispatchMesh (Xbox slot 129)"),                     // 129
     CL::stub(nullptr),                                                                // 130
     CL::method<&H::XboxSlot<131>>("Xbox slot 131 (register write)"),                  // 131
     CL::method<&H::XboxSlot<132>>("Xbox slot 132 (register write)"),                  // 132
