@@ -6,8 +6,10 @@
 // SetComputePipeline + SetBindGroup2 + DispatchCompute. The packet queues a 'copyBuffer' pass
 // command; at replay a run of consecutive copies is encoded with copyBufferToBuffer outside any pass.
 // An open render pass ends first. An open compute pass ends and is reopened after the run with the
-// same pipeline and bind groups (_reopenComputePassAround), so the dispatches that follow see the
-// state they had; the runtime sets the pipeline and group 0 again anyway.
+// same pipeline and bind groups 0..3 with their dynamic offsets (_reopenComputePassAround), so the
+// dispatches that follow see the state they had. The runtime relies on it: after a run of copy
+// packets it sets a pipeline or group only when the stage's own state changed
+// (runtime/gpu/state_bridge.cpp prepare_ro_pack).
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6WgpuPassBufferCopyOps) and Node CommonJS.
 (function (root) {
