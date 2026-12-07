@@ -3816,7 +3816,10 @@ class WgpuCommandProcessor {
     const hasDrawRec = Boolean(dt && typeof dt.recordPassCmdDraw === 'function');
     const wantTime = hasDrawRec && (typeof dt.needsDrawTiming !== 'function' || dt.needsDrawTiming());
     const t0 = wantTime ? defaultNowMs() : 0;
+    const pp = this._presentPolicy; // #2419 present_policy.js: note draws skipped in swapchain passes
+    const skipsBefore = pp ? this._skippedDrawCount + this._pendingAsyncPipelineSkips : 0;
     const res = this._passDispatch.executePresentRenderDraw(this, drawOpName, cmd, isIndexed, indirectBuffer);
+    if (pp && this._skippedDrawCount + this._pendingAsyncPipelineSkips !== skipsBefore) pp.noteSkippedDraw(this._presentState);
     if (hasDrawRec) dt.recordPassCmdDraw(wantTime ? defaultNowMs() - t0 : 0);
     return res;
   }
