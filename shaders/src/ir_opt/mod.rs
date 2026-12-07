@@ -87,6 +87,7 @@ mod math_casts;
 mod promote_ro_private;
 mod retype_locals;
 mod retype_u32_to_f32;
+mod scoped_single_def;
 mod simplify;
 mod type_infer;
 mod wgsl_safety;
@@ -95,6 +96,8 @@ mod wgsl_safety;
 mod tests_compute_perf;
 #[cfg(test)]
 mod tests_dispatch_loops_coalesce;
+#[cfg(test)]
+mod tests_scoped_single_def;
 
 pub use self::cfg_coalesce::CfgCoalesceStats;
 pub use self::coalesce_locals::{
@@ -137,6 +140,7 @@ use self::licm::hoist_loop_invariant_code_with_ctx;
 use self::local_forward::forward_local_loads;
 use self::retype_locals::retype_f32_locals_to_u32;
 use self::retype_u32_to_f32::retype_u32_locals_to_f32;
+use self::scoped_single_def::promote_scoped_single_def_locals;
 use self::simplify::{collapse_single_use_chained_bitcasts, simplify_expressions};
 
 /// Maximum fixed-point optimization iterations per function.
@@ -693,6 +697,10 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         // 4b. Write-once / single-dominating-def local SSA promotion (#2419).
         let single_def_promoted = promote_single_def_locals(ctx.global_variables, func);
         pass.locals_forwarded += single_def_promoted;
+
+        // 4c. Scoped single-def `var` -> `let`: one store in any block preceding every load in
+        //     that same block (#2419).
+        pass.locals_forwarded += promote_scoped_single_def_locals(func);
 
         // 5. Dispatch-invariant `arrayLength` / clamp hoisting.
         hoist_dispatch_invariant_array_lengths(ctx, func, &mut pass);
