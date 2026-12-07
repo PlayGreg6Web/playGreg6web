@@ -165,6 +165,8 @@
         lazyHolds: cache._lazyPso && cache._lazyPso.stats ? cache._lazyPso.stats.holds | 0 : 0,
       };
       if (processor && processor._pendingRangedPipelines) out.ranged = snapshotRanged(processor, t);
+      // Interval occupancy from async_pipeline_slot_policy.js (reset at each log line).
+      out.occ = cache._slotPolicy && typeof cache._slotPolicy.snapshot === 'function' ? cache._slotPolicy.snapshot(true) : null;
       return out;
     }
 
@@ -264,6 +266,10 @@
             ` rbYields=${p.readbackYields} capYields=${p.capacityYields} syncMs=${Math.round(p.syncMs)} maxSyncMs=${Math.round(p.maxSyncMs)}}`
         );
       }
+    }
+    if (s.occ) {
+      const occMod = root && root.PlayGta6AsyncPipelineSlotPolicy ? root.PlayGta6AsyncPipelineSlotPolicy : null;
+      if (occMod) parts.push(occMod.formatFragment(s.occ));
     }
     return parts.join(' ');
   }
