@@ -913,6 +913,10 @@ else()
     target_link_libraries(test_xbox105_and_indirect_view_args PRIVATE playgta6_core)
     add_test(NAME playgta6_xbox105_and_indirect_view_args_tests COMMAND test_xbox105_and_indirect_view_args)
 
+    add_executable(test_indirect_mesh_telemetry ../tests/test_indirect_mesh_telemetry.cpp)
+    target_link_libraries(test_indirect_mesh_telemetry PRIVATE playgta6_core)
+    add_test(NAME playgta6_indirect_mesh_telemetry_tests COMMAND test_indirect_mesh_telemetry)
+
     add_executable(test_uav_home_reloc_and_clamp_batch ../tests/test_uav_home_reloc_and_clamp_batch.cpp)
     target_link_libraries(test_uav_home_reloc_and_clamp_batch PRIVATE playgta6_core)
     add_test(NAME playgta6_uav_home_reloc_and_clamp_batch_tests COMMAND test_uav_home_reloc_and_clamp_batch)

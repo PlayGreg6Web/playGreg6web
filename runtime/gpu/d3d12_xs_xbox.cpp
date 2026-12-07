@@ -2793,9 +2793,7 @@ void CommandList::SetPipelineStateX(com::CallContext& ctx) {
         note("SetPipelineState: no staged pipeline state and invalid argument " + hex(pointer));
         return;
     }
-    auto* pso = static_cast<PipelineState*>(state.get());
-    last_pso_was_compute_ = pso->is_compute();
-    bind_pipeline(pso);
+    bind_pipeline(static_cast<PipelineState*>(state.get()));
 }
 
 namespace {
@@ -2904,17 +2902,22 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::NullSignature);
         return;
     }
+    args = resource(InterfaceArg<IResourceHost>::resolve(ctx.int_arg(3)));
+    const uint64_t count_pointer = ctx.int_arg(5);
+    count = count_pointer != 0 ? resource(InterfaceArg<IResourceHost>::resolve(count_pointer)) : nullptr;
     switch (signature->work_type()) {
     case CommandSignature::kIndirectArgDraw: e.kind = bridge::IndirectKind::Draw; break;
     case CommandSignature::kIndirectArgDrawIndexed: e.kind = bridge::IndirectKind::DrawIndexed; break;
     case CommandSignature::kIndirectArgDispatch: e.kind = bridge::IndirectKind::Dispatch; break;
     case CommandSignature::kIndirectArgDispatchMesh:
         // G66: the bound graphics pipeline must be an emulated mesh pipeline.
+        e.kind = bridge::IndirectKind::DispatchMesh;
+        kind_known = true;
+        skip_pso = graphics_pso_;
         if (graphics_pso_ == nullptr || graphics_pso_->mesh() == nullptr || !graphics_pso_->resolved()) {
             skip(xbox::Counter::IndirectMeshSkipped, IndirectSkipReason::MeshNoPipeline);
             return;
         }
-        e.kind = bridge::IndirectKind::DispatchMesh;
         break;
     case CommandSignature::kIndirectArgXbox105: {
         // Xbox-only 12-byte group-count dispatch: route according to the most recently bound
@@ -2924,22 +2927,29 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         const bool mesh_ready = mesh_bound && graphics_pso_->resolved();
         const bool compute_ready = compute_pso_ != nullptr && compute_pso_->resolved();
         if (last_pso_was_compute_ && compute_pso_ != nullptr) {
-            if (!compute_ready) {
-                skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
-                return;
-            }
             e.kind = bridge::IndirectKind::Dispatch;
-        } else if (!last_pso_was_compute_ && mesh_bound) {
-            if (!mesh_ready) {
+            if (!compute_ready) {
+                kind_known = true;
+                skip_pso = compute_pso_;
                 skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
                 return;
             }
+        } else if (!last_pso_was_compute_ && mesh_bound) {
             e.kind = bridge::IndirectKind::DispatchMesh;
+            if (!mesh_ready) {
+                kind_known = true;
+                skip_pso = graphics_pso_;
+                skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
+                return;
+            }
         } else if (mesh_ready) {
             e.kind = bridge::IndirectKind::DispatchMesh;
         } else if (compute_ready) {
             e.kind = bridge::IndirectKind::Dispatch;
         } else {
+            skip_pso = last_pso_was_compute_
+                           ? (compute_pso_ != nullptr ? compute_pso_ : graphics_pso_)
+                           : (graphics_pso_ != nullptr ? graphics_pso_ : compute_pso_);
             skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
             return;
         }
@@ -2950,9 +2960,6 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         return;
     }
     kind_known = true;
-    args = resource(InterfaceArg<IResourceHost>::resolve(ctx.int_arg(3)));
-    const uint64_t count_pointer = ctx.int_arg(5);
-    count = count_pointer != 0 ? resource(InterfaceArg<IResourceHost>::resolve(count_pointer)) : nullptr;
     const bool graphics = e.kind != bridge::IndirectKind::Dispatch;
     PipelineState* pso = graphics ? graphics_pso_ : compute_pso_;
     skip_pso = pso;

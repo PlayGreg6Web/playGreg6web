@@ -2113,6 +2113,7 @@ void CommandList::reset(PipelineState* initial_state) {
     bridge::prune::clear_and_trim_vector(pinned_, bridge::prune::kCmdListEntryFloor);
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
+    last_pso_was_compute_ = false;
     aux_of(this).reset_all();
     bridge_.Reset(nullptr);
     bridge_.SetMeshPipelineState(nullptr);
@@ -2165,6 +2166,7 @@ void CommandList::ClearState(InterfaceArg<IPipelineStateHost> state) {
     // Keep the recorded packets; drop the bound state to D3D12 defaults and rebind `state`.
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
+    last_pso_was_compute_ = false;
     graphics_root_args_ = {};
     graphics_root_signature_ = nullptr;
     vertex_buffers_ = {};
@@ -2188,6 +2190,7 @@ void CommandList::ClearState(InterfaceArg<IPipelineStateHost> state) {
 }
 
 void CommandList::bind_pipeline(PipelineState* state) {
+    last_pso_was_compute_ = state->is_compute();
     CommandListAux& aux = aux_of(this);
     if (state->resolved()) {
         if (state->is_compute()) {
@@ -4271,9 +4274,9 @@ void CommandList::WriteValue64(uint64_t address, uint32_t a2, uint64_t value, ui
         note("ID3D12GraphicsCommandList Xbox slot 74: invalid address " + hex(address));
         return;
     }
-    if (a2 != 7 || a4 != 1) {
+    if (a2 != 7 || (a4 != 0 && a4 != 1)) {
         note("ID3D12GraphicsCommandList Xbox slot 74: arguments " + hex(a2) + ", " + hex(a4) +
-             " differ from the observed (7, 1); not interpreted");
+             " differ from the observed (7, 0)/(7, 1); not interpreted");
     }
     immediate_writes_.push_back(ImmediateWrite{address, value, 8});
 }
