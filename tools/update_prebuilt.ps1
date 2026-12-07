@@ -97,7 +97,10 @@ if ($Web) {
             --out-dir (Join-Path $tmp "web\dist") --web-dir (Join-Path $tmp "web")
         if ($LASTEXITCODE -ne 0) { throw "build failed (existing prebuilt left untouched; partial build in $tmp)" }
     } finally { Pop-Location }
-    Invoke-Native python (Join-Path $PSScriptRoot "prebuilt_web.py") stamp --repo $repo --dest $tmp --shader-pack (Join-Path $tmp "build\staged-shaders\$(Split-Path -Leaf $ShaderPack)")
+    $stagedPack = Join-Path $tmp "build\staged-shaders\splash.wgsl.pack"
+    if (-not (Test-Path -LiteralPath $stagedPack)) { $stagedPack = Join-Path $tmp "build\staged-shaders\$(Split-Path -Leaf $ShaderPack)" }
+    if (-not (Test-Path -LiteralPath $stagedPack)) { $stagedPack = $ShaderPack }
+    Invoke-Native python (Join-Path $PSScriptRoot "prebuilt_web.py") stamp --repo $repo --dest $tmp --shader-pack $stagedPack
     if ($LASTEXITCODE -ne 0) { throw "stamp failed" }
     Invoke-Native python (Join-Path $PSScriptRoot "prebuilt_web.py") swap --new $tmp --target $target
     if ($LASTEXITCODE -ne 0) { throw "swap failed" }

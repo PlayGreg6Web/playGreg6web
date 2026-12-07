@@ -38,9 +38,16 @@ What it does, in order:
      with the capped split flags (`--split-modules 2 --split-strategy capped
      --link-guest-boot --browser-boot-exports --proxy-to-pthread --strip --no-link-opt`)
      when `runtime.wasm`/`runtime.js` is missing or stale.
-   - Optional `--shader-pack FILE`: atomically stages `<pack>` and any sibling
-     `<pack>.reflect.json` / `reflection-manifest.json` sidecars into a gitignored
-     staging directory served at `/shaders/`.
+   - Optional `--shader-pack FILE`: stages it as `splash.wgsl.pack` (the name the loader prefers) with
+     its sidecars (`.reflect.json`, `.prewarm.pg6w`, `.wgslmeta.json`, ..., `reflection-manifest.json`,
+     README) into a gitignored directory served at `/shaders/` (or serves it in place when that is
+     unambiguous), fails fast on a missing/non-WGPK pack, and after the run reports `pack_mismatch`
+     (another pack, entry count or size was loaded) or `smoke_demo` instead of `ok`
+     (see `shader_pack_guard.py`). A streamed WGPK v2 pack (v2 header + `.reflect.json`, low-RAM / v2
+     streaming mode) keeps its own name instead, since the loader streams from `/shaders/<name>`.
+     Pass `--shader-pack <file>`; it is staged at `<shaders dir>/splash.wgsl.pack`, served as
+     `/shaders/splash.wgsl.pack` whatever `--web-dir` is (the server's pack URL is checked before Chrome
+     starts), and a run that loaded another pack or drew nothing from it is `pack_mismatch`/`pack_no_draws`.
 2. Local server + Chrome CDP session:
    - Picks a free localhost port (or `--port`), starts `server/serve_local.py` with
      `COOP`/`COEP` headers, and waits until `/api/status` responds.
@@ -117,6 +124,7 @@ import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
 import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
+import shader_pack_guard  # noqa: E402
 import artifact_stamps  # noqa: E402
 import shader_pack_freshness  # noqa: E402
 import bcpack_browser_config  # noqa: E402
@@ -1704,9 +1712,21 @@ def _discover_shader_pack_name_in_dir(shaders_dir: Path) -> str | None:
     return names[0]
 
 
+def shader_pack_served_name(shader_pack: Path) -> str:
+    """File name the loader fetches the pack under: its own for a streamed WGPK v2 pack, else `splash.wgsl.pack`.
+
+    In v2 streaming mode the loader streams (HTTP Range) from the server's `/shaders/<name>`, so the pack
+    keeps its name; otherwise it only asks for `splash.wgsl.pack` (then the bundled fallback).
+    """
+    return shader_pack.name if is_streamable_wgpk_v2_pack(shader_pack) else shader_pack_guard.CANONICAL_PACK_NAME
+
+
 def can_serve_shader_pack_in_place(shader_pack: Path) -> bool:
-    """Return True when `serve_local.py --shaders <shader_pack.parent>` selects `shader_pack` directly."""
-    if not shader_pack.is_file():
+    """True when `shader_pack` already has its served name and `serve_local.py --shaders <parent>` selects it.
+
+    A pack under any other name must be staged under the served name, however large it is.
+    """
+    if shader_pack.name != shader_pack_served_name(shader_pack) or not shader_pack.is_file():
         return False
     discovered = _discover_shader_pack_name_in_dir(shader_pack.parent)
     return discovered == shader_pack.name
@@ -1754,68 +1774,13 @@ def plan_shader_staging(
     *,
     prefer_in_place: bool = False,
 ) -> list[dict[str, str]]:
-    """Plan zero-copy/atomic staging of `--shader-pack` plus `<pack>.reflect.json` and `reflection-manifest.json`."""
+    """Plan serving `--shader-pack`: staged under its served name (+ renamed sidecars), or in place when unambiguous."""
     if shader_pack is None:
         return []
     in_place = bool(prefer_in_place and can_serve_shader_pack_in_place(shader_pack))
-    target_dir = shader_pack.parent if in_place else stage_dir
-    method = "in_place" if in_place else "hardlink_or_copy"
-    entries: list[dict[str, str]] = [
-        {
-            "kind": "shader_pack",
-            "src": str(shader_pack),
-            "dst": str(target_dir / shader_pack.name),
-            "name": shader_pack.name,
-            "method": method,
-        }
-    ]
-    # Primary sidecar convention (tools/stage_reflection_sidecar.py): `<pack>.reflect.json`
-    sidecar_primary = Path(str(shader_pack) + ".reflect.json")
-    if sidecar_primary.is_file():
-        entries.append(
-            {
-                "kind": "stage_reflection",
-                "src": str(sidecar_primary),
-                "dst": str(target_dir / sidecar_primary.name),
-                "name": sidecar_primary.name,
-                "method": method,
-            }
-        )
-    else:
-        alt = shader_pack.with_suffix(".reflect.json")
-        if alt != sidecar_primary and alt.is_file():
-            entries.append(
-                {
-                    "kind": "stage_reflection",
-                    "src": str(alt),
-                    "dst": str(target_dir / alt.name),
-                    "name": alt.name,
-                    "method": method,
-                }
-            )
-    manifest = shader_pack.parent / "reflection-manifest.json"
-    if manifest.is_file():
-        entries.append(
-            {
-                "kind": "reflection_manifest",
-                "src": str(manifest),
-                "dst": str(target_dir / manifest.name),
-                "name": manifest.name,
-                "method": method,
-            }
-        )
-    # `.prewarm.pg6w`: pipeline warm list shipped with the pack (tools/pack_prewarm_list.py, #2419).
-    for kind, suffix in (
-        ("stage_interstage", ".interstage.json"),
-        ("shader_stamp", ".stamp.json"),
-        ("pipeline_prewarm", ".prewarm.pg6w"),
-    ):
-        side = Path(str(shader_pack) + suffix)
-        if side.is_file():
-            entries.append(
-                {"kind": kind, "src": str(side), "dst": str(target_dir / side.name), "name": side.name, "method": method}
-            )
-    return entries
+    return shader_pack_guard.plan_staging(
+        shader_pack, stage_dir, in_place=in_place, served_name=shader_pack_served_name(shader_pack)
+    )
 
 
 def _prune_stale_staged_shader_packs(stage_dir: Path, keep_names: set[str]) -> None:
@@ -1829,7 +1794,7 @@ def _prune_stale_staged_shader_packs(stage_dir: Path, keep_names: set[str]) -> N
             lower = entry.name.lower()
             if (
                 lower.endswith(
-                    (".wgsl.pack", ".wgpk", ".reflect.json", ".interstage.json", ".stamp.json", ".prewarm.pg6w")
+                    (".wgsl.pack", ".wgpk", ".reflect.json", ".interstage.json", ".stamp.json", ".prewarm.pg6w", ".wgslmeta.json")
                 )
                 and entry.is_file()
             ):
@@ -1906,19 +1871,28 @@ def prepare_shader_serving_dir(
     """Resolve the `/shaders/` serving directory without copying multi-GB packs unnecessarily.
 
     - When `prefer_in_place=True` (e.g. WGPK v2 / large packs > 64 MiB), serves `shader_pack.parent`
-      directly in place whenever `serve_local.py` would discover `shader_pack` as the active pack
+      directly in place when the pack already has its served name (`shader_pack_served_name`:
+      `splash.wgsl.pack`, or its own name for a streamed v2 pack) and `serve_local.py` selects it
       (zero copy, works across drives).
-    - Otherwise stages into `stage_dir` using zero-copy hardlinks first (`os.link`); if a cross-volume
-      hardlink fails and in-place serving is unambiguous, serves `shader_pack.parent` in place rather
-      than copying multi-GB packs; only falls back to `atomic_copy_file` when isolated staging is required.
+    - Otherwise stages it under the served name into `stage_dir` using zero-copy hardlinks first
+      (`os.link`); a failed cross-volume hardlink serves in place when that is allowed (above), else
+      copies. A pack under another name is never served in place: the loader would not ask for it.
+    - Either way, verifies by file size that the served pack is the given pack.
     """
     if not shader_pack.is_file():
         raise RunnerError(f"shader pack not found: {basename_label(shader_pack)}")
 
+    def verified(served_dir: Path, staged: list[dict[str, Any]]) -> tuple[Path, list[dict[str, Any]]]:
+        try:
+            shader_pack_guard.verify_staged(served_dir, shader_pack, staged[0]["name"])
+        except shader_pack_guard.PackGuardError as exc:
+            raise RunnerError(str(exc)) from exc
+        return served_dir, staged
+
     in_place_ok = can_serve_shader_pack_in_place(shader_pack)
     if prefer_in_place and in_place_ok:
         planned = plan_shader_staging(shader_pack, stage_dir, prefer_in_place=True)
-        return (
+        return verified(
             shader_pack.parent,
             [
                 {
@@ -1963,7 +1937,7 @@ def prepare_shader_serving_dir(
             except OSError:
                 # Avoid copying a multi-GB pack across drives when in-place serving is unambiguous.
                 if idx == 0 and in_place_ok:
-                    return (
+                    return verified(
                         shader_pack.parent,
                         [
                             {
@@ -1973,7 +1947,7 @@ def prepare_shader_serving_dir(
                                 "linked": False,
                                 "method": "in_place",
                             }
-                            for p in planned
+                            for p in plan_shader_staging(shader_pack, stage_dir, prefer_in_place=True)
                         ],
                     )
                 copy_fn(src, dst)
@@ -1988,7 +1962,7 @@ def prepare_shader_serving_dir(
                 "method": method,
             }
         )
-    return stage_dir, staged
+    return verified(stage_dir, staged)
 
 
 def atomic_write_bytes(payload: bytes, dst: Path) -> None:
@@ -9155,7 +9129,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--exe", type=Path, help="game executable for recompilation (default $PLAYGTA6_EXE)")
     p.add_argument("--boot-dir", type=Path, help="recompiled boot directory served at /boot/ (default work/recomp_build)")
     p.add_argument("--game-dir", type=Path, help="local game directory served at /game/ (default $GTA6_GAME_DIR)")
-    p.add_argument("--shader-pack", type=Path, help="WGPK shader pack (+ optional <pack>.reflect.json sidecar)")
+    p.add_argument("--shader-pack", type=Path, help="WGPK shader pack (+ sidecars); staged as <shaders dir>/splash.wgsl.pack, served at /shaders/splash.wgsl.pack (a streamed v2 pack keeps its name)")
     p.add_argument(
         "--allow-stale-pack",
         action="store_true",
@@ -10052,7 +10026,12 @@ def _run(
             raise RunnerError(f"{step['stage']} failed: {exc}") from exc
 
     staged_shaders: list[dict[str, Any]] = []
+    expected_pack: shader_pack_guard.PackIdentity | None = None
     if shader_pack is not None:
+        try:
+            expected_pack = shader_pack_guard.read_pack_identity(shader_pack, shader_pack_served_name(shader_pack))
+        except shader_pack_guard.PackGuardError as exc:
+            raise RunnerError(str(exc)) from exc
         effective_shaders_dir, staged_shaders = prepare_shader_serving_dir(
             shader_pack,
             shader_stage_dir,
@@ -10181,16 +10160,25 @@ def _run(
             cold_kwargs["compute_no_skip"] = True
         if bcpack_cfg.active_path is not None:
             cold_kwargs["bcpack_tables_path"] = bcpack_cfg.active_path
+        if expected_pack is not None:
+            cold_kwargs["wait_server_fn"] = shader_pack_guard.checked_server_wait(
+                wait_for_server_ready, expected_pack, RunnerError
+            )
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
         else:
             _classify_session_fault(session)
+        pack_guard = shader_pack_guard.guard_session(session, expected_pack, args.smoke)
         if stale_dump_warning is not None and stale_dump_warning not in session.warnings:
             session.warnings.append(stale_dump_warning)
 
         cold_has_report = bool(
-            session.ok or session.final_probe or session.presents or session.status in ("ok", "fault")
+            session.ok
+            or session.final_probe
+            or session.presents
+            or session.status in ("ok", "fault")
+            or pack_guard.status is not None
         )
         cold_report: dict[str, Any] | None = None
         if cold_has_report:
@@ -10208,7 +10196,7 @@ def _run(
                 boot_options=resolved_boot_options,
             )
 
-        if warm_boot_check and cold_report is not None and effective_profile_dir is not None:
+        if warm_boot_check and pack_guard.status is None and cold_report is not None and effective_profile_dir is not None:
             # Flush cold-pass logs and report BEFORE launching the warm pass so a warm-pass failure
             # never loses the cold pass's artifacts.
             cold_boot_log_path = run_dir / "boot.log"
@@ -10487,8 +10475,13 @@ def _run(
     if stopped_on_fault:
         report_path.write_text(json.dumps(loaded_report, indent=2) + "\n", encoding="utf-8")
     digest_text = digest(loaded_report, session.exit_code, boot_log_lines=boot_log_lines)
+    if pack_guard.status is not None:
+        digest_text = f"{pack_guard.banner()}\n{digest_text}"
     (run_dir / "digest.txt").write_text(digest_text + "\n", encoding="utf-8")
     print(digest_text)
+    if pack_guard.status is not None:
+        print(pack_guard.banner(), file=sys.stderr)
+        return 4
     stop_line = stop_message.select(loaded_report, HARD_STOPS_TEXT(), run_dir)
     if stop_line:
         stop_message.emit(stop_line)
