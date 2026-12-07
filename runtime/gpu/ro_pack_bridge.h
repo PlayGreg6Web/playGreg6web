@@ -259,6 +259,13 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
 // packet (wasm_boot: the bundled browser worker). The native executor keeps the compute copy.
 void set_copy_buffer_packet(bool on) noexcept;
 bool copy_buffer_packet() noexcept;
+// Enables the packet path for one boot (the bundled browser worker implements CopyBuffer, opcode 57),
+// restoring the embedding host's prior mode.
+struct ScopedCopyBufferPacket {
+    bool previous = copy_buffer_packet();
+    ScopedCopyBufferPacket() { set_copy_buffer_packet(true); }
+    ~ScopedCopyBufferPacket() { set_copy_buffer_packet(previous); }
+};
 
 // Whether `op` goes out as a CopyBuffer packet: the switch is on, the op copies something, and source
 // and destination differ (copyBufferToBuffer cannot copy within one buffer).

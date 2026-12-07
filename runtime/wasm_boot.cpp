@@ -670,14 +670,6 @@ struct ScopedGpuTextureCopy {
     }
 };
 
-// The bundled browser worker implements CopyBuffer (opcode 57): runtime copies go out as one
-// copyBufferToBuffer packet instead of a compute copy. Only for this boot, like the two above.
-struct ScopedGpuBufferCopy {
-    bool previous = gpu::ro_pack::copy_buffer_packet();
-    ScopedGpuBufferCopy() { gpu::ro_pack::set_copy_buffer_packet(true); }
-    ~ScopedGpuBufferCopy() { gpu::ro_pack::set_copy_buffer_packet(previous); }
-};
-
 struct ScopedDeviceOptions {
     bool installed = false;
     // The stage reflection sidecar load reads through the boot's httpfs callbacks and logs through
@@ -874,7 +866,6 @@ void wasm_off_thread_fault() {
     }
     std::abort();
 }
-
 
 std::string sanitize_shader_pack_env_path(std::string_view raw) {
     size_t start = 0;
@@ -1488,7 +1479,7 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
 #endif
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;
-    ScopedGpuBufferCopy gpu_buffer_copy_guard;
+    gpu::ro_pack::ScopedCopyBufferPacket gpu_buffer_copy_guard;
     const guest::BootResult boot = guest::run_boot(program_boot.config);
     if (const auto active_bcpack = os::bcpack::active_tables()) {
         result.bcpack_tables_loaded = true;
@@ -1644,7 +1635,7 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
 #endif
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;
-    ScopedGpuBufferCopy gpu_buffer_copy_guard;
+    gpu::ro_pack::ScopedCopyBufferPacket gpu_buffer_copy_guard;
     const guest::BootResult boot = guest::run_boot(boot_cfg);
     if (const auto active_bcpack = os::bcpack::active_tables()) {
         result.bcpack_tables_loaded = true;
