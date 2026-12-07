@@ -134,6 +134,11 @@ impl DseContext<'_> {
     ) -> (LocalBits, LocalBits) {
         let mut live_body_entry = LocalBits::new(self.num_locals);
         let mut live_cont_entry = LocalBits::new(self.num_locals);
+        // A one-shot loop (no `continue`, no `break_if`, body never reaches `continuing`) has no
+        // back edge, so one backward pass is exact. Skipping the confirming second pass keeps
+        // nests of such loops (multi-level exits from the CFG structurer) linear, not 2^depth.
+        let one_shot =
+            !has_break_if && !block_has_direct_continue(body) && block_never_falls_through(body);
 
         for _ in 0..MAX_LOOP_LIVENESS_ITERS {
             let mut cont_live = live_body_entry.clone();
@@ -147,7 +152,7 @@ impl DseContext<'_> {
 
             let changed_cont = live_cont_entry.union_with(&cont_live);
             let changed_body = live_body_entry.union_with(&body_live);
-            if !changed_cont && !changed_body {
+            if one_shot || (!changed_cont && !changed_body) {
                 return (live_body_entry, live_cont_entry);
             }
         }
@@ -484,3 +489,29 @@ pub(super) fn eliminate_dead_stores(func: &mut Function, stats: &mut IrOptStats)
     }
     func.body = body;
 }
+
+/// `true` iff `block` contains a `Continue` targeting the immediately enclosing `Loop`.
+fn block_has_direct_continue(block: &Block) -> bool {
+    block.iter().any(|stmt| match stmt {
+        Statement::Continue => true,
+        Statement::Block(inner) => block_has_direct_continue(inner),
+        Statement::If { accept, reject, .. } => {
+            block_has_direct_continue(accept) || block_has_direct_continue(reject)
+        }
+        Statement::Switch { cases, .. } => cases.iter().any(|c| block_has_direct_continue(&c.body)),
+        _ => false,
+    })
+}
+
+/// `true` iff control can never run off the end of `block`.
+fn block_never_falls_through(block: &Block) -> bool {
+    block.iter().any(|stmt| match stmt {
+        Statement::Break | Statement::Continue | Statement::Return { .. } | Statement::Kill => true,
+        Statement::Block(inner) => block_never_falls_through(inner),
+        Statement::If { accept, reject, .. } => {
+            block_never_falls_through(accept) && block_never_falls_through(reject)
+        }
+        _ => false,
+    })
+}
+
