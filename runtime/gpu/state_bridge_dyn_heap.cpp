@@ -51,6 +51,7 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
         const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
         const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
         ro_pack_pin_scratch_.push_back(params_ring);
+        bool copy_dispatched = false;
         for (const dyn_heap::CopyOp& c : dyn_copies_scratch_) {
             ro_pack::CopyOp op{};
             op.src_buffer_id = c.resource_id;
@@ -59,14 +60,19 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
             op.word_len = static_cast<uint32_t>(c.bytes / 4u);
             const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id,
                                                                 op.dst_buffer_id, encoder_);
-            copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
-                              copy_bg, params_ring, op);
+            copy_dispatched |= copy_params_.emit(
+                encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, copy_bg,
+                params_ring, op);
             ro_pack_pin_scratch_.push_back(op.src_buffer_id);
             ro_pack_pin_scratch_.push_back(copy_bg);
         }
-        compute_pipeline_bound_ = 0;
-        compute_groups_.clear();
-        compute_pass_valid_ = false;
+        // CopyBuffer packets leave an open compute pass's pipeline and groups to the consumer's reopen
+        // (see prepare_ro_pack); a copy dispatch replaced them.
+        if (copy_dispatched || !compute_pass_valid_) {
+            compute_pipeline_bound_ = 0;
+            compute_groups_.clear();
+            compute_pass_valid_ = false;
+        }
     }
     note_recorded_resources(ro_pack_pin_scratch_);
     return true;

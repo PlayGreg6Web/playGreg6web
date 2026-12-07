@@ -8169,7 +8169,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         encoder_.break_merge();
     }
     const size_t segment_begin = encoder_.size();
-    ro_pack::emit_gpu_ordered_header_copy(
+    bool copy_dispatched = ro_pack::emit_gpu_ordered_header_copy(
         encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
         [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
         slice.buffer_id, slice.byte_offset, ro_pack_plan_scratch_.header_words, ro_pack::kMinSliceBytes / 4u);
@@ -8186,7 +8186,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     }
     // #2419: the copies' params go up as one WriteBuffer per run of adjacent ring slots, and the copy
     // pipeline is set once for the run (was WriteBuffer + SetComputePipeline per copy).
-    copy_params_.emit_batch(
+    copy_dispatched |= copy_params_.emit_batch(
         encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, params_ring,
         kRootConstantAlignment, ro_pack_plan_scratch_.copies, [&](const ro_pack::CopyOp& op) {
             const uint32_t copy_bg =
@@ -8203,16 +8203,22 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     for (uint32_t j = 0; out_direct != nullptr && j < out_direct->count; ++j) {
         ro_pack_pin_scratch_.push_back(out_direct->b[j].buffer_id);
     }
-    compute_pipeline_bound_ = 0;
-    if (end_open_render_pass || !compute_pass_valid_ || compute_groups_.empty()) {
-        compute_groups_.clear();
-        compute_pass_valid_ = false;
-    } else {
-        // The copies ran in the open compute pass and bound only group 0: the pass keeps the stage's
-        // other groups (WebGPU keeps bind groups across SetPipeline), so only group 0 is set again.
-        compute_groups_[0].bind_group_id = 0;
-        compute_groups_[0].clear_offsets();
-        compute_groups_[0].member = 0;
+    // Copies that all went out as CopyBuffer packets leave an open compute pass's state alone: the
+    // consumer ends the pass around the run and reopens it with the same pipeline and bind groups 0..3
+    // (wgpu_pass_buffer_copy_ops.js), so what is tracked as bound still is and the dispatch that
+    // follows sets only what it changes.
+    if (end_open_render_pass || !compute_pass_valid_ || copy_dispatched) {
+        compute_pipeline_bound_ = 0;
+        if (end_open_render_pass || !compute_pass_valid_ || compute_groups_.empty()) {
+            compute_groups_.clear();
+            compute_pass_valid_ = false;
+        } else {
+            // The copies ran in the open compute pass and bound only group 0: the pass keeps the stage's
+            // other groups (WebGPU keeps bind groups across SetPipeline), so only group 0 is set again.
+            compute_groups_[0].bind_group_id = 0;
+            compute_groups_[0].clear_offsets();
+            compute_groups_[0].member = 0;
+        }
     }
     note_recorded_resources(ro_pack_pin_scratch_);
     ro_pack::note_plan(ro_pack_plan_scratch_);
