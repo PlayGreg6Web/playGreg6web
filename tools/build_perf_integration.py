@@ -5,7 +5,7 @@ Boot studies measure several unmerged performance PRs together. This script merg
 fixed order (tools/perf_integration_prs.txt) so nobody re-does the same merges and conflict
 resolutions by hand. `perf/integration` is a throwaway branch: never a PR, never merged to main.
 
-Usage: build_perf_integration.py [--config FILE] [--workdir DIR] [--push] [--no-gh-check]
+Usage: build_perf_integration.py [--config FILE] [--workdir DIR] [--branch NAME] [--push] [--no-gh-check]
 
 * Starts from a fresh origin/main in a detached worktree (default: <git-dir>/perf-integration-wt),
   fetches each PR head (refs/pull/N/head) and runs `git merge --no-ff`. The merge commit message
@@ -15,7 +15,9 @@ Usage: build_perf_integration.py [--config FILE] [--workdir DIR] [--push] [--no-
 * On a conflict nobody has resolved yet the script stops, prints the conflicting files and leaves
   the worktree in the conflicted state. Resolve, commit, then run the script again.
 * PRs that are no longer open (merged/closed) are skipped with a note unless --no-gh-check.
-* --push force-pushes refs/heads/perf/integration to origin and nothing else.
+* --branch NAME builds a different branch (must start with "perf/integration"), e.g. perf/integration-next,
+  so a run that boots from perf/integration is not disturbed while the next set is assembled.
+* --push force-pushes refs/heads/<branch> (default perf/integration) to origin and nothing else.
 Exit codes: 0 ok, 1 error, 2 unresolved conflict.
 """
 import argparse
@@ -82,9 +84,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--workdir", help="worktree to build in (default: <git-dir>/perf-integration-wt)")
-    ap.add_argument("--push", action="store_true", help="force-push %s to origin" % BRANCH)
+    ap.add_argument("--branch", default=BRANCH, help="branch to build and push (default %(default)s; must start with perf/integration)")
+    ap.add_argument("--push", action="store_true", help="force-push the branch to origin")
     ap.add_argument("--no-gh-check", action="store_true", help="do not ask gh whether each PR is still open")
     args = ap.parse_args()
+    branch = args.branch
+    if not re.fullmatch(r"perf/integration[A-Za-z0-9._/-]*", branch):
+        sys.exit("--branch must start with perf/integration (got %r)" % branch)
 
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     gitdir = os.path.abspath(os.path.join(repo, run(repo, "rev-parse", "--git-common-dir").stdout.strip()))
@@ -116,7 +122,7 @@ def main():
             print("#%d (%s) already contained, skipped" % (n, sha[:10]))
             skipped.append((n, "already contained"))
             continue
-        msg = "perf/integration: merge PR #%d%s at %s" % (n, " (%s)" % name if name else "", sha[:10])
+        msg = "%s: merge PR #%d%s at %s" % (branch, n, " (%s)" % name if name else "", sha[:10])
         r = run(wt, "merge", "--no-ff", "-m", msg, sha, check=False)
         if r.returncode != 0:
             bad = unresolved_files(wt)
@@ -134,18 +140,18 @@ def main():
             print("#%d merged at %s" % (n, sha[:10]))
         merged.append((n, name, sha))
 
-    lines = ["perf/integration: origin/main %s + %d PRs" % (base[:10], len(merged)), ""]
+    lines = ["%s: origin/main %s + %d PRs" % (branch, base[:10], len(merged)), ""]
     lines += ["#%d %s %s" % (n, sha[:10], name or "") for n, name, sha in merged]
     if skipped:
         lines += ["", "skipped: " + ", ".join("#%d (%s)" % s for s in skipped)]
     run(wt, "commit", "--allow-empty", "-m", "\n".join(lines))
     head = run(wt, "rev-parse", "HEAD").stdout.strip()
-    run(repo, "branch", "-f", BRANCH, head)
-    print("\n%s = %s" % (BRANCH, head))
+    run(repo, "branch", "-f", branch, head)
+    print("\n%s = %s" % (branch, head))
     print("\n".join(lines))
     if args.push:
-        run(repo, "push", "--force", "origin", "refs/heads/%s:refs/heads/%s" % (BRANCH, BRANCH))
-        print("pushed %s" % BRANCH)
+        run(repo, "push", "--force", "origin", "refs/heads/%s:refs/heads/%s" % (branch, branch))
+        print("pushed %s" % branch)
 
 
 if __name__ == "__main__":

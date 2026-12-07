@@ -10,7 +10,8 @@ force-pushed on every rebuild (do not base work on it).
   once it is merged or closed; the script skips non-open PRs anyway.
 - Rebuild: `python tools/build_perf_integration.py [--workdir DIR] [--push]`. It starts from a fresh `origin/main`
   in a detached worktree (default `<git-dir>/perf-integration-wt`), merges each PR head with `--no-ff` and
-  updates the local `perf/integration`. `--push` force-pushes that one branch and nothing else.
+  updates the local `perf/integration`. `--push` force-pushes that one branch and nothing else. `--branch perf/integration-next` (any name starting with `perf/integration`) builds and pushes a
+  different branch instead, so a run booting from `perf/integration` is not disturbed while the next set is assembled.
 - Conflicts: git rerere is on for the run, and its cache stays in your local `.git/rr-cache`. A conflict nobody
   resolved yet stops the script (exit 2) and lists the files; resolve them in the worktree, `git add`,
   `git commit`, re-run. Later rebuilds replay the resolution. A resolution recorded on another machine is not shared.
