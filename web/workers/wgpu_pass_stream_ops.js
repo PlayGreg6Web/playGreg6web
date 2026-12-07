@@ -8,6 +8,12 @@
 // (importScripts + globalThis.PlayGta6WgpuPassStreamOps) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  // Wave 6G-1 (#2419): Raised 256 -> 1024 so time-sliced drain budgets govern yielding cleanly
+  // without arbitrary 16k-packet cutoffs on ~80k-packet 3D frames.
+  const MAX_ZERO_ALLOC_RING_BATCHES_PER_DRAIN = 1024;
+  const LEGACY_PASS_DISPATCH_DRAIN_BATCH_CAP = 256;
+  const GPU_OPCODE_PRESENT = 7;
+
   function installWgpuPassStreamOps(TargetProto, deps) {
     const {
       CLEAR_TEXTURE_PAYLOAD_BYTES,
@@ -27,7 +33,35 @@
       readUint64AsNumber,
       resolveCommandInputSlice,
       scanCommandViewPresents,
+      syncDeviceRecoveryGenerationOnRingAttach,
+      invalidateBglCompatMemoForId,
     } = deps;
+    const maxRingDrainBatches =
+      typeof MAX_ZERO_ALLOC_RING_DRAIN_BATCHES === 'number' &&
+      MAX_ZERO_ALLOC_RING_DRAIN_BATCHES > 0 &&
+      MAX_ZERO_ALLOC_RING_DRAIN_BATCHES !== LEGACY_PASS_DISPATCH_DRAIN_BATCH_CAP
+        ? MAX_ZERO_ALLOC_RING_DRAIN_BATCHES
+        : MAX_ZERO_ALLOC_RING_BATCHES_PER_DRAIN;
+    const hasStandardPresentOpcode = !OPCODES || OPCODES.PRESENT === GPU_OPCODE_PRESENT;
+
+    function flushCoalescedBufferWrites(processor) {
+      const helper = processor && processor._stagingHelper;
+      if (helper && typeof helper.flushPendingWrites === 'function') {
+        helper.flushPendingWrites();
+      }
+    }
+
+    function ringHasUnreadBytes(ring, reportedRemaining) {
+      if (reportedRemaining > 0) return true;
+      if (ring && typeof ring.availableBytes === 'function') {
+        try {
+          return ring.availableBytes() > 0;
+        } catch (_) {
+          return false;
+        }
+      }
+      return false;
+    }
 
     TargetProto.dispatchSingleRingPacket = function dispatchSingleRingPacket(processor, view, pktStart, opcode, payloadBytes) {
       const payloadOffset = pktStart + 8;
@@ -35,14 +69,20 @@
       if (processor._deviceRecovering) {
         processor._droppedWhileRecoveringCount += 1;
         if (processor._resourceReplayEnabled && !processor._replayingResources) {
-          processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+          const replayKind = opcode < 64 ? REPLAY_OPCODE_MASK[opcode] : 0;
+          if (replayKind === 1 || (replayKind === 2 && processor._shadowBufferReplayEnabled)) {
+            processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+          }
         }
         return true;
       }
       processor._packetCount += 1;
       processor._bytesProcessed += totalPktBytes;
       if (processor._resourceReplayEnabled && !processor._replayingResources) {
-        processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+        const replayKind = opcode < 64 ? REPLAY_OPCODE_MASK[opcode] : 0;
+        if (replayKind === 1 || (replayKind === 2 && processor._shadowBufferReplayEnabled)) {
+          processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+        }
       }
       processor._drainIntoPresents += processor._dispatchPacket(opcode, view, payloadOffset, payloadBytes);
       if (processor._deviceRecovering) {
@@ -62,6 +102,9 @@
           typeof ringOrSab.drainTo === 'function')
       ) {
         processor.ring = ringOrSab;
+        if (syncDeviceRecoveryGenerationOnRingAttach) {
+          syncDeviceRecoveryGenerationOnRingAttach(processor, processor.ring);
+        }
         return processor.ring;
       }
       const RingCtor = this._resolveGpuRingBuffer(options.GpuRingBuffer || processor._GpuRingBuffer);
@@ -76,6 +119,9 @@
         ctorOptions.capacityBytes = options.capacityBytes;
       }
       processor.ring = new RingCtor(ringOrSab, ctorOptions);
+      if (syncDeviceRecoveryGenerationOnRingAttach) {
+        syncDeviceRecoveryGenerationOnRingAttach(processor, processor.ring);
+      }
       return processor.ring;
     };
 
@@ -105,35 +151,47 @@
       // Wave-5/6 (#2191): Single-pass zero-copy per-packet ring draining via `drainInto`.
       if (useDrainInto) {
         let bytesDrained = 0;
-        for (let batch = 0; batch < MAX_ZERO_ALLOC_RING_DRAIN_BATCHES; batch += 1) {
-          processor._drainIntoPresents = 0;
-          const res = processor.ring.drainInto(processor._onDrainIntoPacket, processor._drainIntoOpts);
-          presents += processor._drainIntoPresents;
-          const batchBytes =
-            res && typeof res === 'object' && typeof res.bytes === 'number'
-              ? res.bytes
-              : typeof res === 'number' && Number.isFinite(res)
-                ? res
+        let lastRemainingBytes = 0;
+        processor._deferReadbackFlushDepth = (processor._deferReadbackFlushDepth || 0) + 1;
+        try {
+          for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
+            processor._drainIntoPresents = 0;
+            const res = processor.ring.drainInto(processor._onDrainIntoPacket, processor._drainIntoOpts);
+            presents += processor._drainIntoPresents;
+            const batchBytes =
+              res && typeof res === 'object' && typeof res.bytes === 'number'
+                ? res.bytes
+                : typeof res === 'number' && Number.isFinite(res)
+                  ? res
+                  : 0;
+            if (batchBytes > 0) {
+              bytesDrained += batchBytes;
+              processor._zeroAllocDrains += 1;
+              processor._drainIntoDrains += 1;
+            }
+            const remainingBytes =
+              res && typeof res === 'object' && typeof res.remainingBytes === 'number'
+                ? res.remainingBytes
                 : 0;
-          if (batchBytes > 0) {
-            bytesDrained += batchBytes;
-            processor._zeroAllocDrains += 1;
-            processor._drainIntoDrains += 1;
+            lastRemainingBytes = remainingBytes;
+            if (batchBytes <= 0 || remainingBytes <= 0) {
+              break;
+            }
+            // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
+            if (processor._drainSlicer && processor._drainSlicer.expired()) {
+              break;
+            }
           }
-          const remainingBytes =
-            res && typeof res === 'object' && typeof res.remainingBytes === 'number'
-              ? res.remainingBytes
-              : 0;
-          if (batchBytes <= 0 || remainingBytes <= 0) {
-            break;
-          }
-          // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
-          if (processor._drainSlicer && processor._drainSlicer.expired()) {
-            break;
-          }
+        } finally {
+          processor._deferReadbackFlushDepth -= 1;
         }
-        if (processor._readbackFlushWanted) {
-          processor._flushReadbacksNow();
+        flushCoalescedBufferWrites(processor);
+        if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
+          if (ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
+            processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
+          } else {
+            processor._flushReadbacksNow();
+          }
         }
         if (reuseResult) {
           const out = processor._drainRingResultScratch;
@@ -148,38 +206,50 @@
       // W284 / W359: Prefer zero-alloc direct-view span draining when supported by the attached ring.
       if (hasDrainBatchZeroAlloc) {
         let bytesDrained = 0;
-        for (let batch = 0; batch < MAX_ZERO_ALLOC_RING_DRAIN_BATCHES; batch += 1) {
-          processor._zeroAllocDrainPresents = 0;
-          processor._zeroAllocDrainSpanBytes = 0;
-          const res = processor.ring.drainBatchZeroAlloc(
-            processor._onZeroAllocDrainSpan,
-            processor._zeroAllocDrainOpts
-          );
-          presents += processor._zeroAllocDrainPresents;
-          const batchBytes =
-            res && typeof res === 'object' && typeof res.bytes === 'number'
-              ? res.bytes
-              : typeof res === 'number' && Number.isFinite(res)
-                ? res
-                : processor._zeroAllocDrainSpanBytes;
-          if (batchBytes > 0) {
-            bytesDrained += batchBytes;
-            processor._zeroAllocDrains += 1;
+        let lastRemainingBytes = 0;
+        processor._deferReadbackFlushDepth = (processor._deferReadbackFlushDepth || 0) + 1;
+        try {
+          for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
+            processor._zeroAllocDrainPresents = 0;
+            processor._zeroAllocDrainSpanBytes = 0;
+            const res = processor.ring.drainBatchZeroAlloc(
+              processor._onZeroAllocDrainSpan,
+              processor._zeroAllocDrainOpts
+            );
+            presents += processor._zeroAllocDrainPresents;
+            const batchBytes =
+              res && typeof res === 'object' && typeof res.bytes === 'number'
+                ? res.bytes
+                : typeof res === 'number' && Number.isFinite(res)
+                  ? res
+                  : processor._zeroAllocDrainSpanBytes;
+            if (batchBytes > 0) {
+              bytesDrained += batchBytes;
+              processor._zeroAllocDrains += 1;
+            }
+            const remainingBytes =
+              res && typeof res === 'object' && typeof res.remainingBytes === 'number'
+                ? res.remainingBytes
+                : 0;
+            lastRemainingBytes = remainingBytes;
+            if (batchBytes <= 0 || remainingBytes <= 0) {
+              break;
+            }
+            // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
+            if (processor._drainSlicer && processor._drainSlicer.expired()) {
+              break;
+            }
           }
-          const remainingBytes =
-            res && typeof res === 'object' && typeof res.remainingBytes === 'number'
-              ? res.remainingBytes
-              : 0;
-          if (batchBytes <= 0 || remainingBytes <= 0) {
-            break;
-          }
-          // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
-          if (processor._drainSlicer && processor._drainSlicer.expired()) {
-            break;
-          }
+        } finally {
+          processor._deferReadbackFlushDepth -= 1;
         }
-        if (processor._readbackFlushWanted) {
-          processor._flushReadbacksNow();
+        flushCoalescedBufferWrites(processor);
+        if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
+          if (ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
+            processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
+          } else {
+            processor._flushReadbacksNow();
+          }
         }
         if (reuseResult) {
           const out = processor._drainRingResultScratch;
@@ -191,23 +261,34 @@
         return { frameCount: processor.frameCount, presents, bytesDrained };
       }
       const coalesceRing = processor._coalescePresentsEnabled !== false;
-      const bytesDrained = processor.ring.drainTo((bytes) => {
-        if (processor.executeCommandBuffer !== (this._processorProto ? this._processorProto.executeCommandBuffer : Object.getPrototypeOf(processor).executeCommandBuffer)) {
-          const result = processor.executeCommandBuffer(bytes, DRAIN_RING_REUSE_OPTS);
-          presents += result.presents;
-          return;
+      let bytesDrained = 0;
+      processor._deferReadbackFlushDepth = (processor._deferReadbackFlushDepth || 0) + 1;
+      try {
+        bytesDrained = processor.ring.drainTo((bytes) => {
+          if (processor.executeCommandBuffer !== (this._processorProto ? this._processorProto.executeCommandBuffer : Object.getPrototypeOf(processor).executeCommandBuffer)) {
+            const result = processor.executeCommandBuffer(bytes, DRAIN_RING_REUSE_OPTS);
+            presents += result.presents;
+            return;
+          }
+          const view = processor._getCachedDataView(bytes.buffer);
+          presents += processor._executeCommandView(
+            view,
+            bytes.byteOffset,
+            bytes.byteOffset + bytes.byteLength,
+            coalesceRing,
+            false
+          );
+        });
+      } finally {
+        processor._deferReadbackFlushDepth -= 1;
+      }
+      flushCoalescedBufferWrites(processor);
+      if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
+        if (ringHasUnreadBytes(processor.ring, 0)) {
+          processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
+        } else {
+          processor._flushReadbacksNow();
         }
-        const view = processor._getCachedDataView(bytes.buffer);
-        presents += processor._executeCommandView(
-          view,
-          bytes.byteOffset,
-          bytes.byteOffset + bytes.byteLength,
-          coalesceRing,
-          false
-        );
-      });
-      if (processor._readbackFlushWanted) {
-        processor._flushReadbacksNow();
       }
       if (reuseResult) {
         const out = processor._drainRingResultScratch;
@@ -272,16 +353,42 @@
       let lastPresentOffset = -1;
       let shouldCoalesceIntermediate = false;
       if (deferFinalPresent || coalescePresents) {
-        const scan =
-          preScannedPresents !== null
-            ? preScannedPresents
-            : processor._scanCommandViewPresents(view, startOffset, endOffset);
+        let scan = preScannedPresents;
+        if (scan === null) {
+          const activeSpan = hasStandardPresentOpcode && processor.ring ? processor.ring._activeSpan : null;
+          if (
+            activeSpan &&
+            activeSpan.presentScanned === true &&
+            activeSpan.dataView === view &&
+            activeSpan.viewOffset === startOffset &&
+            activeSpan.viewOffset + activeSpan.byteLength === endOffset
+          ) {
+            if (activeSpan.presentScan) {
+              scan = activeSpan.presentScan;
+            } else {
+              scan = processor._presentScanScratch;
+              scan.count = activeSpan.presentCount | 0;
+              scan.lastOffset =
+                typeof activeSpan.lastPresentOffset === 'number' ? activeSpan.lastPresentOffset : -1;
+            }
+          } else {
+            scan = processor._scanCommandViewPresents(view, startOffset, endOffset);
+          }
+        }
+        const scanCount =
+          typeof scan.count === 'number' ? scan.count : (scan.presentCount | 0);
+        const scanLastOffset =
+          typeof scan.lastOffset === 'number'
+            ? scan.lastOffset
+            : typeof scan.lastPresentOffset === 'number'
+              ? scan.lastPresentOffset
+              : -1;
         if (deferFinalPresent) {
-          shouldCoalesceIntermediate = scan.count >= 1;
+          shouldCoalesceIntermediate = scanCount >= 1;
           lastPresentOffset = -1;
-        } else if (scan.count > 1) {
+        } else if (scanCount > 1) {
           shouldCoalesceIntermediate = true;
-          lastPresentOffset = scan.lastOffset;
+          lastPresentOffset = scanLastOffset;
         }
       }
 
@@ -341,8 +448,10 @@
             opcode === OPCODES.PRESENT &&
             shouldCoalesceIntermediate &&
             (deferFinalPresent || offset < lastPresentOffset) &&
+            !processor._readbackFlushWanted &&
             (!Array.isArray(processor._recordedReadbacks) || processor._recordedReadbacks.length === 0)
           ) {
+            flushCoalescedBufferWrites(processor);
             processor._coalesceIntermediatePresent();
           } else {
             presents += processor._dispatchPacket(opcode, view, payloadOffset, payloadBytes);
@@ -403,8 +512,13 @@
         processor._pendingCommandStreamEndOffset = prevPendingEnd;
         processor._pendingCommandStreamScanned = prevPendingScanned;
       }
+      flushCoalescedBufferWrites(processor);
       if (processor._readbackFlushWanted) {
-        processor._flushReadbacksNow();
+        if (processor._deferReadbackFlushDepth > 0) {
+          processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
+        } else {
+          processor._flushReadbacksNow();
+        }
       }
 
       return presents;
@@ -641,26 +755,35 @@
           }
         }
 
-        for (let i = 0; i < batchCount; i += 1) {
-          const s = slices[i];
-          if (!s || !s.view) {
-            continue;
+        processor._deferReadbackFlushDepth = (processor._deferReadbackFlushDepth || 0) + 1;
+        try {
+          for (let i = 0; i < batchCount; i += 1) {
+            const s = slices[i];
+            if (!s || !s.view) {
+              continue;
+            }
+            const deferFinal = coalesce && lastPresentBatchIdx >= 0 && i < lastPresentBatchIdx;
+            const coalesceInternal = coalesce && lastPresentBatchIdx >= 0 && i <= lastPresentBatchIdx;
+            totalPresents += processor._executeCommandView(
+              s.view,
+              s.startOffset,
+              s.endOffset,
+              coalesceInternal,
+              deferFinal
+            );
           }
-          const deferFinal = coalesce && lastPresentBatchIdx >= 0 && i < lastPresentBatchIdx;
-          const coalesceInternal = coalesce && lastPresentBatchIdx >= 0 && i <= lastPresentBatchIdx;
-          totalPresents += processor._executeCommandView(
-            s.view,
-            s.startOffset,
-            s.endOffset,
-            coalesceInternal,
-            deferFinal
-          );
+        } finally {
+          processor._deferReadbackFlushDepth -= 1;
         }
       } finally {
         const clearLimit = Math.min(batchCount, pool.length);
         for (let i = 0; i < clearLimit; i += 1) {
           pool[i].view = null;
         }
+      }
+      flushCoalescedBufferWrites(processor);
+      if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
+        processor._flushReadbacksNow();
       }
 
       return {
@@ -678,6 +801,7 @@
      */
     TargetProto.submitSplit = function submitSplit(processor) {
       this._submitSplits += 1;
+      flushCoalescedBufferWrites(processor);
       if (processor._destroyed || !processor.device || !processor.ctx || processor._deviceRecovering) return;
       if (!processor._passCommands || processor._passCommands.length === 0) return;
       try {
@@ -702,6 +826,19 @@
         processor._computeNoSkipStats = { ready: 0, started: 0, ranged: 0, unavailable: 0, syncMs: 0, maxSyncMs: 0 };
       }
       const stats = processor._computeNoSkipStats;
+      const maxSyncBytes =
+        typeof processor._computeNoSkipMaxWgslBytes === 'number' && processor._computeNoSkipMaxWgslBytes > 0
+          ? processor._computeNoSkipMaxWgslBytes
+          : 32768;
+      const asyncCache = processor && processor.asyncPipelineCache;
+      const cacheEntry = asyncCache && asyncCache._entries ? asyncCache._entries.get(pipelineId) : null;
+      const jobWgslBytes =
+        cacheEntry && cacheEntry.job && typeof cacheEntry.job.wgslBytes === 'number'
+          ? cacheEntry.job.wgslBytes
+          : 0;
+      if (jobWgslBytes > maxSyncBytes) {
+        return false;
+      }
       const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
       const t0 = processor._getNowMs();
       const status =
@@ -735,6 +872,7 @@
         case OPCODES.NOP:
           break;
         case OPCODES.BEGIN_FRAME:
+          flushCoalescedBufferWrites(processor);
           if (processor._pendingEncoder && processor._frameBegunForIndex === -1) {
             processor._flushPendingUploads(true);
           }
@@ -777,6 +915,7 @@
           }
           break;
         case OPCODES.CREATE_BUFFER:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 16) {
             processor._handleCreateBuffer(view, payloadOffset);
           } else {
@@ -836,6 +975,7 @@
           }
           break;
         case OPCODES.DRAW:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 16) {
             const cmd = processor._acquirePassCommand('draw');
             cmd.vertexCount = view.getUint32(payloadOffset, true);
@@ -848,11 +988,18 @@
           }
           break;
         case OPCODES.PRESENT:
+          flushCoalescedBufferWrites(processor);
           processor._flushPresent();
+          processor._readbackFlushWanted = false;
           return 1;
         case OPCODES.DESTROY_RESOURCE:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 4) {
-            processor._handleDestroyResource(view.getUint32(payloadOffset, true));
+            const destroyId = view.getUint32(payloadOffset, true);
+            if (invalidateBglCompatMemoForId && typeof processor._getRenderStateExtension === 'function') {
+              invalidateBglCompatMemoForId(processor._getRenderStateExtension(), destroyId);
+            }
+            processor._handleDestroyResource(destroyId);
           }
           break;
         case OPCODES.CREATE_TEXTURE:
@@ -876,6 +1023,7 @@
           }
           break;
         case OPCODES.WRITE_TEXTURE:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 48) {
             processor._handleWriteTexture(view, payloadOffset, payloadBytes);
           } else {
@@ -883,6 +1031,7 @@
           }
           break;
         case OPCODE_COPY_TEXTURE:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= COPY_TEXTURE_PAYLOAD_BYTES) {
             if (processor.extension) {
               const handled = processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
@@ -900,6 +1049,7 @@
           }
           break;
         case OPCODE_CLEAR_TEXTURE:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= CLEAR_TEXTURE_PAYLOAD_BYTES) {
             if (processor.extension) {
               const handled = processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
@@ -960,6 +1110,7 @@
           }
           break;
         case OPCODES.DRAW_INDEXED:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 20) {
             const cmd = processor._acquirePassCommand('drawIndexed');
             cmd.indexCount = view.getUint32(payloadOffset, true);
@@ -1012,9 +1163,11 @@
           break;
         case OPCODES.READBACK_BUFFER:
         case OPCODES.READBACK_TEXTURE:
+          flushCoalescedBufferWrites(processor);
           processor._handleReadback(opcode, view, payloadOffset, payloadBytes);
           break;
         case OPCODES.DISPATCH_COMPUTE:
+          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 12) {
             const cmd = processor._acquirePassCommand('dispatchCompute');
             cmd.workgroupX = view.getUint32(payloadOffset, true);
@@ -1026,6 +1179,7 @@
         case OPCODES.DRAW_INDIRECT:
         case OPCODES.DRAW_INDEXED_INDIRECT:
         case OPCODES.DISPATCH_INDIRECT:
+          flushCoalescedBufferWrites(processor);
           // G66 ExecuteIndirect: GpuIndirectPayload { u32 buffer_id, u32 reserved, u64 offset }.
           if (payloadBytes >= 16) {
             const cmd = processor._acquirePassCommand(
@@ -1101,10 +1255,16 @@
             processor._recordOpValidationError('SetStencilReference', `truncated payload (${payloadBytes}B < 4B)`);
           }
           break;
+        case OPCODES.SET_BIND_GROUP2:
+          if (processor.extension) {
+            processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
+          }
+          break;
         case OPCODE_SUBMIT_SPLIT:
           this.submitSplit(processor);
           break;
         default:
+          flushCoalescedBufferWrites(processor);
           if (processor.extension) {
             processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
           }
@@ -1116,6 +1276,7 @@
 
   const api = {
     installWgpuPassStreamOps,
+    MAX_ZERO_ALLOC_RING_BATCHES_PER_DRAIN,
   };
 
   if (root && typeof root === 'object') {

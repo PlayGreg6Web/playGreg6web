@@ -106,10 +106,343 @@ void host_memory_set_counter(HostCounter counter, uint64_t value) {
 }
 void host_memory_set_journal_bytes(uint64_t bytes) { g_journal_bytes.store(bytes, std::memory_order_relaxed); }
 void host_memory_set_owner_bytes(HostOwner owner, uint64_t bytes) {
-    g_owner_bytes[static_cast<size_t>(owner)].store(bytes, std::memory_order_relaxed);
+    const size_t idx = static_cast<size_t>(owner);
+    if (idx < static_cast<size_t>(HostOwner::kCount)) {
+        g_owner_bytes[idx].store(bytes, std::memory_order_relaxed);
+    }
 }
 void host_memory_add_owner_bytes(HostOwner owner, int64_t delta) {
-    g_owner_bytes[static_cast<size_t>(owner)].fetch_add(static_cast<uint64_t>(delta), std::memory_order_relaxed);
+    const size_t idx = static_cast<size_t>(owner);
+    if (idx < static_cast<size_t>(HostOwner::kCount)) {
+        g_owner_bytes[idx].fetch_add(static_cast<uint64_t>(delta), std::memory_order_relaxed);
+    }
+}
+uint64_t host_memory_owner_bytes(HostOwner owner) noexcept {
+    const size_t idx = static_cast<size_t>(owner);
+    if (idx >= static_cast<size_t>(HostOwner::kCount)) {
+        return 0;
+    }
+    const uint64_t raw = g_owner_bytes[idx].load(std::memory_order_relaxed);
+    return static_cast<int64_t>(raw) < 0 ? 0u : raw;
+}
+void host_memory_owner_snapshot(uint64_t out[static_cast<size_t>(HostOwner::kCount)]) noexcept {
+    if (out == nullptr) {
+        return;
+    }
+    for (size_t i = 0; i < static_cast<size_t>(HostOwner::kCount); ++i) {
+        const uint64_t raw = g_owner_bytes[i].load(std::memory_order_relaxed);
+        out[i] = static_cast<int64_t>(raw) < 0 ? 0u : raw;
+    }
+}
+std::string format_host_memory_nonzero_owners_json(
+    const uint64_t owners[static_cast<size_t>(HostOwner::kCount)]) {
+    std::string out = "{";
+    if (owners != nullptr) {
+        bool first = true;
+        for (size_t i = 0; i < static_cast<size_t>(HostOwner::kCount); ++i) {
+            const uint64_t val = static_cast<int64_t>(owners[i]) < 0 ? 0u : owners[i];
+            if (val == 0) {
+                continue;
+            }
+            if (!first) {
+                out.push_back(',');
+            }
+            out.push_back('"');
+            out.append(kHostOwnerNames[i]);
+            out.append("\":");
+            out.append(std::to_string(val));
+            first = false;
+        }
+    }
+    out.push_back('}');
+    return out;
+}
+std::string host_memory_nonzero_owners_json() {
+    uint64_t owners[static_cast<size_t>(HostOwner::kCount)] = {};
+    host_memory_owner_snapshot(owners);
+    return format_host_memory_nonzero_owners_json(owners);
+}
+
+HeapGrowthSampleDecision HeapGrowthThreadSampler::observe(uint64_t increment_bytes,
+                                                          uint64_t threshold_bytes) noexcept {
+    if (increment_bytes == 0) {
+        return {};
+    }
+    if (threshold_bytes == 0 || increment_bytes >= threshold_bytes) {
+        return HeapGrowthSampleDecision{true, increment_bytes, 1};
+    }
+    pending_bytes += increment_bytes;
+    pending_calls += 1;
+    if (pending_bytes >= threshold_bytes) {
+        const HeapGrowthSampleDecision decision{true, pending_bytes, pending_calls};
+        pending_bytes = 0;
+        pending_calls = 0;
+        return decision;
+    }
+    return {};
+}
+
+bool HeapGrowthAllocatorSkipSet::contains(uint32_t fn_id) const noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        if (ids[i] == fn_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HeapGrowthAllocatorSkipSet::add(uint32_t fn_id) noexcept {
+    if (contains(fn_id) || count >= kMaxIds) {
+        return false;
+    }
+    ids[count++] = fn_id;
+    return true;
+}
+
+namespace {
+
+std::string_view trim_ascii_ws(std::string_view s) noexcept {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::string_view extract_wasm_function_token(std::string_view text) noexcept {
+    constexpr std::string_view kPrefix = "wasm-function[";
+    const size_t pos = text.find(kPrefix);
+    if (pos == std::string_view::npos) {
+        return {};
+    }
+    size_t i = pos + kPrefix.size();
+    const size_t digits_start = i;
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9') {
+        ++i;
+    }
+    if (i == digits_start || i >= text.size() || text[i] != ']') {
+        return {};
+    }
+    return text.substr(pos, i - pos + 1);
+}
+
+size_t parse_normalized_frames(std::string_view raw_stack, std::string_view* out, size_t max_out) noexcept {
+    size_t count = 0;
+    size_t pos = 0;
+    while (pos < raw_stack.size() && count < max_out) {
+        size_t eol = raw_stack.find('\n', pos);
+        if (eol == std::string_view::npos) {
+            eol = raw_stack.size();
+        }
+        const std::string_view name = normalize_heap_growth_frame_name(raw_stack.substr(pos, eol - pos));
+        if (!name.empty()) {
+            out[count++] = name;
+        }
+        pos = eol < raw_stack.size() ? eol + 1 : raw_stack.size();
+    }
+    return count;
+}
+
+}  // namespace
+
+std::string_view normalize_heap_growth_frame_name(std::string_view raw_line) noexcept {
+    std::string_view line = trim_ascii_ws(raw_line);
+    if (line.empty()) {
+        return {};
+    }
+    if (line == "Error" || (line.size() >= 6 && line.substr(0, 6) == "Error:")) {
+        return {};
+    }
+    if (line.size() > 3 && line.substr(0, 3) == "at ") {
+        line.remove_prefix(3);
+        line = trim_ascii_ws(line);
+        if (line.empty()) {
+            return {};
+        }
+    }
+    if (line.back() == ')') {
+        int depth = 0;
+        size_t open_pos = std::string_view::npos;
+        for (size_t i = line.size(); i-- > 0;) {
+            if (line[i] == ')') {
+                ++depth;
+            } else if (line[i] == '(') {
+                --depth;
+                if (depth == 0) {
+                    open_pos = i;
+                    break;
+                }
+            }
+        }
+        if (open_pos != std::string_view::npos && open_pos > 0 && line[open_pos - 1] == ' ') {
+            const std::string_view before = trim_ascii_ws(line.substr(0, open_pos - 1));
+            const std::string_view after = trim_ascii_ws(line.substr(open_pos + 1, line.size() - open_pos - 2));
+            if (const std::string_view tok = extract_wasm_function_token(before); !tok.empty()) {
+                return tok;
+            }
+            if (!before.empty() && before != "<anonymous>" && before != "anonymous") {
+                return before;
+            }
+            if (const std::string_view tok = extract_wasm_function_token(after); !tok.empty()) {
+                return tok;
+            }
+            return before;
+        }
+    }
+    if (const std::string_view tok = extract_wasm_function_token(line); !tok.empty()) {
+        return tok;
+    }
+    if (const size_t at_pos = line.find('@'); at_pos != std::string_view::npos && at_pos > 0) {
+        const std::string_view func = trim_ascii_ws(line.substr(0, at_pos));
+        if (const std::string_view tok = extract_wasm_function_token(func); !tok.empty()) {
+            return tok;
+        }
+        return func;
+    }
+    return line;
+}
+
+bool parse_wasm_function_frame_id(std::string_view name, uint32_t* out_id) noexcept {
+    constexpr std::string_view kPrefix = "wasm-function[";
+    if (name.size() < kPrefix.size() + 2 || name.substr(0, kPrefix.size()) != kPrefix || name.back() != ']') {
+        return false;
+    }
+    uint64_t value = 0;
+    for (size_t i = kPrefix.size(); i + 1 < name.size(); ++i) {
+        const char c = name[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        value = value * 10u + static_cast<uint64_t>(c - '0');
+        if (value > 0xFFFFFFFFull) {
+            return false;
+        }
+    }
+    if (out_id != nullptr) {
+        *out_id = static_cast<uint32_t>(value);
+    }
+    return true;
+}
+
+bool is_heap_growth_allocator_frame(std::string_view name,
+                                    const HeapGrowthAllocatorSkipSet* skip_set) noexcept {
+    static constexpr std::string_view kSkip[] = {
+        "sbrk", "callstack", "stackTrace", "jsStackTrace", "alloc", "memalign",
+        "operator new", "operator_new", "_Znw", "_Zna", "Error", "__wrap", "growth"};
+    for (const std::string_view skip : kSkip) {
+        if (name.find(skip) != std::string_view::npos) {
+            return true;
+        }
+    }
+    if (skip_set != nullptr) {
+        uint32_t fn_id = 0;
+        if (parse_wasm_function_frame_id(name, &fn_id) && skip_set->contains(fn_id)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t record_allocator_skip_ids_from_pair(std::string_view stack_a,
+                                           std::string_view stack_b,
+                                           HeapGrowthAllocatorSkipSet* skip_set) noexcept {
+    if (skip_set == nullptr) {
+        return 0;
+    }
+    constexpr size_t kMaxCalFrames = 32;
+    std::string_view frames_a[kMaxCalFrames];
+    std::string_view frames_b[kMaxCalFrames];
+    const size_t count_a = parse_normalized_frames(stack_a, frames_a, kMaxCalFrames);
+    const size_t count_b = parse_normalized_frames(stack_b, frames_b, kMaxCalFrames);
+    size_t lcp = 0;
+    while (lcp < count_a && lcp < count_b && frames_a[lcp] == frames_b[lcp]) {
+        ++lcp;
+    }
+    // Require a true divergence between the two distinct probe anchors so truncated/identical stacks
+    // never poison the skip set with caller frames.
+    if (lcp == 0 || lcp >= count_a || lcp >= count_b) {
+        return 0;
+    }
+    size_t added = 0;
+    for (size_t i = 0; i < lcp; ++i) {
+        uint32_t fn_id = 0;
+        if (parse_wasm_function_frame_id(frames_a[i], &fn_id) && skip_set->add(fn_id)) {
+            ++added;
+        }
+    }
+    return added;
+}
+
+HeapGrowthCallerKey extract_heap_growth_caller_key(std::string_view raw_stack,
+                                                   const HeapGrowthAllocatorSkipSet* skip_set,
+                                                   char* out,
+                                                   size_t cap,
+                                                   int key_frames,
+                                                   int max_frames) noexcept {
+    HeapGrowthCallerKey result;
+    if (out == nullptr || cap == 0) {
+        return result;
+    }
+    if (key_frames < 1) {
+        key_frames = 1;
+    }
+    if (max_frames < key_frames) {
+        max_frames = key_frames;
+    }
+    size_t used = 0;
+    size_t key_len = 0;
+    int kept = 0;
+    int skipped = 0;
+    size_t pos = 0;
+    while (pos < raw_stack.size() && kept < max_frames) {
+        size_t eol = raw_stack.find('\n', pos);
+        if (eol == std::string_view::npos) {
+            eol = raw_stack.size();
+        }
+        const std::string_view name = normalize_heap_growth_frame_name(raw_stack.substr(pos, eol - pos));
+        pos = eol < raw_stack.size() ? eol + 1 : raw_stack.size();
+        if (name.empty()) {
+            continue;
+        }
+        if (kept == 0 && is_heap_growth_allocator_frame(name, skip_set)) {
+            ++skipped;
+            continue;
+        }
+        if (kept == key_frames) {
+            key_len = used;
+        }
+        if (kept != 0 && used + 3 < cap) {
+            std::memcpy(out + used, " < ", 3);
+            used += 3;
+        }
+        for (size_t i = 0; i < name.size() && used + 1 < cap; ++i) {
+            const char c = name[i];
+            out[used++] = (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') ? c : '?';
+        }
+        ++kept;
+    }
+    if (kept == 0 && skipped > 0) {
+        static constexpr std::string_view kFallback = "(allocator)";
+        const size_t n = std::min(kFallback.size(), cap - 1);
+        std::memcpy(out, kFallback.data(), n);
+        used = n;
+    }
+    out[used] = '\0';
+    if (kept <= key_frames) {
+        key_len = used;
+    }
+    uint64_t hash = 1469598103934665603ull;
+    for (size_t i = 0; i < key_len; ++i) {
+        hash = (hash ^ static_cast<uint8_t>(out[i])) * 1099511628211ull;
+    }
+    result.frames_len = used;
+    result.key_len = key_len;
+    result.hash = hash;
+    result.kept_frames = kept;
+    result.skipped_frames = skipped;
+    return result;
 }
 void set_host_memory_arena_range(uint64_t lo, uint64_t hi) {
     g_arena_lo.store(lo, std::memory_order_relaxed);

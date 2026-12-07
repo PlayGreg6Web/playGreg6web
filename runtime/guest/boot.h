@@ -413,6 +413,33 @@ struct BootModule {
 inline constexpr uint32_t kConsoleModeSeriesX = 0x60;
 inline constexpr uint32_t kConsoleModeDevKit = 0x64;
 
+// Default value for BootConfig::present_pacing (#2419): off on Emscripten/browser builds because
+// Chrome's OffscreenCanvas compositor already paces swapchain presentation (avoiding synthetic
+// 60 Hz wall-clock double-pacing that locks 45-55 FPS scenes down to <= 30 FPS). Native builds
+// keep true so native executor timing and tests remain unchanged.
+constexpr bool default_present_pacing(bool is_emscripten) noexcept {
+    return !is_emscripten;
+}
+#ifdef __EMSCRIPTEN__
+inline constexpr bool kDefaultPresentPacing = default_present_pacing(true);
+#else
+inline constexpr bool kDefaultPresentPacing = default_present_pacing(false);
+#endif
+
+// Parses an explicit present-pacing CLI flag ("--present-pacing", "--present-pacing=1|true",
+// "--present-pacing=0|false", or "--no-present-pacing"). Returns false for unrelated arguments.
+constexpr bool parse_present_pacing_arg(std::string_view arg, bool& out) noexcept {
+    if (arg == "--present-pacing" || arg == "--present-pacing=1" || arg == "--present-pacing=true") {
+        out = true;
+        return true;
+    }
+    if (arg == "--no-present-pacing" || arg == "--present-pacing=0" || arg == "--present-pacing=false") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
 struct BootConfig {
     // modules[0] is the executable (entry point, main module, TLS index 0); at least one.
     std::vector<BootModule> modules;
@@ -524,9 +551,11 @@ struct BootConfig {
     // O37: readers that use the translated window's write marks also compare the unmarked slots
     // and count the changes found there (report: memory.window.write_mark_misses).
     bool verify_window_marks = false;
-    // O36: presents wait for the title's sync interval on a 60 Hz display (gpu/present_pacing.h);
-    // off for benchmarks (report: present_pacing).
-    bool present_pacing = true;
+    // O36 / #2419: presents wait for the title's sync interval on a 60 Hz display
+    // (gpu/present_pacing.h); defaults to false on Emscripten/browser builds (the browser
+    // compositor already paces swapchain frames) and true on native builds (report: present_pacing).
+    // Override explicitly via "present_pacing": true|false in boot-options.json or --present-pacing[=0|1].
+    bool present_pacing = kDefaultPresentPacing;
     // Title-driven present gap: false = 1 vblank minimum (60 fps menus), true = the title's sync
     // interval in vblanks (console 30 fps menus). --present-interval honor|min1; report: present_pacing.present_interval.
     bool present_honor_interval = false;
@@ -591,7 +620,7 @@ BootResult run_boot(const BootConfig& config);
 // O36/G71: run options of a boot that has no command line (the browser boot), as a JSON object:
 //   {"max_wall_ms": 300000, "max_dispatches": 0, "arena_log_limit": 4096,
 //    "import_trace_limit": 0, "report_to_log": true, "verify_window_marks": false,
-//    "present_pacing": true, "present_interval": "min1", "gpu_memory_budget_mb": 0,
+//    "present_pacing": false, "present_interval": "min1", "gpu_memory_budget_mb": 0,
 //    "texture_size_cap": 0, "bind_group_slot_budget": 0, "present_max_interval": 0, "readback_guard_ms": 0,
 //    "guest_clock_max_per_present_ms": 0,
 //    "fence_publish_lag": false, "fence_publish_lag_frames": 1, "fence_publish_cap_ms": 33,

@@ -25,7 +25,7 @@ use super::isa_helpers::{
 };
 use super::sdwa::SdwaOperand;
 use super::types::{
-    FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET, LDS_WORKGROUP_DWORDS,
+    FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET,
     MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, MrtOutputType, WgslBindingInfo,
     WgslBindingSource,
 };
@@ -93,13 +93,16 @@ pub(super) struct IrEmitter {
     /// static loads kept on a `uniform` `cbN` binding (`#2350`).
     pub(super) cb_dynamic_storage_globals: BTreeMap<CbvKey, Handle<GlobalVariable>>,
     pub(super) tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)>,
+    pub(super) tex_compare_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)>,
     /// `texture_*<u32|i32>` globals: their `textureLoad` is bitcast back to `vec4<f32>` registers.
     pub(super) int_tex_globals: BTreeSet<Handle<GlobalVariable>>,
     pub(super) samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
+    pub(super) samp_compare_globals: BTreeMap<ResourceKey, Handle<GlobalVariable>>,
     pub(super) storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)>,
     pub(super) storage_tex_globals:
         BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, StorageFormat)>,
     pub(super) lds_global: Option<Handle<GlobalVariable>>,
+    pub(super) lds_dwords: u32,
     pub(super) wave_lds_global: Option<Handle<GlobalVariable>>,
     pub(super) wave_emul_mode: WaveEmulMode,
     pub(super) is_wave32: bool,
@@ -147,6 +150,10 @@ pub(super) struct IrEmitter {
     pub(super) scc_local: Option<Handle<LocalVariable>>,
     /// Single-lane `exec_mask: u32` (`1u` = this invocation's lane is active).
     pub(super) exec_local: Option<Handle<LocalVariable>>,
+    /// Flow-sensitive proof that `exec_mask` is guaranteed `1u` at the current lowering point.
+    /// Cleared whenever `exec_local` is written with a non-constant-1 value or at conservative
+    /// merge/loop points so vector writes/stores predicate on `exec_mask != 0u`.
+    pub(super) exec_known_one: bool,
     /// Scalar `m0: u32` register (`124`), used e.g. by `s_sendmsg(MSG_GS_ALLOC_REQ)`.
     pub(super) m0_local: Option<Handle<LocalVariable>>,
     /// `true` when the body is lowered through `rdna2_cfg` structured control flow.
@@ -168,6 +175,7 @@ pub(super) struct IrEmitter {
     pub(super) ps_mrt_member_index: BTreeMap<u8, u32>,
     pub(super) ps_mrt_types: BTreeMap<u8, MrtOutputType>,
     pub(super) ps_depth_member_index: Option<u32>,
+    pub(super) ps_sample_mask_member_index: Option<u32>,
     pub(super) frag_in_arg: Option<u32>,
     pub(super) frag_pos_arg: Option<u32>,
     pub(super) frag_front_facing_arg: Option<u32>,
@@ -177,6 +185,7 @@ pub(super) struct IrEmitter {
     pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
     pub(super) active_sdwa_src0: Option<SdwaOperand>,
     pub(super) active_sdwa_src1: Option<SdwaOperand>,
+    pub(super) active_dpp_src0_u32: Option<Handle<Expression>>,
     pub(super) vs_in_arg: Option<u32>,
     pub(super) vs_instance_index_arg: Option<u32>,
     /// Map from `(vb_slot, vertex buffer byte offset)` -> `(VsIn member_index, attr_components, scalar_kind)`.
@@ -326,8 +335,12 @@ impl IrEmitter {
             BTreeMap::new();
         let mut tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)> =
             BTreeMap::new();
+        let mut tex_compare_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)> =
+            BTreeMap::new();
         let mut int_tex_globals: BTreeSet<Handle<GlobalVariable>> = BTreeSet::new();
         let mut samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)> =
+            BTreeMap::new();
+        let mut samp_compare_globals: BTreeMap<ResourceKey, Handle<GlobalVariable>> =
             BTreeMap::new();
         let mut storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)> =
             BTreeMap::new();
@@ -795,62 +808,13 @@ impl IrEmitter {
         }
 
         if !plan.tex_slots.is_empty() {
-            let mut tex_depth_2d_ty: Option<Handle<Type>> = None;
-            let mut tex_depth_2d_array_ty: Option<Handle<Type>> = None;
-            let mut tex_depth_cube_ty: Option<Handle<Type>> = None;
-            let mut tex_depth_cube_array_ty: Option<Handle<Type>> = None;
+            let mut depth_types = super::shadow_split::DepthTypeCache::default();
             let mut samp_ty: Option<Handle<Type>> = None;
-            let mut cmp_samp_ty: Option<Handle<Type>> = None;
             for (idx, &key) in plan.tex_slots.iter().enumerate() {
                 let tex_dim = plan.tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
                 let is_depth = plan.tex_is_depth.contains(&key) && tex_dim.supports_depth();
                 let tex_ty = if is_depth {
-                    match tex_dim {
-                        TexDim::D2Array => *tex_depth_2d_array_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::D2,
-                                    arrayed: true,
-                                    class: ImageClass::Depth { multi: false },
-                                },
-                            )
-                        }),
-                        TexDim::Cube => *tex_depth_cube_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::Cube,
-                                    arrayed: false,
-                                    class: ImageClass::Depth { multi: false },
-                                },
-                            )
-                        }),
-                        TexDim::CubeArray => *tex_depth_cube_array_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::Cube,
-                                    arrayed: true,
-                                    class: ImageClass::Depth { multi: false },
-                                },
-                            )
-                        }),
-                        TexDim::D2 | TexDim::D3 => *tex_depth_2d_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::D2,
-                                    arrayed: false,
-                                    class: ImageClass::Depth { multi: false },
-                                },
-                            )
-                        }),
-                    }
+                    depth_types.depth_image_type(&mut module, tex_dim)
                 } else {
                     let kind = match plan.tex_int_types.get(&key) {
                         Some(MrtOutputType::Uint) => ScalarKind::Uint,
@@ -933,17 +897,26 @@ impl IrEmitter {
                     },
                     sample_type,
                 });
+                if !is_depth && plan.tex_compare_split.contains(&key) && tex_dim.supports_depth() {
+                    super::shadow_split::emit_split_shadow_tex_binding(
+                        &mut module,
+                        &mut depth_types,
+                        &mut used_group0_bindings,
+                        &mut emitted_bindings,
+                        &mut tex_compare_globals,
+                        &plan.tex_unresolved_reasons,
+                        binding_base,
+                        &mut next_extra_binding,
+                        idx,
+                        key,
+                        tex_dim,
+                    );
+                }
             }
             for (idx, &key) in plan.samp_slots.iter().enumerate() {
                 let is_cmp = plan.samp_is_comparison.contains(&key);
                 let ty = if is_cmp {
-                    *cmp_samp_ty.get_or_insert_with(|| {
-                        insert_type(
-                            &mut module,
-                            None,
-                            TypeInner::Sampler { comparison: true },
-                        )
-                    })
+                    depth_types.cmp_sampler_type(&mut module)
                 } else {
                     *samp_ty.get_or_insert_with(|| {
                         insert_type(
@@ -999,6 +972,20 @@ impl IrEmitter {
                     },
                     sample_type: None,
                 });
+                if !is_cmp && plan.samp_compare_split.contains(&key) {
+                    super::shadow_split::emit_split_shadow_samp_binding(
+                        &mut module,
+                        &mut depth_types,
+                        &mut used_group0_bindings,
+                        &mut emitted_bindings,
+                        &mut samp_compare_globals,
+                        &plan.samp_unresolved_reasons,
+                        binding_base,
+                        &mut next_extra_binding,
+                        idx,
+                        key,
+                    );
+                }
             }
         }
 
@@ -1204,7 +1191,7 @@ impl IrEmitter {
                 TypeInner::Array {
                     base: lds_elem_ty,
                     size: ArraySize::Constant(
-                        NonZeroU32::new(LDS_WORKGROUP_DWORDS).unwrap_or(NonZeroU32::MIN),
+                        NonZeroU32::new(plan.lds_dwords).unwrap_or(NonZeroU32::MIN),
                     ),
                     stride: 4,
                 },
@@ -1225,12 +1212,16 @@ impl IrEmitter {
         };
 
         let wave_lds_global = if plan.uses_wave_lds && plan.stage == ShaderStage::Compute {
+            let wave_lds_dwords =
+                super::lds_extended::compute_wave_lds_dwords(plan.workgroup_size);
             let wave_arr_ty = insert_type(
                 &mut module,
                 None,
                 TypeInner::Array {
                     base: u32_ty,
-                    size: ArraySize::Constant(NonZeroU32::new(256).unwrap_or(NonZeroU32::MIN)),
+                    size: ArraySize::Constant(
+                        NonZeroU32::new(wave_lds_dwords).unwrap_or(NonZeroU32::MIN),
+                    ),
                     stride: 4,
                 },
             );
@@ -1368,6 +1359,7 @@ impl IrEmitter {
         let mut ps_out_local = None;
         let mut ps_mrt_member_index = BTreeMap::new();
         let mut ps_depth_member_index = None;
+        let mut ps_sample_mask_member_index = None;
 
         // Stage inputs and outputs
         match plan.stage {
@@ -1644,14 +1636,26 @@ impl IrEmitter {
                         binding: Some(Binding::BuiltIn(BuiltIn::FragDepth)),
                         offset,
                     });
-                    offset += if plan.ps_mrts.is_empty() { 4 } else { 16 };
+                    offset += 4;
                 }
+                if plan.ps_exports_sample_mask {
+                    let member_idx = out_members.len() as u32;
+                    ps_sample_mask_member_index = Some(member_idx);
+                    out_members.push(StructMember {
+                        name: Some("frag_sample_mask".to_string()),
+                        ty: u32_ty,
+                        binding: Some(Binding::BuiltIn(BuiltIn::SampleMask)),
+                        offset,
+                    });
+                    offset += 4;
+                }
+                let ps_out_span = align_up(offset, if plan.ps_mrts.is_empty() { 4 } else { 16 });
                 let ps_out_ty = insert_type(
                     &mut module,
                     Some("PsOut".to_string()),
                     TypeInner::Struct {
                         members: out_members,
-                        span: offset,
+                        span: ps_out_span,
                     },
                 );
                 func.result = Some(FunctionResult {
@@ -1844,11 +1848,14 @@ impl IrEmitter {
             cb_globals,
             cb_dynamic_storage_globals,
             tex_globals,
+            tex_compare_globals,
             int_tex_globals,
             samp_globals,
+            samp_compare_globals,
             storage_buf_globals,
             storage_tex_globals,
             lds_global,
+            lds_dwords: plan.lds_dwords,
             wave_lds_global,
             wave_emul_mode: plan.wave_emul_mode,
             is_wave32: plan.is_wave32,
@@ -1886,6 +1893,7 @@ impl IrEmitter {
             vcc_is_u32,
             scc_local,
             exec_local,
+            exec_known_one: true,
             m0_local,
             structured_cf: false,
             cf_depth: 0,
@@ -1898,6 +1906,7 @@ impl IrEmitter {
             ps_mrt_member_index,
             ps_mrt_types: plan.ps_mrt_types.clone(),
             ps_depth_member_index,
+            ps_sample_mask_member_index,
             frag_in_arg,
             frag_pos_arg,
             frag_front_facing_arg,
@@ -1907,6 +1916,7 @@ impl IrEmitter {
             frag_attr_f16_high_channels: plan.frag_attr_f16_high_channels.clone(),
             active_sdwa_src0: None,
             active_sdwa_src1: None,
+            active_dpp_src0_u32: None,
             vs_in_arg,
             vs_instance_index_arg,
             vs_attr_by_offset,
@@ -1922,6 +1932,14 @@ impl IrEmitter {
 
         emitter.emit_prologue();
         emitter
+    }
+
+    #[inline]
+    pub(super) fn flatten_subgroup_workgroup(&self) -> bool {
+        self.stage == ShaderStage::Compute
+            && self.mesh_output.is_none()
+            && self.subgroups_active()
+            && (self.workgroup_size[1] > 1 || self.workgroup_size[2] > 1)
     }
 
     pub(super) fn emit_prologue(&mut self) {
@@ -2099,6 +2117,21 @@ impl IrEmitter {
                     let out_ty = self.func.local_variables[out_local].ty;
                     let zero_struct = self.raw_expr(Expression::ZeroValue(out_ty));
                     self.store_local(out_local, zero_struct);
+                    if let Some(mask_idx) = self.ps_sample_mask_member_index {
+                        let full_cov = self.lit_u32(u32::MAX);
+                        let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
+                        let mask_ptr = self.emit_expr(Expression::AccessIndex {
+                            base: base_ptr,
+                            index: mask_idx,
+                        });
+                        self.func.body.push(
+                            Statement::Store {
+                                pointer: mask_ptr,
+                                value: full_cov,
+                            },
+                            Span::UNDEFINED,
+                        );
+                    }
                 }
                 if !self.frag_inputs.seeds.is_empty() {
                     let seeds = self.frag_inputs.seeds.clone();
@@ -2228,19 +2261,76 @@ impl IrEmitter {
                 // Seed GFX10.3 compute/mesh thread ID VGPRs:
                 //   mesh:    v0 = local_invocation_index, v1 = local_id.y, v2 = local_id.z
                 //   compute: v0 = local_id.x, v1 = local_id.y, v2 = local_id.z
+                // When Naga requires a 1D flattened `@workgroup_size(X*Y*Z, 1, 1)` for
+                // `@builtin(subgroup_invocation_id)`, recover the exact native 2D/3D
+                // `(x, y, z)` coordinates from row-major `local_id.x` (`#2419`).
                 let local_id = self.raw_expr(Expression::FunctionArgument(0));
-                for c in 0..3u32 {
-                    let reg = c as u8;
-                    if self.vgpr_locals.contains_key(&reg) {
-                        let comp = if c == 0 && self.mesh_output.is_some() {
-                            self.raw_expr(Expression::FunctionArgument(3))
+                if self.flatten_subgroup_workgroup() {
+                    let [wx, wy, wz] = self.workgroup_size;
+                    let wx = wx.max(1);
+                    let wy = wy.max(1);
+                    let wz = wz.max(1);
+                    let flat = self.emit_expr(Expression::AccessIndex {
+                        base: local_id,
+                        index: 0,
+                    });
+                    let div_u32 = |s: &mut Self, val: Handle<Expression>, d: u32| -> Handle<Expression> {
+                        if d <= 1 {
+                            val
+                        } else if d.is_power_of_two() {
+                            let sh = s.lit_u32(d.trailing_zeros());
+                            s.emit_bin(BinaryOperator::ShiftRight, val, sh)
                         } else {
-                            self.emit_expr(Expression::AccessIndex {
-                                base: local_id,
-                                index: c,
-                            })
+                            let dl = s.lit_u32(d);
+                            s.emit_bin(BinaryOperator::Divide, val, dl)
+                        }
+                    };
+                    let rem_u32 = |s: &mut Self, val: Handle<Expression>, d: u32| -> Handle<Expression> {
+                        if d <= 1 {
+                            s.lit_u32(0)
+                        } else if d.is_power_of_two() {
+                            let mask = s.lit_u32(d - 1);
+                            s.emit_bin(BinaryOperator::And, val, mask)
+                        } else {
+                            let dl = s.lit_u32(d);
+                            s.emit_bin(BinaryOperator::Modulo, val, dl)
+                        }
+                    };
+                    if self.vgpr_locals.contains_key(&0) {
+                        let lx = if self.mesh_output.is_some() { flat } else { rem_u32(self, flat, wx) };
+                        self.store_vgpr_u32(0, lx);
+                    }
+                    if self.vgpr_locals.contains_key(&1) {
+                        let ly = if wy <= 1 {
+                            self.lit_u32(0)
+                        } else {
+                            let q = div_u32(self, flat, wx);
+                            if wz <= 1 { q } else { rem_u32(self, q, wy) }
                         };
-                        self.store_vgpr_u32(reg, comp);
+                        self.store_vgpr_u32(1, ly);
+                    }
+                    if self.vgpr_locals.contains_key(&2) {
+                        let lz = if wz <= 1 {
+                            self.lit_u32(0)
+                        } else {
+                            div_u32(self, flat, wx.saturating_mul(wy))
+                        };
+                        self.store_vgpr_u32(2, lz);
+                    }
+                } else {
+                    for c in 0..3u32 {
+                        let reg = c as u8;
+                        if self.vgpr_locals.contains_key(&reg) {
+                            let comp = if c == 0 && self.mesh_output.is_some() {
+                                self.raw_expr(Expression::FunctionArgument(3))
+                            } else {
+                                self.emit_expr(Expression::AccessIndex {
+                                    base: local_id,
+                                    index: c,
+                                })
+                            };
+                            self.store_vgpr_u32(reg, comp);
+                        }
                     }
                 }
                 // GFX10.3 NGG fast-launch Mesh shaders receive the linear workgroup ID packed in
@@ -2256,6 +2346,25 @@ impl IrEmitter {
                     let lane_lo = self.emit_bin(BinaryOperator::And, local_idx, mask7);
                     let packed_v5 = self.emit_bin(BinaryOperator::InclusiveOr, wg_hi, lane_lo);
                     self.store_vgpr_u32(5, packed_v5);
+                }
+                // GFX10.3 NGG/Mesh `merged_wave_info` in `s3`: [27:24]=wave_id_in_tg, [31:28]=num_waves.
+                if self.mesh_output.is_some() && self.sgpr_locals.contains_key(&3) {
+                    let local_idx = self.raw_expr(Expression::FunctionArgument(3));
+                    let wave_shift = if self.is_wave32 { 5u32 } else { 6u32 };
+                    let wg_threads = self.workgroup_size[0]
+                        .saturating_mul(self.workgroup_size[1])
+                        .saturating_mul(self.workgroup_size[2])
+                        .max(1);
+                    let num_waves = wg_threads.div_ceil(1u32 << wave_shift);
+                    let sh = self.lit_u32(wave_shift);
+                    let wave_id = self.emit_bin(BinaryOperator::ShiftRight, local_idx, sh);
+                    let mask4 = self.lit_u32(0xF);
+                    let wave_id4 = self.emit_bin(BinaryOperator::And, wave_id, mask4);
+                    let sh24 = self.lit_u32(24);
+                    let wave_bits = self.emit_bin(BinaryOperator::ShiftLeft, wave_id4, sh24);
+                    let num_bits = self.lit_u32((num_waves & 0xF) << 28);
+                    let merged = self.emit_bin(BinaryOperator::InclusiveOr, wave_bits, num_bits);
+                    self.store_sgpr_u32(3, merged);
                 }
                 // Seed compute/mesh workgroup ID SGPRs (`s0`/`s1`/`s2` or configured base) when not overwritten.
                 if !self.compute_seed_wg_sgprs.is_empty() {
@@ -2273,27 +2382,8 @@ impl IrEmitter {
                         }
                     }
                 }
-                // Mesh-to-compute: initialize this group's 4-word output header to 0 on thread 0
-                // so early-exiting / culled meshlets never leave stale counts in the shared buffer.
                 if let (Some(layout), Some(ms_global)) = (self.mesh_output, self.mesh_out_global) {
-                    let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
-                    let local_idx = self.raw_expr(Expression::FunctionArgument(3));
-                    let zero = self.lit_u32(0);
-                    let is_lane0 = self.emit_bin(BinaryOperator::Equal, local_idx, zero);
-                    let cond = self.emit_bin(BinaryOperator::LogicalAnd, is_lane0, rec_ok);
-                    let accept = self.lower_nested(|s| {
-                        for word_off in 0..4u32 {
-                            let off = s.lit_u32(word_off);
-                            let idx = s.emit_bin(BinaryOperator::Add, rec, off);
-                            let z = s.lit_u32(0);
-                            s.emit_mesh_store_u32(ms_global, idx, z);
-                        }
-                    });
-                    self.push_stmt(Statement::If {
-                        condition: cond,
-                        accept,
-                        reject: naga::Block::new(),
-                    });
+                    self.emit_mesh_prologue_init(layout, ms_global);
                 }
             }
         }

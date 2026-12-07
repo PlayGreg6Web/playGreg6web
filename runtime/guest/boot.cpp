@@ -3657,6 +3657,8 @@ std::string build_report() {
              ", \"lru_bytes_reclaimed_mb\": " + std::to_string(tb.lru_bytes_reclaimed >> 20) +
              ", \"sync_copied_mb\": " + std::to_string(tb.sync_copied_bytes >> 20) +
              ", \"sync_unchanged_mb\": " + std::to_string(tb.sync_unchanged_bytes >> 20) +
+             ", \"sync_unchanged_in_window_mb\": " + std::to_string(tb.sync_unchanged_in_window_bytes >> 20) +
+             ", \"sync_unchanged_non_window_mb\": " + std::to_string(tb.sync_unchanged_non_window_bytes >> 20) +
              ", \"evictable_mb\": " + std::to_string(tb.evictable_bytes >> 20) +
              ", \"pinned_mb\": " + std::to_string(tb.pinned_bytes >> 20) +
              ", \"non_evictable_unpinned_mb\": " + std::to_string(tb.non_evictable_unpinned_bytes >> 20) +
@@ -5183,11 +5185,14 @@ static void record_present() {
     namespace d3d = gpu::d3d12_guest;
     const uint64_t draws = d3d::work_total(d3d::Work::DrawsIssued);
     const uint64_t resources = d3d::work_total(d3d::Work::ResourcesCreated);
-    // The interval the previous present asked for (its wait is what this gap contains).
-    const gpu::PresentPacer::Stats ps = gpu::present_pacer().stats();
-    const uint32_t gap = ps.presents == 0 || ps.last_interval == 0
-                             ? 0u
-                             : gpu::PresentPacer::title_gap_vblanks(ps.last_interval, gpu::present_pacer().honor_interval());
+    // The interval the previous present asked for (0 when pacing is off, avoiding mutex lock).
+    uint32_t gap = 0u;
+    if (gpu::present_pacer().enabled()) {
+        const gpu::PresentPacer::Stats ps = gpu::present_pacer().stats();
+        if (ps.presents != 0 && ps.last_interval != 0) {
+            gap = gpu::PresentPacer::title_gap_vblanks(ps.last_interval, gpu::present_pacer().honor_interval());
+        }
+    }
     const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::steady_clock::now().time_since_epoch()).count();
     // frame_breakdown: the present thread's cumulative clocks (sampled before the lock).

@@ -28,6 +28,7 @@ use super::rodata_pool::{RodataPoolPlan, RodataPoolSpec, extract_rodata_pool_dwo
 use super::scalar_root_constants::{
     detect_vs_uses_instance_index, infer_scalar_root_const_blocks_with_tex_dispatches,
 };
+use super::dpp::{dpp_src0_operand, is_dpp_src0};
 use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
 use super::types::*;
 use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
@@ -611,10 +612,12 @@ pub(super) fn plan_program(
     let active = &instructions[..active_inst_count];
     let reachable_inst = compute_cfg_reachable_insts(active);
     let mut desc_analysis = analyze_vsharp_indirections(shader_bytes, active, stage, is_mesh);
+    let compute_pgm_rsrc2 = options.fssm_meta.as_ref().and_then(|m| m.cs_pgm_rsrc2);
     if stage == ShaderStage::Compute && !is_mesh {
         let tgid_overlap_mask = detect_speculative_tgid_overlap_mask(
             active,
             options.workgroup_id_sgpr_base,
+            compute_pgm_rsrc2,
             &desc_analysis,
         );
         if tgid_overlap_mask != 0 {
@@ -710,6 +713,7 @@ pub(super) fn plan_program(
     let mut has_param15_export = false;
     let mut ps_mrt_set: BTreeSet<u8> = BTreeSet::new();
     let mut ps_exports_depth = false;
+    let mut ps_exports_sample_mask = false;
 
     let mut vgprs: BTreeSet<u8> = BTreeSet::new();
     let mut sgprs: BTreeSet<u8> = BTreeSet::new();
@@ -1078,6 +1082,10 @@ pub(super) fn plan_program(
                         && let Some(w1) = *literal
                     {
                         sdwa_src0_operand(w1)
+                    } else if is_dpp_src0(*src0)
+                        && let Some(w1) = *literal
+                    {
+                        dpp_src0_operand(w1)
                     } else {
                         *src0
                     };
@@ -1121,6 +1129,10 @@ pub(super) fn plan_program(
                     && let Some(w1) = *literal
                 {
                     (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else if is_dpp_src0(*src0)
+                    && let Some(w1) = *literal
+                {
+                    (dpp_src0_operand(w1), 256 + u16::from(*vsrc1))
                 } else {
                     (*src0, 256 + u16::from(*vsrc1))
                 };
@@ -1153,6 +1165,11 @@ pub(super) fn plan_program(
                     && let Some(w1) = *literal
                 {
                     (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else if is_dpp_src0(*src0)
+                    && !vop2_is_madk(*op)
+                    && let Some(w1) = *literal
+                {
+                    (dpp_src0_operand(w1), 256 + u16::from(*vsrc1))
                 } else {
                     (*src0, 256 + u16::from(*vsrc1))
                 };
@@ -1259,8 +1276,9 @@ pub(super) fn plan_program(
                 if *op <= 0xFF {
                     if ((*op as u8) & 0x10) != 0 {
                         needs_exec = true;
+                    } else {
+                        record_lane_mask_dst(*vdst & 0x7F);
                     }
-                    record_lane_mask_dst(*vdst & 0x7F);
                 } else if matches!(*op, 0x182 | 0x360) {
                     // v_readfirstlane_b32_e64 / v_readlane_b32: writes 32-bit scalar destination sdst
                     let sd = *vdst & 0x7F;
@@ -1719,9 +1737,6 @@ pub(super) fn plan_program(
                                 }
                             }
                         } else {
-                            // Non-StoreDwords buffer stores (StoreByte/StoreShort/StoreFormat)
-                            // only emit `keys[0]` in `mem_buffer_lds.rs`; do not reserve unused
-                            // switch-arm bindings that waste per-stage storage-buffer headroom.
                             let primary_key = match dispatch {
                                 StorageDispatch::TwoWayChoice { keys, .. } => keys[0],
                                 StorageDispatch::BoundedIndexed { keys, .. } => {
@@ -1981,34 +1996,19 @@ pub(super) fn plan_program(
                             .entry(key)
                             .and_modify(|w| *w |= writable)
                             .or_insert(writable);
-                    } else if writable
-                        && let Some(dispatch) =
-                            desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
+                    } else if let Some(dispatch) =
+                        desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
-                        if matches!(buf_op, StorageBufOpKind::StoreDwords(_)) {
-                            match dispatch {
-                                StorageDispatch::TwoWayChoice { keys, .. } => {
-                                    for &k in keys {
-                                        storage_buf_usage.insert(k, true);
-                                        non_atomic_storage_buf_keys.insert(k);
-                                    }
-                                }
-                                StorageDispatch::BoundedIndexed { keys, .. } => {
-                                    for &k in keys {
-                                        storage_buf_usage.insert(k, true);
-                                        non_atomic_storage_buf_keys.insert(k);
-                                    }
-                                }
-                            }
-                        } else {
-                            let primary_key = match dispatch {
-                                StorageDispatch::TwoWayChoice { keys, .. } => keys[0],
-                                StorageDispatch::BoundedIndexed { keys, .. } => {
-                                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(*srsrc))
-                                }
-                            };
-                            storage_buf_usage.insert(primary_key, true);
-                            non_atomic_storage_buf_keys.insert(primary_key);
+                        let keys: &[ResourceKey] = match dispatch {
+                            StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
+                            StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),
+                        };
+                        for &k in keys {
+                            storage_buf_usage
+                                .entry(k)
+                                .and_modify(|w| *w |= writable)
+                                .or_insert(writable);
+                            non_atomic_storage_buf_keys.insert(k);
                         }
                     } else {
                         let key = desc_analysis
@@ -2217,6 +2217,20 @@ pub(super) fn plan_program(
                             vgprs.insert(*vdst);
                             written_vgprs.insert(*vdst);
                         }
+                        DsPlanOp::Cmpst { returns_value } => {
+                            uses_lds = true;
+                            uses_lds_atomics = true;
+                            for &reg in &[data0, data1] {
+                                vgprs.insert(*reg);
+                                if !written_vgprs.contains(reg) {
+                                    read_before_write_vgprs.insert(*reg);
+                                }
+                            }
+                            if returns_value {
+                                vgprs.insert(*vdst);
+                                written_vgprs.insert(*vdst);
+                            }
+                        }
                         DsPlanOp::ReadAddTid => {
                             uses_lds = true;
                             vgprs.insert(*vdst);
@@ -2256,7 +2270,12 @@ pub(super) fn plan_program(
                     }
                 }
                 match target {
-                    Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex || is_mesh => {
+                    Rdna2ExportTarget::Param(n) if is_mesh => {
+                        if *n < MAX_INTER_STAGE_LOCATIONS {
+                            vs_param_set.insert(*n);
+                        }
+                    }
+                    Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex => {
                         // Reserve @builtin(position) + up to 15 param locations.
                         vs_param_set.insert(*n % MAX_INTER_STAGE_LOCATIONS);
                         has_param15_export |= *n == MAX_INTER_STAGE_LOCATIONS;
@@ -2267,7 +2286,12 @@ pub(super) fn plan_program(
                         }
                     }
                     Rdna2ExportTarget::MrtZ if stage == ShaderStage::Fragment => {
-                        ps_exports_depth = true;
+                        if (*en & 0x1) != 0 {
+                            ps_exports_depth = true;
+                        }
+                        if (*en & 0x4) != 0 {
+                            ps_exports_sample_mask = true;
+                        }
                     }
                     _ => {}
                 }
@@ -2574,8 +2598,29 @@ pub(super) fn plan_program(
         VertexInputMode::None
     };
 
+    let fssm_mesh_threads = (is_mesh && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE)
+        .then(|| options.fssm_meta.as_ref())
+        .flatten()
+        .and_then(|m| {
+            m.ms_num_threads.filter(|&n| n >= 1).or_else(|| {
+                m.cs_num_threads
+                    .filter(|&[x, y, z]| x >= 1 && y >= 1 && z >= 1)
+                    .map(|[x, y, z]| x.saturating_mul(y).saturating_mul(z))
+            })
+        });
     let mut workgroup_size = if is_mesh {
-        [options.workgroup_size[0].clamp(1, MAX_MESH_VERTICES), 1, 1]
+        [fssm_mesh_threads.unwrap_or(options.workgroup_size[0]).clamp(1, MAX_MESH_VERTICES), 1, 1]
+    } else if stage == ShaderStage::Compute
+        && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
+        && let Some(native) = options
+            .fssm_meta
+            .as_ref()
+            .and_then(|m| m.cs_num_threads)
+            .filter(|&t| native_workgroup_size_fits(t))
+    {
+        // The stage's own `COMPUTE_NUM_THREAD_*`: the hardware thread-ID VGPRs (`v0..v2`) and the
+        // per-workgroup tiling the code assumes only hold for that shape.
+        native
     } else {
         [
             options.workgroup_size[0].max(1),
@@ -2589,8 +2634,15 @@ pub(super) fn plan_program(
             .enumerate()
             .any(|(i, inst)| reachable_inst[i] && inst_uses_m0(inst));
     let mesh_output = if is_mesh {
-        let (max_vertices, max_primitives) = infer_static_mesh_counts(active)
-            .unwrap_or((workgroup_size[0], workgroup_size[0]));
+        const D3D_MAX_MESH_THREADS: u32 = 128;
+        let static_counts = infer_static_mesh_counts(active);
+        let (max_vertices, max_primitives) = static_counts.unwrap_or_else(|| {
+            let m = options.fssm_meta.as_ref();
+            (
+                m.and_then(|m| m.ms_max_vertices).filter(|&n| n >= 1).unwrap_or(MAX_MESH_VERTICES),
+                m.and_then(|m| m.ms_max_primitives).filter(|&n| n >= 1).unwrap_or(MAX_MESH_PRIMITIVES),
+            )
+        });
         let vertex_words = match vs_param_set.iter().next_back() {
             Some(&max_param) => {
                 let attrs = (u32::from(max_param) + 1).min(MAX_MESH_ATTRIBUTES);
@@ -2604,9 +2656,15 @@ pub(super) fn plan_program(
             vertex_words,
         };
         let needed = layout.max_vertices.max(layout.max_primitives);
-        if workgroup_size[0] < needed {
+        if static_counts.is_some() && workgroup_size[0] < needed {
             let wave_gran = if is_wave32 { 32 } else { 64 };
             workgroup_size[0] = needed.next_multiple_of(wave_gran).min(MAX_MESH_VERTICES);
+        } else if static_counts.is_none()
+            && fssm_mesh_threads.is_none()
+            && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
+            && (read_before_write_sgprs.contains(&3) || read_before_write_vgprs.contains(&5))
+        {
+            workgroup_size[0] = workgroup_size[0].max(D3D_MAX_MESH_THREADS);
         }
         debug_assert!(layout.is_valid());
         Some(layout)
@@ -2619,6 +2677,7 @@ pub(super) fn plan_program(
             active,
             is_mesh,
             options.workgroup_id_sgpr_base,
+            compute_pgm_rsrc2,
             &sgprs,
             &read_before_write_sgprs,
             &written_sgprs,
@@ -2637,7 +2696,11 @@ pub(super) fn plan_program(
     };
 
     let mut ps_mrts: Vec<u8> = ps_mrt_set.into_iter().collect();
-    if stage == ShaderStage::Fragment && ps_mrts.is_empty() && !ps_exports_depth {
+    if stage == ShaderStage::Fragment
+        && ps_mrts.is_empty()
+        && !ps_exports_depth
+        && !ps_exports_sample_mask
+    {
         ps_mrts.push(0);
     }
     if stage == ShaderStage::Vertex {
@@ -2993,38 +3056,21 @@ pub(super) fn plan_program(
         }
     }
 
-    // Promote compare-only textures to `texture_depth_*` and compare-only samplers to
-    // `sampler_comparison` iff every compare pair `(tex, samp)` agrees via fixed-point closure.
-    let mut tex_is_depth: BTreeSet<ResourceKey> = tex_has_compare
-        .iter()
-        .copied()
-        .filter(|k| {
-            !tex_has_non_compare.contains(k)
-                && tex_dims.get(k).copied().unwrap_or(TexDim::D2).supports_depth()
-        })
-        .collect();
-    let mut samp_is_comparison: BTreeSet<ResourceKey> = samp_has_compare
-        .iter()
-        .copied()
-        .filter(|k| !samp_has_non_compare.contains(k))
-        .collect();
-    loop {
-        let mut changed = false;
-        for &(tk, sk) in &compare_tex_samp_pairs {
-            let t_depth = tex_is_depth.contains(&tk);
-            let s_cmp = samp_is_comparison.contains(&sk);
-            if t_depth && !s_cmp {
-                tex_is_depth.remove(&tk);
-                changed = true;
-            } else if !t_depth && s_cmp {
-                samp_is_comparison.remove(&sk);
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    // Classify compare-used textures/samplers into pure depth/comparison bindings vs dual-use
+    // split bindings so 2D/2DArray/Cube/CubeArray shadow maps always get hardware comparison.
+    let super::shadow_split::ShadowComparePlan {
+        tex_is_depth,
+        tex_compare_split,
+        samp_is_comparison,
+        samp_compare_split,
+    } = super::shadow_split::plan_shadow_compare_split(
+        &tex_dims,
+        &tex_has_compare,
+        &tex_has_non_compare,
+        &samp_has_compare,
+        &samp_has_non_compare,
+        &compare_tex_samp_pairs,
+    );
 
     // Integer SRVs (the runtime's sample-type hints, mapped to their table slot by the packer):
     // `texture_*<u32|i32>`. WGSL cannot sample an integer texture, so the emitter lowers each
@@ -3251,8 +3297,10 @@ pub(super) fn plan_program(
         choice_count: desc_analysis.choice_count,
         tex_dims,
         tex_is_depth,
+        tex_compare_split,
         tex_int_types,
         samp_is_comparison,
+        samp_compare_split,
         storage_tex_dims,
         storage_tex_formats,
         vertex_storage_buf_insts,
@@ -3264,6 +3312,7 @@ pub(super) fn plan_program(
         storage_tex_slots,
         uses_lds,
         uses_lds_atomics,
+        lds_dwords: super::lds_extended::compute_lds_dwords(active, uses_lds, uses_wave_lds),
         uses_wave_lds,
         wave_emul_mode: options.wave_emul_mode,
         is_wave32,
@@ -3279,6 +3328,7 @@ pub(super) fn plan_program(
         ps_mrts,
         ps_mrt_types,
         ps_exports_depth,
+        ps_exports_sample_mask,
         vgprs,
         sgprs,
         lane_spill_slots,
@@ -3552,3 +3602,11 @@ mod tests {
     }
 }
 
+/// Whether a native `COMPUTE_NUM_THREAD_*` shape fits WebGPU's default compute limits
+/// (`maxComputeWorkgroupSizeX/Y/Z` 256/256/64, `maxComputeInvocationsPerWorkgroup` 256).
+fn native_workgroup_size_fits([x, y, z]: [u32; 3]) -> bool {
+    (1..=256).contains(&x)
+        && (1..=256).contains(&y)
+        && (1..=64).contains(&z)
+        && x * y * z <= 256
+}

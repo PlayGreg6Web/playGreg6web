@@ -669,19 +669,19 @@ test('W260: io_worker classic Worker onmessage supports { attachMailbox, sabs },
   }
 });
 
-test('W260: loader.js allocateHttpfsMailboxPool defaults to 8 lanes, falls back to 1 lane on lanes=1 or missing pool API', () => {
-  assert.equal(DEFAULT_HTTPFS_MAILBOX_LANES, 8);
-  assert.equal(normalizeHttpfsMailboxLanes(undefined), 8);
-  assert.equal(normalizeHttpfsMailboxLanes(1), 1);
-  assert.equal(normalizeHttpfsMailboxLanes(4), 4);
-  assert.equal(normalizeHttpfsMailboxLanes(0), 8);
-  assert.equal(normalizeHttpfsMailboxLanes(-3), 8);
+test('W260: loader.js allocateHttpfsMailboxPool defaults to 16 lanes, falls back to 1 lane on lanes=1 or missing pool API', () => {
+  assert.equal(DEFAULT_HTTPFS_MAILBOX_LANES, 16);
+  assert.equal(normalizeHttpfsMailboxLanes(undefined, DEFAULT_HTTPFS_MAILBOX_LANES), 16);
+  assert.equal(normalizeHttpfsMailboxLanes(1, DEFAULT_HTTPFS_MAILBOX_LANES), 1);
+  assert.equal(normalizeHttpfsMailboxLanes(4, DEFAULT_HTTPFS_MAILBOX_LANES), 4);
+  assert.equal(normalizeHttpfsMailboxLanes(0, DEFAULT_HTTPFS_MAILBOX_LANES), 16);
+  assert.equal(normalizeHttpfsMailboxLanes(-3, DEFAULT_HTTPFS_MAILBOX_LANES), 16);
 
   const defaultPool = allocateHttpfsMailboxPool();
-  assert.equal(defaultPool.lanes, 8);
-  assert.equal(defaultPool.sabs.length, 8);
+  assert.equal(defaultPool.lanes, 16);
+  assert.equal(defaultPool.sabs.length, 16);
   assert.equal(defaultPool.sab, defaultPool.sabs[0]);
-  assert.equal(new Set(defaultPool.sabs).size, 8, 'All 8 lanes must be distinct SharedArrayBuffers');
+  assert.equal(new Set(defaultPool.sabs).size, 16, 'All 16 lanes must be distinct SharedArrayBuffers');
 
   const singlePool = allocateHttpfsMailboxPool(1);
   assert.equal(singlePool.lanes, 1);
@@ -730,7 +730,7 @@ test('W260: loader.js round-robin lane assignment distributes 8+ pthreads evenly
     });
   }
 
-  // 2. Full loader.js coordinator VM: default 8-lane allocation + ioWorker attach + 12 pthreads + BroadcastChannel round-robin.
+  // 2. Full loader.js coordinator VM: default 16-lane allocation + ioWorker attach + 20 pthreads + BroadcastChannel round-robin.
   const vm8 = bootCoordinatorVm();
   vm8.workerSelf.onmessage({
     data: { canvas: { id: 'c8' }, width: 1280, height: 720, dataBase: '/data/' },
@@ -741,16 +741,16 @@ test('W260: loader.js round-robin lane assignment distributes 8+ pthreads evenly
   const attachMsg8 = ioWorker8.posted.map((p) => p.msg).find((m) => m && m.attachMailbox === true);
   assert.ok(attachMsg8, 'Coordinator must post attachMailbox message to io_worker');
   assert.equal(Array.isArray(attachMsg8.sabs), true);
-  assert.equal(attachMsg8.sabs.length, 8);
+  assert.equal(attachMsg8.sabs.length, 16);
   assert.equal(attachMsg8.sab, attachMsg8.sabs[0], 'httpfsMailboxSab must point to lane 0');
-  assert.equal(new Set(attachMsg8.sabs).size, 8);
-  assert.equal(vm8.context.PlayGta6Loader.getLoaderStatus().httpfsMailboxLanes, 8);
+  assert.equal(new Set(attachMsg8.sabs).size, 16);
+  assert.equal(vm8.context.PlayGta6Loader.getLoaderStatus().httpfsMailboxLanes, 16);
 
-  const laneCounts = new Array(8).fill(0);
-  for (let i = 0; i < 12; i += 1) {
+  const laneCounts = new Array(16).fill(0);
+  for (let i = 0; i < 20; i += 1) {
     const pw = new vm8.workerSelf.Worker('./dist/runtime.js', { name: `em-pthread-${i + 1}` });
     const bootMsg = pw.posted[0].msg;
-    const expectedLane = i % 8;
+    const expectedLane = i % 16;
     // Legacy __playgta6_httpfs_sab stays lane 0 for backward compatibility, while dedicated
     // round-robin lane arrives in __playgta6_httpfs_lane_sab and is picked by bootstrapEmscriptenPthreadWorker.
     assert.equal(bootMsg.__playgta6_httpfs_sab, attachMsg8.sabs[0]);
@@ -785,7 +785,7 @@ test('W260: loader.js round-robin lane assignment distributes 8+ pthreads evenly
     assert.equal(handle.getHttpfsSab(), attachMsg8.sabs[expectedLane]);
     handle.cleanup();
   }
-  assert.deepEqual(laneCounts, [2, 2, 2, 2, 1, 1, 1, 1]);
+  assert.deepEqual(laneCounts, [2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
 
   // Verify BroadcastChannel('playgta6-httpfs-sab') delivers { type: 'httpfs-sab', sab: assignedLaneSab, sabs: poolSabs } round-robin.
   const bcReplies = [];
@@ -795,13 +795,13 @@ test('W260: loader.js round-robin lane assignment distributes 8+ pthreads evenly
       bcReplies.push(ev.data);
     }
   };
-  for (let i = 0; i < 9; i += 1) {
+  for (let i = 0; i < 17; i += 1) {
     reqChannel.postMessage({ type: 'request-httpfs-sab' });
   }
   reqChannel.close();
-  assert.equal(bcReplies.length, 9);
-  for (let i = 0; i < 9; i += 1) {
-    assert.equal(bcReplies[i].sab, attachMsg8.sabs[i % 8]);
+  assert.equal(bcReplies.length, 17);
+  for (let i = 0; i < 17; i += 1) {
+    assert.equal(bcReplies[i].sab, attachMsg8.sabs[i % 16]);
     assert.deepEqual(bcReplies[i].sabs, attachMsg8.sabs);
   }
 
@@ -852,7 +852,7 @@ test('W260 end-to-end: loader.js coordinator pool -> io_worker.js HttpfsMailboxP
   });
   const ioMockWorker = vmCoord.spawnedWorkers.find((w) => w.script === './workers/io_worker.js');
   const attachMsg = ioMockWorker.posted.map((p) => p.msg).find((m) => m && m.attachMailbox === true);
-  assert.equal(attachMsg.sabs.length, 8);
+  assert.equal(attachMsg.sabs.length, 16);
 
   const file0 = makePatternBytes(2048, 0xa0);
   const file1 = makePatternBytes(2048, 0xb0);
@@ -890,7 +890,7 @@ test('W260 end-to-end: loader.js coordinator pool -> io_worker.js HttpfsMailboxP
   });
   // Feed the exact attachMailbox message produced by loader.js into IoWorkerController!
   await controller.handleMessage(Object.assign({}, attachMsg, { probeOnOpen: false }));
-  assert.equal(controller.mailboxLanes, 8);
+  assert.equal(controller.mailboxLanes, 16);
   assert.ok(controller.mailboxHost instanceof HttpfsMailboxPoolHost);
 
   // Spawn 3 pthreads via the coordinator and bootstrap each with its assigned lane SAB.

@@ -35,6 +35,10 @@ pub struct PipelineDumpNativeStage {
     pub code_bytes: Option<u64>,
     /// Optional relative path to an Xbox Series `FSSM` `.meta` sidecar blob.
     pub metadata_file: Option<String>,
+    /// Compute stages only: the `.meta` of the native stage the same DXIL container carries
+    /// (`compute_pipelines[].cs.embedded_code_identity`). Its `FSSM` compute record supplies
+    /// `COMPUTE_PGM_RSRC2` / `COMPUTE_NUM_THREAD_*` when this stage's own metadata has none.
+    pub register_metadata_file: Option<String>,
 }
 
 /// One entry in `manifest.json`'s optional `"dxil"` array.
@@ -44,11 +48,14 @@ pub struct PipelineDumpDxilEntry {
     pub file: String,
 }
 
-/// Optional stage join reference inside a `manifest.json` `"pipelines"` entry (`vs` / `ps`).
+/// Optional stage join reference inside a `manifest.json` `"pipelines"` (`vs` / `ms` / `as` / `ps`)
+/// or `"compute_pipelines"` (`cs`) entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PipelineDumpStageRef {
     pub dxil_identity: Option<u64>,
     pub native_code_identity: Option<u64>,
+    pub native_identity: Option<u64>,
+    pub embedded_code_identity: Option<u64>,
 }
 
 /// One graphics or mesh pipeline entry in `manifest.json`'s optional `"pipelines"` array.
@@ -57,6 +64,8 @@ pub struct PipelineDumpGraphicsPipeline {
     pub vs: Option<PipelineDumpStageRef>,
     /// Optional mesh shader stage reference (`"ms"` / `"mesh"`).
     pub ms: Option<PipelineDumpStageRef>,
+    /// Optional amplification shader stage reference (`"as"` / `"amplification"`).
+    pub as_stage: Option<PipelineDumpStageRef>,
     pub ps: Option<PipelineDumpStageRef>,
     /// Public `DXGI_FORMAT` enum values for color targets `0..8`.
     pub rtv_formats: Vec<u32>,
@@ -64,6 +73,12 @@ pub struct PipelineDumpGraphicsPipeline {
     pub rect_list: bool,
     /// `true` when `"input_layout"` contains at least one per-vertex element (`per_instance != true`).
     pub has_per_vertex_input_layout: bool,
+}
+
+/// One compute pipeline entry in `manifest.json`'s optional `"compute_pipelines"` array.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PipelineDumpComputePipeline {
+    pub cs: Option<PipelineDumpStageRef>,
 }
 
 /// Parsed `playgta6-pipeline-dump` `manifest.json` (fields needed for RDNA2 packing).
@@ -74,6 +89,7 @@ pub struct PipelineDumpManifest {
     pub native_stages: Vec<PipelineDumpNativeStage>,
     pub dxil: Vec<PipelineDumpDxilEntry>,
     pub pipelines: Vec<PipelineDumpGraphicsPipeline>,
+    pub compute_pipelines: Vec<PipelineDumpComputePipeline>,
 }
 
 /// Optional stage and 64-bit hash hints extracted from a shader blob filename.

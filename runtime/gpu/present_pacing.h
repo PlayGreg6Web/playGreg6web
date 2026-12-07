@@ -7,8 +7,10 @@
 //
 // The vblank clock is monotonic and process-wide (one display), the same in the native and the
 // browser build, so title logic that counts frames sees console timing instead of however fast the
-// host can present. Pacing is on by default; boot option "present_pacing": false (browser) or
-// --no-present-pacing (native harness) turns it off for benchmarks.
+// host can present. Native boots enable pacing by default (--no-present-pacing turns it off for
+// benchmarks); Emscripten/browser boots default to off (avoiding synthetic 60 Hz double-pacing on
+// top of the browser compositor; opt in via boot option "present_pacing": true or
+// --present-pacing=1).
 
 #include <atomic>
 #include <chrono>
@@ -35,7 +37,8 @@ public:
     Clock::time_point vblank_start(uint64_t v) const;
 
     // A present with sync interval `interval` (vblanks). Waits as described above (not while
-    // pacing is off) and returns the vblank the present flips at.
+    // pacing is off) and returns the vblank the present flips at (0 via a single atomic check
+    // with zero mutex/clock syscalls while pacing is off).
     uint64_t present(uint32_t interval);
 
     struct Stats {
@@ -48,17 +51,17 @@ public:
     };
     Stats stats() const;
 
-    // The title drives the frame interval (SetFrameIntervalX): presents are not quantized to the
-    // global 60 Hz vblank grid (zero phase beat when the title paces itself at <= 60 Hz), but
-    // interval > 0 presents still enforce a 1-vblank (60 Hz) minimum gap from the previous present
-    // so unpaced/catch-up bursts cannot flood asynchronous WebGPU queues (G74).
+    // The title drives the frame interval (SetFrameIntervalX / WaitFrameEventX): by default
+    // (`honor_interval() == false`), `present()` records stats and returns immediately without
+    // sleeping so enabling `--present-pacing=1` never double-waits on top of `FramePacer`.
+    // Opt-in `--present-interval honor` (`honor_interval() == true`) enforces `interval` vblanks
+    // from the previous present without quantizing to the global 60 Hz vblank grid.
     void set_title_driven(bool on);
     bool title_driven() const;
 
-    // Title-driven minimum gap between interval > 0 presents. false ("min1", default): one vblank
-    // whatever the interval (menus the title paces at interval 2 run at 60 fps, faster than the
-    // console). true ("honor", --present-interval honor): interval vblanks, so interval 2 (SetFrameIntervalX
-    // 33333 us, period 3) gives the console's 30 fps.
+    // Title-driven present-sleep policy for interval > 0 presents. false (default): skip the
+    // redundant PresentPacer sleep so FramePacer owns pacing with zero double-wait. true ("honor",
+    // --present-interval honor / -ConsoleTiming): enforce interval vblanks from the previous present.
     void set_honor_interval(bool on);
     bool honor_interval() const;
     // The gap in vblanks title-driven mode enforces for `interval` (> 0) in each mode.
@@ -95,7 +98,7 @@ private:
     std::function<Clock::time_point()> now_;
     std::function<void(Clock::time_point)> sleep_until_;
     std::atomic<Observer> observer_{nullptr};
-    bool enabled_ = true;
+    std::atomic<bool> enabled_{true};
     bool title_driven_ = false;
     bool honor_interval_ = false;
     bool have_last_ = false;

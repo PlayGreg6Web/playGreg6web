@@ -18,10 +18,14 @@ mod alu_scalar;
 mod alu_vector;
 mod compute_tgid;
 mod control_flow;
+mod dpp;
+mod exec_dataflow;
+mod exec_predication;
 mod frag_inputs;
 mod ir_helpers;
 mod ir_state;
 mod isa_helpers;
+mod lds_extended;
 mod mem_buffer_lds;
 mod mem_image_exp;
 mod origin_analysis;
@@ -30,8 +34,10 @@ mod origin_lattice;
 mod plan;
 mod rectlist_expand;
 mod rodata_pool;
+mod rt_address_sources;
 mod scalar_root_constants;
 mod sdwa;
+mod shadow_split;
 mod storage_format_infer;
 mod subgroup_exec;
 mod types;
@@ -42,12 +48,23 @@ mod wgsl_emit;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_dpp_legacy;
+#[cfg(test)]
+mod tests_exec_dataflow;
+#[cfg(test)]
+mod tests_exec_predication;
+#[cfg(test)]
+mod tests_lds_append_cas;
+#[cfg(test)]
 mod tests_mesh_v5;
+#[cfg(test)]
+mod tests_root_vsharp_mtbuf;
 #[cfg(test)]
 mod tests_subgroup_exec;
 #[cfg(test)]
 mod tests_wgsl_parse_errors;
 
+pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};
 pub use crate::wave_emul::WaveEmulMode;
 
 pub use self::types::{

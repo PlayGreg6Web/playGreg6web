@@ -1611,3 +1611,6 @@ mod fast_pack;
 
 #[path = "tests_hardening.rs"]
 mod hardening;
+
+#[path = "tests_compute_registers.rs"]
+mod compute_registers;

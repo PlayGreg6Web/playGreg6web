@@ -24,6 +24,8 @@ RUNTIME_JS = "runtime.js"
 
 RUNTIME_WASM = "runtime.wasm"
 
+RUNTIME_SYMBOLS = "runtime.js.symbols"
+
 GUEST_MANIFEST_FILE = "guest_manifest.json"
 
 BUILD_MANIFEST_FILE = "build-manifest.json"
@@ -109,10 +111,14 @@ LINK_FLAGS: tuple[str, ...] = (
     "-Wl,--undefined=__playgta6_divide_error",
 )
 
+STRIP_ALL_LINK_FLAG = "-Wl,--strip-all"
+
 STRIP_LINK_FLAGS: tuple[str, ...] = (
-    "-Wl,--strip-all",
+    STRIP_ALL_LINK_FLAG,
     "-sASSERTIONS=0",
 )
+
+EMIT_SYMBOL_MAP_FLAG = "--emit-symbol-map"
 
 PTHREAD_POOL_SIZE_PREFIX = "-sPTHREAD_POOL_SIZE="
 
@@ -400,4 +406,4 @@ DEFAULT_LINK_JOBS = 2
 
 WASM_METRICS_STAMP_FILE_NAME = "wasm-metrics-v1.json"
 
-SIDE_MODULES_FINGERPRINT_VERSION = "playgta6-side-modules-fp-v1"
+SIDE_MODULES_FINGERPRINT_VERSION = "playgta6-side-modules-fp-v2"

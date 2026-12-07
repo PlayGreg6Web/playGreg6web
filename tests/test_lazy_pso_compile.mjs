@@ -1,9 +1,14 @@
-// Opt-in lazy PSO compile policy (#2419): web/workers/lazy_pso_compile.js + its AsyncPipelineCache hooks.
+// Lazy PSO compile policy (#2419): web/workers/lazy_pso_compile.js + its AsyncPipelineCache hooks.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { AsyncPipelineCache } = require('../web/workers/async_pipeline_cache.js');
 const {
   DEFAULT_DEMAND_SLOTS,
@@ -13,6 +18,7 @@ const {
   applyLazyPsoCompile,
 } = require('../web/workers/lazy_pso_compile.js');
 const { applyWorkerAsyncCachePacing } = require('../web/workers/compile_concurrency_gate.js');
+const { parseBooleanQueryFlag } = await import('../web/bootstrap/config_and_urls.js');
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -52,27 +58,49 @@ async function settle(device, label) {
   await tick();
 }
 
-test('lazyPso option -> DEMAND slot count', () => {
-  assert.equal(resolveDemandSlots(undefined), 0);
+test('lazyPso option -> DEMAND slot count (default on when omitted; explicit false/0/off disables)', () => {
+  assert.equal(resolveDemandSlots(undefined), DEFAULT_DEMAND_SLOTS);
+  assert.equal(resolveDemandSlots(null), DEFAULT_DEMAND_SLOTS);
   assert.equal(resolveDemandSlots(false), 0);
+  assert.equal(resolveDemandSlots(0), 0);
   assert.equal(resolveDemandSlots('0'), 0);
+  assert.equal(resolveDemandSlots('false'), 0);
   assert.equal(resolveDemandSlots('off'), 0);
+  assert.equal(resolveDemandSlots('no'), 0);
+  assert.equal(resolveDemandSlots(''), 0);
   assert.equal(resolveDemandSlots(true), DEFAULT_DEMAND_SLOTS);
   assert.equal(resolveDemandSlots('1'), DEFAULT_DEMAND_SLOTS);
   assert.equal(resolveDemandSlots(1), DEFAULT_DEMAND_SLOTS);
+  assert.equal(resolveDemandSlots('on'), DEFAULT_DEMAND_SLOTS);
   assert.equal(resolveDemandSlots(2), 2);
   assert.equal(resolveDemandSlots('4'), 4);
   assert.equal(resolveDemandSlots(9), 4);
 });
 
-test('applyLazyPsoCompile: off adds nothing in Node; on sets DEMAND slots, speculative 1, keeps explicit concurrency', () => {
-  const off = applyLazyPsoCompile({}, {}, { isBrowser: false });
-  assert.equal(off.lazyPsoPolicy, undefined);
+test('applyLazyPsoCompile: default ON in browser (3 DEMAND slots), opt-out via false/0/off, eager default in Node', () => {
+  // Node default (unset) stays eager/synchronous to match compile_concurrency_gate browser-only pacing.
+  const nodeUnset = applyLazyPsoCompile({}, {}, { isBrowser: false });
+  assert.equal(nodeUnset.lazyPsoPolicy, undefined);
+  assert.equal(applyLazyPsoCompile({}, { lazyPso: false }, { isBrowser: false }).lazyPsoPolicy, undefined);
+  assert.equal(applyLazyPsoCompile({}, { lazyPso: 0 }, { isBrowser: false }).lazyPsoPolicy, undefined);
 
-  const browserOff = applyLazyPsoCompile({ maxConcurrent: 1 }, {}, { isBrowser: true });
-  assert.equal(browserOff.lazyPsoPolicy.enabled, false, 'browser default: logging-only policy');
-  assert.equal(browserOff.maxConcurrent, 1);
+  // Browser default (omitted): enabled with DEFAULT_DEMAND_SLOTS (3) and speculative concurrency 1.
+  const browserDefault = applyLazyPsoCompile({ maxConcurrent: 1 }, {}, { isBrowser: true });
+  assert.equal(browserDefault.lazyPsoPolicy.enabled, true, 'browser default: lazy PSO policy enabled');
+  assert.equal(browserDefault.maxConcurrent, DEFAULT_DEMAND_SLOTS);
+  assert.equal(browserDefault.maxConcurrentCompiles, DEFAULT_DEMAND_SLOTS);
+  assert.equal(browserDefault.maxSpeculativeConcurrent, 1);
+  assert.equal(browserDefault.lazyPsoPolicy.idleMs, DEFAULT_IDLE_MS);
 
+  // Browser explicit opt-out (?lazyPso=0 / ?lazyPso=false / ?lazyPso=off): logging-only policy, keeps maxConcurrent.
+  for (const offVal of [false, 0, '0', 'false', 'off']) {
+    const browserOff = applyLazyPsoCompile({ maxConcurrent: 1 }, { lazyPso: offVal }, { isBrowser: true });
+    assert.equal(browserOff.lazyPsoPolicy.enabled, false, `browser opt-out with ${JSON.stringify(offVal)}`);
+    assert.equal(browserOff.maxConcurrent, 1);
+    assert.equal(browserOff.maxSpeculativeConcurrent, undefined);
+  }
+
+  // Explicit opt-in / slot count in browser.
   const on = applyLazyPsoCompile({ maxConcurrent: 1, maxSpeculativeConcurrent: 1 }, { lazyPso: true }, { isBrowser: true });
   assert.equal(on.lazyPsoPolicy.enabled, true);
   assert.equal(on.maxConcurrent, DEFAULT_DEMAND_SLOTS);
@@ -88,6 +116,43 @@ test('applyLazyPsoCompile: off adds nothing in Node; on sets DEMAND slots, specu
   assert.equal(viaGate.lazyPsoPolicy.enabled, true);
   assert.equal(viaGate.maxConcurrent, 2);
   assert.equal(applyWorkerAsyncCachePacing({}, {}).lazyPsoPolicy, undefined);
+  assert.equal(applyWorkerAsyncCachePacing({}, { lazyPso: false }).lazyPsoPolicy, undefined);
+});
+
+test('LazyPsoPolicy defaults enabled=true and ?lazyPso=0 / ?lazyPso=false query flags disable cleanly', () => {
+  const defaultPolicy = new LazyPsoPolicy({ logger: null });
+  assert.equal(defaultPolicy.enabled, true);
+  const disabledPolicy = new LazyPsoPolicy({ enabled: false, logger: null });
+  assert.equal(disabledPolicy.enabled, false);
+
+  // Mirror app_bootstrap.js URL query parsing -> loader.js forwarding -> applyLazyPsoCompile.
+  for (const qs of ['?lazyPso=0', '?lazyPso=false', '?lazyPso=off']) {
+    const params = new URLSearchParams(qs.slice(1));
+    const v = params.get('lazyPso');
+    const parsed = /^[2-4]$/.test(v) ? Number(v) : parseBooleanQueryFlag(v);
+    assert.equal(parsed, false, `${qs} parses to boolean false`);
+    const opts = applyLazyPsoCompile({ maxConcurrent: 1 }, { lazyPso: parsed }, { isBrowser: true });
+    assert.equal(opts.lazyPsoPolicy.enabled, false, `${qs} cleanly disables LazyPsoPolicy in browser`);
+    assert.equal(opts.maxConcurrent, 1);
+  }
+
+  // Omitted query parameter -> undefined -> enabled by default with 3 DEMAND slots.
+  const omitted = applyLazyPsoCompile({ maxConcurrent: 1 }, { lazyPso: undefined }, { isBrowser: true });
+  assert.equal(omitted.lazyPsoPolicy.enabled, true);
+  assert.equal(omitted.maxConcurrent, DEFAULT_DEMAND_SLOTS);
+});
+
+test('lazy_pso_compile.js works in classic Web Worker importScripts global scope without lexical collisions', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'web', 'workers', 'lazy_pso_compile.js'), 'utf8');
+  const sandbox = { console, Math, Number, Object, String, Boolean };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(src, sandbox);
+  vm.runInContext(src, sandbox); // repeated importScripts must not throw
+  assert.equal(typeof sandbox.PlayGta6LazyPsoCompile.resolveDemandSlots, 'function');
+  assert.equal(sandbox.PlayGta6LazyPsoCompile.resolveDemandSlots(undefined), DEFAULT_DEMAND_SLOTS);
+  assert.equal(sandbox.PlayGta6LazyPsoCompile.resolveDemandSlots(0), 0);
 });
 
 test('lazy policy: created PSOs wait, DEMAND compiles run 3-wide, speculative fills in one at a time after the idle window', async () => {

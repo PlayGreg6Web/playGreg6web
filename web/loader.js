@@ -46,8 +46,8 @@ const WGPU_CMD_SAB_RING_WAIT_STEP_MS = 4;
 const WGPU_CMD_SAB_RING_WAIT_DEADLINE_MS = 30000;
 const WGPU_CMD_SAB_RING_LONG_WAIT_MS = 2000;  // the old deadline; longer waits are counted and logged
 const WGPU_CMD_SAB_RING_MIN_CHUNK_BYTES = 64 * 1024;
-const GPU_RING_MAGIC = 0x47505552, GPU_RING_VERSION = 1, GPU_RING_HEADER_BYTES = 64, GPU_RING_HEADER_WORDS = 16, GPU_RING_FLAG_SHUTDOWN = 1;
-const GPU_RING_HDR_MAGIC = 0, GPU_RING_HDR_VERSION = 1, GPU_RING_HDR_CAPACITY = 2, GPU_RING_HDR_RESERVED0 = 3, GPU_RING_HDR_WRITE_POS = 4, GPU_RING_HDR_READ_POS = 5, GPU_RING_HDR_NOTIFY_SEQ = 7;
+const GPU_RING_MAGIC = 0x47505552, GPU_RING_VERSION = 1, GPU_RING_HEADER_BYTES = 64, GPU_RING_HEADER_WORDS = 16, GPU_RING_FLAG_SHUTDOWN = 1, GPU_RING_WAKER_FLAG_ARMED = 1;
+const GPU_RING_HDR_MAGIC = 0, GPU_RING_HDR_VERSION = 1, GPU_RING_HDR_CAPACITY = 2, GPU_RING_HDR_RESERVED0 = 3, GPU_RING_HDR_WRITE_POS = 4, GPU_RING_HDR_READ_POS = 5, GPU_RING_HDR_NOTIFY_SEQ = 7, GPU_RING_HDR_WAKER_FLAGS = 9;
 const PTHREAD_CMD_LOAD = 'load';
 const PTHREAD_CMD_LOADED = 'loaded';
 const PTHREAD_CMD_RUN = 'run';
@@ -58,7 +58,7 @@ const PTHREAD_CMD_LOADED_NUMERIC = 3;
 // Each in-flight CMD_LOAD instantiates the guest parts in a new isolate; all isolates share V8's 4 GiB
 // pointer-compression cage. 8 survives warm relaunches with lazy GOT entries (#2419); 16 overflowed it before them.
 const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 16;
-const DEFAULT_HTTPFS_MAILBOX_LANES = 8;
+const DEFAULT_HTTPFS_MAILBOX_LANES = 16;
 const DEFAULT_GUEST_MANIFEST_RELATIVE = './dist/guest_manifest.json';
 const V8_SIDE_MODULE_CAP_BYTES = 1024 * 1024 * 1024; // 1024 MiB V8 per-module Wasm cap (#663)
 const V8_SIDE_MODULE_WARN_RATIO = 0.85; // Emit headroom warning above 85% of 1 GiB
@@ -1748,6 +1748,8 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (msg.rbTrace === true) gpuInit.rbTrace = true;
     if (msg.gpuCallTiming === true) gpuInit.gpuCallTiming = true; // #2419 opt-in (?gpuCallTiming=1)
     if (typeof msg.submitCap === 'number') gpuInit.submitCap = msg.submitCap; // #2419 opt-in (?submitCap=N)
+    if (typeof msg.gpuPassTime === 'number') Object.assign(gpuInit, { gpuPassTime: msg.gpuPassTime, enablePassTimer: false }); // #2419 opt-in (?gpuPassTime=N); keeps gpu_timer.js off
+    if (typeof msg.frameGraphTrace === 'number' || msg.frameGraphTrace === true) gpuInit.frameGraphTrace = msg.frameGraphTrace; // #2419 opt-in (?frameGraphTrace=N)
     if (msg.shaderChurn === true) gpuInit.shaderChurn = true; // #2419 opt-in (?shaderChurn=1)
     if (typeof msg.shaderModuleMb === 'number') gpuInit.shaderModuleMb = msg.shaderModuleMb; // #2419 (?shaderModuleMb=N)
     if (typeof msg.drainSliceMs === 'number') gpuInit.drainSliceMs = msg.drainSliceMs;
@@ -1765,6 +1767,20 @@ const {
   fetchBcpackTablesBuffer,
 } = (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderBcpackTables) ||
   (typeof require === 'function' ? require('./workers/loader_bcpack_tables.js') : {});
+const SAFE_BCPACK_REASON_RE = /^(?:not_found|too_large|empty|unavailable|http_\d+|http_error|no_export|no_allocator|alloc_failed|no_memory)$/;
+function formatBcpackWarning(phase, source, res) {
+  const raw = typeof source === 'string' ? source.split(/[?#]/, 1)[0].trim() : '';
+  const clean = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?!\/\/|[/\\])/.test(raw) ? '' : raw.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/\\]*/, '').replace(/[/\\]+$/, '');
+  const seg = (clean.split(/[/\\]/).pop() || '').replace(/[\x00-\x1f\x7f]/g, '');
+  const label = seg && !seg.includes(':') ? seg : 'bcpack.pg6bcpak';
+  const reason = res && typeof res.reason === 'string' && SAFE_BCPACK_REASON_RE.test(res.reason) ? res.reason : '';
+  const status = res && typeof res.status === 'number' && Number.isFinite(res.status) && res.status > 0 ? res.status : 0;
+  let detail;
+  if (reason === 'too_large') detail = status ? `HTTP ${status}, exceeds 4 MiB cap` : 'exceeds 4 MiB cap';
+  else if (phase === 'fetch') detail = status ? (reason && reason !== `http_${status}` ? `HTTP ${status}, ${reason}` : `HTTP ${status}`) : (reason || 'fetch_error');
+  else detail = reason || (res && typeof res.result === 'number' && Number.isFinite(res.result) ? `status=${res.result}` : 'load_error');
+  return `BCPack tables warning: failed to ${phase === 'fetch' ? 'fetch' : 'load'} ${label} (${detail})`;
+}
 
 function createWorkerBootInitPayloads(msg = {}) {
   if (loaderAssetManifestApi) {
@@ -1822,7 +1838,7 @@ function createHostImports(options = {}) {
   let firstPresentEmitted = false, sabWriteBufferScratch = null;
   let oomPressureCooldown = 0, oomRecoveries = 0, chunkedSubmits = 0, chunksEmitted = 0, droppedSubmits = 0, droppedBytesTotal = 0;
   let sabRingSubmits = 0, sabRingChunks = 0, sabRingBytes = 0, sabRingBackpressureWaits = 0, sabRingBackpressureTimeouts = 0, sabRingShutdownFallbacks = 0, sabRingUnsupportedFallbacks = 0, fallbackPoolHits = 0, oomWarningsEmitted = 0;
-  let sabRingLongWaits = 0, ringWaitWarningsEmitted = 0, sabRingTooLargeFallbacks = 0, ringTooLargeWarningsEmitted = 0;
+  let sabRingLongWaits = 0, ringWaitWarningsEmitted = 0, sabRingTooLargeFallbacks = 0, ringTooLargeWarningsEmitted = 0, sabRingDrainPokesSkipped = 0;
   const drainPokeMeta = { hasPresent: false, bytesWritten: 0 };
 
   function activeBuffer() { return resolveBuffer(getMemory ? getMemory() || currentMemory : currentMemory); }
@@ -2000,8 +2016,11 @@ function createHostImports(options = {}) {
     try { if (ring.isShutdown === true) return true; if (ring.headerU32 && typeof Atomics !== 'undefined') return (Atomics.load(ring.headerU32, GPU_RING_HDR_RESERVED0) & GPU_RING_FLAG_SHUTDOWN) !== 0; } catch { return true; }
     return false;
   };
-  const pokeDrain = (hasPresent, bytesWritten) => {
+  const isRingWakerArmed = (ring) => { const h = ring && (ring.headerI32 || ring.headerU32); if (!h || h.length <= GPU_RING_HDR_WAKER_FLAGS || typeof Atomics === 'undefined') return false; try { return (Atomics.load(h, GPU_RING_HDR_WAKER_FLAGS) & GPU_RING_WAKER_FLAG_ARMED) !== 0; } catch { return false; } };
+  const wakeArmedWaker = (ring) => { const h = ring && ring.headerI32; if (h && h.length > GPU_RING_HDR_NOTIFY_SEQ && typeof Atomics !== 'undefined') try { Atomics.add(h, GPU_RING_HDR_NOTIFY_SEQ, 1); Atomics.notify(h, GPU_RING_HDR_NOTIFY_SEQ, 1); } catch {} };
+  const pokeDrain = (hasPresent, bytesWritten, forceWake = false) => {
     if (!onSabRingDrainNeeded) return;
+    if (!forceWake && isRingWakerArmed(activeGpuRing)) { sabRingDrainPokesSkipped += 1; return; }
     drainPokeMeta.hasPresent = hasPresent === true; drainPokeMeta.bytesWritten = bytesWritten;
     try { onSabRingDrainNeeded(drainPokeMeta); } catch {}
   };
@@ -2042,9 +2061,9 @@ function createHostImports(options = {}) {
       if (wr === 'shutdown' || isRingDown(ring)) return 'shutdown';
       if (wr === 'unsupported') return 'unsupported';
       sabRingBackpressureWaits += 1;
-      if (hasFree) { if (ring.freeBytes() >= req) return 'ok'; if (wr === 'timed-out') pokeDrain(false, pendingBytes); }
+      if (hasFree) { if (ring.freeBytes() >= req) return 'ok'; if (wr === 'timed-out') { if (isRingWakerArmed(ring)) wakeArmedWaker(ring); pokeDrain(false, pendingBytes); } }
       else if (wr === 'ok' || wr === 'not-equal') return 'ok';
-      else if (wr === 'timed-out') pokeDrain(false, pendingBytes);
+      else if (wr === 'timed-out') { if (isRingWakerArmed(ring)) wakeArmedWaker(ring); pokeDrain(false, pendingBytes); }
     }
     if (isRingDown(ring)) return 'shutdown';
     if (hasFree && ring.freeBytes() >= req) return 'ok';
@@ -2100,7 +2119,7 @@ function createHostImports(options = {}) {
       const tgtCap = cap > 16 ? Math.max(16, cap >>> 1) : cap > 0 ? cap : totalLen;
       if (hasImm || (canFit && totalLen <= tgtCap)) {
         const hadFp = firstPresentEmitted, st = writeRingSlice(ring, u8.subarray(start, end), 0);
-        if (st === 'ok') { consumed = totalLen; if (!hadFp && firstPresentEmitted) sawPresent = true; sabRingSubmits += 1; pokeDrain(sawPresent, consumed); return { status: 'ok', consumedBytes: consumed }; }
+        if (st === 'ok') { consumed = totalLen; if (!hadFp && firstPresentEmitted) sawPresent = true; sabRingSubmits += 1; pokeDrain(sawPresent, consumed, sawPresent); return { status: 'ok', consumedBytes: consumed }; }
         if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1;
         return { status: st, consumedBytes: 0 };
       }
@@ -2136,10 +2155,10 @@ function createHostImports(options = {}) {
         }
         const hadFp = firstPresentEmitted, st = writeRingSlice(ring, u8.subarray(cur, gEnd), consumed);
         if (st !== 'ok') { if (st === 'shutdown') sabRingShutdownFallbacks += 1; else if (st === 'unsupported') sabRingUnsupportedFallbacks += 1; return { status: st, consumedBytes: consumed }; }
-        consumed += gEnd - cur; cur = gEnd; if (gPres || (!hadFp && firstPresentEmitted)) sawPresent = true;
-        pokeDrain(gPres, consumed);
+        const isFp = !hadFp && firstPresentEmitted; consumed += gEnd - cur; cur = gEnd; if (gPres || isFp) sawPresent = true;
+        pokeDrain(gPres || isFp, consumed, isFp);
       }
-      sabRingSubmits += 1; pokeDrain(sawPresent, consumed); return { status: 'ok', consumedBytes: consumed };
+      sabRingSubmits += 1; pokeDrain(sawPresent, consumed, false); return { status: 'ok', consumedBytes: consumed };
     } finally { if (consumed > 0 && consumed < totalLen) pokeDrain(sawPresent, consumed); unlockRing(ring); }
   }
   function host_wgpu_submit(ptr, len) {
@@ -2161,7 +2180,7 @@ function createHostImports(options = {}) {
         const op = rr.oversizeOpcode !== undefined ? rr.oversizeOpcode : remBytes >= GPU_PACKET_HEADER_BYTES ? rU16(heapU8, submitOffset + rr.consumedBytes) : -1;
         noteRingTooLarge(op, rr.oversizePacketBytes !== undefined ? rr.oversizePacketBytes : remBytes, remBytes, activeGpuRing.capacityBytes > 0 ? activeGpuRing.capacityBytes : 0);
       }
-      if (rr.status !== 'shutdown' && rr.consumedBytes === 0 && typeof activeGpuRing.availableBytes === 'function') { try { if (activeGpuRing.availableBytes() > 0) pokeDrain(false, 0); } catch {} }
+      if (rr.status !== 'shutdown' && rr.consumedBytes === 0 && typeof activeGpuRing.availableBytes === 'function') { try { if (activeGpuRing.availableBytes() > 0) pokeDrain(false, 0, true); } catch {} }
       sabReason = `sab-${rr.status}`;
       if (rr.consumedBytes > 0) { submitOffset += rr.consumedBytes; submitLength -= rr.consumedBytes; if (submitLength <= 0) return; }
       if (rr.partialWriteBuffer === true || !wgpuSubmitFn) {
@@ -2351,7 +2370,7 @@ function createHostImports(options = {}) {
     },
     getGpuRing() { return activeGpuRing; },
     getWgpuSubmitStats() {
-      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, sabRingChunks, sabRingBytes, sabRingBackpressureWaits, sabRingBackpressureTimeouts, sabRingLongWaits, sabRingShutdownFallbacks, sabRingUnsupportedFallbacks, sabRingTooLargeFallbacks, fallbackPoolHits, hasGpuRing: Boolean(activeGpuRing), oomPressureCooldown };
+      return { oomRecoveries, chunkedSubmits, chunksEmitted, droppedSubmits, droppedBytes: droppedBytesTotal, sabRingSubmits, sabRingChunks, sabRingBytes, sabRingBackpressureWaits, sabRingBackpressureTimeouts, sabRingLongWaits, sabRingShutdownFallbacks, sabRingUnsupportedFallbacks, sabRingTooLargeFallbacks, sabRingDrainPokesSkipped, fallbackPoolHits, hasGpuRing: Boolean(activeGpuRing), oomPressureCooldown };
     },
   };
 }
@@ -5781,18 +5800,10 @@ async function tryBootWasmRuntime() {
 
       let preloadedBcpackBytes = pendingBcpackTablesBytes;
       pendingBcpackTablesBytes = null;
-      if (
-        !preloadedBcpackBytes &&
-        typeof configuredBcpackTables === 'string' &&
-        configuredBcpackTables.length > 0 &&
-        typeof fetch === 'function'
-      ) {
-        const fetchedBcpack = await fetchBcpackTablesBuffer(configuredBcpackTables, {
-          fetchFn: fetch,
-        });
-        if (fetchedBcpack.ok && fetchedBcpack.bytes) {
-          preloadedBcpackBytes = fetchedBcpack.bytes;
-        }
+      if (!preloadedBcpackBytes && typeof configuredBcpackTables === 'string' && configuredBcpackTables.length > 0 && typeof fetch === 'function') {
+        const fetchedBcpack = await fetchBcpackTablesBuffer(configuredBcpackTables, { fetchFn: fetch });
+        if (fetchedBcpack.ok && fetchedBcpack.bytes) preloadedBcpackBytes = fetchedBcpack.bytes;
+        else report(formatBcpackWarning('fetch', configuredBcpackTables, fetchedBcpack));
       }
 
       const runtimeOptions = {
@@ -5916,14 +5927,13 @@ async function tryBootWasmRuntime() {
         activeCoordinatorModuleConfig = null;
       }
       const moduleConfig = createRuntimeModuleOptions(runtimeOptions);
-      if (preloadedBcpackBytes && Array.isArray(moduleConfig.preRun)) {
-        moduleConfig.preRun.push((mod) => {
-          if (!preloadedBcpackBytes) return;
-          const bytes = preloadedBcpackBytes;
-          preloadedBcpackBytes = null;
-          loadBcpackTablesIntoWasmModule(mod, bytes);
-        });
-      }
+      const loadPreloadedBcpack = (mod) => {
+        if (!preloadedBcpackBytes) return;
+        const bytes = preloadedBcpackBytes; preloadedBcpackBytes = null;
+        const res = loadBcpackTablesIntoWasmModule(mod, bytes);
+        if (!res || !res.ok) report(formatBcpackWarning('load', configuredBcpackTables, res));
+      };
+      if (preloadedBcpackBytes && Array.isArray(moduleConfig.preRun)) moduleConfig.preRun.push(loadPreloadedBcpack);
       // Drop wire-byte references from the temporary runtimeOptions object immediately so this
       // async frame retains zero raw ArrayBuffers while Emscripten initializes.
       runtimeOptions.wasmBinary = null;
@@ -5950,11 +5960,7 @@ async function tryBootWasmRuntime() {
       const runtimeMod = await self.createRuntimeModule(moduleConfig);
       loaderMark('runtime_module.create_end');
       activeCoordinatorRuntimeModule = runtimeMod;
-      if (preloadedBcpackBytes) {
-        const bytes = preloadedBcpackBytes;
-        preloadedBcpackBytes = null;
-        loadBcpackTablesIntoWasmModule(runtimeMod, bytes);
-      }
+      if (preloadedBcpackBytes) loadPreloadedBcpack(runtimeMod);
       // Scrub any Emscripten Module wire-byte caches (wasmBinary, preloadedImages, sharedModulesByName)
       // and any leftover staging buffers immediately after runtime boot completes (#2391).
       releasePreloadedWireBytes();
@@ -6308,6 +6314,7 @@ if (typeof self !== 'undefined') {
         activeCoordinatorRuntimeModule,
         msg.buffer !== undefined ? msg.buffer : msg.bytes !== undefined ? msg.bytes : null,
       );
+      if (!res || !res.ok) report(formatBcpackWarning('load', configuredBcpackTables, res));
       if (msg.buffer !== undefined && isWritableOwnProp(msg, 'buffer')) msg.buffer = null;
       if (msg.bytes !== undefined && isWritableOwnProp(msg, 'bytes')) msg.bytes = null;
       if (postToMain) {
@@ -6814,6 +6821,7 @@ const exportedApi = {
   applyBcpackTablesToIoInit,
   loadBcpackTablesIntoWasmModule,
   fetchBcpackTablesBuffer,
+  formatBcpackWarning,
   createWorkerBootInitPayloads: loaderAssetManifestApi ? loaderAssetManifestApi.createWorkerBootInitPayloads : createWorkerBootInitPayloads,
   createWorkerBootInitPayloadsWithTransfers: loaderAssetManifestApi ? loaderAssetManifestApi.createWorkerBootInitPayloadsWithTransfers : createWorkerBootInitPayloadsWithTransfers,
   forwardGpuWorkerMessage,

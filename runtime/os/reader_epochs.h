@@ -27,6 +27,7 @@
 // still applies).
 
 #include <cstdint>
+#include <mutex>
 
 namespace playgta6::os::reader_epochs {
 
@@ -63,7 +64,21 @@ struct PastWait {
 // one at its next import call, usually within microseconds). Returns true when they did. A reader
 // a wait timed out on gets no new wait until it publishes another epoch, so a thread in long host
 // work (or blocked on the caller's lock) costs one wait, not one per call.
+// Parks on an epoch-advance futex/cv (no busy yield() spin on Emscripten) and wakes immediately
+// when any online reader calls quiesce() or enters OfflineScope / leaves guest code.
 bool wait_past(PastWait& w, uint64_t stamp, uint64_t timeout_us) noexcept;
+
+// Lock-dropping variants of wait_past() for callers holding a mutex (such as XMemState::mutex).
+// Checks horizon() under `lock` first; only unlocks `lock` (and enters OfflineScope so other
+// waiters cannot stall on the caller) when a wait is actually needed, and always re-acquires
+// `lock` before returning.
+bool wait_past_unlocked(PastWait& w,
+                        uint64_t target_epoch,
+                        std::unique_lock<std::mutex>& lock,
+                        uint32_t max_wait_us) noexcept;
+bool wait_past_unlocked(uint64_t target_epoch,
+                        std::unique_lock<std::mutex>& lock,
+                        uint32_t max_wait_us) noexcept;
 
 // Marks the calling thread online for the scope (nests; restores the previous state).
 class GuestCodeScope {
@@ -77,7 +92,8 @@ private:
     bool entered_ = false;
 };
 
-// Marks the calling thread offline for the scope when it is online (a blocking wait).
+// Marks the calling thread offline for the scope when it is online (a blocking wait), immediately
+// waking any active wait_past / wait_past_unlocked waiters.
 class OfflineScope {
 public:
     OfflineScope() noexcept;
@@ -91,8 +107,9 @@ private:
 
 struct Stats {
     uint64_t epoch = 0;
-    uint32_t registered = 0;      // slots claimed so far (high water)
+    uint32_t registered = 0;       // slots claimed so far (high water)
     uint32_t untracked_online = 0;
+    uint64_t progress_notifies = 0;  // waiter wake notifications issued on epoch advance / offline
 };
 Stats stats() noexcept;
 

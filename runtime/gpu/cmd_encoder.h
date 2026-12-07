@@ -5,10 +5,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <source_location>
 #include <string_view>
 #include <type_traits>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/ring_byte_stats.h"
 #include "gpu/ring_oversize.h"
 
 namespace playgta6::gpu {
@@ -16,6 +18,11 @@ namespace playgta6::gpu {
 class CommandEncoder {
 public:
     static constexpr size_t kMinCapacity = 4096;
+    // Hysteresis auto-trim parameters for clear(): buffers above kClearAutoTrimFloor shrink
+    // back down to next_pow2(max(2x recent peak, kClearAutoTrimFloor)) after kClearAutoTrimStreak
+    // consecutive clears where size <= capacity / 4 (#2419).
+    static constexpr size_t kClearAutoTrimFloor = size_t{512} << 10;
+    static constexpr uint8_t kClearAutoTrimStreak = 8u;
     // Largest WriteTexture data per packet: write_texture splits bigger uploads into layer / block-row
     // bands. The browser's packet ring (1-4 MiB) cannot take a packet larger than itself; the rest of
     // that batch then goes by postMessage, out of ring order, and a later ring batch (a DestroyResource
@@ -29,7 +36,13 @@ public:
     CommandEncoder(CommandEncoder&& other) noexcept;
     CommandEncoder& operator=(CommandEncoder&& other) noexcept;
 
-    void clear() noexcept { size_ = 0; }
+    void clear() noexcept {
+        if (capacity_ > kClearAutoTrimFloor) [[unlikely]] {
+            clear_and_maybe_trim();
+            return;
+        }
+        size_ = 0;
+    }
     void reserve(size_t byte_capacity) {
         if (byte_capacity > capacity_) {
             grow_for(byte_capacity);
@@ -54,8 +67,10 @@ public:
         const GpuCreateBufferPayload payload{id, usage_flags, byte_size};
         write_pod_packet(GpuOpcode::CreateBuffer, payload);
     }
-    void write_buffer(uint32_t id, uint32_t dst_offset, const void* data, uint32_t data_len) {
+    void write_buffer(uint32_t id, uint32_t dst_offset, const void* data, uint32_t data_len,
+                      const std::source_location& loc = std::source_location::current()) {
         const uint32_t actual_len = (data != nullptr) ? data_len : 0u;
+        ring_bytes::note_site(loc, static_cast<uint16_t>(GpuOpcode::WriteBuffer), id, dst_offset, data, actual_len);
         const GpuWriteBufferPayload payload{id, dst_offset, actual_len, 0u};
         emit_pod_with_tail(GpuOpcode::WriteBuffer, payload, data, actual_len);
     }
@@ -115,7 +130,8 @@ public:
         uint32_t bytes_per_row,
         uint32_t rows_per_image,
         const void* data,
-        uint32_t data_len);
+        uint32_t data_len,
+        const std::source_location& loc = std::source_location::current());
     void create_sampler(
         uint32_t id,
         GpuAddressMode address_u = GpuAddressMode::ClampToEdge,
@@ -250,6 +266,7 @@ private:
 
     void grow_append(size_t extra_bytes);
     void grow_for(size_t required_capacity);
+    void clear_and_maybe_trim() noexcept;
 
     void write_empty_packet(GpuOpcode opcode) {
         const GpuPacketHeader header{
@@ -285,6 +302,8 @@ private:
     uint8_t* data_ = nullptr;
     size_t size_ = 0;
     size_t capacity_ = 0;
+    size_t clear_recent_peak_ = 0;
+    uint8_t clear_low_streak_ = 0;
 };
 
 }  // namespace playgta6::gpu

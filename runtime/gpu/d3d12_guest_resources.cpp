@@ -1,18 +1,22 @@
 #include "gpu/d3d12_guest_resources.h"
+#include "gpu/d3d12_uniform_home_share.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/int_storage_redirect.h"
+#include "gpu/mesh_pso_dump.h"
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
+#include "gpu/reloc_eviction_policy.h"
 #include "gpu/small_texture_pool.h"
+#include "gpu/storage_block_diff.h"
+#include "gpu/streamed_texture_residency.h"
+#include "gpu/texture_band_upload.h"
 #include "gpu/texture_budget.h"
+#include "gpu/upload_diff_helpers.h"
 #include "gpu/xbox_embedded_native.h"
 
 #include <optional>
 #include <algorithm>
-#if defined(__SSE2__) || defined(_M_X64)
-#include <emmintrin.h>
-#endif
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -36,6 +40,7 @@
 #include "os/vmem.h"
 #include "os/surface_blocks.h"
 #include "os/xbox_scarlett.h"
+#include "os/xmem_windows.h"
 
 namespace playgta6::gpu::d3d12_guest {
 
@@ -547,38 +552,10 @@ bool read_guest_best_effort(uint64_t cpu_va, uint8_t* dst, size_t size) {
 
 }  // namespace
 
-// O36: whether two byte ranges are equal. Without write tracking (wasm linear memory has none),
-// flush_shadow compares every tracked CPU-visible buffer with its shadow at each submission: the
-// real program tracks ~183 MB, compared twice a frame, the browser boot's frame-time bottleneck.
-// The wasm64 libc memcmp compares 4 bytes per step; this compares 64 with wasm SIMD (the browser
-// target requires SIMD anyway: lifted code is built with it), about 1.5x faster on the real
-// program. The host memcmp is vectorized.
-#if defined(__EMSCRIPTEN__)
-__attribute__((target("simd128"))) bool same_bytes(const uint8_t* a, const uint8_t* b, size_t n) {
-    typedef uint64_t u64x2 __attribute__((vector_size(16)));
-    size_t i = 0;
-    for (; i + 64 <= n; i += 64) {
-        u64x2 x[4];
-        u64x2 y[4];
-        std::memcpy(x, a + i, 64);
-        std::memcpy(y, b + i, 64);
-        const u64x2 d = (x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]);
-        if ((d[0] | d[1]) != 0) {
-            return false;
-        }
-    }
-    for (; i < n; ++i) {
-        if (a[i] != b[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-#else
+// O36 / #2419: whether two byte ranges are equal (Wasm SIMD128 / SSE2 fast paths in upload_diff_helpers.cpp).
 bool same_bytes(const uint8_t* a, const uint8_t* b, size_t n) {
-    return std::memcmp(a, b, n) == 0;
+    return upload_diff::same_bytes_simd(a, b, n);
 }
-#endif
 
 namespace {
 
@@ -743,12 +720,6 @@ uint64_t shader_identity(const void* data, size_t size) {
 
 namespace {
 
-inline uint64_t load_u64(const uint8_t* p) {
-    uint64_t v;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
 inline uint64_t rotl64(uint64_t v, int r) {
     return (v << r) | (v >> (64 - r));
 }
@@ -763,62 +734,11 @@ inline uint64_t content_round(uint64_t acc, uint64_t word) {
 }  // namespace
 
 uint64_t content_hash(const void* data, size_t size) {
-    // Four independent lanes (xxHash64-style rounds) so the multiplies overlap.
-    const auto* p = static_cast<const uint8_t*>(data);
-    uint64_t a = kContentPrime1 + kContentPrime2;
-    uint64_t b = kContentPrime2;
-    uint64_t c = 0;
-    uint64_t d = 0 - kContentPrime1;
-    size_t i = 0;
-    for (; i + 32 <= size; i += 32) {
-        a = content_round(a, load_u64(p + i));
-        b = content_round(b, load_u64(p + i + 8));
-        c = content_round(c, load_u64(p + i + 16));
-        d = content_round(d, load_u64(p + i + 24));
-    }
-    uint64_t h = rotl64(a, 1) + rotl64(b, 7) + rotl64(c, 12) + rotl64(d, 18) + static_cast<uint64_t>(size);
-    for (; i + 8 <= size; i += 8) {
-        h = rotl64(h ^ content_round(0, load_u64(p + i)), 27) * kContentPrime1 + 0x85EBCA77C2B2AE63ull;
-    }
-    for (; i < size; ++i) {
-        h = rotl64(h ^ (p[i] * 0x27D4EB2F165667C5ull), 11) * kContentPrime1;
-    }
-    h ^= h >> 33;
-    h *= kContentPrime2;
-    h ^= h >> 29;
-    return h;
+    return upload_diff::content_hash_simd(data, size);
 }
 
 bool all_zero_bytes(const void* data, size_t size) {
-    const auto* p = static_cast<const uint8_t*>(data);
-    size_t i = 0;
-#if defined(__SSE2__) || defined(_M_X64)
-    // 128 bytes per step (eight 16-byte loads OR-ed), one branch per step.
-    for (; i + 128 <= size; i += 128) {
-        __m128i acc = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-        for (size_t k = 16; k < 128; k += 16) {
-            acc = _mm_or_si128(acc, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + k)));
-        }
-        if (_mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) != 0xFFFF) {
-            return false;
-        }
-    }
-#endif
-    for (; i + 64 <= size; i += 64) {
-        uint64_t acc = 0;
-        for (size_t k = 0; k < 64; k += 8) {
-            acc |= load_u64(p + i + k);
-        }
-        if (acc != 0) {
-            return false;
-        }
-    }
-    for (; i < size; ++i) {
-        if (p[i] != 0) {
-            return false;
-        }
-    }
-    return true;
+    return upload_diff::all_zero_bytes_simd(data, size);
 }
 
 uint64_t hash_dirty_bands(const uint8_t* data, uint32_t total_units, uint32_t band_units,
@@ -1035,25 +955,6 @@ const void* texture_slot_key(uint32_t resource_id) {
     return reinterpret_cast<const void*>(static_cast<uintptr_t>(resource_id));
 }
 
-bool any_window_slot_marked(uint64_t va, uint64_t len) {
-    if (!os::guest_window::translated(va) || len == 0) {
-        return false;
-    }
-    constexpr uint64_t kSlotBytes = os::guest_window::kSlotBytes;
-    const uint64_t max_va = os::guest_window::kWindowBase + os::guest_window::kWindowMaxSize - 1;
-    const uint64_t last_va = len - 1 > max_va - va ? max_va : va + (len - 1);
-    const uint64_t last_slot_base = last_va & ~(kSlotBytes - 1);
-    for (uint64_t addr = va & ~(kSlotBytes - 1);; addr += kSlotBytes) {
-        if (os::guest_window::write_marked(addr)) {
-            return true;
-        }
-        if (addr >= last_slot_base) {
-            break;
-        }
-    }
-    return false;
-}
-
 }  // namespace
 
 void Device::track_guest_texture(const TrackedTexture& tex) {
@@ -1076,6 +977,7 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
         slot.host_floor = prev.host_floor;
         slot.host_saved_bytes = prev.host_saved_bytes;
     }
+    bump_texture_sync_generation();
 }
 
 void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget_bytes) {
@@ -1091,6 +993,7 @@ void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget
         }
         copy_destinations_.erase(resource_id);
         readback_owned_.erase(resource_id);
+        bump_texture_sync_generation();
     }
     if (saved_bytes != 0) {
         texture_budget().note_shrunk_released(saved_bytes);
@@ -1109,6 +1012,7 @@ void Device::note_texture_readback_pending(uint32_t resource_id) {
     }
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     readback_owned_.try_emplace(resource_id);
+    bump_texture_sync_generation();
 }
 
 void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va, size_t bytes) {
@@ -1132,6 +1036,7 @@ void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     o.hash = hash;
     o.cursor = cursor;
     o.cursor_primed = primed;
+    bump_texture_sync_generation();
 }
 
 void Device::note_texture_copy_destination(uint32_t resource_id) {
@@ -1145,6 +1050,7 @@ void Device::note_texture_copy_destination(uint32_t resource_id) {
         if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             it->second.evictable_placed = false;
         }
+        bump_texture_sync_generation();
     }
     // GPU-copied / WriteToSubresource textures may hold pixels not mirrored in guest VA memory:
     // pin them and clear evictable in texture_budget() so lossless LRU eviction never drops them.
@@ -1254,10 +1160,12 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 lock.lock();
                 readback_owned_.erase(resource_id);
                 if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
-                    it->second.window_dirty = true;
+                    it->second.dirty_slots.mark_all();
+                    it->second.slot_hashes.clear();
                     it->second.window_checked = false;
                     it->second.view_checked = false;
                     it->second.last_upload_hash = 0;
+                    bump_texture_sync_generation();
                 }
             }
         }
@@ -1272,11 +1180,13 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             it->second.synced_submission = t_submission;
             const TrackedTexture& cur = it->second;
             const uint32_t cap_now = texture_budget().current_cap();
+            const uint64_t gpu_map_gen_now = os::xmem_windows::gpu_mapping_generation();
             const bool unsettled =
                 cur.has_create && cur.layout >= gfx10::kConsoleLinearLayout &&
                 cap_floor_for(cur.width, cur.height, std::max(cur.mip_levels, 1u), cap_now) != cur.host_floor;
             if (!cur.host_evicted && cur.view_checked && cur.view_host != nullptr && cur.view_size != 0 &&
-                cur.view_checked_cap == cap_now && !unsettled && !va_watch::active()) {
+                cur.view_checked_cap == cap_now && cur.view_gpu_map_gen == gpu_map_gen_now && !unsettled &&
+                !va_watch::active()) {
                 fast_host = cur.view_host;
                 fast_size = cur.view_size;
                 fast_cursor = cur.view_cursor;
@@ -1297,6 +1207,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             tt.depth = info.depth_or_array_size;
             tt.mip_levels = info.mip_levels;
             tt.layout = info.layout;
+            tt.streamable = streamed_residency::address_texture_is_streamable(
+                info.layout, info.mip_levels, info.storage || info.render_target || info.depth_stencil);
             tt.dimension = info.dimension == GpuTextureDimension::Dim1D
                                ? ResourceDimension::Texture1D
                                : (info.dimension == GpuTextureDimension::Dim3D ? ResourceDimension::Texture3D
@@ -1320,7 +1232,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         // Still the range and check the cursor was copied from (another thread's full check may have
         // cleared it meanwhile: then it is not skipped on this cursor).
         if (tracked && fast_pages.empty() && !cur.host_evicted && cur.view_checked && cur.view_host == fast_host &&
-            cur.view_size == fast_size && cur.view_checked_cap == texture_budget().current_cap()) {
+            cur.view_size == fast_size && cur.view_checked_cap == texture_budget().current_cap() &&
+            cur.view_gpu_map_gen == os::xmem_windows::gpu_mapping_generation()) {
             cur.view_cursor = fast_cursor;
             count_work(Work::TextureSyncViewTracked);
             count_work(Work::TextureSyncViewSkips);
@@ -1488,7 +1401,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     const bool verify_marks = in_window && os::guest_window::write_marks_verified();
     bool unmarked = false;
     bool needs_window_checked = false;
+    texture_dirty_slots::DirtySlotMask active_dirty;
+    texture_dirty_slots::SlotSpan slot_span{};
     if (in_window && primary_size > 0) {
+        slot_span = texture_dirty_slots::slot_span_for_window_range(cpu_va, primary_size);
         std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
         const auto it = tracked_textures_.find(resource_id);
         if (it == tracked_textures_.end()) {
@@ -1497,8 +1413,6 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         TrackedTexture& cur = it->second;
         const bool same_range = cur.window_indexed && cur.window_indexed_va == cpu_va &&
                                 cur.window_indexed_size == primary_size;
-        const bool dirty_now = cur.host_evicted || !same_range || cur.window_dirty ||
-                               any_window_slot_marked(cpu_va, primary_size) || host_unsettled(cur);
         if (!same_range) {
             texture_slot_index_.add(texture_slot_key(resource_id), cpu_va, primary_size);
             cur.window_indexed = true;
@@ -1506,7 +1420,16 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             cur.window_indexed_size = primary_size;
             cur.window_checked = false;
             cur.streaming_full_frames = 0;
+            cur.dirty_slots.reset_for_range(slot_span.slot_count, /*mark_all_dirty=*/true);
+            cur.slot_hashes.clear();
+        } else if (cur.dirty_slots.slot_count != slot_span.slot_count) {
+            cur.dirty_slots.reset_for_range(slot_span.slot_count, /*mark_all_dirty=*/true);
         }
+        active_dirty = cur.dirty_slots;
+        if (!active_dirty.is_all_dirty()) {
+            texture_dirty_slots::collect_live_window_dirty_slots(cpu_va, primary_size, &active_dirty);
+        }
+        const bool dirty_now = cur.host_evicted || !same_range || active_dirty.any() || host_unsettled(cur);
         if (!dirty_now && cur.window_checked) {
             unmarked = true;
             if (!verify_marks) {
@@ -1514,7 +1437,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             }
         } else {
             // Clear before reading so a write racing with the scan re-marks the slot for the next sync.
-            cur.window_dirty = false;
+            cur.dirty_slots.clear();
         }
         needs_window_checked = !cur.window_checked;
     }
@@ -1527,6 +1450,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // range cannot be tracked, which keeps the full read). A texture whose last full check
     // (zero scan / hash) is still current and whose pages were not written since is unchanged.
     bool view_tracked = false;
+    const uint64_t gpu_map_gen_before_read = os::xmem_windows::gpu_mapping_generation();
     if (!in_window && primary_size > 0) {
         if (const auto* host = static_cast<const uint8_t*>(com::guest_to_host(cpu_va, static_cast<size_t>(primary_size)))) {
             os::WriteCursor cursor{};
@@ -1553,10 +1477,11 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                     return false;
                 }
                 TrackedTexture& cur = it->second;
-                // a changed texture-budget cap (#1596) is never skipped: dropped levels may be due
+                // a changed texture-budget cap (#1596) or Slot-31 GPU page remap is never skipped
                 const uint32_t cap_now = texture_budget().current_cap();
                 skip = tracked && same_range && !cur.host_evicted && cur.view_checked && pages.empty() &&
-                       cur.view_checked_cap == cap_now && !host_unsettled(cur);
+                       cur.view_checked_cap == cap_now && cur.view_gpu_map_gen == gpu_map_gen_before_read &&
+                       !host_unsettled(cur);
                 if (!skip) {
                     cur.view_checked = false;  // set again once a full check of this call completes
                 }
@@ -1584,58 +1509,38 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             it->second.view_checked = true;
             it->second.view_checked_cap = texture_budget().current_cap();
+            it->second.view_gpu_map_gen = gpu_map_gen_before_read;
         }
     };
 
+    texture_slot_hashes::SlotHashTable new_slot_hashes;
     auto note_window_checked = [&]() {
         note_view_checked();
-        if (!needs_window_checked) {
-            return;
-        }
+        if (!needs_window_checked && new_slot_hashes.empty()) return;
         std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
         if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             if (it->second.window_indexed && it->second.window_indexed_va == cpu_va &&
                 it->second.window_indexed_size == primary_size) {
-                it->second.window_checked = true;
+                if (needs_window_checked) it->second.window_checked = true;
+                if (!new_slot_hashes.empty() && !it->second.host_evicted) it->second.slot_hashes = std::move(new_slot_hashes);
             }
         }
     };
 
-    // G68 (#663): inspect contiguous guest memory in place (zero allocation / copy when unchanged),
-    // falling back to a segmented com::read_guest copy only when window slots are non-adjacent.
-    // The copy goes to a per-thread scratch kept between calls (up to kMaxRetainedSyncScratch): a fresh
-    // zero-filled vector per call (up to 64 MiB) cost more than the copy itself in the ebh1 run, its
-    // pages faulted in again after each free (#2419).
-    struct SyncScratch {
-        std::unique_ptr<uint8_t[]> data;
-        size_t capacity = 0;
-        size_t size = 0;
-
-        uint8_t* assign(size_t bytes) {
-            if (bytes > capacity) {
-                data.reset(new uint8_t[bytes]);
-                capacity = bytes;
-            }
-            size = bytes;
-            return data.get();
-        }
-    };
-    constexpr size_t kMaxRetainedSyncScratch = 16u << 20;
-    thread_local SyncScratch sync_scratch;
-    struct SyncScratchTrim {
-        SyncScratch& s;
-        ~SyncScratchTrim() {
-            if (s.capacity > kMaxRetainedSyncScratch) {
-                s.data.reset();
-                s.capacity = 0;
-            }
-            s.size = 0;
-        }
-    } sync_scratch_trim{sync_scratch};
+    // G68 / R14 Fixes 1, 3, 5 + R13 Task 4 (#663, #2419):
+    //  - Inspect contiguous guest memory in place under a short arena ReadHold (`view`), or inspect
+    //    split-window ranges segment-by-segment in place before allocating or copying scratch.
+    //  - For single-subresource 2D linear / console-linear surfaces, compute dirty band runs and emit
+    //    WriteTexture packets directly from guest memory (0 SyncScratch copies!).
+    //  - Back SyncScratch / PadScratch with the bounded device-wide pool (max 4 buffers / 24 MiB,
+    //    auto-releasing > 2 MiB buffers on return).
+    texture_sync_scratch::Lease sync_scratch(&texture_sync_scratch_pool_);
+    texture_sync_scratch::Lease pad_scratch(&texture_sync_scratch_pool_);
     std::optional<com::GuestRangeView> view;  // arena lock held while src_data points into guest memory
     const uint8_t* src_data = nullptr;
     size_t src_size = 0;
-    auto try_map_or_read = [&](uint64_t size) -> bool {
+    bool split_window_in_place = false;
+    auto try_map_or_read_native = [&](uint64_t size) -> bool {
         if (size == 0) {
             return false;
         }
@@ -1646,49 +1551,32 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             return true;
         }
         view.reset();
-        // Outside the translated window the view and read_guest make the same page check
-        // (VirtualMemoryArena::pages_allow_locked): a range the view refused cannot be read either, so
-        // no buffer of `size` bytes (up to 64 MiB) is allocated and zero-filled for it (#663).
-        if (!os::guest_window::translated(cpu_va)) {
-            return false;
-        }
-        uint8_t* copy = sync_scratch.assign(static_cast<size_t>(size));
-        if (com::read_guest(cpu_va, copy, static_cast<size_t>(size))) {
-            texture_budget().note_sync_copy(size);
-            src_data = copy;
+        if (in_window) {
+            if (!streamed_residency::has_any_readable_guest_page(cpu_va, static_cast<size_t>(size))) {
+                return false;
+            }
+            split_window_in_place = true;
             src_size = static_cast<size_t>(size);
             return true;
         }
-        sync_scratch.size = 0;
+        streamed_residency::PartialReadResult partial{};
+        if (streamed_residency::read_texture_memory_best_effort(
+                cpu_va, static_cast<size_t>(size), [&](size_t n) { return sync_scratch.ensure(n); }, &src_data,
+                &src_size, &partial)) {
+            texture_budget().note_sync_copy(size);
+            return true;
+        }
+        sync_scratch.reset_size();
         return false;
     };
-    bool read_ok = try_map_or_read(primary_size);
+    bool read_ok = try_map_or_read_native(primary_size);
     if (!read_ok && fallback_size != primary_size) {
-        read_ok = try_map_or_read(fallback_size);
+        read_ok = try_map_or_read_native(fallback_size);
     }
     if (!read_ok) {
         return false;
     }
 
-    if (!tt.ever_uploaded && all_zero_bytes(src_data, src_size)) {
-        if (tt.host_evicted) {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
-            if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
-                it->second.host_evicted = false;
-            }
-        }
-        note_window_checked();
-        return false;
-    }
-
-    // G72 (#663): For a single tightly-packed linear surface (whether or not tight_row_bytes is
-    // 256B-aligned, e.g., 4K Bink2 Y/U/V planes), hash its 64-row bands once in place over tight
-    // rows and derive the surface hash from them so the surface is never hashed twice or eagerly
-    // copied/zero-filled into an intermediate staging buffer.
-    // G73 (#663): For a single-subresource console-linear surface (layout == 0x100, mips=1,
-    // layers=1, d=1) using the built-in GFX10 detiler, addrlib ADDR_SW_LINEAR already places mip 0
-    // at offset 0 with 256B-aligned row pitch (`aligned_row_pitch * blocks_y` bytes). Borrow
-    // `src_data` directly with single-pass band hashing and skip detile + staging copy.
     const uint64_t aligned_row_pitch = align_up(tight_row_bytes, 256u);
     const uint64_t console_linear_bytes = aligned_row_pitch * blocks_y;
     const bool single_linear_direct =
@@ -1697,42 +1585,123 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         using_default_detile && tt.layout == gfx10::kConsoleLinearLayout && whole_surface &&
         subs.size() == 1u && mips == 1u && layers == 1u && d == 1u && !convert_norm16 && !convert_widen &&
         tiled_bytes == console_linear_bytes && src_size >= console_linear_bytes;
-    // G75 (#663): Streaming full-frame textures (e.g. 4K Bink2 Y/U/V planes) modify >= 75% of
-    // bands every dirty frame. After 3 consecutive full-surface dirty updates in a write-marked
-    // translated window, skip per-band content_hash() while dirty marks keep arriving.
-    const bool streaming_eligible =
-        in_window && !verify_marks && (single_console_linear_direct || single_linear_direct) &&
-        d == 1u && blocks_y > kUploadBandRows;
+    const bool direct_2d_linear = (single_linear_direct || single_console_linear_direct) && d == 1u;
+    // G75 (#663, #2419): guard streaming hash-skip with dirty_slots.fraction_dirty() >= 0.75f so a
+    // single shared-slot mark on a held Bink2 frame never blindly re-uploads a 4K plane.
+    const bool streaming_eligible = in_window && !verify_marks && direct_2d_linear && blocks_y > kUploadBandRows;
     const bool skip_streaming_hash =
-        streaming_eligible && tt.ever_uploaded && tt.streaming_full_frames >= 3u;
+        streaming_eligible && tt.ever_uploaded && tt.streaming_full_frames >= 3u &&
+        active_dirty.fraction_dirty() >= 0.75f;
+    const uint64_t direct_row_stride = single_console_linear_direct ? aligned_row_pitch : tight_row_bytes;
+    const uint32_t direct_num_bands = (blocks_y + kUploadBandRows - 1u) / kUploadBandRows;
+    const bool can_partial_bands =
+        in_window && !verify_marks && !skip_streaming_hash && direct_2d_linear && blocks_y > kUploadBandRows &&
+        tt.ever_uploaded && !tt.host_evicted && !host_unsettled(tt) && !active_dirty.is_all_dirty() &&
+        !tt.subresource_bands.empty() && tt.subresource_bands[0].size() == direct_num_bands;
+    texture_dirty_slots::DirtyBandMask dirty_band_mask;
+    if (can_partial_bands) {
+        texture_dirty_slots::map_dirty_slots_to_bands(active_dirty, cpu_va, direct_row_stride, blocks_y,
+                                                      kUploadBandRows, &dirty_band_mask);
+    }
+
+    auto clear_host_evicted_if_zero = [&]() {
+        if (tt.host_evicted) {
+            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
+                it->second.host_evicted = false;
+            }
+        }
+        note_window_checked();
+    };
+
     std::vector<uint64_t> direct_bands;
     uint64_t hash = 0;
-    if (skip_streaming_hash) {
-        // Streaming fast path: skip content_hash() and emit full surface directly.
-    } else if (single_linear_direct && d == 1u && blocks_y > kUploadBandRows) {
-        direct_bands.reserve((blocks_y + kUploadBandRows - 1u) / kUploadBandRows);
-        for (uint32_t r = 0; r < blocks_y; r += kUploadBandRows) {
-            const uint32_t n = std::min(kUploadBandRows, blocks_y - r);
-            direct_bands.push_back(
-                content_hash(src_data + size_t{r} * tight_row_bytes, size_t{n} * tight_row_bytes));
+    uint64_t scanned_bytes = 0;
+    bool partial_unchanged = false;
+    const size_t inspect_bytes = single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+    const bool use_slot_hashes = in_window && !(direct_2d_linear && blocks_y > kUploadBandRows) &&
+                                 !skip_streaming_hash && slot_span.valid && inspect_bytes == primary_size;
+    if (use_slot_hashes) {
+        const bool can_slot_partial = !verify_marks && tt.ever_uploaded && !tt.host_evicted && !host_unsettled(tt) &&
+                                      tt.cap_floor_applied == 0u && !active_dirty.is_all_dirty() &&
+                                      tt.slot_hashes.matches(cpu_va, inspect_bytes, slot_span);
+        const auto sres = texture_slot_hashes::inspect_with_slot_hashes(
+            split_window_in_place ? nullptr : src_data, cpu_va, inspect_bytes, slot_span,
+            can_slot_partial ? &tt.slot_hashes : nullptr, can_slot_partial ? &active_dirty : nullptr,
+            can_slot_partial, !tt.ever_uploaded, &new_slot_hashes);
+        if (!sres.any_readable) return false;
+        if (!tt.ever_uploaded && sres.all_zero) { clear_host_evicted_if_zero(); return false; }
+        scanned_bytes = sres.scanned_bytes;
+        partial_unchanged = sres.partial_unchanged;
+        hash = sres.surface_hash;
+    } else if (split_window_in_place) {
+        if (skip_streaming_hash) {
+            // Streaming fast path: emit full surface directly without hashing.
+        } else if (direct_2d_linear && blocks_y > kUploadBandRows) {
+            const auto probe = texture_band_upload::inspect_split_window_linear_bands(
+                cpu_va, blocks_y, kUploadBandRows, direct_row_stride,
+                can_partial_bands ? &tt.subresource_bands[0] : nullptr,
+                can_partial_bands ? &dirty_band_mask : nullptr, !tt.ever_uploaded, &direct_bands);
+            if (!probe.any_readable) {
+                return false;
+            }
+            if (!tt.ever_uploaded && probe.all_zero) {
+                clear_host_evicted_if_zero();
+                return false;
+            }
+            scanned_bytes = probe.scanned_bytes;
+            if (can_partial_bands && !probe.any_band_changed) {
+                partial_unchanged = true;
+            } else {
+                hash = probe.surface_hash;
+            }
+        } else {
+            const size_t inspect_bytes =
+                single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+            const auto probe = texture_band_upload::inspect_split_window_surface(cpu_va, inspect_bytes, true);
+            if (!probe.any_readable) {
+                return false;
+            }
+            if (!tt.ever_uploaded && probe.all_zero) {
+                clear_host_evicted_if_zero();
+                return false;
+            }
+            scanned_bytes = probe.scanned_bytes;
+            hash = probe.hash;
         }
-        hash = content_hash(direct_bands.data(), direct_bands.size() * sizeof(uint64_t));
-    } else if (single_console_linear_direct && blocks_y > kUploadBandRows) {
-        direct_bands.reserve((blocks_y + kUploadBandRows - 1u) / kUploadBandRows);
-        for (uint32_t r = 0; r < blocks_y; r += kUploadBandRows) {
-            const uint32_t n = std::min(kUploadBandRows, blocks_y - r);
-            direct_bands.push_back(
-                content_hash(src_data + size_t{r} * aligned_row_pitch, size_t{n} * aligned_row_pitch));
-        }
-        hash = content_hash(direct_bands.data(), direct_bands.size() * sizeof(uint64_t));
-    } else if (single_console_linear_direct) {
-        hash = content_hash(src_data, static_cast<size_t>(console_linear_bytes));
     } else {
-        hash = content_hash(src_data, src_size);
+        const size_t initial_zero_bytes =
+            single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+        if (!tt.ever_uploaded && all_zero_bytes(src_data, initial_zero_bytes)) {
+            clear_host_evicted_if_zero();
+            return false;
+        }
+        if (skip_streaming_hash) {
+            // Streaming fast path: skip content_hash() and emit full surface directly.
+        } else if (direct_2d_linear && blocks_y > kUploadBandRows) {
+            const auto bres = texture_band_upload::hash_contiguous_linear_bands(
+                src_data, blocks_y, kUploadBandRows, direct_row_stride,
+                can_partial_bands ? &tt.subresource_bands[0] : nullptr,
+                can_partial_bands ? &dirty_band_mask : nullptr, &direct_bands);
+            scanned_bytes = bres.scanned_bytes;
+            if (can_partial_bands && !bres.any_band_changed) {
+                partial_unchanged = true;
+            } else {
+                hash = bres.surface_hash;
+            }
+        } else if (single_console_linear_direct) {
+            hash = content_hash(src_data, static_cast<size_t>(console_linear_bytes));
+            scanned_bytes = console_linear_bytes;
+        } else {
+            hash = content_hash(src_data, src_size);
+            scanned_bytes = src_size;
+        }
     }
-    if (!skip_streaming_hash && !tt.host_evicted && tt.ever_uploaded && tt.last_upload_hash != 0 &&
-        hash == tt.last_upload_hash && !host_unsettled(tt)) {
-        texture_budget().note_sync_unchanged(src_size);
+
+    if (partial_unchanged ||
+        (!skip_streaming_hash && !tt.host_evicted && tt.ever_uploaded && tt.last_upload_hash != 0 &&
+         hash == tt.last_upload_hash && !host_unsettled(tt))) {
+        texture_budget().note_sync_unchanged_split(scanned_bytes, in_window);
         if (streaming_eligible && tt.streaming_full_frames != 0) {
             std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
             if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
@@ -1742,14 +1711,151 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         note_window_checked();
         return false;
     }
-    if (unmarked && verify_marks && !any_window_slot_marked(cpu_va, primary_size)) {
+    if (unmarked && verify_marks && !texture_dirty_slots::any_window_slot_marked(cpu_va, primary_size)) {
         os::guest_window::note_verify_miss(cpu_va);
     }
 
-    // Past the check: the staging below runs long, so take a private copy and release the arena lock
-    // (a concurrent decommit must not fault the detile / upload reads).
-    if (view && view->held()) {
-        uint8_t* copy = sync_scratch.assign(src_size);
+    // R14 Fix 1 (#2419): direct band emission for single-subresource 2D linear / console-linear
+    // surfaces (Bink2 Y/U/V/A planes, linear UI atlases). Compute dirty runs and emit WriteTexture
+    // straight from guest memory while holding the short arena ReadHold (0 SyncScratch copies!).
+    if (direct_2d_linear) {
+        std::vector<DirtyBandRun> runs;
+        uint32_t held_floor = 0;
+        uint32_t host_floor_now = 0;
+        bool should_emit = false;
+        {
+            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            const auto it = tracked_textures_.find(resource_id);
+            if (it == tracked_textures_.end()) {
+                return false;
+            }
+            TrackedTexture& cur = it->second;
+            if (cur.recreate_submission != 0 && t_submission != 0) {
+                cur.dirty_slots.mark_all();
+                cur.view_checked = false;
+                cur.last_upload_hash = 0;
+                return false;
+            }
+            host_floor_now = cur.has_create ? cur.host_floor : 0u;
+            if (!skip_streaming_hash && !cur.host_evicted && cur.ever_uploaded && cur.last_upload_hash != 0 &&
+                cur.last_upload_hash == hash) {
+                if (streaming_eligible) {
+                    cur.streaming_full_frames = 0;
+                }
+                if (view_tracked) {
+                    cur.view_checked = true;
+                    cur.view_checked_cap = texture_budget().current_cap();
+                    cur.view_gpu_map_gen = gpu_map_gen_before_read;
+                }
+                if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+                    if (needs_window_checked) cur.window_checked = true;
+                    if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
+                }
+                return false;
+            }
+            cur.last_upload_hash = skip_streaming_hash ? 0 : hash;
+            cur.ever_uploaded = true;
+            cur.host_evicted = false;
+            if (view_tracked) {
+                cur.view_checked = true;
+                cur.view_checked_cap = texture_budget().current_cap();
+                cur.view_gpu_map_gen = gpu_map_gen_before_read;
+            }
+            if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+                if (needs_window_checked) cur.window_checked = true;
+                if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
+            }
+            cur.subresource_hashes.resize(size_t{mips} * layers, 0);
+            cur.subresource_bands.resize(size_t{mips} * layers);
+            uint64_t& seen = cur.subresource_hashes[0];
+            std::vector<uint64_t>& prev = cur.subresource_bands[0];
+            if (skip_streaming_hash) {
+                prev.clear();
+                seen = 0;
+                runs.push_back(DirtyBandRun{0u, blocks_y});
+                should_emit = true;
+            } else if (seen == hash) {
+                if (streaming_eligible) {
+                    cur.streaming_full_frames = 0;
+                }
+            } else {
+                if (!direct_bands.empty() && seen != 0 && prev.size() == direct_bands.size()) {
+                    const uint32_t changed_bands = compute_dirty_band_runs(
+                        prev, direct_bands, blocks_y, kUploadBandRows, /*zero_mask=*/nullptr, &runs);
+                    if (streaming_eligible) {
+                        if (changed_bands * 4u >= direct_bands.size() * 3u) {
+                            cur.streaming_full_frames = static_cast<uint8_t>(
+                                std::min<uint32_t>(uint32_t{cur.streaming_full_frames} + 1u, 8u));
+                        } else {
+                            cur.streaming_full_frames = 0;
+                        }
+                    }
+                }
+                if (runs.empty()) {
+                    runs.push_back(DirtyBandRun{0u, blocks_y});
+                }
+                prev = std::move(direct_bands);
+                seen = hash;
+                should_emit = true;
+            }
+            if (should_emit && (cur.has_create || cur.evictable_placed) && t_submission != 0) {
+                ++cur.inflight_writers;
+                t_inflight_textures.push_back(resource_id);
+            }
+            held_floor = bridge::held_mip_floor(cur.subresource_hashes, mips, layers, cur.streamable);
+        }
+        if (should_emit && host_floor_now == 0u) {
+            texture_band_upload::LinearEmitDesc emit_desc{};
+            emit_desc.resource_id = resource_id;
+            emit_desc.mip_level = 0u;
+            emit_desc.array_slice = 0u;
+            emit_desc.copy_w = blocks_x * l.block_width;
+            emit_desc.copy_h = blocks_y * l.block_height;
+            emit_desc.copy_d = 1u;
+            emit_desc.rows = blocks_y;
+            emit_desc.block_height = l.block_height;
+            emit_desc.row_pitch = static_cast<uint32_t>(aligned_row_pitch);
+            emit_desc.src_row_bytes = static_cast<uint32_t>(tight_row_bytes);
+            emit_desc.needs_row_pad = !single_console_linear_direct && aligned_row_pitch != tight_row_bytes;
+            emit_desc.band_is_z = false;
+            const size_t emit_src_size =
+                single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+            uint64_t split_copied_bytes = 0;
+            for (const DirtyBandRun& run : runs) {
+                const texture_band_upload::EmitResult em =
+                    split_window_in_place
+                        ? texture_band_upload::emit_split_window_linear_run(encoder, emit_desc, cpu_va, run.first,
+                                                                            run.count, pad_scratch, &split_copied_bytes)
+                        : texture_band_upload::emit_linear_run(encoder, emit_desc, src_data, emit_src_size, run.first,
+                                                               run.count, pad_scratch);
+                if (em.runs_emitted != 0) {
+                    count_work(Work::TextureUploads);
+                    note_upload(em.total_bytes);
+                    note_texture_upload();
+                }
+            }
+            if (split_copied_bytes != 0) {
+                texture_budget().note_sync_copy(split_copied_bytes);
+            }
+        }
+        view.reset();
+        bridge_->set_resident_mip_floor(resource_id, held_floor);
+        return should_emit;
+    }
+
+    // Past the check for tiled / multi-subresource / converted / 3D textures: staging runs long,
+    // so take a private copy into the bounded scratch pool (only after confirming non-zero &
+    // changed) and release the arena lock.
+    if (split_window_in_place) {
+        streamed_residency::PartialReadResult partial{};
+        if (!streamed_residency::read_texture_memory_best_effort(
+                cpu_va, src_size, [&](size_t n) { return sync_scratch.ensure(n); }, &src_data, &src_size, &partial)) {
+            sync_scratch.reset_size();
+            return false;
+        }
+        texture_budget().note_sync_copy(src_size);
+    } else if (view && view->held()) {
+        uint8_t* copy = sync_scratch.ensure(src_size);
         std::memcpy(copy, src_data, src_size);
         texture_budget().note_sync_copy(src_size);
         src_data = copy;
@@ -1804,8 +1910,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         }
         // Fast path for unstreamed standard (non-tail) console-layout 2D/array/cubemap mips:
         // inspect the contiguous tiled/console-linear macro-block span in place before detiling.
-        if (using_default_detile && is_tiled && whole_surface && d == 1u && prev_sub_hash == 0u &&
-            !skip_streaming_hash && !single_console_linear_direct) {
+        if (using_default_detile && is_tiled && whole_surface && d == 1u && prev_sub_hash == 0u) {
             const gfx10::MipPlacement mp = gfx10::mip_placement(surface_desc, sub.mip);
             if (mp.ok && !mp.in_tail && mp.slice_bytes > 0u && layers > 0u) {
                 const uint64_t slice_stride = mp.surface_bytes / layers;
@@ -1825,32 +1930,6 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         const uint64_t row_pitch = align_up(row_bytes, 256u);
         Staged st{sub, bx * l.block_width, by * l.block_height, md, static_cast<uint32_t>(row_pitch), by, 0, {},
                   nullptr, 0, 0, false, false, {}, {}};
-        if (skip_streaming_hash) {
-            if (single_console_linear_direct) {
-                st.borrowed = src_data;
-                st.borrowed_size = static_cast<size_t>(console_linear_bytes);
-                st.row_pitch = static_cast<uint32_t>(aligned_row_pitch);
-            } else {
-                st.borrowed = src_data;
-                st.borrowed_size = src_size;
-                if (row_pitch != row_bytes) {
-                    st.src_row_bytes = static_cast<uint32_t>(row_bytes);
-                    st.needs_row_pad = true;
-                }
-            }
-            st.runs.push_back(DirtyBandRun{0u, by});
-            staged.push_back(std::move(st));
-            continue;
-        }
-        if (single_console_linear_direct) {
-            st.borrowed = src_data;
-            st.borrowed_size = static_cast<size_t>(console_linear_bytes);
-            st.row_pitch = static_cast<uint32_t>(aligned_row_pitch);
-            st.bands = std::move(direct_bands);
-            st.hash = hash;
-            staged.push_back(std::move(st));
-            continue;
-        }
         bool detiled = false;
         if (is_tiled && detile_fn) {
             st.bytes.assign(static_cast<size_t>(row_pitch * by * md), 0);
@@ -1938,12 +2017,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             st.bytes = std::move(converted);
             st.row_pitch = static_cast<uint32_t>(out_pitch);
         }
-        if (single_linear_direct && !direct_bands.empty()) {
-            st.bands = std::move(direct_bands);
-            st.hash = hash;
-        } else if (single_linear_direct && st.copy_d == 1u && !(st.rows > kUploadBandRows)) {
-            st.hash = hash;
-        } else if (st.copy_d > 1u) {
+        if (st.copy_d > 1u) {
             // 3D subresource: per-depth-slice dirty tracking so sparse 3D volume updates only upload
             // the modified Z slices (#1747).
             st.band_is_z = true;
@@ -1981,7 +2055,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             // Another submission re-created the host texture and is not submitted yet: writes made for
             // the new allocation could reach the executor first and name levels the old one lacks
             // (WriteTexture mipLevel out of bounds), or land shifted. A pass after it uploads them.
-            cur.window_dirty = true;
+            cur.dirty_slots.mark_all();
             cur.view_checked = false;
             cur.last_upload_hash = 0;
             return false;
@@ -2026,31 +2100,30 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         // Backlog 37: the size cap loosened since the last pass, so dropped top levels are due again.
         const bool cap_restore = cap_floor < cur.cap_floor_applied;
         const bool was_ever_uploaded = cur.ever_uploaded;
-        if (!skip_streaming_hash && !cur.host_evicted && cur.ever_uploaded && cur.last_upload_hash != 0 &&
+        if (!cur.host_evicted && cur.ever_uploaded && cur.last_upload_hash != 0 &&
             cur.last_upload_hash == hash && !cap_restore) {
-            if (streaming_eligible) {
-                cur.streaming_full_frames = 0;
-            }
             if (view_tracked) {
                 cur.view_checked = true;
                 cur.view_checked_cap = texture_budget().current_cap();
+                cur.view_gpu_map_gen = gpu_map_gen_before_read;
             }
-            if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
-                cur.window_indexed_size == primary_size) {
-                cur.window_checked = true;
+            if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+                if (needs_window_checked) cur.window_checked = true;
+                if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
             }
             return false;
         }
-        cur.last_upload_hash = skip_streaming_hash ? 0 : hash;
+        cur.last_upload_hash = hash;
         cur.ever_uploaded = true;
         cur.host_evicted = false;
         if (view_tracked) {
             cur.view_checked = true;
             cur.view_checked_cap = texture_budget().current_cap();
+            cur.view_gpu_map_gen = gpu_map_gen_before_read;
         }
-        if (needs_window_checked && cur.window_indexed && cur.window_indexed_va == cpu_va &&
-            cur.window_indexed_size == primary_size) {
-            cur.window_checked = true;
+        if (cur.window_indexed && cur.window_indexed_va == cpu_va && cur.window_indexed_size == primary_size) {
+            if (needs_window_checked) cur.window_checked = true;
+            if (!new_slot_hashes.empty()) cur.slot_hashes = std::move(new_slot_hashes);
         }
         cur.subresource_hashes.resize(size_t{mips} * layers, 0);
         cur.subresource_bands.resize(size_t{mips} * layers);
@@ -2067,22 +2140,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 continue;  // dropped top level under memory pressure: lower resolution, never uploaded
             }
             std::vector<uint64_t>& prev = cur.subresource_bands[index];
-            if (skip_streaming_hash) {
-                prev.clear();
-                seen = 0;
-                if (st.runs.empty()) {
-                    st.runs.push_back(DirtyBandRun{0u, st.band_is_z ? st.copy_d : st.rows});
-                }
-                if (&*out != &st) {
-                    *out = std::move(st);
-                }
-                ++out;
-                continue;
-            }
             if (seen == st.hash) {
-                if (streaming_eligible) {
-                    cur.streaming_full_frames = 0;
-                }
                 continue;  // unchanged
             }
             if (seen == 0 && !(was_ever_uploaded && subs.size() == 1u) && !single_known_nonzero &&
@@ -2093,16 +2151,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             const uint32_t band_units = st.band_is_z ? 1u : kUploadBandRows;
             if (!st.bands.empty()) {
                 if (seen != 0 && prev.size() == st.bands.size()) {
-                    const uint32_t changed_bands = compute_dirty_band_runs(prev, st.bands, total_units, band_units,
-                                                                           /*zero_mask=*/nullptr, &st.runs);
-                    if (streaming_eligible && !st.band_is_z) {
-                        if (changed_bands * 4u >= st.bands.size() * 3u) {
-                            cur.streaming_full_frames =
-                                static_cast<uint8_t>(std::min<uint32_t>(uint32_t{cur.streaming_full_frames} + 1u, 8u));
-                        } else {
-                            cur.streaming_full_frames = 0;
-                        }
-                    }
+                    compute_dirty_band_runs(prev, st.bands, total_units, band_units, /*zero_mask=*/nullptr, &st.runs);
                 } else if (st.band_is_z && seen == 0 && (!was_ever_uploaded || host_recreate)) {
                     // Initial upload of a freshly zero-initialized 3D GPU texture: skip all-zero Z slices
                     // while still recording every slice hash in `prev` so future writes trigger uploads.
@@ -2158,95 +2207,32 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // G66 partly-held mip chains: views of the texture start at its first held level.
     bridge_->set_resident_mip_floor(resource_id, held_floor);
 
-    struct PadScratch {
-        std::unique_ptr<uint8_t[]> data;
-        size_t capacity = 0;
-
-        uint8_t* ensure(size_t bytes) {
-            if (bytes > capacity) {
-                data.reset(new uint8_t[bytes]);
-                capacity = bytes;
-            }
-            return data.get();
-        }
-
-        void release() {
-            data.reset();
-            capacity = 0;
-        }
-    };
-    constexpr size_t kMaxRetainedPadScratch = 16u << 20;
-    thread_local PadScratch pad_scratch;
-    bool used_pad_scratch = false;
-
     for (const Staged& st : staged) {
         if (st.sub.mip < host_floor_now) {
             continue;  // a level the capped host texture lacks
         }
+        texture_band_upload::LinearEmitDesc emit_desc{};
+        emit_desc.resource_id = resource_id;
+        emit_desc.mip_level = st.sub.mip - host_floor_now;
+        emit_desc.array_slice = st.sub.slice;
+        emit_desc.copy_w = st.copy_w;
+        emit_desc.copy_h = st.copy_h;
+        emit_desc.copy_d = st.copy_d;
+        emit_desc.rows = st.rows;
+        emit_desc.block_height = st.rows != 0 ? (st.copy_h / st.rows) : 1u;
+        emit_desc.row_pitch = st.row_pitch;
+        emit_desc.src_row_bytes = st.src_row_bytes;
+        emit_desc.needs_row_pad = st.needs_row_pad;
+        emit_desc.band_is_z = st.band_is_z;
         for (const DirtyBandRun& run : st.runs) {
-            const uint32_t first = run.first;
-            const uint32_t count = run.count;
-            const uint8_t* data = nullptr;
-            uint32_t len = 0;
-            if (st.band_is_z) {
-                if (st.needs_row_pad) {
-                    const size_t total_rows = size_t{st.rows} * count;
-                    const size_t padded_bytes = total_rows * st.row_pitch;
-                    const size_t src_row_bytes = st.src_row_bytes;
-                    const size_t pad_tail = st.row_pitch - src_row_bytes;
-                    uint8_t* scratch = pad_scratch.ensure(padded_bytes);
-                    const uint8_t* src_base = st.borrowed + size_t{first} * st.rows * src_row_bytes;
-                    uint8_t* dst = scratch;
-                    for (size_t r = 0; r < total_rows; ++r) {
-                        std::memcpy(dst, src_base, src_row_bytes);
-                        std::memset(dst + src_row_bytes, 0, pad_tail);
-                        src_base += src_row_bytes;
-                        dst += st.row_pitch;
-                    }
-                    data = scratch;
-                    len = static_cast<uint32_t>(padded_bytes);
-                    used_pad_scratch = true;
-                } else {
-                    const size_t slice_bytes = size_t{st.rows} * st.row_pitch;
-                    data = st.data() + size_t{first} * slice_bytes;
-                    len = static_cast<uint32_t>(size_t{count} * slice_bytes);
-                }
-                encoder.write_texture(resource_id, st.sub.mip - host_floor_now, 0u, 0u, first, st.copy_w, st.copy_h,
-                                      count, st.row_pitch, st.rows, data, len);
-            } else {
-                const uint32_t bh = st.copy_h / st.rows;  // block height (copy_h is whole blocks)
-                if (st.needs_row_pad) {
-                    const size_t total_rows = size_t{count} * st.copy_d;
-                    const size_t padded_bytes = total_rows * st.row_pitch;
-                    const size_t src_row_bytes = st.src_row_bytes;
-                    const size_t pad_tail = st.row_pitch - src_row_bytes;
-                    uint8_t* scratch = pad_scratch.ensure(padded_bytes);
-                    const uint8_t* src_base = st.borrowed + size_t{first} * src_row_bytes;
-                    uint8_t* dst = scratch;
-                    for (size_t r = 0; r < total_rows; ++r) {
-                        std::memcpy(dst, src_base, src_row_bytes);
-                        std::memset(dst + src_row_bytes, 0, pad_tail);
-                        src_base += src_row_bytes;
-                        dst += st.row_pitch;
-                    }
-                    data = scratch;
-                    len = static_cast<uint32_t>(padded_bytes);
-                    used_pad_scratch = true;
-                } else {
-                    data = st.data() + size_t{first} * st.row_pitch;
-                    len = static_cast<uint32_t>(
-                        count == st.rows ? st.size() : size_t{count} * st.row_pitch);
-                }
-                encoder.write_texture(resource_id, st.sub.mip - host_floor_now, 0u, first * bh, st.sub.slice,
-                                      st.copy_w, count * bh, st.copy_d, st.row_pitch, count, data, len);
+            const auto em = texture_band_upload::emit_linear_run(encoder, emit_desc, st.data(), st.size(), run.first,
+                                                                 run.count, pad_scratch);
+            if (em.runs_emitted != 0) {
+                count_work(Work::TextureUploads);
+                note_upload(em.total_bytes);
+                note_texture_upload();
             }
-            count_work(Work::TextureUploads);
-            note_upload(len);
-            note_texture_upload();
         }
-    }
-    if (used_pad_scratch && pad_scratch.capacity > kMaxRetainedPadScratch) {
-        pad_scratch.release();
     }
     return !staged.empty();
 }
@@ -2405,10 +2391,12 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                                 tt.synced_submission = 0;
                                 tt.subresource_hashes.clear();
                                 tt.subresource_bands.clear();
+                                tt.slot_hashes.clear();
                                 tt.window_checked = false;
-                                tt.window_dirty = true;
+                                tt.dirty_slots.mark_all();
                                 tt.streaming_full_frames = 0;
                                 tt.view_checked = false;
+                                bump_texture_sync_generation();
                                 can_evict_placed = true;
                             }
                         }
@@ -2543,10 +2531,12 @@ void Device::reset_evicted_texture_upload_state(uint32_t resource_id) {
     tt.synced_submission = 0;
     tt.subresource_hashes.clear();
     tt.subresource_bands.clear();
+    tt.slot_hashes.clear();
     tt.window_checked = false;
-    tt.window_dirty = true;
+    tt.dirty_slots.mark_all();
     tt.streaming_full_frames = 0;
     tt.view_checked = false;
+    bump_texture_sync_generation();
 }
 
 bool Device::reclaim_texture_budget_after_materialize(MaterializedIds& materialized, bool flush_now) {
@@ -2953,6 +2943,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     if (gpu_va < kFakeGpuVaBase) {
         TrackedTexture tt{};
         tt.resource_id = id;
+        tt.streamable = streamed_residency::address_texture_is_streamable(d3d12_layout, safe_mips, uav);
         tt.gpu_va = gpu_va;
         tt.dxgi_format = dxgi_format;
         tt.width = width;
@@ -3464,9 +3455,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                                                                 std::chrono::steady_clock::now() - buffers_t0)
                                                                 .count()));
     }
-    // G68 (#663): propagate the same submission MarkPass's dirty slots to tracked window textures
-    // so textures sharing a 64 KiB slot with buffers (or written during a submission that did not
-    // bind them) never lose write marks.
+    // G68 / R14 Fix 3 (#663, #2419): propagate the same submission MarkPass's exact dirty 64 KiB
+    // slots to tracked window textures so textures sharing a slot with buffers never lose marks
+    // and only re-hash bands overlapping those exact dirty slots.
     {
         std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
         if (!scanned) {
@@ -3475,18 +3466,36 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 for (auto& [id, tex] : tracked_textures_) {
                     tex.window_indexed = false;
                     tex.window_checked = false;
-                    tex.window_dirty = true;
+                    tex.streaming_full_frames = 0;
+                    tex.dirty_slots.mark_all();
+                    tex.slot_hashes.clear();
                 }
+                bump_texture_sync_generation();
+            } else if (!window_indexed && !tracked_textures_.empty()) {
+                bump_texture_sync_generation();
             }
         } else if (!flush_dirty_slots_.empty() && texture_slot_index_.size() != 0) {
+            if (!std::is_sorted(flush_dirty_slots_.begin(), flush_dirty_slots_.end())) {
+                std::sort(flush_dirty_slots_.begin(), flush_dirty_slots_.end());
+            }
             flush_visit_keys_.clear();
             texture_slot_index_.collect(flush_dirty_slots_, &flush_visit_keys_);
             for (const void* key : flush_visit_keys_) {
                 const uint32_t tex_id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key));
                 if (auto it = tracked_textures_.find(tex_id); it != tracked_textures_.end()) {
-                    it->second.window_dirty = true;
+                    TrackedTexture& tex = it->second;
+                    if (tex.window_indexed && tex.window_indexed_size != 0) {
+                        texture_dirty_slots::record_sorted_dirty_slots(
+                            tex.dirty_slots, tex.window_indexed_va, tex.window_indexed_size,
+                            flush_dirty_slots_.data(), flush_dirty_slots_.size());
+                    } else {
+                        tex.dirty_slots.mark_all();
+                    }
                 }
             }
+            if (!flush_visit_keys_.empty()) bump_texture_sync_generation();
+        } else if (!window_indexed && !tracked_textures_.empty()) {
+            bump_texture_sync_generation();
         }
     }
     // Relocated uniform ranges: refresh the aligned copies whose guest bytes changed.
@@ -3549,19 +3558,43 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             bool unchanged = false;
             bool have_bytes = false;
             bool changed = false;
+            bool emitted_diff = false;
             uintptr_t host = 0;
+            thread_local std::vector<upload_diff::DirtySpan> uniform_spans;
+            const auto emit_uniform_diff = [&](const uint8_t* live_bytes) {
+                if (r.shadow.size() == r.size && r.size > 256u) {
+                    uniform_spans.clear();
+                    upload_diff::append_dirty_spans(0u, r.shadow.data(), live_bytes, static_cast<size_t>(r.size),
+                                                    r.size, upload_diff::kDefaultGapMergeBytes, &uniform_spans);
+                    uint64_t uploaded = 0;
+                    for (const upload_diff::DirtySpan& sp : uniform_spans) {
+                        std::memcpy(r.shadow.data() + sp.offset, live_bytes + sp.offset,
+                                    static_cast<size_t>(sp.length));
+                        encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset + sp.offset),
+                                             r.shadow.data() + sp.offset, static_cast<uint32_t>(sp.length));
+                        uploaded += sp.length;
+                    }
+                    if (uploaded != 0) {
+                        note_upload(uploaded);
+                    }
+                    changed = uploaded != 0;
+                    emitted_diff = true;
+                    return;
+                }
+                const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
+                r.shadow.assign(live_bytes, live_bytes + r.size);
+                changed = true;
+            };
             {
                 const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));
                 if (view.data() != nullptr) {
                     host = reinterpret_cast<uintptr_t>(view.data());
-                    if (r.shadow.size() == r.size && std::memcmp(view.data(), r.shadow.data(), r.shadow.size()) == 0) {
+                    if (r.shadow.size() == r.size && same_bytes(view.data(), r.shadow.data(), r.shadow.size())) {
                         unchanged = true;
                     } else {
                         // Update shadow directly from the live view while holding the arena lock,
                         // avoiding an intermediate scratch copy and redundant vector compare.
-                        const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
-                        r.shadow.assign(view.data(), view.data() + r.size);
-                        changed = true;
+                        emit_uniform_diff(view.data());
                         have_bytes = true;
                     }
                 }
@@ -3569,13 +3602,11 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             if (!unchanged && !have_bytes) {
                 flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
                 if (com::read_guest(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size()) &&
-                    flush_bytes_scratch_ != r.shadow) {
-                    const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
-                    r.shadow.assign(flush_bytes_scratch_.begin(), flush_bytes_scratch_.end());
-                    changed = true;
+                    (r.shadow.size() != r.size || !same_bytes(flush_bytes_scratch_.data(), r.shadow.data(), r.shadow.size()))) {
+                    emit_uniform_diff(flush_bytes_scratch_.data());
                 }
             }
-            if (changed) {
+            if (changed && !emitted_diff) {
                 encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset), r.shadow.data(),
                                      static_cast<uint32_t>(r.size));
                 note_upload(r.size);
@@ -3739,6 +3770,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             job.marks_vouch = marks_vouch;
             job.ever_uploaded = r.ever_uploaded;
             job.last_hash = r.last_hash;
+            job.prev_blocks = r.block_hashes;
             job.tracked_written = false;
             job.buffer_id = r.buffer_id;
             job.offset = r.offset;
@@ -3765,7 +3797,6 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             uintptr_t seen_host = 0;
             bool uploaded = false;
             const auto reindex = [&]() { reindex_storage(r, seen_host, index_skip, uploaded); };
-            const uint64_t write_len = align_up(r.size, 4u);
             const uint64_t cpu = cpu_address_for_gpu(r.va);
             const bool marks_vouch = r.ever_uploaded && !r.hash_next_flush;  // hashed below otherwise
             r.hash_next_flush = false;
@@ -3829,17 +3860,22 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     return;
                 }
             }
-            flush_bytes_scratch_.resize(static_cast<size_t>(write_len), 0);
-            for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-                const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset + off),
-                                     flush_bytes_scratch_.data() + off, static_cast<uint32_t>(n));
+            std::vector<uint64_t> cur_blocks;
+            storage_block_diff::hash_blocks(flush_bytes_scratch_.data(), r.size, &cur_blocks);
+            if (!r.ever_uploaded) {
+                r.block_hashes.clear();
             }
-            count_work(Work::BufferUploads);
-            note_upload(write_len);
+            const uint64_t uploaded_bytes = storage_block_diff::encode_changed(
+                encoder, r.buffer_id, r.offset, flush_bytes_scratch_.data(), r.size, r.block_hashes, cur_blocks,
+                kMaxWriteChunk);
+            if (uploaded_bytes != 0) {
+                count_work(Work::BufferUploads);
+                note_upload(uploaded_bytes);
+            }
             r.last_hash = hash;
+            r.block_hashes.swap(cur_blocks);
             r.ever_uploaded = true;
-            uploaded = true;
+            uploaded = uploaded_bytes != 0;
             reindex();
         };
         if ((indexed && !crosscheck) || window_indexed) {
@@ -3883,20 +3919,16 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 // A changed range is encoded straight from the bytes it was hashed from (one copy, while
                 // they are still in cache) to the home taken under the lock; the packets of an entry found
                 // stale when applying are patched to Nops below.
+                // Only the blocks that changed since the entry's last upload (all of them after none).
                 const auto encode_job = [&](StorageHashJob& job, const uint8_t* src) {
-                    const uint64_t write_len = align_up(job.size, 4u);
                     job.packets_begin = encoder.size();
-                    for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-                        const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-                        const uint8_t* chunk = src + off;
-                        if (off + n > job.size) {  // the last chunk, padded to 4 with zeros
-                            flush_bytes_scratch_.assign(static_cast<size_t>(n), 0);
-                            std::memcpy(flush_bytes_scratch_.data(), src + off, static_cast<size_t>(job.size - off));
-                            chunk = flush_bytes_scratch_.data();
-                        }
-                        encoder.write_buffer(job.buffer_id, static_cast<uint32_t>(job.offset + off), chunk,
-                                             static_cast<uint32_t>(n));
+                    storage_block_diff::hash_blocks(src, job.size, &job.blocks);
+                    if (!job.ever_uploaded) {
+                        job.prev_blocks.clear();
                     }
+                    job.upload_bytes = storage_block_diff::encode_changed(encoder, job.buffer_id, job.offset, src,
+                                                                          job.size, job.prev_blocks, job.blocks,
+                                                                          kMaxWriteChunk);
                     job.packets_end = encoder.size();
                 };
                 const auto hash_job = [&](StorageHashJob& job, const uint8_t* host) {
@@ -4010,6 +4042,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     }
                     if (job.changed) {
                         r.last_hash = job.hash;
+                        r.block_hashes.swap(job.blocks);
                         r.ever_uploaded = true;
                         job.upload = true;
                     }
@@ -4041,7 +4074,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
         StorageHashJob& job = flush_storage_jobs_[i];
         if (job.upload) {
             count_work(Work::BufferUploads);
-            note_upload(align_up(job.size, 4u));
+            note_upload(job.upload_bytes);
         }
     }
     // Relocated index / vertex buffers (G58): re-upload ring buffers the title wrote since.
@@ -4240,6 +4273,34 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     if (flush_bytes_scratch_.capacity() > (uint64_t{1u} << 20)) {
         std::vector<uint8_t>().swap(flush_bytes_scratch_);
     }
+    // R13 Task 4 (#2419): trim inactive flush_storage_jobs_ vectors and large flush_unmapped_bytes_.
+    constexpr size_t kMaxRetainedBlockHashes = 4096;
+    for (size_t i = flush_storage_job_count_; i < flush_storage_jobs_.size(); ++i) {
+        std::vector<uint64_t>().swap(flush_storage_jobs_[i].prev_blocks);
+        std::vector<uint64_t>().swap(flush_storage_jobs_[i].blocks);
+    }
+    for (size_t i = 0; i < flush_storage_job_count_; ++i) {
+        if (flush_storage_jobs_[i].prev_blocks.capacity() > kMaxRetainedBlockHashes) {
+            std::vector<uint64_t>().swap(flush_storage_jobs_[i].prev_blocks);
+        } else {
+            flush_storage_jobs_[i].prev_blocks.clear();
+        }
+        if (flush_storage_jobs_[i].blocks.capacity() > kMaxRetainedBlockHashes) {
+            std::vector<uint64_t>().swap(flush_storage_jobs_[i].blocks);
+        } else {
+            flush_storage_jobs_[i].blocks.clear();
+        }
+    }
+    if (flush_storage_jobs_.size() > 64 && flush_storage_jobs_.size() > flush_storage_job_count_ * 2) {
+        flush_storage_jobs_.resize(std::max<size_t>(flush_storage_job_count_, 64));
+        flush_storage_jobs_.shrink_to_fit();
+    }
+    flush_storage_job_count_ = 0;
+    if (flush_unmapped_bytes_.capacity() > (size_t{1u} << 20)) {
+        std::vector<uint8_t>().swap(flush_unmapped_bytes_);
+    } else {
+        flush_unmapped_bytes_.clear();
+    }
 }
 
 bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size, uint32_t* buffer_id,
@@ -4253,6 +4314,10 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
     if (!com::read_guest(cpu_address_for_gpu(va), &probe, 1)) {
         return false;  // GPU-only memory: no bytes to copy
     }
+    if (std::lock_guard<std::mutex> sl(storage_relocation_mutex_);
+        find_shared_storage_home_for_uniform<decltype(storage_relocations_), RelocatedStorageKey>(
+            storage_relocations_, va, need, bridge::kUniformOffsetAlignment,
+            [&](RelocatedStorage& rs) { touch_storage_lru(rs, present_epoch()); }, buffer_id, offset)) return true;
     std::lock_guard<std::mutex> lock(relocation_mutex_);
     auto it = relocations_.find({va, size, need});
     if (it == relocations_.end()) {
@@ -4318,7 +4383,6 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     constexpr uint64_t kStorageOffsetAlignment = 256;
     constexpr uint64_t kChunk = uint64_t{4u} << 20;
     constexpr uint64_t kMaxBytes = uint64_t{16u} << 20;
-    constexpr size_t kMaxEntries = kStorageRelocationSoftEntries;
     // A home is only handed to another range once the presents since its last use guarantee that
     // every submission that bound it is behind a Present in the packet stream (#663): the browser
     // worker applies a frame's buffer writes before that frame's draws, and a title recording one
@@ -4344,15 +4408,23 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
 
     const uint64_t present = present_epoch();
     // A hit only touches the LRU; false on a miss. Called with storage_relocation_mutex_ held.
+    // For non-zero-offset bindings, also hits any existing home covering [va, va + size) at a
+    // 256-byte aligned sub-offset so overlapping sub-range views emit 0 WriteBuffer bytes (#2419).
     const auto take_hit = [&]() {
         const auto it = storage_relocations_.find(key);
-        if (it == storage_relocations_.end()) {
-            return false;
+        if (it != storage_relocations_.end()) {
+            touch_storage_lru(it->second, present);
+            *buffer_id = it->second.buffer_id;
+            *offset = it->second.offset;
+            return true;
         }
-        touch_storage_lru(it->second, present);
-        *buffer_id = it->second.buffer_id;
-        *offset = it->second.offset;
-        return true;
+        if (!require_zero_offset &&
+            upload_diff::find_covering_storage_home<decltype(storage_relocations_), RelocatedStorageKey>(
+                storage_relocations_, va, size, kStorageOffsetAlignment, kMaxBytes,
+                [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset)) {
+            return true;
+        }
+        return false;
     };
     {
         std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
@@ -4372,17 +4444,16 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         return false;
     }
     const uint64_t hash = content_hash(bytes.data(), bytes.size());
+    std::vector<uint64_t> init_blocks;
+    if (size > storage_block_diff::kBlockBytes) {
+        storage_block_diff::hash_blocks(bytes.data(), size, &init_blocks);
+    }
     const uint64_t write_len = align_up(size, 4u);
     bytes.resize(static_cast<size_t>(write_len), 0);
-    // The upload is encoded here too (home id / offset patched in once the home is chosen below), so
-    // the lock is not held over the copy of the bytes into packets.
-    CommandEncoder writes;
-    std::vector<size_t> write_packets;  // offsets of the WriteBuffer packets in `writes`
-    for (uint64_t off = 0; off < write_len; off += kMaxWriteChunk) {
-        const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, write_len - off);
-        write_packets.push_back(writes.size());
-        writes.write_buffer(0, 0, bytes.data() + off, static_cast<uint32_t>(n));
-    }
+    // Plan non-zero spans outside the lock without speculatively encoding WriteBuffer packets or
+    // touching ring_bytes stats; we decide fresh vs reused slot first and encode exactly once (#2419).
+    std::vector<upload_diff::DirtySpan> fresh_spans;
+    const uint64_t fresh_upload_bytes = reloc_policy::plan_fresh_nonzero_spans(bytes.data(), write_len, &fresh_spans);
 
     std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
     if (take_hit()) {
@@ -4394,6 +4465,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     uint32_t target_buf = 0;
     uint64_t target_off = 0;
     uint64_t target_cap = 0;
+    uint64_t prior_dirty_end = 0;
+    auto& dirty_tracker = reloc_policy::global_slot_dirty_tracker();
 
     std::vector<uint32_t> emptied_chunks;  // shared chunks that lost a home in this call (#2093)
     CommandEncoder released;               // their destroys
@@ -4409,7 +4482,9 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             }
             emptied_chunks.push_back(chunk);
         }
-        storage_home_index_.erase(storage_home_key(it->second.buffer_id, it->second.offset));
+        const uint64_t hkey = storage_home_key(it->second.buffer_id, it->second.offset);
+        storage_home_index_.erase(hkey);
+        storage_home_spans_.erase(hkey);
         storage_page_index_.remove(&it->second);
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
@@ -4417,10 +4492,22 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         storage_relocations_.erase(it);
         relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
     };
-    const auto over_hard_bound = [&] {
-        return storage_relocations_.size() >= kHardMaxEntries || storage_relocation_bytes_ + need > kHardMaxBytes;
+    const auto destroy_dedicated = [&](uint32_t old_id) {
+        bridge_->unregister_resource(old_id);
+        bridge_->advance_present_frame(presents(), enc);
+        bridge_->destroy_or_defer_resource(old_id, enc);
+        storage_relocation_buffers_.erase(
+            std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), old_id),
+            storage_relocation_buffers_.end());
+        note_storage_home_buffer(old_id, false);
+        dirty_tracker.clear_buffer(this, old_id);
     };
-    if (storage_relocations_.size() >= kMaxEntries || over_hard_bound()) {
+    const auto over_hard_bound = [&] {
+        return reloc_policy::over_hard_bound(storage_relocations_.size(), storage_relocation_bytes_, need,
+                                             kHardMaxEntries, kHardMaxBytes);
+    };
+    if (reloc_policy::over_soft_bound(storage_relocations_.size(), storage_relocation_bytes_, need) ||
+        over_hard_bound()) {
         const bool forced = over_hard_bound();
         const auto settled = [&](const StorageLru::Node& n) {
             return forced || present >= n.last_used_present + kReuseAfterPresents;
@@ -4439,18 +4526,30 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         count_work(Work::StorageReuseScanSteps, looked);
         bool dropped = false;
         if (reuse_it != storage_relocations_.end()) {
-            target_buf = reuse_it->second.buffer_id;
-            target_off = reuse_it->second.offset;
-            target_cap = reuse_it->second.slot_capacity;
-            erase_entry(reuse_it);
+            const uint64_t cand_dirty = dirty_tracker.lookup_dirty_end(
+                this, reuse_it->second.buffer_id, reuse_it->second.offset, reuse_it->second.slot_capacity);
+            if (reloc_policy::should_prefer_fresh_dedicated_home(dedicated, cand_dirty, write_len,
+                                                                 fresh_upload_bytes)) {
+                destroy_dedicated(reuse_it->second.buffer_id);
+                erase_entry(reuse_it);
+            } else {
+                target_buf = reuse_it->second.buffer_id;
+                target_off = reuse_it->second.offset;
+                target_cap = reuse_it->second.slot_capacity;
+                prior_dirty_end = cand_dirty;
+                erase_entry(reuse_it);
+            }
             dropped = true;
         }
         // Past a hard bound the least recently used homes go until the new one fits; past the soft
-        // bound one settled home goes. A home a recent submission may still bind is kept otherwise
-        // (grow instead of evicting).
+        // entry/byte bound settled homes go (bounded per miss). Active-frame homes are kept otherwise.
+        size_t soft_byte_evicts = 0;
         while (!storage_relocation_lru_.empty()) {
             const StorageLru::Node& front = *storage_relocation_lru_.front();
-            if (!over_hard_bound() && (dropped || !settled(front))) {
+            const bool hard = over_hard_bound();
+            const bool soft_bytes = !hard && reloc_policy::over_soft_bytes(storage_relocation_bytes_, need) &&
+                                    soft_byte_evicts < reloc_policy::kSoftByteEvictCap;
+            if (!hard && (!settled(front) || (dropped && !soft_bytes))) {
                 break;
             }
             const auto lru_it = entry_of(front);
@@ -4458,17 +4557,13 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                 storage_relocation_free_.emplace(lru_it->second.slot_capacity,
                                                  std::make_pair(lru_it->second.buffer_id, lru_it->second.offset));
             } else {
-                const uint32_t old_id = lru_it->second.buffer_id;
-                bridge_->unregister_resource(old_id);
-                bridge_->advance_present_frame(presents(), enc);
-                bridge_->destroy_or_defer_resource(old_id, enc);
-                storage_relocation_buffers_.erase(
-                    std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), old_id),
-                    storage_relocation_buffers_.end());
-                note_storage_home_buffer(old_id, false);
+                destroy_dedicated(lru_it->second.buffer_id);
             }
             erase_entry(lru_it);
             dropped = true;
+            if (soft_bytes) {
+                ++soft_byte_evicts;
+            }
         }
     }
 
@@ -4478,6 +4573,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             target_cap = fit->first;
             target_buf = fit->second.first;
             target_off = fit->second.second;
+            prior_dirty_end = dirty_tracker.lookup_dirty_end(this, target_buf, target_off, target_cap);
             storage_relocation_free_.erase(fit);
         }
     }
@@ -4486,10 +4582,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // a uniform entry over a buffer without uniform usage as a dummy (zeros: the 3D scene's cameras).
     constexpr uint32_t kHomeUsage = GpuBufferUsage::Storage | GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst;
     if (target_buf == 0) {
+        prior_dirty_end = 0;
         if (dedicated) {
             target_buf = allocate_id();
             target_off = 0;
             target_cap = need;
+            dirty_tracker.clear_buffer(this, target_buf);
             enc.create_buffer(target_buf, kHomeUsage, target_cap);
             bridge_->register_buffer(target_buf, allocate_gpu_va(target_cap), target_cap);
             storage_relocation_buffers_.push_back(target_buf);
@@ -4497,6 +4595,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         } else {
             if (storage_relocation_buffer_ == 0 || storage_relocation_used_ + need > kChunk) {
                 storage_relocation_buffer_ = allocate_id();
+                dirty_tracker.clear_buffer(this, storage_relocation_buffer_);
                 enc.create_buffer(storage_relocation_buffer_, kHomeUsage, kChunk);
                 bridge_->register_buffer(storage_relocation_buffer_, allocate_gpu_va(kChunk), kChunk);
                 storage_relocation_buffers_.push_back(storage_relocation_buffer_);
@@ -4509,14 +4608,11 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             storage_relocation_used_ += need;
         }
     }
+    dirty_tracker.note_bound(this, target_buf, target_off, std::max<uint64_t>(prior_dirty_end, write_len));
 
-    for (size_t i = 0; i < write_packets.size(); ++i) {
-        // id and dst_offset only; data_len was encoded with the bytes.
-        const GpuWriteBufferPayload head{target_buf, static_cast<uint32_t>(target_off + i * kMaxWriteChunk), 0u, 0u};
-        writes.patch(write_packets[i] + sizeof(GpuPacketHeader), &head, offsetof(GpuWriteBufferPayload, data_len));
-    }
-    count_work(Work::BufferUploads);
-    note_upload(write_len);
+    std::vector<upload_diff::DirtySpan> upload_spans;
+    const uint64_t uploaded_bytes =
+        reloc_policy::build_reloc_upload_spans(write_len, prior_dirty_end, fresh_spans, &upload_spans);
 
     RelocatedStorage entry{};
     entry.va = va;
@@ -4525,13 +4621,16 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     entry.offset = target_off;
     entry.slot_capacity = target_cap;
     entry.last_hash = hash;
+    entry.block_hashes = std::move(init_blocks);
     entry.ever_uploaded = true;
     entry.hash_next_flush = (flush_epoch_before & 1u) != 0 ||
                             flush_epoch_.load(std::memory_order_acquire) != flush_epoch_before;
     entry.dedicated = dedicated;
     entry.created_epoch = relocation_evictions_.load(std::memory_order_relaxed);
-    const auto placed = storage_relocations_.emplace(key, entry).first;
-    storage_home_index_[storage_home_key(target_buf, target_off)] = placed;
+    const auto placed = storage_relocations_.emplace(key, std::move(entry)).first;
+    const uint64_t hkey = storage_home_key(target_buf, target_off);
+    storage_home_index_[hkey] = placed;
+    storage_home_spans_[hkey] = placed;
     storage_unprimed_.insert(&placed->second);  // new: compared at the next flush
     storage_slot_tracker_.note_new(&placed->second);
     storage_relocation_lru_.push_back(&placed->second.lru_node, &placed->second, present, target_cap, dedicated);
@@ -4564,20 +4663,36 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             std::remove(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(), chunk),
             storage_relocation_buffers_.end());
         note_storage_home_buffer(chunk, false);
+        dirty_tracker.clear_buffer(this, chunk);
     }
 
     // Not submit(): the sink can block (live pump backpressure). The packets (evicted homes' destroys,
-    // the new home's create and upload, emptied chunks' destroys) go out at the start of the next
-    // submission, before any command list that binds the home. The queue lock is taken before the
-    // relocation lock is let go: a thread that binds the new entry from now on can only submit after
-    // these packets are queued, and misses queue in the order they changed the cache. The copy into
-    // the queue is then made without holding up the recording threads.
+    // the new home's create and single-pass upload, emptied chunks' destroys) go out at the start of the
+    // next submission, before any command list that binds the home. The queue lock is taken before the
+    // relocation lock is let go so recording threads are never held behind packet encoding or queueing.
     {
         std::lock_guard<std::mutex> queue(next_submission_mutex_);
         lock.unlock();
-        for (const CommandEncoder* e : {&enc, &writes, &released}) {
-            next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
+        CommandEncoder writes;
+        if (uploaded_bytes != 0) {
+            for (const upload_diff::DirtySpan& sp : upload_spans) {
+                for (uint64_t off = 0; off < sp.length; off += kMaxWriteChunk) {
+                    const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, sp.length - off);
+                    writes.write_buffer(target_buf, static_cast<uint32_t>(target_off + sp.offset + off),
+                                        bytes.data() + sp.offset + off, static_cast<uint32_t>(n));
+                }
+            }
         }
+        const CommandEncoder* const batches[3] = {&enc, &writes, &released};
+        for (const CommandEncoder* e : batches) {
+            if (e->size() != 0) {
+                next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
+            }
+        }
+    }
+    if (uploaded_bytes != 0) {
+        count_work(Work::BufferUploads);
+        note_upload(uploaded_bytes);
     }
 
     *buffer_id = target_buf;
@@ -4638,7 +4753,9 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
         victim_ids[erased_count++] = old_id;
         storage_relocation_lru_.erase(&it->second.lru_node);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
-        storage_home_index_.erase(storage_home_key(old_id, it->second.offset));
+        const uint64_t hkey = storage_home_key(old_id, it->second.offset);
+        storage_home_index_.erase(hkey);
+        storage_home_spans_.erase(hkey);
         storage_page_index_.remove(&it->second);
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
@@ -4665,6 +4782,7 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
     bridge_->unregister_resources(ids);
     for (const uint32_t id : ids) {
         bridge_->destroy_or_defer_resource(id, out);
+        reloc_policy::global_slot_dirty_tracker().clear_buffer(this, id);
     }
     return erased_count;
 }
@@ -4695,16 +4813,32 @@ bool Device::storage_homes_unmoved(const std::pair<uint32_t, uint64_t>* homes, s
     }
     const uint64_t present = present_epoch();
     std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    const auto find_home = [&](uint32_t buf_id, uint64_t off) -> RelocatedStorage* {
+        const uint64_t key = storage_home_key(buf_id, off);
+        if (const auto exact = storage_home_index_.find(key); exact != storage_home_index_.end()) {
+            return &exact->second->second;
+        }
+        auto it = storage_home_spans_.upper_bound(key);
+        if (it != storage_home_spans_.begin()) {
+            --it;
+            RelocatedStorage& rs = it->second->second;
+            if (rs.buffer_id == buf_id && off >= rs.offset && off - rs.offset < rs.size) {
+                return &rs;
+            }
+        }
+        return nullptr;
+    };
     for (size_t i = 0; i < count; ++i) {
-        const auto found = storage_home_index_.find(storage_home_key(homes[i].first, homes[i].second));
-        if (found == storage_home_index_.end() || found->second->second.created_epoch > since_epoch) {
+        const RelocatedStorage* rs = find_home(homes[i].first, homes[i].second);
+        if (rs == nullptr || rs->created_epoch > since_epoch) {
             return false;  // evicted, or handed to another range since: resolve again
         }
     }
     // Same LRU bookkeeping as a hit in relocate_storage_buffer (the #663 reuse guard counts it).
     for (size_t i = 0; i < count; ++i) {
-        touch_storage_lru(storage_home_index_.find(storage_home_key(homes[i].first, homes[i].second))->second->second,
-                          present);
+        if (RelocatedStorage* rs = find_home(homes[i].first, homes[i].second)) {
+            touch_storage_lru(*rs, present);
+        }
     }
     return true;
 }
@@ -5404,13 +5538,23 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // Held for the whole compare / upload-copy below so a concurrent decommit cannot fault it.
     const com::GuestRangeView view(cpu_va_, static_cast<size_t>(size));
     const uint8_t* live = view.data();
-    std::vector<uint8_t> copy;
-    // Keep the bulk staging allocation alive past the small candidate list, as before:
-    // their destruction order affects allocator reuse on subsequent dense flushes.
-    std::vector<uint32_t> dirty_page_indices;
+    upload_diff::FlushShadowScratchGuard scratch_guard(upload_diff::thread_flush_shadow_scratch());
+    std::vector<uint8_t>& copy = scratch_guard.scratch.copy;
+    std::vector<uint32_t>& dirty_page_indices = scratch_guard.scratch.dirty_page_indices;
+    std::vector<uint64_t>& slots = scratch_guard.scratch.slots;
+    std::vector<uint64_t>& written = scratch_guard.scratch.written;
+    std::vector<uint8_t>& differs = scratch_guard.scratch.differs;
+    std::vector<uint8_t>& run_bytes = scratch_guard.scratch.run_bytes;
+    std::vector<upload_diff::DirtySpan>& dirty_spans = scratch_guard.scratch.dirty_spans;
+    std::vector<upload_diff::DirtySpan>& page_spans = scratch_guard.scratch.page_spans;
+    bool used_copy = false;
     bool has_candidates = false;
     bool window_candidates = false;
     bool window_prepared = false;
+    auto shadow_page_ptr = [&](uint64_t page_off) -> const uint8_t* {
+        const uint8_t* chunk = shadow_chunks_[static_cast<size_t>(page_off / kShadowChunk)].get();
+        return chunk != nullptr ? (chunk + (page_off % kShadowChunk)) : nullptr;
+    };
     auto finalize_dirty_pages = [&] {
         if (dirty_page_indices.size() > 1) {
             std::sort(dirty_page_indices.begin(), dirty_page_indices.end());
@@ -5420,7 +5564,7 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     };
     auto prepare_window = [&] {
         window_prepared = true;
-        std::vector<uint64_t> slots;
+        slots.clear();
         const bool marked = marks != nullptr ? marks->take(cpu_va_, static_cast<size_t>(size), &slots)
                                              : os::guest_window::take_written(cpu_va_, static_cast<size_t>(size), &slots);
         if (marked && window_marked_) {
@@ -5452,15 +5596,15 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 count_work(Work::ShadowComparedBytes, 0);
                 return 0;
             }
-            // Compare each candidate page in place on the stack and stage only changed runs
-            // (capped at kMaxWriteChunk), avoiding a full buffer-sized staging allocation on
-            // sparse fragmented updates (#2153 / #2182).
+            // Compare each candidate page in place on the stack and stage only coalesced dirty
+            // sub-ranges (capped at kMaxWriteChunk), avoiding both full-buffer staging allocations
+            // (#2153 / #2182) and whole-4 KiB-page upload amplification (#2419).
             uint64_t compared = 0;
             uint64_t uploaded = 0;
             uint64_t run_start = 0;
             uint64_t run_end = 0;
             bool in_run = false;
-            std::vector<uint8_t> run_bytes;
+            run_bytes.clear();
             auto emit_run = [&] {
                 if (!in_run) {
                     return;
@@ -5484,9 +5628,9 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 const uint64_t off = static_cast<uint64_t>(pi) * kShadowPage;
                 const uint64_t n = std::min(kShadowPage, size - off);
                 compared += n;
-                const uint8_t* shadow = shadow_chunks_[off / kShadowChunk].get();
-                if (shadow != nullptr) {
-                    std::memcpy(page_buf, shadow + off % kShadowChunk, static_cast<size_t>(n));
+                const uint8_t* old_page = shadow_page_ptr(off);
+                if (old_page != nullptr) {
+                    std::memcpy(page_buf, old_page, static_cast<size_t>(n));
                 } else {
                     std::memset(page_buf, 0, static_cast<size_t>(n));
                 }
@@ -5495,24 +5639,23 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                 if (shadow_same(off, page_buf, n)) {
                     continue;
                 }
-                if (in_run && run_end == off) {
-                    if (run_bytes.size() == kMaxWriteChunk) {
-                        emit_run();
-                        run_start = off;
-                        run_end = off + n;
-                        in_run = true;
-                        run_bytes.insert(run_bytes.end(), page_buf, page_buf + n);
+                page_spans.clear();
+                upload_diff::append_dirty_spans(off, old_page, page_buf, static_cast<size_t>(n), size,
+                                                upload_diff::kDefaultGapMergeBytes, &page_spans);
+                for (const upload_diff::DirtySpan& sp : page_spans) {
+                    const size_t local_off = static_cast<size_t>(sp.offset - off);
+                    const size_t local_len = static_cast<size_t>(sp.length);
+                    if (in_run && run_end == sp.offset && run_bytes.size() + local_len <= kMaxWriteChunk) {
+                        run_bytes.insert(run_bytes.end(), page_buf + local_off, page_buf + local_off + local_len);
+                        run_end += sp.length;
                         continue;
                     }
-                    run_bytes.insert(run_bytes.end(), page_buf, page_buf + n);
-                    run_end = off + n;
-                    continue;
+                    emit_run();
+                    run_start = sp.offset;
+                    run_end = sp.offset + sp.length;
+                    in_run = true;
+                    run_bytes.assign(page_buf + local_off, page_buf + local_off + local_len);
                 }
-                emit_run();
-                run_start = off;
-                run_end = off + n;
-                in_run = true;
-                run_bytes.insert(run_bytes.end(), page_buf, page_buf + n);
             }
             emit_run();
             device_->note_shadow_compared(compared);
@@ -5526,6 +5669,7 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     if (live == nullptr) {
         // Not mapped in one piece (e.g. an alias-window buffer whose pages are mapped one by one):
         // unreadable pages keep their shadow contents, i.e. count as unchanged.
+        used_copy = true;
         copy.assign(static_cast<size_t>(size), 0);
         for (size_t i = 0; i < shadow_chunks_.size(); ++i) {
             if (shadow_chunks_[i] != nullptr) {
@@ -5545,8 +5689,8 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // Written pages since the previous flush (where the arena tracks writes): only those can differ
     // from the shadow. The tracking is reset before the comparison, so a write racing with it is
     // reported again at the next flush.
-    std::vector<uint64_t> written;
-    const bool tracked = copy.empty() && os::take_written_pages(live, size, &write_cursor_, &written);
+    written.clear();
+    const bool tracked = !used_copy && os::take_written_pages(live, size, &write_cursor_, &written);
     const uint64_t skew = reinterpret_cast<uintptr_t>(live) & (os::kWrittenPageSize - 1);
     if (tracked && write_tracked_) {
         has_candidates = true;
@@ -5575,8 +5719,6 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     // Verification: compare the unmarked pages too and count changes found there (a writer that
     // did not mark); such a page is uploaded all the same.
     const bool verify = window_candidates && verify_marks;
-    uint64_t run_start = 0;
-    bool in_run = false;
     uint64_t uploaded = 0;
     auto emit = [&](uint64_t begin, uint64_t end) {
         va_watch::touch("upload (CPU-visible buffer flush)", gpu_va_ + begin, end - begin,
@@ -5589,10 +5731,10 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             uploaded += n;
         }
     };
+    dirty_spans.clear();
     if (has_candidates && !verify) {
         // O(dirty_pages): iterate only the sorted unique candidate pages directly instead of
-        // scanning a full bitmap across every page of the buffer.
-        uint64_t run_end = 0;
+        // scanning a full bitmap across every page of the buffer, emitting coalesced dirty sub-ranges.
         uint64_t compared = 0;
         for (uint32_t pi : dirty_page_indices) {
             const uint64_t page = static_cast<uint64_t>(pi) * kShadowPage;
@@ -5601,19 +5743,11 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             if (shadow_same(page, live + page, n)) {
                 continue;
             }
-            if (in_run && run_end == page) {
-                run_end = page + n;
-                continue;
-            }
-            if (in_run) {
-                emit(run_start, run_end);
-            }
-            run_start = page;
-            run_end = page + n;
-            in_run = true;
+            upload_diff::append_dirty_spans(page, shadow_page_ptr(page), live + page, static_cast<size_t>(n), size,
+                                            upload_diff::kDefaultGapMergeBytes, &dirty_spans);
         }
-        if (in_run) {
-            emit(run_start, run_end);
+        for (const upload_diff::DirtySpan& sp : dirty_spans) {
+            emit(sp.offset, sp.offset + sp.length);
         }
         device_->note_shadow_compared(compared);
         count_work(Work::ShadowComparedBytes, compared);
@@ -5624,7 +5758,6 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     }
     // Every page is compared here (no candidates, or verification): the bulk of the work when the
     // buffer has no write tracking (R40: split across helper threads, compare_pages).
-    std::vector<uint8_t> differs;
     compare_pages(num_pages, size,
                   [&](size_t i) {
                       const uint64_t page = static_cast<uint64_t>(i) * kShadowPage;
@@ -5653,16 +5786,14 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
             // mark reports it again.)
             os::guest_window::note_verify_miss(cpu_va_ + page);
         }
-        if (changed && !in_run) {
-            run_start = page;
-            in_run = true;
-        } else if (!changed && in_run) {
-            emit(run_start, page);
-            in_run = false;
+        if (changed) {
+            const uint64_t n = std::min(kShadowPage, size - page);
+            upload_diff::append_dirty_spans(page, shadow_page_ptr(page), live + page, static_cast<size_t>(n), size,
+                                            upload_diff::kDefaultGapMergeBytes, &dirty_spans);
         }
     }
-    if (in_run) {
-        emit(run_start, size);
+    for (const upload_diff::DirtySpan& sp : dirty_spans) {
+        emit(sp.offset, sp.offset + sp.length);
     }
     if (uploaded != 0) {
         device_->note_upload(uploaded);
@@ -6282,138 +6413,6 @@ HResult PipelineState::GetCachedBlob(OutPtr blob) {
 
 namespace {
 
-// The shader kind a DXIL container declares (DXIL part, program header: kind = version >> 16:
-// 0 pixel, 1 vertex, 2 geometry, 3 hull, 4 domain, 5 compute, 13 mesh, 14 amplification, ...),
-// or -1 when the bytes are not a DXBC container with a DXIL part.
-int dxil_shader_kind(const uint8_t* p, size_t n) {
-    auto u32 = [&](size_t at) {
-        uint32_t v = 0;
-        std::memcpy(&v, p + at, 4);
-        return v;
-    };
-    if (n < 32 || u32(0) != 0x43425844u) {  // "DXBC"
-        return -1;
-    }
-    const uint32_t parts = u32(28);
-    if (parts > 64 || 32 + uint64_t{parts} * 4 > n) {
-        return -1;
-    }
-    for (uint32_t i = 0; i < parts; ++i) {
-        const uint32_t off = u32(32 + i * 4);
-        if (uint64_t{off} + 12 > n) {
-            return -1;
-        }
-        const uint32_t fourcc = u32(off);
-        if (fourcc == 0x4C495844u) {  // "DXIL"
-            return static_cast<int>(u32(off + 8) >> 16);
-        }
-    }
-    return -1;
-}
-
-// The 16-byte digest of a DXBC container's HASH part (after its u32 flags); false without one.
-bool dxil_hash_digest(const uint8_t* p, size_t n, Device::DxilDigest* out) {
-    auto u32 = [&](size_t at) {
-        uint32_t v = 0;
-        std::memcpy(&v, p + at, 4);
-        return v;
-    };
-    if (n < 32 || u32(0) != 0x43425844u) {  // "DXBC"
-        return false;
-    }
-    const uint32_t parts = u32(28);
-    if (parts > 64 || 32 + uint64_t{parts} * 4 > n) {
-        return false;
-    }
-    for (uint32_t i = 0; i < parts; ++i) {
-        const uint32_t off = u32(32 + i * 4);
-        if (uint64_t{off} + 8 > n) {
-            return false;
-        }
-        if (u32(off) == 0x48534148u && u32(off + 4) >= 20 && uint64_t{off} + 8 + 20 <= n) {  // "HASH"
-            std::memcpy(out->data(), p + off + 12, 16);
-            return true;
-        }
-    }
-    return false;
-}
-
-// The console-native program of `want` the container carries in its DXIL part
-// (xbox_embedded_native.h), as a native stage record; written to the pipeline dump like a slot-57
-// stage (metadata: the unpacked FSSM blob). Stays empty without one.
-void embedded_native_stage(Device& dev, const std::vector<uint8_t>& bytes, xbox::EmbeddedStage want,
-                           Device::NativeStageRecord* out) {
-    *out = Device::NativeStageRecord{};
-    xbox::EmbeddedNative native;
-    std::string error;
-    if (!xbox::extract_embedded_native(bytes.data(), bytes.size(), &native, &error)) {
-        return;
-    }
-    const xbox::EmbeddedProgram* p = xbox::find_embedded(native, want);
-    if (p == nullptr) {
-        return;
-    }
-    out->code_identity = shader_identity(p->code.data(), p->code.size());
-    out->identity = native_stage_identity(p->code.data(), p->code.size(), native.fssm.data(), native.fssm.size());
-    out->code_bytes = static_cast<uint32_t>(p->code.size());
-    out->metadata_bytes = static_cast<uint32_t>(native.fssm.size());
-    if (PipelineDump* dump = dev.pipeline_dump()) {
-        const auto kind = want == xbox::EmbeddedStage::Ps   ? PipelineDump::NativeStageKind::Pixel
-                          : want == xbox::EmbeddedStage::Cs ? PipelineDump::NativeStageKind::Compute
-                          : want == xbox::EmbeddedStage::Ms ? PipelineDump::NativeStageKind::Mesh
-                                                            : PipelineDump::NativeStageKind::Vertex;
-        dump->native_stage(out->code_identity, out->identity, kind, /*layout_b=*/false, p->code.data(), p->code.size(),
-                           native.fssm.data(), native.fssm.size());
-    }
-}
-
-// Reads a shader's bytecode and returns its identity (0 = no shader). False on unreadable input.
-// `digest` (optional) receives the container's HASH digest; it stays all-zero without one.
-// `embedded` (optional) receives the container's own native stage of `want` (embedded_native_stage).
-bool read_shader(Device& dev, const GuestShaderBytecode& code, const char* stage, uint64_t* identity,
-                 Device::DxilDigest* digest = nullptr, Device::NativeStageRecord* embedded = nullptr,
-                 xbox::EmbeddedStage want = xbox::EmbeddedStage::Vs) {
-    *identity = 0;
-    if (digest != nullptr) {
-        digest->fill(0);
-    }
-    if (embedded != nullptr) {
-        *embedded = Device::NativeStageRecord{};
-    }
-    if (code.pShaderBytecode == 0 || code.BytecodeLength == 0) {
-        return true;
-    }
-    if (code.BytecodeLength > kMaxShaderBytes) {
-        dev.note_bad_argument(std::string("PSO: ") + stage + " bytecode too large");
-        return false;
-    }
-    std::vector<uint8_t> bytes(static_cast<size_t>(code.BytecodeLength));
-    if (!com::read_guest(code.pShaderBytecode, bytes.data(), bytes.size())) {
-        dev.note_bad_argument(std::string("PSO: unreadable ") + stage + " bytecode at " + hex(code.pShaderBytecode));
-        return false;
-    }
-    *identity = shader_identity(bytes.data(), bytes.size());
-    dev.note_shader_size(*identity, bytes.size(), dxil_shader_kind(bytes.data(), bytes.size()));
-    Device::DxilDigest d{};
-    const bool has_digest = dxil_hash_digest(bytes.data(), bytes.size(), &d);
-    if (digest != nullptr) {
-        *digest = has_digest ? d : Device::DxilDigest{};
-    }
-    if (PipelineDump* dump = dev.pipeline_dump()) {
-        dump->dxil(*identity, has_digest ? &d : nullptr, dxil_shader_kind(bytes.data(), bytes.size()), bytes.data(),
-                   bytes.size());
-    }
-    if (embedded != nullptr) {
-        const uint8_t stage_key = static_cast<uint8_t>(want);
-        if (dev.pipeline_dump() == nullptr && dev.find_cached_embedded_native(*identity, stage_key, embedded)) {
-            return true;
-        }
-        embedded_native_stage(dev, bytes, want, embedded);
-        dev.cache_embedded_native(*identity, stage_key, *embedded);
-    }
-    return true;
-}
-
 com::Ref<RootSignature> root_signature_ref(uint64_t va) {
     if (va == 0) {
         return {};
@@ -6530,10 +6529,10 @@ HResult Device::create_graphics_pso(const GuestGraphicsPipelineStateDesc& g, con
     }
     pso::D3D12GraphicsPsoDesc& d = src.desc;
     NativeStageRecord embedded_vs, embedded_ps;
-    if (!read_shader(*this, g.VS, "VS", &d.vs, &src.vs_digest, &embedded_vs, xbox::EmbeddedStage::Vs) ||
-        !read_shader(*this, g.PS, "PS", &d.ps, &src.ps_digest, &embedded_ps, xbox::EmbeddedStage::Ps) ||
-        !read_shader(*this, g.DS, "DS", &d.ds) || !read_shader(*this, g.HS, "HS", &d.hs) ||
-        !read_shader(*this, g.GS, "GS", &d.gs)) {
+    if (!read_guest_shader(*this, g.VS, "VS", &d.vs, &src.vs_digest, &embedded_vs, xbox::EmbeddedStage::Vs) ||
+        !read_guest_shader(*this, g.PS, "PS", &d.ps, &src.ps_digest, &embedded_ps, xbox::EmbeddedStage::Ps) ||
+        !read_guest_shader(*this, g.DS, "DS", &d.ds) || !read_guest_shader(*this, g.HS, "HS", &d.hs) ||
+        !read_guest_shader(*this, g.GS, "GS", &d.gs)) {
         return kEInvalidArg;
     }
     if (d.vs == 0) {
@@ -6986,10 +6985,14 @@ bool Device::mesh_pipelines_possible() const {
 }
 
 HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const GuestShaderBytecode& ms,
-                                bool amplification, const Guid& riid, OutPtr out) {
+                                bool amplification, const Guid& riid, OutPtr out, const GuestShaderBytecode& as) {
+    com::Ref<RootSignature> rs = root_signature_ref(g.pRootSignature);
+    // Record MS+PS and AS+MS+PS pipelines into pg6_dump/manifest.json (with full rtv_formats /
+    // dsv_format and embedded native stages) before amplification or shader-pack early returns.
+    MeshPsoDumpCapture cap = capture_mesh_pso_for_dump(*this, g, ms, as, amplification, rs.get());
     const auto placeholder = [&](const char* reason) {
         count(xbox::Counter::PlaceholderPipelineStates);
-        return create_placeholder_pso(reason, riid, out, amplification);
+        return create_placeholder_pso(reason, riid, out, amplification, cap.dump_index);
     };
     if (amplification) {
         count_work(Work::AmplificationPipelineStates);
@@ -6997,59 +7000,44 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
     }
     const ShaderPackIndex* pack = options_.shader_pack.get();
     const StageReflectionIndex* refl = stage_reflection();
-    com::Ref<RootSignature> rs = root_signature_ref(g.pRootSignature);
     if (pack == nullptr || refl == nullptr || !rs || g.NumRenderTargets > 8) {
         return placeholder("mesh shaders (no shader pack, reflection or root signature)");
     }
     // Fast gate: when the shader pack + reflection sidecar contain zero mesh-compute stages,
     // return a placeholder immediately before reading, hashing, or inflating MS/PS bytecodes
     // (avoids multi-second CPU stalls on 512+ mesh PSO waves during boot).
-    if (dump_ == nullptr && ms.pShaderBytecode != 0 && ms.BytecodeLength != 0 &&
+    if (!cap.captured && ms.pShaderBytecode != 0 && ms.BytecodeLength != 0 &&
         ms.BytecodeLength <= kMaxShaderBytes && !mesh_pipelines_possible()) {
         return placeholder("mesh shaders (no mesh compute translation in the pack)");
     }
-    uint64_t ms_id = 0;
-    uint64_t ps_id = 0;
-    DxilDigest ms_digest{};
-    DxilDigest ps_digest{};
-    // A stage no slot-57 stage joins runs the native code its own container carries, as for the
-    // other stage kinds; the mesh stage's is also written to the pipeline dump (stage "mesh").
-    NativeStageRecord embedded_ms{};
-    NativeStageRecord embedded_ps{};
-    if (!read_shader(*this, ms, "MS", &ms_id, &ms_digest, &embedded_ms, xbox::EmbeddedStage::Ms) || ms_id == 0) {
+    if (!cap.captured) {
+        cap.ms_read_ok = read_guest_shader(*this, ms, "MS", &cap.ms_id, &cap.ms_digest, &cap.embedded_ms,
+                                           xbox::EmbeddedStage::Ms);
+    }
+    if (!cap.ms_read_ok || cap.ms_id == 0) {
         return placeholder("mesh shaders (unreadable stage)");
     }
-    // Pack keys, as for the other stages: the joined console-native stage's code identity first,
-    // then the DXIL identity.
-    static const DxilDigest kZero{};
-    const auto find_key = [&](const DxilDigest& digest, uint64_t dxil, uint64_t salt, PackStage stage,
-                              const NativeStageRecord& embedded) -> uint64_t {
-        NativeStageRecord native{};
-        if (native_index_size() != 0 && digest != kZero) {
-            find_native_stage(digest, &native);
-        }
-        // The joined slot-57 stage first, then the container's own native stage, then the DXIL identity.
-        for (uint64_t k : {native.identity != 0 ? native.code_identity : uint64_t{0},
-                           embedded.identity != 0 ? embedded.code_identity : uint64_t{0}, dxil}) {
-            auto it = k != 0 ? pack->find(k ^ salt) : pack->end();
-            if (it != pack->end() && it->second == stage) {
-                return k ^ salt;
-            }
-        }
-        return 0;
-    };
+    const uint64_t ms_id = cap.ms_id;
     // Resolve MS first so an MS pack/reflection miss skips reading/inflating the PS container.
-    const uint64_t ms_key = find_key(ms_digest, ms_id, bridge::kMeshComputeKeySalt, PackStage::Compute, embedded_ms);
+    const uint64_t ms_key = find_mesh_stage_pack_key(*this, *pack, cap.ms_digest, ms_id, bridge::kMeshComputeKeySalt,
+                                                     PackStage::Compute, cap.embedded_ms);
     const auto ms_refl = ms_key != 0 ? refl->find(ms_key) : refl->end();
-    if (dump_ == nullptr && (ms_key == 0 || ms_refl == refl->end() || !ms_refl->second.has_mesh_output)) {
+    if (!cap.captured && (ms_key == 0 || ms_refl == refl->end() || !ms_refl->second.has_mesh_output)) {
         return placeholder(ms_key == 0                        ? "mesh shaders (no mesh compute translation in the pack)"
                            : ms_refl == refl->end()           ? "mesh shaders (no reflection for the mesh compute stage)"
                                                               : "mesh shaders (reflection without mesh_output)");
     }
-    if (!read_shader(*this, g.PS, "PS", &ps_id, &ps_digest, &embedded_ps, xbox::EmbeddedStage::Ps)) {
+    if (!cap.captured) {
+        cap.ps_read_ok = read_guest_shader(*this, g.PS, "PS", &cap.ps_id, &cap.ps_digest, &cap.embedded_ps,
+                                           xbox::EmbeddedStage::Ps);
+    }
+    if (!cap.ps_read_ok) {
         return placeholder("mesh shaders (unreadable stage)");
     }
-    const uint64_t ps_key = ps_id != 0 ? find_key(ps_digest, ps_id, 0, PackStage::Fragment, embedded_ps) : 0;
+    const uint64_t ps_id = cap.ps_id;
+    const uint64_t ps_key = ps_id != 0 ? find_mesh_stage_pack_key(*this, *pack, cap.ps_digest, ps_id, 0,
+                                                                  PackStage::Fragment, cap.embedded_ps)
+                                       : 0;
     if (ms_key == 0 || ms_refl == refl->end() || !ms_refl->second.has_mesh_output || (ps_id != 0 && ps_key == 0)) {
         // The reason names the missing piece (the text is the deduplication key of the notice).
         return placeholder(ms_key == 0                         ? "mesh shaders (no mesh compute translation in the pack)"
@@ -7114,7 +7102,9 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         return placeholder("mesh shaders (pipeline layout)");
     }
     const uint64_t stage_identity = bridge::mesh_compute_pack_key(ms_id);
-    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(output);
+    bridge::MeshInterstageRemap mesh_remap{};
+    const auto* remap_ptr = (ps_id != 0 && bridge::build_mesh_interstage_remap(cap.embedded_ms.stage_params.data(), cap.embedded_ms.stage_param_count, cap.embedded_ps.stage_params.data(), cap.embedded_ps.stage_param_count, output.vertex_words >= 4 ? (output.vertex_words - 4u) / 4u : 0u, &mesh_remap)) ? &mesh_remap : nullptr;
+    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(output, remap_ptr);
     {
         std::lock_guard<std::mutex> lock(pack_mutex_);
         const auto module_for = [&](uint64_t key, GpuShaderStage stage, const std::string& code) {
@@ -7122,7 +7112,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         };
         register_shader_module(stage_identity, module_for(ms_key, GpuShaderStage::Compute, pack_key_code(ms_key)));
         pipeline_draw_table().note_alias(ms_id, ms_key);
-        register_shader_module(draw_vs, module_for(draw_vs, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(output)));
+        register_shader_module(draw_vs, module_for(draw_vs, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(output, remap_ptr)));
         if (ps_id != 0) {
             register_shader_module(ps_id, module_for(ps_key, GpuShaderStage::Fragment,
                                                      pack_key_code(ps_key, pack_binding_shift(ps_key))));
@@ -7136,21 +7126,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         }
     }
     pso::D3D12GraphicsPsoDesc d{};
-    d.vs = draw_vs;
-    d.ps = ps_id;
-    d.root_signature_id = static_cast<uint32_t>(rs->signature().hash());
-    convert_blend_desc(g.BlendState, &d.BlendState);
-    d.SampleMask = g.SampleMask;
-    convert_rasterizer_desc(g.RasterizerState, &d.RasterizerState);
-    convert_depth_stencil_desc(g.DepthStencilState, &d.DepthStencilState);
-    d.PrimitiveTopologyType = pso::D3D12PrimitiveTopologyType::Triangle;
-    d.NumRenderTargets = g.NumRenderTargets;
-    for (int i = 0; i < 8; ++i) {
-        d.RTVFormats[i] = static_cast<pso::DxgiFormat>(g.RTVFormats[i]);
-    }
-    d.DSVFormat = static_cast<pso::DxgiFormat>(g.DSVFormat);
-    d.SampleDesc.Count = g.SampleCount;
-    d.SampleDesc.Quality = g.SampleQuality;
+    fill_mesh_graphics_desc(g, draw_vs, ps_id, static_cast<uint32_t>(rs->signature().hash()), &d);
     auto state = com::create_object<PipelineState>(com::implements(kID3D12PipelineState), device_ref(this), rs);
     if (!state) {
         return kEOutOfMemory;
@@ -7158,13 +7134,15 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
     state->initialize_guest_payload();
     state->mesh_ = bridge_->create_mesh_pipeline_state(d, stage_identity, output, &rs->signature());
     state->identities_ = {ms_id, ps_id};
+    state->dump_index_ = cap.dump_index;
     state->resolved_ = (state->mesh_->diagnostics() &
                         (bridge::BridgeDiag::UnknownShaderModule | bridge::BridgeDiag::MissingPipelineLayout)) == 0;
     count(xbox::Counter::MeshPipelineStates);
     return hand_out(std::move(state), riid, out);
 }
 
-HResult Device::create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out, bool amplification) {
+HResult Device::create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out, bool amplification,
+                                       uint32_t dump_index) {
     auto state = com::create_object<PipelineState>(com::implements(kID3D12PipelineState), device_ref(this),
                                                    com::Ref<RootSignature>{});
     if (!state) {
@@ -7173,6 +7151,7 @@ HResult Device::create_placeholder_pso(const std::string& reason, const Guid& ri
     state->initialize_guest_payload();
     state->unsupported_ = reason;
     state->amplification_ = amplification;
+    state->dump_index_ = dump_index;
     note_bad_argument("pipeline state not supported (" + reason + "): draws with it are skipped");
     return hand_out(std::move(state), riid, out);
 }
@@ -7226,17 +7205,17 @@ bool Device::read_native_stage(const xbox::NativeStage& s, bool index, NativeSta
 
 bool Device::find_native_stage(const DxilDigest& digest, NativeStageRecord* out) const {
     std::lock_guard<std::mutex> lock(shader_mutex_);
-    auto it = native_by_digest_.find(digest);
-    if (it == native_by_digest_.end()) {
-        return false;
-    }
-    *out = it->second;
-    return true;
+    return native_by_digest_.find_and_touch(digest, out);
 }
 
 size_t Device::native_index_size() const {
     std::lock_guard<std::mutex> lock(shader_mutex_);
     return indexed_native_.size();
+}
+
+size_t Device::native_by_digest_size() const {
+    std::lock_guard<std::mutex> lock(shader_mutex_);
+    return native_by_digest_.size();
 }
 
 bool Device::find_cached_embedded_native(uint64_t identity, uint8_t want, NativeStageRecord* out) const {
@@ -7315,7 +7294,7 @@ HResult Device::create_compute_pso(const GuestComputePipelineStateDesc& g, const
     pso::D3D12ComputePsoDesc d{};
     DxilDigest cs_digest{};
     NativeStageRecord embedded_cs;
-    if (!read_shader(*this, g.CS, "CS", &d.cs, &cs_digest, &embedded_cs, xbox::EmbeddedStage::Cs)) {
+    if (!read_guest_shader(*this, g.CS, "CS", &d.cs, &cs_digest, &embedded_cs, xbox::EmbeddedStage::Cs)) {
         return kEInvalidArg;
     }
     if (d.cs == 0) {
@@ -7403,8 +7382,9 @@ HResult Device::create_compute_pso(const GuestComputePipelineStateDesc& g, const
         note_unresolved_shader(d.cs, ShaderStage::Compute);
     }
     if (dump_) {
-        state->dump_index_ = dump_->compute_pipeline(d.cs, cs_digest, native_cs.code_identity, native_cs.identity,
-                                                     rs.get(), rs ? &rs->signature().desc() : nullptr);
+        state->dump_index_ = dump_->compute_pipeline(
+            d.cs, cs_digest, native_cs.code_identity, native_cs.identity,
+            embedded_cs.identity != 0 ? embedded_cs.code_identity : 0, rs.get(), rs ? &rs->signature().desc() : nullptr);
     }
     return hand_out(std::move(state), riid, out);
 }

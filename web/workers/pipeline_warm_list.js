@@ -42,10 +42,21 @@
     quietMs: 250,
     saveIntervalMs: 60000,
     logIntervalMs: 15000,
+    encodeSliceMs: 4,
+    encodeSliceBytes: 512 * 1024,
     storeKey: 'default',
   });
   const HARD_MAX_IN_FLIGHT = 4;
+  const MAX_DESCRIPTOR_CACHE_ENTRIES = 4096;
   const OPFS_DIR = 'playgta6-pipeline-warm';
+
+  const HAS_OWN = Object.prototype.hasOwnProperty;
+  const HASH_F64 = new Float64Array(1);
+  const HASH_U32 = new Uint32Array(HASH_F64.buffer);
+  const HASH_OUT = new Int32Array(2);
+  const REF_OUT = { tag: 0, key: '' };
+  const SCRATCH_BGLS = [];
+  const SCRATCH_DEPS = [];
 
   const PIPELINE_METHODS = Object.freeze([
     ['createRenderPipeline', 'render', false],
@@ -64,28 +75,190 @@
     return (n >>> 0).toString(16).padStart(8, '0');
   }
 
-  // 64-bit content hash as 16 hex digits (two independent 32-bit lanes).
-  function hashString(str) {
-    let h1 = 0x811c9dc5 ^ str.length;
-    let h2 = 0x9747b28c ^ str.length;
+  function fin1(h) {
+    h ^= h >>> 16;
+    return (h = Math.imul(h, 0x85ebca6b)) ^ (h >>> 13);
+  }
+  function fin2(h) {
+    h ^= h >>> 16;
+    return (h = Math.imul(h, 0xc2b2ae35)) ^ (h >>> 13);
+  }
+  function setHashOut(h1, h2) {
+    HASH_OUT[0] = fin1(h1);
+    HASH_OUT[1] = fin2(h2);
+    return true;
+  }
+  function hashStrLanes(seed1, seed2, str) {
+    let h1 = seed1 ^ str.length;
+    let h2 = seed2 ^ str.length;
     for (let i = 0; i < str.length; i += 1) {
       const c = str.charCodeAt(i);
       h1 = Math.imul(h1 ^ c, 0x01000193);
       h2 = Math.imul(h2 ^ c, 0x5bd1e995);
       h2 ^= h2 >>> 15;
     }
-    h1 ^= h1 >>> 16;
-    h1 = Math.imul(h1, 0x85ebca6b);
-    h1 ^= h1 >>> 13;
-    h2 ^= h2 >>> 16;
-    h2 = Math.imul(h2, 0xc2b2ae35);
-    h2 ^= h2 >>> 13;
-    return hex32(h1) + hex32(h2);
+    HASH_OUT[0] = h1;
+    HASH_OUT[1] = h2;
+  }
+
+  // 64-bit content hash as 16 hex digits (two independent 32-bit lanes).
+  function hashString(str) {
+    hashStrLanes(0x811c9dc5, 0x9747b28c, str);
+    return hex32(fin1(HASH_OUT[0])) + hex32(fin2(HASH_OUT[1]));
+  }
+
+  // Same 64-bit hash as hashString(String.fromCharCode(prefixCharCode) + str) without concatenating str.
+  function hashPrefixedString(prefixCharCode, str) {
+    const len = str.length + 1;
+    let h1 = Math.imul((0x811c9dc5 ^ len) ^ prefixCharCode, 0x01000193);
+    let h2 = Math.imul((0x9747b28c ^ len) ^ prefixCharCode, 0x5bd1e995);
+    h2 ^= h2 >>> 15;
+    for (let i = 0; i < str.length; i += 1) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul(h2 ^ c, 0x5bd1e995);
+      h2 ^= h2 >>> 15;
+    }
+    return hex32(fin1(h1)) + hex32(fin2(h2));
   }
 
   function isPlainObject(v) {
     const proto = Object.getPrototypeOf(v);
     return proto === Object.prototype || proto === null;
+  }
+
+  function unrecordableError(value, path) {
+    const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '?';
+    return new Error(path ? `unrecordable ${ctor.slice(0, 40)} at ${path}` : `unrecordable ${ctor.slice(0, 40)}`);
+  }
+
+  // Allocation-free incremental FNV-1a / Murmur structural hash for WebGPU descriptors.
+  // Order-independent for plain object keys (matches canonicalJson equivalence), ignores `label`
+  // and `undefined` object properties, treats `undefined` array elements and non-finite numbers
+  // as `null`, and rejects unknown non-plain objects or excessive depth.
+  function _hashValue(value, refOf, depth) {
+    if (depth > 24) throw new Error('descriptor too deep');
+    if (value === null) {
+      HASH_OUT[0] = 0x4e1c9dc5;
+      HASH_OUT[1] = 0x4e47b28c;
+      return true;
+    }
+    const t = typeof value;
+    if (t === 'number') {
+      if (!Number.isFinite(value)) {
+        HASH_OUT[0] = 0x4e1c9dc5;
+        HASH_OUT[1] = 0x4e47b28c;
+        return true;
+      }
+      HASH_F64[0] = value === 0 ? 0 : value;
+      const lo = HASH_U32[0];
+      const hi = HASH_U32[1];
+      let h1 = Math.imul(Math.imul((0x811c9dc5 ^ 0x44) ^ lo, 0x01000193) ^ hi, 0x01000193);
+      let h2 = Math.imul((0x9747b28c ^ 0x44) ^ hi, 0x5bd1e995);
+      h2 = Math.imul((h2 ^ (h2 >>> 15)) ^ lo, 0x5bd1e995);
+      return setHashOut(h1, h2);
+    }
+    if (t === 'string') {
+      hashStrLanes(0x811c9dc5 ^ 0x53, 0x9747b28c ^ 0x53, value);
+      return setHashOut(HASH_OUT[0], HASH_OUT[1]);
+    }
+    if (t === 'boolean') {
+      HASH_OUT[0] = value ? 0x421c9dc5 : 0x421c9dc4;
+      HASH_OUT[1] = value ? 0x4247b28c : 0x4247b28d;
+      return true;
+    }
+    if (t !== 'object') return false;
+
+    if (refOf && refOf(value, REF_OUT)) {
+      const s1 = Math.imul((0x811c9dc5 ^ 0x52) ^ REF_OUT.tag, 0x01000193);
+      let s2 = Math.imul((0x9747b28c ^ 0x52) ^ REF_OUT.tag, 0x5bd1e995);
+      s2 ^= s2 >>> 15;
+      hashStrLanes(s1, s2, REF_OUT.key);
+      return setHashOut(HASH_OUT[0], HASH_OUT[1]);
+    }
+
+    if (Array.isArray(value)) {
+      const len = value.length;
+      let h1 = (0x811c9dc5 ^ 0x41) ^ len;
+      let h2 = (0x9747b28c ^ 0x41) ^ len;
+      for (let i = 0; i < len; i += 1) {
+        const ok = _hashValue(value[i], refOf, depth + 1);
+        const eh1 = ok ? HASH_OUT[0] : 0x4e1c9dc5;
+        const eh2 = ok ? HASH_OUT[1] : 0x4e47b28c;
+        h1 = Math.imul(h1 ^ eh1 ^ i, 0x01000193);
+        h2 = Math.imul(h2 ^ eh2 ^ Math.imul(i + 1, 0x9e3779b1), 0x5bd1e995);
+        h2 ^= h2 >>> 15;
+      }
+      return setHashOut(h1, h2);
+    }
+
+    if (!isPlainObject(value)) throw unrecordableError(value);
+
+    // Commutative (sum + xor) fold over own keys so property insertion order never changes the hash.
+    let sum1 = 0, sum2 = 0, xor1 = 0, xor2 = 0, count = 0;
+    for (const k in value) {
+      if (!HAS_OWN.call(value, k) || k === 'label') continue;
+      if (!_hashValue(value[k], refOf, depth + 1)) continue;
+      const vh1 = HASH_OUT[0];
+      const vh2 = HASH_OUT[1];
+      hashStrLanes(0x811c9dc5 ^ 0x4b, 0x9747b28c ^ 0x4b, k);
+      let eh1 = Math.imul(HASH_OUT[0] ^ 0x9e3779b1, 0x85ebca6b) ^ Math.imul((vh1 + 0x7f4a7c15) | 0, 0xc2b2ae35);
+      eh1 = Math.imul((eh1 ^ (eh1 >>> 16)) ^ vh2, 0x27d4eb2d);
+      eh1 ^= eh1 >>> 15;
+      let eh2 = Math.imul(HASH_OUT[1] ^ 0x85ebca6b, 0xc2b2ae35) ^ Math.imul((vh2 + 0x9e3779b1) | 0, 0x01000193);
+      eh2 = Math.imul((eh2 ^ (eh2 >>> 16)) ^ vh1, 0x165667b1);
+      eh2 ^= eh2 >>> 15;
+      sum1 = (sum1 + eh1) | 0;
+      sum2 = (sum2 + eh2) | 0;
+      xor1 ^= eh1;
+      xor2 ^= eh2;
+      count += 1;
+    }
+
+    let h1 = Math.imul(Math.imul(Math.imul((0x811c9dc5 ^ 0x4f) ^ count, 0x01000193) ^ sum1, 0x01000193) ^ xor1, 0x01000193);
+    let h2 = Math.imul((0x9747b28c ^ 0x4f) ^ count, 0x5bd1e995);
+    h2 = Math.imul((h2 ^ (h2 >>> 15)) ^ sum2, 0x5bd1e995);
+    h2 = Math.imul((h2 ^ (h2 >>> 15)) ^ xor2, 0x5bd1e995);
+    return setHashOut(h1, h2);
+  }
+
+  function hashDescriptor(prefix, value, refOf) {
+    const ok = _hashValue(value, refOf, 0);
+    hashStrLanes(ok ? HASH_OUT[0] : 0, ok ? HASH_OUT[1] : 0, prefix);
+    return hex32(fin1(HASH_OUT[0])) + hex32(fin2(HASH_OUT[1]));
+  }
+
+  // Lightweight pure-data descriptor copy used when recording a brand-new unique pipeline/layout:
+  // avoids Object.keys().sort() and JSON.stringify on the hot frame, replaces GPU objects with
+  // {"$m"|"$b"|"$l": key} tokens so no GPU objects are retained, and isolates from caller mutation.
+  function snapshotDescriptor(value, refOf, depth = 0) {
+    if (depth > 24) throw new Error('descriptor too deep');
+    if (value === null) return null;
+    const t = typeof value;
+    if (t === 'number') return Number.isFinite(value) ? value : null;
+    if (t === 'string' || t === 'boolean') return value;
+    if (t !== 'object') return undefined;
+    if (refOf) {
+      const ref = refOf(value);
+      if (ref !== undefined) return ref;
+    }
+    if (Array.isArray(value)) {
+      const len = value.length;
+      const out = new Array(len);
+      for (let i = 0; i < len; i += 1) {
+        const s = snapshotDescriptor(value[i], refOf, depth + 1);
+        out[i] = s === undefined ? null : s;
+      }
+      return out;
+    }
+    if (!isPlainObject(value)) throw unrecordableError(value);
+    const out = {};
+    for (const k in value) {
+      if (!HAS_OWN.call(value, k) || k === 'label') continue;
+      const s = snapshotDescriptor(value[k], refOf, depth + 1);
+      if (s !== undefined) out[k] = s;
+    }
+    return out;
   }
 
   // Canonical JSON of a WebGPU descriptor: sorted keys, no labels, GPU objects replaced by `refOf(obj)`
@@ -115,10 +288,7 @@
       }
       return out + ']';
     }
-    if (!isPlainObject(value)) {
-      const ctor = value.constructor && typeof value.constructor.name === 'string' ? value.constructor.name : '?';
-      throw new Error(`unrecordable ${ctor.slice(0, 40)} at ${path || '<root>'}`);
-    }
+    if (!isPlainObject(value)) throw unrecordableError(value, path || '<root>');
     const keys = Object.keys(value).sort();
     let out = '{';
     let first = true;
@@ -154,6 +324,19 @@
   const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
   const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
 
+  function writeHeader(bytes, view, count) {
+    bytes.set(WARM_MAGIC, 0);
+    view.setUint32(4, WARM_VERSION, true);
+    view.setUint32(8, count, true);
+  }
+
+  function writeEntryHeader(view, off, entry, detailLen) {
+    view.setUint8(off, entry.kind);
+    view.setUint8(off + 1, Math.min(255, entry.age | 0));
+    view.setUint32(off + 4, detailLen, true);
+    view.setBigUint64(off + 8, hexToU64(entry.key), true);
+  }
+
   /**
    * Encode warm-list entries ({kind, key (16 hex), detail (string), age}) as a PG6W browser list.
    */
@@ -166,19 +349,85 @@
     }
     const bytes = new Uint8Array(total);
     const view = new DataView(bytes.buffer);
-    bytes.set(WARM_MAGIC, 0);
-    view.setUint32(4, WARM_VERSION, true);
-    view.setUint32(8, entries.length, true);
+    writeHeader(bytes, view, entries.length);
     let off = HEADER_BYTES;
     for (let i = 0; i < entries.length; i += 1) {
-      const e = entries[i];
-      view.setUint8(off, e.kind);
-      view.setUint8(off + 1, Math.min(255, e.age | 0));
-      view.setUint32(off + 4, details[i].byteLength, true);
-      view.setBigUint64(off + 8, hexToU64(e.key), true);
+      writeEntryHeader(view, off, entries[i], details[i].byteLength);
       off += ENTRY_BYTES;
       bytes.set(details[i], off);
       off += details[i].byteLength;
+    }
+    return bytes;
+  }
+
+  /**
+   * Time-sliced / byte-chunked async PG6W encoder: yields between slices so multi-megabyte shader
+   * lists never stall the GPU worker thread for 50-300 ms during periodic OPFS persistence.
+   * Returns null if cancelled mid-encode; otherwise returns exact PG6W bytes (gzipped if enabled).
+   */
+  async function encodeWarmListAsync(entries, opts = {}) {
+    const sliceMs =
+      typeof opts.sliceMs === 'number' && Number.isFinite(opts.sliceMs) && opts.sliceMs >= 0
+        ? opts.sliceMs
+        : DEFAULTS.encodeSliceMs;
+    const sliceBytes =
+      typeof opts.sliceBytes === 'number' && Number.isFinite(opts.sliceBytes) && opts.sliceBytes > 0
+        ? Math.floor(opts.sliceBytes)
+        : DEFAULTS.encodeSliceBytes;
+    const now = typeof opts.now === 'function' ? opts.now : defaultNow;
+    const yieldFn = typeof opts.yieldFn === 'function' ? opts.yieldFn : null;
+    const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : null;
+    const canStreamGzip =
+      opts.compress === true &&
+      typeof CompressionStream !== 'undefined' &&
+      typeof Response !== 'undefined' &&
+      typeof Blob !== 'undefined';
+
+    const hdr = new Uint8Array(HEADER_BYTES);
+    writeHeader(hdr, new DataView(hdr.buffer), entries.length);
+    const chunks = [hdr];
+    let total = HEADER_BYTES;
+    let sliceStart = now();
+    let bytesInSlice = 0;
+    for (let i = 0; i < entries.length; i += 1) {
+      if (isCancelled && isCancelled()) return null;
+      const e = entries[i];
+      const detailBytes = textEncoder.encode(e.detail);
+      const entryHdr = new Uint8Array(ENTRY_BYTES);
+      writeEntryHeader(new DataView(entryHdr.buffer), 0, e, detailBytes.byteLength);
+      chunks.push(entryHdr, detailBytes);
+      const added = ENTRY_BYTES + detailBytes.byteLength;
+      total += added;
+      bytesInSlice += added;
+      if (yieldFn && i + 1 < entries.length && (bytesInSlice >= sliceBytes || (sliceMs > 0 && now() - sliceStart >= sliceMs))) {
+        await yieldFn();
+        if (isCancelled && isCancelled()) return null;
+        sliceStart = now();
+        bytesInSlice = 0;
+      }
+    }
+    if (canStreamGzip) {
+      // Stream chunks directly into Blob -> CompressionStream without allocating a 96 MiB contiguous buffer.
+      const stream = new Blob(chunks).stream().pipeThrough(new CompressionStream('gzip'));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    const bytes = new Uint8Array(total);
+    let off = 0;
+    sliceStart = now();
+    bytesInSlice = 0;
+    for (let i = 0; i < chunks.length; i += 1) {
+      if (isCancelled && isCancelled()) return null;
+      const chunk = chunks[i];
+      chunks[i] = null;
+      bytes.set(chunk, off);
+      off += chunk.byteLength;
+      bytesInSlice += chunk.byteLength;
+      if (yieldFn && i + 1 < chunks.length && (bytesInSlice >= sliceBytes || (sliceMs > 0 && now() - sliceStart >= sliceMs))) {
+        await yieldFn();
+        if (isCancelled && isCancelled()) return null;
+        sliceStart = now();
+        bytesInSlice = 0;
+      }
     }
     return bytes;
   }
@@ -216,12 +465,6 @@
       entries.push({ kind, key, detail, age });
     }
     return { ok: true, entries, error: null };
-  }
-
-  async function gzipBytes(bytes, enabled) {
-    if (!enabled || typeof CompressionStream === 'undefined' || typeof Response === 'undefined') return bytes;
-    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
   }
 
   async function maybeGunzip(bytes) {
@@ -282,6 +525,8 @@
       this._quietMs = num(o.quietMs, DEFAULTS.quietMs);
       this._saveIntervalMs = num(o.saveIntervalMs, DEFAULTS.saveIntervalMs);
       this._logIntervalMs = num(o.logIntervalMs, DEFAULTS.logIntervalMs);
+      this._encodeSliceMs = num(o.encodeSliceMs, DEFAULTS.encodeSliceMs);
+      this._encodeSliceBytes = Math.max(1024, Math.floor(num(o.encodeSliceBytes, DEFAULTS.encodeSliceBytes)));
       this._storeKey = sanitizeStoreKey(o.storeKey);
       this._store = o.store !== undefined ? o.store : createOpfsStore();
       this._url = typeof o.url === 'string' && o.url ? o.url : null;
@@ -299,14 +544,27 @@
         return t;
       } : null);
       this._clearTimeout = o.clearTimeout || (typeof clearTimeout === 'function' ? (t) => clearTimeout(t) : null);
+      this._yieldSlice = typeof o.yieldFn === 'function'
+        ? o.yieldFn
+        : !o.setTimeout && typeof setTimeout === 'function'
+          ? () => new Promise((r) => {
+              const t = setTimeout(r, 0);
+              if (t && typeof t.unref === 'function') t.unref();
+            })
+          : typeof setImmediate === 'function'
+            ? () => new Promise((r) => setImmediate(r))
+            : () => Promise.resolve();
       this._compress = o.compress !== false;
 
-      // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON.
+      // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON (or lazy info).
       this._modules = new Map();
       this._moduleBytes = 0;
       this._bgls = new Map();
       this._layouts = new Map();
-      // Pipelines: key -> {kind, json, age, loaded, titleSeen, state}. state: queued | inflight | built | failed.
+      // Bounded descriptor dedupe caches so repeated BGL / PipelineLayout creates do zero allocations.
+      this._bglByKey = new Map();
+      this._layoutByKey = new Map();
+      // Pipelines: key -> {kind, json, snapshot, age, loaded, titleSeen, state}.
       this._pipelines = new Map();
       this._titleOrder = [];
       this._queue = [];
@@ -316,10 +574,49 @@
       this._device = null;
       this._orig = null;
       this._moduleInfo = new WeakMap(); // GPUShaderModule -> {code, hash}
-      this._bglInfo = new WeakMap(); // GPUBindGroupLayout -> {key, json}
-      this._layoutInfo = new WeakMap(); // GPUPipelineLayout -> {key, json}
+      this._bglInfo = new WeakMap(); // GPUBindGroupLayout -> {key, json, snapshot}
+      this._layoutInfo = new WeakMap(); // GPUPipelineLayout -> {key, json, snapshot, bgls}
       this._built = new Map(); // key -> prewarmed pipeline (kept alive until the title creates it)
       this._session = null; // objects prewarm created on this device, by content key
+
+      // Bound hot-path ref callbacks (allocated once per instance, zero per-call closures).
+      this._bglRefHash = (v, out) => {
+        const info = this._bglInfo.get(v);
+        if (!info) return false;
+        SCRATCH_BGLS.push(info);
+        out.tag = 0x62; // 'b'
+        out.key = info.key;
+        return true;
+      };
+      this._bglRefSnapshot = (v) => {
+        const info = this._bglInfo.get(v);
+        return info ? { $b: info.key } : undefined;
+      };
+      this._pipelineRefHash = (v, out) => {
+        const m = this._moduleInfo.get(v);
+        if (m) {
+          const h = this._moduleHash(m);
+          SCRATCH_DEPS.push(m, h);
+          out.tag = 0x6d; // 'm'
+          out.key = h;
+          return true;
+        }
+        const l = this._layoutInfo.get(v);
+        if (l) {
+          SCRATCH_DEPS.push(l, null);
+          out.tag = 0x6c; // 'l'
+          out.key = l.key;
+          return true;
+        }
+        return false;
+      };
+      this._pipelineRefSnapshot = (v) => {
+        const m = this._moduleInfo.get(v);
+        if (m) return { $m: this._moduleHash(m) };
+        const l = this._layoutInfo.get(v);
+        if (l) return { $l: l.key };
+        return undefined;
+      };
 
       this._titlePending = 0;
       this._lastTitleCreateMs = -Infinity;
@@ -327,8 +624,12 @@
       this._loadPromise = null;
       this._loaded = false;
       this._timer = null;
+      this._timerAtMs = Infinity;
       this._busySinceMs = null;
       this._dirty = false;
+      this._firstDirtyMs = -Infinity;
+      this._revision = 0;
+      this._savedRevision = -1;
       this._lastSaveMs = -Infinity;
       this._saving = null;
       this._lastLogMs = -Infinity;
@@ -393,12 +694,20 @@
         } else {
           // A recovered device starts without the prewarmed pipelines; only the remaining queue is built.
           this._requeueBuilt();
+          this._wakeIfNeeded();
         }
-        this._schedule(this._pollMs);
         return true;
       } catch (_) {
         return false;
       }
+    }
+
+    _cacheSetBounded(map, key, val) {
+      if (map.size >= MAX_DESCRIPTOR_CACHE_ENTRIES && !map.has(key)) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+      }
+      map.set(key, val);
     }
 
     _installWrappers(device, orig) {
@@ -418,8 +727,19 @@
         device.createBindGroupLayout = function createBindGroupLayout(desc) {
           const bgl = orig.createBindGroupLayout.call(this === undefined ? device : this, desc);
           try {
-            const json = canonicalJson(desc, null);
-            self._bglInfo.set(bgl, { key: hashString('b' + json), json });
+            const key = hashDescriptor('b', desc, null);
+            let info = self._bglByKey.get(key);
+            if (!info) {
+              const existing = self._bgls.get(key);
+              const existingJson = typeof existing === 'string' ? existing : null;
+              info = {
+                key,
+                json: existingJson,
+                snapshot: existingJson === null ? snapshotDescriptor(desc, null) : null,
+              };
+              self._cacheSetBounded(self._bglByKey, key, info);
+            }
+            self._bglInfo.set(bgl, info);
           } catch (_) {
             // Unrecordable layout: pipelines using it stay out of the list.
           }
@@ -430,15 +750,25 @@
         device.createPipelineLayout = function createPipelineLayout(desc) {
           const layout = orig.createPipelineLayout.call(this === undefined ? device : this, desc);
           try {
-            const bgls = [];
-            const json = canonicalJson(desc, (v) => {
-              const info = self._bglInfo.get(v);
-              if (!info) return undefined; // a plain object, or an unknown GPU object canonicalJson rejects
-              bgls.push(info);
-              return `{"$b":"${info.key}"}`;
-            });
-            self._layoutInfo.set(layout, { key: hashString('l' + json), json, bgls });
+            SCRATCH_BGLS.length = 0;
+            const key = hashDescriptor('l', desc, self._bglRefHash);
+            let info = self._layoutByKey.get(key);
+            if (!info) {
+              const bgls = SCRATCH_BGLS.slice();
+              const existing = self._layouts.get(key);
+              const existingJson = typeof existing === 'string' ? existing : null;
+              info = {
+                key,
+                json: existingJson,
+                snapshot: existingJson === null ? snapshotDescriptor(desc, self._bglRefSnapshot) : null,
+                bgls,
+              };
+              self._cacheSetBounded(self._layoutByKey, key, info);
+            }
+            SCRATCH_BGLS.length = 0;
+            self._layoutInfo.set(layout, info);
           } catch (_) {
+            SCRATCH_BGLS.length = 0;
             // Unrecordable layout.
           }
           return layout;
@@ -469,6 +799,7 @@
     }
 
     _detachDevice() {
+      this._clearTimer();
       const device = this._device;
       if (device && this._orig) {
         const names = Object.keys(this._orig);
@@ -488,7 +819,7 @@
     }
 
     _moduleHash(info) {
-      if (info.hash === null) info.hash = hashString('m' + info.code);
+      if (info.hash === null) info.hash = hashPrefixedString(0x6d, info.code);
       return info.hash;
     }
 
@@ -500,24 +831,13 @@
         this.stats.unrecordedAuto += 1;
         return;
       }
-      const deps = [];
-      let json;
+      const kindCode = kind === 'compute' ? KIND_COMPUTE : KIND_RENDER;
+      SCRATCH_DEPS.length = 0;
+      let key;
       try {
-        json = canonicalJson(desc, (v) => {
-          const m = this._moduleInfo.get(v);
-          if (m) {
-            const h = this._moduleHash(m);
-            deps.push(m, h);
-            return `{"$m":"${h}"}`;
-          }
-          const l = this._layoutInfo.get(v);
-          if (l) {
-            deps.push(l, null);
-            return `{"$l":"${l.key}"}`;
-          }
-          return undefined;
-        });
+        key = hashDescriptor(kindCode === KIND_COMPUTE ? '1' : '0', desc, this._pipelineRefHash);
       } catch (err) {
+        SCRATCH_DEPS.length = 0;
         this.stats.unrecordedOther += 1;
         if (this.stats.unrecordedReason === null) {
           this.stats.unrecordedReason = String(err && err.message ? err.message : err).slice(0, 120);
@@ -525,14 +845,12 @@
         }
         return;
       }
-      const kindCode = kind === 'compute' ? KIND_COMPUTE : KIND_RENDER;
-      const key = hashString(kindCode + json);
       const existing = this._pipelines.get(key);
       if (existing) {
+        SCRATCH_DEPS.length = 0;
         if (!existing.titleSeen) {
           existing.titleSeen = true;
           this._titleOrder.push(key);
-          this._dirty = true;
           if (existing.state === 'built') {
             this.stats.hits += 1;
             this._built.delete(key); // the title holds it now
@@ -541,40 +859,46 @@
           } else if (existing.state === 'queued') {
             this.stats.titleFirst += 1;
           }
+          this._markDirty();
         }
         return;
       }
       if (this.stats.recorded >= this._maxPipelines) {
+        SCRATCH_DEPS.length = 0;
         this.stats.overBudget += 1;
         return;
       }
       // Store the module code and layouts this pipeline needs.
       let addBytes = 0;
-      for (let i = 0; i < deps.length; i += 2) {
-        if (deps[i + 1] !== null && !this._modules.has(deps[i + 1])) addBytes += deps[i].code.length;
+      for (let i = 0; i < SCRATCH_DEPS.length; i += 2) {
+        if (SCRATCH_DEPS[i + 1] !== null && !this._modules.has(SCRATCH_DEPS[i + 1])) addBytes += SCRATCH_DEPS[i].code.length;
       }
       if (this._moduleBytes + addBytes > this._maxModuleBytes) {
+        SCRATCH_DEPS.length = 0;
         this.stats.overBudget += 1;
         return;
       }
-      for (let i = 0; i < deps.length; i += 2) {
-        const info = deps[i];
-        if (deps[i + 1] !== null) {
-          if (!this._modules.has(deps[i + 1])) {
-            this._modules.set(deps[i + 1], info.code);
+      for (let i = 0; i < SCRATCH_DEPS.length; i += 2) {
+        const info = SCRATCH_DEPS[i];
+        if (SCRATCH_DEPS[i + 1] !== null) {
+          if (!this._modules.has(SCRATCH_DEPS[i + 1])) {
+            this._modules.set(SCRATCH_DEPS[i + 1], info.code);
             this._moduleBytes += info.code.length;
           }
         } else if (!this._layouts.has(info.key)) {
-          this._layouts.set(info.key, info.json);
+          this._layouts.set(info.key, info.json !== null ? info.json : info);
           for (let b = 0; b < info.bgls.length; b += 1) {
-            if (!this._bgls.has(info.bgls[b].key)) this._bgls.set(info.bgls[b].key, info.bgls[b].json);
+            const bInfo = info.bgls[b];
+            if (!this._bgls.has(bInfo.key)) this._bgls.set(bInfo.key, bInfo.json !== null ? bInfo.json : bInfo);
           }
         }
       }
-      this._pipelines.set(key, { kind: kindCode, json, age: 0, loaded: false, titleSeen: true, state: 'title' });
+      SCRATCH_DEPS.length = 0;
+      const snapshot = snapshotDescriptor(desc, this._pipelineRefSnapshot);
+      this._pipelines.set(key, { kind: kindCode, json: null, snapshot, age: 0, loaded: false, titleSeen: true, state: 'title' });
       this._titleOrder.push(key);
       this.stats.recorded += 1;
-      this._dirty = true;
+      this._markDirty();
     }
 
     // ---- hook 2: prewarm on idle --------------------------------------------------------------------
@@ -583,12 +907,80 @@
       return this._loaded && this._device !== null && this._queueHead < this._queue.length;
     }
 
+    _hasPersistSink() {
+      return Boolean(this._store || (this._exportUrl && this._fetch));
+    }
+
+    _markDirty() {
+      this._revision += 1;
+      if (!this._dirty) this._firstDirtyMs = this._now();
+      this._dirty = true;
+      this._wakeIfNeeded();
+    }
+
+    _clearTimer() {
+      if (this._timer !== null && this._clearTimeout) this._clearTimeout(this._timer);
+      this._timer = null;
+      this._timerAtMs = Infinity;
+    }
+
     _schedule(ms) {
-      if (this._timer !== null || this._destroyed || !this._setTimeout) return;
-      this._timer = this._setTimeout(() => {
+      if (this._destroyed || !this._setTimeout) return;
+      const delay = Math.max(0, Math.ceil(ms));
+      const targetAt = this._now() + delay;
+      if (this._timer !== null) {
+        if (targetAt >= this._timerAtMs) return;
+        this._clearTimer();
+      }
+      const handle = this._setTimeout(() => {
         this._timer = null;
+        this._timerAtMs = Infinity;
         this._tick();
-      }, ms);
+      }, delay);
+      if (handle !== null && handle !== undefined) {
+        this._timer = handle;
+        this._timerAtMs = targetAt;
+      } else {
+        this._timer = null;
+        this._timerAtMs = Infinity;
+      }
+    }
+
+    _nextSaveDelayMs(now) {
+      if (!this._dirty || this._saving || !this._hasPersistSink()) return Infinity;
+      if (this.stats.saves > 0 && this._revision === this._savedRevision) return Infinity;
+      const baseMs = this._lastSaveMs === -Infinity ? this._firstDirtyMs : this._lastSaveMs;
+      const remaining = this._saveIntervalMs - (now - baseMs);
+      if (remaining > 0) return Math.max(1, remaining);
+      if (this._isBusy(now)) {
+        const quietRem = this._quietMs - (now - this._lastTitleCreateMs);
+        return Math.max(this._pollMs, quietRem > 0 ? quietRem : this._pollMs);
+      }
+      return 0;
+    }
+
+    // Event-driven wake scheduler: only arms a timer when prewarm work or a persistable save is due.
+    // Leaves zero timers running when idle (eliminating the permanent 50 ms idle poll loop).
+    _wakeIfNeeded() {
+      if (this._destroyed || !this._device || !this._loaded) return;
+      const now = this._now();
+      let nextDelay = Infinity;
+      const remaining = this._queue.length - this._queueHead;
+      const inFlight = this._inFlight();
+      if (remaining > 0) {
+        const startRem = this._startDelayMs - (now - this._attachMs);
+        if (startRem > 0) {
+          nextDelay = Math.min(nextDelay, Math.max(1, startRem));
+        } else if (this._isBusy(now)) {
+          const quietRem = this._quietMs - (now - this._lastTitleCreateMs);
+          nextDelay = Math.min(nextDelay, Math.max(this._pollMs, quietRem > 0 ? quietRem : this._pollMs));
+        } else if (inFlight < this._maxInFlight) {
+          nextDelay = 0;
+        }
+      }
+      const saveDelay = this._nextSaveDelayMs(now);
+      if (saveDelay < nextDelay) nextDelay = saveDelay;
+      if (Number.isFinite(nextDelay)) this._schedule(nextDelay);
     }
 
     _isBusy(now) {
@@ -610,14 +1002,11 @@
       const now = this._now();
       this._maybeSave(now);
       this._maybeLog(now);
-      if (!this._loaded) {
-        this._schedule(this._pollMs);
-        return;
-      }
+      if (!this._loaded) return;
       const remaining = this._queue.length - this._queueHead;
       if (remaining > 0 || this._inFlight() > 0) {
         if (now - this._attachMs < this._startDelayMs) {
-          this._schedule(Math.max(1, this._startDelayMs - (now - this._attachMs)));
+          this._wakeIfNeeded();
           return;
         }
         if (this._isBusy(now)) {
@@ -639,7 +1028,7 @@
         this._doneLogged = true;
         this._log('prewarm done');
       }
-      this._schedule(this._pollMs);
+      this._wakeIfNeeded();
     }
 
     _inFlight() {
@@ -665,7 +1054,7 @@
         if (tag === 'b') {
           let bgl = session.bgls.get(key);
           if (!bgl) {
-            const bj = this._bgls.get(key);
+            const bj = this._getBglJson(key);
             if (bj === undefined) throw new Error('bind group layout missing from list');
             bgl = orig.createBindGroupLayout.call(dev, JSON.parse(bj));
             session.bgls.set(key, bgl);
@@ -674,7 +1063,7 @@
         }
         let layout = session.layouts.get(key);
         if (!layout) {
-          const lj = this._layouts.get(key);
+          const lj = this._getLayoutJson(key);
           if (lj === undefined) throw new Error('pipeline layout missing from list');
           layout = orig.createPipelineLayout.call(dev, this._revive(lj, make));
           session.layouts.set(key, layout);
@@ -756,6 +1145,33 @@
 
     // ---- persistence ----------------------------------------------------------------------------
 
+    _getPipelineJson(entry) {
+      if (entry.json === null && entry.snapshot !== null) {
+        entry.json = canonicalJson(entry.snapshot, null);
+        entry.snapshot = null;
+      }
+      return entry.json;
+    }
+
+    _getMapJson(map, key) {
+      const v = map.get(key);
+      if (v === undefined || typeof v === 'string') return v;
+      if (v.json === null && v.snapshot !== null) {
+        v.json = canonicalJson(v.snapshot, null);
+        v.snapshot = null;
+      }
+      if (v.json !== null) map.set(key, v.json);
+      return v.json;
+    }
+
+    _getLayoutJson(key) {
+      return this._getMapJson(this._layouts, key);
+    }
+
+    _getBglJson(key) {
+      return this._getMapJson(this._bgls, key);
+    }
+
     async _load() {
       let bytes = null;
       try {
@@ -778,6 +1194,7 @@
         this.stats.loadError = String(err && err.message ? err.message : err).slice(0, 160);
       }
       this._loaded = true;
+      this._wakeIfNeeded();
     }
 
     /** Queue the pipelines of a decoded list (bytes). Returns how many were queued. */
@@ -807,29 +1224,42 @@
         if (e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) continue;
         const existing = this._pipelines.get(e.key);
         if (existing) continue;
-        this._pipelines.set(e.key, { kind: e.kind, json: e.detail, age: e.age, loaded: true, titleSeen: false, state: 'queued' });
+        this._pipelines.set(e.key, {
+          kind: e.kind,
+          json: e.detail,
+          snapshot: null,
+          age: e.age,
+          loaded: true,
+          titleSeen: false,
+          state: 'queued',
+        });
         this._queue.push(e.key);
         queued += 1;
       }
-      this.stats.loaded += queued;
+      if (queued > 0) {
+        this.stats.loaded += queued;
+        this._revision += 1;
+        this._wakeIfNeeded();
+      }
       return queued;
     }
 
-    /**
-     * Serialize this run's pipelines (first-use order) followed by loaded ones this run did not reach
-     * (age + 1, dropped past maxAge), with the modules and layouts they reference.
-     */
-    buildWarmList() {
+    _pickEntriesForSave() {
       const picked = [];
       for (let i = 0; i < this._titleOrder.length && picked.length < this._maxPipelines; i += 1) {
-        const e = this._pipelines.get(this._titleOrder[i]);
-        if (e) picked.push({ kind: e.kind, key: this._titleOrder[i], detail: e.json, age: 0 });
+        const key = this._titleOrder[i];
+        const e = this._pipelines.get(key);
+        if (e) picked.push({ kind: e.kind, key, entry: e, age: 0 });
       }
       for (const [key, e] of this._pipelines) {
         if (picked.length >= this._maxPipelines) break;
         if (!e.loaded || e.titleSeen || e.state === 'failed' || e.age + 1 > this._maxAge) continue;
-        picked.push({ kind: e.kind, key, detail: e.json, age: e.age + 1 });
+        picked.push({ kind: e.kind, key, entry: e, age: e.age + 1 });
       }
+      return picked;
+    }
+
+    _assembleWarmEntries(picked) {
       const mods = new Set();
       const layouts = new Set();
       const bgls = new Set();
@@ -843,7 +1273,7 @@
         }
       }
       for (const l of layouts) {
-        const lj = this._layouts.get(l);
+        const lj = this._getLayoutJson(l);
         if (lj === undefined) continue;
         refs.length = 0;
         collectRefs(lj, refs);
@@ -851,31 +1281,93 @@
       }
       const out = [];
       for (const m of mods) if (this._modules.has(m)) out.push({ kind: KIND_MODULE, key: m, detail: this._modules.get(m), age: 0 });
-      for (const b of bgls) if (this._bgls.has(b)) out.push({ kind: KIND_BGL, key: b, detail: this._bgls.get(b), age: 0 });
-      for (const l of layouts) if (this._layouts.has(l)) out.push({ kind: KIND_LAYOUT, key: l, detail: this._layouts.get(l), age: 0 });
+      for (const b of bgls) {
+        const bj = this._getBglJson(b);
+        if (bj !== undefined) out.push({ kind: KIND_BGL, key: b, detail: bj, age: 0 });
+      }
+      for (const l of layouts) {
+        const lj = this._getLayoutJson(l);
+        if (lj !== undefined) out.push({ kind: KIND_LAYOUT, key: l, detail: lj, age: 0 });
+      }
       for (let i = 0; i < picked.length; i += 1) out.push(picked[i]);
       return { entries: out, pipelines: picked.length };
     }
 
+    /**
+     * Serialize this run's pipelines (first-use order) followed by loaded ones this run did not reach
+     * (age + 1, dropped past maxAge), with the modules and layouts they reference.
+     */
+    buildWarmList() {
+      const raw = this._pickEntriesForSave();
+      const picked = new Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) {
+        const r = raw[i];
+        picked[i] = { kind: r.kind, key: r.key, detail: this._getPipelineJson(r.entry), age: r.age };
+      }
+      return this._assembleWarmEntries(picked);
+    }
+
+    async _buildWarmListAsync() {
+      const raw = this._pickEntriesForSave();
+      const picked = new Array(raw.length);
+      let sliceStart = this._now();
+      for (let i = 0; i < raw.length; i += 1) {
+        if (this._destroyed) return null;
+        const r = raw[i];
+        picked[i] = { kind: r.kind, key: r.key, detail: this._getPipelineJson(r.entry), age: r.age };
+        if (
+          this._yieldSlice &&
+          this._encodeSliceMs > 0 &&
+          (i & 31) === 31 &&
+          i + 1 < raw.length &&
+          this._now() - sliceStart >= this._encodeSliceMs
+        ) {
+          await this._yieldSlice();
+          if (this._destroyed) return null;
+          sliceStart = this._now();
+        }
+      }
+      return this._assembleWarmEntries(picked);
+    }
+
     _maybeSave(now) {
-      if (!this._dirty || this._saving || now - this._lastSaveMs < this._saveIntervalMs) return;
+      if (this._nextSaveDelayMs(now) !== 0) return;
       this.save().catch(() => {});
     }
 
     /** Persist the list to the store (and POST it to exportUrl). Resolves to the encoded byte length. */
     save() {
       if (this._saving) return this._saving;
+      if (!this._hasPersistSink()) {
+        this._dirty = false;
+        return Promise.resolve(0);
+      }
+      if (this.stats.saves > 0 && this._revision === this._savedRevision) {
+        this._dirty = false;
+        return Promise.resolve(this.stats.savedBytes);
+      }
+      const saveRev = this._revision;
       this._dirty = false;
+      this._firstDirtyMs = -Infinity;
       this._lastSaveMs = this._now();
       this._saving = (async () => {
         try {
-          const built = this.buildWarmList();
-          if (built.pipelines === 0) return 0;
-          const bytes = await gzipBytes(encodeWarmList(built.entries), this._compress);
+          const built = await this._buildWarmListAsync();
+          if (!built || this._destroyed || built.pipelines === 0) return 0;
+          const bytes = await encodeWarmListAsync(built.entries, {
+            compress: this._compress,
+            sliceMs: this._encodeSliceMs,
+            sliceBytes: this._encodeSliceBytes,
+            now: this._now,
+            yieldFn: this._yieldSlice,
+            isCancelled: () => this._destroyed,
+          });
+          if (!bytes || this._destroyed) return 0;
           if (this._store) await this._store.save(this._storeKey, bytes);
           if (this._exportUrl && this._fetch) {
             await this._fetch(this._exportUrl, { method: 'POST', body: bytes });
           }
+          this._savedRevision = saveRev;
           this.stats.saves += 1;
           this.stats.savedEntries = built.pipelines;
           this.stats.savedBytes = bytes.byteLength;
@@ -885,6 +1377,7 @@
           return 0;
         } finally {
           this._saving = null;
+          if (this._dirty && !this._destroyed) this._wakeIfNeeded();
         }
       })();
       return this._saving;
@@ -926,9 +1419,10 @@
 
     destroy() {
       this._destroyed = true;
-      if (this._timer !== null && this._clearTimeout) this._clearTimeout(this._timer);
-      this._timer = null;
+      this._clearTimer();
       this._detachDevice();
+      this._bglByKey.clear();
+      this._layoutByKey.clear();
     }
   }
 
@@ -949,7 +1443,7 @@
           isTitleBusy: () => {
             const processor = getProcessor();
             const cache = processor && processor.asyncPipelineCache;
-            // lazy_pso_compile.js: with ?lazyPso=1, held speculative PSOs are not title work.
+            // lazy_pso_compile.js: with lazyPso enabled, held speculative PSOs are not title work.
             if (cache && cache._lazyPso && cache._lazyPso.enabled) return cache._lazyPso.isDemandBusy(cache);
             return Boolean(cache && ((cache._inFlight | 0) > 0 || (cache._queue && cache._queue.length > 0)));
           },
@@ -975,8 +1469,10 @@
     KIND_LAYOUT,
     DEFAULTS,
     hashString,
+    hashDescriptor,
     canonicalJson,
     encodeWarmList,
+    encodeWarmListAsync,
     decodeWarmList,
     PipelineWarmList,
     createWorkerAttacher,

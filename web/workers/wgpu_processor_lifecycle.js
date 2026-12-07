@@ -594,6 +594,9 @@
       gpuDetileDispatches: proc._gpuDetileDispatches,
       gpuDetileBytes: proc._gpuDetileBytes,
       gpuDetileFallbackCount: proc._gpuDetileFallbackCount,
+      deviceGeneration: proc._deviceGeneration || 0,
+      deviceRecoveryGeneration: proc._deviceRecoveryGeneration || 0,
+      deviceRecoveryCount: proc._deviceRecoveredCount || 0,
     };
   }
 
@@ -627,6 +630,10 @@
     if (proc._firstVisibleFrameListeners) {
       proc._firstVisibleFrameListeners.clear();
     }
+    if (proc._deviceRecoveryListeners) {
+      proc._deviceRecoveryListeners.clear();
+    }
+    proc._deviceRecoveryGenSlot = null;
     proc._pendingEncoder = null;
     proc._hasPendingUploadCommands = false;
     proc._hasPendingBatchedCopyOrClear = false;

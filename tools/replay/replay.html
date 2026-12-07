@@ -4,16 +4,39 @@
 <meta charset="utf-8">
 <title>pg6trace replay</title>
 <style>body{background:#222;color:#ddd;font:13px monospace;margin:8px}canvas{width:960px;height:540px;display:block}pre{white-space:pre-wrap}</style>
+<script>
+// Shim classic Web Worker importScripts() for /workers/*.js sibling modules in replay page scope.
+if (typeof globalThis.importScripts !== 'function') {
+  const _loadedWorkerScripts = new Set();
+  globalThis.importScripts = (...urls) => {
+    for (const raw of urls) {
+      const url = new URL(String(raw), location.origin + '/workers/').href;
+      if (_loadedWorkerScripts.has(url)) continue;
+      _loadedWorkerScripts.add(url);
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', url, false);
+      xhr.send(null);
+      if (xhr.status < 200 || xhr.status >= 300) {
+        _loadedWorkerScripts.delete(url);
+        throw new Error('importScripts failed (' + xhr.status + '): ' + url);
+      }
+      (0, eval)(xhr.responseText + '\n//# sourceURL=' + url);
+    }
+  };
+}
+</script>
 <script src="/workers/wgpu_worker.js"></script>
 <script src="/workers/render_state_packets.js"></script>
 <script src="/workers/texture_packets.js"></script>
+<script src="/workers/frame_graph_tracer.js"></script>
 </head>
 <body>
 <canvas id="c" width="3840" height="2160"></canvas>
 <pre id="log"></pre>
 <script>
 // Driven by tools/replay_capture.py. Query: trace, pack (files under /data/), frames (last frame),
-// thumbat (comma list of frames to read back). Logs "swapchain frame N ... non-black ..." lines,
+// thumbat (comma list of frames to read back), frameGraphTrace (optional present #N for 1-frame
+// backwards swapchain tracing, #2419). Logs "swapchain frame N ... non-black ..." lines,
 // fills window.__thumbs ('swap<N>' -> PNG data URL) and ends with a "RESULT:" line.
 const log = (s) => { document.getElementById('log').textContent += s + '\n'; };
 const q = new URLSearchParams(location.search);
@@ -61,6 +84,15 @@ function splitFrames(bytes) {
     const processor = new globalThis.PlayGta6Wgpu.WgpuCommandProcessor(device, ctx, { format, width: 3840, height: 2160 });
     globalThis.PlayGta6RenderState.installRenderStatePackets(processor);
     if (globalThis.PlayGta6TexturePackets) globalThis.PlayGta6TexturePackets.installTexturePackets(processor);
+    const frameGraphTraceParam = q.get('frameGraphTrace') ?? q.get('frame_graph_trace');
+    if (frameGraphTraceParam && globalThis.PlayGta6FrameGraphTracer && typeof globalThis.PlayGta6FrameGraphTracer.installIfEnabled === 'function') {
+      globalThis.PlayGta6FrameGraphTracer.installIfEnabled(device, processor, frameGraphTraceParam, {
+        logFn: (line) => {
+          if (typeof console !== 'undefined' && typeof console.log === 'function') console.log(line);
+          log(line);
+        },
+      });
+    }
     processor.loadWgslPack(await (await fetch('/data/' + q.get('pack'))).arrayBuffer(), q.get('pack'));
     const frames = splitFrames(new Uint8Array(await (await fetch('/data/' + q.get('trace'))).arrayBuffer()));
     log('trace: ' + frames.length + ' frames');
@@ -76,6 +108,10 @@ function splitFrames(bytes) {
         enc.copyTextureToBuffer({ texture: t }, { buffer: buf, bytesPerRow: bpr }, { width: t.width, height: t.height });
         device.queue.submit([enc.finish()]);
         reads.push({ frame: i, buf, bpr, w: t.width, h: t.height, fmt: t.format });
+      }
+      if (processor._lastFrameGraphTracePromise) {
+        await processor._lastFrameGraphTracePromise;
+        processor._lastFrameGraphTracePromise = null;
       }
       await device.queue.onSubmittedWorkDone();
     }

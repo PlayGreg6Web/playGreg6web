@@ -1199,7 +1199,11 @@ void test_indirect_call_ic() {
     const uint64_t misses_before = indirect_call_ic_misses();
 
     // No observer: lifted and shard targets are cached, synthetic and unknown ones are not.
+    // The filter below reads the return address at [rsp] through the guest base, so rsp must name
+    // real memory: rsp == 0 faults whenever the process arena missed its identity placement.
+    alignas(8) static uint64_t stack_slot = 0x1400010ABull;
     GuestState state{};
+    state.gpr[GuestReg::Rsp] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&stack_slot)) - __playgta6_guest_base;
     uint64_t site_a = 0;
     uint64_t site_a2 = 0;
     uint64_t site_s = 0;

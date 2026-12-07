@@ -191,3 +191,134 @@ test('createFrameVisualProbe integrates indirect probe when enabled and stays no
   assert.equal(out.summary.nonZeroDispatchIndirect, 1);
   assert.equal(logs.length, 1);
 });
+
+test('ring-wrap overwrite regression: dispatchIndirect snapshots [4,1,1] in-stream before clamp.ring offset 0 is overwritten with [393222,0,0]', async () => {
+  const backing = new Map();
+  const device = makeMockDevice(backing);
+  const logs = [];
+  const probe = indirectMod.createFrameIndirectProbe({ logFn: (l) => logs.push(l) });
+
+  // Simulate clamp.ring buffer at offset 0 initially holding [4, 1, 1] for dispatchIndirect.
+  const clampRing = makeGpuBuf(backing, [4, 1, 1, 0, 0, 0, 0, 0]);
+  const enc = device.createCommandEncoder();
+  let passReopened = 0;
+  const activePass = { end() {} };
+  const ps = { encoder: enc, activePass, activePassKind: 'compute' };
+  const processor = {
+    device,
+    _passDispatch: {
+      _reopenComputePassAround(_proc, _rsExt, between) {
+        ps.activePass = null;
+        ps.activePassKind = null;
+        const ok = between(ps.encoder);
+        assert.equal(ok, true, 'between callback must return true so compute pass always reopens');
+        passReopened += 1;
+        ps.activePass = { end() {} };
+        ps.activePassKind = 'compute';
+        return ps.activePass;
+      },
+    },
+    _diagnosticsTracker: {
+      _computePipelines: new Map([[101, { csHash: 0xb9f301eabf978fa8n }]]),
+    },
+  };
+
+  // In-stream capture right before dispatchWorkgroupsIndirect.
+  probe.noteIndirectDispatch('dispatchIndirect', 101, clampRing, 0, ps, processor);
+  assert.equal(passReopened, 1, 'active compute pass must end and reopen around in-stream copy');
+
+  // Simulate clamp.ring wrapping ~27+ times later in the frame and overwriting offset 0 with culled Draw args.
+  new Uint32Array(backing.get(clampRing)).set([393222, 0, 0, 0]);
+
+  const res = await probe.captureFrameIndirect(device, { frameIndex: 10 });
+  assert.ok(res);
+  assert.equal(res.indirectSamples.length, 1);
+  assert.equal(res.indirectSamples[0].kind, 'dispatchIndirect');
+  assert.equal(res.indirectSamples[0].offset, 0);
+  assert.deepEqual(
+    res.indirectSamples[0].args,
+    [4, 1, 1],
+    'probe must report in-stream [4,1,1] snapshot, NOT post-wrap [393222,0,0]'
+  );
+  assert.equal(res.summary.nonZeroDispatchIndirect, 1);
+  assert.equal(res.summary.zeroDispatchIndirect, 0);
+
+  // destroy() cleanly destroys probeCaptureBuf.
+  const destroyedBefore = device.destroyedCount;
+  probe.destroy();
+  assert.equal(device.destroyedCount, destroyedBefore + 1, 'probeCaptureBuf must be destroyed on destroy()');
+});
+
+test('render-pass drawIndirect and drawIndexedIndirect flush in-stream snapshots before subsequent clamp.ring overwrite', async () => {
+  const backing = new Map();
+  const device = makeMockDevice(backing);
+  const logs = [];
+  const probe = indirectMod.createFrameIndirectProbe({ logFn: (l) => logs.push(l) });
+
+  // clamp.ring holds drawIndirect [192, 1, 0, 0] at offset 0 and drawIndexedIndirect [36, 1, 0, 0, 0] at offset 32.
+  const clampRing = makeGpuBuf(backing, [
+    192, 1, 0, 0, 0, 0, 0, 0,
+    36, 1, 0, 0, 0, 0, 0, 0,
+  ]);
+  const enc = device.createCommandEncoder();
+  const ps = { encoder: enc, activePass: { end() {} }, activePassKind: 'render' };
+  const processor = { device };
+
+  probe.noteIndirectDraw('drawIndirect', 201, clampRing, 0, ps, processor);
+  probe.noteIndirectDraw('drawIndexedIndirect', 202, clampRing, 32, ps, processor);
+
+  // Render pass ends -> pending snapshots flush onto encoder BEFORE next compute pass overwrites clamp.ring.
+  ps.activePass = null;
+  ps.activePassKind = null;
+  probe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
+
+  // Subsequent indirect_clamp compute pass wraps and overwrites clamp.ring offsets 0 and 32 with garbage/zeros.
+  new Uint32Array(backing.get(clampRing)).set([
+    393222, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+  ]);
+
+  const res = await probe.captureFrameIndirect(device, { frameIndex: 11 });
+  assert.ok(res);
+  assert.equal(res.indirectSamples.length, 2);
+  assert.deepEqual(res.indirectSamples[0].args, [192, 1, 0, 0]);
+  assert.deepEqual(res.indirectSamples[1].args, [36, 1, 0, 0, 0]);
+  assert.equal(res.summary.nonZeroDrawIndirect, 1);
+  assert.equal(res.summary.nonZeroDrawIndexedIndirect, 1);
+
+  probe.destroy();
+});
+
+test('probeCaptureBuf enforces maxReads cap, allocates lazily, and cleans up on device.lost', async () => {
+  const backing = new Map();
+  let triggerLost;
+  const device = makeMockDevice(backing);
+  device.lost = new Promise((resolve) => {
+    triggerLost = resolve;
+  });
+
+  const probe = indirectMod.createFrameIndirectProbe({ maxReads: 2, logFn: () => {} });
+  const ring = makeGpuBuf(backing, [7, 1, 1, 0, 8, 1, 1, 0, 9, 1, 1, 0]);
+  const enc = device.createCommandEncoder();
+  const ps = { encoder: enc, activePass: null, activePassKind: null };
+  const processor = { device };
+
+  probe.noteIndirectDispatch('dispatchIndirect', 1, ring, 0, ps, processor);
+  probe.noteIndirectDispatch('dispatchIndirect', 2, ring, 16, ps, processor);
+  probe.noteIndirectDispatch('dispatchIndirect', 3, ring, 32, ps, processor); // past maxReads=2 -> ignored
+
+  // Overwrite ring before Present.
+  new Uint32Array(backing.get(ring)).fill(0);
+
+  const res = await probe.captureFrameIndirect(device, { frameIndex: 12 });
+  assert.equal(res.counts.dispatchIndirect, 3);
+  assert.equal(res.indirectSamples.length, 2, 'must cap captured samples at maxReads=2');
+  assert.deepEqual(res.indirectSamples[0].args, [7, 1, 1]);
+  assert.deepEqual(res.indirectSamples[1].args, [8, 1, 1]);
+
+  // Simulate device loss -> probeCaptureBuf destroyed cleanly.
+  const destroyedBeforeLoss = device.destroyedCount;
+  triggerLost({ reason: 'destroyed', message: 'mock device lost' });
+  await Promise.resolve();
+  assert.equal(device.destroyedCount, destroyedBeforeLoss + 1, 'probeCaptureBuf must be destroyed on device.lost');
+});

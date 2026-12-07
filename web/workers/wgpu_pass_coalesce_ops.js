@@ -16,6 +16,7 @@
       clearFrameGroupBindings,
       isSwapchainBeginRenderPass,
       validateBindGroupSlotAndOffsets,
+      submitSingleCommandBuffer,
     } = deps;
 
     TargetProto._clearCoalescePrePassState = function _clearCoalescePrePassState() {
@@ -66,7 +67,8 @@
           processor,
           pipelineId,
           basePipeline,
-          renderStateExt
+          renderStateExt,
+          this._scratchPassCompatResult
         );
         ps.activePipelinePassFormatsChecked = ps.activePassFormats;
         if (compatRes.status === 'pending') {
@@ -179,7 +181,9 @@
                 false,
                 renderStateExt,
                 null,
-                passControl
+                passControl,
+                null,
+                this._scratchApplyBgResult
               );
               if (bgRes.overLimits) {
                 processor._bindPresentBindGroup(slot.groupIndex, slot.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
@@ -202,7 +206,6 @@
                 ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
                 : null);
             const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
-            let ranDirectly = false;
             try {
               const bgRes = this._applyBindGroupWithAutoLayoutGuard(
                 processor,
@@ -215,14 +218,12 @@
                 cmd.offsets || null,
                 isAlreadyRemapped,
                 renderStateExt,
-                (ctl) => {
-                  ranDirectly = true;
-                  cmd.run(ctl);
-                },
+                cmd,
                 passControl,
-                cmd
+                cmd,
+                this._scratchApplyBgResult
               );
-              if (ranDirectly && !cmd.bindGroup) {
+              if (bgRes.ranDirectly && !cmd.bindGroup) {
                 processor._invalidateActivePassBindGroup(meta.groupIndex);
               }
               if (!bgRes.isNoop) {
@@ -367,12 +368,14 @@
           ps.chunkPassCount = 0;
           ps.chunkDispatchCount = 0;
           ps.chunkDrawCount = 0;
+          ps.chunkStartMs = typeof processor._getNowMs === 'function' ? processor._getNowMs() : 0;
           ps.activeComputePassDispatches = 0;
           ps.allowMidFrameSubmitSplit = true;
           ps.timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
           ps.activePipelineId = null;
           ps.activePipeline = null;
           ps.activeComputePipelineId = null;
+          ps.lastMeshStageSkipped = false;
           ps.specializedActiveKey = null;
           ps.cachedFrameSummary = null;
           clearFrameGroupBindings(ps);
@@ -544,6 +547,7 @@
 
             if (cmd.type === 'dispatchCompute') {
               inOffscreenRenderPass = false;
+              ps.lastMeshStageSkipped = true;
               const activeComputeId = ps.activeComputePipelineId;
               if (
                 activeComputeId !== null &&
@@ -597,6 +601,7 @@
                 }
                 try {
                   pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
+                  ps.lastMeshStageSkipped = false;
                   processor._computeDispatchCount += 1;
                   if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
@@ -612,6 +617,7 @@
 
             if (cmd.type === 'dispatchIndirect') {
               inOffscreenRenderPass = false;
+              ps.lastMeshStageSkipped = true;
               const activeComputeId = ps.activeComputePipelineId;
               if (
                 activeComputeId !== null &&
@@ -693,6 +699,7 @@
                 }
                 try {
                   pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
+                  ps.lastMeshStageSkipped = false;
                   processor._computeDispatchCount += 1;
                   if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
@@ -756,7 +763,9 @@
                       false,
                       renderStateExt,
                       null,
-                      passControl
+                      passControl,
+                      null,
+                      this._scratchApplyBgResult
                     );
                     if (bgRes.overLimits) {
                       processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
@@ -801,7 +810,9 @@
                       false,
                       renderStateExt,
                       null,
-                      passControl
+                      passControl,
+                      null,
+                      this._scratchApplyBgResult
                     );
                     if (bgRes.overLimits) {
                       processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
@@ -984,7 +995,6 @@
                             ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
                             : null);
                         const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
-                        let ranDirectly = false;
                         const bgRes = this._applyBindGroupWithAutoLayoutGuard(
                           processor,
                           ps.activePass,
@@ -996,14 +1006,12 @@
                           cmd.offsets || null,
                           isAlreadyRemapped,
                           renderStateExt,
-                          (ctl) => {
-                            ranDirectly = true;
-                            cmd.run(ctl);
-                          },
+                          cmd,
                           passControl,
-                          cmd
+                          cmd,
+                          this._scratchApplyBgResult
                         );
-                        if (ranDirectly && !cmd.bindGroup) {
+                        if (bgRes.ranDirectly && !cmd.bindGroup) {
                           processor._invalidateActivePassBindGroup(meta.groupIndex);
                         }
                         if (!bgRes.isNoop) {
@@ -1049,7 +1057,6 @@
                       ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
                       : null);
                   const isAlreadyRemapped = Boolean(!cmd._rsSetBindGroup && meta.groupIndex === 0);
-                  let ranDirectly = false;
                   const bgRes = this._applyBindGroupWithAutoLayoutGuard(
                     processor,
                     ps.activePass,
@@ -1061,14 +1068,12 @@
                     cmd.offsets || null,
                     isAlreadyRemapped,
                     renderStateExt,
-                    (ctl) => {
-                      ranDirectly = true;
-                      cmd.run(ctl);
-                    },
+                    cmd,
                     passControl,
-                    cmd
+                    cmd,
+                    this._scratchApplyBgResult
                   );
-                  if (ranDirectly && !cmd.bindGroup) {
+                  if (bgRes.ranDirectly && !cmd.bindGroup) {
                     processor._invalidateActivePassBindGroup(meta.groupIndex);
                   }
                   if (!bgRes.isNoop) {
@@ -1229,7 +1234,11 @@
           if (cb && processor.device.queue && typeof processor.device.queue.submit === 'function') {
             const submitStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
             if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('present');
-            processor.device.queue.submit([cb]);
+            if (submitSingleCommandBuffer) {
+              submitSingleCommandBuffer(processor.device.queue, cb, this._scratchSubmitList, this._reusePassDescScratch);
+            } else {
+              processor.device.queue.submit([cb]);
+            }
             if (processor._gpuStallWarnMs > 0) {
               processor._maybeWarnGpuStall(
                 'queue.submit',

@@ -18,14 +18,18 @@
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6RingDrainSlicer) and Node CommonJS.
 (function initPlayGta6RingDrainSlicer(root) {
-  const DEFAULT_SLICE_MS = 6;
+  const DEFAULT_SLICE_MS = 12;
   const MAX_SLICE_MS = 100;
-  // Every Nth consecutive slice under sustained load yields via setTimeout(0) instead of
-  // MessageChannel so Blink's timer / fetch() / WebGPU Mojo queues cannot be starved.
-  // Short bursts (1..N-1 slices) stay on the sub-ms MessageChannel fast path.
-  const DEFAULT_TIMER_YIELD_EVERY = 4;
+  // Pure unclamped MessageChannel continuation by default (0 = disabled) to avoid Chrome's
+  // >=4 ms nested setTimeout(0) clamp. Callers may still opt into periodic timer yields via
+  // explicit `timerYieldEvery: N` (or `true`, which uses EXPLICIT_TIMER_YIELD_EVERY).
+  const DEFAULT_TIMER_YIELD_EVERY = 0;
+  const EXPLICIT_TIMER_YIELD_EVERY = 32;
   // Ring packets per batch while slicing: the deadline is checked between batches.
-  const DEFAULT_BATCH_PACKETS = 64;
+  // Raised 64 -> 512 (Wave 6G-1, #2419) to avoid ~1,250/frame batch fragmentation and
+  // per-batch flushCoalescedBufferWrites() churn on ~80k-packet 3D frames while keeping
+  // slice deadline granularity well under the 12 ms budget.
+  const DEFAULT_BATCH_PACKETS = 512;
   // Upper bound on repeated synchronous drains in settleBefore* to guard against pathological rings.
   const MAX_UNBOUNDED_DRAIN_ITERS = 4096;
   // GpuRingBuffer.HEADER_INDEX.READ_POS (web/workers/gpu_ring.js).
@@ -72,8 +76,11 @@
 
   /** Consecutive MessageChannel slice count before yielding via setTimeout(0); 0/false disables. */
   function resolveTimerYieldEvery(value) {
-    if (value === undefined || value === null || value === '' || value === true) {
+    if (value === undefined || value === null || value === '') {
       return DEFAULT_TIMER_YIELD_EVERY;
+    }
+    if (value === true || value === 'true') {
+      return EXPLICIT_TIMER_YIELD_EVERY;
     }
     if (value === false || value === 'false' || value === 'off') return 0;
     const n = Number(value);
@@ -379,6 +386,7 @@
     settleBeforeMessage,
     createMacrotaskScheduler,
     DEFAULT_SLICE_MS,
+    DEFAULT_BATCH_PACKETS,
     DEFAULT_TIMER_YIELD_EVERY,
   };
 

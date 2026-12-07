@@ -17,6 +17,8 @@
   const GPU_MAP_MODE_READ = 0x0001;
 
   const MAX_INDIRECT_SAMPLES = 48;
+  const MAX_CONFIGURABLE_READS = 1024;
+  const INDIRECT_SLOT_BYTES = 32;
   const MAX_SAMPLES_PER_PIPELINE = 4;
   const MAX_MS_OUT_BUFFERS = 4;
   const MS_OUT_READ_BYTES = 64 * 1024; // 16,384 u32 words (~12 meshlet records)
@@ -179,6 +181,10 @@
 
   function createFrameIndirectProbe(opts) {
     const logFnDefault = opts && typeof opts.logFn === 'function' ? opts.logFn : defaultLogFn;
+    const maxReads =
+      opts && Number.isFinite(opts.maxReads) && opts.maxReads > 0
+        ? Math.min(Math.floor(opts.maxReads), MAX_CONFIGURABLE_READS)
+        : MAX_INDIRECT_SAMPLES;
     let dispatchDirectCount = 0;
     let dispatchIndirectCount = 0;
     let drawIndirectCount = 0;
@@ -192,6 +198,11 @@
     const indirectPipeCounts = new Map();
     const bufferIds = new WeakMap();
     let nextBufferId = 1;
+    let probeCaptureBuf = null;
+    let probeCaptureDevice = null;
+    let boundLostDevice = null;
+    let probeCaptureSlotCount = 0;
+    const pendingIndirectCopies = [];
 
     function getBufferTag(buf) {
       let id = bufferIds.get(buf);
@@ -200,6 +211,170 @@
         bufferIds.set(buf, id);
       }
       return id;
+    }
+
+    function destroyProbeCaptureBuf() {
+      if (probeCaptureBuf && typeof probeCaptureBuf.destroy === 'function') {
+        try {
+          probeCaptureBuf.destroy();
+        } catch (_) {}
+      }
+      probeCaptureBuf = null;
+      probeCaptureDevice = null;
+    }
+
+    function acquireProbeCaptureBuf(device) {
+      if (!device || typeof device.createBuffer !== 'function') return null;
+      if (probeCaptureBuf && probeCaptureDevice === device && probeCaptureBuf.destroyed !== true) {
+        return probeCaptureBuf;
+      }
+      destroyProbeCaptureBuf();
+      try {
+        probeCaptureBuf = device.createBuffer({
+          size: maxReads * INDIRECT_SLOT_BYTES,
+          usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_COPY_SRC,
+          label: 'frame_indirect_probe_capture',
+        });
+        probeCaptureDevice = device;
+        if (boundLostDevice !== device && device.lost && typeof device.lost.then === 'function') {
+          boundLostDevice = device;
+          device.lost.then(
+            () => {
+              if (probeCaptureDevice === device) destroyProbeCaptureBuf();
+            },
+            () => {}
+          );
+        }
+        return probeCaptureBuf;
+      } catch (_) {
+        probeCaptureBuf = null;
+        probeCaptureDevice = null;
+        return null;
+      }
+    }
+
+    function encodeCopyToCaptureBuf(encoder, buffer, offset, captureBuf, slotOffset, byteLength) {
+      if (
+        !encoder ||
+        typeof encoder.copyBufferToBuffer !== 'function' ||
+        !captureBuf ||
+        captureBuf.destroyed === true ||
+        !canCopyFromBuffer(buffer, offset, byteLength)
+      ) {
+        return false;
+      }
+      try {
+        encoder.copyBufferToBuffer(buffer, offset, captureBuf, slotOffset, byteLength);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function flushPendingIndirectCopies(ps) {
+      if (pendingIndirectCopies.length === 0) return 0;
+      const encoder = ps && ps.encoder;
+      if (!encoder || typeof encoder.copyBufferToBuffer !== 'function') return 0;
+      if (ps && ps.activePass) return 0;
+      let flushed = 0;
+      for (let i = 0; i < pendingIndirectCopies.length; i += 1) {
+        const job = pendingIndirectCopies[i];
+        const s = job.sample;
+        if (
+          encodeCopyToCaptureBuf(
+            encoder,
+            job.buffer,
+            job.offset,
+            job.captureBuf,
+            job.slotOffset,
+            job.byteLength
+          )
+        ) {
+          s.captured = true;
+          s.captureBuf = job.captureBuf;
+          s.captureOffset = job.slotOffset;
+          s.captureDevice = job.device;
+          flushed += 1;
+        }
+      }
+      pendingIndirectCopies.length = 0;
+      return flushed;
+    }
+
+    function captureSampleInStream(sample, ps, processor) {
+      if (!ps || probeCaptureSlotCount >= maxReads) return false;
+      const encoder = ps.encoder;
+      if (!encoder || typeof encoder.copyBufferToBuffer !== 'function') return false;
+      const device = (processor && processor.device) || ps.device || null;
+      if (!device) return false;
+      if (!canCopyFromBuffer(sample.buffer, sample.offset, sample.byteLength)) return false;
+      const captureBuf = acquireProbeCaptureBuf(device);
+      if (!captureBuf) return false;
+      const slotOffset = probeCaptureSlotCount * INDIRECT_SLOT_BYTES;
+      probeCaptureSlotCount += 1;
+
+      if (!ps.activePass) {
+        if (
+          encodeCopyToCaptureBuf(
+            encoder,
+            sample.buffer,
+            sample.offset,
+            captureBuf,
+            slotOffset,
+            sample.byteLength
+          )
+        ) {
+          sample.captured = true;
+          sample.captureBuf = captureBuf;
+          sample.captureOffset = slotOffset;
+          sample.captureDevice = device;
+          return true;
+        }
+        return false;
+      }
+
+      if (ps.activePassKind === 'compute') {
+        const passDispatch = processor && processor._passDispatch;
+        if (passDispatch && typeof passDispatch._reopenComputePassAround === 'function') {
+          const rsExt =
+            typeof processor._getRenderStateExtension === 'function'
+              ? processor._getRenderStateExtension()
+              : null;
+          let copied = false;
+          passDispatch._reopenComputePassAround(processor, rsExt, (enc) => {
+            copied = encodeCopyToCaptureBuf(
+              enc,
+              sample.buffer,
+              sample.offset,
+              captureBuf,
+              slotOffset,
+              sample.byteLength
+            );
+            return true;
+          });
+          if (copied) {
+            sample.captured = true;
+            sample.captureBuf = captureBuf;
+            sample.captureOffset = slotOffset;
+            sample.captureDevice = device;
+            return true;
+          }
+          return false;
+        }
+      }
+
+      // Active render pass (or compute pass without a reopen helper): queue copy to run
+      // immediately once the active pass ends and before any subsequent compute pass overwrites clamp.ring.
+      pendingIndirectCopies.push({
+        sample,
+        buffer: sample.buffer,
+        offset: sample.offset,
+        captureBuf,
+        slotOffset,
+        byteLength: sample.byteLength,
+        device,
+      });
+      return false;
     }
 
     function reset() {
@@ -214,6 +389,14 @@
       msOutByBuf.clear();
       directPipeCounts.clear();
       indirectPipeCounts.clear();
+      probeCaptureSlotCount = 0;
+      pendingIndirectCopies.length = 0;
+    }
+
+    function destroy() {
+      reset();
+      destroyProbeCaptureBuf();
+      boundLostDevice = null;
     }
 
     function noteMsOutFromPass(ps, hashLabel, isCompute) {
@@ -240,8 +423,9 @@
       msOutSamples.push(rec);
     }
 
-    function recordIndirectSample(kind, pid, hashes, buffer, offset, byteLength) {
-      if (!buffer || indirectSamples.length >= MAX_INDIRECT_SAMPLES) return;
+    function recordIndirectSample(kind, pid, hashes, buffer, offset, byteLength, ps, processor) {
+      if (!buffer || indirectSamples.length >= maxReads) return;
+      if (!canCopyFromBuffer(buffer, offset, byteLength)) return;
       const pipeKey = kind + ':' + String(pid);
       const pCount = samplesPerPipe.get(pipeKey) || 0;
       if (pCount >= MAX_SAMPLES_PER_PIPELINE) return;
@@ -250,7 +434,7 @@
       if (seenIndirectKeys.has(dedupKey)) return;
       seenIndirectKeys.add(dedupKey);
       samplesPerPipe.set(pipeKey, pCount + 1);
-      indirectSamples.push({
+      const sample = {
         kind,
         pid,
         bufTag,
@@ -260,10 +444,20 @@
         buffer,
         offset: Number(offset) || 0,
         byteLength,
-      });
+        captured: false,
+        captureBuf: null,
+        captureOffset: 0,
+        captureDevice: null,
+      };
+      indirectSamples.push(sample);
+      captureSampleInStream(sample, ps, processor);
     }
 
     function noteIndirectDispatch(kind, pid, buffer, offset, ps, processor, gx, gy, gz) {
+      if (kind === 'flushPendingCopies') {
+        flushPendingIndirectCopies(ps);
+        return;
+      }
       const hashes = resolvePipelineHashes(processor, true, pid);
       if (kind === 'dispatch') {
         dispatchDirectCount += 1;
@@ -292,7 +486,7 @@
         indirectPipeCounts.set(pid, { pid, cs: hashes.cs, count: 1 });
       }
       noteMsOutFromPass(ps, hashes.cs, true);
-      recordIndirectSample('dispatchIndirect', pid, hashes, buffer, offset, 12);
+      recordIndirectSample('dispatchIndirect', pid, hashes, buffer, offset, 12, ps, processor);
     }
 
     function noteIndirectDraw(kind, pid, buffer, offset, ps, processor) {
@@ -302,7 +496,7 @@
       const hashes = resolvePipelineHashes(processor, false, pid);
       const renderTag = hashes.vs || hashes.fs || null;
       noteMsOutFromPass(ps, renderTag, false);
-      recordIndirectSample(kind, pid, hashes, buffer, offset, indexed ? 20 : 16);
+      recordIndirectSample(kind, pid, hashes, buffer, offset, indexed ? 20 : 16, ps, processor);
     }
 
     async function captureFrameIndirect(device, captureOpts) {
@@ -330,12 +524,20 @@
       let totalBytes = 0;
       for (let i = 0; i < snapshotIndirect.length; i += 1) {
         const s = snapshotIndirect[i];
-        if (!canCopyFromBuffer(s.buffer, s.offset, s.byteLength)) continue;
+        const useCaptured = Boolean(
+          s.captured === true &&
+            s.captureBuf &&
+            s.captureBuf.destroyed !== true &&
+            (!s.captureDevice || s.captureDevice === device)
+        );
+        const srcBuffer = useCaptured ? s.captureBuf : s.buffer;
+        const srcOffset = useCaptured ? s.captureOffset : s.offset;
+        if (!canCopyFromBuffer(srcBuffer, srcOffset, s.byteLength)) continue;
         copyJobs.push({
           role: 'indirect',
           meta: s,
-          srcBuffer: s.buffer,
-          srcOffset: s.offset,
+          srcBuffer,
+          srcOffset,
           dstOffset: totalBytes,
           byteLength: s.byteLength,
         });
@@ -490,13 +692,16 @@
     return {
       noteIndirectDispatch,
       noteIndirectDraw,
+      flushPendingIndirectCopies,
       captureFrameIndirect,
       reset,
+      destroy,
     };
   }
 
   const exportedApi = Object.freeze({
     MAX_INDIRECT_SAMPLES,
+    INDIRECT_SLOT_BYTES,
     MAX_SAMPLES_PER_PIPELINE,
     MAX_MS_OUT_BUFFERS,
     MS_OUT_READ_BYTES,

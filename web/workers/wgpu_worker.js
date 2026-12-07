@@ -85,10 +85,10 @@ const wgpuStagingPoolMod = resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', '
 const wgpuPresentSurfaceMod = resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
 const wgpuFallbackShadersMod =
   resolveWgpuSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
-const wgpuDeviceRecoveryMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
-const wgpuResourceOpsMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
+const wgpuDeviceRecoveryMod = resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
+const wgpuRecoveryGenMod = resolveWgpuSiblingModule('PlayGta6WgpuRecoveryGen', './wgpu_recovery_gen.js') || null;
+resolveWgpuSiblingModule('PlayGta6WgpuReplayLog', './wgpu_replay_log.js');
+const wgpuResourceOpsMod = resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
 const textureCopyTranscodeMod =
   resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
 const wgpuTextureTwinsMod =
@@ -683,9 +683,9 @@ class WgpuCommandProcessor {
     this._diagnosticsTracker =
       typeof WgpuDiagnosticsTracker === 'function'
         ? new WgpuDiagnosticsTracker({
-            skipShaders: options.skipShaders,
-            safeSkips: options.safeSkips === true,
-            processor: this,
+            skipShaders: options.skipShaders, safeSkips: options.safeSkips === true,
+            enableDetailedPacketTiming: options.enableDetailedPacketTiming,
+            packetTimingSampleStride: options.packetTimingSampleStride, processor: this,
           })
         : null;
     const ResourceOpsCtor =
@@ -1436,15 +1436,11 @@ class WgpuCommandProcessor {
       enablePassTimerOpt === true ||
       (enablePassTimerOpt !== false && deviceSupportsTimestampQuery(device))
     ) {
-      const PassTimerCtor = resolveSubsystemCtor(
-        options.GpuPassTimer,
-        'PlayGta6GpuTimer',
-        'GpuPassTimer',
-        './gpu_timer.js'
-      );
+      const PassTimerCtor = resolveSubsystemCtor(options.GpuPassTimer, 'PlayGta6GpuTimer', 'GpuPassTimer', './gpu_timer.js');
       if (PassTimerCtor) {
+        const autoStride = enablePassTimerOpt === true || (passTimerOpts && passTimerOpts.sampleStride !== undefined) ? null : 60;
         this._ownedSubsystemFactories.passTimer = (dev) =>
-          new PassTimerCtor({ ...(passTimerOpts || {}), device: dev });
+          new PassTimerCtor({ ...(autoStride ? { sampleStride: autoStride } : {}), ...(passTimerOpts || {}), device: dev });
         this.passTimer = this._ownedSubsystemFactories.passTimer(device);
         this._ownsPassTimer = true;
       }
@@ -3013,33 +3009,14 @@ class WgpuCommandProcessor {
     return this._deviceRecovery.touchReplayBindGroup(this, id);
   }
 
-  _evictOldestReplayBindGroup() {
-    return this._deviceRecovery.evictOldestReplayBindGroup(this);
-  }
-
-  _recordReplayPacket(opcode, view, payloadOffset, payloadBytes) {
-    return this._deviceRecovery.recordReplayPacket(this, opcode, view, payloadOffset, payloadBytes);
-  }
-
-  _recordReplayPacketsFrom(view, offset, endOffset = view.byteLength) {
-    return this._deviceRecovery.recordReplayPacketsFrom(this, view, offset, endOffset);
-  }
-
-  _forgetReplayResource(id) {
-    return this._deviceRecovery.forgetReplayResource(this, id);
-  }
-
-  _dropShadowBuffer(id) {
-    return this._deviceRecovery.dropShadowBuffer(this, id);
-  }
-
-  _recordShadowBufferWrite(view, payloadOffset, payloadBytes) {
-    return this._deviceRecovery.recordShadowBufferWrite(this, view, payloadOffset, payloadBytes);
-  }
-
-  _shadowWriteLength(shadow) {
-    return this._deviceRecovery.shadowWriteLength(this, shadow);
-  }
+  clearReplayLog() { return this._deviceRecovery.clearReplayLog(this); }
+  _evictOldestReplayBindGroup() { return this._deviceRecovery.evictOldestReplayBindGroup(this); }
+  _recordReplayPacket(opcode, view, payloadOffset, payloadBytes) { return this._deviceRecovery.recordReplayPacket(this, opcode, view, payloadOffset, payloadBytes); }
+  _recordReplayPacketsFrom(view, offset, endOffset = view.byteLength) { return this._deviceRecovery.recordReplayPacketsFrom(this, view, offset, endOffset); }
+  _forgetReplayResource(id) { return this._deviceRecovery.forgetReplayResource(this, id); }
+  _dropShadowBuffer(id) { return this._deviceRecovery.dropShadowBuffer(this, id); }
+  _recordShadowBufferWrite(view, payloadOffset, payloadBytes) { return this._deviceRecovery.recordShadowBufferWrite(this, view, payloadOffset, payloadBytes); }
+  _shadowWriteLength(shadow) { return this._deviceRecovery.shadowWriteLength(this, shadow); }
 
   _collectOrderedReplayEntries() {
     return this._deviceRecovery.collectOrderedReplayEntries(this);
@@ -3836,11 +3813,11 @@ class WgpuCommandProcessor {
       this._skippedDrawCount += 1;
       return;
     }
-    const t0 = dt && typeof dt.recordPassCmdDraw === 'function' ? defaultNowMs() : 0;
+    const hasDrawRec = Boolean(dt && typeof dt.recordPassCmdDraw === 'function');
+    const wantTime = hasDrawRec && (typeof dt.needsDrawTiming !== 'function' || dt.needsDrawTiming());
+    const t0 = wantTime ? defaultNowMs() : 0;
     const res = this._passDispatch.executePresentRenderDraw(this, drawOpName, cmd, isIndexed, indirectBuffer);
-    if (dt && typeof dt.recordPassCmdDraw === 'function') {
-      dt.recordPassCmdDraw(defaultNowMs() - t0);
-    }
+    if (hasDrawRec) dt.recordPassCmdDraw(wantTime ? defaultNowMs() - t0 : 0);
     return res;
   }
 
@@ -3969,6 +3946,7 @@ class WgpuCommandProcessor {
     return destroyProcessorResources(this);
   }
 }
+if (wgpuRecoveryGenMod && typeof wgpuRecoveryGenMod.installDeviceRecoveryGenApi === 'function') wgpuRecoveryGenMod.installDeviceRecoveryGenApi(WgpuCommandProcessor.prototype);
 
 const exportedApi = {
   WgpuCommandProcessor,

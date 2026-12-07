@@ -313,6 +313,52 @@ def _normalize_stage_params(raw_params: Any) -> list[dict[str, int]] | None:
     return normalized
 
 
+_VALID_ADDRESS_SOURCE_KINDS = frozenset(("root_param", "root_constants", "user_data"))
+MAX_ADDRESS_SOURCES = 256
+
+
+def _normalize_address_sources(raw_sources: Any) -> list[dict[str, Any]] | None:
+    """Validate and normalize RT arena `address_sources` arrays matching `stage_reflection.cpp`."""
+    if not isinstance(raw_sources, list) or len(raw_sources) > MAX_ADDRESS_SOURCES:
+        return None
+    merged: dict[tuple[str, int, int], tuple[int, bool]] = {}
+    for item in raw_sources:
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("kind")
+        index = item.get("index")
+        if type(kind) is not str or kind not in _VALID_ADDRESS_SOURCE_KINDS or not _u32(index):
+            return None
+        dword = item.get("dword", 0)
+        if not _u32(dword):
+            return None
+        if kind != "root_constants" and dword != 0:
+            return None
+        extent = item.get("extent", 1)
+        if type(extent) is not int or extent < 1 or extent > 0xFFFFFFFFFFFFFFFF:
+            return None
+        bvh_root = item.get("bvh_root", False)
+        if not isinstance(bvh_root, bool):
+            return None
+        key = (kind, index, dword if kind == "root_constants" else 0)
+        prev = merged.get(key)
+        if prev is None:
+            merged[key] = (extent, bvh_root)
+        else:
+            merged[key] = (max(prev[0], extent), prev[1] or bvh_root)
+    normalized: list[dict[str, Any]] = []
+    for (kind, index, dword), (extent, bvh_root) in sorted(merged.items()):
+        rec: dict[str, Any] = {"kind": kind, "index": index}
+        if kind == "root_constants" or dword != 0:
+            rec["dword"] = dword
+        if extent > 1:
+            rec["extent"] = extent
+        if bvh_root:
+            rec["bvh_root"] = True
+        normalized.append(rec)
+    return normalized
+
+
 def _cb_index_stride_ok(stride: Any) -> bool:
     """Whether `stride` is 1 (dword-masked byte offset) or a positive multiple of 4 (#663)."""
     return _u32(stride) and (stride == 1 or (stride > 0 and stride % 4 == 0))
@@ -947,6 +993,12 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             return key, None, "malformed ps_inputs"
         if ps_inputs:
             out["ps_inputs"] = ps_inputs
+    if "address_sources" in entry and entry["address_sources"] is not None:
+        address_sources = _normalize_address_sources(entry["address_sources"])
+        if address_sources is None:
+            return key, None, "malformed address_sources"
+        if address_sources:
+            out["address_sources"] = address_sources
     return key, out, ""
 
 
@@ -1599,6 +1651,9 @@ def _load_sidecar_doc(path: Path, *, label: str, allow_missing: bool) -> tuple[i
             ps_inputs = _normalize_stage_params(v["ps_inputs"])
             if ps_inputs is None or (ps_inputs and stage_val != "fragment"):
                 raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed ps_inputs")
+        if "address_sources" in v and v["address_sources"] is not None:
+            if _normalize_address_sources(v["address_sources"]) is None:
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed address_sources")
         validated[k] = v
     return version, validated
 

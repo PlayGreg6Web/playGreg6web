@@ -12,7 +12,9 @@
 #include "gpu/frame_time_hist.h"
 #include "gpu/present_pacing.h"
 #include "gpu/present_samples.h"
+#include "guest/boot.h"
 #include "os/host_sleep.h"
+#include "wasm_boot.h"
 
 namespace {
 
@@ -125,37 +127,28 @@ void test_title_driven_no_phase_beat_at_or_below_60hz() {
     CHECK(s.presents == 11 && s.immediate == 11 && s.waits == 0 && s.wait_us == 0);
 }
 
-void test_title_driven_caps_unpaced_bursts_at_60hz() {
+void test_title_driven_no_double_wait_by_default() {
     PresentPacer p;
     FakeClock c;
     c.install(p);
     p.set_title_driven(true);
+    CHECK(!p.honor_interval());
 
     const auto t0 = c.origin + std::chrono::milliseconds(5);
     c.now = t0;
-    // First present is immediate.
+    // Default title-driven mode skips PresentPacer sleeps completely (FramePacer owns pacing),
+    // even for back-to-back or tight-spacing presents with interval > 0.
     CHECK(p.present(1) == p.vblank_at(t0));
-    CHECK(c.sleeps.empty() && p.stats().immediate == 1 && p.stats().waits == 0);
-
-    // Back-to-back 0 ms burst: held to 1-vblank minimum gap from t0 (not quantized to vblank grid).
-    CHECK(p.present(1) == p.vblank_at(t0 + kV));
-    CHECK(c.now == t0 + kV);
-    CHECK(c.sleeps.size() == 1 && c.sleeps[0] == t0 + kV);
-
-    // Next present arrives 2 ms later with interval == 2: still capped at 1-vblank minimum gap (60 Hz).
+    CHECK(p.present(1) == p.vblank_at(t0));
     c.now += std::chrono::milliseconds(2);
-    CHECK(p.present(2) == p.vblank_at(t0 + 2 * kV));
-    CHECK(c.now == t0 + 2 * kV);
-    CHECK(c.sleeps.size() == 2 && c.sleeps[1] == t0 + 2 * kV);
-
-    // Rapid burst of 10 presents at 0 ms spacing advances clock by 10 vblanks (<= 60 Hz).
-    const auto burst_start = c.now;
+    CHECK(p.present(2) == p.vblank_at(t0 + std::chrono::milliseconds(2)));
     for (int i = 0; i < 10; ++i) {
         (void)p.present(1);
     }
-    CHECK(c.now == burst_start + 10 * kV);
+    CHECK(c.now == t0 + std::chrono::milliseconds(2));
+    CHECK(c.sleeps.empty());
     const auto s = p.stats();
-    CHECK(s.presents == 13 && s.immediate == 1 && s.waits == 12 && s.wait_us > 0);
+    CHECK(s.presents == 13 && s.immediate == 13 && s.waits == 0 && s.wait_us == 0);
 }
 
 void test_title_driven_honor_interval() {
@@ -186,7 +179,7 @@ void test_title_driven_honor_interval() {
     const auto before = c.sleeps.size();
     (void)p.present(0);
     CHECK(c.sleeps.size() == before);
-    // Default (min1) at interval 2 is 1 vblank apart.
+    // Default (!honor_interval) in title-driven mode skips PresentPacer sleep (no double-wait).
     PresentPacer q;
     FakeClock d;
     d.install(q);
@@ -195,7 +188,7 @@ void test_title_driven_honor_interval() {
     const auto s0 = d.now;
     (void)q.present(2);
     (void)q.present(2);
-    CHECK(d.now == s0 + kV);
+    CHECK(d.now == s0 && d.sleeps.empty() && q.stats().waits == 0);
 }
 
 void test_title_driven_interval_zero_remains_immediate() {
@@ -281,6 +274,7 @@ void test_long_stall_and_oversleep_recovery() {
                                 },
                                 origin);
         p.set_title_driven(true);
+        p.set_honor_interval(true);
         (void)p.present(1);
 
         // Simulate a 250-second long-session stall (e.g. tab pause / shader compile): immediate!
@@ -337,6 +331,7 @@ void test_early_wakeup_and_backward_clock_step() {
                             },
                             origin);
     p.set_title_driven(true);
+    p.set_honor_interval(true);
     (void)p.present(1);
 
     // 10 consecutive early wakeups: every sleep lead stays strictly <= 1 vblank.
@@ -379,6 +374,7 @@ void test_concurrent_callers_and_mid_sleep_reset() {
                             },
                             origin);
     p.set_title_driven(true);
+    p.set_honor_interval(true);
     (void)p.present(1);  // anchor at fixed_now
 
     std::thread t1([&] { (void)p.present(1); });
@@ -434,6 +430,128 @@ void test_mode_transitions_and_reset_hygiene() {
     CHECK(!p.honor_interval());
     CHECK(!p.title_driven());
     CHECK(p.enabled());
+}
+
+std::atomic<uint64_t> g_disabled_observer_calls{0};
+void disabled_fast_path_observer() {
+    g_disabled_observer_calls.fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_disabled_fast_path_zero_syscalls_zero_stalls() {
+    PresentPacer p;
+    Clock::time_point origin = Clock::time_point{} + std::chrono::hours(1);
+    std::atomic<uint64_t> now_calls{0};
+    std::atomic<uint64_t> sleep_calls{0};
+    p.set_clock_for_testing(
+        [&] {
+            now_calls.fetch_add(1, std::memory_order_relaxed);
+            return origin + std::chrono::milliseconds(5);
+        },
+        [&](Clock::time_point) { sleep_calls.fetch_add(1, std::memory_order_relaxed); },
+        origin);
+    g_disabled_observer_calls.store(0, std::memory_order_relaxed);
+    p.set_observer(&disabled_fast_path_observer);
+    p.set_enabled(false);
+    CHECK(!p.enabled());
+
+    // Disabled fast path must not invoke the clock or sleep syscalls, for any sync interval,
+    // while still notifying the observer (FIRST_PRESENT / frame telemetry).
+    constexpr uint32_t kIntervals[] = {0u, 1u, 2u, 6u};
+    for (int i = 0; i < 1000; ++i) {
+        CHECK(p.present(kIntervals[i % 4]) == 0u);
+    }
+    CHECK(now_calls.load(std::memory_order_relaxed) == 0u);
+    CHECK(sleep_calls.load(std::memory_order_relaxed) == 0u);
+    CHECK(g_disabled_observer_calls.load(std::memory_order_relaxed) == 1000u);
+    const auto s_off = p.stats();
+    CHECK(s_off.presents == 0u && s_off.waits == 0u && s_off.wait_us == 0u && s_off.immediate == 0u);
+
+    // Re-enabling restores normal pacing; disabling again returns to the zero-syscall fast path.
+    p.set_enabled(true);
+    CHECK(p.enabled());
+    CHECK(p.present(1) == 1u);
+    CHECK(now_calls.load(std::memory_order_relaxed) == 2u);  // before + after sleep
+    CHECK(sleep_calls.load(std::memory_order_relaxed) == 1u);
+    CHECK(p.stats().presents == 1u && p.stats().waits == 1u);
+
+    p.set_enabled(false);
+    const uint64_t now_before = now_calls.load(std::memory_order_relaxed);
+    const uint64_t sleep_before = sleep_calls.load(std::memory_order_relaxed);
+    for (int i = 0; i < 16; ++i) {
+        CHECK(p.present(1) == 0u);
+    }
+    CHECK(now_calls.load(std::memory_order_relaxed) == now_before);
+    CHECK(sleep_calls.load(std::memory_order_relaxed) == sleep_before);
+    p.set_observer(nullptr);
+}
+
+void test_browser_default_and_explicit_override() {
+    using playgta6::boot::WasmBootConfig;
+    using playgta6::guest::BootConfig;
+    using playgta6::guest::apply_boot_options_json;
+    using playgta6::guest::default_present_pacing;
+    using playgta6::guest::kDefaultPresentPacing;
+    using playgta6::guest::parse_present_pacing_arg;
+
+    // Platform policy: Emscripten/browser builds default to false (avoiding 60 Hz wall-clock
+    // double-pacing on top of Chrome's OffscreenCanvas compositor); native builds keep true.
+    CHECK(default_present_pacing(/*is_emscripten=*/true) == false);
+    CHECK(default_present_pacing(/*is_emscripten=*/false) == true);
+#ifdef __EMSCRIPTEN__
+    CHECK(kDefaultPresentPacing == false);
+#else
+    CHECK(kDefaultPresentPacing == true);
+#endif
+    const BootConfig default_cfg{};
+    CHECK(default_cfg.present_pacing == kDefaultPresentPacing);
+
+    // Omitting "present_pacing" in boot-options.json preserves the platform default.
+    {
+        BootConfig browser_cfg{};
+        browser_cfg.present_pacing = default_present_pacing(true);
+        CHECK(apply_boot_options_json(R"({"max_wall_ms": 5000})", browser_cfg));
+        CHECK(browser_cfg.present_pacing == false);
+
+        // Explicit opt-in enables pacing on browser builds.
+        CHECK(apply_boot_options_json(R"({"present_pacing": true})", browser_cfg));
+        CHECK(browser_cfg.present_pacing == true);
+
+        // Invalid non-boolean values leave the current setting untouched.
+        CHECK(apply_boot_options_json(R"({"present_pacing": "yes"})", browser_cfg));
+        CHECK(browser_cfg.present_pacing == true);
+    }
+    {
+        BootConfig native_cfg{};
+        native_cfg.present_pacing = default_present_pacing(false);
+        CHECK(apply_boot_options_json(R"({"max_wall_ms": 5000})", native_cfg));
+        CHECK(native_cfg.present_pacing == true);
+
+        // Explicit opt-out disables pacing on native builds.
+        CHECK(apply_boot_options_json(R"({"present_pacing": false})", native_cfg));
+        CHECK(native_cfg.present_pacing == false);
+    }
+
+    // Explicit CLI flag parsing (--present-pacing=1 / --no-present-pacing).
+    bool parsed = false;
+    CHECK(parse_present_pacing_arg("--present-pacing", parsed) && parsed == true);
+    parsed = false;
+    CHECK(parse_present_pacing_arg("--present-pacing=1", parsed) && parsed == true);
+    parsed = false;
+    CHECK(parse_present_pacing_arg("--present-pacing=true", parsed) && parsed == true);
+    parsed = true;
+    CHECK(parse_present_pacing_arg("--present-pacing=0", parsed) && parsed == false);
+    parsed = true;
+    CHECK(parse_present_pacing_arg("--present-pacing=false", parsed) && parsed == false);
+    parsed = true;
+    CHECK(parse_present_pacing_arg("--no-present-pacing", parsed) && parsed == false);
+    parsed = true;
+    CHECK(!parse_present_pacing_arg("--present-pacing=invalid", parsed) && parsed == true);
+    CHECK(!parse_present_pacing_arg("--title-args=foo", parsed) && parsed == true);
+    CHECK(!parse_present_pacing_arg("", parsed) && parsed == true);
+
+    // WasmBootConfig leaves override unset (-1) so BootConfig / boot-options.json govern by default.
+    const WasmBootConfig wasm_cfg{};
+    CHECK(wasm_cfg.present_pacing_override == -1);
 }
 
 }  // namespace
@@ -598,7 +716,7 @@ int main() {
     test_interval_n_and_missed_vblanks();
     test_immediate_and_off();
     test_title_driven_no_phase_beat_at_or_below_60hz();
-    test_title_driven_caps_unpaced_bursts_at_60hz();
+    test_title_driven_no_double_wait_by_default();
     test_title_driven_honor_interval();
     test_title_driven_interval_zero_remains_immediate();
     test_interval_clamp_and_overflow_safety();
@@ -606,6 +724,8 @@ int main() {
     test_early_wakeup_and_backward_clock_step();
     test_concurrent_callers_and_mid_sleep_reset();
     test_mode_transitions_and_reset_hygiene();
+    test_disabled_fast_path_zero_syscalls_zero_stalls();
+    test_browser_default_and_explicit_override();
     test_present_samples_ring();
     test_frame_time_hist();
     test_host_sleep_is_precise();

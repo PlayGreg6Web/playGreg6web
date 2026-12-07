@@ -503,7 +503,7 @@ test('r32uint -> r32float/r16float bitcast twin: 2D array, 3D volume depthSlice,
   assert.equal(mgr.canCreateTwinForFormat('r32uint', 'r32uint', 'float'), true);
   assert.equal(mgr.canCreateTwinForFormat('r32uint', 'r32uint', 'depth'), false);
   assert.equal(mgr.canCreateTwinForFormat('r32uint', 'r32uint', 'uint'), false);
-  assert.equal(mgr.canCreateTwinForFormat('r32uint', 'r32uint', 'unfilterable-float'), false);
+  assert.equal(mgr.canCreateTwinForFormat('r32uint', 'r32uint', 'unfilterable-float'), true);
 
   // 2D-array + 2 mips r32uint
   const tex2d = gpuF32.device.createTexture({

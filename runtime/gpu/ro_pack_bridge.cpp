@@ -390,22 +390,30 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
     }
 }
 
+CopyPassParams copy_pass_params(const CopyOp& op) {
+    CopyPassParams params{};
+    params.src_word_offset = static_cast<uint32_t>(op.src_byte_offset / 4ull);
+    params.dst_word_offset = static_cast<uint32_t>(op.dst_byte_offset / 4ull);
+    params.word_count = op.word_len;
+    params.stride = copy_dispatch_workgroups(op.word_len) * kCopyWorkgroupSize;
+    return params;
+}
+
 void emit_copy_dispatch(CommandEncoder& encoder,
                         uint32_t copy_pipeline_id,
                         uint32_t copy_bind_group_id,
                         uint32_t params_ring_id,
                         uint32_t params_ring_offset,
-                        const CopyOp& op) {
+                        const CopyOp& op,
+                        bool write_params) {
     if (op.word_len == 0u || copy_pipeline_id == 0u || copy_bind_group_id == 0u || params_ring_id == 0u) {
         return;
     }
     const uint32_t groups = copy_dispatch_workgroups(op.word_len);
-    CopyPassParams params{};
-    params.src_word_offset = static_cast<uint32_t>(op.src_byte_offset / 4ull);
-    params.dst_word_offset = static_cast<uint32_t>(op.dst_byte_offset / 4ull);
-    params.word_count = op.word_len;
-    params.stride = groups * kCopyWorkgroupSize;
-    encoder.write_buffer(params_ring_id, params_ring_offset, &params, sizeof(params));
+    if (write_params) {
+        const CopyPassParams params = copy_pass_params(op);
+        encoder.write_buffer(params_ring_id, params_ring_offset, &params, sizeof(params));
+    }
     encoder.set_compute_pipeline(copy_pipeline_id);
     const GpuSetBindGroup2Payload set{0u, copy_bind_group_id, 1u, 0u};
     encoder.emit_pod_with_tail(GpuOpcode::SetBindGroup2, set, &params_ring_offset, sizeof(params_ring_offset));

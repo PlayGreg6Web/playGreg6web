@@ -4069,7 +4069,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             cls = d3d::DescriptorRangeType::Sampler;
             reg = space = d3d::kNoIndex;
             lb.join.inline_sampler = true;
-            lb.join.sampler = desc;
+            lb.join.sampler = gfx10::d3d12_from_sampler_for_comparison(
+                gfx10::decode_sampler(sw.data()), b.kind == ReflectedBindingKind::ComparisonSampler);
         } else if (b.source == ReflectedSource::Unresolved) {
             if (!allow_unresolved_storage &&
                 (b.kind == ReflectedBindingKind::Storage || b.kind == ReflectedBindingKind::StorageTexture)) {
@@ -4100,16 +4101,10 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             }
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
-            const uint32_t ss_idx = b.static_sampler();
-            if (ss_idx < rs.static_samplers.size()) {
-                reg = rs.static_samplers[ss_idx].shader_register;
-                space = rs.static_samplers[ss_idx].register_space;
-            } else {
-                // A sampler the console stage builds from constants in its code: the root
-                // signature has no static sampler for it. Bound as the default sampler (an
-                // unresolved join binds null, i.e. the worker's default), not a join failure.
-                reg = space = d3d::kNoIndex;
-            }
+            const d3d::StaticSamplerDesc* ss = d3d::pick_static_sampler(
+                rs, compute, visibility, b.static_sampler(), b.kind == ReflectedBindingKind::ComparisonSampler);
+            reg = ss != nullptr ? ss->shader_register : d3d::kNoIndex;
+            space = ss != nullptr ? ss->register_space : d3d::kNoIndex;
         } else {
             const uint32_t b_user_sgpr = b.user_sgpr();
             const uint32_t b_table_byte_offset = b.table_byte_offset();
@@ -4248,6 +4243,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                         reg = space = 0;
                         lb.join.table_parameter = static_cast<uint32_t>(pi);
                         lb.join.table_slot = slot_index;
+                        lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
                         is_outside_rs = true;
                     }
                     break;
@@ -4261,6 +4257,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                     reg = p.shader_register;
                     space = p.register_space;
                     lb.join.root_constants = true;
+                    lb.join.root_constants_dword_offset = into;
                     break;
                 case ReflectedSource::RootDescriptor:
                     if (p.parameter_type == d3d::RootParameterType::Cbv) {

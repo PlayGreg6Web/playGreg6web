@@ -32,6 +32,9 @@ fn pg6_fault(page: u32) {
 // Resolves a 40-bit address through the two-level page directory once. Returns 0u on fault.
 fn pg6_resolve(addr: vec2<u32>) -> u32 {
     let page = (addr.x >> 16u) | ((addr.y & 0xffu) << 16u);
+    if (page == 0u) {
+        return 0u;
+    }
     let t = pg6_arena_dir[page >> 12u];
     if (t == 0u) {
         pg6_fault(page);
@@ -185,6 +188,12 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     let kind = node.x & 7u;
     if (kind >= 6u) {
         return pg6_tri_miss();
+    }
+    if ((desc.x | (desc.y & 0xffu)) == 0u && ((desc.w >> 28u) != 8u || node.y == 0u)) {
+        if (kind < 4u) {
+            return pg6_tri_miss();
+        }
+        return vec4<u32>(0xffffffffu);
     }
     let nan_ray = pg6_isnan(extent) || pg6_vec_nan(origin) || pg6_vec_nan(dir) || pg6_vec_nan(inv_dir);
     // address = (base256 << 8) + ((ptr >> 3) << 6), 40 bits (guaranteed 64-byte aligned)

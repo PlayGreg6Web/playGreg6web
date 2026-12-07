@@ -42,7 +42,8 @@
   };
 
   // Multi-channel ITU-R BS.775 downmix, soft-clip limiter, and resampling safeguards.
-  const DEFAULT_SOFT_CLIP_KNEE = 0.95;
+  // Default knee = 1.0 provides 100% bit-exact linear passthrough on valid [-1.0, 1.0] PCM.
+  const DEFAULT_SOFT_CLIP_KNEE = 1.0;
   const ITU_BS775_CENTER_GAIN = Math.SQRT1_2;
   const ITU_BS775_SURROUND_GAIN = Math.SQRT1_2;
   const ITU_BS775_LFE_GAIN = 0.0;
@@ -1230,17 +1231,34 @@
     return extracted.pcm;
   }
 
+  function softLimitPositive(absVal, knee, headroom) {
+    if (headroom <= 0.0) {
+      return 1.0;
+    }
+    const compressed = knee + headroom * Math.tanh((absVal - knee) / headroom);
+    return compressed > 1.0 ? 1.0 : compressed;
+  }
+
+  function catmullRom(y0, y1, y2, y3, t) {
+    const c1 = 0.5 * (y2 - y0);
+    const c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    const c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    return ((c3 * t + c2) * t + c1) * t + y1;
+  }
+
   /**
    * Smooth C1-continuous soft-clip peak limiter backed by Math.tanh.
+   * Default knee = 1.0 passes valid full-scale [-1.0, 1.0] PCM 100% bit-exact
+   * linearly and limits overflow peaks strictly for |x| > 1.0.
    * Non-finite inputs (NaN / +-Infinity) are sanitized to 0.0.
    *
    * @param {number} x
-   * @param {number} [knee=0.95]
+   * @param {number} [knee=1.0]
    * @returns {number}
    */
   function softClipSample(x, knee = DEFAULT_SOFT_CLIP_KNEE) {
-    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee >= 1.0) {
-      throw new RangeError(`knee must be in [0, 1), got ${knee}`);
+    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee > 1.0) {
+      throw new RangeError(`knee must be in [0, 1], got ${knee}`);
     }
     if (!Number.isFinite(x)) {
       return 0.0;
@@ -1250,8 +1268,7 @@
       return x;
     }
     const headroom = 1.0 - knee;
-    const compressed = knee + headroom * Math.tanh((absX - knee) / headroom);
-    const bounded = compressed > 1.0 ? 1.0 : compressed;
+    const bounded = softLimitPositive(absX, knee, headroom);
     return x < 0 ? -bounded : bounded;
   }
 
@@ -1789,8 +1806,8 @@
       knee = kneeOrOptions;
     }
 
-    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee >= 1.0) {
-      throw new RangeError(`knee must be in [0, 1), got ${knee}`);
+    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee > 1.0) {
+      throw new RangeError(`knee must be in [0, 1], got ${knee}`);
     }
 
     let n;
@@ -1815,12 +1832,10 @@
         samples[i] = 0.0;
         nonFiniteSanitized += 1;
       } else if (s > knee) {
-        const compressed = knee + headroom * Math.tanh((s - knee) / headroom);
-        samples[i] = compressed > 1.0 ? 1.0 : compressed;
+        samples[i] = softLimitPositive(s, knee, headroom);
         softClippedSamples += 1;
       } else if (s < negKnee) {
-        const compressed = knee + headroom * Math.tanh((-s - knee) / headroom);
-        samples[i] = compressed > 1.0 ? -1.0 : -compressed;
+        samples[i] = -softLimitPositive(-s, knee, headroom);
         softClippedSamples += 1;
       }
     }
@@ -1883,8 +1898,8 @@
         : opts.knee !== undefined
           ? opts.knee
           : DEFAULT_SOFT_CLIP_KNEE;
-    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee >= 1.0) {
-      throw new RangeError(`limiterKnee must be in [0, 1), got ${knee}`);
+    if (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee > 1.0) {
+      throw new RangeError(`limiterKnee must be in [0, 1], got ${knee}`);
     }
 
     let src;
@@ -1954,23 +1969,19 @@
         if (softClip) {
           if (rawL > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
-            outL = c > 1.0 ? 1.0 : c;
+            outL = softLimitPositive(rawL, knee, headroom);
           } else if (rawL < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
-            outL = c > 1.0 ? -1.0 : -c;
+            outL = -softLimitPositive(-rawL, knee, headroom);
           } else {
             outL = rawL;
           }
           if (rawR > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
-            outR = c > 1.0 ? 1.0 : c;
+            outR = softLimitPositive(rawR, knee, headroom);
           } else if (rawR < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
-            outR = c > 1.0 ? -1.0 : -c;
+            outR = -softLimitPositive(-rawR, knee, headroom);
           } else {
             outR = rawR;
           }
@@ -2023,23 +2034,19 @@
         if (softClip) {
           if (rawL > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
-            outL = c > 1.0 ? 1.0 : c;
+            outL = softLimitPositive(rawL, knee, headroom);
           } else if (rawL < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
-            outL = c > 1.0 ? -1.0 : -c;
+            outL = -softLimitPositive(-rawL, knee, headroom);
           } else {
             outL = rawL;
           }
           if (rawR > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
-            outR = c > 1.0 ? 1.0 : c;
+            outR = softLimitPositive(rawR, knee, headroom);
           } else if (rawR < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
-            outR = c > 1.0 ? -1.0 : -c;
+            outR = -softLimitPositive(-rawR, knee, headroom);
           } else {
             outR = rawR;
           }
@@ -2084,23 +2091,19 @@
         if (softClip) {
           if (rawL > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
-            outL = c > 1.0 ? 1.0 : c;
+            outL = softLimitPositive(rawL, knee, headroom);
           } else if (rawL < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
-            outL = c > 1.0 ? -1.0 : -c;
+            outL = -softLimitPositive(-rawL, knee, headroom);
           } else {
             outL = rawL;
           }
           if (rawR > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
-            outR = c > 1.0 ? 1.0 : c;
+            outR = softLimitPositive(rawR, knee, headroom);
           } else if (rawR < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
-            outR = c > 1.0 ? -1.0 : -c;
+            outR = -softLimitPositive(-rawR, knee, headroom);
           } else {
             outR = rawR;
           }
@@ -2134,23 +2137,19 @@
         if (softClip) {
           if (rawL > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
-            outL = c > 1.0 ? 1.0 : c;
+            outL = softLimitPositive(rawL, knee, headroom);
           } else if (rawL < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
-            outL = c > 1.0 ? -1.0 : -c;
+            outL = -softLimitPositive(-rawL, knee, headroom);
           } else {
             outL = rawL;
           }
           if (rawR > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
-            outR = c > 1.0 ? 1.0 : c;
+            outR = softLimitPositive(rawR, knee, headroom);
           } else if (rawR < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
-            outR = c > 1.0 ? -1.0 : -c;
+            outR = -softLimitPositive(-rawR, knee, headroom);
           } else {
             outR = rawR;
           }
@@ -2180,12 +2179,10 @@
         if (softClip) {
           if (m > knee) {
             clipped += 2;
-            const c = knee + headroom * Math.tanh((m - knee) / headroom);
-            outM = c > 1.0 ? 1.0 : c;
+            outM = softLimitPositive(m, knee, headroom);
           } else if (m < negKnee) {
             clipped += 2;
-            const c = knee + headroom * Math.tanh((-m - knee) / headroom);
-            outM = c > 1.0 ? -1.0 : -c;
+            outM = -softLimitPositive(-m, knee, headroom);
           } else {
             outM = m;
           }
@@ -2218,9 +2215,40 @@
     return out;
   }
 
+  function saveResamplerCarryFrames(state, src, srcFrames, channels) {
+    const needed = channels * 2;
+    let prev = state.prevFrames;
+    if (!(prev instanceof Float32Array) || prev.length < needed) {
+      prev = new Float32Array(needed);
+      state.prevFrames = prev;
+      state.prevCount = 0;
+    }
+    const hadCarry = state.prevChannels === channels && state.prevCount > 0;
+    if (srcFrames >= 2) {
+      const b0 = (srcFrames - 2) * channels;
+      const b1 = (srcFrames - 1) * channels;
+      for (let c = 0; c < channels; c++) {
+        const v0 = src[b0 + c], v1 = src[b1 + c];
+        prev[c] = v0 - v0 === 0 ? v0 : 0.0;
+        prev[channels + c] = v1 - v1 === 0 ? v1 : 0.0;
+      }
+      state.prevCount = 2;
+    } else if (srcFrames === 1) {
+      for (let c = 0; c < channels; c++) {
+        if (hadCarry) prev[c] = prev[channels + c];
+        const v1 = src[c];
+        prev[channels + c] = v1 - v1 === 0 ? v1 : 0.0;
+      }
+      state.prevCount = hadCarry ? 2 : 1;
+    }
+    state.prevChannels = channels;
+  }
+
   /**
-   * Smooth linear PCM resampler with safeguards for 44.1 kHz <-> 48 kHz and
-   * general Bink2 / XAudio2 sample-rate conversions.
+   * Smooth 4-tap Catmull-Rom (cubic Hermite) PCM resampler with chunk-boundary
+   * frame carry and safeguards for 44.1 kHz <-> 48 kHz and general Bink2 / XAudio2
+   * sample-rate conversions. Zero allocations when `opts.scratch` and pre-allocated
+   * `opts.state.prevFrames` are provided.
    *
    * @param {Float32Array|ArrayBuffer|SharedArrayBuffer|ArrayBufferView|number[]} samples
    * @param {number} channels Interleaved channel count (1..8).
@@ -2282,8 +2310,8 @@
         : opts.knee !== undefined
           ? opts.knee
           : DEFAULT_SOFT_CLIP_KNEE;
-    if (softClip && (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee >= 1.0)) {
-      throw new RangeError(`limiterKnee must be in [0, 1), got ${knee}`);
+    if (softClip && (typeof knee !== 'number' || !Number.isFinite(knee) || knee < 0 || knee > 1.0)) {
+      throw new RangeError(`limiterKnee must be in [0, 1], got ${knee}`);
     }
 
     let src;
@@ -2320,12 +2348,29 @@
     const EPS = 1e-12;
     let clipped = 0;
 
-    const startPhase =
-      state && typeof state.phase === 'number' && Number.isFinite(state.phase) && state.phase >= 0
+    const prevFrames =
+      state &&
+      state.prevFrames instanceof Float32Array &&
+      state.prevChannels === channels &&
+      state.prevFrames.length >= channels * 2 &&
+      state.prevCount > 0
+        ? state.prevFrames
+        : null;
+    const prevCount = prevFrames ? (state.prevCount >= 2 ? 2 : 1) : 0;
+    const minPhase = prevCount > 0 ? -1.0 : 0.0;
+
+    let startPhase =
+      state &&
+      typeof state.phase === 'number' &&
+      Number.isFinite(state.phase) &&
+      state.phase >= minPhase - EPS
         ? state.phase
         : 0.0;
+    if (startPhase < minPhase) {
+      startPhase = minPhase;
+    }
 
-    if (srcSampleRate === dstSampleRate && startPhase < EPS) {
+    if (srcSampleRate === dstSampleRate && Math.abs(startPhase) < EPS) {
       if (srcFrames > maxOutputFrames) {
         throw new RangeError(
           `Resampled output (${srcFrames} frames) exceeds maxOutputFrames (${maxOutputFrames})`
@@ -2353,12 +2398,10 @@
             nanSanitized += 1;
           } else if (v > knee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((v - knee) / headroom);
-            v = c > 1.0 ? 1.0 : c;
+            v = softLimitPositive(v, knee, headroom);
           } else if (v < negKnee) {
             clipped += 1;
-            const c = knee + headroom * Math.tanh((-v - knee) / headroom);
-            v = c > 1.0 ? -1.0 : -c;
+            v = -softLimitPositive(-v, knee, headroom);
           }
           out[i] = v;
         }
@@ -2374,6 +2417,7 @@
         }
       }
       if (state) {
+        saveResamplerCarryFrames(state, src, srcFrames, channels);
         state.phase = 0.0;
       }
       if (opts.stats && typeof opts.stats === 'object') {
@@ -2384,15 +2428,31 @@
     }
 
     const step = srcSampleRate / dstSampleRate;
-    if (srcFrames - startPhase <= EPS) {
-      if (state) {
+    const lastFrame = srcFrames - 1;
+    let outFrames;
+    if (state !== null) {
+      if (lastFrame - startPhase < -EPS) {
+        saveResamplerCarryFrames(state, src, srcFrames, channels);
         const rem = startPhase - srcFrames;
-        state.phase = rem > EPS ? rem : 0.0;
+        state.phase = Math.abs(rem) < EPS ? 0.0 : rem;
+        return EMPTY_FLOAT32;
       }
-      return EMPTY_FLOAT32;
+      outFrames = Math.floor((lastFrame - startPhase + EPS) / step) + 1;
+    } else {
+      if (srcFrames - startPhase <= EPS) {
+        return EMPTY_FLOAT32;
+      }
+      outFrames = Math.floor((srcFrames - startPhase - EPS) / step) + 1;
     }
-
-    const outFrames = Math.floor((srcFrames - startPhase - EPS) / step) + 1;
+    const targetOut =
+      typeof opts.targetOutputFrames === 'number' &&
+      Number.isFinite(opts.targetOutputFrames) &&
+      opts.targetOutputFrames > 0
+        ? Math.floor(opts.targetOutputFrames)
+        : 0;
+    if (targetOut > 0 && outFrames > targetOut) {
+      outFrames = targetOut;
+    }
     if (outFrames > maxOutputFrames) {
       throw new RangeError(
         `Resampled output (${outFrames} frames) exceeds maxOutputFrames (${maxOutputFrames})`
@@ -2411,7 +2471,6 @@
     } else {
       out = new Float32Array(outSampleCount);
     }
-    const lastFrame = srcFrames - 1;
     const negKnee = -knee;
     const headroom = 1.0 - knee;
 
@@ -2419,94 +2478,106 @@
       for (let f = 0; f < outFrames; f++) {
         const pos = startPhase + f * step;
         let i0 = Math.floor(pos);
-        if (i0 < 0) i0 = 0;
+        if (i0 < -1) i0 = -1;
         else if (i0 > lastFrame) i0 = lastFrame;
+        if (i0 === -1 && prevCount < 1) i0 = 0;
         const frac = pos - i0;
-        const base0 = i0 << 1;
-        let l0 = src[base0];
-        let r0 = src[base0 + 1];
-        if (l0 - l0 !== 0) { l0 = 0.0; nanSanitized += 1; }
-        if (r0 - r0 !== 0) { r0 = 0.0; nanSanitized += 1; }
-        const outBase = f << 1;
-        if (frac <= 0 || i0 >= lastFrame) {
-          out[outBase] = l0;
-          out[outBase + 1] = r0;
+        let l1, r1;
+        if (i0 < 0) {
+          l1 = prevFrames[2];
+          r1 = prevFrames[3];
         } else {
-          const base1 = (i0 + 1) << 1;
-          let l1 = src[base1];
-          let r1 = src[base1 + 1];
+          const b1 = i0 << 1;
+          l1 = src[b1];
+          r1 = src[b1 + 1];
           if (l1 - l1 !== 0) { l1 = 0.0; nanSanitized += 1; }
           if (r1 - r1 !== 0) { r1 = 0.0; nanSanitized += 1; }
-          let vL = l0 + (l1 - l0) * frac;
-          let vR = r0 + (r1 - r0) * frac;
+        }
+        const outBase = f << 1;
+        if (frac <= 0 || i0 >= lastFrame) {
+          out[outBase] = l1;
+          out[outBase + 1] = r1;
+        } else {
+          const b2 = (i0 + 1) << 1;
+          let l2 = src[b2], r2 = src[b2 + 1];
+          if (l2 - l2 !== 0) { l2 = 0.0; nanSanitized += 1; }
+          if (r2 - r2 !== 0) { r2 = 0.0; nanSanitized += 1; }
+          let l0, r0;
+          if (i0 >= 1) {
+            const b0 = (i0 - 1) << 1;
+            l0 = src[b0]; r0 = src[b0 + 1];
+            if (l0 - l0 !== 0) l0 = 0.0;
+            if (r0 - r0 !== 0) r0 = 0.0;
+          } else if (i0 === 0 && prevCount >= 1) {
+            l0 = prevFrames[2]; r0 = prevFrames[3];
+          } else if (i0 === -1 && prevCount >= 2) {
+            l0 = prevFrames[0]; r0 = prevFrames[1];
+          } else {
+            l0 = 2.0 * l1 - l2; r0 = 2.0 * r1 - r2;
+          }
+          let l3, r3;
+          if (i0 + 2 <= lastFrame) {
+            const b3 = (i0 + 2) << 1;
+            l3 = src[b3]; r3 = src[b3 + 1];
+            if (l3 - l3 !== 0) l3 = 0.0;
+            if (r3 - r3 !== 0) r3 = 0.0;
+          } else {
+            l3 = 2.0 * l2 - l1; r3 = 2.0 * r2 - r1;
+          }
+          let vL = catmullRom(l0, l1, l2, l3, frac);
+          let vR = catmullRom(r0, r1, r2, r3, frac);
           if (vL - vL !== 0) { vL = 0.0; nanSanitized += 1; }
           if (vR - vR !== 0) { vR = 0.0; nanSanitized += 1; }
           out[outBase] = vL;
           out[outBase + 1] = vR;
         }
       }
-    } else if (channels === 1 && !softClip) {
-      for (let f = 0; f < outFrames; f++) {
-        const pos = startPhase + f * step;
-        let i0 = Math.floor(pos);
-        if (i0 < 0) i0 = 0;
-        else if (i0 > lastFrame) i0 = lastFrame;
-        const frac = pos - i0;
-        let s0 = src[i0];
-        if (s0 - s0 !== 0) { s0 = 0.0; nanSanitized += 1; }
-        if (frac <= 0 || i0 >= lastFrame) {
-          out[f] = s0;
-        } else {
-          let s1 = src[i0 + 1];
-          if (s1 - s1 !== 0) { s1 = 0.0; nanSanitized += 1; }
-          let val = s0 + (s1 - s0) * frac;
-          if (val - val !== 0) { val = 0.0; nanSanitized += 1; }
-          out[f] = val;
-        }
-      }
     } else {
       for (let f = 0; f < outFrames; f++) {
         const pos = startPhase + f * step;
         let i0 = Math.floor(pos);
-        if (i0 < 0) i0 = 0;
+        if (i0 < -1) i0 = -1;
         else if (i0 > lastFrame) i0 = lastFrame;
+        if (i0 === -1 && prevCount < 1) i0 = 0;
         const frac = pos - i0;
-        const i1 = i0 < lastFrame ? i0 + 1 : lastFrame;
-        const base0 = i0 * channels;
-        const base1 = i1 * channels;
         const outBase = f * channels;
-
+        const b1 = i0 >= 0 ? i0 * channels : 0;
+        const b2 = (i0 + 1) * channels;
+        const b0 = i0 >= 1 ? (i0 - 1) * channels : 0;
+        const b3 = i0 + 2 <= lastFrame ? (i0 + 2) * channels : 0;
         for (let c = 0; c < channels; c++) {
-          let s0 = src[base0 + c];
-          if (s0 - s0 !== 0) {
-            s0 = 0.0;
-            nanSanitized += 1;
-          }
+          let s1 = i0 < 0 ? prevFrames[channels + c] : src[b1 + c];
+          if (i0 >= 0 && s1 - s1 !== 0) { s1 = 0.0; nanSanitized += 1; }
           let val;
-          if (frac <= 0 || i1 === i0) {
-            val = s0;
+          if (frac <= 0 || i0 >= lastFrame) {
+            val = s1;
           } else {
-            let s1 = src[base1 + c];
-            if (s1 - s1 !== 0) {
-              s1 = 0.0;
-              nanSanitized += 1;
+            let s2 = src[b2 + c];
+            if (s2 - s2 !== 0) { s2 = 0.0; nanSanitized += 1; }
+            let s0;
+            if (i0 >= 1) {
+              s0 = src[b0 + c];
+              if (s0 - s0 !== 0) s0 = 0.0;
+            } else if (i0 === 0 && prevCount >= 1) {
+              s0 = prevFrames[channels + c];
+            } else if (i0 === -1 && prevCount >= 2) {
+              s0 = prevFrames[c];
+            } else {
+              s0 = 2.0 * s1 - s2;
             }
-            val = s0 + (s1 - s0) * frac;
-            if (val - val !== 0) {
-              val = 0.0;
-              nanSanitized += 1;
+            let s3;
+            if (i0 + 2 <= lastFrame) {
+              s3 = src[b3 + c];
+              if (s3 - s3 !== 0) s3 = 0.0;
+            } else {
+              s3 = 2.0 * s2 - s1;
             }
+            val = catmullRom(s0, s1, s2, s3, frac);
+            if (val - val !== 0) { val = 0.0; nanSanitized += 1; }
           }
           if (softClip) {
-            if (val > knee) {
-              clipped += 1;
-              const comp = knee + headroom * Math.tanh((val - knee) / headroom);
-              val = comp > 1.0 ? 1.0 : comp;
-            } else if (val < negKnee) {
-              clipped += 1;
-              const comp = knee + headroom * Math.tanh((-val - knee) / headroom);
-              val = comp > 1.0 ? -1.0 : -comp;
-            }
+            if (val > knee) { clipped += 1; val = softLimitPositive(val, knee, headroom); }
+            else if (val < negKnee) { clipped += 1; val = -softLimitPositive(-val, knee, headroom); }
           }
           out[outBase + c] = val;
         }
@@ -2514,8 +2585,9 @@
     }
 
     if (state) {
+      saveResamplerCarryFrames(state, src, srcFrames, channels);
       let nextPhase = startPhase + outFrames * step - srcFrames;
-      if (!Number.isFinite(nextPhase) || nextPhase < EPS) {
+      if (!Number.isFinite(nextPhase) || Math.abs(nextPhase) < EPS) {
         nextPhase = 0.0;
       }
       state.phase = nextPhase;

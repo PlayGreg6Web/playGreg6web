@@ -87,9 +87,15 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/flush_page_index.h"
 #include "gpu/log_rate_limiter.h"
+#include "gpu/msaa_resolve_helpers.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
+#include "gpu/ring_byte_stats.h"
+#include "gpu/ring_packet_stats.h"
 #include "gpu/shader_pack_index.h"
+#include "gpu/texture_dirty_slots.h"
+#include "gpu/texture_slot_hashes.h"
+#include "gpu/texture_sync_scratch.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
 #include "gpu/small_texture_pool.h"
@@ -432,6 +438,7 @@ struct IGraphicsCommandListHost : IDeviceChildHost {
     virtual void OMSetDepthBounds(float min_depth, float max_depth) = 0;               // Xbox 70
     virtual void RSSetShadingRate(uint32_t rate, uint64_t combiners) = 0;              // Xbox 126
     virtual void RSSetShadingRateImage(InterfaceArg<IResourceHost> image) = 0;         // Xbox 127
+    virtual void DispatchMesh(uint32_t x, uint32_t y, uint32_t z) = 0;                 // Xbox 129
     // Xbox 71: (address, u32 value, 0, 0): writes a 32-bit value to guest memory when the GPU
     // reaches this point (the title's per-frame marker array, 3 frames x 18 u32).
     virtual void WriteValue32(uint64_t address, uint32_t value, uint32_t a3, uint32_t a4) = 0;
@@ -607,17 +614,18 @@ struct TrackedTexture {
     // subresources taller than one band; empty otherwise). A changed subresource writes only the
     // bands whose hash changed (#691).
     std::vector<std::vector<uint64_t>> subresource_bands;
-    // Window write-mark tracking (G68, #663): when the texture lives in the translated CPU window,
-    // [window_indexed_va, window_indexed_va + window_indexed_size) is indexed in
-    // Device::texture_slot_index_. flush_cpu_buffers sets window_dirty whenever a dirty slot
-    // overlaps it (sharing the submission's MarkPass with CPU buffers); sync_bound_texture_memory
-    // skips reading and hashing when window_checked is true, window_dirty is false, and no slot is
-    // currently marked.
+    // Window write-mark tracking (G68, #663, #2419 R14 Fix 3): when the texture lives in the
+    // translated CPU window, [window_indexed_va, window_indexed_va + window_indexed_size) is
+    // indexed in Device::texture_slot_index_. flush_cpu_buffers records only the overlapping
+    // dirty 64 KiB slots in dirty_slots; sync_bound_texture_memory skips reading/hashing when
+    // window_checked is true, dirty_slots is empty, and no slot is currently marked, and only
+    // re-hashes bands overlapping dirty slots when subresource_bands[0] is populated.
     uint64_t window_indexed_va = 0;
     uint64_t window_indexed_size = 0;
     bool window_indexed = false;
     bool window_checked = false;
-    bool window_dirty = true;
+    texture_dirty_slots::DirtySlotMask dirty_slots;
+    texture_slot_hashes::SlotHashTable slot_hashes;
     // G75 (#663): consecutive full-surface (>= 75% bands changed) dirty frames in a translated
     // window. Once >= 3, sync_bound_texture_memory skips per-band content_hash() while dirty marks
     // keep arriving, and resets to 0 on any clean/unmarked or partial-update frame.
@@ -630,6 +638,7 @@ struct TrackedTexture {
     os::WriteCursor view_cursor{};
     bool view_checked = false;
     uint32_t view_checked_cap = 0;  // texture budget cap in force when view_checked was set
+    uint64_t view_gpu_map_gen = 0;  // xmem_windows::gpu_mapping_generation() when view_checked was set
 };
 // Block rows per dirty-tracked band of a 2D texture upload (TrackedTexture::subresource_bands).
 constexpr uint32_t kUploadBandRows = 64;
@@ -790,8 +799,8 @@ struct DeviceStats {
     uint64_t gpu_objects_never_created = 0;
     // Live guest resources by where their bytes live (guest_resource_kinds.h; boot report host_memory).
     GuestResKindTable resource_kinds{};
-    // True when the submit lock stayed held for the whole bounded wait in stats() (a submitter
-    // blocked in a full live pump, ...): the gpu_objects_* fields above are then 0, not read.
+    // True when a submission currently holds the submit lock (e.g. a submitter blocked in a full
+    // live pump). All gpu_objects_* counters are atomic and still read lock-free without waiting.
     bool submit_lock_busy = false;
 };
 
@@ -937,13 +946,14 @@ public:
     // A pipeline state that binds as "unresolved" (draws skipped) for pipelines the layer cannot
     // build (mesh shaders, ...): handed out instead of a null pointer the caller would dereference.
     HResult create_placeholder_pso(const std::string& reason, const Guid& riid, OutPtr out,
-                                   bool amplification = false);
+                                   bool amplification = false, uint32_t dump_index = 0xFFFFFFFFu);
     // G66: a mesh pipeline (stream with an MS subobject) emulated as the mesh stage run as compute
     // plus a draw over its output (bridge::MeshPipelineState) when the shader pack has the stage's
     // compute translation (bridge::mesh_compute_pack_key) with its mesh_output reflection; a
     // placeholder otherwise (and for amplification shaders).
     HResult create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const GuestShaderBytecode& ms,
-                            bool amplification, const Guid& riid, OutPtr out);
+                            bool amplification, const Guid& riid, OutPtr out,
+                            const GuestShaderBytecode& as = {});
     // True when at least one Compute entry in the shader pack has a reflection entry with
     // mesh_output (the only stages create_mesh_pso can resolve). Computed once lazily.
     bool mesh_pipelines_possible() const;
@@ -973,6 +983,8 @@ public:
         uint64_t code_identity = 0;  // FNV-1a 64 over the code range only
         uint32_t code_bytes = 0;
         uint32_t metadata_bytes = 0;
+        std::array<xbox::FssmStageParam, 32> stage_params{};
+        uint8_t stage_param_count = 0;
     };
     using DxilDigest = std::array<uint8_t, 16>;
     // Reads a stage's code and metadata (false: unreadable, diagnosed). With `index`, the stage is
@@ -984,6 +996,8 @@ public:
     // The indexed native stage whose metadata carries `digest` (a DXIL container's HASH digest).
     bool find_native_stage(const DxilDigest& digest, NativeStageRecord* out) const;
     size_t native_index_size() const;
+    size_t native_by_digest_size() const;
+    const texture_sync_scratch::Pool& texture_sync_scratch_pool() const noexcept { return texture_sync_scratch_pool_; }
     // Bounded content-addressed cache of embedded native stages extracted from DXIL containers
     // (keyed by FNV-1a 64 shader identity and stage kind) so repeated PSOs skip re-inflating XDAT.
     bool find_cached_embedded_native(uint64_t identity, uint8_t want, NativeStageRecord* out) const;
@@ -1123,6 +1137,9 @@ public:
     bool tracked_texture_info(uint32_t resource_id, TrackedTexture* out) const;
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
+    // Monotonic texture content/residency generation for CommandListBridge::tex_sync_dedup_ (#2419).
+    uint64_t texture_sync_generation() const noexcept;
+    uint64_t texture_sync_generation_for(uint32_t resource_id) const;
     // Brackets one ExecuteCommandLists on the calling thread: inside it each tracked texture is
     // synced at most once (TrackedTexture::synced_submission). end_submission follows the submit
     // of its packets (TrackedTexture::inflight_writers).
@@ -1232,12 +1249,12 @@ public:
     // Returns the number of planes drawn.
     uint32_t present(std::span<const uint32_t> plane_textures = {});
     void set_sink(PacketSink sink);
-    // G79: Emits a WebGPU-valid MSAA resolve pass (4x MSAA 2D/2D-array subresource -> 1x 2D/2D-array
-    // subresource) into `enc` using ABI v2 render-pass packets. Returns false when the format or
-    // geometry cannot be resolved on WebGPU so the caller can fall back cleanly.
+    // G79 / R5 Bug 3: Emits a WebGPU-valid MSAA resolve pass (4x MSAA 2D/2D-array subresource ->
+    // 1x 2D/2D-array subresource) into `enc` using ABI v2 render-pass packets (or scratch RT + copy
+    // when `dst_attachable` is false). Returns false when unsupported so the caller can fall back.
     bool emit_msaa_resolve(uint32_t dst_texture_id, uint32_t dst_mip, uint32_t dst_layer,
                            uint32_t src_texture_id, uint32_t src_layer, uint32_t resolve_dxgi_format,
-                           CommandEncoder& enc);
+                           CommandEncoder& enc, bool dst_attachable = true);
 
     // ---- Lazy GPU objects (G66, #1077; DeviceOptions::defer_gpu_objects) ----
     // `create` holds the create packet(s) of resource `id`: it is written right before the first
@@ -1272,10 +1289,9 @@ public:
     // whose create packet is still held are left out (they have no host memory yet).
     gpu::StorageTextureCensus storage_texture_census() const;
 
-    // Never blocks for long: the fields guarded by the submit lock are read only when the lock is
-    // free within kStatsLockWait (fault/stop reports call this while a submitter may sit in a full
-    // live pump holding it); presents/submissions are atomics and always read.
-    static constexpr std::chrono::milliseconds kStatsLockWait{100};
+    // Lock-free: all counters (including gpu_objects_*) are atomics, so stats() never acquires
+    // submit_mutex_ or sleeps waiting on it (0 ms wait).
+    static constexpr std::chrono::milliseconds kStatsLockWait{0};
     DeviceStats stats() const;
     void note_bad_argument(const std::string& message);
     // CheckFeatureSupport ids the device does not answer (E_NOTIMPL): id -> times asked; logged once each.
@@ -1347,15 +1363,36 @@ private:
         // gpu_objects_never_created_ if the guest releases the resource while evicted).
         bool from_eviction = false;
     };
+    struct SubmitLockGuard {
+        std::atomic<bool>& flag;
+        bool prev;
+        explicit SubmitLockGuard(std::atomic<bool>& f) noexcept
+            : flag(f), prev(f.load(std::memory_order_relaxed)) {
+            if (!prev) {
+                flag.store(true, std::memory_order_release);
+            }
+        }
+        ~SubmitLockGuard() noexcept {
+            if (!prev) {
+                flag.store(false, std::memory_order_release);
+            }
+        }
+    };
     std::unordered_map<uint32_t, DeferredCreate> deferred_creates_;               // under submit_mutex_
     std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_device_objects_;  // under submit_mutex_
-    uint64_t gpu_objects_created_on_use_ = 0;                              // under submit_mutex_
-    uint64_t gpu_objects_never_created_ = 0;                               // under submit_mutex_
+    std::atomic<uint64_t> gpu_objects_pending_{0};         // mirrored under submit_mutex_, read lock-free by stats()
+    std::atomic<uint64_t> gpu_objects_created_on_use_{0};  // written under submit_mutex_, read lock-free by stats()
+    std::atomic<uint64_t> gpu_objects_never_created_{0};   // written under submit_mutex_, read lock-free by stats()
+    std::atomic<bool> submit_lock_held_{false};            // written under submit_mutex_, read lock-free by stats()
     bool frame_open_ = false;
     std::atomic<uint64_t> presents_{0};     // written under submit_mutex_, read lock-free by stats()
     std::atomic<uint64_t> submissions_{0};  // written under submit_mutex_, read lock-free by stats()
     RingSpanGuard ring_span_guard_;         // under submit_mutex_
     uint64_t ring_span_logged_splits_ = 0;  // under submit_mutex_
+    ring_bytes::OpcodeCounters ring_op_bytes_;   // under submit_mutex_
+    ring_bytes::WindowReporter ring_bytes_window_;  // under submit_mutex_
+    ring_packets::StreamStats ring_packets_;          // under submit_mutex_
+    ring_packets::WindowReporter ring_packets_window_;  // under submit_mutex_
     // submit_with_next: packets for the start of the next submission. A leaf lock (taken under
     // submit_mutex_ or a device lock, never the other way round).
     std::mutex next_submission_mutex_;
@@ -1364,15 +1401,9 @@ private:
     // Present composition objects (under submit_mutex_), created on first use (PresentBlitCache).
     uint32_t emit_present_planes(std::span<const uint32_t> plane_textures, CommandEncoder& enc);
     PresentBlitCache present_blit_;
-    // G79: MSAA resolve pipelines (color float/unorm/srgb & depth), created lazily once per device.
+    // G79 / R5 Bug 3: MSAA resolve pipelines (color float/uint/sint & depth) and bounded scratch RT cache.
     mutable std::mutex resolve_mutex_;
-    struct MsaaResolve {
-        uint32_t vs = 0;
-        uint32_t color_fs = 0, color_group_layout = 0, color_pipeline_layout = 0;
-        uint32_t depth_fs = 0, depth_group_layout = 0, depth_pipeline_layout = 0;
-        std::unordered_map<uint8_t, uint32_t> color_pipelines;  // WgpuTextureFormat code -> pipeline
-        std::unordered_map<uint8_t, uint32_t> depth_pipelines;  // WgpuTextureFormat code -> pipeline
-    } msaa_resolve_;
+    MsaaResolveCache msaa_resolve_;
 
     mutable std::mutex diag_mutex_;
     std::vector<std::string> diags_;
@@ -1400,7 +1431,9 @@ private:
             return static_cast<size_t>(a ^ (b * 0x9E3779B97F4A7C15ull));
         }
     };
-    std::unordered_map<DxilDigest, NativeStageRecord, DigestHash> native_by_digest_;  // under shader_mutex_
+    static constexpr size_t kMaxNativeByDigestEntries = 4096;
+    texture_sync_scratch::BoundedLruMap<DxilDigest, NativeStageRecord, DigestHash, kMaxNativeByDigestEntries>
+        native_by_digest_;  // under shader_mutex_
     std::unordered_set<uint64_t> indexed_native_;                                     // under shader_mutex_
     struct EmbeddedCacheKey {
         uint64_t identity = 0;
@@ -1449,6 +1482,7 @@ private:
         uint64_t offset = 0;
         uint64_t slot_capacity = 0;
         uint64_t last_hash = 0;
+        std::vector<uint64_t> block_hashes;  // of the last flush upload (gpu/storage_block_diff.h); empty: none
         StorageLru::Node lru_node;  // in storage_relocation_lru_ (bind present, home shape)
         uint64_t created_epoch = 0;      // relocation_evictions_ when this home took the range
         bool ever_uploaded = false;
@@ -1486,8 +1520,9 @@ private:
     std::unordered_set<RelocatedStorage*> storage_unprimed_;
     // #2154: translated-window slot index for relocated storage ranges (under storage_relocation_mutex_).
     WindowSlotTracker<RelocatedStorage> storage_slot_tracker_;
-    // Live homes by (buffer id << 32 | offset), for storage_homes_unmoved.
+    // Live homes by (buffer id << 32 | offset), for storage_homes_unmoved (exact + covering sub-offsets).
     std::unordered_map<uint64_t, std::map<RelocatedStorageKey, RelocatedStorage>::iterator> storage_home_index_;
+    std::map<uint64_t, std::map<RelocatedStorageKey, RelocatedStorage>::iterator> storage_home_spans_;
     static uint64_t storage_home_key(uint32_t buffer_id, uint64_t offset) noexcept {
         return (uint64_t{buffer_id} << 32) | (offset & 0xffffffffull);
     }
@@ -1635,6 +1670,8 @@ private:
         uint32_t buffer_id = 0;      // the entry's home (fixed for an entry with this created_epoch)
         uint64_t offset = 0;
         size_t packets_begin = 0, packets_end = 0;  // its WriteBuffer packets in the flush encoder
+        std::vector<uint64_t> prev_blocks, blocks;  // the entry's block hashes / those of the bytes hashed
+        uint64_t upload_bytes = 0;                  // data bytes encoded (changed blocks only)
         // Filled when applied.
         bool upload = false;
     };
@@ -1645,6 +1682,10 @@ private:
     std::vector<uint8_t> flush_unmapped_bytes_;  // StorageHashJob: bytes read from a range not mapped in one piece
     mutable std::mutex tracked_textures_mutex_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
+    std::atomic<uint64_t> texture_sync_gen_{1};
+    mutable std::atomic<uint64_t> texture_sync_miss_nonce_{1};
+    void bump_texture_sync_generation() noexcept { texture_sync_gen_.fetch_add(1, std::memory_order_release); }
+    texture_sync_scratch::Pool texture_sync_scratch_pool_;
     os::guest_window::SlotIndex texture_slot_index_;    // G68: window slot -> resource_id (under tracked_textures_mutex_)
     // #663: the native watched host range of each texture (TrackedTexture::view_host / view_size), under
     // tracked_textures_mutex_. Its hulls join the flush's write-bit collect, so a bound texture's take in
@@ -2334,6 +2375,7 @@ struct CommandListDynamicStateSnapshot {
 };
 CommandListDynamicStateSnapshot inspect_command_list_state(const CommandList* list);
 const bridge::DepthTwinTracker* inspect_command_list_depth_twin(const CommandList* list);
+const bridge::DepthTwinTracker* inspect_command_list_bridge_depth_twin(const CommandList* list);
 
 // Root signature description from a D3D12_VERSIONED_ROOT_SIGNATURE_DESC in guest memory (all nested
 // arrays read through the seam). False + message on malformed input.

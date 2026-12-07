@@ -3,9 +3,10 @@
 
 use naga::{
     Arena, Expression, Function, Handle, Literal, MathFunction, Scalar, ScalarKind, TypeInner,
-    VectorSize,
+    UnaryOperator, VectorSize,
 };
 
+use super::ModuleContext;
 use super::ir_helpers::is_safe_wgsl_f32_literal;
 use super::simplify::{Rewrite, RewriteKind};
 use super::type_infer::value_shape;
@@ -341,6 +342,109 @@ fn fold_literal_math(
     }
 }
 
+/// Convert a finite `f32` to IEEE-754 binary16 (`f16`) bits using round-to-nearest-ties-to-even.
+///
+/// Preserves signed zero (`+0.0 -> 0x0000`, `-0.0 -> 0x8000`) and returns `None` for `NaN`,
+/// `±Inf`, values overflowing `f16` (`|f| > 65504.0`), and non-zero values in the `f16`
+/// subnormal/underflow range (`0 < |f| < 2^-14`, avoiding GPU FTZ divergence).
+pub(super) fn f32_to_f16_exact_rne(f: f32) -> Option<u16> {
+    if !f.is_finite() {
+        return None;
+    }
+    let bits = f.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs_bits = bits & 0x7FFF_FFFF;
+    if abs_bits == 0 {
+        return Some(sign);
+    }
+    const MIN_NORMAL_F16_IN_F32_BITS: u32 = 0x3880_0000; // 2^-14
+    const MAX_FINITE_F16_IN_F32_BITS: u32 = 0x477F_E000; // 65504.0
+    if !(MIN_NORMAL_F16_IN_F32_BITS..=MAX_FINITE_F16_IN_F32_BITS).contains(&abs_bits) {
+        return None;
+    }
+    let exp_f16 = ((abs_bits >> 23) & 0xFF) - 112; // 1..=30
+    let mant_f32 = abs_bits & 0x007F_FFFF;
+    let mant_f16 = mant_f32 >> 13;
+    let rem = mant_f32 & 0x1FFF;
+    let round_up = rem > 0x1000 || (rem == 0x1000 && (mant_f16 & 1) != 0);
+    let combined = ((exp_f16 << 10) | mant_f16) + u32::from(round_up);
+    debug_assert!(combined <= 0x7BFF);
+    Some(sign | (combined as u16))
+}
+
+/// Convert an IEEE-754 binary16 (`f16`) half lane to a safe WGSL `f32` literal (`+0.0` or finite
+/// normal `f16`). Returns `None` for `NaN`, `±Inf`, `f16` subnormals, and `-0.0`.
+pub(super) fn f16_to_f32_exact_safe(h: u16) -> Option<f32> {
+    let sign = u32::from(h & 0x8000) << 16;
+    let exp = u32::from((h >> 10) & 0x1F);
+    let mant = u32::from(h & 0x03FF);
+    if exp == 0x1F {
+        return None;
+    }
+    if exp == 0 {
+        if mant != 0 {
+            return None;
+        }
+        return (sign == 0).then_some(0.0_f32);
+    }
+    let f = f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13));
+    is_safe_wgsl_f32_literal(f).then_some(f)
+}
+
+fn extract_f32_const(
+    ctx: &ModuleContext<'_>,
+    exprs: &Arena<Expression>,
+    h: Handle<Expression>,
+) -> Option<f32> {
+    match exprs[h] {
+        Expression::Literal(Literal::F32(f)) => Some(f),
+        Expression::ZeroValue(ty) if ctx.types[ty].inner == TypeInner::Scalar(Scalar::F32) => {
+            Some(0.0_f32)
+        }
+        Expression::Unary {
+            op: UnaryOperator::Negate,
+            expr: inner,
+        } => match exprs[inner] {
+            Expression::Literal(Literal::F32(f)) => Some(f32::from_bits(f.to_bits() ^ 0x8000_0000)),
+            Expression::ZeroValue(ty) if ctx.types[ty].inner == TypeInner::Scalar(Scalar::F32) => {
+                Some(-0.0_f32)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn extract_vec2_f32_const(
+    ctx: &ModuleContext<'_>,
+    exprs: &Arena<Expression>,
+    h: Handle<Expression>,
+) -> Option<(f32, f32)> {
+    const VEC2_F32: TypeInner = TypeInner::Vector {
+        size: VectorSize::Bi,
+        scalar: Scalar::F32,
+    };
+    match &exprs[h] {
+        Expression::Compose { ty, components }
+            if ctx.types[*ty].inner == VEC2_F32 && components.len() == 2 =>
+        {
+            Some((
+                extract_f32_const(ctx, exprs, components[0])?,
+                extract_f32_const(ctx, exprs, components[1])?,
+            ))
+        }
+        Expression::Splat {
+            size: VectorSize::Bi,
+            value,
+        } => {
+            let v = extract_f32_const(ctx, exprs, *value)?;
+            Some((v, v))
+        }
+        Expression::ZeroValue(ty) if ctx.types[*ty].inner == VEC2_F32 => Some((0.0_f32, 0.0_f32)),
+        _ => None,
+    }
+}
+
 /// Bit-exact `Expression::Math` constant folding and algebraic/idempotent simplification.
 ///
 /// Negative safety guards (strictly NEVER folded):
@@ -349,8 +453,10 @@ fn fold_literal_math(
 /// * non-constant float `min(f, f)` / `max(f, f)` / `clamp(f, c, c)`
 /// * `clamp` with `low > high`, `extractBits`/`insertBits` with `offset + count > 32`
 /// * any discarding identity (`min(x, 0u)`, `max(x, u32::MAX)`, `clamp(x, c, c)`) when `x` is impure
+/// * runtime `pack2x16float(unpack2x16float(u))` and `NaN`/±Inf/subnormal `f16` edge cases
 #[allow(clippy::too_many_arguments)]
 pub(super) fn simplify_math_expr(
+    ctx: &ModuleContext<'_>,
     fun: MathFunction,
     arg: Handle<Expression>,
     arg1: Option<Handle<Expression>>,
@@ -423,6 +529,67 @@ pub(super) fn simplify_math_expr(
                 lit: out_lit,
                 kind: RewriteKind::MathFold,
             });
+        }
+    }
+
+    // 2b. Exact constant folding for `pack2x16float(const vec2<f32>)` and
+    //     `unpack2x16float(const u32)` (strictly finite non-NaN non-subnormal f16 lanes;
+    //     NEVER folds runtime `pack(unpack(u))` or NaN/±Inf/subnormal edge cases).
+    if arg1.is_none() && arg2.is_none() && arg3.is_none() {
+        match fun {
+            MathFunction::Pack2x16float => {
+                if let Some((f0, f1)) = extract_vec2_f32_const(ctx, exprs, arg)
+                    && let (Some(h0), Some(h1)) =
+                        (f32_to_f16_exact_rne(f0), f32_to_f16_exact_rne(f1))
+                {
+                    let out = Literal::U32(u32::from(h0) | (u32::from(h1) << 16));
+                    if safe_to_become_literal(out) {
+                        return Some(Rewrite::Literal(out, RewriteKind::MathFold));
+                    }
+                }
+            }
+            MathFunction::Unpack2x16float => {
+                let const_u32 = match exprs[arg] {
+                    Expression::Literal(Literal::U32(u)) => Some(u),
+                    Expression::ZeroValue(ty)
+                        if ctx.types[ty].inner == TypeInner::Scalar(Scalar::U32) =>
+                    {
+                        Some(0u32)
+                    }
+                    _ => None,
+                };
+                if let Some(u) = const_u32
+                    && let (Some(lo_f), Some(hi_f)) = (
+                        f16_to_f32_exact_safe((u & 0xFFFF) as u16),
+                        f16_to_f32_exact_safe((u >> 16) as u16),
+                    )
+                    && safe_to_become_literal(Literal::F32(lo_f))
+                    && safe_to_become_literal(Literal::F32(hi_f))
+                {
+                    if lo_f.to_bits() == hi_f.to_bits() {
+                        return Some(Rewrite::SplatLiteral {
+                            size: VectorSize::Bi,
+                            lit: Literal::F32(lo_f),
+                            kind: RewriteKind::MathFold,
+                        });
+                    }
+                    if let Some(vec2_f32_ty) = ctx.types.iter().find_map(|(th, t)| {
+                        (t.inner
+                            == TypeInner::Vector {
+                                size: VectorSize::Bi,
+                                scalar: Scalar::F32,
+                            })
+                        .then_some(th)
+                    }) {
+                        return Some(Rewrite::ComposeLiterals {
+                            ty: vec2_f32_ty,
+                            lits: [Literal::F32(lo_f), Literal::F32(hi_f)],
+                            kind: RewriteKind::MathFold,
+                        });
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

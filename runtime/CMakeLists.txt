@@ -46,6 +46,7 @@ add_library(playgta6_core STATIC
     os/thread_name.cpp
     os/thread_state_table.cpp
     os/game_input.cpp
+    os/httpfs_block_cache.cpp
     os/httpfs_mailbox.cpp
     os/httpfs_pgim_reader.cpp
     os/win32_kernel.cpp
@@ -63,6 +64,7 @@ add_library(playgta6_core STATIC
     os/xasync_provider.cpp
     os/xbox_offline.cpp
     os/xbox_scarlett.cpp
+    os/dstorage_pipeline.cpp
     os/xbox_middleware.cpp
     os/win32_loader.cpp
     os/guest_heap.cpp
@@ -82,12 +84,19 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_format_helpers.cpp
     gpu/state_bridge_dyn_heap.cpp
     gpu/state_bridge_home_writeback.cpp
+    gpu/state_bridge_mesh_indirect.cpp
+    gpu/state_bridge_prune.cpp
+    gpu/depth_twin_helpers.cpp
+    gpu/msaa_resolve_helpers.cpp
+    gpu/uav_clear_bridge.cpp
+    gpu/storage_home_reloc.cpp
     gpu/storage_home_writeback.cpp
     gpu/dyn_heap_bridge.cpp
     gpu/d3d12_guest_objects.cpp
     gpu/d3d12_xs_exports.cpp
     gpu/d3d12_guest_resources.cpp
     gpu/flush_page_index.cpp
+    gpu/promoted_copy_convert.cpp
     gpu/d3d12_guest_command_list.cpp
     gpu/d3d12_xs_xbox.cpp
     gpu/xbox_embedded_native.cpp
@@ -96,10 +105,19 @@ add_library(playgta6_core STATIC
     gpu/bind_group_budget.cpp
     gpu/bind_group_create_log.cpp
     gpu/bind_group_trace.cpp
+    gpu/ring_byte_stats.cpp
+    gpu/ring_packet_stats.cpp
     gpu/ring_oversize.cpp
+    gpu/storage_block_diff.cpp
+    gpu/streamed_texture_residency.cpp
+    gpu/texture_band_upload.cpp
+    gpu/texture_dirty_slots.cpp
+    gpu/texture_sync_scratch.cpp
+    gpu/upload_diff_helpers.cpp
     gpu/small_texture_pool.cpp
     gpu/storage_texture_census.cpp
     gpu/d3d12_xs_dump.cpp
+    gpu/mesh_pso_dump.cpp
     gpu/shader_pack_index.cpp
     gpu/pipeline_prewarm.cpp
     gpu/pipeline_prewarm_host.cpp
@@ -107,13 +125,18 @@ add_library(playgta6_core STATIC
     gpu/stage_reflection.cpp
     gpu/gpu_va_watch.cpp
     gpu/drop_table.cpp
+    gpu/indirect_clamp_batch_kernel.cpp
+    gpu/indirect_dispatch_split.cpp
     gpu/indirect_skip_table.cpp
+    gpu/indirect_view_args.cpp
     gpu/indirect_writer_trace.cpp
     gpu/binding_fallbacks.cpp
     gpu/browser_diag_json.cpp
     gpu/rt_arena.cpp
     gpu/rt_bvh.cpp
+    gpu/rt_bvh_builder_bridge.cpp
     gpu/rt_residency.cpp
+    gpu/rt_tlas_descriptor.cpp
     gpu/dyn_heap_arena.cpp
     gpu/dyn_index_chain.cpp
     gpu/dyn_index_join.cpp
@@ -132,6 +155,7 @@ add_library(playgta6_core STATIC
     os/xmem_event_ring.cpp
     os/guest_window.cpp
     os/reader_epochs.cpp
+    os/xmem_slab_reclaim.cpp
     guest/guest_runtime.cpp
     guest/guest_exceptions.cpp
     guest/com_bridge.cpp
@@ -171,6 +195,8 @@ add_library(playgta6_core STATIC
 if(EMSCRIPTEN)
     # Only reached through -Wl,--wrap=emscripten_futex_wait (browser runtime link, tools/build_guest_wasm.py).
     target_sources(playgta6_core PRIVATE os/thread_state_futex_wrap.cpp)
+    # Enable Wasm SIMD128 intrinsics (<wasm_simd128.h>) in shadow-compare / sub-range diff helpers.
+    set_source_files_properties(gpu/upload_diff_helpers.cpp PROPERTIES COMPILE_OPTIONS "-msimd128")
 endif()
 target_include_directories(playgta6_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -334,6 +360,10 @@ else()
     target_link_libraries(runtime_tests PRIVATE playgta6_core)
     add_test(NAME runtime_abi_tests COMMAND runtime_tests)
 
+    add_executable(test_cmd_encoder_hysteresis_trim ../tests/test_cmd_encoder_hysteresis_trim.cpp)
+    target_link_libraries(test_cmd_encoder_hysteresis_trim PRIVATE playgta6_core)
+    add_test(NAME playgta6_cmd_encoder_hysteresis_trim_tests COMMAND test_cmd_encoder_hysteresis_trim)
+
     add_executable(os_shim_tests ../tests/test_os_shims.cpp)
     target_link_libraries(os_shim_tests PRIVATE playgta6_core)
     add_test(NAME os_shim_tests COMMAND os_shim_tests)
@@ -341,6 +371,10 @@ else()
     add_executable(test_httpfs_mailbox ../tests/test_httpfs_mailbox.cpp)
     target_link_libraries(test_httpfs_mailbox PRIVATE playgta6_core)
     add_test(NAME playgta6_httpfs_mailbox_tests COMMAND test_httpfs_mailbox)
+
+    add_executable(test_httpfs_block_cache ../tests/test_httpfs_block_cache.cpp)
+    target_link_libraries(test_httpfs_block_cache PRIVATE playgta6_core)
+    add_test(NAME playgta6_httpfs_block_cache_tests COMMAND test_httpfs_block_cache)
 
     add_executable(test_xgameruntime ../tests/test_xgameruntime.cpp)
     target_link_libraries(test_xgameruntime PRIVATE playgta6_core)
@@ -402,6 +436,10 @@ else()
     target_link_libraries(test_d3d12_guest_command_list_copy PRIVATE playgta6_core)
     add_test(NAME d3d12_guest_command_list_copy_tests COMMAND test_d3d12_guest_command_list_copy)
 
+    add_executable(test_promoted_format_copies ../tests/test_promoted_format_copies.cpp)
+    target_link_libraries(test_promoted_format_copies PRIVATE playgta6_core)
+    add_test(NAME test_promoted_format_copies COMMAND test_promoted_format_copies)
+
     add_executable(test_gfx10_detile ../tests/test_gfx10_detile.cpp)
     target_link_libraries(test_gfx10_detile PRIVATE playgta6_core)
     add_test(NAME test_gfx10_detile COMMAND test_gfx10_detile)
@@ -410,9 +448,29 @@ else()
     target_link_libraries(test_compute_texture_readback PRIVATE playgta6_core)
     add_test(NAME test_compute_texture_readback COMMAND test_compute_texture_readback)
 
+    add_executable(test_compute_readback_dedup ../tests/test_compute_readback_dedup.cpp)
+    target_link_libraries(test_compute_readback_dedup PRIVATE playgta6_core)
+    add_test(NAME playgta6_compute_readback_dedup_tests COMMAND test_compute_readback_dedup)
+
+    add_executable(test_wire_nonblocking_compute_readbacks ../tests/test_wire_nonblocking_compute_readbacks.cpp)
+    target_link_libraries(test_wire_nonblocking_compute_readbacks PRIVATE playgta6_core)
+    add_test(NAME playgta6_wire_nonblocking_compute_readbacks_tests COMMAND test_wire_nonblocking_compute_readbacks)
+
     add_executable(test_readback_scratch_guard ../tests/test_readback_scratch_guard.cpp)
     target_link_libraries(test_readback_scratch_guard PRIVATE playgta6_core)
     add_test(NAME test_readback_scratch_guard COMMAND test_readback_scratch_guard)
+
+    add_executable(test_mesh_remap_and_depth24 ../tests/test_mesh_remap_and_depth24.cpp)
+    target_link_libraries(test_mesh_remap_and_depth24 PRIVATE playgta6_core)
+    add_test(NAME test_mesh_remap_and_depth24 COMMAND test_mesh_remap_and_depth24)
+
+    add_executable(test_mesh_remap_and_slot129 ../tests/test_mesh_remap_and_slot129.cpp)
+    target_link_libraries(test_mesh_remap_and_slot129 PRIVATE playgta6_core)
+    add_test(NAME playgta6_mesh_remap_and_slot129_tests COMMAND test_mesh_remap_and_slot129)
+
+    add_executable(test_mesh_group3_and_home_copies ../tests/test_mesh_group3_and_home_copies.cpp)
+    target_link_libraries(test_mesh_group3_and_home_copies PRIVATE playgta6_core)
+    add_test(NAME playgta6_mesh_group3_and_home_copies_tests COMMAND test_mesh_group3_and_home_copies)
 
     add_executable(test_console_layout_sizes ../tests/test_console_layout_sizes.cpp)
     target_link_libraries(test_console_layout_sizes PRIVATE playgta6_core)
@@ -425,6 +483,10 @@ else()
     add_executable(test_stage_reflection ../tests/test_stage_reflection.cpp)
     target_link_libraries(test_stage_reflection PRIVATE playgta6_core)
     add_test(NAME test_stage_reflection COMMAND test_stage_reflection)
+
+    add_executable(test_binding_join_rc_typed_samplers ../tests/test_binding_join_rc_typed_samplers.cpp)
+    target_link_libraries(test_binding_join_rc_typed_samplers PRIVATE playgta6_core)
+    add_test(NAME test_binding_join_rc_typed_samplers COMMAND test_binding_join_rc_typed_samplers)
 
     add_executable(test_drop_table ../tests/test_drop_table.cpp)
     target_link_libraries(test_drop_table PRIVATE playgta6_core)
@@ -445,9 +507,15 @@ else()
     target_link_libraries(test_rt_bvh PRIVATE playgta6_core)
     target_include_directories(test_rt_bvh PRIVATE ../tests)
     add_test(NAME test_rt_bvh COMMAND test_rt_bvh)
+    add_executable(test_rt_bvh_middleware ../tests/test_rt_bvh_middleware.cpp)
+    target_link_libraries(test_rt_bvh_middleware PRIVATE playgta6_core)
+    add_test(NAME test_rt_bvh_middleware COMMAND test_rt_bvh_middleware)
     add_executable(test_rt_residency ../tests/test_rt_residency.cpp)
     target_link_libraries(test_rt_residency PRIVATE playgta6_core)
     add_test(NAME test_rt_residency COMMAND test_rt_residency)
+    add_executable(test_rt_tlas_descriptors ../tests/test_rt_tlas_descriptors.cpp)
+    target_link_libraries(test_rt_tlas_descriptors PRIVATE playgta6_core)
+    add_test(NAME test_rt_tlas_descriptors COMMAND test_rt_tlas_descriptors)
     add_executable(test_dyn_heap_arena ../tests/test_dyn_heap_arena.cpp)
     target_link_libraries(test_dyn_heap_arena PRIVATE playgta6_core)
     add_test(NAME test_dyn_heap_arena COMMAND test_dyn_heap_arena)
@@ -475,6 +543,14 @@ else()
     target_link_libraries(test_indirect_writer_trace PRIVATE playgta6_core)
     add_test(NAME test_indirect_writer_trace COMMAND test_indirect_writer_trace)
 
+    add_executable(test_indirect_clamp_zero_dim ../tests/test_indirect_clamp_zero_dim.cpp)
+    target_link_libraries(test_indirect_clamp_zero_dim PRIVATE playgta6_core)
+    add_test(NAME test_indirect_clamp_zero_dim COMMAND test_indirect_clamp_zero_dim)
+
+    add_executable(test_indirect_clamp_batched_kernel ../tests/test_indirect_clamp_batched_kernel.cpp)
+    target_link_libraries(test_indirect_clamp_batched_kernel PRIVATE playgta6_core)
+    add_test(NAME playgta6_indirect_clamp_batched_kernel_tests COMMAND test_indirect_clamp_batched_kernel)
+
     add_executable(test_gpu_va_watch ../tests/test_gpu_va_watch.cpp)
     target_link_libraries(test_gpu_va_watch PRIVATE playgta6_core)
     add_test(NAME test_gpu_va_watch COMMAND test_gpu_va_watch)
@@ -485,9 +561,17 @@ else()
         PG6_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../tests/fixtures")
     add_test(NAME state_bridge_tests COMMAND test_state_bridge)
 
+    add_executable(test_state_bridge_memory_bounds ../tests/test_state_bridge_memory_bounds.cpp)
+    target_link_libraries(test_state_bridge_memory_bounds PRIVATE playgta6_core)
+    add_test(NAME test_state_bridge_memory_bounds COMMAND test_state_bridge_memory_bounds)
+
     add_executable(test_state_bridge_indirect_redirects tests/test_state_bridge_indirect_redirects.cpp)
     target_link_libraries(test_state_bridge_indirect_redirects PRIVATE playgta6_core)
     add_test(NAME test_state_bridge_indirect_redirects COMMAND test_state_bridge_indirect_redirects)
+
+    add_executable(test_indirect_dispatch_split tests/test_indirect_dispatch_split.cpp)
+    target_link_libraries(test_indirect_dispatch_split PRIVATE playgta6_core)
+    add_test(NAME test_indirect_dispatch_split COMMAND test_indirect_dispatch_split)
 
     add_executable(test_draw_without_attachments ../tests/test_draw_without_attachments.cpp)
     target_link_libraries(test_draw_without_attachments PRIVATE playgta6_core)
@@ -512,6 +596,10 @@ else()
     add_executable(test_thread_state_table ../tests/test_thread_state_table.cpp)
     target_link_libraries(test_thread_state_table PRIVATE playgta6_core)
     add_test(NAME playgta6_thread_state_table_tests COMMAND test_thread_state_table)
+
+    add_executable(test_host_sleep_pacing ../tests/test_host_sleep_pacing.cpp)
+    target_link_libraries(test_host_sleep_pacing PRIVATE playgta6_core)
+    add_test(NAME playgta6_host_sleep_pacing_tests COMMAND test_host_sleep_pacing)
 
     add_executable(test_win32_sync ../tests/test_win32_sync.cpp)
     target_link_libraries(test_win32_sync PRIVATE playgta6_core)
@@ -601,6 +689,9 @@ else()
     add_executable(test_host_memory_attribution ../tests/test_host_memory_attribution.cpp)
     target_link_libraries(test_host_memory_attribution PRIVATE playgta6_core)
     add_test(NAME playgta6_host_memory_attribution_tests COMMAND test_host_memory_attribution)
+    add_executable(test_heap_growth_profiler ../tests/test_heap_growth_profiler.cpp)
+    target_link_libraries(test_heap_growth_profiler PRIVATE playgta6_core)
+    add_test(NAME playgta6_heap_growth_profiler_tests COMMAND test_heap_growth_profiler)
     add_executable(test_process_commit_map ../tests/test_process_commit_map.cpp)
     target_link_libraries(test_process_commit_map PRIVATE playgta6_core)
     add_test(NAME playgta6_process_commit_map_tests COMMAND test_process_commit_map)
@@ -643,6 +734,10 @@ else()
     target_link_libraries(test_d16s8_depth_twin_and_st_spill PRIVATE playgta6_core)
     add_test(NAME test_d16s8_depth_twin_and_st_spill COMMAND test_d16s8_depth_twin_and_st_spill)
 
+    add_executable(test_depth_twin_and_msaa_resolve ../tests/test_depth_twin_and_msaa_resolve.cpp)
+    target_link_libraries(test_depth_twin_and_msaa_resolve PRIVATE playgta6_core)
+    add_test(NAME test_depth_twin_and_msaa_resolve COMMAND test_depth_twin_and_msaa_resolve)
+
     add_executable(test_int_storage_redirect ../tests/test_int_storage_redirect.cpp)
     target_link_libraries(test_int_storage_redirect PRIVATE playgta6_core)
     add_test(NAME test_int_storage_redirect COMMAND test_int_storage_redirect)
@@ -664,6 +759,36 @@ else()
     add_executable(test_present_pacing ../tests/test_present_pacing.cpp)
     target_link_libraries(test_present_pacing PRIVATE playgta6_core)
     add_test(NAME playgta6_present_pacing_tests COMMAND test_present_pacing)
+    add_executable(test_frame_pacer_no_quantize_cliff ../tests/test_frame_pacer_no_quantize_cliff.cpp)
+    target_link_libraries(test_frame_pacer_no_quantize_cliff PRIVATE playgta6_core)
+    add_test(NAME playgta6_frame_pacer_no_quantize_cliff_tests COMMAND test_frame_pacer_no_quantize_cliff)
+    add_executable(test_storage_block_diff ../tests/test_storage_block_diff.cpp)
+    target_link_libraries(test_storage_block_diff PRIVATE playgta6_core)
+    add_test(NAME playgta6_storage_block_diff_tests COMMAND test_storage_block_diff)
+    add_executable(test_upload_diff_and_streamed_residency ../tests/test_upload_diff_and_streamed_residency.cpp)
+    target_link_libraries(test_upload_diff_and_streamed_residency PRIVATE playgta6_core)
+    add_test(NAME playgta6_upload_diff_and_streamed_residency_tests COMMAND test_upload_diff_and_streamed_residency)
+    add_executable(test_reloc_thrash_and_single_encode ../tests/test_reloc_thrash_and_single_encode.cpp)
+    target_link_libraries(test_reloc_thrash_and_single_encode PRIVATE playgta6_core)
+    add_test(NAME playgta6_reloc_thrash_and_single_encode_tests COMMAND test_reloc_thrash_and_single_encode)
+    add_executable(test_texture_sync_opt ../tests/test_texture_sync_opt.cpp)
+    target_link_libraries(test_texture_sync_opt PRIVATE playgta6_core)
+    add_test(NAME playgta6_texture_sync_opt_tests COMMAND test_texture_sync_opt)
+    add_executable(test_texture_slot_hash_sync ../tests/test_texture_slot_hash_sync.cpp)
+    target_link_libraries(test_texture_slot_hash_sync PRIVATE playgta6_core)
+    add_test(NAME playgta6_texture_slot_hash_sync_tests COMMAND test_texture_slot_hash_sync)
+    add_executable(test_ring_byte_stats ../tests/test_ring_byte_stats.cpp)
+    target_link_libraries(test_ring_byte_stats PRIVATE playgta6_core)
+    add_test(NAME playgta6_ring_byte_stats_tests COMMAND test_ring_byte_stats)
+    add_executable(test_ring_packet_stats ../tests/test_ring_packet_stats.cpp)
+    target_link_libraries(test_ring_packet_stats PRIVATE playgta6_core)
+    add_test(NAME playgta6_ring_packet_stats_tests COMMAND test_ring_packet_stats)
+    add_executable(test_copy_params_cache ../tests/test_copy_params_cache.cpp)
+    target_link_libraries(test_copy_params_cache PRIVATE playgta6_core)
+    add_test(NAME playgta6_copy_params_cache_tests COMMAND test_copy_params_cache)
+    add_executable(test_ring_write_coalescer ../tests/test_ring_write_coalescer.cpp)
+    target_link_libraries(test_ring_write_coalescer PRIVATE playgta6_core)
+    add_test(NAME playgta6_ring_write_coalescer_tests COMMAND test_ring_write_coalescer)
     add_executable(test_ring_span_guard ../tests/test_ring_span_guard.cpp)
     target_include_directories(test_ring_span_guard PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_test(NAME playgta6_ring_span_guard_tests COMMAND test_ring_span_guard)
@@ -790,6 +915,10 @@ else()
     target_link_libraries(test_audio_downmix PRIVATE playgta6_core)
     add_test(NAME playgta6_audio_downmix_tests COMMAND test_audio_downmix)
 
+    add_executable(test_audio_downmix_and_pacing ../tests/test_audio_downmix_and_pacing.cpp)
+    target_link_libraries(test_audio_downmix_and_pacing PRIVATE playgta6_core)
+    add_test(NAME playgta6_audio_downmix_and_pacing_tests COMMAND test_audio_downmix_and_pacing)
+
     add_executable(test_xma_decoder ../tests/test_xma_decoder.cpp)
     target_link_libraries(test_xma_decoder PRIVATE playgta6_core)
     add_test(NAME playgta6_xma_decoder_tests COMMAND test_xma_decoder)
@@ -809,6 +938,38 @@ else()
     add_executable(test_audio_report ../tests/test_audio_report.cpp)
     target_link_libraries(test_audio_report PRIVATE playgta6_core)
     add_test(NAME playgta6_audio_report_tests COMMAND test_audio_report)
+
+    add_executable(test_root_descriptor_reloc ../tests/test_root_descriptor_reloc.cpp)
+    target_link_libraries(test_root_descriptor_reloc PRIVATE playgta6_core)
+    add_test(NAME playgta6_root_descriptor_reloc_tests COMMAND test_root_descriptor_reloc)
+
+    add_executable(test_gpu_copy_ropack_ring ../tests/test_gpu_copy_ropack_ring.cpp)
+    target_link_libraries(test_gpu_copy_ropack_ring PRIVATE playgta6_core)
+    add_test(NAME playgta6_gpu_copy_ropack_ring_tests COMMAND test_gpu_copy_ropack_ring)
+
+    add_executable(test_uav_clear_and_indirect_mesh ../tests/test_uav_clear_and_indirect_mesh.cpp)
+    target_link_libraries(test_uav_clear_and_indirect_mesh PRIVATE playgta6_core)
+    add_test(NAME playgta6_uav_clear_and_indirect_mesh_tests COMMAND test_uav_clear_and_indirect_mesh)
+
+    add_executable(test_xbox105_and_indirect_view_args ../tests/test_xbox105_and_indirect_view_args.cpp)
+    target_link_libraries(test_xbox105_and_indirect_view_args PRIVATE playgta6_core)
+    add_test(NAME playgta6_xbox105_and_indirect_view_args_tests COMMAND test_xbox105_and_indirect_view_args)
+
+    add_executable(test_indirect_mesh_telemetry ../tests/test_indirect_mesh_telemetry.cpp)
+    target_link_libraries(test_indirect_mesh_telemetry PRIVATE playgta6_core)
+    add_test(NAME playgta6_indirect_mesh_telemetry_tests COMMAND test_indirect_mesh_telemetry)
+
+    add_executable(test_uav_home_reloc_and_clamp_batch ../tests/test_uav_home_reloc_and_clamp_batch.cpp)
+    target_link_libraries(test_uav_home_reloc_and_clamp_batch PRIVATE playgta6_core)
+    add_test(NAME playgta6_uav_home_reloc_and_clamp_batch_tests COMMAND test_uav_home_reloc_and_clamp_batch)
+
+    add_executable(test_home_writeback_freshness ../tests/test_home_writeback_freshness.cpp)
+    target_link_libraries(test_home_writeback_freshness PRIVATE playgta6_core)
+    add_test(NAME playgta6_home_writeback_freshness_tests COMMAND test_home_writeback_freshness)
+
+    add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
+    target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)
+    add_test(NAME playgta6_mesh_pso_dump_tests COMMAND test_mesh_pso_dump)
 
     add_executable(test_bcpack ../tests/test_bcpack.cpp)
     target_link_libraries(test_bcpack PRIVATE playgta6_core)
@@ -858,6 +1019,18 @@ else()
     target_link_libraries(test_reader_epochs PRIVATE playgta6_core)
     add_test(NAME playgta6_reader_epochs_tests COMMAND test_reader_epochs)
 
+    add_executable(test_xmem_slab_reclaim ../tests/test_xmem_slab_reclaim.cpp)
+    target_link_libraries(test_xmem_slab_reclaim PRIVATE playgta6_core)
+    add_test(NAME playgta6_xmem_slab_reclaim_tests COMMAND test_xmem_slab_reclaim)
+
+    add_executable(test_offline_scope_io ../tests/test_offline_scope_io.cpp)
+    target_link_libraries(test_offline_scope_io PRIVATE playgta6_core)
+    add_test(NAME playgta6_offline_scope_io_tests COMMAND test_offline_scope_io)
+
+    add_executable(test_xbox_scarlett_slab_evacuate ../tests/test_xbox_scarlett_slab_evacuate.cpp)
+    target_link_libraries(test_xbox_scarlett_slab_evacuate PRIVATE playgta6_core)
+    add_test(NAME playgta6_xbox_scarlett_slab_evacuate_tests COMMAND test_xbox_scarlett_slab_evacuate)
+
     add_executable(test_vmem_window_stress ../tests/test_vmem_window_stress.cpp)
     target_link_libraries(test_vmem_window_stress PRIVATE playgta6_core)
     add_test(NAME playgta6_vmem_window_stress_tests COMMAND test_vmem_window_stress)
@@ -885,6 +1058,14 @@ else()
     target_link_libraries(test_d3d12_xs_exports PRIVATE playgta6_core)
     add_test(NAME playgta6_d3d12_xs_exports_tests COMMAND test_d3d12_xs_exports)
 
+    add_executable(test_presentx_hdr_tonemap ../tests/test_presentx_hdr_tonemap.cpp)
+    target_link_libraries(test_presentx_hdr_tonemap PRIVATE playgta6_core)
+    add_test(NAME playgta6_presentx_hdr_tonemap_tests COMMAND test_presentx_hdr_tonemap)
+
+    add_executable(test_lockfree_device_stats ../tests/test_lockfree_device_stats.cpp)
+    target_link_libraries(test_lockfree_device_stats PRIVATE playgta6_core)
+    add_test(NAME playgta6_lockfree_device_stats_tests COMMAND test_lockfree_device_stats)
+
     add_executable(test_wasm_boot ../tests/test_wasm_boot.cpp)
     target_link_libraries(test_wasm_boot PRIVATE playgta6_core)
     add_test(NAME test_wasm_boot COMMAND test_wasm_boot)
@@ -892,6 +1073,10 @@ else()
     add_executable(test_dstorage_inflater_fast tests/test_dstorage_inflater_fast.cpp)
     target_link_libraries(test_dstorage_inflater_fast PRIVATE playgta6_core)
     add_test(NAME test_dstorage_inflater_fast COMMAND test_dstorage_inflater_fast)
+
+    add_executable(test_dstorage_pipeline ../tests/test_dstorage_pipeline.cpp)
+    target_link_libraries(test_dstorage_pipeline PRIVATE playgta6_core)
+    add_test(NAME playgta6_dstorage_pipeline_tests COMMAND test_dstorage_pipeline)
 
     add_executable(test_httpfs_pgim_reader ../tests/test_httpfs_pgim_reader.cpp)
     target_link_libraries(test_httpfs_pgim_reader PRIVATE playgta6_core)
@@ -952,6 +1137,9 @@ else()
     add_executable(test_alias_scratch_model ../tests/test_alias_scratch_model.cpp)
     target_link_libraries(test_alias_scratch_model PRIVATE playgta6_core)
     add_test(NAME test_alias_scratch_model COMMAND test_alias_scratch_model)
+    add_executable(test_wgpu_features_and_blit_srgb ../tests/test_wgpu_features_and_blit_srgb.cpp)
+    target_link_libraries(test_wgpu_features_and_blit_srgb PRIVATE playgta6_core)
+    add_test(NAME playgta6_wgpu_features_and_blit_srgb_tests COMMAND test_wgpu_features_and_blit_srgb)
 
     # Native WebGPU executor (docs/NATIVE_EXECUTOR_DESIGN.md): consumes the packet stream with Dawn,
     # the WebGPU implementation inside Chrome (BSD-3-Clause). Off by default; when on, the official
@@ -1020,6 +1208,10 @@ else()
         if(TARGET playgta6_boot)
             target_link_libraries(playgta6_boot PRIVATE playgta6_native_exec)
             target_compile_definitions(playgta6_boot PRIVATE PLAYGTA6_NATIVE_EXECUTOR=1)
+        endif()
+        if(TARGET test_wgpu_features_and_blit_srgb)
+            target_link_libraries(test_wgpu_features_and_blit_srgb PRIVATE playgta6_native_exec)
+            target_compile_definitions(test_wgpu_features_and_blit_srgb PRIVATE PLAYGTA6_NATIVE_EXECUTOR=1)
         endif()
 
         add_executable(pg6_native_exec gpu/native_exec/pg6_native_exec_main.cpp)
@@ -1139,7 +1331,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_dawn_pooled_heap_trim test_dawn_own_heap_midsize test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_dawn_pooled_heap_trim test_dawn_own_heap_midsize test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu test_wgpu_features_and_blit_srgb playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"
@@ -1160,7 +1352,9 @@ if(EMSCRIPTEN AND PLAYGTA6_WASM_TESTS)
     # The browser's process arena is the whole 12 GiB guest pool, which leaves no room for the extra
     # arenas several tests create next to it (offset-arena, rebase and multi-arena checks): tests
     # get a 4 GiB process arena instead (vmem.h: sizes are build parameters), 8 GiB stay free.
-    target_compile_definitions(playgta6_core PUBLIC PLAYGTA6_PROCESS_GUEST_SPACE_SIZE=4294967296ULL)
+    target_compile_definitions(playgta6_core PUBLIC
+        PLAYGTA6_PROCESS_GUEST_SPACE_SIZE=4294967296ULL
+        PLAYGTA6_WASM_TESTS=1)
     get_directory_property(_pg6_wasm_targets BUILDSYSTEM_TARGETS)
     foreach(_t IN LISTS _pg6_wasm_targets)
         get_target_property(_type ${_t} TYPE)

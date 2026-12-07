@@ -35,11 +35,11 @@ void test_matrix() {
     };
     const float h = 0.70710678f;
     const Row rows[] = {
-        {ad::kFrontLeft, 1, 0},    {ad::kFrontRight, 0, 1},    {ad::kFrontCenter, h, h},
-        {ad::kLowFrequency, 0, 0}, {ad::kSideLeft, h, 0},      {ad::kSideRight, 0, h},
-        {ad::kBackLeft, h, 0},     {ad::kBackRight, 0, h},     {ad::kTopFrontLeft, h, 0},
-        {ad::kTopFrontRight, 0, h}, {ad::kTopBackLeft, 0.5f, 0}, {ad::kTopBackRight, 0, 0.5f},
-        {0, 0, 0},                 {1 /*dynamic*/, 0, 0},      {0x2000, 0, 0},
+        {ad::kFrontLeft, 1, 0},       {ad::kFrontRight, 0, 1},      {ad::kFrontCenter, h, h},
+        {ad::kLowFrequency, 0.5f, 0.5f}, {ad::kSideLeft, h, 0},     {ad::kSideRight, 0, h},
+        {ad::kBackLeft, h, 0},        {ad::kBackRight, 0, h},       {ad::kTopFrontLeft, h, 0},
+        {ad::kTopFrontRight, 0, h},   {ad::kTopBackLeft, 0.5f, 0},  {ad::kTopBackRight, 0, 0.5f},
+        {0, 0, 0},                    {1 /*dynamic*/, 0, 0},        {0x2000, 0, 0},
     };
     for (const Row& row : rows) {
         const ad::StereoGain g = ad::downmix_gain(row.type);
@@ -198,10 +198,11 @@ void test_bounds_and_corrupted_index_guards() {
     ad::push_render_stereo(dirty, 4);
     CHECK(ad::flush_period(4) == 4);
 
+    // Non-finite sanitization preserves finite f32 headroom (>1.0 / <-1.0) for downstream limiters.
     float out[8] = {};
     CHECK(ad::ring_pop(ad::runtime_ring(), out, 8) == 8);
-    CHECK(out[0] == 0.0f && out[1] == 0.0f && out[2] == 0.0f && out[3] == 1.0f);
-    CHECK(out[4] == -1.0f && near(out[5], 0.25f) && near(out[6], -0.5f) && out[7] == 0.0f);
+    CHECK(out[0] == 0.0f && out[1] == 0.0f && out[2] == 0.0f && out[3] == 2.5f);
+    CHECK(out[4] == -2.5f && out[5] == 0.25f && out[6] == -0.5f && out[7] == 0.0f);
 
     const ad::AudioDownmixStats s1 = ad::stats();
     CHECK(s1.periods_flushed == 1);
@@ -457,7 +458,8 @@ void test_mixer_and_accessor() {
     const float* data = reinterpret_cast<const float*>(view->base);
     CHECK(near(data[0], cap.pcm[0]));
 
-    // Clamped output.
+    // Lossless float32 headroom: summed peaks > 1.0 are preserved without hard-clipping so
+    // downstream transparent limiters (WebAudio worklet / WASAPI sink) shape peaks cleanly.
     std::vector<float> loud(480, 1.0f);
     const uint32_t t1[] = {ad::kFrontLeft};
     const float* b1[] = {loud.data()};
@@ -469,7 +471,9 @@ void test_mixer_and_accessor() {
     std::vector<float> all(960 + 960);
     CHECK(ad::ring_pop(ad::runtime_ring(), all.data(), all.size()) == 1920);
     peak[0] = all[960];
-    CHECK(peak[0] == 1.0f);
+    peak[1] = all[961];
+    CHECK(near(peak[0], 1.1f));
+    CHECK(near(peak[1], 0.1f));
     ad::reset();
 }
 

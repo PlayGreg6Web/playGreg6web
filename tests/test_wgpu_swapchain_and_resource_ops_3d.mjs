@@ -1236,6 +1236,7 @@ test('Classic Web Worker VM importScripts loads all 3 modules twice with zero le
 
   const expectedGlobals = new Set([
     ...files.map((f) => f.globalName),
+    'PlayGta6SrgbStorageViewPolicy',
     'PlayGta6WgpuResourceMemoryOps',
     'PlayGta6WgpuResourceShaderQueueOps',
     'PlayGta6WgpuResourceShaderCompileOps',

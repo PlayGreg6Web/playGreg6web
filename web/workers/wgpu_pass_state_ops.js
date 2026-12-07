@@ -23,6 +23,9 @@
       clearRenderPassUsageTracking,
       opcodeLabel,
       resolveMaxVertexBuffers,
+      invalidateBglCompatMemoForId,
+      invalidateDrawWatermarks,
+      clearCachedPassTargetSize,
     } = deps;
 
     TargetProto.dispatchExtensionPacket = function dispatchExtensionPacket(processor, opcode, view, payloadOffset, payloadBytes) {
@@ -147,6 +150,9 @@
             const count = view.getUint32(payloadOffset + 4, true);
             const flags = view.getUint32(payloadOffset + 8, true);
             processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
+            if (invalidateBglCompatMemoForId) {
+              invalidateBglCompatMemoForId(renderStateExt, id);
+            }
             const extBgl =
               renderStateExt && renderStateExt.bindGroupLayouts
                 ? renderStateExt.bindGroupLayouts.get(id) || null
@@ -407,11 +413,10 @@
         }
         case OPCODES.SET_BIND_GROUP2: {
           if (payloadBytes >= 16 && processor._passCommands.length > prevCmdLen) {
-            processor._passCommands[processor._passCommands.length - 1]._wgpuMeta =
-              processor._acquireSetBindGroup2Meta(
-                view.getUint32(payloadOffset, true),
-                view.getUint32(payloadOffset + 4, true)
-              );
+            const pushedCmd = processor._passCommands[processor._passCommands.length - 1];
+            const gi = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.groupIndex : view.getUint32(payloadOffset, true);
+            const bgId = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.bindGroupId : view.getUint32(payloadOffset + 4, true);
+            pushedCmd._wgpuMeta = processor._acquireSetBindGroup2Meta(gi, bgId);
           }
           break;
         }
@@ -475,6 +480,10 @@
       s.hasStencilRef = false;
       s.stencilRef = 0;
       s.blendConstant.valid = false;
+      if (processor._presentState) {
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(processor._presentState);
+        else processor._presentState.verifiedComputePass = null;
+      }
     };
 
     TargetProto.invalidateActivePassBindGroup = function invalidateActivePassBindGroup(processor, slot) {
@@ -484,6 +493,10 @@
         s.bindGroupDynamicOffsets[slot].count = 0;
       } else if (s.extraBindGroups.has(slot)) {
         s.extraBindGroups.delete(slot);
+      }
+      if (processor._presentState) {
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(processor._presentState);
+        else processor._presentState.verifiedComputePass = null;
       }
     };
 
@@ -601,6 +614,9 @@
         this._vertexBufferValidationSkips += 1;
         vb.valid = false;
         vb.buffer = null;
+        if (processor._presentState) {
+          processor._presentState.vbStateGen = (processor._presentState.vbStateGen || 0) + 1;
+        }
         return false;
       }
       if (typeof buffer.usage === 'number' && (buffer.usage & BUFFER_USAGE_VERTEX) === 0) {
@@ -656,6 +672,9 @@
       vb.buffer = buffer;
       vb.offset = effOffset;
       vb.size = effSize;
+      if (processor._presentState) {
+        processor._presentState.vbStateGen = (processor._presentState.vbStateGen || 0) + 1;
+      }
       return true;
     };
 
@@ -838,6 +857,8 @@
       ps.activeRenderPassDesc = null;
       ps.activeRenderPassIsSwapchain = false;
       ps.passHasAppliedAliasRemap = false;
+      if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+      if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
       clearActiveRenderPassAttachments(ps);
       clearRenderPassReloadScratch(ps);
       clearRenderPassUsageTracking(ps);
@@ -926,6 +947,7 @@
       entry.desc = bindGroup && bindGroup.desc ? bindGroup.desc : null;
       processor._boundBindGroups.set(groupIndex, entry);
       if (processor._presentState) {
+        processor._presentState.verifiedRenderPass = null;
         if (groupIndex === 0) {
           processor._presentState.group0Entry = entry;
         }

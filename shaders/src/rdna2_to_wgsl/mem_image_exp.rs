@@ -1478,13 +1478,14 @@ impl IrEmitter {
             } else {
                 None
             };
+            let is_compare = layout.compare_off.is_some();
             let single_tex = if two_way_sample.is_none() {
                 let key = self
                     .inst_tex_keys
                     .get(&inst_idx)
                     .copied()
                     .unwrap_or(ResourceKey::RawSlot(srsrc));
-                let Some(&entry) = self.tex_globals.get(&key) else {
+                let Some(entry) = self.resolve_sample_tex(key, !layout.is_load && is_compare) else {
                     return false;
                 };
                 Some(entry)
@@ -1565,10 +1566,9 @@ impl IrEmitter {
                 .get(&inst_idx)
                 .copied()
                 .unwrap_or(ResourceKey::RawSlot(ssamp));
-            let Some(&(samp_global, samp_is_cmp)) = self.samp_globals.get(&skey) else {
+            if !self.samp_globals.contains_key(&skey) {
                 return false;
-            };
-            let sampler = self.raw_expr(Expression::GlobalVariable(samp_global));
+            }
             // Adjust `uv_base` for 3D (6 grad VGPRs, +2) and 1D/1DArray (2 grad VGPRs, -2) vs 2D (4).
             let uv_base = if layout.grad_off.is_some() {
                 if inst_has_3d_grad {
@@ -1639,6 +1639,10 @@ impl IrEmitter {
                  precomputed_grad: Option<(Handle<Expression>, Handle<Expression>)>|
                  -> Handle<Expression> {
             let image = emitter.raw_expr(Expression::GlobalVariable(tex_global));
+            let (samp_global, samp_is_cmp) = emitter
+                .resolve_sample_sampler(skey, is_compare && tex_is_depth)
+                .unwrap();
+            let sampler = emitter.raw_expr(Expression::GlobalVariable(samp_global));
             let mut cube_face_u: Option<Handle<Expression>> = None;
             let (mut coord, array_index) = match tex_dim {
                 TexDim::D3 => {
@@ -2073,8 +2077,8 @@ impl IrEmitter {
             };
 
             if let Some((choice_id, keys)) = two_way_sample {
-                let (g0, d0, is_depth0) = self.tex_globals[&keys[0]];
-                let (g1, d1, is_depth1) = self.tex_globals[&keys[1]];
+                let (g0, d0, is_depth0) = self.resolve_sample_tex(keys[0], is_compare).unwrap();
+                let (g1, d1, is_depth1) = self.resolve_sample_tex(keys[1], is_compare).unwrap();
                 // Preserve 100% lossless fragment implicit derivatives across the 2-way `if/else`
                 // by computing `dpdx`/`dpdy` at uniform control flow before branching (`SampleLevel::Gradient`).
                 let pre_grad = if self.stage == ShaderStage::Fragment
@@ -2566,6 +2570,48 @@ impl IrEmitter {
         self.emit_mesh_store_u32_ptr(buf_ptr, index, value);
     }
 
+    pub(super) fn emit_mesh_prologue_init(
+        &mut self,
+        layout: MeshOutputLayout,
+        ms_global: Handle<GlobalVariable>,
+    ) {
+        // Zero this group's 4-word header on lane 0 and every lane's primitive index triple
+        // (`local_idx < max_primitives`) so early-exiting / culled meshlets never leave stale
+        // counts or phantom triangles from a previous `DispatchMesh` in the shared `ms_out` buffer.
+        let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
+        let local_idx = self.raw_expr(Expression::FunctionArgument(3));
+        let zero = self.lit_u32(0);
+        let is_lane0 = self.emit_bin(BinaryOperator::Equal, local_idx, zero);
+        let hcond = self.emit_bin(BinaryOperator::LogicalAnd, is_lane0, rec_ok);
+        let haccept = self.lower_nested(|s| {
+            let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
+            for word_off in 0..4u32 {
+                let off = s.lit_u32(word_off);
+                let idx = if word_off == 0 { rec } else { s.emit_bin(BinaryOperator::Add, rec, off) };
+                let z = s.lit_u32(0);
+                s.emit_mesh_store_u32_ptr(buf_ptr, idx, z);
+            }
+        });
+        self.push_stmt(Statement::If { condition: hcond, accept: haccept, reject: naga::Block::new() });
+        let max_prims = self.lit_u32(layout.max_primitives);
+        let prim_ok = self.emit_bin(BinaryOperator::Less, local_idx, max_prims);
+        let pcond = self.emit_bin(BinaryOperator::LogicalAnd, prim_ok, rec_ok);
+        let paccept = self.lower_nested(|s| {
+            let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
+            let ibase = s.lit_u32(layout.index_base_words());
+            let c3 = s.lit_u32(3);
+            let poff = s.emit_bin(BinaryOperator::Multiply, local_idx, c3);
+            let rec_i = s.emit_bin(BinaryOperator::Add, rec, ibase);
+            let pbase = s.emit_bin(BinaryOperator::Add, rec_i, poff);
+            for c in 0..3u32 {
+                let dst = if c == 0 { pbase } else { let coff = s.lit_u32(c); s.emit_bin(BinaryOperator::Add, pbase, coff) };
+                let z = s.lit_u32(0);
+                s.emit_mesh_store_u32_ptr(buf_ptr, dst, z);
+            }
+        });
+        self.push_stmt(Statement::If { condition: pcond, accept: paccept, reject: naga::Block::new() });
+    }
+
     pub(super) fn mesh_lane_write_guard(
         &mut self,
         limit: u32,
@@ -2647,7 +2693,7 @@ impl IrEmitter {
                     true
                 }
                 Rdna2ExportTarget::Param(n) => {
-                    let attr_idx = u32::from(n % MAX_INTER_STAGE_LOCATIONS);
+                    let attr_idx = u32::from(n);
                     if attr_idx >= layout.attribute_count() {
                         return true;
                     }
@@ -2689,8 +2735,10 @@ impl IrEmitter {
                         self.lit_u32(0)
                     };
                     let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
-                    let (prim_idx, cond) =
-                        self.mesh_lane_write_guard(layout.max_primitives, rec_ok);
+                    let prim_idx = self.raw_expr(Expression::FunctionArgument(3));
+                    let limit_lit = self.lit_u32(layout.max_primitives);
+                    let in_bounds = self.emit_bin(BinaryOperator::Less, prim_idx, limit_lit);
+                    let cond = self.emit_bin(BinaryOperator::LogicalAnd, in_bounds, rec_ok);
                     let accept = self.lower_nested(|s| {
                         let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
                         let idx_base = s.lit_u32(layout.index_base_words());
@@ -2698,21 +2746,18 @@ impl IrEmitter {
                         let poff = s.emit_bin(BinaryOperator::Multiply, prim_idx, c3);
                         let base_plus = s.emit_bin(BinaryOperator::Add, rec, idx_base);
                         let pbase = s.emit_bin(BinaryOperator::Add, base_plus, poff);
-                        // GFX10.3 `EXPORT_PRIM` payload layout:
-                        //   bits [8:0]   = vertex index 0 (bit 9  = edge flag 0, stripped)
-                        //   bits [18:10] = vertex index 1 (bit 19 = edge flag 1, stripped)
-                        //   bits [28:20] = vertex index 2 (bit 29 = edge flag 2, stripped)
-                        //   bit  31      = `null_prim` (1 = culled/discarded primitive)
-                        // Masking with `0x1FF` strips edge-flag bits so valid vertex indices
-                        // (`0..255`) with edge flags set never exceed `MAX_MESH_VERTICES` and get
-                        // clipped by `mesh_draw_vertex_wgsl`.
-                        // When `null_prim` is set, overwrite the primitive slot with a degenerate
-                        // `(0u, 0u, 0u)` triangle (never skipping the write, since `ms_out` is
-                        // reused across draws and stale indices would otherwise survive).
+                        // GFX10.3 `EXPORT_PRIM`: bits [8:0]/[18:10]/[28:20] = v0/v1/v2 (mask `0x1FF`
+                        // strips edge flags), bit 31 = `null_prim`. Inactive lanes (`exec_mask == 0u`)
+                        // or `null_prim` overwrite stale `ms_out` indices with degenerate `(0, 0, 0)`.
                         let null_bit = s.lit_u32(0x8000_0000);
                         let zero = s.lit_u32(0);
                         let null_masked = s.emit_bin(BinaryOperator::And, prim_word, null_bit);
-                        let is_null_prim = s.emit_bin(BinaryOperator::NotEqual, null_masked, zero);
+                        let mut is_null_prim = s.emit_bin(BinaryOperator::NotEqual, null_masked, zero);
+                        if s.exec_local.is_some() {
+                            let exec = s.load_exec();
+                            let inactive = s.emit_bin(BinaryOperator::Equal, exec, zero);
+                            is_null_prim = s.emit_bin(BinaryOperator::LogicalOr, is_null_prim, inactive);
+                        }
                         let mask9 = s.lit_u32(0x1FF);
                         let eff_mask = s.emit_select(is_null_prim, zero, mask9);
                         let sh10 = s.lit_u32(10);
@@ -2841,54 +2886,7 @@ impl IrEmitter {
                 true
             }
             (ShaderStage::Fragment, Rdna2ExportTarget::MrtZ) => {
-                let Some(out_local) = self.ps_out_local else {
-                    return false;
-                };
-                let Some(member_idx) = self.ps_depth_member_index else {
-                    return false;
-                };
-                let depth_val = if (en & 1) != 0 {
-                    if compr {
-                        let vf = self.load_vgpr_f32(vsrc[0]);
-                        let vu = self.bitcast_f32_to_u32(vf);
-                        let pair = self.emit_expr(Expression::Math {
-                            fun: MathFunction::Unpack2x16float,
-                            arg: vu,
-                            arg1: None,
-                            arg2: None,
-                            arg3: None,
-                        });
-                        self.emit_expr(Expression::AccessIndex {
-                            base: pair,
-                            index: 0,
-                        })
-                    } else {
-                        self.load_vgpr_f32(vsrc[0])
-                    }
-                } else {
-                    self.lit_f32(0.0)
-                };
-                let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
-                let field_ptr = self.emit_expr(Expression::AccessIndex {
-                    base: base_ptr,
-                    index: member_idx,
-                });
-                self.func.body.push(
-                    Statement::Store {
-                        pointer: field_ptr,
-                        value: depth_val,
-                    },
-                    Span::UNDEFINED,
-                );
-                if vm || (done && self.ps_pending_vm_discard) {
-                    if done {
-                        self.emit_fragment_exec_discard();
-                        self.ps_pending_vm_discard = false;
-                    } else {
-                        self.ps_pending_vm_discard = true;
-                    }
-                }
-                true
+                self.emit_mrtz_export(en, compr, done, vm, vsrc)
             }
             _ => false,
         }

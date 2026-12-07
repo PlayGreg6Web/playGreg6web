@@ -45,6 +45,8 @@ CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
     if (this == &other) {
         return *this;
     }
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
     if (other.size_ == 0) {
         size_ = 0;
         return *this;
@@ -69,6 +71,8 @@ CommandEncoder::CommandEncoder(CommandEncoder&& other) noexcept
     other.data_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
+    other.clear_recent_peak_ = 0;
+    other.clear_low_streak_ = 0;
 }
 
 CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
@@ -82,14 +86,20 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
     data_ = other.data_;
     size_ = other.size_;
     capacity_ = other.capacity_;
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
     other.data_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
+    other.clear_recent_peak_ = 0;
+    other.clear_low_streak_ = 0;
     return *this;
 }
 
 void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     size_ = 0;
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
     if (max_retain_bytes == 0) {
         if (data_ != nullptr) {
             std::free(data_);
@@ -113,12 +123,42 @@ void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     }
 }
 
+void CommandEncoder::clear_and_maybe_trim() noexcept {
+    if (size_ <= capacity_ / 4u) {
+        clear_recent_peak_ = std::max(clear_recent_peak_, size_);
+        if (++clear_low_streak_ >= kClearAutoTrimStreak) {
+            constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+            constexpr size_t kMaxPow2 = (kMaxSize >> 1) + 1u;
+            const size_t doubled = (clear_recent_peak_ <= kMaxSize / 2u)
+                                       ? (clear_recent_peak_ * 2u)
+                                       : kMaxSize;
+            const size_t wanted = std::max(doubled, kClearAutoTrimFloor);
+            const size_t target = (wanted <= kMaxPow2) ? std::bit_ceil(wanted) : capacity_;
+            if (target < capacity_) {
+                reset_and_shrink(target);
+            } else {
+                clear_low_streak_ = 0;
+                clear_recent_peak_ = 0;
+                size_ = 0;
+            }
+            return;
+        }
+        size_ = 0;
+        return;
+    }
+    clear_low_streak_ = 0;
+    clear_recent_peak_ = 0;
+    size_ = 0;
+}
+
 void CommandEncoder::clear_and_trim(size_t floor) {
     const size_t used = size_;
     if (capacity_ > floor && capacity_ / 4 > used) {
         reset_and_shrink(used > floor / 2 ? used * 2 : floor);
     } else {
-        clear();
+        size_ = 0;
+        clear_recent_peak_ = 0;
+        clear_low_streak_ = 0;
     }
 }
 
@@ -164,6 +204,8 @@ void CommandEncoder::grow_for(size_t required_capacity) {
     data_ = static_cast<uint8_t*>(new_mem);
     note_capacity(capacity_, new_cap);
     capacity_ = new_cap;
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
 }
 
 void CommandEncoder::write_packet_with_tail(
@@ -292,7 +334,8 @@ void CommandEncoder::write_texture(
     uint32_t bytes_per_row,
     uint32_t rows_per_image,
     const void* data,
-    uint32_t data_len) {
+    uint32_t data_len,
+    const std::source_location& loc) {
     const uint32_t actual_len = (data != nullptr) ? data_len : 0u;
     if (actual_len > kMaxWriteTextureDataBytes && bytes_per_row != 0 && rows_per_image != 0) {
         const auto* src = static_cast<const uint8_t*>(data);
@@ -309,7 +352,7 @@ void CommandEncoder::write_texture(
                 const uint32_t n = std::min(step, depth_or_layers - z);
                 const auto len = static_cast<uint32_t>(std::min<size_t>(actual_len - off, size_t{n} * image_bytes));
                 write_texture(texture_id, mip_level, origin_x, origin_y, origin_z + z, width, height, n, bytes_per_row,
-                              rows_per_image, src + off, len);
+                              rows_per_image, src + off, len, loc);
             }
             return;
         }
@@ -325,11 +368,13 @@ void CommandEncoder::write_texture(
                 const uint32_t n = std::min(step, rows_per_image - r);
                 const auto len = static_cast<uint32_t>(std::min<size_t>(actual_len - off, size_t{n} * bytes_per_row));
                 write_texture(texture_id, mip_level, origin_x, origin_y + r * block_h, origin_z, width, n * block_h, 1u,
-                              bytes_per_row, n, src + off, len);
+                              bytes_per_row, n, src + off, len, loc);
             }
             return;
         }
     }
+    ring_bytes::note_site(loc, static_cast<uint16_t>(GpuOpcode::WriteTexture), texture_id,
+                          uint64_t{mip_level} << 48 | uint64_t{origin_z} << 24 | origin_y, data, actual_len);
     const GpuWriteTexturePayload payload{
         texture_id,
         mip_level,
