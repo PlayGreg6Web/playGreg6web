@@ -154,6 +154,17 @@ void test_device_reupload() {
     check(f3[a->id()] == 4 && f3.size() == 1, "a later write uploads only its bytes");
     // No new generation: nothing queued again.
     check(flush().empty() && dev->device_loss_reupload_stats().recoveries == 1, "one reset per generation");
+    // A fresh device constructed after an earlier recovery does not spuriously re-upload on its first flush.
+    auto dev2 = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), options);
+    dev2->initialize_guest_payload();
+    {
+        gpu::CommandEncoder e;
+        dev2->begin_submission();
+        dev2->flush_cpu_buffers(e);
+        dev2->end_submission();
+    }
+    check(dev2->device_loss_reupload_stats().recoveries == 0,
+          "new device sees current generation on construction (no spurious recovery)");
     gpu::device_generation::reset_for_tests();
 }
 

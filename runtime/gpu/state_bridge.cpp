@@ -7063,9 +7063,6 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             }
             out.resource_id = e.resource_id;
             out.view = texture_view_desc(e.view);
-            if (layout.type == static_cast<uint8_t>(GpuBindingLayoutType::Texture) && e.view.kind == d3d::DescriptorKind::Srv) {
-                out.swizzle = d3d::gpu_view_swizzle(e.view.component_mapping);  // #2419 channel order
-            }
             TextureInfo info{};
             const bool known = e.resource_id != 0 && device_.texture_info(e.resource_id, &info);
             if (e.resource_id != 0 && !known) {
@@ -7195,6 +7192,9 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                 diagnostics_ |= BridgeDiag::UnknownTexture | BridgeDiag::NullBinding;
             }
             if (out.resource_id != 0) {
+                if (layout.type == static_cast<uint8_t>(GpuBindingLayoutType::Texture) && e.view.kind == d3d::DescriptorKind::Srv) {
+                    out.swizzle = d3d::gpu_view_swizzle(e.view.component_mapping);  // #2419 channel order
+                }
                 ViewRecord vr{};
                 vr.texture_id = out.resource_id;
                 vr.resource_id = e.resource_id;

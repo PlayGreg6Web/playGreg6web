@@ -254,7 +254,9 @@ std::u16string PrivateData::name() const {
 // ---------------------------------------------------------------------------------------------
 
 Device::Device(DeviceOptions options) : options_(std::move(options)) {
-    device_generation_seen_.store(device_generation::current(), std::memory_order_relaxed);
+    const uint32_t current_generation = device_generation::current();
+    device_generation_seen_.store(current_generation, std::memory_order_relaxed);
+    reupload_.seen_generation = current_generation;
     readback_gate_ = std::make_unique<ReadbackGate>(options_.gpu_readback_hold,
                                                     std::chrono::milliseconds(options_.gpu_readback_timeout_ms));
     uint32_t readback_release_ms = options_.gpu_readback_release_ms;

@@ -81,7 +81,7 @@ std::vector<GpuBindGroupEntry2> bind_group_entries(const gpu::CommandEncoder& en
     return out;
 }
 
-// Two sampled SRVs of one texture in a table: a swizzled view and a default one.
+// Sampled SRVs in a table: swizzled known, default known, swizzled unknown, swizzled null.
 void test_bridge_emits_srv_swizzle() {
     using D = pso::DxgiFormat;
     using F = pso::WgpuTextureFormat;
@@ -90,6 +90,7 @@ void test_bridge_emits_srv_swizzle() {
     bridge::StateBridgeDevice device(heaps, make_options(9000), &states);
 
     constexpr uint32_t kTex = 810;
+    constexpr uint32_t kUnknownTex = 811;
     constexpr uint64_t kCs = 0x5a1e0001ull;
     bridge::TextureInfo ti{};
     ti.format = D::R8G8B8A8_UNORM;
@@ -105,7 +106,7 @@ void test_bridge_emits_srv_swizzle() {
 
     d3d::DescriptorHeapDesc hd{};
     hd.type = d3d::DescriptorHeapType::CbvSrvUav;
-    hd.num_descriptors = 2;
+    hd.num_descriptors = 4;
     hd.flags = d3d::DescriptorHeapFlags::ShaderVisible;
     d3d::DescriptorHeap* heap = nullptr;
     CHECK(heaps.create_heap(hd, &heap) == d3d::Status::Ok && heap != nullptr);
@@ -120,13 +121,15 @@ void test_bridge_emits_srv_swizzle() {
     d3d::ViewDesc plain = swz;
     plain.component_mapping = d3d::kDefaultShader4ComponentMapping;
     CHECK(heaps.create_shader_resource_view(kTex, &plain, heap->cpu_handle(1)) == d3d::Status::Ok);
+    CHECK(heaps.create_shader_resource_view(kUnknownTex, &swz, heap->cpu_handle(2)) == d3d::Status::Ok);
+    CHECK(heaps.create_shader_resource_view(0, &swz, heap->cpu_handle(3)) == d3d::Status::Ok);
 
     d3d::RootSignatureDesc rs{};
     d3d::RootParameterDesc table{};
     table.parameter_type = d3d::RootParameterType::DescriptorTable;
     d3d::DescriptorRangeDesc range{};
     range.range_type = d3d::DescriptorRangeType::Srv;
-    range.num_descriptors = 2;
+    range.num_descriptors = 4;
     table.ranges.push_back(range);
     rs.parameters.push_back(table);
     d3d::RootSignature root;
@@ -135,7 +138,7 @@ void test_bridge_emits_srv_swizzle() {
     bridge::PipelineLayoutDesc layout{};
     bridge::GroupLayoutDesc grp{};
     grp.content_id = 0x5a1e10;
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < 4; ++i) {
         GpuBindGroupLayoutEntry e{};
         e.binding = i;
         e.visibility = GpuShaderStageBits::Compute;
@@ -169,19 +172,33 @@ void test_bridge_emits_srv_swizzle() {
 
     bool saw_swizzled = false;
     bool saw_plain = false;
+    bool saw_unknown = false;
+    bool saw_null = false;
     for (const GpuBindGroupEntry2& e : bind_group_entries(enc)) {
-        if (e.resource_type != static_cast<uint32_t>(GpuBindResourceType::TextureView) || e.resource_id != kTex) continue;
+        if (e.resource_type != static_cast<uint32_t>(GpuBindResourceType::TextureView)) continue;
         if (e.binding == 0) {
             saw_swizzled = true;
+            CHECK(e.resource_id == kTex);
             CHECK(e.swizzle == d3d::gpu_view_swizzle(bgra));
             CHECK((e.swizzle & GpuViewSwizzle::Present) != 0);
         } else if (e.binding == 1) {
             saw_plain = true;
+            CHECK(e.resource_id == kTex);
+            CHECK(e.swizzle == 0u);
+        } else if (e.binding == 2) {
+            saw_unknown = true;
+            CHECK(e.resource_id == 0u);
+            CHECK(e.swizzle == 0u);
+        } else if (e.binding == 3) {
+            saw_null = true;
+            CHECK(e.resource_id == 0u);
             CHECK(e.swizzle == 0u);
         }
     }
     CHECK(saw_swizzled);
     CHECK(saw_plain);
+    CHECK(saw_unknown);
+    CHECK(saw_null);
 }
 
 }  // namespace
