@@ -766,8 +766,12 @@
         processor._stallPresentBreakdown.blitMs += processor._getNowMs() - blitStartMs;
       }
       // #2419 ?presentPolicy (present_policy.js): keep a copy of a fully rendered frame, or draw the
-      // last one over a frame whose swapchain passes skipped draws.
-      if (!readbackOnly && processor._presentPolicy && encoder) processor._presentPolicy.finishFrame(processor.device, encoder, canvasTexture);
+      // last one over a frame whose swapchain passes skipped draws or that dropped async-pipeline work.
+      if (!readbackOnly && processor._presentPolicy && encoder) {
+        const rs = processor.extension && processor.extension.telemetry;
+        const asyncSkips = processor._pendingAsyncPipelineSkips + ((rs && rs.pendingAsyncPipelineSkips) || 0);
+        processor._presentPolicy.finishFrame(processor.device, encoder, canvasTexture, asyncSkips);
+      }
 
       // W338 / W348: While waiting for first-visible-frame on a real WebGPU device with COPY_SRC
       // swapchain readback support, encode 8 small horizontal strip copies before encoder.finish()

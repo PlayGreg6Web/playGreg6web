@@ -414,3 +414,48 @@ test('WgpuCommandProcessor._executePresentRenderDraw reports skipped draws to th
   draw.call(fake, 'failed', {}, true);
   assert.equal(noted.length, 2);
 });
+
+test('async pipeline drops (render or compute, any pass) hold the frame in lastGood and lastGoodAny', () => {
+  for (const mode of ['lastGood', 'lastGoodAny']) {
+    let now = 0;
+    const lines = [];
+    const policy = new PresentPolicy({ mode, maxHoldMs: 100, maxHoldFrames: 3, windowMs: 1000, now: () => now, log: (_l, line) => lines.push(line) });
+    const device = fakeDevice();
+    const canvas = fakeCanvasTexture();
+    assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, 0), ACTION_CAPTURE, `${mode}: clean frame updates last good`);
+    now = 10;
+    assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, 500), ACTION_RESTORE, `${mode}: only async drops, held`);
+    now = 20;
+    assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, 500), ACTION_CAPTURE, `${mode}: count unchanged, clean`);
+    assert.equal(policy.stats.asyncSkips, 500);
+    assert.equal(policy.stats.asyncTaintedFrames, 1);
+    assert.equal(policy.stats.taintedDraws, 0);
+    // Long compile phase: held for maxHoldMs and maxHoldFrames, then presented as rendered.
+    let total = 500;
+    for (now = 30; now < 130; now += 30) {
+      total += 7;
+      assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, total), ACTION_RESTORE, `${mode}: held at ${now}`);
+    }
+    total += 7;
+    assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, total), ACTION_PRESENT, `${mode}: hold expired`);
+    assert.equal(policy.stats.holdTimeouts, 1);
+    total += 7;
+    assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, total), ACTION_PRESENT, `${mode}: no good frame yet, not pinned`);
+    assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, total), ACTION_CAPTURE);
+    now = 1000;
+    policy.finishFrame(device, fakeEncoder(), canvas, total);
+    const line = lines.find((l) => l.startsWith('[present_policy] window'));
+    assert.ok(line && line.includes('async_skips=542') && line.includes('async_frames=7'), line);
+  }
+});
+
+test('no good frame yet: frames with async drops are presented as rendered, never pinned', () => {
+  const policy = new PresentPolicy({ mode: 'lastGood', now: () => 0 });
+  const device = fakeDevice();
+  const canvas = fakeCanvasTexture();
+  for (let i = 1; i <= 200; i += 1) {
+    assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, i), ACTION_PRESENT);
+  }
+  assert.equal(policy.stats.inactiveNoLastGood, 200);
+  assert.equal(policy.finishFrame(device, fakeEncoder(), canvas, 0), ACTION_CAPTURE, 'a reset counter rebases, not taints');
+});

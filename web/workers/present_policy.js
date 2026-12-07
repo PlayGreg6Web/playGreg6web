@@ -8,8 +8,16 @@
 // fully rendered canvas image is drawn over it instead (re-presenting the previous frame).
 //
 //   always      (default) present every frame as rendered (the behaviour before this module).
-//   lastGood    hold a frame whose swapchain-writing render passes skipped a draw.
-//   lastGoodAny hold a frame that skipped any draw.
+//   lastGood    hold a frame whose swapchain-writing render passes skipped a draw, or that dropped any
+//               draw/dispatch while its pipeline compiled asynchronously (see below).
+//   lastGoodAny hold a frame that skipped any draw (async pipeline drops included).
+//
+// Async pipeline drops (`pendingAsyncPipelineSkips`: the render-state packet filter and the pass ops
+// drop a draw or compute dispatch whose pipeline is still compiling) taint the frame in BOTH modes,
+// whatever pass they sat in: the scene/compute passes feed the final composite, so a frame missing them
+// is black or partial even though its swapchain pass ran every draw (#2419: a black world frame had
+// 207/524 render and 133/209 compute passes empty, all of them async drops). The caller passes the
+// cumulative drop count to finishFrame; a frame whose count grew is held.
 //
 // Every good frame copies the canvas texture into a same-size texture (needs COPY_SRC on the canvas,
 // which wgpu_present_surface.js requests, and which installIfEnabled pins on the swapchain so a later
@@ -24,7 +32,7 @@
 //
 // Every `windowMs` (10 s) a frame logs `[present_policy] window ...`: frames, captured / held frames, and
 // the frames presented as rendered with the reason (no good frame yet, hold expired, restore failed, no
-// canvas), plus the skipped draws seen, so the boot tool's run data shows whether the policy acted. A black
+// canvas), plus the skipped draws and async pipeline drops seen, so the boot tool's run data shows whether the policy acted. A black
 // frame without skipped draws (tainted_draws=0) is rendered black: not a case for the policy.
 //
 // UMD: classic Web Workers (importScripts -> globalThis.PlayGta6PresentPolicy) and Node CommonJS.
@@ -130,6 +138,7 @@
       this._now = typeof opts.now === 'function' ? opts.now : defaultNowMs;
       this._log = typeof opts.log === 'function' ? opts.log : null;
       this._tainted = false;
+      this._asyncSkipsSeen = 0; // cumulative pendingAsyncPipelineSkips at the previous finishFrame
       this._state = { hasLastGood: false, holdStartMs: -1, holdFrames: 0 };
       this._device = null;
       this._lastGood = null;
@@ -145,6 +154,7 @@
       // skipped draws shown as rendered); inactiveNoCanvas counts the frames finishFrame could not act on.
       this.stats = {
         frames: 0, captured: 0, restored: 0, presentedTainted: 0, holdTimeouts: 0, taintedDraws: 0, errors: 0,
+        asyncSkips: 0, asyncTaintedFrames: 0,
         copySrcMisses: 0, rearms: 0, inactiveNoLastGood: 0, inactiveHoldExpired: 0, inactiveRestoreFailed: 0,
         inactiveNoCanvas: 0,
       };
@@ -174,16 +184,30 @@
       }
     }
 
+    /** Folds the cumulative async pipeline drop count into this frame; true when it grew since the last call. */
+    _noteAsyncSkips(asyncSkipsTotal) {
+      const total = Number(asyncSkipsTotal);
+      if (!Number.isFinite(total)) return false;
+      const delta = total - this._asyncSkipsSeen;
+      this._asyncSkipsSeen = total;
+      if (delta <= 0) return false; // unchanged, or the counter was reset (device recovery): rebase
+      this.stats.asyncSkips += delta;
+      this.stats.asyncTaintedFrames += 1;
+      return true;
+    }
+
     /**
      * Runs once per presented frame, after all of its passes (and the swapchain blit) were encoded
-     * and before `encoder.finish()`. Returns the action taken.
+     * and before `encoder.finish()`. `asyncSkipsTotal` is the cumulative pendingAsyncPipelineSkips count
+     * (render-state filter + pass ops); a frame that raised it is incomplete. Returns the action taken.
      */
-    finishFrame(device, encoder, canvasTexture) {
-      const tainted = this._tainted;
+    finishFrame(device, encoder, canvasTexture, asyncSkipsTotal) {
+      let tainted = this._tainted;
       this._tainted = false;
       if (!this.enabled) return ACTION_PRESENT;
       const nowMs = this._now();
       this.stats.frames += 1;
+      if (this._noteAsyncSkips(asyncSkipsTotal)) tainted = true;
       try {
         return this._finishFrame(device, encoder, canvasTexture, tainted, nowMs);
       } finally {
@@ -257,6 +281,7 @@
       this._windowStartMs = nowMs;
       return `[present_policy] window ms=${ms} mode=${this.mode} active=${this._disabledReason === null ? 1 : 0} ` +
         `frames=${d.frames} captured=${d.captured} held=${d.restored} tainted_draws=${d.taintedDraws} ` +
+        `async_skips=${d.asyncSkips} async_frames=${d.asyncTaintedFrames} ` +
         `presented_tainted=${d.presentedTainted} inactive_no_last_good=${d.inactiveNoLastGood} ` +
         `inactive_hold_expired=${d.inactiveHoldExpired} inactive_restore_failed=${d.inactiveRestoreFailed} ` +
         `inactive_no_canvas=${d.inactiveNoCanvas} copy_src_misses=${d.copySrcMisses} errors=${d.errors} ` +
