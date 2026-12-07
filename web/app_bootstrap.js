@@ -964,6 +964,12 @@ export function bootstrapPlayGta6App(options = {}) {
     if (skipShaderQuery.gpuCallTiming === true) {
       fields.gpuCallTiming = true;
     }
+    // #2419 ?pipelineWaitMs=X: wait up to X ms per frame for swapchain-pass pipelines (web/workers/present_pipeline_wait.js).
+    try {
+      const qs = String(rawUrlSearch || '');
+      const waitMs = new URLSearchParams(qs.indexOf('?') >= 0 ? qs.slice(qs.indexOf('?') + 1) : qs).get('pipelineWaitMs');
+      if (waitMs && /^\d{1,4}$/.test(waitMs) && Number(waitMs) > 0) fields.pipelineWaitMs = Number(waitMs);
+    } catch {}
     const resolvedVisualProbe =
       typeof options.visualProbe === 'boolean' ? options.visualProbe : skipShaderQuery.visualProbe;
     if (resolvedVisualProbe === true) {

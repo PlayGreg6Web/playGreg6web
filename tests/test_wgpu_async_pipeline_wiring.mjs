@@ -460,6 +460,30 @@ test('worker flush never records SetPipeline/Draw errors for a pipeline still co
   assert.ok(processor.validationErrorCount > 0);
 });
 
+test('#2419 ?pipelineWaitMs: a swapchain draw builds its still-compiling pipeline now instead of skipping', () => {
+  const { PresentPipelineWait } = require('../web/workers/present_pipeline_wait.js');
+  const gpu = createMockGpu();
+  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx, { format: 'bgra8unorm', logger: null });
+  processor.asyncPipelineCache.compileRenderPipeline(77, { layout: 'auto' });
+  const built = gpu.device.createRenderPipeline({ layout: 'auto', label: 'synthetic' });
+  const resolved = [];
+  processor._getRenderStateExtension = () => ({
+    resolveAsyncPipelineNow(kind, id) {
+      resolved.push([kind, id]);
+      processor.pipelines.set(id, built);
+      processor._pipelineMeta.set(id, { isV2: false }); // matches the swapchain pass as installed
+      return 'ready';
+    },
+  });
+  processor._presentPipelineWait = new PresentPipelineWait({ waitMs: 50 });
+  processor.executeCommandBuffer(drawFrame(77));
+  assert.deepEqual(resolved, [['render', 77]]);
+  assert.equal(opsOf(gpu, 'draw').length, 1, 'the draw ran this frame');
+  assert.ok(opsOf(gpu, 'setPipeline').some((c) => c.args[0] === built));
+  assert.equal(processor.getAsyncPipelineStats().pendingAsyncPipelineSkips, 0);
+  assert.equal(processor._presentPipelineWait.stats.ready, 1);
+});
+
 test('rebindDevice resets the cache onto the new device and discards stale in-flight compiles', async () => {
   const oldGpu = createMockGpu();
   const { processor, handler } = makeProcessor(oldGpu);
