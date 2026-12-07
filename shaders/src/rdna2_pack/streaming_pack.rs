@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 
 use crate::binding_pack::{PackBindingLimitSummary, StageBindingLimits};
 use crate::convert::{ShaderStage, fnv1a_64, format_shader_hash};
@@ -18,7 +20,7 @@ use crate::rdna2_to_wgsl::Rdna2StageOverride;
 use super::batch::{
     BlobCandidate, BlobTranslateTask, BlobWorkKind, TranslatedStageData, TranslatedStageOutcome,
     collect_sorted_matching_blob_indices, find_already_packed_key, lookup_priority_rank,
-    run_parallel_indexed, translate_blob_task,
+    translate_blob_task,
 };
 use super::manifest::{
     StageInterstageMeta, collect_missing_vs_output_pairs_from_meta,
@@ -350,6 +352,14 @@ fn finalize_streaming_pack(
             state.candidates_by_hash
         };
 
+    struct PayloadCopyItem {
+        hash: u64,
+        stage: ShaderStage,
+        spill_offset: u64,
+        wgsl_len: u32,
+        priority_rank: Option<usize>,
+    }
+
     let mut vertex_count = 0usize;
     let mut pixel_count = 0usize;
     let mut compute_count = 0usize;
@@ -358,14 +368,16 @@ fn finalize_streaming_pack(
     let mut total_wgsl_bytes = 0u64;
     let mut priority_hashes_packed = 0usize;
 
-    for (&hash, cand) in &selected_by_hash {
-        if lookup_priority_rank(
+    let mut entry_summaries = Vec::with_capacity(selected_by_hash.len());
+    let mut copy_items = Vec::with_capacity(selected_by_hash.len());
+
+    for (hash, cand) in selected_by_hash {
+        let prio_rank = lookup_priority_rank(
             &priority_rank,
             hash,
             cand.entry_summary.mesh_output.is_some(),
-        )
-        .is_some()
-        {
+        );
+        if prio_rank.is_some() {
             priority_hashes_packed += 1;
         }
         match cand.stage {
@@ -387,11 +399,19 @@ fn finalize_streaming_pack(
                     "total WGSL payload bytes overflows u64".to_string(),
                 ))
             })?;
+        copy_items.push(PayloadCopyItem {
+            hash,
+            stage: cand.stage,
+            spill_offset: cand.spill_offset,
+            wgsl_len: cand.wgsl_len,
+            priority_rank: prio_rank,
+        });
+        entry_summaries.push(cand.entry_summary);
     }
 
     let layout = resolve_auto_pack_layout(
         options.pack_version,
-        selected_by_hash.len(),
+        copy_items.len(),
         total_wgsl_bytes,
         policy,
     )
@@ -427,38 +447,61 @@ fn finalize_streaming_pack(
         })?,
     );
 
+    let use_priority_layout = priority_hashes_packed > 0;
     let mut stream = StreamingWgpkWriter::begin_with_layout(
         out_writer,
         options.pack_flags,
         layout,
-        selected_by_hash.len(),
+        copy_items.len(),
     )?;
+    if use_priority_layout {
+        stream.set_allow_unordered_payloads(true);
+        let mut priority_items = Vec::with_capacity(priority_hashes_packed);
+        let mut regular_items = Vec::with_capacity(copy_items.len() - priority_hashes_packed);
+        for item in copy_items {
+            if let Some(rank) = item.priority_rank {
+                priority_items.push((rank, item));
+            } else {
+                regular_items.push(item);
+            }
+        }
+        priority_items
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.hash.cmp(&b.1.hash)));
+        copy_items = priority_items
+            .into_iter()
+            .map(|(_, item)| item)
+            .chain(regular_items)
+            .collect();
+    }
 
-    let mut entry_summaries = Vec::with_capacity(selected_by_hash.len());
     let mut spill_pos: u64 = 0;
-    for (hash, cand) in selected_by_hash {
-        if cand.spill_offset != spill_pos {
-            let delta = i128::from(cand.spill_offset) - i128::from(spill_pos);
+    for item in copy_items {
+        if item.spill_offset != spill_pos {
+            let delta = i128::from(item.spill_offset) - i128::from(spill_pos);
             if let Ok(rel) = i64::try_from(delta) {
                 spill_reader.seek_relative(rel).map_err(|e| {
                     Rdna2PackError::Io(format!("failed to seek spill payload: {}", e.kind()))
                 })?;
             } else {
                 spill_reader
-                    .seek(SeekFrom::Start(cand.spill_offset))
+                    .seek(SeekFrom::Start(item.spill_offset))
                     .map_err(|e| {
                         Rdna2PackError::Io(format!("failed to seek spill payload: {}", e.kind()))
                     })?;
             }
         }
-        stream.write_entry_from_reader(hash, cand.stage, cand.wgsl_len, &mut spill_reader)?;
-        spill_pos = cand
+        stream.write_entry_from_trusted_utf8_reader(
+            item.hash,
+            item.stage,
+            item.wgsl_len,
+            &mut spill_reader,
+        )?;
+        spill_pos = item
             .spill_offset
-            .checked_add(u64::from(cand.wgsl_len))
+            .checked_add(u64::from(item.wgsl_len))
             .ok_or_else(|| {
                 Rdna2PackError::Pack(PackError::Overflow("spill reader offset overflow".to_string()))
             })?;
-        entry_summaries.push(cand.entry_summary);
     }
 
     let write_summary = stream.finish()?;
@@ -572,6 +615,273 @@ fn create_spill_file(out_path: &Path) -> Result<(PathBuf, File, TempSpillGuard),
     ))
 }
 
+struct LptBatchJob<T> {
+    items: Vec<T>,
+    dispatch_order: Vec<usize>,
+    next_dispatch: AtomicUsize,
+    abort_orig_idx: AtomicUsize,
+}
+
+struct LptPoolState<T, R> {
+    generation: u64,
+    shutdown: bool,
+    current_job: Option<Arc<LptBatchJob<T>>>,
+    pending_bg_workers: usize,
+    bg_results: Vec<Vec<(usize, R)>>,
+}
+
+struct BgWorkerDoneGuard<'a, T, R> {
+    state_mutex: &'a Mutex<LptPoolState<T, R>>,
+    work_cv: &'a Condvar,
+    done_cv: &'a Condvar,
+    job: Option<Arc<LptBatchJob<T>>>,
+    results: Vec<(usize, R)>,
+    completed: bool,
+}
+
+impl<T, R> BgWorkerDoneGuard<'_, T, R> {
+    fn finish(mut self) {
+        self.job = None;
+        let mut guard = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.bg_results.push(std::mem::take(&mut self.results));
+        guard.pending_bg_workers = guard.pending_bg_workers.saturating_sub(1);
+        if guard.pending_bg_workers == 0 {
+            self.done_cv.notify_one();
+        }
+        self.completed = true;
+    }
+}
+
+impl<T, R> Drop for BgWorkerDoneGuard<'_, T, R> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.job = None;
+        let mut guard = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        guard.pending_bg_workers = guard.pending_bg_workers.saturating_sub(1);
+        self.done_cv.notify_all();
+        self.work_cv.notify_all();
+    }
+}
+
+struct PoolShutdownGuard<'a, T, R> {
+    state_mutex: &'a Mutex<LptPoolState<T, R>>,
+    work_cv: &'a Condvar,
+}
+
+impl<T, R> Drop for PoolShutdownGuard<'_, T, R> {
+    fn drop(&mut self) {
+        let mut guard = self.state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        guard.current_job = None;
+        self.work_cv.notify_all();
+    }
+}
+
+fn execute_lpt_worker<T, R, F, P>(
+    job: &LptBatchJob<T>,
+    translate_one: &F,
+    should_abort: &P,
+    local: &mut Vec<(usize, R)>,
+) where
+    F: Fn(usize, &T) -> R + Sync,
+    P: Fn(&R) -> bool + Sync,
+{
+    let count = job.dispatch_order.len();
+    loop {
+        let slot = job.next_dispatch.fetch_add(1, Ordering::Relaxed);
+        if slot >= count {
+            break;
+        }
+        let orig_idx = job.dispatch_order[slot];
+        if orig_idx >= job.abort_orig_idx.load(Ordering::Relaxed) {
+            continue;
+        }
+        let outcome = translate_one(orig_idx, &job.items[orig_idx]);
+        if should_abort(&outcome) {
+            job.abort_orig_idx.fetch_min(orig_idx, Ordering::Relaxed);
+        }
+        local.push((orig_idx, outcome));
+    }
+}
+
+/// Run multiple streaming translation chunks over a single persistent scoped thread pool using
+/// Longest-Job-First (LPT, descending input byte size) dispatch while scattering outcomes back
+/// into deterministic `slots[orig_idx]` order.
+fn with_persistent_lpt_pool<T, R, F, P, Body, Out>(
+    jobs: usize,
+    max_batch_items: usize,
+    translate_one: F,
+    should_abort: P,
+    body: Body,
+) -> Out
+where
+    T: Send + Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+    P: Fn(&R) -> bool + Sync,
+    Body: FnOnce(&mut dyn FnMut(Vec<T>, &dyn Fn(&T) -> u64) -> Vec<Option<R>>) -> Out,
+{
+    let worker_count = jobs.clamp(1, max_batch_items.max(1));
+    if worker_count <= 1 {
+        let mut run_seq = |items: Vec<T>, _weight: &dyn Fn(&T) -> u64| -> Vec<Option<R>> {
+            let count = items.len();
+            let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(count).collect();
+            for (idx, item) in items.iter().enumerate() {
+                let outcome = translate_one(idx, item);
+                let abort = should_abort(&outcome);
+                slots[idx] = Some(outcome);
+                if abort {
+                    break;
+                }
+            }
+            slots
+        };
+        return body(&mut run_seq);
+    }
+
+    let bg_workers = worker_count - 1;
+    let state_mutex = Mutex::new(LptPoolState::<T, R> {
+        generation: 0,
+        shutdown: false,
+        current_job: None,
+        pending_bg_workers: 0,
+        bg_results: Vec::with_capacity(bg_workers),
+    });
+    let work_cv = Condvar::new();
+    let done_cv = Condvar::new();
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(bg_workers);
+        for _ in 0..bg_workers {
+            let state_ref = &state_mutex;
+            let work_cv_ref = &work_cv;
+            let done_cv_ref = &done_cv;
+            let translate_ref = &translate_one;
+            let abort_ref = &should_abort;
+            handles.push(scope.spawn(move || {
+                let mut last_gen = 0u64;
+                loop {
+                    let (job, batch_gen) = {
+                        let mut guard = match state_ref.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        while !guard.shutdown
+                            && (guard.generation == last_gen || guard.current_job.is_none())
+                        {
+                            guard = match work_cv_ref.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.shutdown {
+                            return;
+                        }
+                        (
+                            Arc::clone(guard.current_job.as_ref().expect("active LPT batch job")),
+                            guard.generation,
+                        )
+                    };
+                    last_gen = batch_gen;
+                    let cap = job.dispatch_order.len().div_ceil(worker_count);
+                    let mut done_guard = BgWorkerDoneGuard {
+                        state_mutex: state_ref,
+                        work_cv: work_cv_ref,
+                        done_cv: done_cv_ref,
+                        job: Some(job),
+                        results: Vec::with_capacity(cap),
+                        completed: false,
+                    };
+                    execute_lpt_worker(
+                        done_guard.job.as_ref().expect("worker holds active job"),
+                        translate_ref,
+                        abort_ref,
+                        &mut done_guard.results,
+                    );
+                    done_guard.finish();
+                }
+            }));
+        }
+
+        let shutdown_guard = PoolShutdownGuard {
+            state_mutex: &state_mutex,
+            work_cv: &work_cv,
+        };
+        let mut run_batch = |items: Vec<T>, weight: &dyn Fn(&T) -> u64| -> Vec<Option<R>> {
+            let count = items.len();
+            if count == 0 {
+                return Vec::new();
+            }
+            if count == 1 {
+                return vec![Some(translate_one(0, &items[0]))];
+            }
+
+            let mut dispatch_order: Vec<usize> = (0..count).collect();
+            dispatch_order.sort_unstable_by(|&a, &b| {
+                weight(&items[b])
+                    .cmp(&weight(&items[a]))
+                    .then_with(|| a.cmp(&b))
+            });
+            let job = Arc::new(LptBatchJob {
+                items,
+                dispatch_order,
+                next_dispatch: AtomicUsize::new(0),
+                abort_orig_idx: AtomicUsize::new(usize::MAX),
+            });
+
+            {
+                let mut guard = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.shutdown {
+                    panic!("persistent LPT worker pool shut down unexpectedly");
+                }
+                guard.generation += 1;
+                guard.current_job = Some(Arc::clone(&job));
+                guard.pending_bg_workers = bg_workers;
+                guard.bg_results.clear();
+                work_cv.notify_all();
+            }
+
+            let mut main_results = Vec::with_capacity(count.div_ceil(worker_count));
+            execute_lpt_worker(&job, &translate_one, &should_abort, &mut main_results);
+
+            let (bg_results, worker_panicked) = {
+                let mut guard = state_mutex.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.pending_bg_workers > 0 {
+                    guard = done_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                guard.current_job = None;
+                (std::mem::take(&mut guard.bg_results), guard.shutdown)
+            };
+            if worker_panicked {
+                panic!("persistent LPT worker thread panicked");
+            }
+
+            let mut slots: Vec<Option<R>> = std::iter::repeat_with(|| None).take(count).collect();
+            for (orig_idx, outcome) in main_results {
+                slots[orig_idx] = Some(outcome);
+            }
+            for batch in bg_results {
+                for (orig_idx, outcome) in batch {
+                    slots[orig_idx] = Some(outcome);
+                }
+            }
+            slots
+        };
+
+        let out = body(&mut run_batch);
+        drop(shutdown_guard);
+        for handle in handles {
+            if let Err(payload) = handle.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+        out
+    })
+}
+
 fn stream_blobs_into_spill(
     blobs: &[Rdna2BlobInput],
     options: &Rdna2PackOptions,
@@ -588,177 +898,194 @@ fn stream_blobs_into_spill(
     }
 
     let chunk_size = batch_size.max(1);
-    for chunk in order.chunks(chunk_size) {
-        let mut chunk_candidates: Vec<(BlobCandidate<'_>, BlobWorkKind)> =
-            Vec::with_capacity(chunk.len());
-        let mut unique_tasks: Vec<BlobTranslateTask<'_>> = Vec::new();
-        let mut task_uses: Vec<usize> = Vec::new();
-        let mut dedup_map: HashMap<(u64, u8), Vec<usize>> = HashMap::with_capacity(chunk.len());
+    let max_batch_items = order.len().min(chunk_size);
+    with_persistent_lpt_pool(
+        options.effective_jobs(),
+        max_batch_items,
+        |_idx, task: &BlobTranslateTask<'_>| translate_blob_task(task, options),
+        |_| false,
+        |run_batch| -> Result<(), Rdna2PackError> {
+            for chunk in order.chunks(chunk_size) {
+                let mut chunk_candidates: Vec<(BlobCandidate<'_>, BlobWorkKind)> =
+                    Vec::with_capacity(chunk.len());
+                let mut unique_tasks: Vec<BlobTranslateTask<'_>> = Vec::new();
+                let mut task_uses: Vec<usize> = Vec::new();
+                let mut dedup_map: HashMap<(u64, u8), Vec<usize>> =
+                    HashMap::with_capacity(chunk.len());
 
-        for &idx in chunk {
-            let blob = &blobs[idx];
-            let hint = parse_filename_hint(&blob.name);
-            let stage = if blob.stage_override != Rdna2StageOverride::Auto {
-                blob.stage_override
-            } else if hint.stage != Rdna2StageOverride::Auto {
-                hint.stage
-            } else {
-                options.translate.stage
-            };
-            let explicit_hash = blob.hash_override.or(hint.hash);
-            let mut cached_content_hash: Option<u64> = None;
-            let base_hash = match explicit_hash {
-                Some(h) => h,
-                None => {
-                    let h = fnv1a_64(&blob.bytes);
-                    cached_content_hash = Some(h);
-                    h
-                }
-            };
+                for &idx in chunk {
+                    let blob = &blobs[idx];
+                    let hint = parse_filename_hint(&blob.name);
+                    let stage = if blob.stage_override != Rdna2StageOverride::Auto {
+                        blob.stage_override
+                    } else if hint.stage != Rdna2StageOverride::Auto {
+                        hint.stage
+                    } else {
+                        options.translate.stage
+                    };
+                    let explicit_hash = blob.hash_override.or(hint.hash);
+                    let mut cached_content_hash: Option<u64> = None;
+                    let base_hash = match explicit_hash {
+                        Some(h) => h,
+                        None => {
+                            let h = fnv1a_64(&blob.bytes);
+                            cached_content_hash = Some(h);
+                            h
+                        }
+                    };
 
-            let work = if blob.bytes.len() < MIN_RDNA2_BLOB_BYTES {
-                BlobWorkKind::TooShort
-            } else if let Some(existing_key) =
-                find_already_packed_key(&state.candidates_by_hash, &blob.bytes, stage, base_hash)
-            {
-                BlobWorkKind::AlreadyPacked(existing_key)
-            } else {
-                let content_hash = cached_content_hash.unwrap_or_else(|| fnv1a_64(&blob.bytes));
-                let key = (content_hash, stage_override_key(stage));
-                let bucket = dedup_map.entry(key).or_default();
-                let existing = bucket.iter().copied().find(|&task_idx| {
-                    unique_tasks[task_idx].bytes == blob.bytes.as_slice()
-                        && unique_tasks[task_idx].fssm_meta == blob.fssm_meta.as_ref()
-                        && unique_tasks[task_idx].ps_mrt_types == &blob.ps_mrt_types
-                        && unique_tasks[task_idx].extra_vs_output_params
-                            == &blob.extra_vs_output_params
-                });
-                let assigned = match existing {
-                    Some(task_idx) => task_idx,
-                    None => {
-                        let task_idx = unique_tasks.len();
-                        unique_tasks.push(BlobTranslateTask {
-                            bytes: &blob.bytes,
-                            stage,
-                            fssm_meta: blob.fssm_meta.as_ref(),
-                            ps_mrt_types: &blob.ps_mrt_types,
-                            extra_vs_output_params: &blob.extra_vs_output_params,
+                    let work = if blob.bytes.len() < MIN_RDNA2_BLOB_BYTES {
+                        BlobWorkKind::TooShort
+                    } else if let Some(existing_key) = find_already_packed_key(
+                        &state.candidates_by_hash,
+                        &blob.bytes,
+                        stage,
+                        base_hash,
+                    ) {
+                        BlobWorkKind::AlreadyPacked(existing_key)
+                    } else {
+                        let content_hash =
+                            cached_content_hash.unwrap_or_else(|| fnv1a_64(&blob.bytes));
+                        let key = (content_hash, stage_override_key(stage));
+                        let bucket = dedup_map.entry(key).or_default();
+                        let existing = bucket.iter().copied().find(|&task_idx| {
+                            unique_tasks[task_idx].bytes == blob.bytes.as_slice()
+                                && unique_tasks[task_idx].fssm_meta == blob.fssm_meta.as_ref()
+                                && unique_tasks[task_idx].ps_mrt_types == &blob.ps_mrt_types
+                                && unique_tasks[task_idx].extra_vs_output_params
+                                    == &blob.extra_vs_output_params
                         });
-                        task_uses.push(0);
-                        bucket.push(task_idx);
-                        task_idx
-                    }
-                };
-                task_uses[assigned] += 1;
-                BlobWorkKind::Translate(assigned)
-            };
-
-            chunk_candidates.push((
-                BlobCandidate {
-                    blob,
-                    source_order: source_order_base.saturating_add(idx),
-                    stage,
-                    explicit_hash,
-                    base_hash,
-                },
-                work,
-            ));
-        }
-
-        let mut outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
-            &unique_tasks,
-            options.effective_jobs(),
-            |_idx, task| translate_blob_task(task, options),
-            |_| false,
-        );
-
-        let batch_wgsl_bytes: usize = outcomes
-            .iter()
-            .filter_map(|o| match o {
-                Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
-                _ => None,
-            })
-            .sum();
-        state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
-
-        for (candidate, work) in chunk_candidates {
-            let work_idx = match work {
-                BlobWorkKind::TooShort => {
-                    state.skipped_or_failed += 1;
-                    state.failed += 1;
-                    state.failures.push(Rdna2PackFailureSummary {
-                        code_identity: candidate.explicit_hash,
-                        stage: override_to_stage(candidate.stage),
-                        reason: format!(
-                            "RDNA2 blob too short ({} bytes, minimum {MIN_RDNA2_BLOB_BYTES})",
-                            candidate.blob.bytes.len()
-                        ),
-                    });
-                    continue;
-                }
-                BlobWorkKind::AlreadyPacked(final_hash) => {
-                    if let Some(existing) = state.candidates_by_hash.get_mut(&final_hash) {
-                        existing.source_order = existing.source_order.min(candidate.source_order);
-                    }
-                    state.skipped_or_failed += 1;
-                    continue;
-                }
-                BlobWorkKind::Translate(i) => i,
-            };
-
-            task_uses[work_idx] = task_uses[work_idx].saturating_sub(1);
-            let remaining_uses = task_uses[work_idx];
-
-            match outcomes[work_idx].as_ref() {
-                Some(TranslatedStageOutcome::Failed { reason, .. }) => {
-                    state.skipped_or_failed += 1;
-                    state.failed += 1;
-                    state.failures.push(Rdna2PackFailureSummary {
-                        code_identity: Some(candidate.pack_key(false)),
-                        stage: override_to_stage(candidate.stage),
-                        reason: reason.clone(),
-                    });
-                }
-                Some(TranslatedStageOutcome::Oversize { is_mesh }) => {
-                    let final_hash = candidate.pack_key(*is_mesh);
-                    if state.candidates_by_hash.contains_key(&final_hash) {
-                        state.skipped_or_failed += 1;
-                    } else {
-                        state.skipped_oversize += 1;
-                        state.skipped_or_failed += 1;
-                    }
-                }
-                Some(TranslatedStageOutcome::Translated(peek)) => {
-                    let final_hash = candidate.pack_key(peek.mesh_output.is_some());
-                    if let Some(existing) = state.candidates_by_hash.get_mut(&final_hash) {
-                        existing.source_order = existing.source_order.min(candidate.source_order);
-                        state.skipped_or_failed += 1;
-                        continue;
-                    }
-                    if remaining_uses == 0 {
-                        let data = match outcomes[work_idx].take() {
-                            Some(TranslatedStageOutcome::Translated(d)) => *d,
-                            _ => unreachable!(),
+                        let assigned = match existing {
+                            Some(task_idx) => task_idx,
+                            None => {
+                                let task_idx = unique_tasks.len();
+                                unique_tasks.push(BlobTranslateTask {
+                                    bytes: &blob.bytes,
+                                    stage,
+                                    fssm_meta: blob.fssm_meta.as_ref(),
+                                    ps_mrt_types: &blob.ps_mrt_types,
+                                    extra_vs_output_params: &blob.extra_vs_output_params,
+                                });
+                                task_uses.push(0);
+                                bucket.push(task_idx);
+                                task_idx
+                            }
                         };
-                        state.record_spilled(final_hash, candidate.source_order, data, options)?;
-                    } else {
-                        let data_ref = match outcomes[work_idx].as_ref() {
-                            Some(TranslatedStageOutcome::Translated(d)) => d.as_ref(),
-                            _ => unreachable!(),
-                        };
-                        state.record_spilled_ref(
-                            final_hash,
-                            candidate.source_order,
-                            data_ref,
-                            options,
-                        )?;
+                        task_uses[assigned] += 1;
+                        BlobWorkKind::Translate(assigned)
+                    };
+
+                    chunk_candidates.push((
+                        BlobCandidate {
+                            blob,
+                            source_order: source_order_base.saturating_add(idx),
+                            stage,
+                            explicit_hash,
+                            base_hash,
+                        },
+                        work,
+                    ));
+                }
+
+                let mut outcomes: Vec<Option<TranslatedStageOutcome>> =
+                    run_batch(unique_tasks, &|task| task.bytes.len() as u64);
+
+                let batch_wgsl_bytes: usize = outcomes
+                    .iter()
+                    .filter_map(|o| match o {
+                        Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
+                        _ => None,
+                    })
+                    .sum();
+                state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
+
+                for (candidate, work) in chunk_candidates {
+                    let work_idx = match work {
+                        BlobWorkKind::TooShort => {
+                            state.skipped_or_failed += 1;
+                            state.failed += 1;
+                            state.failures.push(Rdna2PackFailureSummary {
+                                code_identity: candidate.explicit_hash,
+                                stage: override_to_stage(candidate.stage),
+                                reason: format!(
+                                    "RDNA2 blob too short ({} bytes, minimum {MIN_RDNA2_BLOB_BYTES})",
+                                    candidate.blob.bytes.len()
+                                ),
+                            });
+                            continue;
+                        }
+                        BlobWorkKind::AlreadyPacked(final_hash) => {
+                            if let Some(existing) = state.candidates_by_hash.get_mut(&final_hash) {
+                                existing.source_order =
+                                    existing.source_order.min(candidate.source_order);
+                            }
+                            state.skipped_or_failed += 1;
+                            continue;
+                        }
+                        BlobWorkKind::Translate(i) => i,
+                    };
+
+                    task_uses[work_idx] = task_uses[work_idx].saturating_sub(1);
+                    let remaining_uses = task_uses[work_idx];
+
+                    match outcomes[work_idx].as_ref() {
+                        Some(TranslatedStageOutcome::Failed { reason, .. }) => {
+                            state.skipped_or_failed += 1;
+                            state.failed += 1;
+                            state.failures.push(Rdna2PackFailureSummary {
+                                code_identity: Some(candidate.pack_key(false)),
+                                stage: override_to_stage(candidate.stage),
+                                reason: reason.clone(),
+                            });
+                        }
+                        Some(TranslatedStageOutcome::Oversize { is_mesh }) => {
+                            let final_hash = candidate.pack_key(*is_mesh);
+                            if state.candidates_by_hash.contains_key(&final_hash) {
+                                state.skipped_or_failed += 1;
+                            } else {
+                                state.skipped_oversize += 1;
+                                state.skipped_or_failed += 1;
+                            }
+                        }
+                        Some(TranslatedStageOutcome::Translated(peek)) => {
+                            let final_hash = candidate.pack_key(peek.mesh_output.is_some());
+                            if let Some(existing) = state.candidates_by_hash.get_mut(&final_hash) {
+                                existing.source_order =
+                                    existing.source_order.min(candidate.source_order);
+                                state.skipped_or_failed += 1;
+                                continue;
+                            }
+                            if remaining_uses == 0 {
+                                let data = match outcomes[work_idx].take() {
+                                    Some(TranslatedStageOutcome::Translated(d)) => *d,
+                                    _ => unreachable!(),
+                                };
+                                state.record_spilled(
+                                    final_hash,
+                                    candidate.source_order,
+                                    data,
+                                    options,
+                                )?;
+                            } else {
+                                let data_ref = match outcomes[work_idx].as_ref() {
+                                    Some(TranslatedStageOutcome::Translated(d)) => d.as_ref(),
+                                    _ => unreachable!(),
+                                };
+                                state.record_spilled_ref(
+                                    final_hash,
+                                    candidate.source_order,
+                                    data_ref,
+                                    options,
+                                )?;
+                            }
+                        }
+                        None => unreachable!("all blob translation tasks must produce an outcome"),
                     }
                 }
-                None => unreachable!("all blob translation tasks must produce an outcome"),
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 fn stream_manifest_into_spill(
@@ -821,121 +1148,130 @@ fn stream_manifest_into_spill(
     let mut manifest_failures: Vec<(usize, Rdna2PackFailureSummary)> = Vec::new();
 
     let chunk_size = batch_size.max(1);
-    for (chunk_idx, chunk) in unique_stages.chunks(chunk_size).enumerate() {
-        let chunk_base = chunk_idx * chunk_size;
-        let outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
-            chunk,
-            options.effective_jobs(),
-            |_idx, prepared| {
-                let ps_mrt = if prepared.entry.stage == ShaderStage::Fragment {
-                    inferred_ps_mrt_map.get(&prepared.entry.code_identity)
-                } else {
-                    None
-                };
-                let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
-                    && !prepared.entry.is_mesh
-                    && rect_list_vs_ids.contains(&prepared.entry.code_identity);
-                translate_manifest_stage(
-                    &prepared.entry,
-                    &canonical_parent,
-                    options,
-                    ps_mrt,
-                    None,
-                    prepared.allow_mesh_auto_promote,
-                    expand_rect_list,
-                )
-            },
-            |outcome| {
-                !options.best_effort && matches!(outcome, TranslatedStageOutcome::Failed { .. })
-            },
-        );
+    let max_stage_batch = unique_stages.len().min(chunk_size);
+    with_persistent_lpt_pool(
+        options.effective_jobs(),
+        max_stage_batch,
+        |_idx, prepared: &&super::manifest::PreparedManifestStage| {
+            let ps_mrt = if prepared.entry.stage == ShaderStage::Fragment {
+                inferred_ps_mrt_map.get(&prepared.entry.code_identity)
+            } else {
+                None
+            };
+            let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
+                && !prepared.entry.is_mesh
+                && rect_list_vs_ids.contains(&prepared.entry.code_identity);
+            translate_manifest_stage(
+                &prepared.entry,
+                &canonical_parent,
+                options,
+                ps_mrt,
+                None,
+                prepared.allow_mesh_auto_promote,
+                expand_rect_list,
+            )
+        },
+        |outcome| !options.best_effort && matches!(outcome, TranslatedStageOutcome::Failed { .. }),
+        |run_batch| -> Result<(), Rdna2PackError> {
+            for (chunk_idx, chunk) in unique_stages.chunks(chunk_size).enumerate() {
+                let chunk_base = chunk_idx * chunk_size;
+                let items: Vec<&super::manifest::PreparedManifestStage> = chunk.iter().collect();
+                let outcomes = run_batch(items, &|prepared| prepared.entry.code_bytes.unwrap_or(0));
 
-        let batch_wgsl_bytes: usize = outcomes
-            .iter()
-            .filter_map(|o| match o {
-                Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
-                _ => None,
-            })
-            .sum();
-        state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
+                let batch_wgsl_bytes: usize = outcomes
+                    .iter()
+                    .filter_map(|o| match o {
+                        Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
+                        _ => None,
+                    })
+                    .sum();
+                state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
 
-        for (offset_in_chunk, (prepared, outcome_opt)) in
-            chunk.iter().zip(outcomes.into_iter()).enumerate()
-        {
-            let stage_idx = chunk_base + offset_in_chunk;
-            let source_order = prepared.source_order;
-            let entry = &prepared.entry;
-            match outcome_opt.expect("manifest stage before strict abort must have an outcome") {
-                TranslatedStageOutcome::Failed { error, reason } => {
-                    if options.best_effort {
-                        state.skipped_or_failed += 1;
-                        state.failed += 1;
-                        manifest_failures.push((
-                            stage_idx,
-                            Rdna2PackFailureSummary {
-                                code_identity: Some(entry.code_identity),
-                                stage: Some(failure_stage_from_error(error.as_ref(), entry.stage)),
-                                reason,
-                            },
-                        ));
-                    } else {
-                        return Err(
-                            error.expect("manifest stage failure must include Rdna2PackError")
-                        );
-                    }
-                }
-                TranslatedStageOutcome::Oversize { is_mesh } => {
-                    let pack_key = manifest_stage_pack_key(entry, is_mesh);
-                    if state.candidates_by_hash.contains_key(&pack_key) {
-                        state.manifest_duplicates_skipped += 1;
-                    } else {
-                        state.skipped_oversize += 1;
-                        state.skipped_or_failed += 1;
-                    }
-                }
-                TranslatedStageOutcome::Translated(data) => {
-                    if track_interstage {
-                        match data.stage {
-                            ShaderStage::Vertex if data.mesh_output.is_none() => {
-                                vs_stage_indices.insert(entry.code_identity, stage_idx);
-                                vs_interstage.insert(
-                                    entry.code_identity,
-                                    StageInterstageMeta {
-                                        locations: data.output_locations.clone(),
-                                        params: data.vs_outputs.clone(),
+                for (offset_in_chunk, (prepared, outcome_opt)) in
+                    chunk.iter().zip(outcomes.into_iter()).enumerate()
+                {
+                    let stage_idx = chunk_base + offset_in_chunk;
+                    let source_order = prepared.source_order;
+                    let entry = &prepared.entry;
+                    match outcome_opt
+                        .expect("manifest stage before strict abort must have an outcome")
+                    {
+                        TranslatedStageOutcome::Failed { error, reason } => {
+                            if options.best_effort {
+                                state.skipped_or_failed += 1;
+                                state.failed += 1;
+                                manifest_failures.push((
+                                    stage_idx,
+                                    Rdna2PackFailureSummary {
+                                        code_identity: Some(entry.code_identity),
+                                        stage: Some(failure_stage_from_error(
+                                            error.as_ref(),
+                                            entry.stage,
+                                        )),
+                                        reason,
                                     },
-                                );
+                                ));
+                            } else {
+                                return Err(error
+                                    .expect("manifest stage failure must include Rdna2PackError"));
                             }
-                            ShaderStage::Fragment => {
-                                active_ps_interstage.insert(
-                                    entry.code_identity,
-                                    StageInterstageMeta {
-                                        locations: data.active_input_locations.clone(),
-                                        params: data.ps_inputs.clone(),
-                                    },
-                                );
-                                ps_interstage.insert(
-                                    entry.code_identity,
-                                    StageInterstageMeta {
-                                        locations: data.input_locations.clone(),
-                                        params: data.ps_inputs.clone(),
-                                    },
-                                );
+                        }
+                        TranslatedStageOutcome::Oversize { is_mesh } => {
+                            let pack_key = manifest_stage_pack_key(entry, is_mesh);
+                            if state.candidates_by_hash.contains_key(&pack_key) {
+                                state.manifest_duplicates_skipped += 1;
+                            } else {
+                                state.skipped_oversize += 1;
+                                state.skipped_or_failed += 1;
                             }
-                            _ => {}
+                        }
+                        TranslatedStageOutcome::Translated(data) => {
+                            if track_interstage {
+                                match data.stage {
+                                    ShaderStage::Vertex if data.mesh_output.is_none() => {
+                                        vs_stage_indices.insert(entry.code_identity, stage_idx);
+                                        vs_interstage.insert(
+                                            entry.code_identity,
+                                            StageInterstageMeta {
+                                                locations: data.output_locations.clone(),
+                                                params: data.vs_outputs.clone(),
+                                            },
+                                        );
+                                    }
+                                    ShaderStage::Fragment => {
+                                        active_ps_interstage.insert(
+                                            entry.code_identity,
+                                            StageInterstageMeta {
+                                                locations: data.active_input_locations.clone(),
+                                                params: data.ps_inputs.clone(),
+                                            },
+                                        );
+                                        ps_interstage.insert(
+                                            entry.code_identity,
+                                            StageInterstageMeta {
+                                                locations: data.input_locations.clone(),
+                                                params: data.ps_inputs.clone(),
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let pack_key =
+                                manifest_stage_pack_key(entry, data.mesh_output.is_some());
+                            if let Some(existing) = state.candidates_by_hash.get_mut(&pack_key) {
+                                existing.source_order = existing.source_order.min(source_order);
+                                state.manifest_duplicates_skipped += 1;
+                                continue;
+                            }
+                            state.record_spilled(pack_key, source_order, *data, options)?;
                         }
                     }
-                    let pack_key = manifest_stage_pack_key(entry, data.mesh_output.is_some());
-                    if let Some(existing) = state.candidates_by_hash.get_mut(&pack_key) {
-                        existing.source_order = existing.source_order.min(source_order);
-                        state.manifest_duplicates_skipped += 1;
-                        continue;
-                    }
-                    state.record_spilled(pack_key, source_order, *data, options)?;
                 }
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
 
     if track_interstage {
         let required_pairs = collect_missing_vs_output_pairs_from_meta(
@@ -986,47 +1322,55 @@ fn stream_manifest_into_spill(
                     })
                     .collect();
 
-            for patch_chunk in patch_targets.chunks(chunk_size) {
-                let patched_outcomes = run_parallel_indexed(
-                    patch_chunk,
-                    options.effective_jobs(),
-                    |_idx, &(prepared, extra_params)| {
-                        let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
-                            && !prepared.entry.is_mesh
-                            && rect_list_vs_ids.contains(&prepared.entry.code_identity);
-                        translate_manifest_stage(
-                            &prepared.entry,
-                            &canonical_parent,
-                            options,
-                            None,
-                            Some(extra_params),
-                            false,
-                            expand_rect_list,
-                        )
-                    },
-                    |_| false,
-                );
-                let batch_wgsl_bytes: usize = patched_outcomes
-                    .iter()
-                    .filter_map(|o| match o {
-                        Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
-                        _ => None,
-                    })
-                    .sum();
-                state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
-                for (&(prepared, _), outcome_opt) in
-                    patch_chunk.iter().zip(patched_outcomes.into_iter())
-                {
-                    if let Some(TranslatedStageOutcome::Translated(data)) = outcome_opt {
-                        state.record_spilled(
-                            prepared.entry.code_identity,
-                            prepared.source_order,
-                            *data,
-                            options,
-                        )?;
+            let max_patch_batch = patch_targets.len().min(chunk_size);
+            with_persistent_lpt_pool(
+                options.effective_jobs(),
+                max_patch_batch,
+                |_idx, &(prepared, extra_params): &(&super::manifest::PreparedManifestStage, &std::collections::BTreeSet<u8>)| {
+                    let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
+                        && !prepared.entry.is_mesh
+                        && rect_list_vs_ids.contains(&prepared.entry.code_identity);
+                    translate_manifest_stage(
+                        &prepared.entry,
+                        &canonical_parent,
+                        options,
+                        None,
+                        Some(extra_params),
+                        false,
+                        expand_rect_list,
+                    )
+                },
+                |_| false,
+                |run_batch| -> Result<(), Rdna2PackError> {
+                    for patch_chunk in patch_targets.chunks(chunk_size) {
+                        let patched_outcomes = run_batch(patch_chunk.to_vec(), &|(prepared, _)| {
+                            prepared.entry.code_bytes.unwrap_or(0)
+                        });
+                        let batch_wgsl_bytes: usize = patched_outcomes
+                            .iter()
+                            .filter_map(|o| match o {
+                                Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
+                                _ => None,
+                            })
+                            .sum();
+                        state.peak_batch_wgsl_bytes =
+                            state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
+                        for (&(prepared, _), outcome_opt) in
+                            patch_chunk.iter().zip(patched_outcomes.into_iter())
+                        {
+                            if let Some(TranslatedStageOutcome::Translated(data)) = outcome_opt {
+                                state.record_spilled(
+                                    prepared.entry.code_identity,
+                                    prepared.source_order,
+                                    *data,
+                                    options,
+                                )?;
+                            }
+                        }
                     }
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
     }
 

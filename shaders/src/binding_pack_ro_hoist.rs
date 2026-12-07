@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, HashMap};
 use naga::{
     AddressSpace, Arena, ArraySize, AtomicFunction, BinaryOperator, Block, Expression,
     FastIndexMap, Function, FunctionArgument, FunctionResult, GatherMode, GlobalVariable, Handle,
-    ImageQuery, Literal, Module, Range, RayPipelineFunction, RayQueryFunction, SampleLevel, Scalar,
-    Span, Statement, StorageAccess, Type, TypeInner, VectorSize,
+    ImageQuery, Literal, MathFunction, Module, Range, RayPipelineFunction, RayQueryFunction,
+    SampleLevel, Scalar, Span, Statement, StorageAccess, Type, TypeInner, VectorSize,
 };
 
 use crate::binding_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4, RO_PACK_GLOBAL_NAME};
@@ -156,9 +156,10 @@ fn build_fn_u32_pre(pack_global: Handle<GlobalVariable>, u32_ty: Handle<Type>) -
     f
 }
 
-/// `pg6_ro_pack_vec4_pre(base, len, vec_idx)`: single fast-path `if (w + 3u < len)` reading 4
-/// consecutive words + exact OOB-returns-0 fallback for `len == 0` / `w >= len` / partial tails.
-/// `w = vec_idx * 4u` has low 2 bits `00` (`w <= 0xFFFF_FFFC`), so `w + 1..=3` never wraps.
+/// `pg6_ro_pack_vec4_pre(base, len, vec_idx)`: 2-`if` (3-BB) implementation with an overflow-free
+/// fast path `if (len >= 4u && w <= len - 4u)` reading 4 consecutive words, an early zero-load
+/// OOB exit `if (w >= len) { return vec4<u32>(0u); }`, and a branchless `select`+`min` partial-tail
+/// fallback whose accesses stay strictly within `[base, base + len - 1]`.
 fn build_fn_vec4_pre(pack_global: Handle<GlobalVariable>, u32_ty: Handle<Type>, vec4_ty: Handle<Type>) -> Function {
     let mut f = Function {
         name: Some(RO_PACK_FN_VEC4_PRE.to_string()),
@@ -175,10 +176,12 @@ fn build_fn_vec4_pre(pack_global: Handle<GlobalVariable>, u32_ty: Handle<Type>, 
         f.expressions.append(Expression::Compose { ty: vec4_ty, components: c.to_vec() }, Span::UNDEFINED)
     };
 
-    // Fast path: `w = vec_idx * 4u; if (w + 3u < len) { ... }` (w <= 0xFFFF_FFFC so w + 1..=3 never wraps).
+    // Fast path (overflow-free for all u32 `w`, `len`): `if (len >= 4u && w <= len - 4u)`.
     let e_w = e_bin(&mut f, BinaryOperator::Multiply, e_vidx, e_4);
-    let e_w3 = e_bin(&mut f, BinaryOperator::Add, e_w, e_3);
-    let e_fast = e_bin(&mut f, BinaryOperator::Less, e_w3, e_len);
+    let e_len_ge4 = e_bin(&mut f, BinaryOperator::GreaterEqual, e_len, e_4);
+    let e_len_m4 = e_bin(&mut f, BinaryOperator::Subtract, e_len, e_4);
+    let e_w_le = e_bin(&mut f, BinaryOperator::LessEqual, e_w, e_len_m4);
+    let e_fast = e_bin(&mut f, BinaryOperator::LogicalAnd, e_len_ge4, e_w_le);
     f.body.push(Statement::Emit(Range::new_from_bounds(e_w, e_fast)), Span::UNDEFINED);
 
     let fp0 = e_bin(&mut f, BinaryOperator::Add, e_base, e_w);
@@ -187,36 +190,35 @@ fn build_fn_vec4_pre(pack_global: Handle<GlobalVariable>, u32_ty: Handle<Type>, 
     let fvec = mk_v4(&mut f, fv);
     push_if_return(&mut f.body, e_fast, Some((fp0, fvec)), fvec);
 
-    // Full OOB (including `len == 0u`): `if (w >= len) { return vec4<u32>(0u); }`
+    // Full OOB (including `len == 0u`): `if (w >= len) { return vec4<u32>(0u); }` (0 loads).
     let e_oob = e_bin(&mut f, BinaryOperator::GreaterEqual, e_w, e_len);
     f.body.push(Statement::Emit(Range::new_from_bounds(e_oob, e_oob)), Span::UNDEFINED);
     push_if_return(&mut f.body, e_oob, None, e_z4);
 
-    // Partial tail (`w < len <= w + 3u`): word 0 is in bounds, word 3 is OOB.
-    let tp = e_bin(&mut f, BinaryOperator::Add, e_base, e_w);
-    let t0 = e_pack_load(&mut f, e_pack, tp);
-    let w2 = e_bin(&mut f, BinaryOperator::Add, e_w, e_2);
-    let has2 = e_bin(&mut f, BinaryOperator::Less, w2, e_len);
-    f.body.push(Statement::Emit(Range::new_from_bounds(tp, has2)), Span::UNDEFINED);
+    // Branchless partial tail (`w < len` => `len >= 1u`, `rem = len - w` in 1..=3):
+    // clamp indices to `last = len - 1u` so every load is strictly `< base + len`.
+    let e_last = e_bin(&mut f, BinaryOperator::Subtract, e_len, e_1);
+    let e_rem = e_bin(&mut f, BinaryOperator::Subtract, e_len, e_w);
+    let tp0 = e_bin(&mut f, BinaryOperator::Add, e_base, e_w);
+    let t0 = e_pack_load(&mut f, e_pack, tp0);
 
-    let tp1a = e_bin(&mut f, BinaryOperator::Add, tp, e_1);
-    let tp2a = e_bin(&mut f, BinaryOperator::Add, tp, e_2);
-    let (ta1, ta2) = (e_pack_load(&mut f, e_pack, tp1a), e_pack_load(&mut f, e_pack, tp2a));
-    let v3 = mk_v4(&mut f, [t0, ta1, ta2, e_0]);
-    push_if_return(&mut f.body, has2, Some((tp1a, v3)), v3);
+    let e_w1 = e_bin(&mut f, BinaryOperator::Add, e_w, e_1);
+    let e_c1 = app(&mut f, Expression::Math { fun: MathFunction::Min, arg: e_w1, arg1: Some(e_last), arg2: None, arg3: None });
+    let tp1 = e_bin(&mut f, BinaryOperator::Add, e_base, e_c1);
+    let lv1 = e_pack_load(&mut f, e_pack, tp1);
+    let has1 = e_bin(&mut f, BinaryOperator::Less, e_1, e_rem);
+    let t1 = app(&mut f, Expression::Select { condition: has1, accept: lv1, reject: e_0 });
 
-    let w1 = e_bin(&mut f, BinaryOperator::Add, e_w, e_1);
-    let has1 = e_bin(&mut f, BinaryOperator::Less, w1, e_len);
-    f.body.push(Statement::Emit(Range::new_from_bounds(w1, has1)), Span::UNDEFINED);
+    let e_w2 = e_bin(&mut f, BinaryOperator::Add, e_w, e_2);
+    let e_c2 = app(&mut f, Expression::Math { fun: MathFunction::Min, arg: e_w2, arg1: Some(e_last), arg2: None, arg3: None });
+    let tp2 = e_bin(&mut f, BinaryOperator::Add, e_base, e_c2);
+    let lv2 = e_pack_load(&mut f, e_pack, tp2);
+    let has2 = e_bin(&mut f, BinaryOperator::Less, e_2, e_rem);
+    let t2 = app(&mut f, Expression::Select { condition: has2, accept: lv2, reject: e_0 });
 
-    let tp1b = e_bin(&mut f, BinaryOperator::Add, tp, e_1);
-    let tb1 = e_pack_load(&mut f, e_pack, tp1b);
-    let v2 = mk_v4(&mut f, [t0, tb1, e_0, e_0]);
-    push_if_return(&mut f.body, has1, Some((tp1b, v2)), v2);
-
-    let v1 = mk_v4(&mut f, [t0, e_0, e_0, e_0]);
-    f.body.push(Statement::Emit(Range::new_from_bounds(v1, v1)), Span::UNDEFINED);
-    f.body.push(Statement::Return { value: Some(v1) }, Span::UNDEFINED);
+    let tvec = mk_v4(&mut f, [t0, t1, t2, e_0]);
+    f.body.push(Statement::Emit(Range::new_from_bounds(e_last, tvec)), Span::UNDEFINED);
+    f.body.push(Statement::Return { value: Some(tvec) }, Span::UNDEFINED);
     f
 }
 

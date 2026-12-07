@@ -1,5 +1,5 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use naga::{BinaryOperator, Block, Expression, Function, Literal, Module, Statement};
+use naga::{BinaryOperator, Block, Expression, Function, Literal, MathFunction, Module, Statement};
 
 use crate::binding_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4};
 use crate::binding_pack_ro_hoist::{
@@ -126,15 +126,41 @@ fn eval_ro_pack_pre_ir(
                 Statement::Emit(range) => {
                     for h in range.clone() {
                         let v = match &func.expressions[h] {
-                            Expression::Binary { op, left, right } => {
-                                let l = vals[left.index()].expect("lhs").as_u32();
-                                let r = vals[right.index()].expect("rhs").as_u32();
-                                match op {
-                                    BinaryOperator::Add => EvalVal::U32(l.wrapping_add(r)),
-                                    BinaryOperator::Multiply => EvalVal::U32(l.wrapping_mul(r)),
-                                    BinaryOperator::Less => EvalVal::Bool(l < r),
-                                    BinaryOperator::GreaterEqual => EvalVal::Bool(l >= r),
-                                    other => panic!("unexpected op {other:?}"),
+                            Expression::Binary { op, left, right } => match op {
+                                BinaryOperator::LogicalAnd => {
+                                    let l = vals[left.index()].expect("lhs").as_bool();
+                                    let r = vals[right.index()].expect("rhs").as_bool();
+                                    EvalVal::Bool(l && r)
+                                }
+                                _ => {
+                                    let l = vals[left.index()].expect("lhs").as_u32();
+                                    let r = vals[right.index()].expect("rhs").as_u32();
+                                    match op {
+                                        BinaryOperator::Add => EvalVal::U32(l.wrapping_add(r)),
+                                        BinaryOperator::Subtract => EvalVal::U32(l.wrapping_sub(r)),
+                                        BinaryOperator::Multiply => EvalVal::U32(l.wrapping_mul(r)),
+                                        BinaryOperator::Less => EvalVal::Bool(l < r),
+                                        BinaryOperator::LessEqual => EvalVal::Bool(l <= r),
+                                        BinaryOperator::GreaterEqual => EvalVal::Bool(l >= r),
+                                        other => panic!("unexpected op {other:?}"),
+                                    }
+                                }
+                            },
+                            Expression::Math { fun, arg, arg1, .. } => {
+                                let a = vals[arg.index()].expect("arg").as_u32();
+                                let b = vals[arg1.expect("arg1").index()].expect("arg1").as_u32();
+                                match fun {
+                                    MathFunction::Min => EvalVal::U32(a.min(b)),
+                                    MathFunction::Max => EvalVal::U32(a.max(b)),
+                                    other => panic!("unexpected math {other:?}"),
+                                }
+                            }
+                            Expression::Select { condition, accept, reject } => {
+                                let c = vals[condition.index()].expect("cond").as_bool();
+                                if c {
+                                    vals[accept.index()].expect("accept")
+                                } else {
+                                    vals[reject.index()].expect("reject")
                                 }
                             }
                             Expression::Access { index, .. } => {
@@ -317,11 +343,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{
             let expected = ref_vec4(len, vidx);
             assert_eq!(got, EvalVal::Vec4(expected), "vec4_pre len={len} vidx={vidx:#x}");
             let w = vidx.wrapping_mul(4);
-            let expected_loads = (0..4u32).filter(|&k| w.wrapping_add(k) < len).count();
-            assert_eq!(
-                loads, expected_loads,
-                "vec4_pre must load exact in-bounds count (len={len}, vidx={vidx:#x})"
-            );
+            if w >= len {
+                assert_eq!(loads, 0, "vec4_pre OOB must perform 0 loads (len={len}, vidx={vidx:#x})");
+            } else if len >= 4 && w <= len - 4 {
+                assert_eq!(loads, 4, "vec4_pre fast path must perform 4 loads (len={len}, vidx={vidx:#x})");
+            } else {
+                assert!(
+                    loads <= 3,
+                    "vec4_pre branchless tail must perform <= 3 strictly in-bounds loads (len={len}, vidx={vidx:#x}, got {loads})"
+                );
+            }
         }
     }
 }

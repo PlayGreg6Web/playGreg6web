@@ -214,6 +214,7 @@ pub struct StreamingWgpkWriter<W: Write + Seek> {
     current_offset: u64,
     total_payload_bytes: u64,
     prev_hash: Option<u64>,
+    allow_unordered_payloads: bool,
     toc_entries: Vec<TocEntry>,
     /// Lazily allocated reusable streaming copy buffer (avoids re-zeroing 64 KiB on the stack
     /// per entry across 30,000+ shaders).
@@ -286,6 +287,7 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
             current_offset: data_start,
             total_payload_bytes: 0,
             prev_hash: None,
+            allow_unordered_payloads: false,
             toc_entries: Vec::with_capacity(expected_entries),
             copy_buf: Vec::new(),
         })
@@ -310,6 +312,20 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
         Self::begin_with_layout(writer, flags, layout, expected_entries)
     }
 
+    /// Allow streaming payload bytes in non-hash order (for example priority-contiguous layout
+    /// starting at `data_start`). [`Self::finish`] still sorts the TOC in strictly ascending
+    /// 64-bit hash order and rejects duplicate hashes before writing the header/TOC.
+    pub fn with_unordered_payloads(mut self) -> Self {
+        self.allow_unordered_payloads = true;
+        self
+    }
+
+    /// Toggle whether payload bytes may be streamed in non-hash order before [`Self::finish`]
+    /// canonicalizes the TOC by ascending 64-bit hash.
+    pub fn set_allow_unordered_payloads(&mut self, allow: bool) {
+        self.allow_unordered_payloads = allow;
+    }
+
     pub const fn version(&self) -> u32 {
         self.version
     }
@@ -324,7 +340,8 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
 
     /// Stream one shader payload directly to the underlying sink.
     ///
-    /// Enforces strictly ascending canonical `hash` order, valid UTF-8 payload, exact entry count
+    /// Enforces strictly ascending canonical `hash` order (unless unordered payload streaming was
+    /// enabled via [`Self::with_unordered_payloads`]), valid UTF-8 payload, exact entry count
     /// bounds, and v1 `u32::MAX` / v2 `u64::MAX` offset checks.
     pub fn write_entry(
         &mut self,
@@ -340,7 +357,9 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
             ))));
         }
 
-        if let Some(previous_hash) = self.prev_hash {
+        if !self.allow_unordered_payloads
+            && let Some(previous_hash) = self.prev_hash
+        {
             if hash == previous_hash {
                 return Err(Rdna2PackError::Pack(PackError::DuplicateHash {
                     first_index: entry_index - 1,
@@ -419,7 +438,31 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
         hash: u64,
         stage: ShaderStage,
         length: u32,
+        reader: R,
+    ) -> Result<TocEntry, Rdna2PackError> {
+        self.write_entry_from_reader_inner(hash, stage, length, reader, true)
+    }
+
+    /// Stream one shader payload from a [`Read`] source whose bytes are already known to be valid
+    /// UTF-8 (for example a temporary spill file written directly from Rust `String`s), skipping
+    /// redundant multi-GB incremental UTF-8 re-validation during archive finalization.
+    pub fn write_entry_from_trusted_utf8_reader<R: Read>(
+        &mut self,
+        hash: u64,
+        stage: ShaderStage,
+        length: u32,
+        reader: R,
+    ) -> Result<TocEntry, Rdna2PackError> {
+        self.write_entry_from_reader_inner(hash, stage, length, reader, false)
+    }
+
+    fn write_entry_from_reader_inner<R: Read>(
+        &mut self,
+        hash: u64,
+        stage: ShaderStage,
+        length: u32,
         mut reader: R,
+        validate_utf8: bool,
     ) -> Result<TocEntry, Rdna2PackError> {
         let entry_index = self.toc_entries.len();
         if entry_index >= self.expected_entries {
@@ -428,7 +471,9 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                 self.expected_entries
             ))));
         }
-        if let Some(previous_hash) = self.prev_hash {
+        if !self.allow_unordered_payloads
+            && let Some(previous_hash) = self.prev_hash
+        {
             if hash == previous_hash {
                 return Err(Rdna2PackError::Pack(PackError::DuplicateHash {
                     first_index: entry_index - 1,
@@ -468,7 +513,7 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
         if self.copy_buf.is_empty() {
             self.copy_buf.resize(STREAMING_COPY_BUF_BYTES, 0);
         }
-        let mut utf8 = StreamingUtf8Validator::new();
+        let mut utf8 = validate_utf8.then(StreamingUtf8Validator::new);
         let mut remaining = u64::from(length);
         while remaining > 0 {
             let chunk_len = remaining.min(self.copy_buf.len() as u64) as usize;
@@ -480,7 +525,9 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                         e.kind()
                     ))
                 })?;
-            if let Err(detail) = utf8.push(&self.copy_buf[..chunk_len]) {
+            if let Some(ref mut validator) = utf8
+                && let Err(detail) = validator.push(&self.copy_buf[..chunk_len])
+            {
                 return Err(Rdna2PackError::Pack(PackError::InvalidUtf8 {
                     entry_index,
                     detail,
@@ -496,7 +543,9 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                 })?;
             remaining -= chunk_len as u64;
         }
-        if let Err(detail) = utf8.finish() {
+        if let Some(validator) = utf8
+            && let Err(detail) = validator.finish()
+        {
             return Err(Rdna2PackError::Pack(PackError::InvalidUtf8 {
                 entry_index,
                 detail,
@@ -545,6 +594,19 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
                 "streaming writer offset invariant mismatch: expected {expected_offset}, got {}",
                 self.current_offset
             ))));
+        }
+
+        if self.allow_unordered_payloads && self.toc_entries.len() > 1 {
+            self.toc_entries.sort_unstable_by_key(|e| e.hash);
+            for (idx, pair) in self.toc_entries.windows(2).enumerate() {
+                if pair[0].hash == pair[1].hash {
+                    return Err(Rdna2PackError::Pack(PackError::DuplicateHash {
+                        first_index: idx,
+                        second_index: idx + 1,
+                        hash: pair[0].hash,
+                    }));
+                }
+            }
         }
 
         let toc_bytes = encode_pack_toc(self.version, self.flags, &self.toc_entries)

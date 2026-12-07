@@ -1,16 +1,19 @@
 //! Semantic-preserving post-Naga WGSL compaction:
 //!
 //! 1. Redundant function-scope `var` zero-initializer stripping (`strip_redundant_wgsl_zero_inits`):
-//!    by WGSL spec §7.2, function-scope `var x: T;` declarations with an explicit type are already
-//!    zero-initialized (`0u`, `0i`, `+0.0`, `false`). Stripping `= 0u;`, `= 0i;`, `= 0f;` / `= 0.0;`,
-//!    and `= false;` on typed function-scope `var`s (never on untyped `var`, `let`, `const`,
-//!    `override`, `for(...)` headers, `-0.0`, or module-scope variables) shrinks WGSL losslessly.
+//!    by WGSL spec §7.2, function-scope `var x: T;` declarations with an explicit scalar or vector
+//!    type are already zero-initialized (`0u`, `0i`, `+0.0`, `false`, `vecN<T>(0)`). Stripping
+//!    `= 0u;`, `= 0i;`, `= 0f;` / `= 0.0;`, `= false;`, and vector zero constructors (`= vec4<f32>();`,
+//!    `= vec4<f32>(0f);`, `= vec4<u32>(0u);`, `= vec4<i32>(0i);`, `= vec4<f32>(0f, 0f, 0f, 0f);`,
+//!    `vec2`/`vec3`/`vec4` and shorthand `vecNf`/`vecNu`/`vecNi`) on typed function-scope `var`s
+//!    (never on untyped `var`, `let`, `const`, `override`, `for(...)` headers, `-0.0`, or
+//!    module-scope variables) shrinks WGSL losslessly.
 //! 2. Lexer-aware, comment-preserving, dot-member-safe, collision-free bijective renaming of:
 //!    - Naga's anonymous baked expression temporaries (`_e<digits>`), and
 //!    - Verbose translator-generated function-scope internal locals (`v_<2+digits>_`, `s_<2+digits>_`,
 //!      `ds_app_base_*`, `ds_cas_old_*`, `satomic_old_*`, `mtbuf_hw_*`, `mtbuf_w_*`, `lane_v*`,
 //!      `_c5tex_load_*`, `_c5tex_samp_*`, `_btex_load_*`, `_pg6_f32_bits_spill*`,
-//!      `_pg6_ro_base_*`, `_pg6_ro_len_*`)
+//!      `_pg6_ro_base_*`, `_pg6_ro_len_*`, `_pg6_iter*`, `sbuf_ld_*`)
 //!    into the shortest valid non-colliding WGSL identifiers (`_a`..`_Z`, `_a0`..`_ZZ`, ...),
 //!    sorted by descending usage frequency and strictly never lengthening any identifier or
 //!    touching entry points, `@group`/`@binding` globals, structs/fields, parameters, or builtins.
@@ -42,6 +45,10 @@ fn is_verbose_internal_local(ident: &str) -> bool {
             return true;
         }
     }
+    // Note: single-digit `v_0_`..`v_9_`/`s_0_`..`s_9_` and structural CF/dispatch markers
+    // (`_pg6_loop`, `_pg6_sel`, `_pg6_pc`, `_pg6_desc_sel`) stay untouched in always-on
+    // `wgsl_compact` so unit/integration tests inspecting translated WGSL stay green; pack-mode
+    // minification (`wgsl_minify::minify_wgsl_for_pack`) compacts all of them.
     const VERBOSE_PREFIXES: &[&str] = &[
         "ds_app_base_",
         "ds_cas_old_",
@@ -55,6 +62,8 @@ fn is_verbose_internal_local(ident: &str) -> bool {
         "_pg6_f32_bits_spill",
         "_pg6_ro_base_",
         "_pg6_ro_len_",
+        "_pg6_iter",
+        "sbuf_ld_",
     ];
     VERBOSE_PREFIXES.iter().any(|p| ident.starts_with(p))
 }
@@ -218,12 +227,209 @@ fn is_positive_zero_numeric_literal(lit: &str, ty: &str) -> bool {
     }
 }
 
-/// Try to match a typed function-scope `var [<function>] <ident>: <u32|i32|f32|bool> = <zero>;`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZeroInitType {
+    Scalar(&'static str),
+    Vector { lanes: u8, elem: &'static str },
+}
+
+/// Parse an explicit scalar or vector WGSL type starting at `*p`:
+/// `u32`, `i32`, `f32`, `bool`, `vec[234]<u32|i32|f32|bool>`, or `vec[234][uif]`.
+fn parse_zero_init_type(wgsl: &str, p: &mut usize) -> Option<ZeroInitType> {
+    let bytes = wgsl.as_bytes();
+    let len = bytes.len();
+    let ty_start = *p;
+    while *p < len && (bytes[*p].is_ascii_alphanumeric() || bytes[*p] == b'_') {
+        *p += 1;
+    }
+    let ty = &wgsl[ty_start..*p];
+    match ty {
+        "u32" => Some(ZeroInitType::Scalar("u32")),
+        "i32" => Some(ZeroInitType::Scalar("i32")),
+        "f32" => Some(ZeroInitType::Scalar("f32")),
+        "bool" => Some(ZeroInitType::Scalar("bool")),
+        "vec2f" => Some(ZeroInitType::Vector { lanes: 2, elem: "f32" }),
+        "vec2u" => Some(ZeroInitType::Vector { lanes: 2, elem: "u32" }),
+        "vec2i" => Some(ZeroInitType::Vector { lanes: 2, elem: "i32" }),
+        "vec3f" => Some(ZeroInitType::Vector { lanes: 3, elem: "f32" }),
+        "vec3u" => Some(ZeroInitType::Vector { lanes: 3, elem: "u32" }),
+        "vec3i" => Some(ZeroInitType::Vector { lanes: 3, elem: "i32" }),
+        "vec4f" => Some(ZeroInitType::Vector { lanes: 4, elem: "f32" }),
+        "vec4u" => Some(ZeroInitType::Vector { lanes: 4, elem: "u32" }),
+        "vec4i" => Some(ZeroInitType::Vector { lanes: 4, elem: "i32" }),
+        "vec2" | "vec3" | "vec4" => {
+            let lanes = match ty {
+                "vec2" => 2,
+                "vec3" => 3,
+                _ => 4,
+            };
+            while *p < len && bytes[*p].is_ascii_whitespace() {
+                *p += 1;
+            }
+            if *p >= len || bytes[*p] != b'<' {
+                return None;
+            }
+            *p += 1;
+            while *p < len && bytes[*p].is_ascii_whitespace() {
+                *p += 1;
+            }
+            let elem_start = *p;
+            while *p < len && (bytes[*p].is_ascii_alphanumeric() || bytes[*p] == b'_') {
+                *p += 1;
+            }
+            let elem = match &wgsl[elem_start..*p] {
+                "f32" => "f32",
+                "u32" => "u32",
+                "i32" => "i32",
+                "bool" => "bool",
+                _ => return None,
+            };
+            while *p < len && bytes[*p].is_ascii_whitespace() {
+                *p += 1;
+            }
+            if *p >= len || bytes[*p] != b'>' {
+                return None;
+            }
+            *p += 1;
+            Some(ZeroInitType::Vector { lanes, elem })
+        }
+        _ => None,
+    }
+}
+
+/// Consume a single exact positive-zero scalar literal (or `false` for `bool`) at `*p`.
+fn consume_positive_zero_scalar(wgsl: &str, p: &mut usize, ty: &str) -> bool {
+    let bytes = wgsl.as_bytes();
+    let len = bytes.len();
+    if *p >= len {
+        return false;
+    }
+    if ty == "bool" {
+        let val_start = *p;
+        while *p < len && (bytes[*p].is_ascii_alphanumeric() || bytes[*p] == b'_') {
+            *p += 1;
+        }
+        &wgsl[val_start..*p] == "false"
+    } else {
+        if !bytes[*p].is_ascii_digit() {
+            return false;
+        }
+        let val_start = *p;
+        consume_numeric_literal(bytes, p);
+        is_positive_zero_numeric_literal(&wgsl[val_start..*p], ty)
+    }
+}
+
+/// Consume an exact vector zero constructor matching `(lanes, elem)` at `*p`:
+/// `vecN<T>()`, `vecN<T>(0)`, `vecN<T>(0, ..., 0)`, `vecNT(...)`, or `vecN(...)`.
+fn consume_vector_zero_ctor(wgsl: &str, p: &mut usize, lanes: u8, elem: &str) -> bool {
+    let bytes = wgsl.as_bytes();
+    let len = bytes.len();
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    let ctor_start = *p;
+    while *p < len && (bytes[*p].is_ascii_alphanumeric() || bytes[*p] == b'_') {
+        *p += 1;
+    }
+    let ctor = &wgsl[ctor_start..*p];
+    let expected_bare = match lanes {
+        2 => "vec2",
+        3 => "vec3",
+        _ => "vec4",
+    };
+    let expected_short = match (lanes, elem) {
+        (2, "f32") => Some("vec2f"),
+        (2, "u32") => Some("vec2u"),
+        (2, "i32") => Some("vec2i"),
+        (3, "f32") => Some("vec3f"),
+        (3, "u32") => Some("vec3u"),
+        (3, "i32") => Some("vec3i"),
+        (4, "f32") => Some("vec4f"),
+        (4, "u32") => Some("vec4u"),
+        (4, "i32") => Some("vec4i"),
+        _ => None,
+    };
+
+    if Some(ctor) == expected_short {
+        // Matched shorthand constructor e.g. `vec4f`.
+    } else if ctor == expected_bare {
+        skip_ws(p);
+        // Optional explicit `<elem>` template argument.
+        if *p < len && bytes[*p] == b'<' {
+            *p += 1;
+            skip_ws(p);
+            let e_start = *p;
+            while *p < len && (bytes[*p].is_ascii_alphanumeric() || bytes[*p] == b'_') {
+                *p += 1;
+            }
+            if &wgsl[e_start..*p] != elem {
+                return false;
+            }
+            skip_ws(p);
+            if *p >= len || bytes[*p] != b'>' {
+                return false;
+            }
+            *p += 1;
+        }
+    } else {
+        return false;
+    }
+
+    skip_ws(p);
+    if *p >= len || bytes[*p] != b'(' {
+        return false;
+    }
+    *p += 1;
+    skip_ws(p);
+
+    // Empty zero-value constructor `vec4<f32>()`.
+    if *p < len && bytes[*p] == b')' {
+        *p += 1;
+        return true;
+    }
+
+    // Either 1 splat zero literal or `lanes` individual zero literals (optional trailing comma).
+    let mut count = 0u8;
+    loop {
+        if !consume_positive_zero_scalar(wgsl, p, elem) {
+            return false;
+        }
+        count = count.saturating_add(1);
+        if count > lanes {
+            return false;
+        }
+        skip_ws(p);
+        if *p >= len {
+            return false;
+        }
+        if bytes[*p] == b',' {
+            *p += 1;
+            skip_ws(p);
+            if *p < len && bytes[*p] == b')' {
+                *p += 1;
+                break;
+            }
+        } else if bytes[*p] == b')' {
+            *p += 1;
+            break;
+        } else {
+            return false;
+        }
+    }
+
+    count == 1 || count == lanes
+}
+
+/// Try to match a typed function-scope `var [<function>] <ident>: <scalar|vec> = <zero>;`
 /// starting right after the `var` keyword at `after_var`.
 ///
 /// Returns `Some((type_end, after_semicolon))` when the initializer is provably redundant under
-/// WGSL §7.2 (no comments dropped, explicit scalar type present, exact non-negative zero / `false`
-/// initializer followed immediately by `;`).
+/// WGSL §7.2 (no comments dropped, explicit scalar or vector type present, exact non-negative zero
+/// / `false` / zero vector constructor initializer followed immediately by `;`).
 fn match_redundant_fn_var_zero_init(wgsl: &str, after_var: usize) -> Option<(usize, usize)> {
     let bytes = wgsl.as_bytes();
     let len = bytes.len();
@@ -271,15 +477,8 @@ fn match_redundant_fn_var_zero_init(wgsl: &str, after_var: usize) -> Option<(usi
     p += 1;
     skip_ws(&mut p);
 
-    // Explicit scalar type: `u32`, `i32`, `f32`, or `bool`.
-    let ty_start = p;
-    while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
-        p += 1;
-    }
-    let ty = &wgsl[ty_start..p];
-    if !matches!(ty, "u32" | "i32" | "f32" | "bool") {
-        return None;
-    }
+    // Explicit scalar or vector type.
+    let zero_ty = parse_zero_init_type(wgsl, &mut p)?;
     let type_end = p;
 
     // Single `=` (not `==`).
@@ -290,26 +489,17 @@ fn match_redundant_fn_var_zero_init(wgsl: &str, after_var: usize) -> Option<(usi
     p += 1;
     skip_ws(&mut p);
 
-    // Exact zero / `false` initializer token (no unary `-`, no expressions).
-    if p >= len {
-        return None;
-    }
-    if ty == "bool" {
-        let val_start = p;
-        while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
-            p += 1;
+    // Exact zero / `false` / zero vector constructor initializer (no unary `-`, no expressions).
+    match zero_ty {
+        ZeroInitType::Scalar(ty) => {
+            if !consume_positive_zero_scalar(wgsl, &mut p, ty) {
+                return None;
+            }
         }
-        if &wgsl[val_start..p] != "false" {
-            return None;
-        }
-    } else {
-        if !bytes[p].is_ascii_digit() {
-            return None;
-        }
-        let val_start = p;
-        consume_numeric_literal(bytes, &mut p);
-        if !is_positive_zero_numeric_literal(&wgsl[val_start..p], ty) {
-            return None;
+        ZeroInitType::Vector { lanes, elem } => {
+            if !consume_vector_zero_ctor(wgsl, &mut p, lanes, elem) {
+                return None;
+            }
         }
     }
 

@@ -3,7 +3,7 @@ use naga::{
     BinaryOperator, Binding, BuiltIn, DerivativeAxis, DerivativeControl, Expression, Function,
     FunctionArgument, FunctionResult, GlobalVariable, Handle, ImageQuery, Literal, MathFunction,
     SampleLevel, Scalar, ScalarKind, Span, Statement, StorageFormat, SwitchCase, SwitchValue,
-    SwizzleComponent, Type, TypeInner, UnaryOperator, VectorSize,
+    SwizzleComponent, Type, TypeInner, VectorSize,
 };
 
 use crate::convert::ShaderStage;
@@ -544,72 +544,6 @@ impl IrEmitter {
             convert: Some(4),
         });
         (face_u, slice_i)
-    }
-
-    /// Map RDNA2 cubemap face (`face_u` in `0..=5`) and signed face coordinates `(s, t)` to a 3D
-    /// direction vector (when `is_position == true`, major axis `+/-1.0`) or 3D direction gradient
-    /// (when `is_position == false`, major axis `0.0`).
-    ///
-    /// Exact algebraic inverse of `v_cube{id,sc,tc,ma}_f32` in `alu_vector.rs` and D3D12/WebGPU:
-    ///   0 (+X): (+m, -t, -s)
-    ///   1 (-X): (-m, -t, +s)
-    ///   2 (+Y): (+s, +m, +t)
-    ///   3 (-Y): (+s, -m, -t)
-    ///   4 (+Z): (+s, -t, +m)
-    ///   5 (-Z): (-s, -t, -m)
-    fn emit_rdna2_cube_face_vec(
-        &mut self,
-        face_u: Handle<Expression>,
-        s: Handle<Expression>,
-        t: Handle<Expression>,
-        is_position: bool,
-    ) -> Handle<Expression> {
-        let neg_s = self.emit_expr(Expression::Unary {
-            op: UnaryOperator::Negate,
-            expr: s,
-        });
-        let neg_t = self.emit_expr(Expression::Unary {
-            op: UnaryOperator::Negate,
-            expr: t,
-        });
-        let (pos_m, neg_m) = if is_position {
-            (self.lit_f32(1.0), self.lit_f32(-1.0))
-        } else {
-            let zero = self.lit_f32(0.0);
-            (zero, zero)
-        };
-        let c0 = self.lit_u32(0);
-        let c1 = self.lit_u32(1);
-        let c2 = self.lit_u32(2);
-        let c3 = self.lit_u32(3);
-        let c4 = self.lit_u32(4);
-        let is_f0 = self.emit_bin(BinaryOperator::Equal, face_u, c0);
-        let is_f1 = self.emit_bin(BinaryOperator::Equal, face_u, c1);
-        let is_f2 = self.emit_bin(BinaryOperator::Equal, face_u, c2);
-        let is_f3 = self.emit_bin(BinaryOperator::Equal, face_u, c3);
-        let is_f4 = self.emit_bin(BinaryOperator::Equal, face_u, c4);
-        let le_f4 = self.emit_bin(BinaryOperator::LessEqual, face_u, c4);
-
-        // dx: 0->+m, 1->-m, 2/3/4->+s, 5->-s
-        let x_2345 = self.emit_select(le_f4, s, neg_s);
-        let x_1 = self.emit_select(is_f1, neg_m, x_2345);
-        let dx = self.emit_select(is_f0, pos_m, x_1);
-
-        // dy: 2->+m, 3->-m, 0/1/4/5->-t
-        let y_3 = self.emit_select(is_f3, neg_m, neg_t);
-        let dy = self.emit_select(is_f2, pos_m, y_3);
-
-        // dz: 0->-s, 1->+s, 2->+t, 3->-t, 4->+m, 5->-m
-        let z_45 = self.emit_select(is_f4, pos_m, neg_m);
-        let z_3 = self.emit_select(is_f3, neg_t, z_45);
-        let z_2 = self.emit_select(is_f2, t, z_3);
-        let z_1 = self.emit_select(is_f1, s, z_2);
-        let dz = self.emit_select(is_f0, neg_s, z_1);
-
-        self.emit_expr(Expression::Compose {
-            ty: self.types.vec3_f32_ty,
-            components: vec![dx, dy, dz],
-        })
     }
 
     fn reconstruct_rdna2_cube_dir(

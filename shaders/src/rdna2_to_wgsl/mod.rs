@@ -14,6 +14,7 @@
 //! * Graceful fallback for unsupported opcodes: emits sanitized WGSL comments and
 //!   increments `unsupported_op_count` while keeping the generated WGSL valid under Naga.
 
+mod alu_helpers_outline;
 mod alu_scalar;
 mod alu_vector;
 mod compute_tgid;
@@ -45,9 +46,14 @@ mod types;
 mod unresolved_reason;
 mod wgsl_compact;
 mod wgsl_emit;
+pub mod wgsl_minify;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_alu_helpers_outline;
+#[cfg(test)]
+mod tests_wgsl_minify;
 #[cfg(test)]
 mod tests_dpp_legacy;
 #[cfg(test)]

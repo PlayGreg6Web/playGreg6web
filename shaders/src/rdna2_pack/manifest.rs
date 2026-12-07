@@ -1318,7 +1318,10 @@ pub(super) fn translate_manifest_stage(
         storage_hinted,
         swizzle_hinted,
     ) {
-        Ok(out) if out.naga_validated => {
+        Ok(mut out) if out.naga_validated => {
+            if options.translate.tint_robust_indexing {
+                out.wgsl = crate::rdna2_to_wgsl::wgsl_minify::minify_wgsl_for_pack(&out.wgsl);
+            }
             if let Some(max_wgsl) = options.max_wgsl_bytes
                 && out.wgsl.len() > max_wgsl
             {

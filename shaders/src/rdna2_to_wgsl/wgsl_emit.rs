@@ -965,6 +965,7 @@ pub fn translate_rdna2_to_wgsl(
             crate::binding_pack_ro_hoist::hoist_ro_pack_directory_and_dedup_const_reads(
                 &mut module,
             );
+        let _ro_opt = crate::binding_pack_ro_opt::optimize_ro_pack_calls(&mut module);
     }
     binding_pack.dead_bindings_pruned += trim_speculative_bounded_storage_textures(
         &mut module,

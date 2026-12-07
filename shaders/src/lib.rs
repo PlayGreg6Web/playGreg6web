@@ -2,6 +2,9 @@ pub mod binding_pack;
 pub mod binding_pack_ro_hoist;
 #[cfg(test)]
 mod binding_pack_ro_hoist_tests;
+pub mod binding_pack_ro_opt;
+#[cfg(test)]
+mod binding_pack_ro_opt_tests;
 pub mod compat;
 pub mod convert;
 pub mod dxbc;

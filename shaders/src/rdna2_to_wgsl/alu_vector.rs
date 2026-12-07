@@ -82,79 +82,13 @@ impl IrEmitter {
             }
             // v_cvt_u32_f32
             0x07 => {
-                // Apply source modifiers to the bits before classification so a
-                // floating-point NaN operation cannot hide a NaN from the guard.
-                let mut bits = self.read_src_u32(src0, literal);
-                if abs0 {
-                    let mask = self.lit_u32(0x7fff_ffff);
-                    bits = self.emit_bin(BinaryOperator::And, bits, mask);
-                }
-                if neg0 {
-                    let sign = self.lit_u32(0x8000_0000);
-                    bits = self.emit_bin(BinaryOperator::ExclusiveOr, bits, sign);
-                }
-                let f = self.bitcast_u32_to_f32(bits);
-                let magnitude_mask = self.lit_u32(0x7fff_ffff);
-                let magnitude = self.emit_bin(BinaryOperator::And, bits, magnitude_mask);
-                let infinity = self.lit_u32(0x7f80_0000);
-                let is_nan = self.emit_bin(BinaryOperator::Greater, magnitude, infinity);
-                let sign_mask = self.lit_u32(0x8000_0000);
-                let sign = self.emit_bin(BinaryOperator::And, bits, sign_mask);
-                let zero_u = self.lit_u32(0);
-                let negative = self.emit_bin(BinaryOperator::NotEqual, sign, zero_u);
-                let limit = self.lit_u32(0x4f80_0000); // 2^32
-                let overflow = self.emit_bin(BinaryOperator::GreaterEqual, magnitude, limit);
-                let invalid = self.emit_bin(BinaryOperator::LogicalOr, negative, overflow);
-                // Do not execute a WGSL conversion on an out-of-range or NaN value.
-                let zero_f = self.lit_f32(0.0);
-                let safe = self.emit_select(invalid, zero_f, f);
-                let u = self.emit_expr(Expression::As {
-                    expr: safe,
-                    kind: ScalarKind::Uint,
-                    convert: Some(4),
-                });
-                let max_u = self.lit_u32(u32::MAX);
-                let saturated = self.emit_select(overflow, max_u, u);
-                let nonnegative = self.emit_select(negative, zero_u, saturated);
-                let result = self.emit_select(is_nan, zero_u, nonnegative);
+                let result = self.emit_cvt_u32_f32_src(src0, literal, abs0, neg0);
                 self.store_vgpr_u32(vdst, result);
                 true
             }
             // v_cvt_i32_f32
             0x08 => {
-                let mut bits = self.read_src_u32(src0, literal);
-                if abs0 {
-                    let mask = self.lit_u32(0x7fff_ffff);
-                    bits = self.emit_bin(BinaryOperator::And, bits, mask);
-                }
-                if neg0 {
-                    let sign = self.lit_u32(0x8000_0000);
-                    bits = self.emit_bin(BinaryOperator::ExclusiveOr, bits, sign);
-                }
-                let f = self.bitcast_u32_to_f32(bits);
-                let magnitude_mask = self.lit_u32(0x7fff_ffff);
-                let magnitude = self.emit_bin(BinaryOperator::And, bits, magnitude_mask);
-                let infinity = self.lit_u32(0x7f80_0000);
-                let is_nan = self.emit_bin(BinaryOperator::Greater, magnitude, infinity);
-                let sign_mask = self.lit_u32(0x8000_0000);
-                let sign = self.emit_bin(BinaryOperator::And, bits, sign_mask);
-                let zero_u = self.lit_u32(0);
-                let negative = self.emit_bin(BinaryOperator::NotEqual, sign, zero_u);
-                let limit = self.lit_u32(0x4f00_0000); // 2^31
-                let overflow = self.emit_bin(BinaryOperator::GreaterEqual, magnitude, limit);
-                let zero_f = self.lit_f32(0.0);
-                let safe = self.emit_select(overflow, zero_f, f);
-                let i = self.emit_expr(Expression::As {
-                    expr: safe,
-                    kind: ScalarKind::Sint,
-                    convert: Some(4),
-                });
-                let min_i = self.lit_i32(i32::MIN);
-                let max_i = self.lit_i32(i32::MAX);
-                let bound = self.emit_select(negative, min_i, max_i);
-                let saturated = self.emit_select(overflow, bound, i);
-                let zero_i = self.lit_i32(0);
-                let result = self.emit_select(is_nan, zero_i, saturated);
+                let result = self.emit_cvt_i32_f32_src(src0, literal, abs0, neg0);
                 self.store_vgpr_i32(vdst, result);
                 true
             }
@@ -175,49 +109,11 @@ impl IrEmitter {
             // v_cvt_rpi_i32_f32 / v_cvt_flr_i32_f32
             0x0C | 0x0D => {
                 let f = self.read_src_f32(src0, literal, abs0, neg0);
-                let floored = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Floor,
-                    arg: f,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                // RPI rounds to nearest, with exact half ties towards +infinity.
-                // Adding 0.5 in f32 first can round a value just below a tie up to
-                // the next integer before floor() sees it (e.g. 0x3effffff).
-                let rounded = if op == 0x0C {
-                    let frac = self.emit_bin(BinaryOperator::Subtract, f, floored);
-                    let half = self.lit_f32(0.5);
-                    let round_up = self.emit_bin(BinaryOperator::GreaterEqual, frac, half);
-                    let one = self.lit_f32(1.0);
-                    let next = self.emit_bin(BinaryOperator::Add, floored, one);
-                    let finite_rounded = self.emit_select(round_up, next, floored);
-
-                    // Keep the existing exceptional/out-of-range conversion path:
-                    // the ISA's RPI entry does not specify those results. In
-                    // particular, do not infer its NaN behavior from CVT_I32_F32.
-                    let bits = self.bitcast_f32_to_u32(f);
-                    let magnitude_mask = self.lit_u32(0x7fff_ffff);
-                    let magnitude = self.emit_bin(BinaryOperator::And, bits, magnitude_mask);
-                    let limit = self.lit_u32(0x4f00_0000); // |f| >= 2^31, Inf, NaN
-                    let outside = self.emit_bin(BinaryOperator::GreaterEqual, magnitude, limit);
-                    let old_input = self.emit_bin(BinaryOperator::Add, f, half);
-                    let old_rounded = self.emit_expr(Expression::Math {
-                        fun: MathFunction::Floor,
-                        arg: old_input,
-                        arg1: None,
-                        arg2: None,
-                        arg3: None,
-                    });
-                    self.emit_select(outside, old_rounded, finite_rounded)
+                let i = if op == 0x0C {
+                    self.emit_cvt_rpi_i32_f32(f)
                 } else {
-                    floored
+                    self.emit_cvt_flr_i32_f32(f)
                 };
-                let i = self.emit_expr(Expression::As {
-                    expr: rounded,
-                    kind: ScalarKind::Sint,
-                    convert: Some(4),
-                });
                 self.store_vgpr_i32(vdst, i);
                 true
             }
@@ -659,136 +555,6 @@ impl IrEmitter {
         let is_zero = self.emit_bin(BinaryOperator::Equal, norm, zero);
         let neg_one = self.lit_u32(0xFFFF_FFFF);
         self.emit_select(is_zero, neg_one, clz)
-    }
-
-    /// Signed 32-bit bitfield extract (`s_bfe_i32` / `v_bfe_i32`) with all WGSL shifts `< 32`.
-    pub(super) fn emit_bfe_i32(
-        &mut self,
-        src0_i: Handle<Expression>,
-        offset: Handle<Expression>,
-        width: Handle<Expression>,
-    ) -> Handle<Expression> {
-        if let (Expression::Literal(Literal::U32(off)), Expression::Literal(Literal::U32(w))) = (
-            &self.func.expressions[offset],
-            &self.func.expressions[width],
-        ) {
-            let (off, w) = (*off & 31, *w & 0x7F);
-            if w == 0 {
-                return self.lit_i32(0);
-            }
-            if off + w >= 32 {
-                return if off == 0 {
-                    src0_i
-                } else {
-                    let off_lit = self.lit_u32(off);
-                    self.emit_bin(BinaryOperator::ShiftRight, src0_i, off_lit)
-                };
-            }
-            let lsh = self.lit_u32(32 - (off + w));
-            let rsh = self.lit_u32(32 - w);
-            let shl = self.emit_bin(BinaryOperator::ShiftLeft, src0_i, lsh);
-            return self.emit_bin(BinaryOperator::ShiftRight, shl, rsh);
-        }
-        let c32 = self.lit_u32(32);
-        let mask31 = self.lit_u32(31);
-        let zero_u = self.lit_u32(0);
-        let zero_i = self.lit_i32(0);
-        let sum = self.emit_bin(BinaryOperator::Add, offset, width);
-        let is_wide = self.emit_bin(BinaryOperator::GreaterEqual, sum, c32);
-        let is_zero = self.emit_bin(BinaryOperator::Equal, width, zero_u);
-        let wide_val = self.emit_bin(BinaryOperator::ShiftRight, src0_i, offset);
-        let lsh_raw = self.emit_bin(BinaryOperator::Subtract, c32, sum);
-        let lsh = self.emit_bin(BinaryOperator::And, lsh_raw, mask31);
-        let rsh_raw = self.emit_bin(BinaryOperator::Subtract, c32, width);
-        let rsh = self.emit_bin(BinaryOperator::And, rsh_raw, mask31);
-        let shl = self.emit_bin(BinaryOperator::ShiftLeft, src0_i, lsh);
-        let narrow_val = self.emit_bin(BinaryOperator::ShiftRight, shl, rsh);
-        let non_zero = self.emit_select(is_wide, wide_val, narrow_val);
-        self.emit_select(is_zero, zero_i, non_zero)
-    }
-
-    /// IEEE-754 binary32 `frexp` exponent as `i32` (`0` for `0`, `Inf`, `NaN`; handles subnormals).
-    pub(super) fn emit_frexp_exp_f32(&mut self, f: Handle<Expression>) -> Handle<Expression> {
-        let bits = self.bitcast_f32_to_u32(f);
-        let s23 = self.lit_u32(23);
-        let exp_mask = self.lit_u32(0xFF);
-        let mant_mask = self.lit_u32(0x007F_FFFF);
-        let zero_u = self.lit_u32(0);
-        let zero_i = self.lit_i32(0);
-        let exp_sh = self.emit_bin(BinaryOperator::ShiftRight, bits, s23);
-        let exp = self.emit_bin(BinaryOperator::And, exp_sh, exp_mask);
-        let mant = self.emit_bin(BinaryOperator::And, bits, mant_mask);
-        let exp_is_zero = self.emit_bin(BinaryOperator::Equal, exp, zero_u);
-        let exp_is_max = self.emit_bin(BinaryOperator::Equal, exp, exp_mask);
-        let mant_is_zero = self.emit_bin(BinaryOperator::Equal, mant, zero_u);
-        let mant_nonzero = self.emit_bin(BinaryOperator::NotEqual, mant, zero_u);
-        let is_zero_val = self.emit_bin(BinaryOperator::LogicalAnd, exp_is_zero, mant_is_zero);
-        let is_special = self.emit_bin(BinaryOperator::LogicalOr, exp_is_max, is_zero_val);
-        let is_subnormal = self.emit_bin(BinaryOperator::LogicalAnd, exp_is_zero, mant_nonzero);
-
-        let exp_i = self.bitcast_u32_to_i32(exp);
-        let bias = self.lit_i32(126);
-        let norm_exp = self.emit_bin(BinaryOperator::Subtract, exp_i, bias);
-
-        let clz = self.emit_expr(Expression::Math {
-            fun: MathFunction::CountLeadingZeros,
-            arg: mant,
-            arg1: None,
-            arg2: None,
-            arg3: None,
-        });
-        let clz_i = self.bitcast_u32_to_i32(clz);
-        let sub_base = self.lit_i32(-117);
-        let sub_exp = self.emit_bin(BinaryOperator::Subtract, sub_base, clz_i);
-
-        let finite_exp = self.emit_select(is_subnormal, sub_exp, norm_exp);
-        self.emit_select(is_special, zero_i, finite_exp)
-    }
-
-    /// IEEE-754 binary32 `frexp` mantissa as `f32` in `(-1, -0.5] U [0.5, 1)` (preserves `0/Inf/NaN`).
-    pub(super) fn emit_frexp_mant_f32(&mut self, f: Handle<Expression>) -> Handle<Expression> {
-        let bits = self.bitcast_f32_to_u32(f);
-        let s23 = self.lit_u32(23);
-        let exp_mask = self.lit_u32(0xFF);
-        let mant_mask = self.lit_u32(0x007F_FFFF);
-        let sign_mask = self.lit_u32(0x8000_0000);
-        let sign_mant_mask = self.lit_u32(0x807F_FFFF);
-        let half_exp_bits = self.lit_u32(0x3F00_0000);
-        let zero_u = self.lit_u32(0);
-        let exp_sh = self.emit_bin(BinaryOperator::ShiftRight, bits, s23);
-        let exp = self.emit_bin(BinaryOperator::And, exp_sh, exp_mask);
-        let mant = self.emit_bin(BinaryOperator::And, bits, mant_mask);
-        let exp_is_zero = self.emit_bin(BinaryOperator::Equal, exp, zero_u);
-        let exp_is_max = self.emit_bin(BinaryOperator::Equal, exp, exp_mask);
-        let mant_is_zero = self.emit_bin(BinaryOperator::Equal, mant, zero_u);
-        let mant_nonzero = self.emit_bin(BinaryOperator::NotEqual, mant, zero_u);
-        let is_zero_val = self.emit_bin(BinaryOperator::LogicalAnd, exp_is_zero, mant_is_zero);
-        let is_special = self.emit_bin(BinaryOperator::LogicalOr, exp_is_max, is_zero_val);
-        let is_subnormal = self.emit_bin(BinaryOperator::LogicalAnd, exp_is_zero, mant_nonzero);
-
-        let norm_kept = self.emit_bin(BinaryOperator::And, bits, sign_mant_mask);
-        let norm_bits = self.emit_bin(BinaryOperator::InclusiveOr, norm_kept, half_exp_bits);
-
-        let clz = self.emit_expr(Expression::Math {
-            fun: MathFunction::CountLeadingZeros,
-            arg: mant,
-            arg1: None,
-            arg2: None,
-            arg3: None,
-        });
-        let c8 = self.lit_u32(8);
-        let mask31 = self.lit_u32(31);
-        let sub_sh_raw = self.emit_bin(BinaryOperator::Subtract, clz, c8);
-        let sub_sh = self.emit_bin(BinaryOperator::And, sub_sh_raw, mask31);
-        let sub_m_sh = self.emit_bin(BinaryOperator::ShiftLeft, mant, sub_sh);
-        let sub_m = self.emit_bin(BinaryOperator::And, sub_m_sh, mant_mask);
-        let sign_bit = self.emit_bin(BinaryOperator::And, bits, sign_mask);
-        let sub_s = self.emit_bin(BinaryOperator::InclusiveOr, sign_bit, half_exp_bits);
-        let sub_bits = self.emit_bin(BinaryOperator::InclusiveOr, sub_s, sub_m);
-
-        let finite_bits = self.emit_select(is_subnormal, sub_bits, norm_bits);
-        let res_bits = self.emit_select(is_special, bits, finite_bits);
-        self.bitcast_u32_to_f32(res_bits)
     }
 
     /// Evaluate any of the 16 IEEE-754 floating-point comparison condition codes (NaN-aware):

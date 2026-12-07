@@ -1,6 +1,6 @@
 //! CBV-into-storage and cross-address-space CBV folding passes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use naga::{
     AddressSpace, Arena, BinaryOperator, Block, Expression, FastIndexMap, Function, GlobalVariable,
@@ -249,13 +249,72 @@ pub(super) fn rewrite_folded_cbvs_in_function(
     let mut old_to_new: Vec<Option<Handle<Expression>>> = vec![None; old_len];
     let mut extra_emits: Vec<Option<Range<Expression>>> = vec![None; old_len];
 
+    // Collect every distinct target `sbuf` loaded by folded CBVs in this function so we hoist
+    // `buf_len = arrayLength(&sbuf)` and `max_idx = max(buf_len, 1u) - 1u` once at function entry.
+    let mut target_sbufs: BTreeSet<Handle<GlobalVariable>> = BTreeSet::new();
+    for (_old_h, expr) in func.expressions.iter() {
+        if let Expression::Load { pointer } = *expr
+            && let Some(chain) = chains[pointer.index()]
+            && let CbvChain::CompPtr { cb, .. } | CbvChain::VecPtr { cb, .. } = chain
+        {
+            let (sbuf, _) = cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
+            target_sbufs.insert(sbuf);
+        }
+    }
+
+    let mut hoisted_zero: Option<Handle<Expression>> = None;
+    let mut sbuf_ptrs: BTreeMap<Handle<GlobalVariable>, Handle<Expression>> = BTreeMap::new();
+    let mut hoisted_bounds: BTreeMap<Handle<GlobalVariable>, (Handle<Expression>, Handle<Expression>)> =
+        BTreeMap::new();
+    let mut hoist_emit_range: Option<Range<Expression>> = None;
+    if !target_sbufs.is_empty() {
+        // Append all hoisted pre-emitted expressions FIRST so all hoisted emitted ops stay contiguous.
+        let zero = new_exprs.append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
+        let one = new_exprs.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+        hoisted_zero = Some(zero);
+        for &sbuf in &target_sbufs {
+            let ptr = new_exprs.append(Expression::GlobalVariable(sbuf), Span::UNDEFINED);
+            sbuf_ptrs.insert(sbuf, ptr);
+        }
+        let mut hoist_first: Option<Handle<Expression>> = None;
+        let mut hoist_last: Option<Handle<Expression>> = None;
+        for &sbuf in &target_sbufs {
+            let sbuf_ptr = sbuf_ptrs[&sbuf];
+            let buf_len = new_exprs.append(Expression::ArrayLength(sbuf_ptr), Span::UNDEFINED);
+            let clamped_len = new_exprs.append(
+                Expression::Math {
+                    fun: MathFunction::Max,
+                    arg: buf_len,
+                    arg1: Some(one),
+                    arg2: None,
+                    arg3: None,
+                },
+                Span::UNDEFINED,
+            );
+            let max_idx = new_exprs.append(
+                Expression::Binary {
+                    op: BinaryOperator::Subtract,
+                    left: clamped_len,
+                    right: one,
+                },
+                Span::UNDEFINED,
+            );
+            hoist_first.get_or_insert(buf_len);
+            hoist_last = Some(max_idx);
+            hoisted_bounds.insert(sbuf, (buf_len, max_idx));
+        }
+        hoist_emit_range = hoist_first
+            .zip(hoist_last)
+            .map(|(first, last)| Range::new_from_bounds(first, last));
+    }
+
     let append_guarded_word_load = |new_exprs: &mut Arena<Expression>,
                                     sbuf_ptr: Handle<Expression>,
                                     buf_len: Handle<Expression>,
                                     max_idx: Handle<Expression>,
                                     zero: Handle<Expression>,
                                     word_idx: Handle<Expression>|
-     -> Handle<Expression> {
+     -> (Handle<Expression>, Handle<Expression>) {
         let in_bounds = new_exprs.append(
             Expression::Binary {
                 op: BinaryOperator::Less,
@@ -282,14 +341,15 @@ pub(super) fn rewrite_folded_cbvs_in_function(
             Span::UNDEFINED,
         );
         let raw_val = new_exprs.append(Expression::Load { pointer: elem_ptr }, Span::UNDEFINED);
-        new_exprs.append(
+        let selected = new_exprs.append(
             Expression::Select {
                 condition: in_bounds,
                 accept: raw_val,
                 reject: zero,
             },
             Span::UNDEFINED,
-        )
+        );
+        (in_bounds, selected)
     };
 
     for (old_h, expr) in func.expressions.iter() {
@@ -305,13 +365,10 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                 CbvChain::CompPtr { cb, vec_idx, comp } => {
                     let (sbuf, word_offset) =
                         cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
-                    // Append all pre-emitted expressions FIRST so all emitted ops stay contiguous.
-                    let sbuf_ptr =
-                        new_exprs.append(Expression::GlobalVariable(sbuf), Span::UNDEFINED);
-                    let zero =
-                        new_exprs.append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
-                    let one =
-                        new_exprs.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+                    let sbuf_ptr = sbuf_ptrs[&sbuf];
+                    let (buf_len, max_idx) = hoisted_bounds[&sbuf];
+                    let zero = hoisted_zero.expect("hoisted zero literal");
+                    // Append all pre-emitted literals FIRST so all emitted ops stay contiguous.
                     let const_four = matches!(vec_idx, CbvIdx::Dyn(_))
                         .then(|| new_exprs.append(Expression::Literal(Literal::U32(4)), Span::UNDEFINED));
                     let const_word_lit = match (vec_idx, comp) {
@@ -346,29 +403,9 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                         }),
                     };
 
-                    let buf_len =
-                        new_exprs.append(Expression::ArrayLength(sbuf_ptr), Span::UNDEFINED);
-                    let clamped_len = new_exprs.append(
-                        Expression::Math {
-                            fun: MathFunction::Max,
-                            arg: buf_len,
-                            arg1: Some(one),
-                            arg2: None,
-                            arg3: None,
-                        },
-                        Span::UNDEFINED,
-                    );
-                    let max_idx = new_exprs.append(
-                        Expression::Binary {
-                            op: BinaryOperator::Subtract,
-                            left: clamped_len,
-                            right: one,
-                        },
-                        Span::UNDEFINED,
-                    );
-                    let word_idx = match (vec_idx, comp) {
+                    let (first_idx_emit, word_idx) = match (vec_idx, comp) {
                         (CbvIdx::Const(_), CbvIdx::Const(_)) => {
-                            const_word_lit.expect("const word lit")
+                            (None, const_word_lit.expect("const word lit"))
                         }
                         (CbvIdx::Const(_), CbvIdx::Dyn(c_h)) => {
                             let c_mapped = old_to_new[c_h.index()].expect("mapped comp idx");
@@ -381,14 +418,15 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                                 Span::UNDEFINED,
                             );
                             let base_lit = const_word_lit.expect("const base lit");
-                            new_exprs.append(
+                            let idx_expr = new_exprs.append(
                                 Expression::Binary {
                                     op: BinaryOperator::Add,
                                     left: base_lit,
                                     right: c_u32,
                                 },
                                 Span::UNDEFINED,
-                            )
+                            );
+                            (Some(c_u32), idx_expr)
                         }
                         (CbvIdx::Dyn(v_h), CbvIdx::Const(_)) => {
                             let v_mapped = old_to_new[v_h.index()].expect("mapped vec idx");
@@ -408,7 +446,7 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                                 },
                                 Span::UNDEFINED,
                             );
-                            if let Some(add_lit) = const_word_lit {
+                            let idx_expr = if let Some(add_lit) = const_word_lit {
                                 new_exprs.append(
                                     Expression::Binary {
                                         op: BinaryOperator::Add,
@@ -419,7 +457,8 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                                 )
                             } else {
                                 base_w
-                            }
+                            };
+                            (Some(v_u32), idx_expr)
                         }
                         (CbvIdx::Dyn(v_h), CbvIdx::Dyn(c_h)) => {
                             let v_mapped = old_to_new[v_h.index()].expect("mapped vec idx");
@@ -456,7 +495,7 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                                 },
                                 Span::UNDEFINED,
                             );
-                            if let Some(off_lit) = const_word_lit {
+                            let idx_expr = if let Some(off_lit) = const_word_lit {
                                 new_exprs.append(
                                     Expression::Binary {
                                         op: BinaryOperator::Add,
@@ -467,10 +506,11 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                                 )
                             } else {
                                 sum
-                            }
+                            };
+                            (Some(v_u32), idx_expr)
                         }
                     };
-                    let val = append_guarded_word_load(
+                    let (first_load_emit, val) = append_guarded_word_load(
                         &mut new_exprs,
                         sbuf_ptr,
                         buf_len,
@@ -478,20 +518,18 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                         zero,
                         word_idx,
                     );
-                    extra_emits[old_idx] = Some(Range::new_from_bounds(buf_len, val));
+                    let first_emit = first_idx_emit.unwrap_or(first_load_emit);
+                    extra_emits[old_idx] = Some(Range::new_from_bounds(first_emit, val));
                     old_to_new[old_idx] = Some(val);
                     continue;
                 }
                 CbvChain::VecPtr { cb, vec_idx } => {
                     let (sbuf, word_offset) =
                         cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
-                    // Append all pre-emitted expressions FIRST so all emitted ops stay contiguous.
-                    let sbuf_ptr =
-                        new_exprs.append(Expression::GlobalVariable(sbuf), Span::UNDEFINED);
-                    let zero =
-                        new_exprs.append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
-                    let one =
-                        new_exprs.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+                    let sbuf_ptr = sbuf_ptrs[&sbuf];
+                    let (buf_len, max_idx) = hoisted_bounds[&sbuf];
+                    let zero = hoisted_zero.expect("hoisted zero literal");
+                    // Append all pre-emitted literals FIRST so all emitted ops stay contiguous.
                     let (const_four, lane_lits) = match vec_idx {
                         CbvIdx::Const(k) => {
                             let base = word_offset.saturating_add(k.saturating_mul(4));
@@ -544,26 +582,7 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                         }
                     };
 
-                    let buf_len =
-                        new_exprs.append(Expression::ArrayLength(sbuf_ptr), Span::UNDEFINED);
-                    let clamped_len = new_exprs.append(
-                        Expression::Math {
-                            fun: MathFunction::Max,
-                            arg: buf_len,
-                            arg1: Some(one),
-                            arg2: None,
-                            arg3: None,
-                        },
-                        Span::UNDEFINED,
-                    );
-                    let max_idx = new_exprs.append(
-                        Expression::Binary {
-                            op: BinaryOperator::Subtract,
-                            left: clamped_len,
-                            right: one,
-                        },
-                        Span::UNDEFINED,
-                    );
+                    let mut first_emit: Option<Handle<Expression>> = None;
                     let dyn_base = match vec_idx {
                         CbvIdx::Const(_) => None,
                         CbvIdx::Dyn(v_h) => {
@@ -576,6 +595,7 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                                 },
                                 Span::UNDEFINED,
                             );
+                            first_emit = Some(v_u32);
                             Some(new_exprs.append(
                                 Expression::Binary {
                                     op: BinaryOperator::Multiply,
@@ -600,14 +620,16 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                                 Span::UNDEFINED,
                             ),
                         };
-                        comps.push(append_guarded_word_load(
+                        let (first_load_emit, lane_val) = append_guarded_word_load(
                             &mut new_exprs,
                             sbuf_ptr,
                             buf_len,
                             max_idx,
                             zero,
                             word_idx,
-                        ));
+                        );
+                        first_emit.get_or_insert(first_load_emit);
+                        comps.push(lane_val);
                     }
                     let composed = new_exprs.append(
                         Expression::Compose {
@@ -616,7 +638,10 @@ pub(super) fn rewrite_folded_cbvs_in_function(
                         },
                         Span::UNDEFINED,
                     );
-                    extra_emits[old_idx] = Some(Range::new_from_bounds(buf_len, composed));
+                    extra_emits[old_idx] = Some(Range::new_from_bounds(
+                        first_emit.expect("folded vec4 load must emit at least one expression"),
+                        composed,
+                    ));
                     old_to_new[old_idx] = Some(composed);
                     continue;
                 }
@@ -669,6 +694,15 @@ pub(super) fn rewrite_folded_cbvs_in_function(
     };
 
     remap_block_with_emit(&mut func.body, &map_h, &emit_fn);
+    if let Some(hoist_range) = hoist_emit_range {
+        let old_body = std::mem::replace(&mut func.body, Block::new());
+        let mut new_body = Block::with_capacity(old_body.len() + 1);
+        new_body.push(Statement::Emit(hoist_range), Span::UNDEFINED);
+        for (stmt, span) in old_body.span_into_iter() {
+            new_body.push(stmt, span);
+        }
+        func.body = new_body;
+    }
 
     for (_, lv) in func.local_variables.iter_mut() {
         if let Some(ref mut init) = lv.init {
