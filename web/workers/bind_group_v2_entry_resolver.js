@@ -960,7 +960,9 @@
         const needsTwin = Boolean(
           sampleTypeIncompatible &&
             textureTwins &&
-            (expectedSampleType === 'float' || expectedSampleType === 'depth') &&
+            (expectedSampleType === 'float' ||
+              expectedSampleType === 'unfilterable-float' ||
+              expectedSampleType === 'depth') &&
             !expectedMultisampled &&
             textureTwins.canCreateTwinForFormat(texFormat, effectiveTexFormat, expectedSampleType)
         );
