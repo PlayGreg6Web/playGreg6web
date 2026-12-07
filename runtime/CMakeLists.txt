@@ -359,6 +359,10 @@ else()
     target_link_libraries(runtime_tests PRIVATE playgta6_core)
     add_test(NAME runtime_abi_tests COMMAND runtime_tests)
 
+    add_executable(test_cmd_encoder_hysteresis_trim ../tests/test_cmd_encoder_hysteresis_trim.cpp)
+    target_link_libraries(test_cmd_encoder_hysteresis_trim PRIVATE playgta6_core)
+    add_test(NAME playgta6_cmd_encoder_hysteresis_trim_tests COMMAND test_cmd_encoder_hysteresis_trim)
+
     add_executable(os_shim_tests ../tests/test_os_shims.cpp)
     target_link_libraries(os_shim_tests PRIVATE playgta6_core)
     add_test(NAME os_shim_tests COMMAND os_shim_tests)
