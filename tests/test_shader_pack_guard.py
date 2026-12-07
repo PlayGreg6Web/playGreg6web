@@ -123,6 +123,11 @@ class EvaluateRunTests(unittest.TestCase):
         probe = {"shaderPackStats": {"packCount": 2, "shaderCount": 99, "totalPackBytes": 777}}
         self.assertIsNone(self.evaluate(probe=probe).status)
 
+    def test_stall_line_fields_are_not_pack_counts(self):
+        line = ("[wgpu_worker] GPU stall: op=asyncPipeline(compute) durationMs=1592 id=1289 frame=94750 "
+                "shaders=cs=0x1:17484 wgslBytes=17484")
+        self.assertIsNone(self.evaluate(console=[line]).status)
+
     def test_unidentified_pack_stays_ok_but_unverified(self):
         result = self.evaluate(console=["[boot] done"], probe={"bootState": {"bootMode": "wasm-guest"}})
         self.assertIsNone(result.status)
