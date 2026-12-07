@@ -62,6 +62,8 @@ mod tests_root_vsharp_mtbuf;
 #[cfg(test)]
 mod tests_subgroup_exec;
 #[cfg(test)]
+mod tests_tint_robust;
+#[cfg(test)]
 mod tests_wgsl_parse_errors;
 
 pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};

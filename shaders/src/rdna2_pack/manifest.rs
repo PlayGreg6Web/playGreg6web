@@ -1282,6 +1282,7 @@ pub(super) fn translate_manifest_stage(
         fssm_meta,
         wave_emul_mode: options.translate.wave_emul_mode,
         strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
+        tint_robust_indexing: options.translate.tint_robust_indexing,
         expand_rect_list: options.translate.expand_rect_list || expand_rect_list,
         ps_mrt_types,
         tex_component_types: options.translate.tex_component_types.clone(),

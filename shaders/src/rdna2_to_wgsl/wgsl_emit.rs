@@ -1017,6 +1017,11 @@ pub fn translate_rdna2_to_wgsl(
         false
     };
 
+    // Browser packs: Tint already bounds every runtime-sized array index (#2419).
+    if options.tint_robust_indexing {
+        crate::ir_opt::drop_tint_redundant_index_clamps(&mut module);
+    }
+
     // Guarantee zero non-finite/unsafe `f32` literals (`NaN`, `±Inf`, `-0.0`, subnormals,
     // `>= 3.4e38`) and zero Tint-rejected const-eval `bitcast<f32>(...)` / `unpack2x16float(...)`
     // expressions reach WGSL emission.

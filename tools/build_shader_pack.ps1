@@ -44,6 +44,8 @@
   -Tint        with -Verify: path to Dawn's tint.exe (from a Dawn build tree). Every module is also validated with Tint, the
                compiler the native runtime uses; naga-vs-Tint disagreements are reported as their own classes and the per-module
                table goes to <OutDir>\wgsl-check.tsv. Optional: without it only naga runs.
+  -Target      Browser (default) or Native: `pack-rdna2 --target`. Browser drops the runtime-array index clamps Tint's
+               robustness transform repeats (zero-OOB guards stay; #2419). Native keeps them (a pack for Dawn native only).
   -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
   build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
                dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
@@ -65,6 +67,7 @@ param(
     [int]$Jobs = 0,
     [switch]$Verify,
     [string]$Tint = "",
+    [ValidateSet("Browser", "Native")][string]$Target = "Browser",
     [switch]$DryRun,
     [switch]$Help
 )
@@ -144,7 +147,7 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
         from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant() }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
         wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
@@ -160,7 +163,7 @@ try {
     $deltaSuffix = if ($resolvedOnlyHashesFile) { ", delta=$resolvedOnlyHashesFile" } else { "" }
     Write-Host "[pack] translating $Dump -> $pack (jobs=$effectiveJobs$deltaSuffix)"
     # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $storageFormatArgs + $jobArgs
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $storageFormatArgs + $jobArgs + @("--target", $Target.ToLowerInvariant())
     if ($DryRun) {
         Write-Host "[dry-run] build-info.json -> $buildInfo"
         Write-Host (Get-BuildInfo "dry-run" "")

@@ -541,6 +541,8 @@ pub struct Rdna2TranslateOptions {
     /// attributes) `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex shader, wrap it into a 6-vertex
     /// 2-triangle quad expansion entry point and set [`Rdna2WgslOutput::rect_list_expanded`].
     pub expand_rect_list: bool,
+    /// Browser packs: drop runtime-array index clamps Tint's robustness repeats (`ir_opt::tint_robust_clamps`).
+    pub tint_robust_indexing: bool,
 }
 
 impl Default for Rdna2TranslateOptions {
@@ -562,6 +564,7 @@ impl Default for Rdna2TranslateOptions {
             extra_vs_output_params: BTreeSet::new(),
             strict_barrier_uniformity: false,
             expand_rect_list: false,
+            tint_robust_indexing: false,
         }
     }
 }

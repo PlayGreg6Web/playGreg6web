@@ -88,6 +88,7 @@ mod promote_ro_private;
 mod retype_locals;
 mod retype_u32_to_f32;
 mod simplify;
+mod tint_robust_clamps;
 mod type_infer;
 mod wgsl_safety;
 
@@ -107,6 +108,7 @@ pub use self::expr_depth::{
 };
 pub use self::licm::{LicmStats, hoist_function_loop_invariants, hoist_module_loop_invariants};
 pub use self::promote_ro_private::{PromoteRoPrivateStats, promote_readonly_private_globals};
+pub use self::tint_robust_clamps::drop_tint_redundant_index_clamps;
 pub use self::wgsl_safety::{
     sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
     validate_module_expression_scopes,
