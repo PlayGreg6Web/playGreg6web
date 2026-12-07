@@ -263,6 +263,7 @@ const char* opcode_name(size_t opcode) noexcept {
         return kNames[opcode];
     }
     switch (opcode) {
+    case 57: return "CopyBuffer";
     case 58: return "SubmitSplit";
     case 59: return "ResolveQuery";
     case 60: return "Query";
