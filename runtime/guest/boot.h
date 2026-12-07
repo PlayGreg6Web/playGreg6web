@@ -597,6 +597,9 @@ struct BootConfig {
     // `ro_pack_reuse`: leave out copies of ro_pack sets already built and unchanged (gpu/ro_pack_reuse.h;
     // default on; `"ro_pack_reuse": false` or env PG6_RO_PACK_REUSE=0 turns it off).
     bool ro_pack_reuse = true;
+    // `ro_pack_reuse_mb`: cap of the reuse store's slabs in MiB (16..1024, default 128; slabs are
+    // added as needed; env PG6_RO_PACK_REUSE_MB overrides).
+    uint32_t ro_pack_reuse_mb = 128;
     // O36: runtime switches mirroring the playgta6_boot harness flags (A/B runs of a browser
     // regression without a rebuild). All on by default, except the fence publish lag (#663): queue
     // fence values publish at issue unless it is on; its frames / cap apply only then.

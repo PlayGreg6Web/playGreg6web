@@ -114,24 +114,114 @@ void test_store() {
     auto new_slab = [&]() { return ++slabs_made == 1 ? kSlab : 0u; };
     const std::vector<uint32_t> a = {1, 2, 3}, b = {1, 2, 4}, c = {9};
     Placement pa{}, pb{}, pa2{}, pc{};
-    CHECK(store.place(a, 20000, new_slab, &pa));
-    CHECK(!pa.hit && pa.buffer_id == kSlab && pa.size == 20000 && pa.offset % ro_pack_reuse::kPageBytes == 0);
-    CHECK(store.place(b, 20000, new_slab, &pb));
-    CHECK(!pb.hit && pb.gen != pa.gen);
-    CHECK(pb.offset + 32768 <= pa.offset || pa.offset + 32768 <= pb.offset);  // 32 KiB blocks, disjoint
-    CHECK(store.place(a, 20000, new_slab, &pa2));
+    // Present 1: 256 B aligned, tightly packed ranges (20000 -> 20224 bytes).
+    CHECK(store.place(a, 20000, 1, new_slab, &pa));
+    CHECK(!pa.hit && pa.buffer_id == kSlab && pa.size == 20000 && pa.offset % ro_pack_reuse::kSliceAlign == 0);
+    CHECK(store.place(b, 20000, 1, new_slab, &pb));
+    CHECK(!pb.hit && pb.gen != pa.gen && pb.offset == 20224);
+    CHECK(store.place(a, 20000, 1, new_slab, &pa2));
     CHECK(pa2.hit && pa2.gen == pa.gen && pa2.offset == pa.offset);
-    // Full slab: the least recently used entry (b) gives its block to c.
-    CHECK(store.place(c, 30000, new_slab, &pc));
+    CHECK(store.stats().live_bytes == 2 * 20224);
+    CHECK(store.stats().distinct == 2 && store.stats().distinct_bytes == 40000 &&
+          store.stats().distinct_pow2_bytes == 2 * 32768);
+    // No room and every entry was used in this present: refused, nothing evicted.
+    CHECK(!store.place(c, 30000, 1, new_slab, &pc));
+    CHECK(store.stats().refused == 1 && store.stats().evictions == 0);
+    // Two presents later both are stale: the least recently used (b) gives its range to c.
+    CHECK(store.place(a, 20000, 3, new_slab, &pa2) && pa2.hit);
+    CHECK(store.place(c, 30000, 3, new_slab, &pc));
     CHECK(!pc.hit && pc.offset == pb.offset && store.stats().evictions == 1);
+    CHECK(store.stats().distinct == 4);  // a and c in present 3
     Placement again{};
-    CHECK(store.place(a, 20000, new_slab, &again) && again.hit);
-    CHECK(store.place(b, 20000, new_slab, &again) && !again.hit && again.gen != pb.gen);  // evicted: new entry
-    CHECK(!store.place(c, (64u << 10) + 1, new_slab, &again));                           // larger than a slab
+    CHECK(store.place(a, 20000, 3, new_slab, &again) && again.hit);
+    // b: evicted, its key comes back as a new entry (a reinsert); a and c are in use: refused.
+    CHECK(!store.place(b, 20000, 3, new_slab, &again));
+    CHECK(store.place(b, 20000, 5, new_slab, &again) && !again.hit && again.gen != pb.gen);
+    CHECK(store.stats().reinserts == 1);
+    CHECK(!store.place(c, (64u << 10) + 1, 5, new_slab, &again));  // larger than a slab
     CHECK(slabs_made == 1);
-    // Buddy blocks merge back: one 64 KiB set fits after evicting the smaller ones.
+    // Freed ranges coalesce: one 64 KiB set fits after evicting the smaller ones.
     Placement big{};
-    CHECK(store.place(std::vector<uint32_t>{7}, 64u << 10, new_slab, &big) && big.offset == 0);
+    CHECK(store.place(std::vector<uint32_t>{7}, 64u << 10, 7, new_slab, &big) && big.offset == 0);
+    CHECK(store.free_bytes() == 0 && store.stats().live_bytes == 64u << 10);
+}
+
+// Mixed sizes in a slab, frees in a scattered order: free ranges merge with both neighbours, best
+// fit takes the smallest hole, and a set that fits no hole while every entry is current is refused.
+void test_store_fragmentation() {
+    Store store(64u << 10, 1, 64);
+    auto new_slab = []() { return kSlab; };
+    Placement p[16]{};
+    for (uint32_t i = 0; i < 16; ++i) {
+        CHECK(store.place(std::vector<uint32_t>{100 + i}, 4096, i < 8 ? 1 : 2, new_slab, &p[i]));
+        CHECK(p[i].offset == uint64_t{i} * 4096);
+    }
+    CHECK(store.free_bytes() == 0);
+    // Present 4: re-use the odd entries; the even ones (presents 1 and 2) are stale.
+    for (uint32_t i = 1; i < 16; i += 2) {
+        Placement h{};
+        CHECK(store.place(std::vector<uint32_t>{100 + i}, 4096, 4, new_slab, &h) && h.hit);
+    }
+    // 6000 bytes fit no single 4 KiB hole: stale entries are evicted (least recently used first)
+    // until two neighbours merge... but the even ones alternate with live odd ones, so no hole grows
+    // past 4 KiB and, once the stale ones are gone, the set is refused.
+    Placement r{};
+    CHECK(!store.place(std::vector<uint32_t>{200}, 6000, 4, new_slab, &r));
+    CHECK(store.stats().evictions == 8 && store.free_bytes() == 8 * 4096 && store.largest_free() == 4096);
+    // A small set takes the smallest fitting hole (best fit, lowest offset on ties).
+    CHECK(store.place(std::vector<uint32_t>{201}, 1000, 4, new_slab, &r) && r.offset == 0);
+    CHECK(store.place(std::vector<uint32_t>{202}, 3000, 4, new_slab, &r) && r.offset == 1024);
+    // Present 6: the odd entries are stale too; evicting 101 merges [4 KiB, 12 KiB) into one hole.
+    Placement big{};
+    CHECK(store.place(std::vector<uint32_t>{201}, 1000, 6, new_slab, &big) && big.hit);
+    CHECK(store.place(std::vector<uint32_t>{202}, 3000, 6, new_slab, &big) && big.hit);
+    CHECK(store.place(std::vector<uint32_t>{203}, 12000, 6, new_slab, &big));
+    CHECK(big.offset == 4096 && !big.hit);
+    CHECK(store.stats().live_bytes + store.free_bytes() == 64u << 10);
+}
+
+// A working set larger than the cap: a stable subset stays cached across presents (no eviction
+// cycle), and the cap grows one slab at a time before the previous present's entries are evicted.
+void test_store_presents() {
+    Store store(64u << 10, 2, 64);
+    uint32_t slabs = 0;
+    auto new_slab = [&]() { return kSlab + slabs++; };
+    auto run_present = [&](uint64_t present, uint32_t sets, uint32_t* hits) {
+        *hits = 0;
+        for (uint32_t i = 0; i < sets; ++i) {
+            Placement pl{};
+            if (store.place(std::vector<uint32_t>{i}, 20000, present, new_slab, &pl) && pl.hit) {
+                ++*hits;
+            }
+        }
+    };
+    uint32_t hits = 0;
+    run_present(1, 10, &hits);  // 3 sets per slab, 2 slabs: 6 cached, 4 refused
+    CHECK(hits == 0 && slabs == 2 && store.stats().entries == 6 && store.stats().refused == 4);
+    for (uint64_t present = 2; present < 6; ++present) {
+        run_present(present, 10, &hits);
+        CHECK(hits == 6);
+    }
+    CHECK(store.stats().evictions == 0 && store.stats().inserts == 6);
+    // Stale entries (not used in this present or the previous one) go before the cap grows; the
+    // previous present's go only at the cap.
+    Store s2(64u << 10, 2, 64);
+    slabs = 0;
+    Placement x{};
+    CHECK(s2.place(std::vector<uint32_t>{1}, 30000, 1, new_slab, &x));
+    CHECK(s2.place(std::vector<uint32_t>{2}, 30000, 1, new_slab, &x));
+    CHECK(s2.place(std::vector<uint32_t>{2}, 30000, 3, new_slab, &x) && x.hit);
+    CHECK(s2.place(std::vector<uint32_t>{3}, 30000, 3, new_slab, &x));  // 1 is stale: its range
+    CHECK(slabs == 1 && s2.stats().evictions == 1 && x.offset == 0);
+    CHECK(s2.place(std::vector<uint32_t>{4}, 30000, 4, new_slab, &x));  // 2 and 3: previous present
+    CHECK(slabs == 2 && s2.stats().evictions == 1 && x.buffer_id == kSlab + 1);
+    CHECK(s2.place(std::vector<uint32_t>{5}, 30000, 4, new_slab, &x));
+    CHECK(s2.place(std::vector<uint32_t>{6}, 30000, 4, new_slab, &x));  // at the cap: 2 (LRU) goes
+    CHECK(s2.stats().evictions == 1 + 1 && x.buffer_id == kSlab);
+    CHECK(s2.place(std::vector<uint32_t>{7}, 30000, 4, new_slab, &x));  // 3, the last previous-present one
+    CHECK(s2.stats().evictions == 3 && x.buffer_id == kSlab && x.offset == 0);
+    CHECK(!s2.place(std::vector<uint32_t>{8}, 30000, 4, new_slab, &x));  // all of present 4: refused
+    CHECK(s2.stats().evictions == 3);
 }
 
 void test_tracker_ranges() {
@@ -288,8 +378,8 @@ std::vector<uint8_t> submit(SubmitState& st, const ListStream& l) {
     return out;
 }
 
-void test_segments() {
-    SubmitState st;
+// The prelude plus the copy pipeline (layout: the copy group only), fed to `st`.
+void setup(SubmitState& st) {
     CommandEncoder e = prelude();
     GpuCreatePipelineLayoutPayload pl{};
     pl.id = kPipeLayout1;
@@ -300,6 +390,11 @@ void test_segments() {
     cp.pipeline_layout_id = kPipeLayout1;
     e.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
     st.note_stream(e.data(), e.size());
+}
+
+void test_segments() {
+    SubmitState st;
+    setup(st);
 
     const Placement a{kSlab, 0, 4096, 1, false};
     const ListStream l = list_stream(a, 128u << 10);
@@ -380,6 +475,106 @@ void test_segments() {
     CHECK(st.report_window(2, {}).find("[ro_pack_reuse] presents=1") == 0);
 }
 
+void present(SubmitState& st) {
+    CommandEncoder pr;
+    pr.present();
+    st.note_stream(pr.data(), pr.size());
+}
+
+// Store + submit across presents: a set placed again in a later present is left out against the
+// previous present's build; once its entry is evicted and the range handed to another set, neither
+// the old list nor the re-placed entry is left out until it is built again.
+void test_cross_present() {
+    SubmitState st;
+    setup(st);
+    Store store(64u << 10, 1, 64);
+    auto new_slab = []() { return kSlab; };
+    const std::vector<uint32_t> ka = {1}, kb = {2};
+
+    Placement a{};
+    CHECK(store.place(ka, 4096, 1, new_slab, &a) && !a.hit);
+    const ListStream la = list_stream(a, 128u << 10);
+    const size_t seg = la.segs.segs[0].end - la.segs.segs[0].begin;
+    CHECK(submit(st, la).size() == la.enc.size());  // first build
+    present(st);
+    for (uint64_t p = 2; p < 4; ++p) {  // the next presents: same slice, left out
+        Placement again{};
+        CHECK(store.place(ka, 4096, p, new_slab, &again) && again.hit && again.gen == a.gen);
+        CHECK(submit(st, list_stream(again, 128u << 10)).size() == la.enc.size() - seg);
+        present(st);
+    }
+    // One against the previous present's build, one against the build two presents back.
+    CHECK(st.stats().skipped == 2 && st.stats().skipped_prev_present == 1 && st.stats().skipped_same_present == 0);
+
+    // Present 5: a stale; a set that needs the whole slab evicts it and is built over its range.
+    Placement b{};
+    CHECK(store.place(kb, 64u << 10, 5, new_slab, &b) && !b.hit && b.offset == 0);
+    CHECK(store.stats().evictions == 1);
+    const ListStream lb = list_stream(b, 0);
+    CHECK(submit(st, lb).size() == lb.enc.size());
+    // The list recorded with a's old placement still executes: its build was overwritten, sent.
+    const uint64_t unbuilt = st.stats().miss_unbuilt;
+    CHECK(submit(st, la).size() == la.enc.size());
+    CHECK(st.stats().miss_unbuilt == unbuilt + 1);
+    // ...which overwrote b's build: b is sent again too.
+    CHECK(submit(st, lb).size() == lb.enc.size());
+    present(st);
+
+    // Present 7: b stale, a placed again: a new entry (new generation) at the same offset.
+    Placement a2{};
+    CHECK(store.place(ka, 4096, 7, new_slab, &a2) && !a2.hit && a2.gen != a.gen && a2.offset == a.offset);
+    CHECK(store.stats().reinserts == 1);
+    const ListStream la2 = list_stream(a2, 128u << 10);
+    CHECK(submit(st, la2).size() == la2.enc.size());  // not built under this generation
+    CHECK(submit(st, la).size() == la.enc.size());    // the old generation never matches
+    CHECK(submit(st, la2).size() == la2.enc.size());  // the old list overwrote it
+    present(st);
+    CHECK(submit(st, la2).size() == la2.enc.size() - seg);
+    // A source write in a later present still sends it.
+    present(st);
+    CommandEncoder w;
+    write(w, kSrc, (128u << 10) + 8, 4);
+    st.note_stream(w.data(), w.size());
+    const uint64_t source = st.stats().miss_source;
+    CHECK(submit(st, la2).size() == la2.enc.size());
+    CHECK(st.stats().miss_source == source + 1);
+}
+
+// A new key with an earlier key's layout: its copies are told apart by what changed.
+void test_layout_stats() {
+    Store store(64u << 10, 1, 64);
+    auto new_slab = []() { return kSlab; };
+    ro_pack::PackPlan p;
+    p.total_bytes = 512;
+    p.header_words = {4, 16, 20, 16};
+    for (uint32_t i = 0; i < 2; ++i) {
+        ro_pack::CopyOp op{};
+        op.src_buffer_id = kSrc;
+        op.src_byte_offset = 256u * i;
+        op.word_offset = 4 + 16 * i;
+        op.word_len = 16;
+        p.copies.push_back(op);
+    }
+    std::vector<uint32_t> k;
+    Placement pl{};
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 1, new_slab, &pl));
+    CHECK(store.stats().layout_matches == 0);
+    p.copies[1].src_byte_offset += 4096;  // one source moved
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 2, new_slab, &pl) && !pl.hit);
+    CHECK(store.stats().layout_matches == 1 && store.stats().layout_copies == 2 &&
+          store.stats().layout_copies_offset == 1 && store.stats().layout_one_copy == 1 &&
+          store.stats().layout_changed_bytes == 64);
+    p.copies[0].src_buffer_id = kOther;  // compared with the previous key: one buffer change
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 3, new_slab, &pl));
+    CHECK(store.stats().layout_matches == 2 && store.stats().layout_copies_buffer == 1);
+    p.copies[0].word_len = 8;  // another layout
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 3, new_slab, &pl) && store.stats().layout_matches == 2);
+}
+
 void test_key() {
     ro_pack::PackPlan p;
     p.total_bytes = 64;
@@ -406,10 +601,14 @@ void test_key() {
 
 int main() {
     test_store();
+    test_store_fragmentation();
+    test_store_presents();
     test_tracker_ranges();
     test_tracker_bindings();
     test_segments();
+    test_cross_present();
     test_key();
+    test_layout_stats();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

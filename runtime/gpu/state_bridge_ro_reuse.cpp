@@ -10,7 +10,7 @@ bool StateBridgeDevice::ro_pack_reuse_place(const ro_pack::PackPlan& plan, Comma
     ro_pack_reuse::build_key(plan, &key);
     std::lock_guard lock(objects_mutex_);
     return ro_reuse_store_.place(
-        key, plan.total_bytes,
+        key, plan.total_bytes, ro_reuse_present_.load(std::memory_order_relaxed),
         [this, &encoder]() {
             const uint32_t id = allocate_id();
             emit_device_object(id, encoder, [&](CommandEncoder& dst) {

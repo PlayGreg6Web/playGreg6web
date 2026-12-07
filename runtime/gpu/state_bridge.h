@@ -1494,6 +1494,7 @@ private:
     uint64_t runtime_group3_tick_ = 0;
     ro_pack::MegaBufferPool ro_pack_pool_;
     ro_pack_reuse::Store ro_reuse_store_;  // under objects_mutex_
+    std::atomic<uint64_t> ro_reuse_present_{0};  // synced_present_count_ for the Store (no retire lock)
     std::unique_ptr<dyn_heap::DeviceState> dyn_heap_;  // created on the first dyn_heap dispatch
     std::unique_ptr<uav_clear::DeviceState> uav_clear_;  // GPU ClearUnorderedAccessView state (#2419)
     StSpillPipeline st_spill_clear_{};
