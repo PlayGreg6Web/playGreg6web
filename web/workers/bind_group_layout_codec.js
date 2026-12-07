@@ -591,11 +591,28 @@
     invalidateRemappedBindGroupsForResourceOnly(handler, bindGroupId);
   }
 
+  // Oldest live key of remappedBindGroups. A fresh keys() iterator walks every deleted slot the
+  // clock churn left at the front of the Map's table, once per eviction; the eviction loop deletes
+  // (or moves to the tail) every key this returns, so one iterator kept across calls stays at the
+  // front of the live entries and only ever walks a hole once.
+  function oldestRemappedBgKey(handler) {
+    const map = handler.remappedBindGroups;
+    let it = handler._remappedBgEvictIterMap === map ? handler._remappedBgEvictIter : null;
+    let res = it !== null ? it.next() : null;
+    if (res === null || res.done) {
+      it = map.keys();
+      handler._remappedBgEvictIter = it;
+      handler._remappedBgEvictIterMap = map;
+      res = it.next();
+    }
+    return res.value;
+  }
+
   function evictRemappedBgClockToLimit(handler, fastIdx, maxAllowed) {
     const refSet = handler._remappedBgClockRef || null;
     let requeues = 0;
     while (handler.remappedBindGroups.size > maxAllowed) {
-      const oldest = handler.remappedBindGroups.keys().next().value;
+      const oldest = oldestRemappedBgKey(handler);
       if (oldest === undefined) break;
       if (refSet !== null && refSet.has(oldest) && requeues < handler.remappedBindGroups.size) {
         refSet.delete(oldest);
@@ -631,6 +648,7 @@
         return;
       }
       handler.remappedBindGroups.set(cacheKey, bindGroup);
+      if (bindGroup && typeof bindGroup === 'object' && Object.isExtensible(bindGroup)) bindGroup._remapCacheKey = cacheKey;
       touchRemappedBgClockRef(handler, cacheKey);
     } else {
       const limit = handler.remappedBindGroupCacheLimit;
@@ -639,6 +657,8 @@
       }
       handler.remappedBindGroups.set(cacheKey, bindGroup);
       handler._lastRemappedBgKey = cacheKey;
+      // Read by _isBindGroupRemappedForActivePipeline instead of scanning the pipeline's keys.
+      if (bindGroup && typeof bindGroup === 'object' && Object.isExtensible(bindGroup)) bindGroup._remapCacheKey = cacheKey;
       handler._addRemappedBgIndexes(cacheKey, pipelineKey, bindGroupId);
     }
     if (fastIdx) {

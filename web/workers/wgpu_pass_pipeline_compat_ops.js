@@ -584,6 +584,11 @@
         const pipeKey = `${isCompute ? 'c' : 'r'}:${activeId}`;
         const keySet = rsExt._remappedBgByPipelineKey.get(pipeKey);
         if (keySet && keySet.size > 0) {
+          const ownKey = bindGroup._remapCacheKey;
+          if (ownKey !== undefined && keySet.has(ownKey) && rsExt.remappedBindGroups.get(ownKey) === bindGroup) {
+            bindGroup._remappedForPipeline = activePipe;
+            return true;
+          }
           for (const k of keySet) {
             if (rsExt.remappedBindGroups.get(k) === bindGroup) {
               bindGroup._remappedForPipeline = activePipe;

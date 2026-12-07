@@ -250,7 +250,9 @@
       if (bucket === undefined) return undefined;
       const hash = hashDynPairs(dynBindings, dynOffsets, dynCount);
       const entries = bucket.entries;
+      const hashes = bucket.hashes;
       for (let i = 0; i < entries.length; i += 1) {
+        if (hashes[i] !== hash) continue;
         const entry = entries[i];
         if (dynEntryMatches(entry, hash, dynBindings, dynOffsets, dynCount)) {
           return entry;
@@ -340,11 +342,13 @@
       }
       let bucket = inner.get(bindGroupId);
       if (bucket === undefined) {
-        bucket = { entries: [], evictCursor: 0 };
+        // hashes[i] mirrors entries[i].dynHash so getDyn compares packed ints, not entry objects.
+        bucket = { entries: [], hashes: new Int32Array(MAX_DYN_ENTRIES_PER_BUCKET), evictCursor: 0 };
         inner.set(bindGroupId, bucket);
       }
       const entries = bucket.entries;
       for (let i = 0; i < entries.length; i += 1) {
+        if (bucket.hashes[i] !== hash) continue;
         const existing = entries[i];
         if (dynEntryMatches(existing, hash, dynBindings, dynOffsets, dynCount)) {
           if (existing.cacheKey && existing.cacheKey !== cacheKey) {
@@ -394,7 +398,9 @@
           this._byCacheKey.delete(victim.cacheKey);
         }
         entries[idx] = entry;
+        bucket.hashes[idx] = hash;
       } else {
+        bucket.hashes[entries.length] = hash;
         entries.push(entry);
       }
       if (typeof cacheKey === 'string' && cacheKey.length > 0) {
@@ -487,6 +493,7 @@
               const last = entries.length - 1;
               if (i !== last) {
                 entries[i] = entries[last];
+                bucket.hashes[i] = bucket.hashes[last];
               }
               entries.length = last;
               break;
