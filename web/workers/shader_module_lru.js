@@ -623,7 +623,9 @@
           if (last !== undefined && this._frame - last < this._protectFrames) {
             this._protectedSkips += 1;
             this._winProtectedSkips += 1;
-            continue;
+            // _entries insertion order is monotonic in _lastUseFrame (touch moves to tail and
+            // setFrame is non-decreasing), so every remaining entry is also within protectFrames.
+            break;
           }
         }
         const byteOnly = this._entries.size <= targetMax && this._residentBytes > targetMaxBytes;
@@ -1231,6 +1233,9 @@
     const lru = processor && processor._shaderModuleLru;
     if (!lru || !isEvictablePackShaderEntry(processor, entry)) {
       return false;
+    }
+    if (lru._protectFrames > 0 && typeof processor.frameCount === 'number') {
+      lru.setFrame(processor.frameCount);
     }
     const wgslBytes = resolveEntryWgslBytes(entry);
     if (entry._evictedByLru === true || lru.wasEvicted(id)) {

@@ -204,3 +204,43 @@ test('worker policy defaults are on and bounded', () => {
   assert.equal(lru.protectFrames, WORKER_LRU_POLICY.protectFrames);
   assert.equal(lru.getTelemetry().protectedSkips, 0);
 });
+
+test('recency pass evicts older unprotected entries and stops early at the first protected entry', () => {
+  const lru = new ShaderModuleLru({ maxLive: 2, maxWgslBytes: Infinity, protectFrames: 10, hardCeilingFactor: 20 });
+  lru.touch(1, 10);
+  lru.touch(2, 10);
+  lru.setFrame(20);
+  for (let id = 3; id <= 22; id++) lru.touch(id, 10);
+  const checked = [];
+  const evicted = [];
+  lru.evictIfNeeded({
+    canEvict: (id) => {
+      checked.push(id);
+      return true;
+    },
+    onEvict: (id) => evicted.push(id),
+  });
+  assert.deepEqual(evicted, [1, 2]);
+  assert.deepEqual(checked, [1, 2]);
+  assert.equal(lru.protectedSkips, 1, 'stops on first protected entry without scanning remaining recent entries');
+  assert.equal(lru.liveCount, 20);
+});
+
+test('noteShaderModuleLiveForProcessor syncs frameCount before touching so recent uses stay protected', () => {
+  const proc = makeProcessor({ protectFrames: 10, hardCeilingFactor: 1.5, windowMs: 0 }, { maxLive: 2, maxWgslBytes: Infinity });
+  proc.frameCount = 0;
+  proc.use(1);
+  // Advance frameCount without calling evictColdShaderModulesForProcessor first.
+  proc.frameCount = 50;
+  proc.use(2);
+  proc.use(3);
+  proc.use(4);
+  evictColdShaderModulesForProcessor(proc);
+  // Old module 1 (frame 0) evicts; modules 2..4 (frame 50) are protected up to hard ceiling 3.
+  assert.equal(proc.shaderModules.get(1).module, null);
+  assert.ok(proc.shaderModules.get(2).module);
+  assert.ok(proc.shaderModules.get(3).module);
+  assert.ok(proc.shaderModules.get(4).module);
+  assert.equal(proc._shaderModuleLru.liveCount, 3);
+  assert.equal(proc._shaderModuleLru.protectedSkips, 1);
+});
