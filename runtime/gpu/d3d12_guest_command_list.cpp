@@ -2054,6 +2054,9 @@ void CommandQueue::ExecuteCommandListsX(com::CallContext& ctx) {
         device_->note_bad_argument("ExecuteCommandLists: unreadable list array " + hex(lists));
         return;
     }
+    if (hold_execute(std::span<const uint64_t>(ptr_buf, count))) {
+        return;  // ordered behind this queue's unmet Wait
+    }
     execute_command_list_span(*device_, std::span<const uint64_t>(ptr_buf, count));
 }
 
@@ -2095,6 +2098,9 @@ Resource* CommandList::resource(const InterfaceArg<IResourceHost>& arg) const {
 }
 
 void CommandList::reset(PipelineState* initial_state) {
+    if (QueueWaitGate* gate = device_->queue_waits(); gate != nullptr && gate->any_held()) {
+        gate->flush_referencing(static_cast<const com::ComObject*>(this));  // a held execute reads this list
+    }
     // A list keeps its encoder and per-recording vectors between recordings; one burst (a load-time
     // upload or spike) would leave them at peak capacity forever (#2419). Trim excess above 4x recent
     // recording size and floor while keeping steady-state recording zero-alloc.

@@ -81,6 +81,7 @@
 
 #include "gpu/cmd_encoder.h"
 #include "gpu/d3d12_guest_structs.h"
+#include "gpu/d3d12_queue_wait.h"
 #include "gpu/d3d12_readback.h"
 #include "gpu/d3d12_xs_dump.h"
 #include "gpu/d3d12_xs_xbox.h"
@@ -927,6 +928,8 @@ public:
     uint64_t present_epoch() const { return present_epoch_.load(std::memory_order_acquire); }
     // GPU -> CPU read-back ordering (d3d12_readback.h).
     ReadbackGate& readbacks() { return *readback_gate_; }
+    // ID3D12CommandQueue::Wait ordering (d3d12_queue_wait.h); null when PG6_QUEUE_WAIT_HOLD=0.
+    QueueWaitGate* queue_waits() { return queue_wait_gate_.get(); }
     void register_lag_fence(Fence* fence);
     void unregister_lag_fence(Fence* fence);
     // Called at every PresentX (after the present): advances the epoch and publishes due values.
@@ -1323,6 +1326,7 @@ private:
     mutable std::mutex submit_mutex_;
     PacketSink sink_;
     std::unique_ptr<ReadbackGate> readback_gate_;
+    std::unique_ptr<QueueWaitGate> queue_wait_gate_;
     // Small stack-backed buffer collecting deferred resource ids materialized during one
     // submit_parts() / present() batch without heap allocations on the common path.
     struct MaterializedIds {
@@ -1938,6 +1942,7 @@ public:
     // CPU-visible memory read) at once, so the value is executed now; it is published now or, with
     // DeviceOptions::fence_publish_lag, at Device::publish_fences (next frame presented / cap).
     void signal_from_queue(uint64_t value, uint64_t present_epoch);
+    void release_queue_waits();  // runs queue work held on a Wait this signal may satisfy
     // The executed value (what has really been handed off), and the published one.
     uint64_t executed_value() const { return value_.load(std::memory_order_acquire); }
     // Publishes the pending queue signals the rule admits: signalled at an epoch at least
@@ -2094,9 +2099,12 @@ public:
     bool suspended() const { return suspended_.load(); }
     // ExecuteCommandLists semantics for host callers and tests: list interface pointers.
     void execute(const std::vector<uint64_t>& lists);
+    // Holds an ExecuteCommandLists behind this queue's unmet Wait (d3d12_queue_wait.h); true when held.
+    bool hold_execute(std::span<const uint64_t> lists);
     const GuestCommandQueueDesc& desc() const { return desc_; }
 
 private:
+    void signal_now(Fence* fence, uint64_t value);  // Signal once this queue's waits are met
     GuestCommandQueueDesc desc_;
     std::atomic<bool> suspended_{false};
 };

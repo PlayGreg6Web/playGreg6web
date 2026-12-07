@@ -2344,6 +2344,9 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
 HResult CommandQueue::PresentX(uint32_t plane_count, uint64_t planes, uint64_t parameters) {
     const os::ThreadSpan frame_span(os::SpanKind::D3dPresent);  // frame_breakdown (the pacer wait is its own span)
     device_->frame_pacer().note_present_thread(std::this_thread::get_id());
+    if (QueueWaitGate* gate = device_->queue_waits(); gate != nullptr && gate->any_held()) {
+        gate->drain();  // never present a frame whose work is still held on a queue Wait
+    }
     if (plane_count == 0) {
         device_->count(xbox::Counter::PresentsWithoutPlanes);
         // A suspend/flush PresentX(0) still completes any in-flight executed frame token so

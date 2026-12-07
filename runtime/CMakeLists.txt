@@ -144,6 +144,7 @@ add_library(playgta6_core STATIC
     gpu/st_spill_bridge.cpp
     gpu/uav_draw_target.cpp
     gpu/gpu_time.cpp
+    gpu/d3d12_queue_wait.cpp
     gpu/d3d12_readback.cpp
     gpu/gfx10_descriptors.cpp
     gpu/gfx10_detile.cpp
@@ -455,6 +456,10 @@ else()
     add_executable(test_wire_nonblocking_compute_readbacks ../tests/test_wire_nonblocking_compute_readbacks.cpp)
     target_link_libraries(test_wire_nonblocking_compute_readbacks PRIVATE playgta6_core)
     add_test(NAME playgta6_wire_nonblocking_compute_readbacks_tests COMMAND test_wire_nonblocking_compute_readbacks)
+
+    add_executable(test_queue_wait_gate ../tests/test_queue_wait_gate.cpp)
+    target_link_libraries(test_queue_wait_gate PRIVATE playgta6_core)
+    add_test(NAME test_queue_wait_gate COMMAND test_queue_wait_gate)
 
     add_executable(test_readback_scratch_guard ../tests/test_readback_scratch_guard.cpp)
     target_link_libraries(test_readback_scratch_guard PRIVATE playgta6_core)

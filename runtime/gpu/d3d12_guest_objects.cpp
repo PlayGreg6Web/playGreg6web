@@ -262,6 +262,12 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     if (readback_release_ms != 0) {
         readback_gate_->set_release_on_timeout(true, std::chrono::milliseconds(readback_release_ms));
     }
+    if (const char* env = std::getenv("PG6_QUEUE_WAIT_HOLD"); env == nullptr || std::strcmp(env, "0") != 0) {
+        const char* ms = std::getenv("PG6_QUEUE_WAIT_TIMEOUT_MS");
+        queue_wait_gate_ = std::make_unique<QueueWaitGate>(
+            std::chrono::milliseconds(ms != nullptr && ms[0] != ' ' ? std::strtoul(ms, nullptr, 10) : 50),
+            [this](const std::string& line) { note_bad_argument(line); });
+    }
     // #2419: guest waits on host GPU work past this freeze the guest clock (0: off).
     if (const char* env = std::getenv("PG6_GPU_WAIT_STALL_MS"); env != nullptr && env[0] != '\0') {
         os::win32::SetHostGpuWaitCompensation(
@@ -482,6 +488,7 @@ void Device::publish_fences() {
 }
 
 Device::~Device() {
+    queue_wait_gate_.reset();  // stops the watchdog; held queue work is dropped
     readback_gate_.reset();  // stops the poller; held signals are dropped
     {
         std::lock_guard<std::mutex> lock(lag_mutex_);
@@ -2917,6 +2924,7 @@ HResult Fence::Signal(uint64_t value) {
     for (uint64_t handle : to_set) {
         pg6_win32_set_event(handle);
     }
+    release_queue_waits();
     return kSOk;
 }
 
@@ -2948,6 +2956,13 @@ void Fence::signal_from_queue(uint64_t value, uint64_t present_epoch) {
     cv_.notify_all();
     for (uint64_t handle : to_set) {
         pg6_win32_set_event(handle);
+    }
+    release_queue_waits();
+}
+
+void Fence::release_queue_waits() {
+    if (QueueWaitGate* gate = device_->queue_waits(); gate != nullptr && gate->any_held()) {
+        gate->wake();
     }
 }
 
@@ -3044,14 +3059,25 @@ HResult CommandQueue::Signal(InterfaceArg<IFenceHost> fence, uint64_t value) {
     // issued (everything submitted before it has been handed off). The exception is read-back
     // (G66): a signal behind an outstanding read-back is held until its bytes are in guest memory.
     auto* f = static_cast<Fence*>(fence.get());
+    if (QueueWaitGate* gate = device_->queue_waits(); gate != nullptr && gate->any_held()) {
+        QueueWaitGate::Op op = [keep_q = com::Ref<CommandQueue>::share(this), keep_f = com::Ref<Fence>::share(f),
+                                value] { keep_q->signal_now(keep_f.get(), value); };
+        if (gate->defer(this, op)) {
+            return kSOk;  // ordered behind this queue's unmet Wait
+        }
+    }
+    signal_now(f, value);
+    return kSOk;
+}
+
+void CommandQueue::signal_now(Fence* f, uint64_t value) {
     Device* device = device_.get();
     if (device->readbacks().park([keep = com::Ref<Fence>::share(f), device, value] {
             keep->signal_from_queue(value, device->present_epoch());
         })) {
-        return kSOk;
+        return;
     }
     f->signal_from_queue(value, device->present_epoch());
-    return kSOk;
 }
 
 HResult CommandQueue::Wait(InterfaceArg<IFenceHost> fence, uint64_t value) {
@@ -3059,17 +3085,42 @@ HResult CommandQueue::Wait(InterfaceArg<IFenceHost> fence, uint64_t value) {
         device_->note_bad_argument("ID3D12CommandQueue::Wait: invalid fence " + hex(fence.va()));
         return kEInvalidArg;
     }
-    // Submissions are executed in order on one GPU timeline; a GPU wait for a value the CPU has not
-    // signalled yet cannot be expressed in the packet stream and is only recorded.
-    // A queue wait for an executed value is satisfied (and publishes it, as a blocking wait).
-    if (auto* f = static_cast<Fence*>(fence.get()); f->executed_value() >= value && f->publish_for_wait(value)) {
+    // Submissions are executed in order on one GPU timeline; a GPU wait for a value not signalled
+    // yet cannot be expressed in the packet stream, so this queue's later work is held until it is
+    // (d3d12_queue_wait.h). A queue wait for an executed value is satisfied (and publishes it, as a
+    // blocking wait).
+    auto* f = static_cast<Fence*>(fence.get());
+    if (f->executed_value() >= value && f->publish_for_wait(value)) {
         device_->count(xbox::Counter::FencePublishesByWait);
     }
-    if (static_cast<Fence*>(fence.get())->executed_value() < value) {
+    if (QueueWaitGate* gate = device_->queue_waits()) {
+        gate->wait(this, [keep = com::Ref<Fence>::share(f), value] { return keep->executed_value() >= value; },
+                   "fence " + hex(fence.va()) + " value " + std::to_string(value));
+    } else if (f->executed_value() < value) {
         device_->note_bad_argument("ID3D12CommandQueue::Wait: fence value " + std::to_string(value) +
                                    " not reached at submission (not enforced)");
     }
     return kSOk;
+}
+
+bool CommandQueue::hold_execute(std::span<const uint64_t> lists) {
+    QueueWaitGate* gate = device_->queue_waits();
+    if (gate == nullptr || !gate->any_held()) {
+        return false;
+    }
+    // The lists stay pinned while held; a list the title resets meanwhile is run first
+    // (CommandList::reset -> flush_referencing), since its packets are about to be re-recorded.
+    std::vector<std::shared_ptr<com::ComObject>> pins;
+    std::vector<const void*> refs;
+    for (uint64_t p : lists) {
+        if (com::detail::Resolved r; com::detail::lookup_interface(p, &r)) {
+            refs.push_back(r.object.get());
+            pins.push_back(std::move(r.object));
+        }
+    }
+    QueueWaitGate::Op op = [keep = com::Ref<CommandQueue>::share(this), held = std::vector<uint64_t>(lists.begin(), lists.end()),
+                            pins = std::move(pins)] { keep->execute(held); };
+    return gate->defer(this, op, std::move(refs));
 }
 
 HResult CommandQueue::GetTimestampFrequency(GuestPtr<uint64_t> frequency) {
