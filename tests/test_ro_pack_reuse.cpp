@@ -1,0 +1,419 @@
+// Reuse of already-built ro_pack sets (#2419, gpu/ro_pack_reuse.h), on synthetic packet streams: the
+// Store hands the same slice to the same plan; the submit side leaves a segment out only while its
+// slice still holds the same build and nothing wrote a source range or the slice since, and any
+// write (WriteBuffer, writable storage binding at a draw / dispatch, buffer re-create / destroy,
+// unknown opcode) to a source range sends it again.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "gpu/cmd_encoder.h"
+#include "gpu/ro_pack_reuse.h"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
+            ++g_failures;                                                          \
+        }                                                                          \
+    } while (0)
+
+using namespace playgta6;
+using namespace playgta6::gpu;
+using ro_pack_reuse::Placement;
+using ro_pack_reuse::Segments;
+using ro_pack_reuse::Store;
+using ro_pack_reuse::SubmitState;
+using ro_pack_reuse::WriteTracker;
+
+constexpr uint32_t kSrc = 10;
+constexpr uint32_t kOther = 11;
+constexpr uint32_t kSlab = 20;
+constexpr uint32_t kRwLayout = 30;
+constexpr uint32_t kRwGroup = 31;
+constexpr uint32_t kCopyLayout = 32;
+constexpr uint32_t kCopyGroup = 33;
+constexpr uint32_t kPipeLayout1 = 34;
+constexpr uint32_t kPipe1 = 35;
+constexpr uint32_t kDynGroup = 36;
+
+void feed(WriteTracker& t, const CommandEncoder& e) { t.note_stream(e.data(), e.size()); }
+
+void write(CommandEncoder& e, uint32_t id, uint32_t offset, uint32_t bytes) {
+    std::vector<uint8_t> data(bytes, 0x5a);
+    e.write_buffer(id, offset, data.data(), bytes);
+}
+
+// Layout: binding 0 storage (read_write), binding 1 uniform, binding 2 storage with dynamic offset.
+void create_rw_layout(CommandEncoder& e, uint32_t id) {
+    GpuBindGroupLayoutEntry entries[3] = {};
+    const uint8_t types[3] = {static_cast<uint8_t>(GpuBufferBindingType::Storage),
+                              static_cast<uint8_t>(GpuBufferBindingType::Uniform),
+                              static_cast<uint8_t>(GpuBufferBindingType::Storage)};
+    for (uint32_t i = 0; i < 3; ++i) {
+        entries[i].binding = i;
+        entries[i].type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        entries[i].binding_type = types[i];
+    }
+    entries[2].flags = GpuBindGroupLayoutEntryFlags::HasDynamicOffset;
+    GpuCreateBindGroupLayoutPayload l{};
+    l.id = id;
+    l.entry_count = 3;
+    e.emit_packet(GpuOpcode::CreateBindGroupLayout, &l, sizeof(l), entries, sizeof(entries));
+}
+
+GpuBindGroupEntry2 buffer_entry(uint32_t binding, uint32_t id, uint64_t offset, uint64_t size) {
+    GpuBindGroupEntry2 e{};
+    e.binding = binding;
+    e.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+    e.resource_id = id;
+    e.offset = offset;
+    e.size = size;
+    return e;
+}
+
+void create_group(CommandEncoder& e, uint32_t id, uint32_t layout, std::vector<GpuBindGroupEntry2> entries) {
+    GpuCreateBindGroup2Payload g{};
+    g.id = id;
+    g.layout_id = layout;
+    g.entry_count = static_cast<uint32_t>(entries.size());
+    e.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), entries.data(),
+                  static_cast<uint32_t>(entries.size() * sizeof(GpuBindGroupEntry2)));
+}
+
+void set_group(CommandEncoder& e, uint32_t index, uint32_t group, std::vector<uint32_t> offsets = {}) {
+    const GpuSetBindGroup2Payload set{index, group, static_cast<uint32_t>(offsets.size()), 0u};
+    e.emit_pod_with_tail(GpuOpcode::SetBindGroup2, set, offsets.data(),
+                         static_cast<uint32_t>(offsets.size() * sizeof(uint32_t)));
+}
+
+// Device objects every stream test starts from: a 1 MiB source, another buffer, the slab, the
+// read_write layout and a group writing kSrc [64 KiB, 68 KiB) through binding 0 (binding 1 reads
+// kOther), and a copy group writing the whole slab.
+CommandEncoder prelude() {
+    CommandEncoder e;
+    e.create_buffer(kSrc, GpuBufferUsage::Storage, 1u << 20);
+    e.create_buffer(kOther, GpuBufferUsage::Uniform, 1u << 16);
+    e.create_buffer(kSlab, GpuBufferUsage::Storage, 1u << 20);
+    create_rw_layout(e, kRwLayout);
+    create_group(e, kRwGroup, kRwLayout, {buffer_entry(0, kSrc, 64u << 10, 4096), buffer_entry(1, kOther, 0, 0)});
+    create_rw_layout(e, kCopyLayout);
+    create_group(e, kCopyGroup, kCopyLayout, {buffer_entry(0, kSlab, 0, 0)});
+    create_group(e, kDynGroup, kRwLayout, {buffer_entry(2, kSrc, 0, 256)});
+    return e;
+}
+
+void test_store() {
+    Store store(64u << 10, 1, 8);  // one 64 KiB slab
+    uint32_t slabs_made = 0;
+    auto new_slab = [&]() { return ++slabs_made == 1 ? kSlab : 0u; };
+    const std::vector<uint32_t> a = {1, 2, 3}, b = {1, 2, 4}, c = {9};
+    Placement pa{}, pb{}, pa2{}, pc{};
+    CHECK(store.place(a, 20000, new_slab, &pa));
+    CHECK(!pa.hit && pa.buffer_id == kSlab && pa.size == 20000 && pa.offset % ro_pack_reuse::kPageBytes == 0);
+    CHECK(store.place(b, 20000, new_slab, &pb));
+    CHECK(!pb.hit && pb.gen != pa.gen);
+    CHECK(pb.offset + 32768 <= pa.offset || pa.offset + 32768 <= pb.offset);  // 32 KiB blocks, disjoint
+    CHECK(store.place(a, 20000, new_slab, &pa2));
+    CHECK(pa2.hit && pa2.gen == pa.gen && pa2.offset == pa.offset);
+    // Full slab: the least recently used entry (b) gives its block to c.
+    CHECK(store.place(c, 30000, new_slab, &pc));
+    CHECK(!pc.hit && pc.offset == pb.offset && store.stats().evictions == 1);
+    Placement again{};
+    CHECK(store.place(a, 20000, new_slab, &again) && again.hit);
+    CHECK(store.place(b, 20000, new_slab, &again) && !again.hit && again.gen != pb.gen);  // evicted: new entry
+    CHECK(!store.place(c, (64u << 10) + 1, new_slab, &again));                           // larger than a slab
+    CHECK(slabs_made == 1);
+    // Buddy blocks merge back: one 64 KiB set fits after evicting the smaller ones.
+    Placement big{};
+    CHECK(store.place(std::vector<uint32_t>{7}, 64u << 10, new_slab, &big) && big.offset == 0);
+}
+
+void test_tracker_ranges() {
+    WriteTracker t;
+    CommandEncoder e = prelude();
+    feed(t, e);
+    const uint64_t s0 = t.seq();
+    CommandEncoder w;
+    write(w, kSrc, 8192, 16);  // page 2
+    feed(t, w);
+    CHECK(t.unchanged_since(kSrc, 0, 8192, s0));
+    CHECK(!t.unchanged_since(kSrc, 8000, 400, s0));
+    CHECK(t.unchanged_since(kSrc, 12288, 1u << 16, s0));
+    CHECK(t.unchanged_since(kOther, 0, 4096, s0));
+    // A write covering whole 1 MiB chunks.
+    const uint64_t s1 = t.seq();
+    CommandEncoder big;
+    write(big, kSrc, 0, 1u << 20);
+    feed(t, big);
+    CHECK(!t.unchanged_since(kSrc, 900000, 4, s1));
+    // Destroy and re-create change the contents.
+    const uint64_t s2 = t.seq();
+    CommandEncoder d;
+    d.destroy_resource(kOther);
+    feed(t, d);
+    CHECK(!t.unchanged_since(kOther, 0, 4, s2));
+    const uint64_t s3 = t.seq();
+    CommandEncoder c;
+    c.create_buffer(kOther, GpuBufferUsage::Uniform, 4096);
+    feed(t, c);
+    CHECK(!t.unchanged_since(kOther, 0, 4, s3));
+    // An opcode the tracker does not know invalidates everything.
+    const uint64_t s4 = t.seq();
+    CHECK(t.unchanged_since(kSrc, 0, 4, s4));
+    CommandEncoder u;
+    u.emit_empty(static_cast<GpuOpcode>(50));
+    feed(t, u);
+    CHECK(!t.unchanged_since(kSrc, 0, 4, s4));
+}
+
+void test_tracker_bindings() {
+    WriteTracker t;
+    CommandEncoder e = prelude();
+    // Pipeline layout with one group: a pipeline using it writes only through group 0.
+    GpuCreatePipelineLayoutPayload pl{};
+    pl.id = kPipeLayout1;
+    pl.bind_group_layout_count = 1;
+    e.emit_packet(GpuOpcode::CreatePipelineLayout, &pl, sizeof(pl), &kRwLayout, sizeof(uint32_t));
+    GpuCreateComputePipeline2Payload cp{};
+    cp.id = kPipe1;
+    cp.pipeline_layout_id = kPipeLayout1;
+    e.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+    feed(t, e);
+
+    // Binding a writable group is not a write; the dispatch is.
+    const uint64_t s0 = t.seq();
+    CommandEncoder b;
+    set_group(b, 1, kRwGroup);
+    feed(t, b);
+    CHECK(t.unchanged_since(kSrc, 64u << 10, 4096, s0));
+    CommandEncoder d;
+    d.dispatch_compute(1);  // no pipeline set yet: every bound group counts
+    feed(t, d);
+    CHECK(!t.unchanged_since(kSrc, 64u << 10, 16, s0));
+    CHECK(t.unchanged_since(kSrc, 0, 64u << 10, s0));  // outside the bound range
+    CHECK(t.unchanged_since(kOther, 0, 4096, s0));     // uniform binding: read only
+
+    // A pipeline with one group does not write through group 1.
+    const uint64_t s1 = t.seq();
+    CommandEncoder p;
+    p.set_compute_pipeline(kPipe1);
+    p.dispatch_compute(1);
+    feed(t, p);
+    CHECK(t.unchanged_since(kSrc, 64u << 10, 4096, s1));
+    // Each later dispatch writes again while the group stays bound.
+    CommandEncoder p8;
+    p8.set_compute_pipeline(999);  // unknown pipeline: all groups
+    p8.dispatch_compute(1);
+    feed(t, p8);
+    CHECK(!t.unchanged_since(kSrc, 64u << 10, 4096, s1));
+
+    // Dynamic offset: the write lands at entry offset + dynamic offset.
+    const uint64_t s2 = t.seq();
+    CommandEncoder dy;
+    set_group(dy, 1, 0);
+    set_group(dy, 0, kDynGroup, {512u << 10});
+    dy.dispatch_compute(1);
+    feed(t, dy);
+    CHECK(!t.unchanged_since(kSrc, 512u << 10, 256, s2));
+    CHECK(t.unchanged_since(kSrc, 0, 256, s2));
+
+    // A group whose layout the tracker cannot read (no entries): a dynamic offset may move its
+    // bindings anywhere, so a dispatch with offsets writes all of each buffer.
+    const uint64_t s4 = t.seq();
+    CommandEncoder ul;
+    GpuCreateBindGroupLayoutPayload ref{};
+    ref.id = 40;
+    ul.emit_packet(GpuOpcode::CreateBindGroupLayout, &ref, sizeof(ref));
+    create_group(ul, 41, 40, {buffer_entry(0, kSrc, 0, 256)});
+    set_group(ul, 0, 41, {768u << 10});
+    ul.dispatch_compute(1);
+    feed(t, ul);
+    CHECK(!t.unchanged_since(kSrc, 768u << 10, 256, s4));
+    // Without dynamic offsets the entry's own range is the write.
+    const uint64_t s5 = t.seq();
+    CommandEncoder un0;
+    set_group(un0, 0, 41);
+    un0.dispatch_compute(1);
+    feed(t, un0);
+    CHECK(!t.unchanged_since(kSrc, 0, 256, s5));
+    CHECK(t.unchanged_since(kSrc, 768u << 10, 256, s5));
+
+    // A bind group the tracker never saw created: a draw with it invalidates everything.
+    const uint64_t s3 = t.seq();
+    CommandEncoder un;
+    un.emit_pod(GpuOpcode::BeginRenderPass, GpuBeginRenderPassPayload{});
+    set_group(un, 0, 777);
+    un.emit_pod(GpuOpcode::Draw, GpuDrawPayload{});
+    feed(t, un);
+    CHECK(!t.unchanged_since(kOther, 0, 4, s3));
+}
+
+// A list stream: [prefix packets][segment: copies into the slab][a draw]. Returns the segments.
+struct ListStream {
+    CommandEncoder enc;
+    Segments segs;
+};
+
+ListStream list_stream(const Placement& place, uint64_t src_offset) {
+    ListStream l;
+    l.enc.emit_pod(GpuOpcode::SetViewport, GpuSetViewportPayload{});
+    const size_t begin = l.enc.size();
+    l.enc.set_compute_pipeline(kPipe1);
+    set_group(l.enc, 0, kCopyGroup);
+    l.enc.dispatch_compute(4);
+    ro_pack::PackPlan plan;
+    plan.total_bytes = place.size;
+    ro_pack::CopyOp op{};
+    op.src_buffer_id = kSrc;
+    op.src_byte_offset = src_offset;
+    op.word_len = 64;
+    plan.copies.push_back(op);
+    l.segs.add(begin, l.enc.size(), place, plan);
+    l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{});
+    return l;
+}
+
+std::vector<uint8_t> submit(SubmitState& st, const ListStream& l) {
+    std::vector<uint8_t> out;
+    ro_pack_reuse::emit_with_segments(st, l.enc.data(), l.enc.size(), l.segs, [&](const uint8_t* p, size_t n) {
+        st.note_stream(p, n);
+        out.insert(out.end(), p, p + n);
+    });
+    return out;
+}
+
+void test_segments() {
+    SubmitState st;
+    CommandEncoder e = prelude();
+    GpuCreatePipelineLayoutPayload pl{};
+    pl.id = kPipeLayout1;
+    pl.bind_group_layout_count = 1;
+    e.emit_packet(GpuOpcode::CreatePipelineLayout, &pl, sizeof(pl), &kCopyLayout, sizeof(uint32_t));
+    GpuCreateComputePipeline2Payload cp{};
+    cp.id = kPipe1;
+    cp.pipeline_layout_id = kPipeLayout1;
+    e.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+    st.note_stream(e.data(), e.size());
+
+    const Placement a{kSlab, 0, 4096, 1, false};
+    const ListStream l = list_stream(a, 128u << 10);
+    const size_t full = l.enc.size();
+    const size_t seg_bytes = l.segs.segs[0].end - l.segs.segs[0].begin;
+
+    CHECK(submit(st, l).size() == full);  // first build
+    CHECK(st.stats().miss_unbuilt == 1);
+    CHECK(submit(st, l).size() == full - seg_bytes);  // unchanged: left out
+    CHECK(st.stats().skipped == 1 && st.stats().skipped_copies == 1 && st.stats().skipped_copy_bytes == 256);
+
+    // The segment's own copy dispatch (managed slab, inside the segment) did not invalidate the slice,
+    // and the bytes kept around the segment still go out in order.
+    const std::vector<uint8_t> out = submit(st, l);
+    CHECK(out.size() == full - seg_bytes);
+    CHECK(std::memcmp(out.data(), l.enc.data(), l.segs.segs[0].begin) == 0);
+
+    // A write to another page of the source: still left out.
+    CommandEncoder w1;
+    write(w1, kSrc, 0, 64);
+    st.note_stream(w1.data(), w1.size());
+    CHECK(submit(st, l).size() == full - seg_bytes);
+    // A write into the source range: sent, then left out again.
+    CommandEncoder w2;
+    write(w2, kSrc, (128u << 10) + 100, 4);
+    st.note_stream(w2.data(), w2.size());
+    CHECK(submit(st, l).size() == full);
+    CHECK(st.stats().miss_source == 1);
+    CHECK(submit(st, l).size() == full - seg_bytes);
+
+    // A GPU write through a writable storage binding of the source range at a dispatch: sent.
+    CommandEncoder g;
+    create_group(g, 40, kRwLayout, {buffer_entry(0, kSrc, 128u << 10, 256)});
+    g.set_compute_pipeline(999);
+    set_group(g, 2, 40);
+    g.dispatch_compute(1);
+    set_group(g, 2, 0);
+    st.note_stream(g.data(), g.size());
+    CHECK(submit(st, l).size() == full);
+
+    // A dispatch writing the slab outside a segment invalidates the slice.
+    CHECK(submit(st, l).size() == full - seg_bytes);
+    CommandEncoder s;
+    s.set_compute_pipeline(kPipe1);
+    set_group(s, 0, kCopyGroup);
+    s.dispatch_compute(1);
+    set_group(s, 0, 0);
+    st.note_stream(s.data(), s.size());
+    CHECK(submit(st, l).size() == full);
+    CHECK(st.stats().miss_slice == 1);
+
+    // Another entry built over an overlapping range replaces the build: the first is sent again.
+    const Placement b{kSlab, 0, 8192, 2, false};
+    const ListStream lb = list_stream(b, 0);
+    CHECK(submit(st, lb).size() == lb.enc.size());
+    CHECK(submit(st, l).size() == full);
+    // A disjoint range does not disturb it.
+    const Placement c{kSlab, 65536, 4096, 3, false};
+    const ListStream lc = list_stream(c, 4096);
+    CHECK(submit(st, lc).size() == lc.enc.size());
+    CHECK(submit(st, l).size() == full - seg_bytes);
+
+    // Re-creating the source buffer (same id) sends it.
+    CommandEncoder rc;
+    rc.destroy_resource(kSrc);
+    rc.create_buffer(kSrc, GpuBufferUsage::Storage, 1u << 20);
+    st.note_stream(rc.data(), rc.size());
+    CHECK(submit(st, l).size() == full);
+
+    // Same-present attribution and the report line.
+    CHECK(st.stats().skipped_same_present == st.stats().skipped);
+    CommandEncoder pr;
+    pr.present();
+    st.note_stream(pr.data(), pr.size());
+    CHECK(submit(st, l).size() == full - seg_bytes);
+    CHECK(st.stats().skipped_prev_present == 1);
+    CHECK(st.report_window(1, {}).empty());
+    CHECK(st.report_window(2, {}).find("[ro_pack_reuse] presents=1") == 0);
+}
+
+void test_key() {
+    ro_pack::PackPlan p;
+    p.total_bytes = 64;
+    p.header_words = {8, 4, 0, 0};
+    ro_pack::CopyOp op{};
+    op.src_buffer_id = 5;
+    op.src_byte_offset = 256;
+    op.word_len = 4;
+    op.word_offset = 8;
+    p.copies.push_back(op);
+    std::vector<uint32_t> k1, k2;
+    ro_pack_reuse::build_key(p, &k1);
+    p.copies[0].src_byte_offset = 512;
+    ro_pack_reuse::build_key(p, &k2);
+    CHECK(k1 != k2);
+    p.copies[0].src_byte_offset = 256;
+    p.copies[0].dst_buffer_id = 99;  // the slice is not part of the identity
+    p.copies[0].dst_byte_offset = 4096;
+    ro_pack_reuse::build_key(p, &k2);
+    CHECK(k1 == k2);
+}
+
+}  // namespace
+
+int main() {
+    test_store();
+    test_tracker_ranges();
+    test_tracker_bindings();
+    test_segments();
+    test_key();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("ro_pack_reuse tests passed\n");
+    return 0;
+}
