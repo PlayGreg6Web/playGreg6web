@@ -374,14 +374,14 @@ entry:
   store i64 %target, ptr %rip, align 8
   %table = load atomic ptr, ptr @__playgta6_ic_table acquire, align 8
   %active = icmp ne ptr %table, null
-  br i1 %active, label %ic_probe, label %ic_miss
+  br i1 %active, label %ic_probe, label %ic_miss, !prof !{!\"branch_weights\", i32 2000, i32 1}
 ic_probe:
   %word = load atomic i64, ptr %site acquire, align 8
-  %epoch = load atomic i32, ptr %table monotonic, align 8
+  %header = load atomic i64, ptr %table monotonic, align 8
   %word_epoch = lshr i64 %word, 32
-  %epoch64 = zext i32 %epoch to i64
+  %epoch64 = and i64 %header, 4294967295
   %same = icmp eq i64 %word_epoch, %epoch64
-  br i1 %same, label %ic_check, label %ic_miss
+  br i1 %same, label %ic_check, label %ic_miss, !prof !{!\"branch_weights\", i32 2000, i32 1}
 ic_check:
   %id = and i64 %word, 4294967295
   %id_offset = mul i64 %id, 24
@@ -389,17 +389,16 @@ ic_check:
   %ic_entry = getelementptr inbounds i8, ptr %table, i64 %entry_offset
   %va = load i64, ptr %ic_entry, align 8
   %match = icmp eq i64 %va, %target
-  br i1 %match, label %ic_hit, label %ic_miss
+  br i1 %match, label %ic_hit, label %ic_miss, !prof !{!\"branch_weights\", i32 2000, i32 1}
 ic_hit:
-  %record_ptr = getelementptr inbounds i8, ptr %table, i64 4
-  %record = load atomic i32, ptr %record_ptr monotonic, align 4
-  %recording = icmp ne i32 %record, 0
-  br i1 %recording, label %ic_ring, label %ic_call
+  %record64 = lshr i64 %header, 32
+  %recording = icmp ne i64 %record64, 0
+  br i1 %recording, label %ic_ring, label %ic_call, !prof !{!\"branch_weights\", i32 1, i32 2000}
 ic_ring:
   %ring_slot = getelementptr inbounds i8, ptr %state, i64 680
   %ring = load ptr, ptr %ring_slot, align 8
   %no_ring = icmp eq ptr %ring, null
-  br i1 %no_ring, label %ic_miss, label %ic_record
+  br i1 %no_ring, label %ic_miss, label %ic_record, !prof !{!\"branch_weights\", i32 1, i32 2000}
 ic_record:
   %count = load i64, ptr %ring, align 8
   %count1 = add i64 %count, 1
@@ -424,7 +423,7 @@ ic_record:
   %untold1 = add i32 %untold, 1
   store i32 %untold1, ptr %untold_ptr, align 8
   %tick = icmp uge i32 %untold1, 256
-  br i1 %tick, label %ic_tick_batch, label %ic_call
+  br i1 %tick, label %ic_tick_batch, label %ic_call, !prof !{!\"branch_weights\", i32 1, i32 255}
 ic_tick_batch:
   call void @__playgta6_ic_tick(ptr %state, i64 %target)
   br label %ic_call
@@ -434,7 +433,7 @@ ic_call:
   %kind_ptr = getelementptr inbounds i8, ptr %ic_entry, i64 20
   %kind = load i32, ptr %kind_ptr, align 4
   %is_shard = icmp eq i32 %kind, 2
-  br i1 %is_shard, label %ic_call_shard, label %ic_call_lifted
+  br i1 %is_shard, label %ic_call_shard, label %ic_call_lifted, !prof !{!\"branch_weights\", i32 2000, i32 1}
 ic_call_shard:
   %local_ptr = getelementptr inbounds i8, ptr %ic_entry, i64 16
   %local = load i32, ptr %local_ptr, align 8
@@ -839,6 +838,10 @@ pub fn emit_module_with_dispatch(
     if support.contains(&Support::Sdiv128) {
         support.insert(Support::Udiv128);
     }
+    if support.contains(&Support::Udiv128) {
+        support.insert(Support::BitIntrinsic(BitIntrinsic::Ctlz, 64));
+        support.insert(Support::Fshl(64));
+    }
     if support.contains(&Support::Crc32cWide) {
         support.insert(Support::Crc32c);
     }
@@ -1034,31 +1037,61 @@ pub fn emit_module_with_dispatch(
         }
     }
     if let Some(d) = dispatch {
-        out.push('\n');
-        let _ = writeln!(
-            out,
-            "define void @{}(i32 noundef %local_idx, ptr noundef %state) #0 {{",
-            d.dispatcher_symbol
-        );
-        out.push_str("entry:\n");
-        if sorted.is_empty() {
-            let _ = writeln!(
-                out,
-                "  tail call void @{HELPER_TRAP}(ptr noundef %state, i64 noundef 0)"
-            );
-            out.push_str("  unreachable\n");
-        } else {
-            out.push_str("  switch i32 %local_idx, label %invalid [\n");
-            for i in 0..sorted.len() {
-                let _ = writeln!(out, "    i32 {i}, label %f{i}");
-            }
-            out.push_str("  ]\n");
-            for (i, func) in sorted.iter().enumerate() {
-                let _ = writeln!(out, "f{i}:");
+        const SHARD_DISPATCH_RADIX: usize = 64;
+        if sorted.len() > SHARD_DISPATCH_RADIX {
+            // Two-level radix-64 dispatcher: cuts max Wasm `br_table` block nesting ~32x
+            // (2,048 -> 64) with zero ABI change to `Pg6ShardDispatchTable`.
+            let num_buckets = sorted.len().div_ceil(SHARD_DISPATCH_RADIX);
+            for (g, chunk) in sorted.chunks(SHARD_DISPATCH_RADIX).enumerate() {
+                out.push('\n');
                 let _ = writeln!(
                     out,
-                    "  tail call void @{}(ptr noundef %state)",
-                    func.symbol
+                    "define internal void @{}_b{g}(i32 noundef %slot, ptr noundef %state) unnamed_addr noinline #0 {{",
+                    d.dispatcher_symbol
+                );
+                out.push_str("entry:\n");
+                out.push_str("  switch i32 %slot, label %invalid [\n");
+                for i in 0..chunk.len() {
+                    let _ = writeln!(out, "    i32 {i}, label %f{i}");
+                }
+                out.push_str("  ]\n");
+                for (i, func) in chunk.iter().enumerate() {
+                    let _ = writeln!(out, "f{i}:");
+                    let _ = writeln!(
+                        out,
+                        "  tail call void @{}(ptr noundef %state)",
+                        func.symbol
+                    );
+                    out.push_str("  ret void\n");
+                }
+                out.push_str("invalid:\n");
+                let _ = writeln!(
+                    out,
+                    "  tail call void @{HELPER_TRAP}(ptr noundef %state, i64 noundef 0)"
+                );
+                out.push_str("  unreachable\n");
+                out.push_str("}\n");
+            }
+            out.push('\n');
+            let _ = writeln!(
+                out,
+                "define void @{}(i32 noundef %local_idx, ptr noundef %state) #0 {{",
+                d.dispatcher_symbol
+            );
+            out.push_str("entry:\n");
+            out.push_str("  %group = lshr i32 %local_idx, 6\n");
+            out.push_str("  %slot = and i32 %local_idx, 63\n");
+            out.push_str("  switch i32 %group, label %invalid [\n");
+            for g in 0..num_buckets {
+                let _ = writeln!(out, "    i32 {g}, label %b{g}");
+            }
+            out.push_str("  ]\n");
+            for g in 0..num_buckets {
+                let _ = writeln!(out, "b{g}:");
+                let _ = writeln!(
+                    out,
+                    "  tail call void @{}_b{g}(i32 noundef %slot, ptr noundef %state)",
+                    d.dispatcher_symbol
                 );
                 out.push_str("  ret void\n");
             }
@@ -1068,8 +1101,45 @@ pub fn emit_module_with_dispatch(
                 "  tail call void @{HELPER_TRAP}(ptr noundef %state, i64 noundef 0)"
             );
             out.push_str("  unreachable\n");
+            out.push_str("}\n");
+        } else {
+            out.push('\n');
+            let _ = writeln!(
+                out,
+                "define void @{}(i32 noundef %local_idx, ptr noundef %state) #0 {{",
+                d.dispatcher_symbol
+            );
+            out.push_str("entry:\n");
+            if sorted.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  tail call void @{HELPER_TRAP}(ptr noundef %state, i64 noundef 0)"
+                );
+                out.push_str("  unreachable\n");
+            } else {
+                out.push_str("  switch i32 %local_idx, label %invalid [\n");
+                for i in 0..sorted.len() {
+                    let _ = writeln!(out, "    i32 {i}, label %f{i}");
+                }
+                out.push_str("  ]\n");
+                for (i, func) in sorted.iter().enumerate() {
+                    let _ = writeln!(out, "f{i}:");
+                    let _ = writeln!(
+                        out,
+                        "  tail call void @{}(ptr noundef %state)",
+                        func.symbol
+                    );
+                    out.push_str("  ret void\n");
+                }
+                out.push_str("invalid:\n");
+                let _ = writeln!(
+                    out,
+                    "  tail call void @{HELPER_TRAP}(ptr noundef %state, i64 noundef 0)"
+                );
+                out.push_str("  unreachable\n");
+            }
+            out.push_str("}\n");
         }
-        out.push_str("}\n");
     }
     // Target features are a function attribute in LLVM IR. Every definition gets `#0`: the
     // lifted functions already name it, internal helpers are tagged here (the wasm backend unifies

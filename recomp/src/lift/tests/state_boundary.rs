@@ -183,6 +183,7 @@ fn only_functions_summarised_as_writing_everything_let_the_runtime_write_state()
     let mut seen = Vec::new();
     for &va in functions.keys() {
         let written = summaries.written(va).expect("analysed");
+        let can_unwind = summaries.can_unwind(va).expect("analysed");
         let lines: Vec<&str> = function_ir(&ir, va).lines().collect();
         for (callee, at) in state_calls(&lines) {
             if let Some(target) = sub_va(&callee) {
@@ -191,6 +192,11 @@ fn only_functions_summarised_as_writing_everything_let_the_runtime_write_state()
                     callee_written & !written,
                     0,
                     "{va:#x}: the summary must cover what its callee {target:#x} writes"
+                );
+                let callee_can_unwind = summaries.can_unwind(target).expect("analysed");
+                assert!(
+                    can_unwind || !callee_can_unwind,
+                    "{va:#x}: can_unwind=false cannot call/tail-call {target:#x} with can_unwind=true"
                 );
                 continue;
             }
@@ -206,11 +212,17 @@ fn only_functions_summarised_as_writing_everything_let_the_runtime_write_state()
                 .1;
             seen.push(callee.clone());
             match effect {
-                Effect::WritesAny => assert_eq!(
-                    written, ALL,
-                    "{va:#x} calls @{callee}, which may write any state field, but its summary \
-                     claims it writes only {written:#x}: callers would keep stale registers"
-                ),
+                Effect::WritesAny => {
+                    assert_eq!(
+                        written, ALL,
+                        "{va:#x} calls @{callee}, which may write any state field, but its summary \
+                         claims it writes only {written:#x}: callers would keep stale registers"
+                    );
+                    assert!(
+                        can_unwind,
+                        "{va:#x} calls @{callee} (WritesAny), so can_unwind must be true"
+                    );
+                }
                 Effect::NoReturn => assert_eq!(
                     lines.get(at + 1).map(|l| l.trim()),
                     Some("unreachable"),
@@ -259,6 +271,31 @@ fn precise_summaries_exist_only_for_code_the_runtime_never_enters() {
         BREAKPOINT,
     ] {
         assert_eq!(written(va), ALL, "{va:#x} must count as writing everything");
+    }
+    // `can_unwind == false` holds for pure guest subtrees and noreturn-only traps, and NEVER for
+    // any function that transitively calls a `WritesAny` helper.
+    for va in [
+        PURE,
+        PURE_CALLER,
+        PURE_TAIL,
+        VECTOR,
+        NESTED,
+        LDMXCSR,
+        DIVIDE,
+        BREAKPOINT,
+    ] {
+        assert_eq!(
+            summaries.can_unwind(va),
+            Some(false),
+            "{va:#x} cannot set unwind_pending and return"
+        );
+    }
+    for va in [IMPORT_CALL, IAT_CALL, CALLS_IMPORT, DISPATCH, CPUID, RDTSC] {
+        assert_eq!(
+            summaries.can_unwind(va),
+            Some(true),
+            "{va:#x} reaches a WritesAny runtime helper so can_unwind must be true"
+        );
     }
 }
 

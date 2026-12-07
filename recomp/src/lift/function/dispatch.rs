@@ -5,8 +5,8 @@
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 
 use super::{
-    Alu, FunctionLifter, R, RBP, RSP, RegRef, Shift, imm, integer, mask, memory_access, reg_ref,
-    simd, unsupported,
+    Alu, FunctionLifter, R, RBP, RSP, RegRef, Shift, imm, mask, memory_access, reg_ref, simd,
+    unsupported,
 };
 
 impl FunctionLifter<'_> {
@@ -83,48 +83,6 @@ impl FunctionLifter<'_> {
                 let v = self.read_op(ins, 1, bits)?;
                 self.write_op(ins, 0, &v, bits)?;
             }
-            M::Movzx | M::Movsx | M::Movsxd => {
-                let dst_bits = self.op_bits(ins, 0)?;
-                let src_bits = self.op_bits(ins, 1)?;
-                if src_bits > dst_bits {
-                    return unsupported("narrowing extension");
-                }
-                if ins.mnemonic() == M::Movzx
-                    && ins.op_kind(0) == OpKind::Register
-                    && matches!(dst_bits, 32 | 64)
-                    && src_bits < 32
-                {
-                    let RegRef::Low(dst_idx, _) = reg_ref(ins.op_register(0))? else {
-                        return unsupported("movzx destination");
-                    };
-                    // `movzx r32/r64, r8_low/r16`: mask the 64-bit source directly instead of
-                    // `trunc -> zext -> zext`. Memory / high-byte sources extend straight to i64.
-                    let wide = if ins.op_kind(1) == OpKind::Register
-                        && let Ok(RegRef::Low(src_idx, sb)) = reg_ref(ins.op_register(1))
-                        && sb == src_bits
-                    {
-                        let full = self.load_gpr(src_idx)?;
-                        self.val(&format!("and i64 {full}, {}", mask(src_bits)))
-                    } else {
-                        let v = self.read_op(ins, 1, src_bits)?;
-                        self.val(&format!("zext i{src_bits} {v} to i64"))
-                    };
-                    self.store_gpr(dst_idx, &wide)?;
-                    return Ok(());
-                }
-                let v = self.read_op(ins, 1, src_bits)?;
-                let v = if src_bits == dst_bits {
-                    v
-                } else {
-                    let ext = if ins.mnemonic() == M::Movzx {
-                        "zext"
-                    } else {
-                        "sext"
-                    };
-                    self.val(&format!("{ext} i{src_bits} {v} to i{dst_bits}"))
-                };
-                self.write_op(ins, 0, &v, dst_bits)?;
-            }
             M::Lea => {
                 let bits = self.op_bits(ins, 0)?;
                 if ins.op_kind(1) != OpKind::Memory {
@@ -192,43 +150,12 @@ impl FunctionLifter<'_> {
             M::Or => self.alu(ins, Alu::Or)?,
             M::Xor => self.alu(ins, Alu::Xor)?,
             M::Test => self.alu(ins, Alu::Test)?,
-            M::Inc | M::Dec | M::Neg | M::Not => self.unary(ins)?,
+            M::Inc | M::Dec | M::Not => self.unary(ins)?,
             M::Shl | M::Sal => self.shift(ins, Shift::Shl)?,
             M::Shr => self.shift(ins, Shift::Shr)?,
             M::Sar => self.shift(ins, Shift::Sar)?,
             M::Rol => self.shift(ins, Shift::Rol)?,
             M::Ror => self.shift(ins, Shift::Ror)?,
-            M::Imul if ins.op_count() >= 2 => self.imul_truncating(ins)?,
-            M::Imul | M::Mul => self.mul_widening(ins, ins.mnemonic() == M::Imul)?,
-            M::Div | M::Idiv => self.divide(ins, ins.mnemonic() == M::Idiv)?,
-            M::Cbw | M::Cwde | M::Cdqe => {
-                let (src, dst, bits) = match ins.mnemonic() {
-                    M::Cbw => (Register::AL, Register::AX, 16),
-                    M::Cwde => (Register::AX, Register::EAX, 32),
-                    _ => (Register::EAX, Register::RAX, 64),
-                };
-                let (v, src_bits) = self.read_reg(src)?;
-                let ext = self.val(&format!("sext i{src_bits} {v} to i{bits}"));
-                self.write_reg(dst, &ext, bits)?;
-            }
-            M::Cwd | M::Cdq | M::Cqo => {
-                let (src, dst) = match ins.mnemonic() {
-                    M::Cwd => (Register::AX, Register::DX),
-                    M::Cdq => (Register::EAX, Register::EDX),
-                    _ => (Register::RAX, Register::RDX),
-                };
-                let (v, bits) = self.read_reg(src)?;
-                let sign = self.val(&format!("ashr i{bits} {v}, {}", bits - 1));
-                self.write_reg(dst, &sign, bits)?;
-                if matches!(bits, 32 | 64)
-                    && let (Some(rdx64), Some(rax64)) = (
-                        self.known.gprs[integer::RDX].clone(),
-                        self.known.gprs[integer::RAX].clone(),
-                    )
-                {
-                    self.known.sign_ext_rdx = Some((rdx64, rax64, bits));
-                }
-            }
             M::Seto
             | M::Setno
             | M::Setb

@@ -1061,12 +1061,14 @@ fn resolved_jump_tables_become_switches() {
     let switch_line = lifted
         .ir
         .lines()
-        .find(|l| l.trim_start().starts_with("switch i64 "))
+        .find(|l| l.trim_start().starts_with("switch i32 "))
         .unwrap_or_else(|| panic!("no switch:\n{}", lifted.ir));
+    let min_case = text + u64::from(SWITCH_CASES[0]);
     for case in SWITCH_CASES {
         let va = text + u64::from(case);
+        let delta = va - min_case;
         assert!(
-            switch_line.contains(&format!("i64 {va}, label %bb_{va:X}")),
+            switch_line.contains(&format!("i32 {delta}, label %bb_{va:X}")),
             "{switch_line}"
         );
     }
@@ -1088,7 +1090,7 @@ fn resolved_jump_tables_become_switches() {
         .bytes(text, &super::switch_code())
         .function(text);
     let lifted = lift_function(&unresolved).expect("lifts");
-    assert!(!lifted.ir.contains("switch i64"));
+    assert!(!lifted.ir.contains("switch i32") && !lifted.ir.contains("switch i64"));
     assert!(
         lifted
             .ir
@@ -1113,7 +1115,7 @@ fn function_pointer_table_cases_become_tail_call_arms() {
     let switch_line = lifted
         .ir
         .lines()
-        .find(|l| l.trim_start().starts_with("switch i64 "))
+        .find(|l| l.trim_start().starts_with("switch i32 "))
         .unwrap_or_else(|| {
             panic!(
                 "no switch:
@@ -1122,8 +1124,9 @@ fn function_pointer_table_cases_become_tail_call_arms() {
             )
         });
     for callee in [callee_a, callee_b] {
+        let delta = callee - callee_a;
         assert!(
-            switch_line.contains(&format!("i64 {callee}, label %")),
+            switch_line.contains(&format!("i32 {delta}, label %")),
             "{switch_line}"
         );
     }

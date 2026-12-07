@@ -257,9 +257,7 @@ impl FunctionLifter<'_> {
                         self.val(&format!("icmp ne i8 {hit}, 0"))
                     }
                 });
-                let lazy = if locked {
-                    None
-                } else if let Some(bit) = bit_imm_byte {
+                let lazy = if let Some(bit) = bit_imm_byte {
                     Some(FlagSource::BitTestBit {
                         val: old,
                         bit,
@@ -278,9 +276,7 @@ impl FunctionLifter<'_> {
         };
         if let Some(cf) = cf {
             self.set_flag(Flag::Cf, &cf);
-            if !locked {
-                self.known.flag_source = Some(FlagSource::CarryBit { cf });
-            }
+            self.known.flag_source = Some(FlagSource::CarryBit { cf });
         } else if let Some(lazy) = lazy_source {
             self.known.flag_source = Some(lazy);
         }

@@ -2,11 +2,14 @@
 //! `lift/memory.rs`). With [`MemoryModel::Base`] every function here emits exactly the IR the
 //! lifter emitted before the table models existed.
 
-use std::collections::BTreeMap;
+#[path = "memory_burst.rs"]
+mod memory_burst;
 
-use iced_x86::Instruction;
+pub(super) use memory_burst::{
+    BURST_MAX_SPAN, BurstBase, BurstKey, BurstOverride, MAX_BURST_BASES, WindowBurst,
+};
 
-use super::{FunctionLifter, R, imm};
+use super::{FunctionLifter, R, imm, parse_const};
 use crate::lift::memory::{
     Decl, HELPER_GUEST_MEMMOVE, HELPER_GUEST_MEMSET, HELPER_GUEST_READ, MemoryModel,
     PAGE_TABLE_SYMBOL, SLOT_BYTES, SLOT_SHIFT, WINDOW_DIRTY_SYMBOL, WINDOW_TABLE_SYMBOL, Window,
@@ -37,9 +40,6 @@ const MAX_WINDOW_LOAD_CACHE: usize = 4;
 
 /// Maximum number of dominating table slot-delta loads cached within one basic block.
 const MAX_SLOT_DELTA_CACHE: usize = 8;
-
-/// Maximum span (in bytes) of a coalesced same-base window burst.
-pub(super) const BURST_MAX_SPAN: u64 = 4096;
 
 /// If `addr` is a lift-time constant integer literal (e.g. a RIP-relative global address from
 /// `FunctionLifter::address`), returns its 64-bit guest VA.
@@ -79,12 +79,15 @@ pub(super) struct CachedPageAddr {
     pub(super) delta: String,
     pub(super) ptr: String,
     pub(super) verified_bytes: u64,
+    /// Exact span (`<= SLOT_BYTES`, never `u64::MAX`) verified to stay within one contiguous slot
+    /// translation when `fast_cond` holds (or unconditionally when `fast_cond` is `None`).
+    pub(super) single_slot_bytes: u64,
     pub(super) fast_cond: Option<String>,
 }
 
 /// Cached translation of a dynamic address from a prior `guest_load`/`guest_store` in the same
 /// basic block (`WindowCheck::Branch`): lets an immediate read-modify-write store
-/// (e.g. `add [rcx], rax`), repeated access, or provably same-slot aligned access reuse `delta`,
+/// (e.g. `add [rcx], rax`), repeated access, or provably same-slot sub-range access reuse `delta`,
 /// `inside`, `rel`, `ptr`, and prior dirty marks without a second window range check or table
 /// lookup. Cleared on block boundaries and any call/atomic/fence/helper.
 #[derive(Clone)]
@@ -96,6 +99,9 @@ pub(super) struct CachedWindowAddr {
     pub(super) delta: String,
     pub(super) ptr: String,
     pub(super) verified_bytes: u64,
+    /// Exact span (`<= SLOT_BYTES`, never `u64::MAX`) verified to stay within one contiguous slot
+    /// translation when `fast_cond` holds (or unconditionally when `fast_cond` is `None`).
+    pub(super) single_slot_bytes: u64,
     pub(super) fast_cond: Option<String>,
     pub(super) dirty_marked_bytes: u64,
 }
@@ -183,92 +189,6 @@ fn keeps_memory(line: &str) -> bool {
         "fence" | "atomicrmw" | "cmpxchg" | "br" | "switch" | "ret" | "unreachable"
         | "indirectbr" | "invoke" | "resume" | "callbr" => false,
         _ => true,
-    }
-}
-
-/// Addressing base for one entry in a coalesced window burst:
-/// - `index == None`: plain `[base + disp]` (`base` is a 64-bit GPR index `0..16`).
-/// - `index == Some((idx, scale))`: indexed `[base + idx*scale + disp]` (`base` and `idx` are
-///   64-bit GPR indices `0..16`, `scale` is `1 | 2 | 4 | 8`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct BurstKey {
-    pub(super) base: usize,
-    pub(super) index: Option<(usize, u32)>,
-}
-
-impl BurstKey {
-    /// Bitmask of the 64-bit GPR(s) read by this addressing base (`base`, plus `idx` if indexed).
-    pub(super) const fn gpr_mask(self) -> u16 {
-        let mut mask = 1u16 << self.base;
-        if let Some((idx, _)) = self.index {
-            mask |= 1u16 << idx;
-        }
-        mask
-    }
-}
-
-/// One base tracked inside a coalesced window burst (`[eff_base + min_d .. eff_base + max_end)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct BurstBase {
-    /// Plain `[base + disp]` or indexed `[base + idx*scale + disp]` key.
-    pub(super) key: BurstKey,
-    /// Minimum displacement relative to `eff_base`.
-    pub(super) min_d: i64,
-    /// Maximum `disp + access_bytes` relative to `eff_base`.
-    pub(super) max_end: i64,
-    /// Whether any instruction in the burst writes through this key.
-    pub(super) has_write: bool,
-}
-
-/// Active per-base state while lowering a coalesced window burst.
-#[derive(Clone)]
-pub(super) struct BurstOverrideBase {
-    /// Plain `[base + disp]` or indexed `[base + idx*scale + disp]` key.
-    pub(super) key: BurstKey,
-    /// Proven inclusive lower displacement relative to `eff_base`.
-    pub(super) min_d: i64,
-    /// Proven exclusive upper displacement relative to `eff_base`.
-    pub(super) max_end: i64,
-    /// Whether this base is checked and eligible for coalesced burst stores / dirty marking.
-    pub(super) has_write: bool,
-    /// Host pointer base (`eff_base + delta`) in fast mode; `None` in slow fallback mode.
-    pub(super) base_host: Option<String>,
-    /// Whether the fast path actually lowered at least one store through this base.
-    pub(super) saw_store: bool,
-    /// Guest address SSA values emitted by `address()` for `[eff_base + disp]` -> `disp`.
-    pub(super) addrs: BTreeMap<String, i64>,
-}
-
-/// Maximum number of distinct unmodified base GPRs coalesced into a single window burst.
-pub(super) const MAX_BURST_BASES: usize = 3;
-
-/// Active override for a coalesced multi-base window burst (`[base_k + d_i]`, up to
-/// [`MAX_BURST_BASES`] bases).
-#[derive(Clone)]
-pub(super) struct BurstOverride {
-    /// True in the 99.95% hot path (flat or single 64 KiB slot per base), false in the cold
-    /// boundary-crossing fallback (`__playgta6_guest_read` / `__playgta6_slow_storeN`).
-    pub(super) fast: bool,
-    /// Active base descriptors (1..=[`MAX_BURST_BASES`] entries).
-    pub(super) bases: Vec<BurstOverrideBase>,
-}
-
-/// One coalesced multi-base access burst detected in a basic block's instruction list.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct WindowBurst {
-    /// First instruction index in `body` (inclusive).
-    pub(super) start: usize,
-    /// Last instruction index in `body` (inclusive).
-    pub(super) end: usize,
-    /// Active base descriptors (`bases[..base_count as usize]`).
-    pub(super) bases: [BurstBase; MAX_BURST_BASES],
-    /// Number of active base descriptors (`1..=MAX_BURST_BASES`).
-    pub(super) base_count: u8,
-}
-
-impl WindowBurst {
-    pub(super) fn active_bases(&self) -> &[BurstBase] {
-        &self.bases[..usize::from(self.base_count)]
     }
 }
 
@@ -555,25 +475,41 @@ impl FunctionLifter<'_> {
         bytes: u64,
         w: Window,
     ) -> Option<(usize, u64, bool)> {
+        if bytes == 0 {
+            return None;
+        }
         if let Some((i, c)) = self
             .window_load_cache
             .iter()
             .enumerate()
-            .find(|(_, c)| c.addr == addr && bytes <= c.verified_bytes)
+            .find(|(_, c)| self.relative_offset(&c.addr, addr) == Some(0) && bytes <= c.verified_bytes)
         {
             let aligned_single = c.align > 1 && bytes <= c.align;
             return Some((i, 0, aligned_single));
         }
-        if Self::window_is_slot_aligned(w)
-            && let Some((root, disp, align)) = self.aligned_slot_base(addr, bytes)
-            && let Some((i, _)) = self.window_load_cache.iter().enumerate().find(|(_, c)| {
-                c.addr == root
-                    && c.fast_cond.is_none()
-                    && c.align >= align
-                    && disp.checked_add(bytes).is_some_and(|end| end <= c.align)
-            })
-        {
-            return Some((i, disp, true));
+        if Self::window_is_slot_aligned(w) {
+            for (i, c) in self.window_load_cache.iter().enumerate() {
+                if let Some(disp) = self.relative_offset(&c.addr, addr)
+                    && disp < c.single_slot_bytes
+                    && disp
+                        .checked_add(bytes)
+                        .is_some_and(|end| end <= c.single_slot_bytes)
+                {
+                    let aligned_single =
+                        c.align > 1 && disp.checked_add(bytes).is_some_and(|end| end <= c.align);
+                    return Some((i, disp, aligned_single));
+                }
+            }
+            if let Some((root, disp, align)) = self.aligned_slot_base(addr, bytes)
+                && let Some((i, _)) = self.window_load_cache.iter().enumerate().find(|(_, c)| {
+                    c.addr == root
+                        && c.fast_cond.is_none()
+                        && c.align >= align
+                        && disp.checked_add(bytes).is_some_and(|end| end <= c.align)
+                })
+            {
+                return Some((i, disp, true));
+            }
         }
         None
     }
@@ -581,13 +517,26 @@ impl FunctionLifter<'_> {
     /// Looks up a cached `PageTable` translation covering `[addr, addr + bytes)`.
     /// Returns `(cache_index, disp_from_cached_base)`.
     fn find_cached_page_addr(&self, addr: &str, bytes: u64) -> Option<(usize, u64)> {
+        if bytes == 0 {
+            return None;
+        }
         if let Some((i, _)) = self
             .page_addr_cache
             .iter()
             .enumerate()
-            .find(|(_, c)| c.addr == addr && bytes <= c.verified_bytes)
+            .find(|(_, c)| self.relative_offset(&c.addr, addr) == Some(0) && bytes <= c.verified_bytes)
         {
             return Some((i, 0));
+        }
+        for (i, c) in self.page_addr_cache.iter().enumerate() {
+            if let Some(disp) = self.relative_offset(&c.addr, addr)
+                && disp < c.single_slot_bytes
+                && disp
+                    .checked_add(bytes)
+                    .is_some_and(|end| end <= c.single_slot_bytes)
+            {
+                return Some((i, disp));
+            }
         }
         if let Some((root, disp, align)) = self.aligned_slot_base(addr, bytes)
             && let Some((i, _)) = self.page_addr_cache.iter().enumerate().find(|(_, c)| {
@@ -843,27 +792,56 @@ impl FunctionLifter<'_> {
         (inside, rel)
     }
 
-    /// True if `[a1, a1 + s1)` and `[a2, a2 + s2)` are provably disjoint in 64-bit modular guest
-    /// address space (including wrap-around): either both are constant VAs, or both share the
-    /// same canonical affine base SSA value with non-overlapping displacements.
+    /// True if `[a1, a1 + s1)` and `[a2, a2 + s2)` are provably disjoint in guest physical memory
+    /// (including 64-bit wrap-around and, for table models, arbitrary 64 KiB slot aliasing):
+    /// either both are constant VAs, or both share the same canonical affine base SSA value with
+    /// non-overlapping displacements.
     fn are_addrs_disjoint(&self, a1: &str, s1: u64, a2: &str, s2: u64) -> bool {
         if s1 == 0 || s2 == 0 {
             return false;
         }
-        let (off1, off2) = match (const_addr(a1), const_addr(a2)) {
-            (Some(c1), Some(c2)) => (c1, c2),
+        let (off1, off2, both_const) = match (const_addr(a1), const_addr(a2)) {
+            (Some(c1), Some(c2)) => (c1, c2, true),
             (None, None) => {
                 let (b1, o1) = self.affine_root(a1);
                 let (b2, o2) = self.affine_root(a2);
                 if b1 != b2 {
                     return false;
                 }
-                (o1 as u64, o2 as u64)
+                (o1 as u64, o2 as u64, false)
             }
             _ => return false,
         };
         let d = off2.wrapping_sub(off1);
-        d >= s1 && d.wrapping_neg() >= s2
+        if !(d >= s1 && d.wrapping_neg() >= s2) {
+            return false;
+        }
+        let flat_linear = match self.memory {
+            MemoryModel::Base(_) => true,
+            _ if self.stack_flat().is_some()
+                && self.stack_values.contains_key(a1)
+                && self.stack_values.contains_key(a2) =>
+            {
+                true
+            }
+            MemoryModel::Windowed(w) if both_const => {
+                let out = |va: u64, len: u64| {
+                    let end = va.wrapping_add(len);
+                    let win_end = w.base.wrapping_add(w.size);
+                    end > va && (va >= win_end || end <= w.base)
+                };
+                out(off1, s1) && out(off2, s2)
+            }
+            _ => false,
+        };
+        if flat_linear {
+            return true;
+        }
+        // Under 64 KiB page/window tables, two distinct VAs at the same page offset could map to
+        // the same physical page (e.g. ring-buffer double-mapping). Requiring disjoint offsets
+        // modulo 64 KiB guarantees zero physical aliasing across all valid table mappings.
+        let d_slot = d & (SLOT_BYTES - 1);
+        d_slot >= s1 && (SLOT_BYTES - d_slot) >= s2
     }
 
     /// Scalar integer width of an LLVM type (`i8`, `i16`, `i32`, `i64`), or `None` for vectors/FP.
@@ -913,20 +891,20 @@ impl FunctionLifter<'_> {
     /// Loads `ty` (`bytes` wide, `align 1`) from guest address `addr`.
     pub(super) fn guest_load(&mut self, addr: &str, ty: &str, bytes: u64) -> String {
         self.prune_mem_cache();
-        // Exact match (newest first).
-        if let Some(entry) = self
-            .mem_cache
-            .iter()
-            .rev()
-            .find(|e| e.addr == addr && e.ty == ty && e.bytes == bytes)
-        {
+        // Exact match (newest first), matching equivalent affine addresses even when an
+        // intervening internal block cleared `cse` (e.g. `[rsp+8]` before/after a branching load).
+        if let Some(entry) = self.mem_cache.iter().rev().find(|e| {
+            e.ty == ty && e.bytes == bytes && self.relative_offset(&e.addr, addr) == Some(0)
+        }) {
             return entry.value.clone();
         }
         // Same-size bitcast match (e.g. `<2 x i64>` <-> `<4 x float>`, `i32` <-> `float`).
         if Self::is_bitcastable_val_ty(ty)
             && let Some((src_ty, src_val)) = self.mem_cache.iter().rev().find_map(|e| {
-                (e.addr == addr && e.bytes == bytes && Self::is_bitcastable_val_ty(&e.ty))
-                    .then(|| (e.ty.clone(), e.value.clone()))
+                (e.bytes == bytes
+                    && Self::is_bitcastable_val_ty(&e.ty)
+                    && self.relative_offset(&e.addr, addr) == Some(0))
+                .then(|| (e.ty.clone(), e.value.clone()))
             })
         {
             if src_val == "zeroinitializer" && ty.starts_with('<') {
@@ -1026,6 +1004,14 @@ impl FunctionLifter<'_> {
         let value = self
             .guest_access(addr, bytes, Access::Load { ty })
             .unwrap_or_default();
+        // `guest_access` for a load is a single-entry, single-exit read-only hammock (zero guest
+        // writes, fences, atomics, or guest calls), so every `mem_cache` entry that survived
+        // `prune_mem_cache()` before the load still dominates the join block and holds the same
+        // guest memory value.
+        let after = self.body.len();
+        for entry in &mut self.mem_cache {
+            entry.at = after;
+        }
         self.note_access(addr, ty, &value, bytes);
         value
     }
@@ -1040,32 +1026,16 @@ impl FunctionLifter<'_> {
                 surviving.push(entry);
             }
         }
-        let before = self.body.len();
         self.guest_access(addr, bytes, Access::Store { ty, value });
+        // `guest_access` for a store is a single-entry, single-exit hammock that writes only
+        // `[addr, addr + bytes)` (plus non-guest window dirty metadata) with zero guest calls,
+        // acquire barriers, or fences, so every provably-disjoint surviving entry remains valid
+        // and dominating across ALL memory models (`Base`, `Windowed`, `PageTable`).
         let after = self.body.len();
-        // Advance surviving disjoint entries ONLY if the store stayed inside the same LLVM block
-        // without calls, atomics, fences, or branches (i.e. flat / stack-flat stores).
-        let simple_store = self
-            .body
-            .get(before..after)
-            .is_some_and(|emitted| {
-                emitted.lines().all(|line| {
-                    keeps_memory(line)
-                        || line
-                            .strip_prefix("  ")
-                            .is_some_and(|code| {
-                                code.starts_with("store ")
-                                    && !code.starts_with("store atomic")
-                                    && !code.starts_with("store volatile")
-                            })
-                })
-            });
-        if simple_store {
-            for entry in &mut surviving {
-                entry.at = after;
-            }
-            self.mem_cache = surviving;
+        for entry in &mut surviving {
+            entry.at = after;
         }
+        self.mem_cache = surviving;
         self.note_access(addr, ty, value, bytes);
     }
 
@@ -1076,8 +1046,16 @@ impl FunctionLifter<'_> {
             return;
         }
         // Replace any existing entry for the exact same `(addr, bytes)` to keep the cache compact.
-        self.mem_cache
-            .retain(|e| !(e.addr == addr && e.bytes == bytes));
+        let mut i = 0;
+        while i < self.mem_cache.len() {
+            if self.mem_cache[i].bytes == bytes
+                && self.relative_offset(&self.mem_cache[i].addr, addr) == Some(0)
+            {
+                self.mem_cache.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         if self.mem_cache.len() >= MAX_MEM_CACHE {
             self.mem_cache.remove(0);
         }
@@ -1102,7 +1080,7 @@ impl FunctionLifter<'_> {
     }
 
     /// Straddle-safe slow path for loads: returns the per-thread scratch pointer holding `bytes`.
-    fn slow_read_ptr(&mut self, addr: &str, bytes: u64) -> String {
+    pub(super) fn slow_read_ptr(&mut self, addr: &str, bytes: u64) -> String {
         self.support.insert(Support::Memory(Decl::Read));
         self.val(&format!(
             "call ptr @{HELPER_GUEST_READ}(i64 {addr}, i64 {bytes})"
@@ -1110,7 +1088,7 @@ impl FunctionLifter<'_> {
     }
 
     /// Straddle-safe slow path for stores: one cold direct call to the module's outlined helper.
-    fn slow_store(&mut self, addr: &str, bytes: u64, ty: &str, value: &str) {
+    pub(super) fn slow_store(&mut self, addr: &str, bytes: u64, ty: &str, value: &str) {
         let width = u8::try_from(bytes).unwrap_or(u8::MAX);
         self.support.insert(Support::Memory(Decl::Write));
         self.support
@@ -1248,6 +1226,7 @@ impl FunctionLifter<'_> {
                         delta: delta.clone(),
                         ptr: root_ptr.clone(),
                         verified_bytes: align,
+                        single_slot_bytes: align,
                         fast_cond: None,
                     });
                     let use_ptr = self.host_ptr_with_delta(addr, &delta, &root_ptr, disp);
@@ -1264,6 +1243,7 @@ impl FunctionLifter<'_> {
                         delta,
                         ptr: ptr.clone(),
                         verified_bytes: if self.contiguous_runs() { u64::MAX } else { 1 },
+                        single_slot_bytes: bytes.min(SLOT_BYTES),
                         fast_cond: None,
                     });
                     return self.access_at(&ptr, &access);
@@ -1306,6 +1286,7 @@ impl FunctionLifter<'_> {
                     delta: cached_delta,
                     ptr: cached_ptr,
                     verified_bytes: bytes,
+                    single_slot_bytes: bytes.min(SLOT_BYTES),
                     fast_cond: Some(was_fast),
                 });
                 if let Some(p_slow) = p_slow {
@@ -1444,11 +1425,12 @@ impl FunctionLifter<'_> {
                             return self.access_at(&use_ptr, &access);
                         }
                         Access::Store { ty, value } => {
-                            let mark_bytes = if aligned_single { 1 } else { bytes };
+                            let end_bytes = disp.saturating_add(bytes);
+                            let mark_bytes = if aligned_single { 1 } else { end_bytes };
                             let already_marked = if aligned_single {
                                 cached.dirty_marked_bytes > 0
                             } else if cached.fast_cond.is_some() {
-                                cached.dirty_marked_bytes >= bytes
+                                cached.dirty_marked_bytes >= end_bytes
                             } else {
                                 cached.dirty_marked_bytes >= mark_bytes
                             };
@@ -1479,7 +1461,7 @@ impl FunctionLifter<'_> {
                                 self.emit(&format!("br label %{join}"));
                                 self.start_internal_block(&join);
                                 self.window_load_cache[idx].dirty_marked_bytes =
-                                    cached.dirty_marked_bytes.max(cached.verified_bytes);
+                                    cached.dirty_marked_bytes.max(cached.single_slot_bytes);
                                 return None;
                             }
                             self.access_at(&use_ptr, &access);
@@ -1546,6 +1528,7 @@ impl FunctionLifter<'_> {
                         delta,
                         ptr: root_ptr,
                         verified_bytes: align,
+                        single_slot_bytes: align,
                         fast_cond: None,
                         dirty_marked_bytes: if is_store { align } else { 0 },
                     });
@@ -1581,6 +1564,7 @@ impl FunctionLifter<'_> {
                         delta,
                         ptr: ptr.clone(),
                         verified_bytes: if self.contiguous_runs() { u64::MAX } else { 1 },
+                        single_slot_bytes: bytes.min(SLOT_BYTES),
                         fast_cond: None,
                         dirty_marked_bytes: 0,
                     });
@@ -1627,6 +1611,7 @@ impl FunctionLifter<'_> {
                     delta: cached_delta,
                     ptr: cached_ptr,
                     verified_bytes: bytes,
+                    single_slot_bytes: bytes.min(SLOT_BYTES),
                     fast_cond: Some(was_fast),
                     dirty_marked_bytes: 0,
                 });
@@ -1799,6 +1784,7 @@ impl FunctionLifter<'_> {
             } else {
                 bytes
             },
+            single_slot_bytes: bytes.min(SLOT_BYTES),
             fast_cond,
             dirty_marked_bytes: bytes,
         });
@@ -1932,294 +1918,14 @@ impl FunctionLifter<'_> {
         }
     }
 
-    /// R58/R63/R64: lifts a coalesced multi-base window burst (`insns = body[burst.start..=burst.end]`,
-    /// up to [`MAX_BURST_BASES`] unmodified base GPRs) under `WindowCheck::Branch` with a single
-    /// range/page check per active base for its span `[reg + min_d, reg + max_end)`:
-    /// - Fast path (each base is flat outside `[W, W+S)`, or inside a single 64 KiB window slot):
-    ///   one `delta` per base, direct `base_host + disp` accesses with zero intervening branches
-    ///   or table loads, and at most one dirty mark per written base after all stores.
-    /// - Cold fallback (any base's span straddles `W`, `W+S`, or a 64 KiB slot boundary inside
-    ///   the window): compact cold runtime helpers (`guest_read` / `slow_storeN`).
-    ///
-    /// Returns `Ok(true)` if the burst was lifted, or `Ok(false)` (with state rolled back) if any
-    /// instruction in the burst is unsupported so the caller can fall back instruction-by-instruction.
-    pub(super) fn lift_window_burst(
-        &mut self,
-        burst: WindowBurst,
-        insns: &[Instruction],
-        burst_dead: &[super::FlagMask],
-    ) -> R<bool> {
-        let MemoryModel::Windowed(w) = self.memory else {
-            return Ok(false);
-        };
-        if w.check != WindowCheck::Branch {
-            return Ok(false);
-        }
-        if (w.base & (SLOT_BYTES - 1)) != 0 || (w.size & (SLOT_BYTES - 1)) != 0 {
-            return Ok(false);
-        }
-        // Skip any plain base register already known to be stack-flat (its accesses are already
-        // flat with zero overhead) or a compile-time constant whose span lies strictly outside the
-        // window (`const_window_access` already emits direct flat loads/stores with zero checks);
-        // indexed `[base + idx*scale + disp]` is never assumed stack-flat.
-        let mut active_bases: Vec<BurstBase> = Vec::with_capacity(MAX_BURST_BASES);
-        let mut span_m1s: Vec<u64> = Vec::with_capacity(MAX_BURST_BASES);
-        for &b in burst.active_bases() {
-            if b.key.index.is_none()
-                && self.stack_flat().is_some()
-                && self.is_gpr_stack_proven(b.key.base)
-            {
-                continue;
-            }
-            let Some(span) = b
-                .max_end
-                .checked_sub(b.min_d)
-                .and_then(|s| u64::try_from(s).ok())
-            else {
-                return Ok(false);
-            };
-            if span == 0 || span > BURST_MAX_SPAN {
-                return Ok(false);
-            }
-            let span_m1 = span - 1;
-            if b.key.index.is_none()
-                && let Some(va) = self.known_gpr(b.key.base).and_then(const_addr)
-            {
-                let lo = va.wrapping_add(b.min_d as u64);
-                let hi = lo.wrapping_add(span_m1);
-                let win_end = w.base.wrapping_add(w.size);
-                let outside = lo <= hi
-                    && w.base <= win_end
-                    && (hi < w.base || lo >= win_end);
-                if outside {
-                    continue;
-                }
-            }
-            if w.base < span_m1 || w.size > u64::MAX - span_m1 {
-                return Ok(false);
-            }
-            active_bases.push(b);
-            span_m1s.push(span_m1);
-        }
-        if active_bases.is_empty() {
-            return Ok(false);
-        }
-
-        let checkpoint = self.checkpoint();
-        let result: R<()> = (|| {
-            let mut base_vals: Vec<String> = Vec::with_capacity(active_bases.len());
-            for &b in &active_bases {
-                let base_val = self.load_gpr(b.key.base)?;
-                let eff_base = match b.key.index {
-                    None => base_val,
-                    Some((idx_reg, scale)) => {
-                        let mut scaled = self.load_gpr(idx_reg)?;
-                        if scale > 1 {
-                            scaled = self.val(&format!(
-                                "shl i64 {scaled}, {}",
-                                scale.trailing_zeros()
-                            ));
-                        }
-                        self.val(&format!("add i64 {base_val}, {scaled}"))
-                    }
-                };
-                base_vals.push(eff_base);
-            }
-            let entry_known = self.known.clone();
-            let entry_facts = self.block_entry_facts;
-            let entry_ymmh_zeroed = self.known.ymmh_zeroed;
-            self.support.insert(Support::Memory(Decl::WindowTable));
-            let flat_base = self.flat_base_val(w.flat);
-            let fast = self.new_label("gbf");
-            let slow = self.new_label("gbs");
-            let join = self.new_label("gbj");
-
-            let mut deltas: Vec<String> = Vec::with_capacity(active_bases.len());
-            let mut write_metas: Vec<Option<(String, String)>> =
-                Vec::with_capacity(active_bases.len());
-            for (idx, (&b, &span_m1)) in active_bases.iter().zip(&span_m1s).enumerate() {
-                let base_val = &base_vals[idx];
-                let lo = if b.min_d == 0 {
-                    base_val.clone()
-                } else {
-                    self.val(&format!(
-                        "add i64 {base_val}, {}",
-                        imm(b.min_d as u64, 64)
-                    ))
-                };
-                let ext_base = w.base - span_m1;
-                let ext_size = w.size + span_m1;
-                let rel_ext = self.val(&format!("sub i64 {lo}, {}", imm(ext_base, 64)));
-                let touches = self.val(&format!("icmp ult i64 {rel_ext}, {}", imm(ext_size, 64)));
-                let pred = self.current_block.clone();
-                let win = self.new_label("gbw");
-                let wtbl = self.new_label("gbt");
-                let next = if idx + 1 == active_bases.len() {
-                    fast.clone()
-                } else {
-                    self.new_label("gbc")
-                };
-                self.emit(&format!(
-                    "br i1 {touches}, label %{win}, label %{next}, {UNLIKELY}"
-                ));
-
-                // Window check: all bytes of base `idx` lie in one 64 KiB slot inside [W, W + S).
-                self.start_internal_block(&win);
-                let rel = self.val(&format!("sub i64 {lo}, {}", imm(w.base, 64)));
-                let in_win = self.val(&format!("icmp ult i64 {rel}, {}", imm(w.size, 64)));
-                let off = self.val(&format!("and i64 {lo}, {}", SLOT_BYTES - 1));
-                let fits =
-                    self.val(&format!("icmp ule i64 {off}, {}", (SLOT_BYTES - 1) - span_m1));
-                let ok = self.val(&format!("and i1 {in_win}, {fits}"));
-                self.emit(&format!(
-                    "br i1 {ok}, label %{wtbl}, label %{slow}, {LIKELY}"
-                ));
-
-                self.start_internal_block(&wtbl);
-                let slot = self.val(&format!("lshr i64 {rel}, {SLOT_SHIFT}"));
-                let delta_win = self.window_entry(&rel);
-                self.emit(&format!("br label %{next}"));
-
-                self.start_internal_block(&next);
-                let delta = self.val(&format!(
-                    "phi i64 [ {flat_base}, %{pred} ], [ {delta_win}, %{wtbl} ]"
-                ));
-                let write_meta = if b.has_write {
-                    let iw = self.val(&format!("phi i1 [ false, %{pred} ], [ true, %{wtbl} ]"));
-                    let ws = self.val(&format!("phi i64 [ 0, %{pred} ], [ {slot}, %{wtbl} ]"));
-                    Some((iw, ws))
-                } else {
-                    None
-                };
-                deltas.push(delta);
-                write_metas.push(write_meta);
-            }
-
-            // Fast path (already positioned at `%fast`): flat outside window OR single window slot
-            // for every active base.
-            self.known = entry_known.clone();
-            self.block_entry_facts = entry_facts;
-            self.known.ymmh_zeroed = entry_ymmh_zeroed;
-            self.clear_window_cache();
-            let mut fast_override_bases = Vec::with_capacity(active_bases.len());
-            for (idx, &b) in active_bases.iter().enumerate() {
-                let base_host = self.val(&format!("add i64 {}, {}", base_vals[idx], deltas[idx]));
-                fast_override_bases.push(BurstOverrideBase {
-                    key: b.key,
-                    min_d: b.min_d,
-                    max_end: b.max_end,
-                    has_write: b.has_write,
-                    base_host: Some(base_host),
-                    saw_store: false,
-                    addrs: BTreeMap::new(),
-                });
-            }
-            self.burst_override = Some(BurstOverride {
-                fast: true,
-                bases: fast_override_bases,
-            });
-            for (k, ins) in insns.iter().enumerate() {
-                self.ea = None;
-                self.dead_flags = burst_dead[k];
-                let r = self.lift_instruction(ins);
-                self.dead_flags = 0;
-                r?;
-            }
-            let fast_known = self.known.clone();
-            let fast_facts = self.block_entry_facts;
-            let fast_ymmh_zeroed = self.known.ymmh_zeroed;
-            let done_fast = self.burst_override.take();
-            let mut marks: Vec<(String, String)> = Vec::new();
-            if let Some(done) = done_fast {
-                for (slot, meta) in done.bases.iter().zip(write_metas) {
-                    if slot.saw_store
-                        && let Some((iw, ws)) = meta
-                    {
-                        marks.push((iw, ws));
-                    }
-                }
-            }
-            if marks.is_empty() {
-                self.emit(&format!("br label %{join}"));
-            } else {
-                for (idx, (iw, ws)) in marks.iter().enumerate() {
-                    let mark = self.new_label("gbm");
-                    let next = if idx + 1 == marks.len() {
-                        join.clone()
-                    } else {
-                        self.new_label("gbn")
-                    };
-                    self.emit(&format!(
-                        "br i1 {iw}, label %{mark}, label %{next}, {UNLIKELY}"
-                    ));
-                    self.start_internal_block(&mark);
-                    self.window_mark_then_br(ws, &next);
-                    if idx + 1 < marks.len() {
-                        self.start_internal_block(&next);
-                    }
-                }
-            }
-
-            // Cold fallback: either base's span crosses W, W+S, or a 64 KiB window slot boundary.
-            // Route both bases' `[reg + disp]` accesses through compact cold runtime helpers
-            // (`guest_read` / `slow_storeN`) so the fallback adds minimal IR and handles arbitrary
-            // straddles.
-            self.start_internal_block(&slow);
-            self.known = entry_known.clone();
-            self.block_entry_facts = entry_facts;
-            self.known.ymmh_zeroed = entry_ymmh_zeroed;
-            self.clear_window_cache();
-            let slow_override_bases = active_bases
-                .iter()
-                .map(|&b| BurstOverrideBase {
-                    key: b.key,
-                    min_d: b.min_d,
-                    max_end: b.max_end,
-                    has_write: b.has_write,
-                    base_host: None,
-                    saw_store: false,
-                    addrs: BTreeMap::new(),
-                })
-                .collect();
-            self.burst_override = Some(BurstOverride {
-                fast: false,
-                bases: slow_override_bases,
-            });
-            for (k, ins) in insns.iter().enumerate() {
-                self.ea = None;
-                self.dead_flags = burst_dead[k];
-                let r = self.lift_instruction(ins);
-                self.dead_flags = 0;
-                r?;
-            }
-            let slow_known = self.known.clone();
-            let slow_facts = self.block_entry_facts;
-            let slow_ymmh_zeroed = self.known.ymmh_zeroed;
-            self.burst_override = None;
-            self.emit(&format!("br label %{join}"));
-
-            // Join block: preserve `entry_known` for registers/flags untouched by both arms (keeps
-            // stack provenance like frame pointers intact across bursts), intersect `ymmh_zeroed`,
-            // and clear modified registers so `mem2reg` merges them via allocas.
-            self.start_block(&join);
-            self.restore_unchanged_known(&entry_known, &fast_known, &slow_known);
-            self.restore_unchanged_block_entry_facts(&entry_facts, &fast_facts, &slow_facts);
-            self.known.ymmh_zeroed = fast_ymmh_zeroed & slow_ymmh_zeroed;
-            Ok(())
-        })();
-
-        match result {
-            Ok(()) => Ok(true),
-            Err(super::InsnError::Cfg(err)) => {
-                self.burst_override = None;
-                Err(super::InsnError::Cfg(err))
-            }
-            Err(super::InsnError::Unsupported(_)) => {
-                self.burst_override = None;
-                self.rollback(checkpoint);
-                Ok(false)
-            }
-        }
+    /// True when `[addr_low, addr_low + total)` is provably a bounded stack-flat range under `w`
+    /// (`w.stack_flat`, `addr_low` is tracked in `self.stack_values`, and `total` is a lift-time
+    /// constant `<= STACK_FRAME_MAX_DISP`), guaranteeing the bulk range stays inside the flat
+    /// stack arena without wrapping into `[w.base, w.base + w.size)`.
+    pub(super) fn is_stack_flat_range(&self, addr_low: &str, total: &str, w: Window) -> bool {
+        w.stack_flat
+            && self.stack_values.contains_key(addr_low)
+            && parse_const(total, 64).is_some_and(|n| n <= STACK_FRAME_MAX_DISP as u64)
     }
 
     /// True if guest accesses may create basic blocks (callers that build phis over an access

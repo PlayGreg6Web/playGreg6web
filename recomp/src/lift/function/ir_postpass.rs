@@ -357,6 +357,12 @@ fn is_pure_definition(rhs: &str) -> bool {
         "@llvm.wasm.bitselect.",
         "@llvm.wasm.q15mulr.",
         "@llvm.wasm.anytrue.",
+        "@__playgta6_umul128(",
+        "@__playgta6_pdep(",
+        "@__playgta6_pext(",
+        "@__playgta6_crc32c_u8(",
+        "@__playgta6_crc32c_u16(",
+        "@__playgta6_crc32c_u32(",
     ];
     if PURE.iter().any(|op| rhs.starts_with(op)) {
         return true;

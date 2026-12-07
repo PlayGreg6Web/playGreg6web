@@ -212,9 +212,12 @@ fn around_call(ir: &str, caller: u64, callee: u64) -> (String, String) {
     let at = func.find(&call).expect("calls the callee");
     let start = func.find(&format!("bb_{caller:X}:")).expect("first block");
     let after = &func[at..];
-    let resumed = after.find("after_call").expect("pending test");
-    let body = &after[resumed..];
-    let body = &body[body.find(":\n").expect("label") + 2..];
+    let body = if let Some(resumed) = after.find("after_call") {
+        let rest = &after[resumed..];
+        &rest[rest.find(":\n").expect("label") + 2..]
+    } else {
+        &after[after.find('\n').expect("call eol") + 1..]
+    };
     // Up to the first lifted instruction after the reloads (each caller continues with add/sub).
     let end = ["= add i64", "= sub i64"]
         .iter()
@@ -253,7 +256,10 @@ fn calls_keep_untouched_registers_out_of_the_state() {
     let caller = function_ir(&ir, CALLER);
     let ret = caller.rfind("ret void").expect("returns");
     let tail = &caller[..ret];
-    let last_call = tail.rfind("after_call").expect("after the call");
+    let last_call = tail
+        .rfind("after_call")
+        .or_else(|| tail.rfind("call void @"))
+        .expect("after the call");
     assert_eq!(gprs(&tail[last_call..]), vec![RAX, RCX, RSP, RSI, R9]);
 }
 
@@ -363,9 +369,12 @@ fn around_vec_call(ir: &str, caller: u64, callee: u64) -> (String, String) {
     let at = func.find(&call).expect("calls the callee");
     let start = func.find(&format!("bb_{caller:X}:")).expect("first block");
     let after = &func[at..];
-    let resumed = after.find("after_call").expect("pending test");
-    let body = &after[resumed..];
-    let body = &body[body.find(":\n").expect("label") + 2..];
+    let body = if let Some(resumed) = after.find("after_call") {
+        let rest = &after[resumed..];
+        &rest[rest.find(":\n").expect("label") + 2..]
+    } else {
+        &after[after.find('\n').expect("call eol") + 1..]
+    };
     // Stop at the first non-sync instruction (next call, vector op, or return epilog store).
     let end = body
         .find("call void @")

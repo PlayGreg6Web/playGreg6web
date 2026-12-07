@@ -13,6 +13,7 @@ use crate::lift::{
     UnsupportedInstruction, function_symbol,
 };
 
+use super::control_flow::ColdDispatchSink;
 use super::dataflow::compute_block_entry_gpr_facts;
 use super::flag_liveness::{ALL_FLAGS, ALL_STATE, FlagSummaries};
 use super::ir_postpass::{
@@ -40,6 +41,7 @@ pub(in crate::lift) fn lift(
     let mut vector_regs = simd::Regs::default();
     let mut faulting_calls = BTreeSet::new();
     let mut return_blocks = 0usize;
+    let mut indirect_jump_blocks = 0usize;
     let mut info = InstructionInfoFactory::new();
     for (&start, block) in &func.blocks {
         let first = block
@@ -57,6 +59,9 @@ pub(in crate::lift) fn lift(
         }
         if block.terminator == Terminator::Return {
             return_blocks += 1;
+        }
+        if block.terminator == Terminator::IndirectJump {
+            indirect_jump_blocks += 1;
         }
         for ins in &block.instructions {
             let mut touched =
@@ -161,25 +166,23 @@ pub(in crate::lift) fn lift(
         affine_cse: BTreeMap::new(),
         ssa_info: Vec::new(),
     };
-    lifter.lift_blocks()?;
-    Ok(lifter.finish())
+    let mut dispatch_sink = ColdDispatchSink::new(indirect_jump_blocks > 1);
+    lifter.lift_blocks(&mut dispatch_sink)?;
+    Ok(lifter.finish(dispatch_sink))
 }
 
 impl FunctionLifter<'_> {
     // ----- driver -------------------------------------------------------------------------------
 
-    fn lift_blocks(&mut self) -> Result<(), LiftError> {
+    fn lift_blocks(&mut self, dispatch_sink: &mut ColdDispatchSink) -> Result<(), LiftError> {
         let func = self.func;
-        // Loop heads: targets of a backward (or self) edge in guest address order.
-        let loop_heads: BTreeSet<u64> =
-            func.blocks
-                .iter()
-                .flat_map(|(&start, block)| {
-                    block.successors.iter().filter_map(move |edge| {
-                        edge.intra_target().filter(|&target| target <= start)
-                    })
-                })
-                .collect();
+        // Exact loop headers via iterative DFS back-edges (avoids spurious barriers on
+        // non-loop lower-VA PGO/hot-cold merge blocks).
+        let loop_heads: BTreeSet<u64> = func
+            .back_edges()
+            .into_iter()
+            .map(|(_, dst)| dst)
+            .collect();
         // Incoming edges per block: CFG edges, the function entry and resume-protocol re-entry.
         let mut preds: BTreeMap<u64, usize> = BTreeMap::new();
         for block in func.blocks.values() {
@@ -206,12 +209,26 @@ impl FunctionLifter<'_> {
         let (live_out_map, entry_prods) =
             flag_liveness::ebb_block_live_out(func, self.flag_summaries, &bursts_by_block);
         self.block_live_out = live_out_map;
-        for (&start, block) in &func.blocks {
+        // Lift reachable blocks in reverse postorder so single-predecessor EBBs whose predecessor
+        // sits at a higher VA (PGO/hot-cold layouts) inherit dominating `edge_known` values,
+        // followed by any unreachable or resume blocks in ascending VA order.
+        let mut block_order = func.reverse_postorder();
+        if block_order.len() < func.blocks.len() {
+            let mut seen: BTreeSet<u64> = block_order.iter().copied().collect();
+            for &start in func.blocks.keys() {
+                if seen.insert(start) {
+                    block_order.push(start);
+                }
+            }
+        }
+        for start in block_order {
+            let block = &func.blocks[&start];
             let label = block_label(start);
             self.start_block(&label);
             // Extended basic block: with a single incoming edge, already lifted, the values the
             // predecessor's branch knew dominate this block and the allocas still hold them.
             if preds.get(&start) == Some(&1)
+                && !loop_heads.contains(&start)
                 && let Some(at) = self.edge_known.iter().position(|(t, _)| *t == start)
             {
                 self.known = self.edge_known.swap_remove(at).1;
@@ -327,13 +344,13 @@ impl FunctionLifter<'_> {
                 idx += 1;
             }
             if !trapped {
-                self.lift_terminator(block, transfer)?;
+                self.lift_terminator(block, transfer, dispatch_sink)?;
             }
         }
         Ok(())
     }
 
-    fn finish(mut self) -> LiftedFunction {
+    fn finish(mut self, dispatch_sink: ColdDispatchSink) -> LiftedFunction {
         let entry = self.func.entry;
         let symbol = function_symbol(entry);
         self.unwind_blocks();
@@ -360,6 +377,8 @@ impl FunctionLifter<'_> {
             self.sync_out();
             self.emit("ret void");
         }
+
+        self.emit_cold_dispatch_sink(dispatch_sink);
 
         let has_cold_traps = !self.cold_traps.is_empty();
         self.emit_cold_trap_sink();

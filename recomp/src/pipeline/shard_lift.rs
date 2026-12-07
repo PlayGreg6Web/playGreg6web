@@ -56,7 +56,7 @@ use crate::lift::{self, FlagSummaries, MemoryModel, ShardDispatch};
 pub const LIFT_CODEGEN: &str = env!("PLAYGTA6_LIFT_CODEGEN");
 
 /// Format version of the cache keys and entries; bump when the key derivation changes.
-pub const SHARD_CACHE_VERSION: u32 = 2;
+pub const SHARD_CACHE_VERSION: u32 = 3;
 
 /// 128-bit FNV-1a (also usable as a [`fmt::Write`] sink, so `Debug` output is hashed without
 /// being materialised).
@@ -136,8 +136,8 @@ fn summary_targets_sorted(f: &Function) -> Vec<u64> {
     out
 }
 
-/// Every [`FlagSummaries`] field the lifter reads is hashed (flag and state, touched, written and
-/// live-in); add any new summary field here too.
+/// Every [`FlagSummaries`] field the lifter reads is hashed (flag and state, touched, written,
+/// live-in, and `can_unwind`); add any new summary field here too.
 /// Cache key of one function's lifted code apart from the lifter version and the shard context
 /// (see the module docs).
 pub fn function_key(f: &Function, summaries: &FlagSummaries) -> u128 {
@@ -146,13 +146,14 @@ pub fn function_key(f: &Function, summaries: &FlagSummaries) -> u128 {
     for t in summary_targets_sorted(f) {
         let _ = write!(
             h,
-            "\n{t:x} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "\n{t:x} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             summaries.live_in(t),
             summaries.touched_flags(t),
             summaries.written_flags(t),
             summaries.touched(t),
             summaries.written(t),
-            summaries.live_in_state(t)
+            summaries.live_in_state(t),
+            summaries.can_unwind(t),
         );
     }
     h.finish()
@@ -505,4 +506,49 @@ fn lift_and_write(
         hash: image::fnv1a_64(ir.as_bytes()),
     };
     Ok((ll, unsupported))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_image::{CodeImage, CodeSection};
+    use crate::discover;
+
+    #[test]
+    fn function_key_covers_every_callee_summary_field_including_can_unwind() {
+        assert_eq!(SHARD_CACHE_VERSION, 3);
+        const A: u64 = 0x1000;
+        const F: u64 = 0x2000;
+        let rel = (A as i64 - (F as i64 + 5)) as i32;
+        let mut caller = vec![0xE8];
+        caller.extend_from_slice(&rel.to_le_bytes());
+        caller.push(0xC3);
+        let image = CodeImage::new(
+            0,
+            vec![
+                CodeSection::new(A, &[0xC3], true),
+                CodeSection::new(F, &caller, true),
+            ],
+            vec![A, F],
+        );
+        let analysis = discover::discover(&image);
+        let caller_fn = &analysis.functions[&F];
+        let base = FlagSummaries::compute(analysis.functions.values());
+        assert_eq!(base.can_unwind(A), Some(false));
+        let base_key = function_key(caller_fn, &base);
+        for field in 0..7u8 {
+            let mut changed = base.clone();
+            let val = if field == 6 {
+                1
+            } else {
+                0x5a5a_5a5a_5a5a_5a5a
+            };
+            changed.set_field_for_test(A, field, val);
+            assert_ne!(
+                function_key(caller_fn, &changed),
+                base_key,
+                "summary field {field} of the callee must be part of the caller's key"
+            );
+        }
+    }
 }

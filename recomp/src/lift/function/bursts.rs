@@ -1,5 +1,6 @@
-//! Window-burst discovery (`find_window_bursts`) and burst barrier/access classification for
-//! coalescing consecutive `WindowCheck::Branch` memory checks across shared addressing bases.
+//! Memory-burst discovery (`find_window_bursts`) and burst barrier/access classification for
+//! coalescing consecutive `WindowCheck::Branch` and `PageTable` memory checks across shared
+//! addressing bases.
 
 use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
@@ -11,17 +12,20 @@ impl FunctionLifter<'_> {
     /// R58/R63/R64/R67: scans a basic block body for non-overlapping bursts of consecutive plain
     /// or indexed memory accesses sharing up to [`memory_access::MAX_BURST_BASES`] (3) 64-bit
     /// addressing bases (`[base + disp]` or `[base + idx*scale + disp]`) under
-    /// `WindowCheck::Branch` (`window`, `window-stack`, `window-runs`), so the entire burst pays
-    /// one window range/page check per active base instead of one per access.
+    /// `WindowCheck::Branch` (`window`, `window-stack`, `window-runs`) or `PageTable` (`page`,
+    /// `page-runs`), so the entire burst pays one range/page check per active base instead of one
+    /// per access.
     pub(super) fn find_window_bursts(
         &self,
         body: &[Instruction],
     ) -> Vec<memory_access::WindowBurst> {
         use crate::lift::memory::WindowCheck;
-        let MemoryModel::Windowed(w) = self.memory else {
-            return Vec::new();
+        let stack_flat = match self.memory {
+            MemoryModel::Windowed(w) if w.check == WindowCheck::Branch => w.stack_flat,
+            MemoryModel::PageTable { stack, .. } => stack.is_some(),
+            _ => return Vec::new(),
         };
-        if w.check != WindowCheck::Branch || body.len() < 2 {
+        if body.len() < 2 {
             return Vec::new();
         }
         const MAX_BURST_INSNS: usize = 64;
@@ -112,7 +116,7 @@ impl FunctionLifter<'_> {
             written[i] = written_gprs;
             // Check if this instruction performs a plain `[base64 + disp]` or indexed
             // `[base64 + idx64*scale + disp]` memory access.
-            let mem_access = plain_burst_mem_access(ins, info, w.stack_flat);
+            let mem_access = plain_burst_mem_access(ins, info, stack_flat);
             accesses[i] = mem_access;
             let mem_key = mem_access.map(|(k, _, _, _, _)| k);
 

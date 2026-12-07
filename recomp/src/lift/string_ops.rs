@@ -18,11 +18,11 @@
 use iced_x86::{Code, Instruction, OpKind, Register};
 
 use super::integer::{RCX, RDI, RSI};
-use super::memory_access::{LIKELY, UNLIKELY};
+use super::memory_access::{LIKELY, STACK_FRAME_MAX_DISP, UNLIKELY};
 use super::{Alu, FunctionLifter, R, imm, parse_const, unsupported};
 use crate::lift::memory::{
-    Decl, HELPER_GUEST_MEMSET, MemoryModel, SLOT_BYTES, SLOT_SHIFT, WINDOW_DIRTY_SYMBOL,
-    WINDOW_TABLE_SYMBOL, Window,
+    Decl, HELPER_GUEST_MEMMOVE, HELPER_GUEST_MEMSET, MemoryModel, SLOT_BYTES, SLOT_SHIFT,
+    WINDOW_DIRTY_SYMBOL, WINDOW_TABLE_SYMBOL, Window, WindowCheck,
 };
 use crate::lift::{BitIntrinsic, GuestBase, Support, TBAA_GUEST_TAG};
 
@@ -150,7 +150,11 @@ impl FunctionLifter<'_> {
             self.emit(&format!("br i1 {zero}, label %{done}, label %{body}"));
 
             self.start_block(&body);
-            self.string_step(op, bits, &step, segment)?;
+            if op == StringOp::Movs && !matches!(self.memory, MemoryModel::Base(_)) {
+                self.string_movs_slow_step(bits, &step, segment)?;
+            } else {
+                self.string_step(op, bits, &step, segment)?;
+            }
             let next = self.val(&format!("sub i64 {count}, 1"));
             self.store_gpr(RCX, &next)?;
             self.emit(&format!("br label %{head}"));
@@ -177,6 +181,29 @@ impl FunctionLifter<'_> {
             None => rsi.clone(),
         };
         Ok((rsi, addr))
+    }
+
+    /// Compact cold-path single iteration of `rep movs` under table memory models (`Windowed` /
+    /// `PageTable`). Only entered when `rep_movs_bulk` could not run (overlapping forward
+    /// pattern-replication copy `0 < dst - src < total` or 64-bit byte-count overflow); routing
+    /// through `slow_read_ptr` / `slow_store` preserves bit-exact element-by-element semantics
+    /// and dirty marking without bloating lifted IR with two inline translation diamonds.
+    fn string_movs_slow_step(
+        &mut self,
+        bits: u32,
+        step: &str,
+        segment: Option<Register>,
+    ) -> R<()> {
+        let (rsi, src) = self.string_source(segment)?;
+        let rdi = self.load_gpr(RDI)?;
+        let bytes = u64::from(bits / 8);
+        let ty = format!("i{bits}");
+        let rp = self.slow_read_ptr(&src, bytes);
+        let v = self.val(&format!("load {ty}, ptr {rp}, align 1"));
+        self.slow_store(&rdi, bytes, &ty, &v);
+        self.advance(RSI, &rsi, step)?;
+        self.advance(RDI, &rdi, step)?;
+        Ok(())
     }
 
     /// One iteration of the string instruction.
@@ -267,16 +294,25 @@ impl FunctionLifter<'_> {
     }
 
     /// Lowest address of a run of `total` bytes walked from `start` (DF set: downwards).
+    /// Propagates bounded stack-pointer provenance when `total` is a small lift-time constant so
+    /// stack-flat `rep movs`/`rep stos` fast paths trigger even when `DF` is loaded dynamically.
     fn run_low(&mut self, df: &str, start: &str, total: &str, bits: u32) -> String {
         if df == "false" {
             return start.to_string();
         }
         let span = self.val(&format!("sub i64 {total}, {}", bits / 8));
         let down = self.val(&format!("sub i64 {start}, {span}"));
+        if let Some(span_c) = parse_const(&span, 64)
+            && span_c <= STACK_FRAME_MAX_DISP as u64
+        {
+            self.propagate_stack_offset(start, &down, -(span_c as i64));
+        }
         if df == "true" {
             down
         } else {
-            self.val(&format!("select i1 {df}, i64 {down}, i64 {start}"))
+            let sel = self.val(&format!("select i1 {df}, i64 {down}, i64 {start}"));
+            self.propagate_stack_join(&down, start, &sel);
+            sel
         }
     }
 
@@ -406,6 +442,83 @@ impl FunctionLifter<'_> {
         let ok0 = self.val(&format!("and i1 {in_win}, {fits_slot}"));
         let slot_ok = self.val(&format!("and i1 {ok0}, {no_wrap}"));
         (slot_ok, rel)
+    }
+
+    /// Resolves one side (`addr_low`, byte length `total > 0`) of a `MemoryModel::Windowed(w)`
+    /// bulk `rep movs` as either flat (outside `[w.base, w.base + w.size)` or `is_stack_flat_range`)
+    /// or single-slot in-window (`bulk_window_single_slot_test` + `bulk_window_delta`), branching
+    /// to `helper_blk` when the range wraps or straddles a 64 KiB slot boundary.
+    ///
+    /// Returns `(host_ptr, dirty_info)` where `dirty_info` is `Some((in_win, dst_slot))` only
+    /// when `track_dirty` is true and the side is not statically stack-flat.
+    fn resolve_bulk_window_side(
+        &mut self,
+        addr_low: &str,
+        total: &str,
+        w: Window,
+        track_dirty: bool,
+        helper_blk: &str,
+    ) -> (String, Option<(String, String)>) {
+        if self.is_stack_flat_range(addr_low, total, w) {
+            let host = self.bulk_flat_host(addr_low, w.flat);
+            let ptr = self.val(&format!("inttoptr i64 {host} to ptr"));
+            return (ptr, None);
+        }
+        self.support.insert(Support::Memory(Decl::WindowTable));
+        let end_addr = self.val(&format!("add i64 {addr_low}, {total}"));
+        let wraps = self.val(&format!("icmp ule i64 {end_addr}, {addr_low}"));
+        let win_end = imm(w.base.wrapping_add(w.size), 64);
+        let below_end = self.val(&format!("icmp ult i64 {addr_low}, {win_end}"));
+        let after_start = self.val(&format!("icmp ugt i64 {end_addr}, {}", imm(w.base, 64)));
+        let touches = self.val(&format!("and i1 {below_end}, {after_start}"));
+        let non_flat = self.val(&format!("or i1 {wraps}, {touches}"));
+        let flat_host = self.bulk_flat_host(addr_low, w.flat);
+        let pred = self.current_block.clone();
+        let chk_blk = self.new_label("rep_mchk");
+        let win_blk = self.new_label("rep_mwin");
+        let join_blk = self.new_label("rep_mjoin");
+        self.emit(&format!(
+            "br i1 {non_flat}, label %{chk_blk}, label %{join_blk}, {UNLIKELY}"
+        ));
+
+        self.start_block(&chk_blk);
+        // `total >= 1` is guaranteed by `bulk_length`; `total <= SLOT_BYTES - (addr_low & 65535)`
+        // guarantees `[addr_low, addr_low + total)` stays inside one 64 KiB slot without wrapping.
+        let rel = self.val(&format!("sub i64 {addr_low}, {}", imm(w.base, 64)));
+        let in_win = self.val(&format!("icmp ult i64 {rel}, {}", imm(w.size, 64)));
+        let off = self.val(&format!("and i64 {addr_low}, {}", SLOT_BYTES - 1));
+        let rem = self.val(&format!("sub i64 {SLOT_BYTES}, {off}"));
+        let fits_slot = self.val(&format!("icmp ule i64 {total}, {rem}"));
+        let slot_ok = self.val(&format!("and i1 {in_win}, {fits_slot}"));
+        self.emit(&format!(
+            "br i1 {slot_ok}, label %{win_blk}, label %{helper_blk}, {LIKELY}"
+        ));
+
+        self.start_block(&win_blk);
+        let delta_win = self.bulk_window_delta(&rel);
+        let win_host = self.val(&format!("add i64 {addr_low}, {delta_win}"));
+        let slot_win = if track_dirty {
+            Some(self.val(&format!("lshr i64 {rel}, {SLOT_SHIFT}")))
+        } else {
+            None
+        };
+        self.emit(&format!("br label %{join_blk}"));
+
+        self.start_block(&join_blk);
+        let host = self.val(&format!(
+            "phi i64 [ {flat_host}, %{pred} ], [ {win_host}, %{win_blk} ]"
+        ));
+        let ptr = self.val(&format!("inttoptr i64 {host} to ptr"));
+        let dirty = slot_win.map(|slot| {
+            let in_win = self.val(&format!(
+                "phi i1 [ false, %{pred} ], [ true, %{win_blk} ]"
+            ));
+            let dst_slot = self.val(&format!(
+                "phi i64 [ 0, %{pred} ], [ {slot}, %{win_blk} ]"
+            ));
+            (in_win, dst_slot)
+        });
+        (ptr, dirty)
     }
 
     /// Translates a guest address `addr` whose access stays within a single 4 KiB page (and thus
@@ -870,13 +983,64 @@ impl FunctionLifter<'_> {
         self.start_block(&fast);
         let src_low = self.run_low(df, &src, &total, bits);
         let dst_low = self.run_low(df, &rdi, &total, bits);
-        if !self.guest_memmove(&dst_low, &src_low, &total)? {
-            let src_ptr = self.guest_ptr(&src_low);
-            let dst_ptr = self.guest_ptr(&dst_low);
-            self.support.insert(Support::Memmove);
-            self.emit(&format!(
-                "call void @llvm.memmove.p0.p0.i64(ptr align 1 {dst_ptr}, ptr align 1 {src_ptr}, i64 {total}, i1 false)"
-            ));
+        match self.memory {
+            MemoryModel::Windowed(w)
+                if self.is_stack_flat_range(&dst_low, &total, w)
+                    && self.is_stack_flat_range(&src_low, &total, w) =>
+            {
+                let src_host = self.bulk_flat_host(&src_low, w.flat);
+                let dst_host = self.bulk_flat_host(&dst_low, w.flat);
+                let src_ptr = self.val(&format!("inttoptr i64 {src_host} to ptr"));
+                let dst_ptr = self.val(&format!("inttoptr i64 {dst_host} to ptr"));
+                self.support.insert(Support::Memmove);
+                self.emit(&format!(
+                    "call void @llvm.memmove.p0.p0.i64(ptr align 1 {dst_ptr}, ptr align 1 {src_ptr}, i64 {total}, i1 false)"
+                ));
+            }
+            MemoryModel::Windowed(w)
+                if w.check != WindowCheck::Outline
+                    && (w.base & (SLOT_BYTES - 1)) == 0
+                    && (w.size & (SLOT_BYTES - 1)) == 0 =>
+            {
+                let helper_blk = self.new_label("rep_mmhlp");
+                let finish = self.new_label("rep_mmfin");
+                let (src_ptr, _) =
+                    self.resolve_bulk_window_side(&src_low, &total, w, false, &helper_blk);
+                let (dst_ptr, dst_dirty) =
+                    self.resolve_bulk_window_side(&dst_low, &total, w, true, &helper_blk);
+                self.support.insert(Support::Memmove);
+                self.emit(&format!(
+                    "call void @llvm.memmove.p0.p0.i64(ptr align 1 {dst_ptr}, ptr align 1 {src_ptr}, i64 {total}, i1 false)"
+                ));
+                if let Some((dst_in_win, dst_slot)) = dst_dirty {
+                    let mark_blk = self.new_label("rep_mmdirty");
+                    self.emit(&format!(
+                        "br i1 {dst_in_win}, label %{mark_blk}, label %{finish}, {UNLIKELY}"
+                    ));
+                    self.start_block(&mark_blk);
+                    self.bulk_window_mark_then_br(&dst_slot, &finish);
+                } else {
+                    self.emit(&format!("br label %{finish}"));
+                }
+
+                self.start_block(&helper_blk);
+                self.support.insert(Support::Memory(Decl::Memmove));
+                self.emit(&format!(
+                    "call void @{HELPER_GUEST_MEMMOVE}(i64 {dst_low}, i64 {src_low}, i64 {total})"
+                ));
+                self.emit(&format!("br label %{finish}"));
+                self.start_block(&finish);
+            }
+            _ => {
+                if !self.guest_memmove(&dst_low, &src_low, &total)? {
+                    let src_ptr = self.guest_ptr(&src_low);
+                    let dst_ptr = self.guest_ptr(&dst_low);
+                    self.support.insert(Support::Memmove);
+                    self.emit(&format!(
+                        "call void @llvm.memmove.p0.p0.i64(ptr align 1 {dst_ptr}, ptr align 1 {src_ptr}, i64 {total}, i1 false)"
+                    ));
+                }
+            }
         }
         let delta = self.run_delta(df, &total);
         self.advance(RSI, &rsi, &delta)?;
@@ -910,6 +1074,14 @@ impl FunctionLifter<'_> {
         let emit_memset_fast = |l: &mut Self, byte: &str| -> R<()> {
             let dst_low = l.run_low(df, &rdi, &total, bits);
             match l.memory {
+                MemoryModel::Windowed(w) if l.is_stack_flat_range(&dst_low, &total, w) => {
+                    let host = l.bulk_flat_host(&dst_low, w.flat);
+                    let dst_ptr = l.val(&format!("inttoptr i64 {host} to ptr"));
+                    l.support.insert(Support::Memset);
+                    l.emit(&format!(
+                        "call void @llvm.memset.p0.i64(ptr align 1 {dst_ptr}, i8 {byte}, i64 {total}, i1 false)"
+                    ));
+                }
                 MemoryModel::Windowed(w) => {
                     let (flat_ok, no_wrap) = l.bulk_window_flat_test(&dst_low, &total, w);
                     let flat_blk = l.new_label("rep_mflat");
@@ -979,6 +1151,16 @@ impl FunctionLifter<'_> {
             match l.memory {
                 MemoryModel::Base(_) => {
                     let dst_ptr = l.guest_ptr(&dst_low);
+                    l.emit_contiguous_fill_loop(&dst_ptr, &v, &count, bits);
+                    let delta = l.run_delta(df, &total);
+                    l.advance(RDI, &rdi, &delta)?;
+                    l.store_gpr(RCX, "0")?;
+                    l.emit(&format!("br label %{done}"));
+                    Ok(false)
+                }
+                MemoryModel::Windowed(w) if l.is_stack_flat_range(&dst_low, &total, w) => {
+                    let host = l.bulk_flat_host(&dst_low, w.flat);
+                    let dst_ptr = l.val(&format!("inttoptr i64 {host} to ptr"));
                     l.emit_contiguous_fill_loop(&dst_ptr, &v, &count, bits);
                     let delta = l.run_delta(df, &total);
                     l.advance(RDI, &rdi, &delta)?;

@@ -300,16 +300,21 @@ fn loaded_flags(text: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The `after_call` block text following the first call inside `caller`, up to the next block
-/// label or return.
+/// The IR text immediately following the first call inside `caller`, up to the next block
+/// label or return (handles both unwinding calls with `after_callN:` and nounwind calls inline).
 fn after_first_call(ir: &str, caller: u64) -> String {
     let func = ir
         .split("define ")
         .find(|f| f.contains(&format!("@{}(ptr noalias", function_symbol(caller))))
         .expect("caller defined");
-    let after_lbl = func.find("\nafter_call").expect("after_call label");
-    let body = &func[after_lbl + 1..];
-    let body = &body[body.find(":\n").expect("label end") + 2..];
+    let body = if let Some(after_lbl) = func.find("\nafter_call") {
+        let rest = &func[after_lbl + 1..];
+        &rest[rest.find(":\n").expect("label end") + 2..]
+    } else {
+        let call_at = func.find("call void @").expect("call instruction");
+        let rest = &func[call_at..];
+        &rest[rest.find('\n').expect("call line end") + 1..]
+    };
     let end = body
         .lines()
         .take_while(|l| l.starts_with("  ") || l.is_empty())
@@ -591,9 +596,14 @@ fn flag_effect_no_poison_for_prefetch_leave_crc32_pdep_and_comis_fusion() {
     // `callee` never touches `rbx` — without flag_effect poisoning, caller must NOT spill/reload
     // `rbx` around `call CALLEE`, and `ucomiss` + `prefetcht0` + `ja` must fuse to 1 `fcmp ogt`!
     let after_call = {
-        let header = "after_call0:\n";
-        let start = caller_ir.find(header).expect("after_call0") + header.len();
-        let rest = &caller_ir[start..];
+        let rest = if let Some(pos) = caller_ir.find("after_call0:\n") {
+            &caller_ir[pos + "after_call0:\n".len()..]
+        } else {
+            let call_sig = format!("call void @{}(ptr %state)", function_symbol(CALLEE));
+            let pos = caller_ir.find(&call_sig).expect("call to CALLEE");
+            let tail = &caller_ir[pos..];
+            &tail[tail.find('\n').expect("call eol") + 1..]
+        };
         let end = rest
             .find(":\n")
             .map_or(rest.len(), |i| rest[..i].rfind('\n').unwrap_or(0));

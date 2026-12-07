@@ -279,7 +279,26 @@ impl FunctionLifter<'_> {
             }
             (old, eq)
         };
-        self.alu_value(Alu::Cmp, &expected, &old, bits);
+        let eq_rhs = format!("icmp eq i{bits} {expected}, {old}");
+        self.cse.entry(eq_rhs).or_insert_with(|| eq.clone());
+        let other_flags_live = self.flag_live(Flag::Cf)
+            || self.flag_live(Flag::Pf)
+            || self.flag_live(Flag::Af)
+            || self.flag_live(Flag::Sf)
+            || self.flag_live(Flag::Of);
+        if !other_flags_live {
+            if self.flag_live(Flag::Zf) {
+                self.set_flag(Flag::Zf, &eq);
+            }
+            self.known.flag_source = Some(super::FlagSource::Compare {
+                a: expected,
+                b: old.clone(),
+                diff: None,
+                bits,
+            });
+        } else {
+            self.alu_value(Alu::Cmp, &expected, &old, bits);
+        }
         self.write_accumulator_on_failure(acc, &eq, &old, bits)
     }
 
@@ -322,10 +341,12 @@ impl FunctionLifter<'_> {
         };
         let ea = self.mem_ea(ins)?;
         let (eq, lo, hi) = if wide {
-            // #GP for a misaligned operand.
-            let low = self.val(&format!("and i64 {ea}, 15"));
-            let misaligned = self.val(&format!("icmp ne i64 {low}, 0"));
-            self.cold_trap_branch(&misaligned, ColdTrapKind::Trap, ins.ip());
+            // #GP for a misaligned operand; skip the check when `ea` is provably 16-byte aligned.
+            if (self.nonzero_bits(&ea, 64) & 15) != 0 {
+                let low = self.val(&format!("and i64 {ea}, 15"));
+                let misaligned = self.val(&format!("icmp ne i64 {low}, 0"));
+                self.cold_trap_branch(&misaligned, ColdTrapKind::Trap, ins.ip());
+            }
             let rax = self.load_gpr(RAX)?;
             let rdx = self.load_gpr(RDX)?;
             let rbx = self.load_gpr(RBX)?;

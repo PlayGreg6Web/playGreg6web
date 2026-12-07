@@ -16,6 +16,22 @@ use super::{
     integer, memory_access, unsupported,
 };
 
+/// Shared cold indirect-jump dispatch sink for functions with multiple `IndirectJump` blocks.
+pub(super) struct ColdDispatchSink {
+    pub(super) shared: bool,
+    /// `(target_ssa, site_symbol, pred_block)` for each edge branching into `%cold_dispatch`.
+    pub(super) edges: Vec<(String, Option<String>, String)>,
+}
+
+impl ColdDispatchSink {
+    pub(super) fn new(shared: bool) -> Self {
+        Self {
+            shared,
+            edges: Vec::new(),
+        }
+    }
+}
+
 impl FunctionLifter<'_> {
     /// Ends the LLVM block for `block` according to its terminator and typed successor edges.
     /// `transfer` is the block's last instruction when it is the control transfer itself.
@@ -26,15 +42,18 @@ impl FunctionLifter<'_> {
         &mut self,
         block: &cfg::BasicBlock,
         transfer: Option<&Instruction>,
+        dispatch_sink: &mut ColdDispatchSink,
     ) -> Result<(), LiftError> {
         let checkpoint = self.checkpoint();
+        let saved_dispatch_edges = dispatch_sink.edges.len();
+        let saved_ic_sites = self.ic_sites;
         self.ea = None;
         let result = match (block.terminator, transfer) {
             (Terminator::Fallthrough | Terminator::Jump, _) => {
                 self.goto(block, block.successors.first())
             }
             (Terminator::Branch, Some(ins)) => self.branch(block, ins),
-            (Terminator::IndirectJump, Some(ins)) => self.indirect_jump(block, ins),
+            (Terminator::IndirectJump, Some(ins)) => self.indirect_jump(block, ins, dispatch_sink),
             (Terminator::Return, Some(ins)) => self.ret(ins),
             (Terminator::Trap, Some(ins)) => {
                 self.trap(ins.ip());
@@ -53,7 +72,9 @@ impl FunctionLifter<'_> {
             }
             // Fallback for terminator kinds added to `cfg` later (none exist today).
             #[allow(unreachable_patterns)]
-            (_, Some(ins)) if ins.is_jmp_near_indirect() => self.indirect_jump(block, ins),
+            (_, Some(ins)) if ins.is_jmp_near_indirect() => {
+                self.indirect_jump(block, ins, dispatch_sink)
+            }
             (terminator, _) => unsupported(format!(
                 "block terminator '{}' is not supported",
                 terminator.as_str()
@@ -64,6 +85,8 @@ impl FunctionLifter<'_> {
             Err(InsnError::Cfg(err)) => Err(err),
             Err(InsnError::Unsupported(reason)) => {
                 self.rollback(checkpoint);
+                dispatch_sink.edges.truncate(saved_dispatch_edges);
+                self.ic_sites = saved_ic_sites;
                 match transfer.or(block.instructions.last()) {
                     Some(ins) => self.trap_unsupported(ins, reason),
                     None => self.trap(block.end),
@@ -161,10 +184,15 @@ impl FunctionLifter<'_> {
             let pre_sign_ext_rdx = self.known.sign_ext_rdx.clone();
             let pre_ymmh_zeroed = self.known.ymmh_zeroed;
             let pre_entry_facts = self.block_entry_facts;
-            self.guest_call(&format!(
-                "call void @{}(ptr %state)",
-                function_symbol(target)
-            ));
+            let callee_sym = function_symbol(target);
+            if self
+                .flag_summaries
+                .is_some_and(|s| !s.target_can_unwind(target))
+            {
+                self.guest_call_nounwind(&callee_sym);
+            } else {
+                self.guest_call(&format!("call void @{callee_sym}(ptr %state)"));
+            }
             self.callees.push(target);
             self.sync_in_parts(in_state, written_flags & live_flags_after);
             // `after_call` is dominated solely by the pre-call block: registers and flags the
@@ -232,10 +260,17 @@ impl FunctionLifter<'_> {
     }
 
     /// `jmp reg` / `jmp [mem]`. A resolved switch (`Edge::JumpTable` successors) becomes an LLVM
-    /// `switch` on the computed guest target over the case blocks of this function; every other
-    /// value (an incomplete table proof, a patched table) and unresolved indirect jumps leave the
-    /// function through the runtime dispatcher as a tail call.
-    fn indirect_jump(&mut self, block: &cfg::BasicBlock, ins: &Instruction) -> R<()> {
+    /// `switch` (range-reduced to `i32` whenever `cases.len() >= 2` and `span <= u32::MAX`) with
+    /// cold `!prof` default weights; every other value (an incomplete table proof, a patched table)
+    /// and unresolved indirect jumps leave the function through the runtime dispatcher as a tail
+    /// call (routed through a shared `%cold_dispatch` sink when a function has multiple
+    /// `IndirectJump` blocks).
+    fn indirect_jump(
+        &mut self,
+        block: &cfg::BasicBlock,
+        ins: &Instruction,
+        dispatch_sink: &mut ColdDispatchSink,
+    ) -> R<()> {
         if !ins.is_jmp_near_indirect() {
             return unsupported("far or non-indirect jump");
         }
@@ -279,19 +314,101 @@ impl FunctionLifter<'_> {
                 self.emit(&format!("br label %{label}"));
                 return Ok(());
             }
-            let mut arms = String::new();
-            for (case, is_exit) in cases {
-                if is_exit {
-                    self.exits.push(case);
-                    let _ = write!(arms, " i64 {}, label %{}", imm(case, 64), exit_label(case));
-                    continue;
+        }
+        let use_shared = dispatch_sink.shared;
+        let site_sym = if use_shared && self.options.indirect_call_cache {
+            let site = ic_site_symbol(&function_symbol(self.func.entry), self.ic_sites);
+            self.ic_sites += 1;
+            self.support.insert(Support::IndirectCallCache);
+            Some(site)
+        } else {
+            None
+        };
+        if !cases.is_empty() {
+            let dispatch = if use_shared {
+                "cold_dispatch".to_string()
+            } else {
+                self.new_label("dispatch")
+            };
+            let min_case = cases[0].0;
+            let max_case = cases[cases.len() - 1].0;
+            let span = max_case - min_case;
+            if cases.len() >= 2 && span <= u64::from(u32::MAX) {
+                let rel = self.val(&format!("sub i64 {target}, {}", imm(min_case, 64)));
+                let oob = self.val(&format!("icmp ugt i64 {rel}, {span}"));
+                let sw_blk = self.new_label("sw");
+                if use_shared {
+                    dispatch_sink.edges.push((
+                        target.clone(),
+                        site_sym.clone(),
+                        self.current_block.clone(),
+                    ));
                 }
-                let _ = write!(arms, " i64 {}, label %{}", imm(case, 64), block_label(case));
-                self.edge_known.push((case, self.known.clone()));
+                self.emit(&format!(
+                    "br i1 {oob}, label %{dispatch}, label %{sw_blk}, {}",
+                    memory_access::UNLIKELY
+                ));
+                let known = std::mem::take(&mut self.known);
+                let facts = self.block_entry_facts;
+                self.start_block(&sw_blk);
+                self.known = known;
+                self.block_entry_facts = facts;
+                let rel32 = self.val(&format!("trunc i64 {rel} to i32"));
+                let mut arms = String::new();
+                let mut weights = String::from("!{!\"branch_weights\", i32 1");
+                for &(case, is_exit) in &cases {
+                    let delta = imm(case - min_case, 32);
+                    if is_exit {
+                        self.exits.push(case);
+                        let _ = write!(arms, " i32 {delta}, label %{}", exit_label(case));
+                    } else {
+                        let _ = write!(arms, " i32 {delta}, label %{}", block_label(case));
+                        self.edge_known.push((case, self.known.clone()));
+                    }
+                    weights.push_str(", i32 2000");
+                }
+                weights.push('}');
+                if use_shared {
+                    dispatch_sink
+                        .edges
+                        .push((target.clone(), site_sym, self.current_block.clone()));
+                }
+                self.emit(&format!(
+                    "switch i32 {rel32}, label %{dispatch} [{arms} ], !prof {weights}"
+                ));
+            } else {
+                let mut arms = String::new();
+                let mut weights = String::from("!{!\"branch_weights\", i32 1");
+                for &(case, is_exit) in &cases {
+                    if is_exit {
+                        self.exits.push(case);
+                        let _ = write!(arms, " i64 {}, label %{}", imm(case, 64), exit_label(case));
+                    } else {
+                        let _ = write!(arms, " i64 {}, label %{}", imm(case, 64), block_label(case));
+                        self.edge_known.push((case, self.known.clone()));
+                    }
+                    weights.push_str(", i32 2000");
+                }
+                weights.push('}');
+                if use_shared {
+                    dispatch_sink
+                        .edges
+                        .push((target.clone(), site_sym, self.current_block.clone()));
+                }
+                self.emit(&format!(
+                    "switch i64 {target}, label %{dispatch} [{arms} ], !prof {weights}"
+                ));
             }
-            let dispatch = self.new_label("dispatch");
-            self.emit(&format!("switch i64 {target}, label %{dispatch} [{arms} ]"));
+            if use_shared {
+                return Ok(());
+            }
             self.start_block(&dispatch);
+        } else if use_shared {
+            dispatch_sink
+                .edges
+                .push((target, site_sym, self.current_block.clone()));
+            self.emit("br label %cold_dispatch");
+            return Ok(());
         }
         self.sync_out();
         let return_address = if self.options.indirect_call_cache {
@@ -304,6 +421,64 @@ impl FunctionLifter<'_> {
         self.emit(&format!("tail {call}"));
         self.emit("ret void");
         Ok(())
+    }
+
+    /// Emits the function's shared cold indirect-jump dispatch sink (`cold_dispatch:`),
+    /// deduplicating `sync_out()`, `[rsp]` loads, and runtime dispatch calls across multiple
+    /// `IndirectJump` blocks.
+    pub(super) fn emit_cold_dispatch_sink(&mut self, sink: ColdDispatchSink) {
+        if sink.edges.is_empty() {
+            return;
+        }
+        self.start_block("cold_dispatch");
+        let target = if sink.edges.len() == 1 {
+            sink.edges[0].0.clone()
+        } else {
+            let inputs: Vec<String> = sink
+                .edges
+                .iter()
+                .map(|(tgt, _, pred)| format!("[ {tgt}, %{pred} ]"))
+                .collect();
+            self.val(&format!("phi i64 {}", inputs.join(", ")))
+        };
+        let site_arg = if self.options.indirect_call_cache {
+            let first = sink.edges[0]
+                .1
+                .as_deref()
+                .expect("IC site symbol present when indirect_call_cache is enabled");
+            if sink.edges.iter().all(|(_, s, _)| s.as_deref() == Some(first)) {
+                format!("@{first}")
+            } else {
+                let inputs: Vec<String> = sink
+                    .edges
+                    .iter()
+                    .map(|(_, s, pred)| {
+                        let sym = s
+                            .as_deref()
+                            .expect("IC site symbol present when indirect_call_cache is enabled");
+                        format!("[ @{sym}, %{pred} ]")
+                    })
+                    .collect();
+                self.val(&format!("phi ptr {}", inputs.join(", ")))
+            }
+        } else {
+            String::new()
+        };
+        self.sync_out();
+        if self.options.indirect_call_cache {
+            let Ok(rsp) = self.load_gpr(RSP) else {
+                unreachable!("rsp is always tracked");
+            };
+            let return_address = self.load_mem(&rsp, 64);
+            self.emit(&format!(
+                "tail call void @{IC_DISPATCH}(ptr %state, i64 {target}, ptr {site_arg}, i64 {return_address})"
+            ));
+        } else {
+            self.emit(&format!(
+                "tail call void @{HELPER_INDIRECT_CALL}(ptr %state, i64 {target})"
+            ));
+        }
+        self.emit("ret void");
     }
 
     /// Validates that `edge` refers to a valid static successor without mutating `exits` or

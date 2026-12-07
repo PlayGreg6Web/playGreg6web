@@ -97,6 +97,19 @@ impl FunctionLifter<'_> {
         self.unwind_sites += 1;
     }
 
+    /// Emits a direct call to a callee proven unable to unwind (`can_unwind == false`), staying in
+    /// the current basic block without loading `%state.f10`, branching to `%unwind`, or
+    /// incrementing `unwind_sites`. Mirrors [`Self::guest_call`]'s state/memory/window cache
+    /// invalidation while keeping dominating pure SSA `cse`/`affine_cse` entries intact.
+    // Coordinator wires `control_flow.rs` to call this once R1 and R3 merge.
+    pub(super) fn guest_call_nounwind(&mut self, symbol: &str) {
+        self.emit(&format!("call void @{symbol}(ptr %state)"));
+        self.known = super::Known::default();
+        self.block_entry_facts = [super::GprFact::Bottom; 16];
+        self.clear_window_cache();
+        self.mem_cache.clear();
+    }
+
     /// Entry block addition (after the registers were loaded): remembers the entry `rsp`.
     pub(super) fn unwind_entry(&mut self) {
         if self.unwind_sites == 0 || !self.has_resume_targets() {
