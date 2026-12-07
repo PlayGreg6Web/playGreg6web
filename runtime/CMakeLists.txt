@@ -552,6 +552,10 @@ else()
     target_link_libraries(test_thread_state_table PRIVATE playgta6_core)
     add_test(NAME playgta6_thread_state_table_tests COMMAND test_thread_state_table)
 
+    add_executable(test_host_sleep_pacing ../tests/test_host_sleep_pacing.cpp)
+    target_link_libraries(test_host_sleep_pacing PRIVATE playgta6_core)
+    add_test(NAME playgta6_host_sleep_pacing_tests COMMAND test_host_sleep_pacing)
+
     add_executable(test_win32_sync ../tests/test_win32_sync.cpp)
     target_link_libraries(test_win32_sync PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_sync_tests COMMAND test_win32_sync)
