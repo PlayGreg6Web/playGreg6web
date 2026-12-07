@@ -641,31 +641,12 @@
       this._destroyed = false;
 
       this.stats = {
-        recorded: 0,
-        unrecordedAuto: 0,
-        unrecordedOther: 0,
-        unrecordedReason: null,
-        overBudget: 0,
-        loaded: 0,
-        loadedFrom: null,
-        packLoaded: 0,
-        loadError: null,
-        prewarmStarted: 0,
-        prewarmed: 0,
-        prewarmFailed: 0,
-        hits: 0,
-        titleFirst: 0,
-        raced: 0,
-        titleCreates: 0,
-        titleCreatesDuringPrewarm: 0,
-        pausedMs: 0,
-        firstPrewarmMs: null,
-        lastPrewarmMs: null,
-        saves: 0,
-        savedEntries: 0,
-        savedBytes: 0,
-        saveError: null,
-        deviceAttaches: 0,
+        recorded: 0, unrecordedAuto: 0, unrecordedOther: 0, unrecordedReason: null, overBudget: 0,
+        loaded: 0, loadedFrom: null, packLoaded: 0, loadError: null,
+        prewarmStarted: 0, prewarmed: 0, prewarmFailed: 0,
+        hits: 0, titleFirst: 0, raced: 0, titleCreates: 0, titleCreatesDuringPrewarm: 0, pausedMs: 0,
+        firstPrewarmMs: null, lastPrewarmMs: null,
+        saves: 0, savedEntries: 0, savedBytes: 0, saveError: null, deviceAttaches: 0,
       };
     }
 
@@ -1217,6 +1198,7 @@
     }
 
     _queueEntries(entries) {
+      if (this._pipelines.size >= this._maxPipelines) return 0;
       let queued = 0;
       for (let i = 0; i < entries.length; i += 1) {
         const e = entries[i];
@@ -1231,19 +1213,11 @@
           this._layouts.set(e.key, e.detail);
         }
       }
-      for (let i = 0; i < entries.length && this.stats.loaded + queued < this._maxPipelines; i += 1) {
+      for (let i = 0; i < entries.length && this._pipelines.size < this._maxPipelines; i += 1) {
         const e = entries[i];
-        if (e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) continue;
-        const existing = this._pipelines.get(e.key);
-        if (existing) continue;
+        if ((e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) || this._pipelines.has(e.key)) continue;
         this._pipelines.set(e.key, {
-          kind: e.kind,
-          json: e.detail,
-          snapshot: null,
-          age: e.age,
-          loaded: true,
-          titleSeen: false,
-          state: 'queued',
+          kind: e.kind, json: e.detail, snapshot: null, age: e.age, loaded: true, titleSeen: false, state: 'queued',
         });
         this._queue.push(e.key);
         queued += 1;
@@ -1482,22 +1456,9 @@
   }
 
   const api = {
-    WARM_VERSION,
-    KIND_RENDER,
-    KIND_COMPUTE,
-    KIND_MODULE,
-    KIND_BGL,
-    KIND_LAYOUT,
-    DEFAULTS,
-    hashString,
-    hashDescriptor,
-    canonicalJson,
-    encodeWarmList,
-    encodeWarmListAsync,
-    decodeWarmList,
-    PipelineWarmList,
-    packPrewarmUrl,
-    createWorkerAttacher,
+    WARM_VERSION, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_BGL, KIND_LAYOUT, DEFAULTS,
+    hashString, hashDescriptor, canonicalJson, encodeWarmList, encodeWarmListAsync, decodeWarmList,
+    PipelineWarmList, packPrewarmUrl, createWorkerAttacher,
   };
 
   if (typeof module !== 'undefined' && module.exports) {

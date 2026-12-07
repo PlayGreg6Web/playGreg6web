@@ -104,7 +104,11 @@ if ($StorageFormatHints) {
         Write-Host "[pack] auto-using work/storage_format_hints.json"
     }
 }
-if ($PrewarmList -and -not (Test-Path -LiteralPath $PrewarmList -PathType Leaf)) { throw "-PrewarmList not found: $PrewarmList" }
+$resolvedPrewarmList = ""
+if ($PrewarmList) {
+    if (-not (Test-Path -LiteralPath $PrewarmList -PathType Leaf)) { throw "-PrewarmList not found: $PrewarmList" }
+    $resolvedPrewarmList = (Resolve-Path -LiteralPath $PrewarmList).ProviderPath
+}
 foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
 if (-not $OutDir) {
     $short = (& git -C $repo rev-parse --short=8 HEAD).Trim()
@@ -185,7 +189,7 @@ try {
             Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
             Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
         }
-        if ($PrewarmList) { Write-Host "[dry-run] python tools/pack_prewarm_list.py $PrewarmList --pack <final pack>" }
+        if ($resolvedPrewarmList) { Write-Host "[dry-run] python tools/pack_prewarm_list.py $resolvedPrewarmList --pack <final pack>" }
         if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck$(if ($Tint) { " --tint $Tint --detail-out $wgslDetail" })" }
         exit 0
     }
@@ -213,8 +217,8 @@ try {
         & python @mergedStampArgs
         if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
     }
-    if ($PrewarmList) {
-        & python tools/pack_prewarm_list.py $PrewarmList --pack $final
+    if ($resolvedPrewarmList) {
+        & python tools/pack_prewarm_list.py $resolvedPrewarmList --pack $final
         if ($LASTEXITCODE -ne 0) { throw "pack_prewarm_list failed (exit $LASTEXITCODE)" }
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))

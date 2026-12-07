@@ -648,3 +648,50 @@ test('worker attacher derives the pack list URL from shaderPackUrl; pipelineWarm
     attacher.list.destroy();
   }
 });
+
+test('loadWarmList / _queueEntries respects total _pipelines.size cap and skips modules when already full', () => {
+  // Build two disjoint lists with distinct shader modules.
+  const srcA = new PipelineWarmList({ store: null, logger: null, setTimeout: () => null });
+  const gpuA = makeDevice();
+  srcA.instrumentDevice(gpuA.device);
+  createSyntheticPipelines(gpuA.device, 100, 10);
+  gpuA.release();
+  const listA = encodeWarmList(srcA.buildWarmList().entries);
+  srcA.destroy();
+
+  const srcB = new PipelineWarmList({ store: null, logger: null, setTimeout: () => null });
+  const gpuB = makeDevice();
+  srcB.instrumentDevice(gpuB.device);
+  const vsExtra = gpuB.device.createShaderModule({ code: '@vertex fn v_extra() {} // ' + 'x'.repeat(256) });
+  const fsExtra = gpuB.device.createShaderModule({ code: '@fragment fn f_extra() {} // ' + 'y'.repeat(256) });
+  const bgl = gpuB.device.createBindGroupLayout({ entries: [{ binding: 0, visibility: 1, buffer: {} }] });
+  const layout = gpuB.device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+  gpuB.device.createRenderPipelineAsync({
+    layout,
+    vertex: { module: vsExtra, entryPoint: 'v_extra' },
+    fragment: { module: fsExtra, entryPoint: 'f_extra', targets: [{ format: 'rgba8unorm' }] },
+  });
+  gpuB.release();
+  const listB = encodeWarmList(srcB.buildWarmList().entries);
+  srcB.destroy();
+
+  // Title already recorded 3 of 5 maxPipelines: loading listA (10 pipelines) queues only 2.
+  const warm = new PipelineWarmList({ store: null, logger: null, setTimeout: () => null, maxPipelines: 5 });
+  const gpu = makeDevice();
+  warm.instrumentDevice(gpu.device);
+  createSyntheticPipelines(gpu.device, 0, 3);
+  gpu.release();
+  assert.equal(warm._pipelines.size, 3);
+  assert.equal(warm.loadWarmList(listA), 2);
+  assert.equal(warm._pipelines.size, 5);
+  assert.equal(warm.stats.loaded, 2);
+
+  // Now full (5/5): loading listB must return 0 early without adding its modules to _moduleBytes.
+  const modulesBefore = warm._modules.size;
+  const moduleBytesBefore = warm._moduleBytes;
+  assert.equal(warm.loadWarmList(listB), 0);
+  assert.equal(warm._pipelines.size, 5);
+  assert.equal(warm._modules.size, modulesBefore);
+  assert.equal(warm._moduleBytes, moduleBytesBefore);
+  warm.destroy();
+});
