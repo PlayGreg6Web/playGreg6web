@@ -22,19 +22,21 @@ use crate::convert::ShaderStage;
 use crate::rdna2::{
     Rdna2Detail, Rdna2Instruction, SENDMSG_ID_GS_ALLOC_REQ, mimg_addr_vgpr,
     mimg_bvh_addr_vgpr_count, sendmsg_id, sop2_src_pair_widths, sopc_src_pair_widths,
-    vop3_is_interp_f16,
+    vop2_is_madk, vop3_is_interp_f16,
 };
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, Terminator, classify_exec_mask_op};
 
 use super::compute_tgid::detect_compute_tg_size_sgpr;
+use super::dpp::{decode_dpp16, dpp_src0_operand, is_dpp_src0};
 use super::isa_helpers::{
-    CbvKey, MAX_SGPR_INDEX, ResourceKey, StorageDispatch, TexDim, checked_descriptor_sgpr,
-    checked_sgpr_reg, checked_vgpr_reg, mimg_addr_layout, mtbuf_load_components, mtbuf_storage_op,
-    mubuf_load_components, mubuf_storage_op, smem_load_dword_count, vop3p_is_ternary,
-    vopc_sdwab_sdst,
+    CbvKey, DsLdsOp, DsPlanOp, MAX_SGPR_INDEX, ResourceKey, StorageDispatch, TexDim,
+    checked_descriptor_sgpr, checked_sgpr_reg, checked_vgpr_reg, ds_plan_op, mimg_addr_layout,
+    mimg_effective_addr_vgpr_count, mtbuf_load_components, mtbuf_storage_op, mubuf_load_components,
+    mubuf_storage_op, smem_load_dword_count, vop3p_is_ternary, vopc_sdwab_sdst,
 };
 use super::origin_analysis::{initial_user_sgpr_base, initial_user_sgpr_limit};
 use super::origin_lattice::{decode_const_lane_index, sop1_reads_pair, sop1_writes_pair};
+use super::sdwa::decode_sdwa;
 use super::types::{CbvRefSource, WgslBindingSource};
 
 /// One contiguous (non-barrier-separated) block of scalar-read console user-data SGPRs backed by
@@ -52,6 +54,53 @@ pub(super) struct ScalarRootConstBlock {
 
 const INSTANCE_ID_VGPR: u8 = 3;
 const INSTANCE_ID_SRC: u16 = 256 + INSTANCE_ID_VGPR as u16;
+
+#[inline]
+fn vgpr_range_has_v3(base: u8, count: u8) -> bool {
+    (0..count).any(|d| checked_vgpr_reg(base, d) == Some(INSTANCE_ID_VGPR))
+}
+
+#[inline]
+fn buf_addr_has_v3(offen: bool, idxen: bool, vaddr: u8) -> bool {
+    ((offen || idxen) && vaddr == INSTANCE_ID_VGPR)
+        || (offen && idxen && checked_vgpr_reg(vaddr, 1) == Some(INSTANCE_ID_VGPR))
+}
+
+#[inline]
+fn mimg_addr_has_v3(vaddr: u8, nsize: u8, nsa_vaddrs: &[u8; 12], count: u8) -> bool {
+    (0..count).any(|a| mimg_addr_vgpr(vaddr, nsize, nsa_vaddrs, a) == Some(INSTANCE_ID_VGPR))
+}
+
+/// Resolve `(eff_src0, eff_src1, preserves_vdst)` for `VOP1`/`VOP2`/`VOPC` with SDWA/DPP.
+#[inline]
+fn decode_vop_ext_operands(src0: u16, vsrc1: u8, lit: Option<u32>, ext: bool) -> (u16, u16, bool) {
+    if ext && let Some(w1) = lit {
+        if src0 == 0xF9 {
+            let s = decode_sdwa(w1, vsrc1);
+            return (s.src0.src, s.src1.src, s.dst_sel < 6 && s.dst_unused >= 2);
+        }
+        if is_dpp_src0(src0) {
+            let preserves = src0 == 0xFA && {
+                let d = decode_dpp16(w1);
+                d.row_mask != 0xF
+                    || d.bank_mask != 0xF
+                    || (!d.bound_ctrl && matches!(d.dpp_ctrl, 0x101..=0x11F | 0x130 | 0x134 | 0x142 | 0x143))
+            };
+            return (dpp_src0_operand(w1), 256 + u16::from(vsrc1), preserves);
+        }
+    }
+    (src0, 256 + u16::from(vsrc1), false)
+}
+
+#[inline]
+const fn vop1_is_64_src(op: u8) -> bool {
+    matches!(op, 0x03 | 0x0F | 0x15 | 0x17..=0x1A | 0x2F | 0x31 | 0x34 | 0x3C..=0x3E)
+}
+
+#[inline]
+const fn vop1_is_64_dst(op: u8) -> bool {
+    matches!(op, 0x04 | 0x10 | 0x16..=0x1A | 0x2F | 0x31 | 0x34 | 0x3D | 0x3E)
+}
 
 /// Exact CFG-aware backward liveness check for whether a vertex shader reads `v3`
 /// (`SV_InstanceID`) before writing it along any reachable path from entry.
@@ -75,259 +124,229 @@ pub(super) fn detect_vs_uses_instance_index(
         if inst.truncated {
             return (false, false);
         }
-        let mut reads = false;
-        let mut writes = false;
+        let (mut reads, mut writes) = (false, false);
         match &inst.detail {
-            Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+            Rdna2Detail::Vop1 { op, vdst, src0, literal } => {
                 if matches!(*op, 0x00 | 0x1B | 0x41) {
                     return (false, false);
                 }
-                if *src0 == INSTANCE_ID_SRC {
-                    reads = true;
-                }
+                let (eff_s0, _, preserves) = decode_vop_ext_operands(*src0, 0, *literal, true);
+                reads |= eff_s0 == INSTANCE_ID_SRC || (vop1_is_64_src(*op) && eff_s0 == INSTANCE_ID_SRC - 1);
                 if *op == 0x65 {
-                    // v_swap_b32 vdst, vsrc0: reads and writes both operands.
                     if *vdst == INSTANCE_ID_VGPR {
                         reads = true;
                         writes = true;
                     }
-                    if *src0 == INSTANCE_ID_SRC {
-                        writes = true;
-                    }
-                } else if *op != 0x02 && *vdst == INSTANCE_ID_VGPR {
-                    writes = true;
+                    writes |= eff_s0 == INSTANCE_ID_SRC;
+                } else if *op != 0x02 {
+                    reads |= preserves && *vdst == INSTANCE_ID_VGPR;
+                    writes |= *vdst == INSTANCE_ID_VGPR
+                        || (vop1_is_64_dst(*op) && checked_vgpr_reg(*vdst, 1) == Some(INSTANCE_ID_VGPR));
                 }
             }
-            Rdna2Detail::Vopc { vsrc1, src0, .. } => {
-                reads = *src0 == INSTANCE_ID_SRC || *vsrc1 == INSTANCE_ID_VGPR;
+            Rdna2Detail::Vopc { op, vsrc1, src0, literal } => {
+                let (s0, s1, _) = decode_vop_ext_operands(*src0, *vsrc1, *literal, true);
+                let is_64 = matches!(*op, 0x20..=0x3F | 0xA0..=0xA8 | 0xB0..=0xB8 | 0xE0..=0xE7 | 0xF0..=0xF7);
+                reads = s0 == INSTANCE_ID_SRC
+                    || s1 == INSTANCE_ID_SRC
+                    || (is_64 && (s0 == INSTANCE_ID_SRC - 1 || (!matches!(*op, 0xA8 | 0xB8) && s1 == INSTANCE_ID_SRC - 1)));
             }
-            Rdna2Detail::Vop2 {
-                op,
-                vdst,
-                vsrc1,
-                src0,
-                ..
-            } => {
-                if *src0 == INSTANCE_ID_SRC || *vsrc1 == INSTANCE_ID_VGPR {
-                    reads = true;
-                }
-                if matches!(*op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C)
-                    && *vdst == INSTANCE_ID_VGPR
-                {
-                    reads = true;
-                }
-                if *vdst == INSTANCE_ID_VGPR {
-                    writes = true;
-                }
+            Rdna2Detail::Vop2 { op, vdst, vsrc1, src0, literal } => {
+                let (s0, s1, preserves) = decode_vop_ext_operands(*src0, *vsrc1, *literal, !vop2_is_madk(*op));
+                reads |= s0 == INSTANCE_ID_SRC
+                    || s1 == INSTANCE_ID_SRC
+                    || ((preserves || matches!(*op, 0x02 | 0x06 | 0x0D | 0x0E | 0x1F | 0x2B | 0x36 | 0x3C))
+                        && *vdst == INSTANCE_ID_VGPR);
+                writes |= *vdst == INSTANCE_ID_VGPR;
             }
-            Rdna2Detail::Vop3 {
-                op,
-                vdst,
-                src0,
-                src1,
-                src2,
-                ..
-            } => {
-                if matches!(*op, 0x180 | 0x19B | 0x1C1) || vop3_is_interp_f16(*op) {
+            Rdna2Detail::Vop3 { op, vdst, src0, src1, src2, .. } => {
+                if matches!(*op, 0x180 | 0x19B | 0x1C1) {
                     return (false, false);
                 }
-                if *src0 == INSTANCE_ID_SRC {
-                    reads = true;
+                if vop3_is_interp_f16(*op) {
+                    return (
+                        *src1 == INSTANCE_ID_SRC || (matches!(*op, 0x343 | 0x35A) && *src2 == INSTANCE_ID_SRC),
+                        *vdst == INSTANCE_ID_VGPR,
+                    );
                 }
                 let is_unary = (0x180..=0x1FF).contains(op);
+                let is_s0_64 = (is_unary && vop1_is_64_src((*op - 0x180) as u8))
+                    || matches!(*op, 0x020..=0x03F | 0x0A0..=0x0A8 | 0x0B0..=0x0B8 | 0x0E0..=0x0E7 | 0x0F0..=0x0F7 | 0x14C | 0x160 | 0x164 | 0x16E | 0x364 | 0x367 | 0x368);
+                reads |= *src0 == INSTANCE_ID_SRC || (is_s0_64 && *src0 == INSTANCE_ID_SRC - 1);
                 if !is_unary {
-                    if *src1 == INSTANCE_ID_SRC {
-                        reads = true;
-                    }
-                    if matches!(*op, 0x2FF..=0x301) && *src1 + 1 == INSTANCE_ID_SRC {
-                        reads = true;
-                    }
+                    let is_s1_64 = matches!(*op, 0x020..=0x03F | 0x0A0..=0x0A7 | 0x0B0..=0x0B7 | 0x0E0..=0x0E7 | 0x0F0..=0x0F7 | 0x14C | 0x160 | 0x164 | 0x16E | 0x2FF..=0x301 | 0x364 | 0x367);
+                    reads |= *src1 == INSTANCE_ID_SRC || (is_s1_64 && *src1 == INSTANCE_ID_SRC - 1);
                 }
-                let is_ternary = matches!(
-                    *op,
-                    0x100
-                        | 0x101
-                        | 0x128..=0x12A
-                        | 0x140..=0x165
-                        | 0x16D..=0x171
-                        | 0x178
-                        | 0x340..=0x35F
-                        | 0x36D..=0x372
-                        | 0x377
-                        | 0x378
-                );
-                if is_ternary && *src2 == INSTANCE_ID_SRC {
-                    reads = true;
+                if matches!(*op, 0x100 | 0x101 | 0x128..=0x12A | 0x140..=0x165 | 0x16D..=0x171 | 0x178 | 0x340..=0x35F | 0x36D..=0x373 | 0x377 | 0x378) {
+                    reads |= *src2 == INSTANCE_ID_SRC
+                        || (matches!(*op, 0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171) && *src2 == INSTANCE_ID_SRC - 1);
                 }
-                if matches!(*op, 0x102 | 0x106 | 0x11F | 0x12B | 0x136 | 0x13C | 0x1E5)
+                if matches!(*op, 0x102 | 0x106 | 0x10D | 0x10E | 0x11F | 0x12B | 0x136 | 0x13C | 0x1E5)
                     && *vdst == INSTANCE_ID_VGPR
                 {
                     reads = true;
                 }
                 // `v_writelane_b32` (0x361) only writes a per-lane spill slot, leaving `v_3` live.
                 if *op > 0xFF && !matches!(*op, 0x182 | 0x360 | 0x361) {
-                    if *vdst == INSTANCE_ID_VGPR {
-                        writes = true;
-                    }
-                    if *op == 0x1E5 && *src0 == INSTANCE_ID_SRC {
-                        writes = true;
-                    }
-                    if matches!(*op, 0x2FF..=0x301 | 0x364)
-                        && checked_vgpr_reg(*vdst, 1) == Some(INSTANCE_ID_VGPR)
-                    {
-                        writes = true;
-                    }
+                    let is_64_dst = (is_unary && vop1_is_64_dst((*op - 0x180) as u8))
+                        || matches!(*op, 0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x2FF..=0x301 | 0x364 | 0x367 | 0x368);
+                    writes |= *vdst == INSTANCE_ID_VGPR
+                        || (*op == 0x1E5 && *src0 == INSTANCE_ID_SRC)
+                        || (is_64_dst && checked_vgpr_reg(*vdst, 1) == Some(INSTANCE_ID_VGPR));
                 }
             }
-            Rdna2Detail::Vop3P {
-                op,
-                vdst,
-                src0,
-                src1,
-                src2,
-                ..
-            } => {
-                if *src0 == INSTANCE_ID_SRC
+            Rdna2Detail::Vop3P { op, vdst, src0, src1, src2, .. } => {
+                reads |= *src0 == INSTANCE_ID_SRC
                     || *src1 == INSTANCE_ID_SRC
                     || (vop3p_is_ternary(*op) && *src2 == INSTANCE_ID_SRC)
+                    || (matches!(*op, 0x21 | 0x22) && *vdst == INSTANCE_ID_VGPR);
+                writes |= *vdst == INSTANCE_ID_VGPR;
+            }
+            Rdna2Detail::Vintrp { op, vdst, vsrc, .. } => {
+                reads |= (matches!(*op, 0 | 1) && *vsrc == INSTANCE_ID_VGPR)
+                    || (*op == 1 && *vdst == INSTANCE_ID_VGPR);
+                writes |= *vdst == INSTANCE_ID_VGPR;
+            }
+            Rdna2Detail::Mubuf { op, offen, idxen, lds, vaddr, vdata, .. } => {
+                if let Some(atomic) = inst.atomic_info() {
+                    reads |= buf_addr_has_v3(*offen, *idxen, *vaddr)
+                        || vgpr_range_has_v3(*vdata, atomic.data_vgpr_count);
+                    if atomic.returns_value {
+                        writes |= vgpr_range_has_v3(*vdata, if atomic.is_64bit { 2 } else { 1 });
+                    }
+                } else if !vertex_storage_buf_insts.contains(&inst_idx)
+                    && let Some(comps) = mubuf_load_components(*op)
                 {
-                    reads = true;
-                }
-                if *vdst == INSTANCE_ID_VGPR {
-                    writes = true;
-                }
-            }
-            Rdna2Detail::Mubuf {
-                op,
-                offen,
-                idxen,
-                vaddr,
-                vdata,
-                ..
-            } => {
-                if !vertex_storage_buf_insts.contains(&inst_idx) {
-                    if let Some(comps) = mubuf_load_components(*op) {
-                        for d in 0..comps {
-                            if checked_vgpr_reg(*vdata, d) == Some(INSTANCE_ID_VGPR) {
-                                writes = true;
-                            }
-                        }
-                    }
+                    writes |= !*lds && vgpr_range_has_v3(*vdata, comps);
                 } else if let Some(buf_op) = mubuf_storage_op(*op) {
-                    if (*offen || *idxen) && *vaddr == INSTANCE_ID_VGPR {
-                        reads = true;
-                    }
-                    if *offen && *idxen && checked_vgpr_reg(*vaddr, 1) == Some(INSTANCE_ID_VGPR) {
-                        reads = true;
-                    }
-                    if !buf_op.is_store() {
-                        for d in 0..buf_op.vdata_count() {
-                            if checked_vgpr_reg(*vdata, d) == Some(INSTANCE_ID_VGPR) {
-                                writes = true;
-                            }
-                        }
+                    reads |= buf_addr_has_v3(*offen, *idxen, *vaddr);
+                    if buf_op.is_store() {
+                        reads |= vgpr_range_has_v3(*vdata, buf_op.vdata_count());
+                    } else if !*lds {
+                        writes |= vgpr_range_has_v3(*vdata, buf_op.vdata_count());
                     }
                 }
             }
-            Rdna2Detail::Mtbuf {
-                op,
-                offen,
-                idxen,
-                vaddr,
-                vdata,
-                ..
-            } => {
-                if !vertex_storage_buf_insts.contains(&inst_idx) {
-                    if let Some(comps) = mtbuf_load_components(*op) {
-                        for d in 0..comps {
-                            if checked_vgpr_reg(*vdata, d) == Some(INSTANCE_ID_VGPR) {
-                                writes = true;
-                            }
-                        }
-                    }
-                } else if let Some(buf_op) = mtbuf_storage_op(*op) {
-                    if (*offen || *idxen) && *vaddr == INSTANCE_ID_VGPR {
-                        reads = true;
-                    }
-                    if *offen && *idxen && checked_vgpr_reg(*vaddr, 1) == Some(INSTANCE_ID_VGPR) {
-                        reads = true;
-                    }
-                    if !buf_op.is_store() {
-                        for d in 0..buf_op.vdata_count() {
-                            if checked_vgpr_reg(*vdata, d) == Some(INSTANCE_ID_VGPR) {
-                                writes = true;
-                            }
-                        }
-                    }
-                }
-            }
-            Rdna2Detail::Mimg {
-                op,
-                dmask,
-                dim,
-                d16,
-                nsize,
-                vaddr,
-                nsa_vaddrs,
-                vdata,
-                ..
-            } => {
-                if let Some(layout) = mimg_addr_layout(*op) {
-                    let eff_mask = if *dmask == 0 { 0xF } else { *dmask };
-                    let comp_cnt = if layout.is_gather4 {
-                        4
+            Rdna2Detail::Mtbuf { op, offen, idxen, vaddr, vdata, .. } => {
+                if !vertex_storage_buf_insts.contains(&inst_idx)
+                    && let Some(comps) = mtbuf_load_components(*op)
+                {
+                    writes |= vgpr_range_has_v3(*vdata, comps);
+                } else if let Some((is_store, cnt)) = mtbuf_storage_op(*op)
+                    .map(|b| (b.is_store(), b.vdata_count()))
+                    .or_else(|| matches!(*op, 0x08..=0x0F).then(|| (*op >= 0x0C, ((*op & 3) + 1).div_ceil(2))))
+                {
+                    reads |= buf_addr_has_v3(*offen, *idxen, *vaddr);
+                    if is_store {
+                        reads |= vgpr_range_has_v3(*vdata, cnt);
                     } else {
-                        eff_mask.count_ones()
+                        writes |= vgpr_range_has_v3(*vdata, cnt);
+                    }
+                }
+            }
+            Rdna2Detail::Mimg { op, dmask, dim, a16, d16, nsize, vaddr, nsa_vaddrs, vdata, .. } => {
+                if let Some(addr_cnt) = mimg_bvh_addr_vgpr_count(*op, *a16) {
+                    reads |= mimg_addr_has_v3(*vaddr, *nsize, nsa_vaddrs, addr_cnt);
+                    writes |= vgpr_range_has_v3(*vdata, 4);
+                } else if *op == 0x0E {
+                    reads |= mimg_addr_has_v3(*vaddr, *nsize, nsa_vaddrs, 1);
+                    let comps = if *dmask == 0 { 4 } else { dmask.count_ones() };
+                    writes |= vgpr_range_has_v3(*vdata, if *d16 { comps.div_ceil(2) } else { comps } as u8);
+                } else if let Some(atomic) = inst.atomic_info() {
+                    let addr_vgprs = if *a16 {
+                        match *dim & 0x7 { 0 | 1 | 4 => 1, _ => 2 }
+                    } else {
+                        match *dim & 0x7 { 0 => 1, 1 | 4 => 2, 7 => 4, _ => 3 }
                     };
-                    let data_vgprs = if *d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
-                    if !layout.is_get_lod && !layout.is_store {
-                        let tex_dim = if layout.is_load {
+                    reads |= mimg_addr_has_v3(*vaddr, *nsize, nsa_vaddrs, addr_vgprs)
+                        || vgpr_range_has_v3(*vdata, atomic.data_vgpr_count);
+                    if atomic.returns_value {
+                        writes |= vgpr_range_has_v3(*vdata, if atomic.is_64bit { 2 } else { 1 });
+                    }
+                } else if let Some(layout) = mimg_addr_layout(*op) {
+                    let comps = if layout.is_gather4 || *dmask == 0 { 4 } else { dmask.count_ones() };
+                    let data_vgprs = if *d16 { comps.div_ceil(2) } else { comps } as u8;
+                    if !layout.is_get_lod {
+                        let td = if layout.is_load || layout.is_store {
                             TexDim::from_storage_mimg_dim(*dim)
                         } else {
                             TexDim::from_mimg_dim(*dim)
                         };
-                        let extra_grad = if layout.grad_off.is_some() && tex_dim.has_3d_grad() {
-                            2u8
-                        } else {
-                            0u8
-                        };
-                        let addr_vgprs = layout
-                            .total_vgprs
-                            .saturating_add(extra_grad)
-                            .saturating_add(tex_dim.extra_coord_vgprs());
-                        for a in 0..addr_vgprs {
-                            if mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a)
-                                == Some(INSTANCE_ID_VGPR)
-                            {
-                                reads = true;
-                            }
-                        }
+                        reads |= mimg_addr_has_v3(*vaddr, *nsize, nsa_vaddrs, mimg_effective_addr_vgpr_count(layout, *dim, td, *a16));
                     }
-                    if !layout.is_store {
-                        for d in 0..data_vgprs {
-                            if checked_vgpr_reg(*vdata, d) == Some(INSTANCE_ID_VGPR) {
-                                writes = true;
-                            }
-                        }
+                    if layout.is_store {
+                        reads |= vgpr_range_has_v3(*vdata, data_vgprs);
+                    } else {
+                        writes |= vgpr_range_has_v3(*vdata, data_vgprs);
                     }
                 }
             }
-            Rdna2Detail::Exp {
-                en, compr, vsrc, ..
-            } => {
-                if *compr {
-                    if ((*en & 0b0001) != 0 && vsrc[0] == INSTANCE_ID_VGPR)
-                        || ((*en & 0b0100) != 0 && vsrc[1] == INSTANCE_ID_VGPR)
-                    {
-                        reads = true;
+            Rdna2Detail::Flat { seg, op, lds, addr, data, saddr, vdst, .. } => {
+                let addr_cnt: u8 = if *seg == 0 || (*seg == 2 && *saddr == 0x7F) { 2 } else { 1 };
+                reads |= vgpr_range_has_v3(*addr, addr_cnt);
+                if let Some(atomic) = inst.atomic_info() {
+                    reads |= vgpr_range_has_v3(*data, atomic.data_vgpr_count);
+                    if atomic.returns_value {
+                        writes |= vgpr_range_has_v3(*vdst, if atomic.is_64bit { 2 } else { 1 });
                     }
-                } else {
-                    for (idx, &reg) in vsrc.iter().enumerate() {
-                        if (*en & (1 << idx)) != 0 && reg == INSTANCE_ID_VGPR {
-                            reads = true;
+                } else if matches!(*op, 0x18..=0x1F) {
+                    let cnt: u8 = match *op { 0x1D => 2, 0x1F => 3, 0x1E => 4, _ => 1 };
+                    reads |= vgpr_range_has_v3(*data, cnt);
+                } else if matches!(*op, 0x08..=0x0F) && (!*lds || *seg == 1) {
+                    let cnt: u8 = match *op { 0x0D => 2, 0x0F => 3, 0x0E => 4, _ => 1 };
+                    writes |= vgpr_range_has_v3(*vdst, cnt);
+                } else if matches!(*op, 0x20..=0x27) && (!*lds || *seg == 1) && *vdst == INSTANCE_ID_VGPR {
+                    reads = true;
+                    writes = true;
+                }
+            }
+            Rdna2Detail::Ds { op, addr, data0, data1, vdst, .. } => {
+                if matches!(*op, 0x35 | 0x3D) {
+                    reads |= *addr == INSTANCE_ID_VGPR;
+                    writes |= *vdst == INSTANCE_ID_VGPR;
+                } else if matches!(*op, 0xB2 | 0xB3 | 0xB5 | 0xB6) {
+                    reads |= *addr == INSTANCE_ID_VGPR || *data0 == INSTANCE_ID_VGPR;
+                    writes |= *vdst == INSTANCE_ID_VGPR;
+                } else if matches!(*op, 0x15 | 0x55) {
+                    reads |= *addr == INSTANCE_ID_VGPR || *data0 == INSTANCE_ID_VGPR;
+                    writes |= *op == 0x55 && *vdst == INSTANCE_ID_VGPR;
+                } else if let Some(plan_op) = ds_plan_op(*op) {
+                    if !matches!(plan_op, DsPlanOp::Append | DsPlanOp::WriteAddTid | DsPlanOp::ReadAddTid) {
+                        reads |= *addr == INSTANCE_ID_VGPR;
+                    }
+                    match plan_op {
+                        DsPlanOp::Lowerable(DsLdsOp::ReadContiguous(n)) => writes |= vgpr_range_has_v3(*vdst, n),
+                        DsPlanOp::Lowerable(DsLdsOp::Read2 { .. }) => writes |= vgpr_range_has_v3(*vdst, 2),
+                        DsPlanOp::Read2B64 { .. } => writes |= vgpr_range_has_v3(*vdst, 4),
+                        DsPlanOp::Lowerable(DsLdsOp::WriteContiguous(n)) => reads |= vgpr_range_has_v3(*data0, n),
+                        DsPlanOp::Lowerable(DsLdsOp::Write2 { .. }) => reads |= *data0 == INSTANCE_ID_VGPR || *data1 == INSTANCE_ID_VGPR,
+                        DsPlanOp::Write2B64 { .. } => reads |= vgpr_range_has_v3(*data0, 2) || vgpr_range_has_v3(*data1, 2),
+                        DsPlanOp::Lowerable(DsLdsOp::Atomic { returns_value, .. })
+                        | DsPlanOp::SignedAtomic { returns_value, .. } => {
+                            reads |= *data0 == INSTANCE_ID_VGPR;
+                            writes |= returns_value && *vdst == INSTANCE_ID_VGPR;
                         }
+                        DsPlanOp::Cmpst { returns_value } => {
+                            reads |= *data0 == INSTANCE_ID_VGPR || *data1 == INSTANCE_ID_VGPR;
+                            writes |= returns_value && *vdst == INSTANCE_ID_VGPR;
+                        }
+                        DsPlanOp::WriteD16Hi | DsPlanOp::WriteAddTid => reads |= *data0 == INSTANCE_ID_VGPR,
+                        DsPlanOp::ReadD16 { .. } => {
+                            reads |= *vdst == INSTANCE_ID_VGPR;
+                            writes |= *vdst == INSTANCE_ID_VGPR;
+                        }
+                        DsPlanOp::Append | DsPlanOp::OrderedCount | DsPlanOp::ReadAddTid => writes |= *vdst == INSTANCE_ID_VGPR,
+                        DsPlanOp::Lowerable(DsLdsOp::Swizzle | DsLdsOp::Permute | DsLdsOp::BPermute) => {}
                     }
                 }
+            }
+            Rdna2Detail::Exp { en, compr, vsrc, .. } => {
+                reads |= if *compr {
+                    ((*en & 0b0001) != 0 && vsrc[0] == INSTANCE_ID_VGPR)
+                        || ((*en & 0b0100) != 0 && vsrc[1] == INSTANCE_ID_VGPR)
+                } else {
+                    vsrc.iter().enumerate().any(|(i, &r)| (*en & (1 << i)) != 0 && r == INSTANCE_ID_VGPR)
+                };
             }
             _ => {}
         }

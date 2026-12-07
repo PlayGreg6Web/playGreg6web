@@ -73,7 +73,6 @@
     "runtime/wasm_boot.cpp": 2233,
     "server/serve_local.py": 4472,
     "shaders/src/binding_pack_ro_pack.rs": 2629,
-    "shaders/src/binding_pack_st_spill.rs": 2250,
     "shaders/src/convert.rs": 2330,
     "shaders/src/dxbc.rs": 2330,
     "shaders/src/ir_opt/algebraic.rs": 2133,

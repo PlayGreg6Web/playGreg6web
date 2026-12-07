@@ -310,20 +310,50 @@ fn compute_const_target_guards(
                             unsafe_for_const_target[right.index()] = true;
                         }
                     }
-                    BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
-                        if scalar_kind == Some(ScalarKind::Uint) {
-                            if matches!(
+                    BinaryOperator::ShiftRight => {
+                        if matches!(
+                            func.expressions[*right],
+                            Expression::Literal(Literal::U32(k)) if k < 32
+                        ) {
+                            // `u32 >> k` and `i32 >> k` with literal `k < 32` are total in WGSL.
+                        } else if matches!(func.expressions[*right], Expression::Load { .. }) {
+                            used_as_u32_shift_amount[right.index()] = true;
+                            unsafe_for_const_target[left.index()] = true;
+                        } else {
+                            unsafe_for_const_target[left.index()] = true;
+                            unsafe_for_const_target[right.index()] = true;
+                        }
+                    }
+                    BinaryOperator::ShiftLeft => {
+                        if matches!(
+                            func.expressions[*right],
+                            Expression::Literal(Literal::U32(0))
+                        ) || (scalar_kind == Some(ScalarKind::Uint)
+                            && matches!(
                                 func.expressions[*right],
                                 Expression::Literal(Literal::U32(k)) if k < 32
-                            ) {
-                                // `u32 << k` and `u32 >> k` with literal `k < 32` are total in WGSL.
-                            } else if matches!(func.expressions[*right], Expression::Load { .. }) {
-                                used_as_u32_shift_amount[right.index()] = true;
-                                unsafe_for_const_target[left.index()] = true;
-                            } else {
-                                unsafe_for_const_target[left.index()] = true;
-                                unsafe_for_const_target[right.index()] = true;
-                            }
+                            ))
+                        {
+                            // `x << 0u` is total in WGSL; for `u32 << k` (`k < 32`), allow
+                            // forwarding into `left` so `simplify` folds constants (and
+                            // `wgsl_safety` wraps `right` if an overflowing const shift survives).
+                        } else if matches!(
+                            func.expressions[*right],
+                            Expression::Literal(Literal::U32(k)) if k < 32
+                        ) {
+                            // Signed `const_left << k` (`1 <= k < 32`) overflows WGSL const-eval
+                            // when shifting out sign-changing bits.
+                            unsafe_for_const_target[left.index()] = true;
+                        } else if matches!(func.expressions[*right], Expression::Load { .. })
+                            && !matches!(
+                                func.expressions[*left],
+                                Expression::Literal(_)
+                                    | Expression::Constant(_)
+                                    | Expression::ZeroValue(_)
+                            )
+                        {
+                            used_as_u32_shift_amount[right.index()] = true;
+                            unsafe_for_const_target[left.index()] = true;
                         } else {
                             unsafe_for_const_target[left.index()] = true;
                             unsafe_for_const_target[right.index()] = true;

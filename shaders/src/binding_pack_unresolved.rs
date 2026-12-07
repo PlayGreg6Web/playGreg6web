@@ -76,11 +76,15 @@ impl OverLimitPressure {
             return None;
         }
         let excess_ub = counts.uniform_buffers.saturating_sub(limits.max_uniform_buffers);
+        let need_st_spill_sb = counts.storage_textures > limits.max_storage_textures
+            && counts.storage_buffers >= limits.max_storage_buffers;
         let need_sb = counts.storage_buffers > limits.max_storage_buffers
+            || need_st_spill_sb
             || (excess_ub > 0
                 && counts.storage_buffers.saturating_add(excess_ub) > limits.max_storage_buffers);
         let need_ub = counts.uniform_buffers > limits.max_uniform_buffers
-            || counts.storage_buffers > limits.max_storage_buffers;
+            || counts.storage_buffers > limits.max_storage_buffers
+            || need_st_spill_sb;
         let need_st = counts.storage_textures > limits.max_storage_textures;
         let need_tex = counts.sampled_textures > limits.max_sampled_textures
             || counts.storage_textures > limits.max_storage_textures;
@@ -430,7 +434,9 @@ fn fold_unresolved_cbv_across_address_spaces(
     limits: StageBindingLimits,
 ) -> (usize, usize) {
     let over_ub = counts.uniform_buffers > limits.max_uniform_buffers;
-    let over_sb = counts.storage_buffers > limits.max_storage_buffers;
+    let need_st_spill_sb = counts.storage_textures > limits.max_storage_textures
+        && counts.storage_buffers >= limits.max_storage_buffers;
+    let over_sb = counts.storage_buffers > limits.max_storage_buffers || need_st_spill_sb;
     if (!over_ub && !over_sb) || module.global_variables.len() < 2 || bindings.len() < 2 {
         return (0, 0);
     }

@@ -250,8 +250,18 @@ pub(super) fn recover_canonical_cselect_post_step(
         let Some(dst) = checked_tracked_sgpr_reg(*sdst, lane) else { continue };
         if !matches!(state.sgpr_origin(dst), SgprOrigin::Unknown | SgprOrigin::DivergentDesc { .. }) { continue; }
         let (Some(r0), Some(r1)) = (checked_tracked_sgpr_reg(*ssrc0, lane), checked_tracked_sgpr_reg(*ssrc1, lane)) else { continue };
-        if let Some(j) = try_join_canonical_pair(pre_origins[usize::from(r0)], pre_origins[usize::from(r1)], def_aliases.as_deref_mut(), Some(cbv2_pool)) {
+        if let Some(j) = try_join_canonical_pair(
+            pre_origins[usize::from(r0)],
+            pre_origins[usize::from(r1)],
+            def_aliases.as_deref_mut(),
+            Some(cbv2_pool),
+        ) && !matches!(j, SgprOrigin::Unknown | SgprOrigin::Unwritten)
+        {
+            let saved_bound = state.sgpr_bound(dst);
             state.set_sgpr_origin(dst, j);
+            if saved_bound > 0 {
+                state.set_sgpr_bound(dst, saved_bound);
+            }
         }
     }
 }

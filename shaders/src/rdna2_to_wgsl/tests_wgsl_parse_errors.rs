@@ -6,13 +6,15 @@
 
 use naga::{
     AddressSpace, BinaryOperator, Block, Expression, Function, FunctionArgument, FunctionResult,
-    GlobalVariable, Literal, LocalVariable, MathFunction, Module, Range, ResourceBinding, Scalar,
-    ScalarKind, ShaderStage, Span, Statement, StorageAccess, Type, TypeInner, VectorSize,
+    GlobalVariable, Handle, Literal, LocalVariable, MathFunction, Module, Range, ResourceBinding,
+    Scalar, ScalarKind, ShaderStage, Span, Statement, StorageAccess, Type, TypeInner, VectorSize,
 };
 
+use super::ir_state::IrEmitter;
+use super::plan::plan_program;
 use super::tests::{
     assert_naga_wgsl_valid, enc_exp, enc_mubuf, enc_sop1, enc_sop2, enc_sopp, enc_vop1, enc_vop2,
-    enc_vopc, words_to_bytes,
+    enc_vop3, enc_vopc, words_to_bytes,
 };
 use super::types::{Rdna2StageOverride, Rdna2TranslateOptions};
 use super::wgsl_emit::{translate_rdna2_to_wgsl, validate_emitted_wgsl_structure};
@@ -20,6 +22,7 @@ use crate::ir_opt::{
     optimize_module, sanitize_module_float_literals_and_const_bitcasts,
     validate_module_expression_scopes,
 };
+use crate::rdna2::{analyze_instructions, decode_program};
 
 fn branch_simm(inst_byte: usize, target_byte: usize) -> u16 {
     let delta_bytes = target_byte as isize - (inst_byte as isize + 4);
@@ -1047,4 +1050,424 @@ fn wgsl_structure_validator_rejects_suffixed_nonfinite_float_tokens() {
             "non-finite float literal `{tok}` must be rejected by validate_emitted_wgsl_structure"
         );
     }
+}
+
+#[test]
+fn const_shift_left_overflow_in_vgpr_bitcast_never_fails_wgsl_parse() {
+    // Reproduces both unsigned and signed const-eval `<<` overflow patterns:
+    //   v_lshl_or_b32 v0, -1, 16, 0      -> (0xFFFF_FFFFu << (16u & 31u)) | 0u
+    //   s_sext_i32_i16 s0, 0x8000        -> (0x8000i << 16u) >> 16u
+    //   v_mov_b32 v1, s0
+    //   exp mrt0, v0, v1, v0, v1 done
+    //   s_endpgm
+    let mut words = Vec::new();
+    // v_lshl_or_b32 v0, -1 (inline 193), 16 (inline 128+16), 0 (inline 128)
+    words.extend_from_slice(&enc_vop3(0x36F, 0, 193, 128 + 16, 128, false, 0, 0, 0));
+    // s_sext_i32_i16 s0, 0x8000 (SOP1 op 0x1A, ssrc0 = 255 + literal word)
+    words.push(enc_sop1(0x1A, 0, 255));
+    words.push(0x0000_8000u32);
+    // v_mov_b32 v1, s0
+    words.push(enc_vop1(0x01, 1, 0));
+    // exp mrt0, v0, v1, v0, v1 done
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, false, [0, 1, 0, 1]));
+    // s_endpgm
+    words.push(enc_sopp(0x01, 0));
+
+    let bytes = words_to_bytes(&words);
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Pixel,
+        ..Default::default()
+    };
+
+    // 1. Full pipeline (with `optimize_module` + `wgsl_safety`).
+    let out = translate_rdna2_to_wgsl(&bytes, &opts)
+        .expect("optimized RDNA2 translation with const shift-left overflow must succeed");
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // 2. Unoptimized lowering + `wgsl_safety` alone (without `optimize_module`).
+    let instructions = decode_program(&bytes);
+    let summary = analyze_instructions(&bytes, &instructions);
+    let plan = plan_program(&bytes, &summary, &instructions, &opts);
+    let active = &instructions[..plan.active_inst_count];
+    let mut emitter = IrEmitter::new(&plan);
+    for (inst_idx, inst) in active.iter().enumerate() {
+        emitter.translate_instruction(inst_idx, inst);
+    }
+    let (mut unopt_module, ..) = emitter.finish(plan.entry_point.clone());
+    sanitize_module_float_literals_and_const_bitcasts(&mut unopt_module);
+    let unopt_wgsl = validate_and_emit_naga_module(&unopt_module);
+    validate_emitted_wgsl_structure(&unopt_wgsl, &plan.entry_point)
+        .expect("unoptimized sanitized WGSL must pass structural validation");
+}
+
+#[test]
+fn wgsl_safety_sanitizes_const_shift_overflow_and_div_overflow_in_entry_and_helper() {
+    fn build_unsafe_ops_body(
+        f: &mut Function,
+        runtime_x: Handle<Expression>,
+        vec2_u32_ty: Handle<Type>,
+    ) -> Handle<Expression> {
+        let u_all1 = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(0xFFFF_FFFF)), Span::UNDEFINED);
+        let u16 = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(16)), Span::UNDEFINED);
+        let u31 = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(31)), Span::UNDEFINED);
+        let u_msb = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(0x8000_0000)), Span::UNDEFINED);
+        let u_one = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+        let u_two = f
+            .expressions
+            .append(Expression::Literal(Literal::U32(2)), Span::UNDEFINED);
+        let i_one = f
+            .expressions
+            .append(Expression::Literal(Literal::I32(1)), Span::UNDEFINED);
+        let i_8000 = f
+            .expressions
+            .append(Expression::Literal(Literal::I32(0x8000)), Span::UNDEFINED);
+        let i_min = f
+            .expressions
+            .append(Expression::Literal(Literal::I32(i32::MIN)), Span::UNDEFINED);
+        let i_neg1 = f
+            .expressions
+            .append(Expression::Literal(Literal::I32(-1)), Span::UNDEFINED);
+
+        // 0xFFFF_FFFFu << 16u
+        let shl_u = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ShiftLeft,
+                left: u_all1,
+                right: u16,
+            },
+            Span::UNDEFINED,
+        );
+        // 1i << 31u
+        let shl_i1 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ShiftLeft,
+                left: i_one,
+                right: u31,
+            },
+            Span::UNDEFINED,
+        );
+        // 0x8000i << 16u
+        let shl_i2 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ShiftLeft,
+                left: i_8000,
+                right: u16,
+            },
+            Span::UNDEFINED,
+        );
+        // vec2<u32>(0x8000_0000u, 1u) * vec2<u32>(2u)
+        let v_lhs = f.expressions.append(
+            Expression::Compose {
+                ty: vec2_u32_ty,
+                components: vec![u_msb, u_one],
+            },
+            Span::UNDEFINED,
+        );
+        let v_rhs = f.expressions.append(
+            Expression::Splat {
+                size: VectorSize::Bi,
+                value: u_two,
+            },
+            Span::UNDEFINED,
+        );
+        let v_mul = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Multiply,
+                left: v_lhs,
+                right: v_rhs,
+            },
+            Span::UNDEFINED,
+        );
+        let v_mul_x = f.expressions.append(
+            Expression::AccessIndex {
+                base: v_mul,
+                index: 0,
+            },
+            Span::UNDEFINED,
+        );
+        let v_mul_y = f.expressions.append(
+            Expression::AccessIndex {
+                base: v_mul,
+                index: 1,
+            },
+            Span::UNDEFINED,
+        );
+        // x << (16u + 16u)
+        let sh32_a = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Add,
+                left: u16,
+                right: u16,
+            },
+            Span::UNDEFINED,
+        );
+        let x_shl = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ShiftLeft,
+                left: runtime_x,
+                right: sh32_a,
+            },
+            Span::UNDEFINED,
+        );
+        // x >> (16u + 16u)
+        let sh32_b = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Add,
+                left: u16,
+                right: u16,
+            },
+            Span::UNDEFINED,
+        );
+        let x_shr = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ShiftRight,
+                left: runtime_x,
+                right: sh32_b,
+            },
+            Span::UNDEFINED,
+        );
+        // i32::MIN / -1i
+        let div_ovf = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Divide,
+                left: i_min,
+                right: i_neg1,
+            },
+            Span::UNDEFINED,
+        );
+        // i32::MIN % -1i
+        let mod_ovf = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Modulo,
+                left: i_min,
+                right: i_neg1,
+            },
+            Span::UNDEFINED,
+        );
+
+        let i_xor1 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: shl_i1,
+                right: shl_i2,
+            },
+            Span::UNDEFINED,
+        );
+        let i_xor2 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: i_xor1,
+                right: div_ovf,
+            },
+            Span::UNDEFINED,
+        );
+        let i_xor3 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: i_xor2,
+                right: mod_ovf,
+            },
+            Span::UNDEFINED,
+        );
+        let i_as_u = f.expressions.append(
+            Expression::As {
+                expr: i_xor3,
+                kind: ScalarKind::Uint,
+                convert: None,
+            },
+            Span::UNDEFINED,
+        );
+        let u1 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: shl_u,
+                right: v_mul_x,
+            },
+            Span::UNDEFINED,
+        );
+        let u2 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: u1,
+                right: v_mul_y,
+            },
+            Span::UNDEFINED,
+        );
+        let u3 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: u2,
+                right: x_shl,
+            },
+            Span::UNDEFINED,
+        );
+        let u4 = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: u3,
+                right: x_shr,
+            },
+            Span::UNDEFINED,
+        );
+        let acc = f.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::ExclusiveOr,
+                left: u4,
+                right: i_as_u,
+            },
+            Span::UNDEFINED,
+        );
+        f.body.push(
+            Statement::Emit(Range::new_from_bounds(shl_u, acc)),
+            Span::UNDEFINED,
+        );
+        acc
+    }
+
+    let mut module = Module::default();
+    let u32_ty = module.types.insert(
+        Type {
+            name: None,
+            inner: TypeInner::Scalar(Scalar::U32),
+        },
+        Span::UNDEFINED,
+    );
+    let vec2_u32_ty = module.types.insert(
+        Type {
+            name: None,
+            inner: TypeInner::Vector {
+                size: VectorSize::Bi,
+                scalar: Scalar::U32,
+            },
+        },
+        Span::UNDEFINED,
+    );
+    let buf_gv = module.global_variables.append(
+        GlobalVariable {
+            name: Some("buf".into()),
+            space: AddressSpace::Storage {
+                access: StorageAccess::LOAD | StorageAccess::STORE,
+            },
+            binding: Some(ResourceBinding {
+                group: 0,
+                binding: 0,
+            }),
+            ty: u32_ty,
+            init: None,
+            memory_decorations: naga::MemoryDecorations::empty(),
+        },
+        Span::UNDEFINED,
+    );
+
+    let mut helper = Function {
+        name: Some("helper_unsafe_const_ops".into()),
+        arguments: vec![FunctionArgument {
+            name: Some("x".into()),
+            ty: u32_ty,
+            binding: None,
+        }],
+        result: Some(FunctionResult {
+            ty: u32_ty,
+            binding: None,
+        }),
+        ..Function::default()
+    };
+    let helper_arg = helper
+        .expressions
+        .append(Expression::FunctionArgument(0), Span::UNDEFINED);
+    let helper_ret = build_unsafe_ops_body(&mut helper, helper_arg, vec2_u32_ty);
+    helper.body.push(
+        Statement::Return {
+            value: Some(helper_ret),
+        },
+        Span::UNDEFINED,
+    );
+    let helper_h = module.functions.append(helper, Span::UNDEFINED);
+
+    let mut ep = Function {
+        name: Some("main".into()),
+        ..Function::default()
+    };
+    let buf_ptr = ep
+        .expressions
+        .append(Expression::GlobalVariable(buf_gv), Span::UNDEFINED);
+    let runtime_x = ep
+        .expressions
+        .append(Expression::Load { pointer: buf_ptr }, Span::UNDEFINED);
+    ep.body.push(
+        Statement::Emit(Range::new_from_bounds(runtime_x, runtime_x)),
+        Span::UNDEFINED,
+    );
+    let helper_res = ep
+        .expressions
+        .append(Expression::CallResult(helper_h), Span::UNDEFINED);
+    ep.body.push(
+        Statement::Call {
+            function: helper_h,
+            arguments: vec![runtime_x],
+            result: Some(helper_res),
+        },
+        Span::UNDEFINED,
+    );
+    let ep_res = build_unsafe_ops_body(&mut ep, runtime_x, vec2_u32_ty);
+    let combined = ep.expressions.append(
+        Expression::Binary {
+            op: BinaryOperator::ExclusiveOr,
+            left: ep_res,
+            right: helper_res,
+        },
+        Span::UNDEFINED,
+    );
+    ep.body.push(
+        Statement::Emit(Range::new_from_bounds(combined, combined)),
+        Span::UNDEFINED,
+    );
+    ep.body.push(
+        Statement::Store {
+            pointer: buf_ptr,
+            value: combined,
+        },
+        Span::UNDEFINED,
+    );
+
+    module.entry_points.push(naga::EntryPoint {
+        name: "main".into(),
+        stage: ShaderStage::Compute,
+        early_depth_test: None,
+        workgroup_size: [1, 1, 1],
+        workgroup_size_overrides: None,
+        function: ep,
+        mesh_info: None,
+        task_payload: None,
+        incoming_ray_payload: None,
+    });
+
+    // 1. Direct sanitizer-only validation (exercises every const shift/div wrap in entry + helper).
+    let mut raw = module.clone();
+    sanitize_module_float_literals_and_const_bitcasts(&mut raw);
+    let raw_wgsl = validate_and_emit_naga_module(&raw);
+    validate_emitted_wgsl_structure(&raw_wgsl, "main")
+        .expect("sanitized raw WGSL must pass structural validation");
+    assert!(
+        raw_wgsl.contains("pg6_runtime_uint")
+            && raw_wgsl.contains("pg6_runtime_sint")
+            && raw_wgsl.contains("_pg6_rt_spill_"),
+        "expected runtime identity helpers in entry point and spill locals in helper:\n{raw_wgsl}"
+    );
+
+    // 2. Full `optimize_module` + scope validation + Naga validation + WGSL round-trip parse+validate.
+    optimize_module(&mut module);
+    let opt_wgsl = validate_and_emit_naga_module(&module);
+    validate_emitted_wgsl_structure(&opt_wgsl, "main")
+        .expect("optimized WGSL must pass structural validation");
 }

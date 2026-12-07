@@ -264,6 +264,7 @@ pub(super) fn try_strength_reduce_unsigned_pow2(
     right: Handle<Expression>,
     result_ty: Option<&TypeInner>,
     resolved: &[Option<TypeInner>],
+    is_const: &[bool],
     func: &Function,
 ) -> Option<Rewrite> {
     let res_ty = result_ty?;
@@ -312,6 +313,11 @@ pub(super) fn try_strength_reduce_unsigned_pow2(
                 && let Some(k) = extract_u32_pow2_const(ctx, func, right, vec_size)
             {
                 let shift = k.trailing_zeros();
+                // Do not strength-reduce `const * 2^s` into `const << s`: `u32 * 2^s` wraps in
+                // WGSL const-eval while `u32 << s` (`s > 0`) overflows when shifting out 1-bits.
+                if is_const[left.index()] && shift > 0 {
+                    return None;
+                }
                 return (shift < 32).then_some(Rewrite::BinaryWithU32Const {
                     op: BinaryOperator::ShiftLeft,
                     left,
@@ -324,6 +330,9 @@ pub(super) fn try_strength_reduce_unsigned_pow2(
                 && let Some(k) = extract_u32_pow2_const(ctx, func, left, vec_size)
             {
                 let shift = k.trailing_zeros();
+                if is_const[right.index()] && shift > 0 {
+                    return None;
+                }
                 return (shift < 32).then_some(Rewrite::BinaryWithU32Const {
                     op: BinaryOperator::ShiftLeft,
                     left: right,

@@ -1080,6 +1080,17 @@ pub(super) fn step_sop2_u32(
         let next_bound: u8 = match *op {
             // s_min_u32 / s_and_b32: unsigned result is <= both operands.
             0x07 | 0x0E => tighten_bound(b0, b1),
+            // s_andn2_b32: `x & !y <= x` and `<= !y`.
+            0x14 => {
+                if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
+                    1
+                } else {
+                    let mask_b = c1
+                        .filter(|&m| (!m) < max_cap_u32)
+                        .map_or(0, |m| ((!m) + 1) as u8);
+                    tighten_bound(b0, mask_b)
+                }
+            }
             // s_min_i32: preserve on self-min; tighten when one side already has a
             // non-negative bound and the other is a small non-negative constant.
             0x06 => {
@@ -1128,10 +1139,12 @@ pub(super) fn step_sop2_u32(
                     0
                 }
             }
-            // s_max_i32 / s_max_u32 with 0 preserves an existing non-negative upper bound.
+            // s_max_i32 / s_max_u32: bounded when both arms have non-negative bounds or with 0.
             0x08 | 0x09 => {
                 if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
                     state.sgpr_bound(*ssrc0)
+                } else if b0 > 0 && b1 > 0 {
+                    b0.max(b1)
                 } else if c1 == Some(0) {
                     b0
                 } else if c0 == Some(0) {
@@ -1140,9 +1153,98 @@ pub(super) fn step_sop2_u32(
                     0
                 }
             }
-            // Self-identity preserves an existing bound.
-            0x10 if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR => {
-                state.sgpr_bound(*ssrc0)
+            // s_add_u32 / s_add_i32 / s_or_b32: `(x + y)` and `(x | y) <= (b0 - 1) + (b1 - 1)`.
+            0x00 | 0x02 | 0x10 => {
+                if *op == 0x10 && *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
+                    b0
+                } else if b0 > 0 && b1 > 0 {
+                    let sum = u32::from(b0) + u32::from(b1) - 1;
+                    if sum <= max_cap_u32 { sum as u8 } else { 0 }
+                } else {
+                    0
+                }
+            }
+            // s_sub_u32 / s_sub_i32: subtracting 0 preserves bound; self-sub is 0.
+            0x01 | 0x03 => {
+                if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
+                    1
+                } else if c1 == Some(0) {
+                    b0
+                } else {
+                    0
+                }
+            }
+            // s_lshr_b32: high shift (>= 29) bounds unconditionally; known `b0` tightens via shift.
+            0x20 => {
+                if let Some(raw_sh) = c1 {
+                    let sh = raw_sh & 31;
+                    let uncond_b = if sh >= 29 { 1u8 << (32 - sh) } else { 0 };
+                    let from_b0 = if b0 > 0 {
+                        ((u32::from(b0 - 1) >> sh) + 1) as u8
+                    } else {
+                        0
+                    };
+                    tighten_bound(uncond_b, from_b0)
+                } else {
+                    0
+                }
+            }
+            // s_ashr_i32: `0 <= x <= 7` has sign bit 0, so arithmetic shift equals logical shift.
+            0x22 => {
+                if b0 > 0
+                    && let Some(raw_sh) = c1
+                {
+                    ((u32::from(b0 - 1) >> (raw_sh & 31)) + 1) as u8
+                } else {
+                    0
+                }
+            }
+            // s_lshl_b32: bounded if `((b0 - 1) << sh) < 8` without 32-bit wrap.
+            0x1E => {
+                if b0 > 0
+                    && let Some(raw_sh) = c1
+                {
+                    let sh = raw_sh & 31;
+                    if sh < 31 {
+                        let max_out = u64::from(b0 - 1) << sh;
+                        if max_out < u64::from(MAX_BOUNDED_CBV_HEAP_ELEMS) {
+                            (max_out + 1) as u8
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            }
+            // s_mul_i32: product of two small non-negative bounded operands.
+            0x26 => {
+                if b0 > 0 && b1 > 0 {
+                    let max_out = (u32::from(b0) - 1) * (u32::from(b1) - 1);
+                    if max_out < max_cap_u32 {
+                        (max_out + 1) as u8
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            }
+            // s_lshl{1..4}_add_u32: `(x << k) + y`.
+            0x2E..=0x31 => {
+                if b0 > 0 && b1 > 0 {
+                    let k = u32::from(*op - 0x2E) + 1;
+                    let max_out = ((u32::from(b0) - 1) << k) + (u32::from(b1) - 1);
+                    if max_out < max_cap_u32 {
+                        (max_out + 1) as u8
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
             }
             _ => 0,
         };

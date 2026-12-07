@@ -428,6 +428,48 @@ pub(super) fn step_smem_sload(
         *offset,
         cbv2_pool,
     );
+    let sload_bounded_cbv = if is_dynamic
+        && count == 1
+        && let Some((cbv, base_off)) = sload_cbv_base
+        && let Some((idx_sgpr, base_byte_offset, max_elems, idx_shifted_by_2)) =
+            match soffset_origin {
+                SgprOrigin::BoundedByteOffset {
+                    idx_sgpr,
+                    base_byte_offset,
+                    max_elems,
+                    idx_shifted_by_2,
+                } => Some((idx_sgpr, base_byte_offset, max_elems, idx_shifted_by_2)),
+                SgprOrigin::ScaledUserSgpr {
+                    user_sgpr,
+                    stride: 4,
+                    byte_offset: 0,
+                    ..
+                } if user_sgpr <= u32::from(MAX_TRACKED_SGPR)
+                    && state.sgpr_bound(user_sgpr as u8) > 0 =>
+                {
+                    Some((user_sgpr as u8, 0, state.sgpr_bound(user_sgpr as u8), false))
+                }
+                _ => None,
+            }
+    {
+        let eff_base = base_off.saturating_add(*offset);
+        if eff_base >= 0 && eff_base % 4 == 0 {
+            base_byte_offset.checked_add(eff_base as u32).map(|total_base| {
+                SgprOrigin::BoundedCbvDword {
+                    load_inst_idx: inst_idx,
+                    idx_sgpr,
+                    cbv,
+                    base_byte_offset: total_base,
+                    max_elems,
+                    idx_shifted_by_2,
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if is_dynamic
         && dynamic_heap_from_soffset.is_none()
         && cbv_heap_from_soffset.is_none()
@@ -1112,6 +1154,12 @@ pub(super) fn step_smem_sload(
                     );
                 }
             }
+        } else if let Some(b_orig) = sload_bounded_cbv {
+            state.set_sgpr_origin_with_reason(
+                *sdata,
+                b_orig,
+                UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
+            );
         } else if let Some((idx_sgpr, eff_stride, scaled_off)) = match soffset_origin {
             SgprOrigin::ScaledUserSgpr {
                 user_sgpr,
