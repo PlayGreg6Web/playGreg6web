@@ -54,19 +54,22 @@ public:
     }
 
     // ro_pack::emit_copy_dispatch, with the params WriteBuffer skipped when a slot already holds them.
+    // Returns whether it emitted a compute pipeline / bind group 0 (false for a CopyBuffer packet or
+    // an empty op): the caller's tracked compute pass state only changes then.
     template <typename Alloc>
-    void emit(CommandEncoder& encoder, Alloc&& alloc, uint32_t copy_pipeline_id, uint32_t copy_bind_group_id,
+    bool emit(CommandEncoder& encoder, Alloc&& alloc, uint32_t copy_pipeline_id, uint32_t copy_bind_group_id,
               uint32_t params_ring_id, const ro_pack::CopyOp& op) {
         if (op.word_len == 0u || copy_pipeline_id == 0u || copy_bind_group_id == 0u || params_ring_id == 0u) {
-            return;
+            return false;
         }
         if (ro_pack::copy_as_packet(op)) {
             ro_pack::emit_copy_buffer(encoder, op);  // one packet, no params slot
-            return;
+            return false;
         }
         bool write = true;
         const uint32_t offset = offset_for(ro_pack::copy_pass_params(op), alloc, &write);
         ro_pack::emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, offset, op, write);
+        return true;
     }
 
     // emit() for a run of copies with one pipeline: every params upload first, as full `slot_bytes`
@@ -78,15 +81,18 @@ public:
     // stored per op (empty when the op is not emitted), so a submit can leave out any of them.
     // An op that goes out as a CopyBuffer packet (ro_pack::copy_as_packet) is that one packet: no
     // params upload, no pipeline, and `bind_group` is not called for it.
+    // Returns whether the run set the copy pipeline (and so bind group 0): a run of CopyBuffer packets
+    // leaves the open compute pass's pipeline and bind groups as they were (the consumer reopens the
+    // pass with them), and the caller need not set them again.
     template <typename Alloc, typename BindGroupFor>
-    void emit_batch(CommandEncoder& encoder, Alloc&& alloc, uint32_t copy_pipeline_id, uint32_t params_ring_id,
+    bool emit_batch(CommandEncoder& encoder, Alloc&& alloc, uint32_t copy_pipeline_id, uint32_t params_ring_id,
                     uint32_t slot_bytes, std::span<const ro_pack::CopyOp> ops, BindGroupFor&& bind_group,
                     std::vector<std::pair<size_t, size_t>>* ranges = nullptr) {
         if (ranges != nullptr) {
             ranges->clear();
         }
         if (copy_pipeline_id == 0u || params_ring_id == 0u || ops.empty()) {
-            return;
+            return false;
         }
         offsets_.clear();
         bool any_dispatch = false;
@@ -151,6 +157,7 @@ public:
                 ranges->back().second = encoder.size();
             }
         }
+        return pipeline_set;
     }
 
     uint64_t hits() const noexcept { return hits_; }
