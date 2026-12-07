@@ -12,7 +12,10 @@
 //   lastGoodAny hold a frame that skipped any draw.
 //
 // Every good frame copies the canvas texture into a same-size texture (needs COPY_SRC on the canvas,
-// which wgpu_present_surface.js requests; without it the policy stays `always`). A held frame draws
+// which wgpu_present_surface.js requests, and which installIfEnabled pins on the swapchain so a later
+// resize/format/recovery reconfigure keeps it). A canvas reconfigured without COPY_SRC pauses the
+// capture: the policy asks for COPY_SRC again (after the frame) and re-arms on the next frame that
+// has it, instead of switching itself off for the rest of the run. A held frame draws
 // that copy back with a fullscreen textureLoad pass (no filtering, same format: bit-exact), so the
 // canvas needs no COPY_DST. Never stalls forever: once frames have been held for `maxHoldMs`
 // (`?presentHoldMs=N`, default 2000) the bad frames are presented until a good frame arrives.
@@ -113,11 +116,14 @@
       this._pipelines = new Map(); // canvas format -> GPURenderPipeline
       this._bindGroupLayout = null;
       this._disabledReason = null;
-      this.stats = { captured: 0, restored: 0, presentedTainted: 0, holdTimeouts: 0, taintedDraws: 0, errors: 0 };
+      this._ensureCopySrc = typeof opts.ensureCopySrc === 'function' ? opts.ensureCopySrc : null;
+      this._defer = typeof opts.defer === 'function' ? opts.defer : (fn) => setTimeout(fn, 0);
+      this._copySrcMissKey = ''; // canvas key COPY_SRC was already re-requested for
+      this.stats = { captured: 0, restored: 0, presentedTainted: 0, holdTimeouts: 0, taintedDraws: 0, errors: 0, copySrcMisses: 0, rearms: 0 };
     }
 
     get enabled() {
-      return this.mode !== MODE_ALWAYS && this._disabledReason === null;
+      return this.mode !== MODE_ALWAYS;
     }
 
     /** Called after a draw that the present path skipped; `ps` is the processor's present state. */
@@ -175,15 +181,21 @@
     }
 
     _capture(device, encoder, canvasTexture) {
-      if (typeof canvasTexture.usage === 'number' && (canvasTexture.usage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) {
-        this._disable('canvas texture has no COPY_SRC usage');
-        return false;
-      }
       const width = canvasTexture.width;
       const height = canvasTexture.height;
       const format = canvasTexture.format;
       if (!(width > 0) || !(height > 0) || typeof format !== 'string') return false;
       const key = `${format}:${width}x${height}`;
+      if (typeof canvasTexture.usage === 'number' && (canvasTexture.usage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) {
+        this._pauseWithoutCopySrc(key);
+        return false;
+      }
+      if (this._disabledReason !== null) {
+        this._disabledReason = null;
+        this._copySrcMissKey = '';
+        this.stats.rearms += 1;
+        if (this._log) this._log('info', `[present_policy] ${this.mode} re-armed: canvas ${key} has COPY_SRC again`);
+      }
       if (this._lastGood === null || this._lastGoodKey !== key) {
         this._destroyLastGood();
         this._state.hasLastGood = false;
@@ -245,10 +257,19 @@
       return pipeline;
     }
 
-    _disable(reason) {
-      if (this._disabledReason !== null) return;
-      this._disabledReason = reason;
-      if (this._log) this._log('warn', `[present_policy] ${this.mode} off: ${reason}; presenting every frame`);
+    /**
+     * The canvas was (re)configured without COPY_SRC (resize, format change, device recovery): no
+     * capture until a frame has it again. Once per canvas size/format, ask for COPY_SRC back; the
+     * reconfigure is deferred past this frame, whose encoder still references the current texture.
+     */
+    _pauseWithoutCopySrc(key) {
+      this.stats.copySrcMisses += 1;
+      this._disabledReason = 'canvas texture has no COPY_SRC usage';
+      if (this._copySrcMissKey === key) return;
+      this._copySrcMissKey = key;
+      if (this._log) this._log('warn', `[present_policy] ${this.mode} paused: canvas ${key} has no COPY_SRC; re-requesting it`);
+      const ensure = this._ensureCopySrc;
+      if (ensure) this._defer(() => { try { ensure(); } catch (_) { /* stays paused until a reconfigure adds it */ } });
     }
 
     _destroyLastGood() {
@@ -270,12 +291,26 @@
     }
 
     snapshot() {
-      return { mode: this.mode, maxHoldMs: this.maxHoldMs, active: this.enabled, disabledReason: this._disabledReason, ...this.stats };
+      return { mode: this.mode, maxHoldMs: this.maxHoldMs, active: this.enabled && this._disabledReason === null, disabledReason: this._disabledReason, ...this.stats };
     }
 
     destroy() {
       this._dropResources(null);
     }
+  }
+
+  /**
+   * Makes COPY_SRC part of the processor's swapchain usage. WgpuSwapchain otherwise keeps it only until
+   * the first visible frame (`preserveCopySrcUntilVisible`), so the next resize reconfigure drops it;
+   * an explicit usage survives resize, format and device-recovery reconfigures. Returns true when the
+   * swapchain now has COPY_SRC.
+   */
+  function ensureSwapchainCopySrc(processor) {
+    const sc = processor && processor._swapchain;
+    if (!sc || typeof sc.configure !== 'function' || typeof sc.usage !== 'number') return false;
+    if ((sc.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0 && sc._explicitUsage != null && (sc._explicitUsage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0) return true;
+    sc.configure({ usage: sc.usage | GPU_TEXTURE_USAGE_COPY_SRC });
+    return (sc.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0;
   }
 
   /**
@@ -287,8 +322,10 @@
     const cfg = typeof config === 'string' ? { mode: config } : config;
     if (typeof cfg !== 'object' || normalizeMode(cfg.mode) === MODE_ALWAYS) return null;
     const log = typeof processor._logDiagnostic === 'function' ? (level, line) => processor._logDiagnostic(level, line) : null;
-    const policy = new PresentPolicy({ mode: cfg.mode, maxHoldMs: cfg.maxHoldMs, log });
+    const ensureCopySrc = () => ensureSwapchainCopySrc(processor);
+    const policy = new PresentPolicy({ mode: cfg.mode, maxHoldMs: cfg.maxHoldMs, log, ensureCopySrc });
     processor._presentPolicy = policy;
+    try { ensureCopySrc(); } catch (_) { /* raw-context canvases already request COPY_SRC on configure */ }
     if (log) log('info', `[present_policy] mode=${policy.mode} maxHoldMs=${policy.maxHoldMs}`);
     return policy;
   }
@@ -305,6 +342,7 @@
     normalizeMaxHoldMs,
     activePassWritesSwapchain,
     decideFrameAction,
+    ensureSwapchainCopySrc,
     PresentPolicy,
     installIfEnabled,
   });
