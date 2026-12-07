@@ -662,11 +662,9 @@ test('W371 #1077/#2: accurate GPU memory accounting, SAB-safe <=4 MiB direct chu
     features: new Set(['texture-compression-bc']),
     queue: {
       writeBuffer(buffer, offset, data) {
-        assert.equal(
-          typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer,
-          false,
-          'SharedArrayBuffer must never be passed to queue.writeBuffer',
-        );
+        if (typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer) {
+          throw new TypeError('WebGPU legacy runtime: queue.writeBuffer rejects SharedArrayBuffer view');
+        }
         assert.equal(offset % 4, 0);
         assert.equal(data.byteLength % 4, 0);
         assert.ok(data.byteLength <= 4 * MiB, `writeBuffer exceeded 4 MiB cap: ${data.byteLength}`);

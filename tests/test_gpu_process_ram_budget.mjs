@@ -62,11 +62,9 @@ function createTrackingGpuDevice({ maxAllowedWriteBufferBytes = Infinity, alloca
       }
       assert.equal(byteLen % 4, 0, `queue.writeBuffer byteLength (${byteLen}) must be 4-byte aligned`);
       assert.equal(bufferOffset % 4, 0, `queue.writeBuffer offset (${bufferOffset}) must be 4-byte aligned`);
-      assert.equal(
-        typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer,
-        false,
-        'queue.writeBuffer must never receive a raw SharedArrayBuffer view'
-      );
+      if (typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer) {
+        throw new TypeError('WebGPU legacy runtime: queue.writeBuffer rejects SharedArrayBuffer view');
+      }
 
       const slice = view.subarray(dataOffset, dataOffset + byteLen);
       writeBufferCalls.push({
@@ -87,11 +85,9 @@ function createTrackingGpuDevice({ maxAllowedWriteBufferBytes = Infinity, alloca
           : ArrayBuffer.isView(data)
             ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
             : new Uint8Array(data);
-      assert.equal(
-        typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer,
-        false,
-        'queue.writeTexture must never receive a raw SharedArrayBuffer view'
-      );
+      if (typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer) {
+        throw new TypeError('WebGPU legacy runtime: queue.writeTexture rejects SharedArrayBuffer view');
+      }
       writeTextureCalls.push({
         texture: dst.texture,
         mipLevel: dst.mipLevel,

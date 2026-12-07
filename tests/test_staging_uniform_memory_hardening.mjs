@@ -124,6 +124,13 @@ function createTrackingDevice(opts = {}) {
     },
     queue: {
       writeBuffer(buffer, bufferOffset, data) {
+        if (
+          opts.rejectSabWriteBuffer &&
+          typeof SharedArrayBuffer !== 'undefined' &&
+          (data instanceof SharedArrayBuffer || (ArrayBuffer.isView(data) && data.buffer instanceof SharedArrayBuffer))
+        ) {
+          throw new TypeError('WebGPU legacy runtime: queue.writeBuffer rejects SharedArrayBuffer');
+        }
         const bytes =
           data instanceof Uint8Array
             ? data
@@ -168,6 +175,7 @@ test('GpuStagingPool: peak-burst trimming calls .destroy(), honors trimToBytes(0
   const { device, createdBuffers, queueWrites } = createTrackingDevice({
     allocateBacking: false,
     maxBufferSize: 12 * MiB,
+    rejectSabWriteBuffer: true,
   });
 
   const pool = new GpuStagingPool({

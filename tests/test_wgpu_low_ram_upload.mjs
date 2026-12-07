@@ -14,8 +14,10 @@ function checkTexture({ width, height, depth, block, blockBytes, bytesPerRow, ro
   const output = new Uint8Array(depth * rows * rowBytes);
   const writes = [];
   const device = { queue: { writeTexture(dst, data, layout, size) {
+    if (typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer) {
+      throw new TypeError('WebGPU legacy runtime: queue.writeTexture rejects SharedArrayBuffer view');
+    }
     writes.push(data.byteLength);
-    assert.ok(!(data.buffer instanceof SharedArrayBuffer));
     const writeRows = Math.ceil(size.height / block);
     const writeRowBytes = Math.ceil(size.width / block) * blockBytes;
     const pitch = layout.bytesPerRow || writeRowBytes;
