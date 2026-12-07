@@ -2417,7 +2417,7 @@ class AsyncPipelineCache {
         }
       } else if (this._queuedCriticalMegaCount > 0 && top && !top.isMegaShader && !top.isSwapchainTarget) {
         if (this._criticalMegaBypassBoundReached()) {
-          if (this._inFlight > 0) return null;
+          if (this._megaBlocked()) return null;
           let bestCritMega = null;
           for (let i = 0; i < heap.length; i += 1) {
             const c = heap[i];

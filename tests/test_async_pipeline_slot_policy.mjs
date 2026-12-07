@@ -291,3 +291,33 @@ test('the mega lane only closes for a mega that still holds its slot', async () 
   assert.equal(cache._megaInFlight, 0);
   assert.equal(cache._slotPolicy.megaLane, true);
 });
+
+test('mega lane launches a bypass-bounded critical mega alongside a running non-mega while swapchain targets still preempt', async () => {
+  const timers = createFakeTimers();
+  const device = createManualDevice();
+  const cache = makeCache(timers, device, { maxLimit: 3 }, { maxConcurrentCompiles: 2, megaShaderWgslBytes: 256 * 1024 });
+  const render = (id, bytes, opts = { drawn: true }) => {
+    const module = { __pg6Shader: { hash: `0x${(nextModule++).toString(16)}`, bytes } };
+    const desc = { layout: 'auto', vertex: { module, entryPoint: 'vs_main' }, fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'bgra8unorm' }] }, depthStencil: { format: 'depth32float' } };
+    return cache.compileRenderPipeline(id, desc, opts);
+  };
+  const isRenderMega = (p) => p.kind === 'render' && p.desc.vertex.module.__pg6Shader.bytes >= 256 * 1024;
+  // Fill both slots with small non-mega compute jobs.
+  compute(cache, 1, 1024);
+  compute(cache, 2, 1024);
+  assert.equal(device.pending.length, 2);
+  // Queue a swapchain target (priority 140), a non-swapchain small render (priority 120),
+  // and a critical render mega (priority 100), with bypass bound already reached.
+  render(3, 1024, { drawn: true, swapchainTarget: true });
+  render(4, 1024, { drawn: true });
+  render(5, MEGA_BYTES, { drawn: true });
+  cache._criticalMegaBypasses = cache._maxCriticalMegaBypasses;
+  // First open slot must still go to the swapchain target (#3287).
+  await settle(device, 0);
+  assert.equal(device.pending.length, 2);
+  assert.equal(device.pending.filter(isRenderMega).length, 0);
+  // Next open slot (with 1 non-mega still in flight) runs the critical mega in the mega lane ahead of the non-swapchain small render.
+  await settle(device, 0);
+  assert.equal(device.pending.length, 2);
+  assert.equal(device.pending.filter(isRenderMega).length, 1);
+});
