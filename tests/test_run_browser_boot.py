@@ -477,7 +477,7 @@ class DryRunAndStalenessTests(unittest.TestCase):
             pack = shader_src / "game.wgsl.pack"
             sidecar = shader_src / "game.wgsl.pack.reflect.json"
             refl = shader_src / "reflection-manifest.json"
-            touch(pack, fx.base, "WGPK")
+            touch(pack, fx.base, "WGPK" + "x" * 12)
             touch(sidecar, fx.base, '{"schema":"playgta6-stage-reflection","stages":{}}')
             touch(refl, fx.base, '{"schema_version":1,"shaders":{}}')
 
@@ -488,7 +488,7 @@ class DryRunAndStalenessTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             dry = json.loads(out)
             names = [s["name"] for s in dry["shader_staging"]]
-            self.assertEqual(names, ["game.wgsl.pack", "game.wgsl.pack.reflect.json", "reflection-manifest.json"])
+            self.assertEqual(names, ["splash.wgsl.pack", "splash.wgsl.pack.reflect.json", "reflection-manifest.json"])
 
             # Real run stages all three files and passes --shaders dir to session
             code, _, err, _, sessions = fx.run_cli(
@@ -497,7 +497,7 @@ class DryRunAndStalenessTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
             staged_dir = fx.build / "staged-shaders"
             self.assertEqual(sessions[0]["shaders_dir"], staged_dir)
-            for fname in ("game.wgsl.pack", "game.wgsl.pack.reflect.json", "reflection-manifest.json"):
+            for fname in ("splash.wgsl.pack", "splash.wgsl.pack.reflect.json", "reflection-manifest.json"):
                 self.assertTrue((staged_dir / fname).is_file(), fname)
 
 
@@ -724,7 +724,9 @@ class ReportAndBaselineTests(unittest.TestCase):
                 name = "non-smoke-warm-fault" if warm_run else "non-smoke-cold-fault"
                 faulted = make_fake_session_result(probe=make_sample_probe(
                     boot_mode="real-wasm64", session_state="running_wasm", presents=5, last_trap=trap))
-                sessions = iter((make_fake_session_result(), faulted) if warm_run else (faulted,))
+                real_ok = make_fake_session_result(probe=make_sample_probe(
+                    boot_mode="real-wasm64", session_state="running_wasm"))
+                sessions = iter((real_ok, faulted) if warm_run else (faulted,))
                 args = ["--trust-build", "--name", name]
                 if warm_run:
                     args.append("--warm-boot-check")
@@ -5517,8 +5519,9 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
             self.assertEqual(served_dir2, stage_dir)
             self.assertEqual(copy_calls, [])
             self.assertFalse(stale.exists())
-            self.assertTrue((stage_dir / pack.name).is_file())
-            self.assertTrue(os.path.samefile(pack, stage_dir / pack.name))
+            self.assertFalse((stage_dir / pack.name).exists())
+            self.assertTrue(os.path.samefile(pack, stage_dir / "splash.wgsl.pack"))
+            self.assertTrue(os.path.samefile(sidecar, stage_dir / "splash.wgsl.pack.reflect.json"))
             self.assertEqual(staged2[0]["method"], "hardlink")
             self.assertFalse(staged2[0]["copied"])
             self.assertTrue(staged2[0]["linked"])
@@ -5535,6 +5538,7 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
             self.assertEqual(served_dir3, pack_dir)
             self.assertEqual(copy_calls, [])
             self.assertEqual(staged3[0]["method"], "in_place")
+            self.assertEqual(staged3[0]["name"], pack.name)
 
             # 4. Multiple packs where splash.wgsl.pack would shadow target pack -> cannot serve in place;
             #    uses hardlink into isolated stage_dir (still zero copy on same volume!)
@@ -5546,7 +5550,9 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
             )
             self.assertEqual(served_dir4, stage_dir4)
             self.assertEqual(staged4[0]["method"], "hardlink")
-            self.assertFalse((stage_dir4 / "splash.wgsl.pack").exists())
+            self.assertEqual(staged4[0]["name"], "splash.wgsl.pack")
+            self.assertTrue(os.path.samefile(pack, stage_dir4 / "splash.wgsl.pack"))
+            self.assertNotEqual((stage_dir4 / "splash.wgsl.pack").read_text(), "SPLASH")
 
     def test_input_script_diagnostics_and_cdp_performance_memory_fallback(self):
         with tempfile.TemporaryDirectory() as d:
@@ -6573,7 +6579,8 @@ class ProcessTreeGuardTests(unittest.TestCase):
 
             def fake_session(**kw: Any) -> rbb.BrowserSessionResult:
                 captured_kwargs.append(dict(kw))
-                res = make_fake_session_result()
+                res = make_fake_session_result(probe=make_sample_probe(
+                    boot_mode="real-wasm64", session_state="running_wasm"))
                 res.wasm_memory_saver = bool(kw.get("wasm_memory_saver", True))
                 res.wasm_no_tier_up = bool(kw.get("wasm_no_tier_up", False))
                 res.chrome_js_flags = list(
