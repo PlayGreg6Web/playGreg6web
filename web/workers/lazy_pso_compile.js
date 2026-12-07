@@ -15,6 +15,11 @@
 // The browser pipeline warm list (pipeline_warm_list.js) still prewarms known-used pipelines: with the policy
 // on, held speculative jobs do not count as title compile work (`isDemandBusy`).
 //
+// Opt-ins (#2419 compile backlog): `?compileSlots=1..8` sets the total async compile slots (today: 3); the
+// extra slots go to DEMAND compiles, speculative ones stay at 1. `?coldExit=demand` makes submit chunking
+// (wgpu_pass_perf_helpers.js) leave "cold" once no DEMAND compile is queued or in flight, instead of waiting
+// for the whole queue, held speculative jobs included, to drain.
+//
 // The same object also logs a throttled `[pso_compile]` line in the browser (policy on or off), so a run log
 // shows the compile queue over time for A/B runs.
 //
@@ -25,6 +30,7 @@
   const MAX_DEMAND_SLOTS = 4;
   const DEFAULT_IDLE_MS = 1000;
   const DEFAULT_LOG_INTERVAL_MS = 15000;
+  const MAX_COMPILE_SLOTS = 8;
 
   function defaultNow() {
     return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -58,6 +64,12 @@
     return Math.min(MAX_DEMAND_SLOTS, Math.max(MIN_DEMAND_SLOTS, n));
   }
 
+  /** `compileSlots` option / query value -> total async compile slots 1..8, or 0 (keep today's cap). */
+  function resolveCompileSlots(value) {
+    const n = typeof value === 'string' && value.trim() !== '' ? Number(value) : value;
+    return Number.isInteger(n) && n >= 1 ? Math.min(MAX_COMPILE_SLOTS, n) : 0;
+  }
+
   class LazyPsoPolicy {
     /**
      * @param {{enabled?: boolean, idleMs?: number, logIntervalMs?: number, now?: () => number,
@@ -66,6 +78,7 @@
     constructor(opts = {}) {
       const o = opts && typeof opts === 'object' ? opts : {};
       this.enabled = o.enabled === undefined ? true : Boolean(o.enabled);
+      this.demandColdExit = o.demandColdExit === true;
       this.idleMs = Number.isFinite(o.idleMs) && o.idleMs >= 0 ? Math.floor(o.idleMs) : DEFAULT_IDLE_MS;
       this.logIntervalMs =
         Number.isFinite(o.logIntervalMs) && o.logIntervalMs >= 0 ? Math.floor(o.logIntervalMs) : DEFAULT_LOG_INTERVAL_MS;
@@ -95,6 +108,11 @@
     /** Whether a DEMAND compile is queued or in flight on `cache`. */
     _isDemandActive(cache) {
       return (cache._queuedDemandCount | 0) > 0 || (cache._inFlight | 0) - (cache._speculativeInFlight | 0) > 0;
+    }
+
+    /** Whether a pipeline a draw / dispatch needs is still compiling (the `?coldExit=demand` criterion). */
+    isDemandPending(cache) {
+      return Boolean(cache) && this._isDemandActive(cache);
     }
 
     /**
@@ -192,7 +210,7 @@
     if (c.isBrowser !== true && !hasExplicitLazyPso) return asyncCacheOpts;
     const slots = resolveDemandSlots(opts.lazyPso);
     if (slots <= 0 && c.isBrowser !== true) return asyncCacheOpts;
-    const policyOpts = { enabled: slots > 0 };
+    const policyOpts = { enabled: slots > 0, demandColdExit: opts.coldExit === 'demand' };
     if (opts.lazyPsoIdleMs !== undefined) policyOpts.idleMs = Number(opts.lazyPsoIdleMs);
     if (typeof opts.now === 'function') policyOpts.now = opts.now;
     if (c.isBrowser !== true) policyOpts.logger = null;
@@ -204,6 +222,11 @@
       }
       if (opts.maxSpeculativeConcurrent === undefined) asyncCacheOpts.maxSpeculativeConcurrent = 1;
     }
+    const compileSlots = resolveCompileSlots(opts.compileSlots);
+    if (compileSlots > 0 && c.hasExplicitConcurrency !== true) {
+      asyncCacheOpts.maxConcurrentCompiles = compileSlots;
+      asyncCacheOpts.maxConcurrent = compileSlots;
+    }
     return asyncCacheOpts;
   }
 
@@ -211,7 +234,9 @@
     DEFAULT_DEMAND_SLOTS,
     MAX_DEMAND_SLOTS,
     DEFAULT_IDLE_MS,
+    MAX_COMPILE_SLOTS,
     resolveDemandSlots,
+    resolveCompileSlots,
     LazyPsoPolicy,
     applyLazyPsoCompile,
   };

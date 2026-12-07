@@ -1220,6 +1220,7 @@
         stallVramPressureBytes: initPayload.stallVramPressureBytes ?? options.stallVramPressureBytes,
         stallTextureChurnInterval: initPayload.stallTextureChurnInterval ?? options.stallTextureChurnInterval,
         lazyPso: initPayload.lazyPso ?? options.lazyPso,
+        compileSlots: initPayload.compileSlots ?? options.compileSlots, coldExit: initPayload.coldExit ?? options.coldExit,
         prioritizeGraphics:
           initPayload.prioritizeGraphics !== undefined
             ? initPayload.prioritizeGraphics

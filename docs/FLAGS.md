@@ -85,6 +85,8 @@ Not switchable (no flag, by design, #2633): the live browser-parity hard stop on
 | `--replay-threads N` (`pg6_native_exec --prewarm-only`) | 0 | builders of the prewarm, capped by `--compile-concurrency` | #2617 | n/a |
 | `--title <name>` (`pg6_native_exec --prewarm-only`) | `title` | cache sub-folder name; `play_native.ps1 -Prewarm` passes the exe file name | #2678 | n/a |
 | `--dstorage-workers N` | 1 (1..16) | DirectStorage worker threads | threads > 64; DirectStorage stall > 30 s; #518, #2594, #2650 | cap 4 |
+| `?compileSlots=N` (browser) | off = 3 slots (lazy PSO DEMAND slots) | total async pipeline compile slots in the GPU worker, N 1..8 (`web/workers/lazy_pso_compile.js`); the extra slots go to compiles a draw / dispatch waits on, speculative compiles stay at 1 | #2419 | n/a |
+| `?coldExit=demand` (browser) | off = cold until the whole compile queue is empty | submit chunking (`web/workers/wgpu_pass_perf_helpers.js`) leaves its small "cold" chunk caps once no pipeline a draw / dispatch needs is queued or compiling; held speculative jobs no longer keep it cold | #2419 | n/a |
 | `-DPLAYGTA6_NATIVE_EXECUTOR=ON` (CMake) | OFF (the play scripts turn it on) | build the Dawn-backed executor (`--window`, `pg6_native_exec`) | #663 | n/a |
 
 Fixed thread bookkeeping (no switch): exact Wasm64-equivalent thread count with per-module attribution and a 64-thread parity check (#2665, #2666), bounded XTaskQueue / delay-timer / helper threads (#2650).

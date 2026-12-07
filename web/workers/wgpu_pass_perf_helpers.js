@@ -60,8 +60,14 @@
     }
     const aPipe = processor.asyncPipelineCache;
     if (aPipe) {
-      if ((aPipe._inFlight | 0) > 0) return true;
-      if (Array.isArray(aPipe._queue) && aPipe._queue.length > 0) return true;
+      const lazy = aPipe._lazyPso;
+      // #2419 ?coldExit=demand: a held speculative backlog alone does not keep submit chunking cold.
+      if (lazy && lazy.demandColdExit === true) {
+        if (lazy.isDemandPending(aPipe)) return true;
+      } else {
+        if ((aPipe._inFlight | 0) > 0) return true;
+        if (Array.isArray(aPipe._queue) && aPipe._queue.length > 0) return true;
+      }
     }
     return false;
   }

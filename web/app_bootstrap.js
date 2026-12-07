@@ -390,6 +390,9 @@ export function bootstrapPlayGta6App(options = {}) {
       // #2419: opt-in shader-module churn counters (shader_module_churn.js) and worker WGSL budget in MiB.
       let shaderChurn = null;
       let shaderModuleMb = null;
+      // #2419: opt-in async compile slots 1..8 and submit-chunk cold exit (web/workers/lazy_pso_compile.js).
+      let compileSlots = null;
+      let coldExit = null;
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -426,13 +429,17 @@ export function bootstrapPlayGta6App(options = {}) {
           shaderChurn = parseBooleanQueryFlag(v);
         } else if (lower === 'shadermodulemb' && /^\d{1,4}$/.test(v) && Number(v) > 0) {
           shaderModuleMb = Number(v);
+        } else if (lower === 'compileslots' && /^\d$/.test(v) && Number(v) > 0) {
+          compileSlots = Number(v);
+        } else if (lower === 'coldexit' && v.toLowerCase() === 'demand') {
+          coldExit = 'demand';
         } else if (lower === 'pipelinewarmurl' && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(v) && !v.startsWith('//')) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming, submitCap, gpuPassTime, frameGraphTrace, shaderChurn, shaderModuleMb };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming, submitCap, gpuPassTime, frameGraphTrace, shaderChurn, shaderModuleMb, compileSlots, coldExit };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null, submitCap: null, gpuPassTime: null, frameGraphTrace: null, shaderChurn: null, shaderModuleMb: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null, submitCap: null, gpuPassTime: null, frameGraphTrace: null, shaderChurn: null, shaderModuleMb: null, compileSlots: null, coldExit: null };
     }
   })();
   const splashOverlayOptions =
@@ -961,6 +968,8 @@ export function bootstrapPlayGta6App(options = {}) {
     if (typeof skipShaderQuery.gpuPassTime === 'number') fields.gpuPassTime = skipShaderQuery.gpuPassTime;
     if (typeof skipShaderQuery.frameGraphTrace === 'number' || skipShaderQuery.frameGraphTrace === true) fields.frameGraphTrace = skipShaderQuery.frameGraphTrace;
     if (typeof skipShaderQuery.shaderModuleMb === 'number') fields.shaderModuleMb = skipShaderQuery.shaderModuleMb;
+    if (typeof skipShaderQuery.compileSlots === 'number') fields.compileSlots = skipShaderQuery.compileSlots;
+    if (skipShaderQuery.coldExit === 'demand') fields.coldExit = 'demand';
     if (skipShaderQuery.gpuCallTiming === true) {
       fields.gpuCallTiming = true;
     }
