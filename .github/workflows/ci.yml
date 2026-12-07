@@ -65,7 +65,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                runtime/*|tests/*.cpp|tests/*.h|tests/native_exec_warp_smoke.py|tests/fixtures/*|tests/data/*|tools/wasm_test_support/*|tools/check_wasm_exports.py|tools/minidump_stack.py|tools/native_replay_compare.py|third_party/*|.github/workflows/*)
+                runtime/*|tests/*.cpp|tests/*.h|tests/native_exec_warp_smoke.py|tests/test_wasm_final_link_flags.py|tools/guest_wasm/*|tests/fixtures/*|tests/data/*|tools/wasm_test_support/*|tools/check_wasm_exports.py|tools/minidump_stack.py|tools/native_replay_compare.py|third_party/*|.github/workflows/*)
                   runtime="true"
                   ;;
               esac
@@ -245,6 +245,8 @@ jobs:
           test -s runtime/build-wasm64/smoke/runtime.wasm
           python3 tools/check_wasm_exports.py runtime/build-wasm64/smoke/runtime.wasm \
             --require-memory64 --require-shared-memory --require-host-imports
+      - name: Final-link flag sets from link_plan.py link with emcc
+        run: python3 -m unittest tests.test_wasm_final_link_flags -v
 
   native-executor-windows:
     name: Native Executor Build (Dawn, Windows)
