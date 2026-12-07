@@ -152,6 +152,18 @@ inline constexpr uint32_t kMaxStaticSamplers = 2032;
 inline constexpr uint32_t kMaxShaderVisibleSamplers = 2048;
 inline constexpr uint32_t kDefaultShader4ComponentMapping = 0x1688u;
 
+// GpuBindGroupEntry2::swizzle for an SRV's Shader4ComponentMapping: 0 for the identity (and for 0,
+// which zero-initialized descs mean as the default), else GpuViewSwizzle::Present | the 4 selectors.
+// A mapping with an invalid selector (6 or 7) is left as identity.
+inline constexpr uint16_t gpu_view_swizzle(uint32_t shader_4_component_mapping) noexcept {
+    const uint32_t m = shader_4_component_mapping & 0x0FFFu;
+    if (shader_4_component_mapping == 0u || m == (kDefaultShader4ComponentMapping & 0x0FFFu)) return 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (((m >> (3u * c)) & 7u) > 5u) return 0;
+    }
+    return static_cast<uint16_t>(0x8000u | m);
+}
+
 namespace ResourceStates {
 inline constexpr uint32_t Common = 0x0u;
 inline constexpr uint32_t VertexAndConstantBuffer = 0x1u;
