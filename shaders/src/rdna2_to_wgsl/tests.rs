@@ -1303,11 +1303,38 @@ fn translates_all_mimg_sampling_and_load_variants_with_dmask_and_multi_texture_b
                 unresolved_reason: Some("unwritten_sgpr"),
                 sample_type: None,
             },
+            WgslBindingInfo {
+                group: 0,
+                binding: FRAGMENT_EXTRA_BINDING_BASE + 1,
+                kind: "texture_depth_2d",
+                name: "tex1_cmp".to_string(),
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                view_dimension: Some("2d"),
+                source: None,
+                storage_format: None,
+                unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: Some("depth"),
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: FRAGMENT_EXTRA_BINDING_BASE + 2,
+                kind: "sampler_comparison",
+                name: "samp0_cmp".to_string(),
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                view_dimension: None,
+                source: None,
+                storage_format: None,
+                unresolved_reason: Some("system_or_unmapped_sgpr"),
+                sample_type: None,
+            },
         ]
     );
     assert!(out.wgsl.contains("textureSample("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("textureSampleLevel("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("textureSampleBias("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("textureSampleCompare("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("textureLoad("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("tex0") && out.wgsl.contains("tex1"));
     assert_naga_wgsl_valid(&out.wgsl);

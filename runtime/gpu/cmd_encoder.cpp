@@ -46,6 +46,8 @@ CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
         return *this;
     }
     merge_at_ = kNoMerge;
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
     if (other.size_ == 0) {
         size_ = 0;
         return *this;
@@ -71,6 +73,8 @@ CommandEncoder::CommandEncoder(CommandEncoder&& other) noexcept
     other.data_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
+    other.clear_recent_peak_ = 0;
+    other.clear_low_streak_ = 0;
 }
 
 CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
@@ -86,15 +90,21 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
     capacity_ = other.capacity_;
     merge_at_ = kNoMerge;
     other.merge_at_ = kNoMerge;
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
     other.data_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
+    other.clear_recent_peak_ = 0;
+    other.clear_low_streak_ = 0;
     return *this;
 }
 
 void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     size_ = 0;
     merge_at_ = kNoMerge;
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
     if (max_retain_bytes == 0) {
         if (data_ != nullptr) {
             std::free(data_);
@@ -118,12 +128,42 @@ void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     }
 }
 
+void CommandEncoder::clear_and_maybe_trim() noexcept {
+    if (size_ <= capacity_ / 4u) {
+        clear_recent_peak_ = std::max(clear_recent_peak_, size_);
+        if (++clear_low_streak_ >= kClearAutoTrimStreak) {
+            constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
+            constexpr size_t kMaxPow2 = (kMaxSize >> 1) + 1u;
+            const size_t doubled = (clear_recent_peak_ <= kMaxSize / 2u)
+                                       ? (clear_recent_peak_ * 2u)
+                                       : kMaxSize;
+            const size_t wanted = std::max(doubled, kClearAutoTrimFloor);
+            const size_t target = (wanted <= kMaxPow2) ? std::bit_ceil(wanted) : capacity_;
+            if (target < capacity_) {
+                reset_and_shrink(target);
+            } else {
+                clear_low_streak_ = 0;
+                clear_recent_peak_ = 0;
+                size_ = 0;
+            }
+            return;
+        }
+        size_ = 0;
+        return;
+    }
+    clear_low_streak_ = 0;
+    clear_recent_peak_ = 0;
+    size_ = 0;
+}
+
 void CommandEncoder::clear_and_trim(size_t floor) {
     const size_t used = size_;
     if (capacity_ > floor && capacity_ / 4 > used) {
         reset_and_shrink(used > floor / 2 ? used * 2 : floor);
     } else {
-        clear();
+        size_ = 0;
+        clear_recent_peak_ = 0;
+        clear_low_streak_ = 0;
     }
 }
 
@@ -198,6 +238,8 @@ void CommandEncoder::grow_for(size_t required_capacity) {
     data_ = static_cast<uint8_t*>(new_mem);
     note_capacity(capacity_, new_cap);
     capacity_ = new_cap;
+    clear_recent_peak_ = 0;
+    clear_low_streak_ = 0;
 }
 
 void CommandEncoder::write_packet_with_tail(

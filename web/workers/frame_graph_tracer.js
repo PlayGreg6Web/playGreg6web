@@ -2,8 +2,10 @@
 
 // Opt-in 1-Frame Backwards Swapchain Tracer ("RenderDoc-lite") for the browser WebGPU worker (#2419).
 // Zero allocations / zero overhead when disabled (default).
-// Triggered via `?frameGraphTrace=N` (1 = default: first present after 360 s or present #4000;
-// N >= 10 = explicit present #N) or `--frame-graph-trace [N]` in `tools/run_browser_boot.py`.
+// Triggered via `?frameGraphTrace=N` (1 = default: first present after 360 s or present #4000,
+// auto-rearming once for the first heavy 3D frame if that capture has < 15 passes;
+// `3d` = first heavy 3D frame with >= 20 passes or >= 50 draws+dispatches;
+// N >= 2 = explicit present #N) or `--frame-graph-trace [N]` in `tools/run_browser_boot.py`.
 // UMD dual-compatible: classic Web Workers (`importScripts` -> `globalThis.PlayGta6FrameGraphTracer`)
 // and Node CommonJS (`module.exports`). Zero top-level lexical declarations (idempotent double-load).
 (function initPlayGta6FrameGraphTracer(root) {
@@ -14,6 +16,9 @@
 
   const DEFAULT_TRIGGER_PRESENT = 4000;
   const DEFAULT_TRIGGER_DELAY_MS = 360000;
+  const LIGHT_FRAME_MAX_PASSES = 15;
+  const HEAVY_3D_MIN_PASSES = 20;
+  const HEAVY_3D_MIN_DRAWS_DISPATCHES = 50;
   const MAX_PASSES_PER_FRAME = 512;
   const MAX_READ_TEXTURES_PER_PASS = 16;
   const MAX_READ_BUFFERS_PER_PASS = 16;
@@ -73,13 +78,35 @@
   }
 
   /**
-   * Resolves `?frameGraphTrace=N` or worker option into a normalized config or `null` when off.
-   * `1`/`true` = default (first present after 360 s or present #4000); integer `N >= 2` = explicit present #N.
+   * Resolves `?frameGraphTrace=N|3d` or worker option into a normalized config or `null` when off.
+   * `1`/`true` = default (first present after 360 s or present #4000, plus 1 automatic 3D follow-up
+   * if that capture has < 15 passes); `'3d'` = first heavy 3D frame (>= 20 passes or >= 50 draws+dispatches);
+   * integer `N >= 2` = explicit present #N.
    */
   function resolveFrameGraphTraceConfig(value, extraOpts) {
     const extra = extraOpts && typeof extraOpts === 'object' ? extraOpts : null;
+    const buildCfg = (src, mode, triggerPresent, triggerDelayMs, defaultFollowup) => ({
+      enabled: true, mode, triggerPresent, triggerDelayMs,
+      autoFollowup3d: src && src.autoFollowup3d !== undefined ? Boolean(src.autoFollowup3d) : extra && extra.autoFollowup3d !== undefined ? Boolean(extra.autoFollowup3d) : defaultFollowup,
+      lightFramePassThreshold: clampedInt((src && src.lightFramePassThreshold) || (extra && extra.lightFramePassThreshold), LIGHT_FRAME_MAX_PASSES, MAX_PASSES_PER_FRAME),
+      minPassCount3d: clampedInt((src && src.minPassCount3d) || (extra && extra.minPassCount3d), HEAVY_3D_MIN_PASSES, MAX_PASSES_PER_FRAME),
+      minDrawDispatch3d: clampedInt((src && src.minDrawDispatch3d) || (extra && extra.minDrawDispatch3d), HEAVY_3D_MIN_DRAWS_DISPATCHES, 100000),
+      count: clampedInt((src && src.count) || (extra && extra.count), 1, 16),
+      maxPasses: clampedInt((src && src.maxPasses) || (extra && extra.maxPasses), MAX_PASSES_PER_FRAME, MAX_PASSES_PER_FRAME),
+      maxProbeTargets: clampedInt((src && src.maxProbeTargets) || (extra && extra.maxProbeTargets), MAX_PROBE_TARGETS, MAX_PROBE_TARGETS),
+      maxDagDepth: clampedInt((src && src.maxDagDepth) || (extra && extra.maxDagDepth), MAX_DAG_DEPTH, MAX_DAG_DEPTH),
+      logFn: src && typeof src.logFn === 'function' ? src.logFn : extra && typeof extra.logFn === 'function' ? extra.logFn : defaultLogFn,
+      now: src && typeof src.now === 'function' ? src.now : extra && typeof extra.now === 'function' ? extra.now : defaultNowMs,
+    });
+
     if (value && typeof value === 'object') {
       if (value.enabled === false) return null;
+      const modeNorm = typeof value.mode === 'string' ? value.mode.trim().toLowerCase() : '';
+      if (modeNorm === '3d') {
+        const tp = Number.isInteger(value.triggerPresent) && value.triggerPresent > 0 ? value.triggerPresent : 1;
+        const td = typeof value.triggerDelayMs === 'number' && value.triggerDelayMs >= 0 ? value.triggerDelayMs : Infinity;
+        return buildCfg(value, '3d', tp, td, false);
+      }
       const triggerPresent = Number.isInteger(value.triggerPresent) && value.triggerPresent > 0 ? value.triggerPresent : DEFAULT_TRIGGER_PRESENT;
       const triggerDelayMs =
         typeof value.triggerDelayMs === 'number' && value.triggerDelayMs >= 0
@@ -87,18 +114,12 @@
           : Number.isInteger(value.triggerPresent) && value.triggerPresent > 0 && value.triggerDelayMs === undefined
             ? Infinity
             : DEFAULT_TRIGGER_DELAY_MS;
-      return {
-        enabled: true,
-        mode: value.mode || (Number.isFinite(triggerDelayMs) ? 'default' : 'explicit'),
-        triggerPresent,
-        triggerDelayMs,
-        count: clampedInt(value.count, 1, 16),
-        maxPasses: clampedInt(value.maxPasses, MAX_PASSES_PER_FRAME, MAX_PASSES_PER_FRAME),
-        maxProbeTargets: clampedInt(value.maxProbeTargets, MAX_PROBE_TARGETS, MAX_PROBE_TARGETS),
-        maxDagDepth: clampedInt(value.maxDagDepth, MAX_DAG_DEPTH, MAX_DAG_DEPTH),
-        logFn: typeof value.logFn === 'function' ? value.logFn : extra && typeof extra.logFn === 'function' ? extra.logFn : defaultLogFn,
-        now: typeof value.now === 'function' ? value.now : extra && typeof extra.now === 'function' ? extra.now : defaultNowMs,
-      };
+      const mode = modeNorm || (Number.isFinite(triggerDelayMs) ? 'default' : 'explicit');
+      return buildCfg(value, mode, triggerPresent, triggerDelayMs, mode === 'default');
+    }
+
+    if (typeof value === 'string' && value.trim().toLowerCase() === '3d') {
+      return buildCfg(null, '3d', 1, Infinity, false);
     }
 
     let rawNum = 0;
@@ -108,18 +129,13 @@
     if (rawNum <= 0) return null;
 
     const isDefault = rawNum === 1;
-    return {
-      enabled: true,
-      mode: isDefault ? 'default' : 'explicit',
-      triggerPresent: isDefault ? DEFAULT_TRIGGER_PRESENT : rawNum,
-      triggerDelayMs: isDefault ? DEFAULT_TRIGGER_DELAY_MS : Infinity,
-      count: clampedInt(extra && extra.count, 1, 16),
-      maxPasses: clampedInt(extra && extra.maxPasses, MAX_PASSES_PER_FRAME, MAX_PASSES_PER_FRAME),
-      maxProbeTargets: clampedInt(extra && extra.maxProbeTargets, MAX_PROBE_TARGETS, MAX_PROBE_TARGETS),
-      maxDagDepth: clampedInt(extra && extra.maxDagDepth, MAX_DAG_DEPTH, MAX_DAG_DEPTH),
-      logFn: extra && typeof extra.logFn === 'function' ? extra.logFn : defaultLogFn,
-      now: extra && typeof extra.now === 'function' ? extra.now : defaultNowMs,
-    };
+    return buildCfg(
+      null,
+      isDefault ? 'default' : 'explicit',
+      isDefault ? DEFAULT_TRIGGER_PRESENT : rawNum,
+      isDefault ? DEFAULT_TRIGGER_DELAY_MS : Infinity,
+      isDefault
+    );
   }
 
   function decodeHalfFloat(bits) {
@@ -308,6 +324,43 @@
     return out;
   }
 
+  function extractExplicitTexId(obj) {
+    if (!obj || typeof obj !== 'object') return null;
+    for (let i = 0; i < 4; i += 1) {
+      const v = i === 0 ? obj.textureId : i === 1 ? obj.texId : i === 2 ? obj.viewTexId : obj.id;
+      if (v === 'swapchain' || v === SWAPCHAIN_TEXTURE_ID) return 'swapchain';
+      if (typeof v === 'number' && Number.isInteger(v) && v >= 0) return v;
+      if (typeof v === 'string' && /^\d{1,12}$/.test(v)) return Number(v);
+    }
+    return null;
+  }
+  function resolveAttachmentRawId(att) {
+    if (!att || typeof att !== 'object') return null;
+    if (att.isSwapchain === true) return 'swapchain';
+    const direct = extractExplicitTexId(att);
+    if (direct !== null) return direct;
+    if (att.view && typeof att.view === 'object') {
+      if (att.view.isSwapchain === true) return 'swapchain';
+      const fromView = extractExplicitTexId(att.view);
+      if (fromView !== null) return fromView;
+    }
+    return null;
+  }
+  function isSwapchainColorAttachment(att, rawTid, swapchainSet) {
+    if (!att || typeof att !== 'object') return false;
+    if (att.isSwapchain === true || (att.view && att.view.isSwapchain === true)) return true;
+    if (rawTid === 'swapchain' || rawTid === SWAPCHAIN_TEXTURE_ID || rawTid === 0) return true;
+    if (swapchainSet && rawTid !== null && swapchainSet.has(rawTid)) return true;
+    if (!(typeof rawTid === 'number' && rawTid > 0) && att.format === null && !(att.width > 0) && !(att.height > 0)) return true;
+    return false;
+  }
+  function resolveColorAttachmentId(att, swapchainSet) {
+    if (!att || typeof att !== 'object') return null;
+    const rawTid = resolveAttachmentRawId(att);
+    if (isSwapchainColorAttachment(att, rawTid, swapchainSet)) return 'swapchain';
+    return sanitizeResourceId(rawTid);
+  }
+
   function sanitizePassRecord(raw, fallbackIndex) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const kind = src.kind === 'compute' ? 'compute' : 'render';
@@ -316,7 +369,7 @@
       for (let i = 0, cap = Math.min(src.colorAttachments.length, 8); i < cap; i += 1) {
         const att = src.colorAttachments[i];
         if (!att || typeof att !== 'object') continue;
-        const tid = sanitizeResourceId(att.textureId !== undefined ? att.textureId : att.id);
+        const tid = resolveColorAttachmentId(att, null);
         if (tid === null) continue;
         colors.push({
           textureId: tid, format: sanitizeFormat(att.format),
@@ -328,7 +381,8 @@
     }
     let depthAttachment = null;
     if (kind === 'render' && src.depthAttachment && typeof src.depthAttachment === 'object') {
-      const dtid = sanitizeResourceId(src.depthAttachment.textureId !== undefined ? src.depthAttachment.textureId : src.depthAttachment.id);
+      const rawDtid = resolveAttachmentRawId(src.depthAttachment);
+      const dtid = rawDtid === 'swapchain' || rawDtid === 0 ? null : sanitizeResourceId(rawDtid);
       if (dtid !== null) depthAttachment = { textureId: dtid, format: sanitizeFormat(src.depthAttachment.format) };
     }
     const toNonNeg = (v) => (Number.isFinite(v) && v > 0 ? v | 0 : 0);
@@ -360,9 +414,14 @@
 
   function lookupTargetProbe(targetProbes, textureId) {
     if (!targetProbes || textureId === null || textureId === undefined) return null;
-    if (targetProbes instanceof Map) return targetProbes.get(textureId) || targetProbes.get(String(textureId)) || null;
+    if (targetProbes instanceof Map) {
+      const hit = targetProbes.get(textureId) || targetProbes.get(String(textureId)) || null;
+      return hit || (textureId === 'swapchain' ? targetProbes.get(0) || targetProbes.get('0') || null : null);
+    }
     const key = String(textureId);
-    return Object.prototype.hasOwnProperty.call(targetProbes, key) ? targetProbes[key] : null;
+    if (Object.prototype.hasOwnProperty.call(targetProbes, key)) return targetProbes[key];
+    if (textureId === 'swapchain' && Object.prototype.hasOwnProperty.call(targetProbes, '0')) return targetProbes['0'];
+    return null;
   }
 
   /**
@@ -403,25 +462,28 @@
       if (Array.isArray(p.colorAttachments)) {
         for (let ci = 0; ci < p.colorAttachments.length; ci += 1) {
           const att = p.colorAttachments[ci];
-          const tid = att ? sanitizeResourceId(att.textureId !== undefined ? att.textureId : att.id) : null;
-          if (tid !== null) { addWriter('tex', tid, idx); if (swapchainSet.has(tid)) writesSwapchain = true; }
+          if (!att || typeof att !== 'object') continue;
+          const rawTid = resolveAttachmentRawId(att);
+          const isSwap = isSwapchainColorAttachment(att, rawTid, swapchainSet);
+          const tid = isSwap ? 'swapchain' : sanitizeResourceId(rawTid);
+          if (tid === null) continue;
+          addWriter('tex', tid, idx);
+          if (isSwap || swapchainSet.has(tid)) writesSwapchain = true;
+          if (isSwap && typeof rawTid === 'number' && rawTid > 0) addWriter('tex', rawTid, idx);
         }
       }
       if (p.depthAttachment && typeof p.depthAttachment === 'object') {
-        const dtid = sanitizeResourceId(p.depthAttachment.textureId !== undefined ? p.depthAttachment.textureId : p.depthAttachment.id);
+        const rawDtid = resolveAttachmentRawId(p.depthAttachment);
+        const dtid = rawDtid === 'swapchain' || rawDtid === 0 ? null : sanitizeResourceId(rawDtid);
         if (dtid !== null) addWriter('tex', dtid, idx);
       }
-      if (Array.isArray(p.writtenTextures)) {
-        for (let ti = 0; ti < p.writtenTextures.length; ti += 1) {
-          const tid = sanitizeResourceId(p.writtenTextures[ti]);
-          if (tid !== null) { addWriter('tex', tid, idx); if (swapchainSet.has(tid)) writesSwapchain = true; }
-        }
+      if (Array.isArray(p.writtenTextures)) for (let ti = 0; ti < p.writtenTextures.length; ti += 1) {
+        const tid = sanitizeResourceId(p.writtenTextures[ti]);
+        if (tid !== null) { addWriter('tex', tid, idx); if (swapchainSet.has(tid)) writesSwapchain = true; }
       }
-      if (Array.isArray(p.writtenBuffers)) {
-        for (let bi = 0; bi < p.writtenBuffers.length; bi += 1) {
-          const bid = sanitizeResourceId(p.writtenBuffers[bi]);
-          if (bid !== null) addWriter('buf', bid, idx);
-        }
+      if (Array.isArray(p.writtenBuffers)) for (let bi = 0; bi < p.writtenBuffers.length; bi += 1) {
+        const bid = sanitizeResourceId(p.writtenBuffers[bi]);
+        if (bid !== null) addWriter('buf', bid, idx);
       }
       if (writesSwapchain) swapchainPassIndices.push(idx);
     }
@@ -440,21 +502,15 @@
     const visited = new Set(), depthByPass = new Map(), upstreamByPass = new Map(), seenEdges = new Set();
     const dagEdges = [], queue = [];
     let maxDepthReached = 0, cyclesSkipped = 0;
-
     for (let i = swapchainPassIndices.length - 1; i >= 0; i -= 1) {
-      const rootIdx = swapchainPassIndices[i];
-      if (!visited.has(rootIdx)) {
-        visited.add(rootIdx); depthByPass.set(rootIdx, 0); upstreamByPass.set(rootIdx, new Set()); queue.push(rootIdx);
-      }
+      const r = swapchainPassIndices[i];
+      if (!visited.has(r)) { visited.add(r); depthByPass.set(r, 0); upstreamByPass.set(r, new Set()); queue.push(r); }
     }
-
     for (let qHead = 0; qHead < queue.length; qHead += 1) {
-      const curIdx = queue[qHead];
-      const curDepth = depthByPass.get(curIdx);
+      const curIdx = queue[qHead], curDepth = depthByPass.get(curIdx);
       if (curDepth > maxDepthReached) maxDepthReached = curDepth;
       const pass = passByIndex.get(curIdx);
       if (!pass) continue;
-
       const handleRead = (rKind, rawId) => {
         const id = sanitizeResourceId(rawId);
         if (id === null) return;
@@ -468,34 +524,22 @@
         upstreamByPass.get(curIdx).add(producerIdx);
         if (visited.has(producerIdx)) { if (producerIdx >= curIdx) cyclesSkipped += 1; return; }
         if (curDepth + 1 > maxDepth) return;
-        visited.add(producerIdx);
-        depthByPass.set(producerIdx, curDepth + 1);
-        upstreamByPass.set(producerIdx, new Set());
-        queue.push(producerIdx);
+        visited.add(producerIdx); depthByPass.set(producerIdx, curDepth + 1); upstreamByPass.set(producerIdx, new Set()); queue.push(producerIdx);
       };
       if (Array.isArray(pass.readTextures)) for (let i = 0; i < pass.readTextures.length; i += 1) handleRead('tex', pass.readTextures[i]);
       if (Array.isArray(pass.readBuffers)) for (let i = 0; i < pass.readBuffers.length; i += 1) handleRead('buf', pass.readBuffers[i]);
     }
 
-    const chainMeta = new Map();
-    const chainIndices = Array.from(visited).sort((a, b) => a - b);
-    const nonZeroProducers = [];
-
+    const chainMeta = new Map(), chainIndices = Array.from(visited).sort((a, b) => a - b), nonZeroProducers = [];
     for (let i = 0; i < chainIndices.length; i += 1) {
-      const idx = chainIndices[i];
-      const p = passByIndex.get(idx);
-      const outputTexIds = [], seenOut = new Set();
-      if (Array.isArray(p.colorAttachments)) {
-        for (let ci = 0; ci < p.colorAttachments.length; ci += 1) {
-          const tid = sanitizeResourceId(p.colorAttachments[ci].textureId);
-          if (tid !== null && !seenOut.has(tid)) { seenOut.add(tid); outputTexIds.push(tid); }
-        }
+      const idx = chainIndices[i], p = passByIndex.get(idx), outputTexIds = [], seenOut = new Set();
+      if (Array.isArray(p.colorAttachments)) for (let ci = 0; ci < p.colorAttachments.length; ci += 1) {
+        const tid = resolveColorAttachmentId(p.colorAttachments[ci], swapchainSet);
+        if (tid !== null && !seenOut.has(tid)) { seenOut.add(tid); outputTexIds.push(tid); }
       }
-      if (Array.isArray(p.writtenTextures)) {
-        for (let ti = 0; ti < p.writtenTextures.length; ti += 1) {
-          const tid = sanitizeResourceId(p.writtenTextures[ti]);
-          if (tid !== null && !seenOut.has(tid)) { seenOut.add(tid); outputTexIds.push(tid); }
-        }
+      if (Array.isArray(p.writtenTextures)) for (let ti = 0; ti < p.writtenTextures.length; ti += 1) {
+        const tid = sanitizeResourceId(p.writtenTextures[ti]);
+        if (tid !== null && !seenOut.has(tid)) { seenOut.add(tid); outputTexIds.push(tid); }
       }
       let probedCount = 0, nonZeroTargets = 0, hasNaNOutput = false, maxTargetLuma = null;
       for (let ti = 0; ti < outputTexIds.length; ti += 1) {
@@ -504,38 +548,27 @@
         probedCount += 1;
         if (probe.nonZeroPixels > 0) nonZeroTargets += 1;
         if (probe.hasNaN) hasNaNOutput = true;
-        if (typeof probe.maxLuma === 'number' && Number.isFinite(probe.maxLuma) && (maxTargetLuma === null || probe.maxLuma > maxTargetLuma)) {
-          maxTargetLuma = probe.maxLuma;
-        }
+        if (typeof probe.maxLuma === 'number' && Number.isFinite(probe.maxLuma) && (maxTargetLuma === null || probe.maxLuma > maxTargetLuma)) maxTargetLuma = probe.maxLuma;
       }
       const hasNonZeroOutput = nonZeroTargets > 0;
       const node = {
         passIndex: idx, depth: depthByPass.get(idx), kind: p.kind, pipelineId: p.pipelineId,
-        vsHash: p.vsHash || null, fsHash: p.fsHash || null, csHash: p.csHash || null,
-        outputTextureIds: outputTexIds,
+        vsHash: p.vsHash || null, fsHash: p.fsHash || null, csHash: p.csHash || null, outputTextureIds: outputTexIds,
         readsFromPasses: Array.from(upstreamByPass.get(idx) || []).sort((a, b) => a - b),
         probedOutputs: probedCount, hasNonZeroOutput, allZeroOutput: probedCount > 0 && nonZeroTargets === 0,
         hasNaNOutput, maxLuma: maxTargetLuma,
         skippedDraws: p.skippedDraws || 0, skippedDispatches: p.skippedDispatches || 0, dummyBindings: p.dummyBindings || 0,
       };
       chainMeta.set(idx, node);
-      if (hasNonZeroOutput) {
-        nonZeroProducers.push({
-          passIndex: idx, kind: p.kind, pipelineId: p.pipelineId,
-          vsHash: node.vsHash, fsHash: node.fsHash, csHash: node.csHash,
-          outputTextureIds: outputTexIds, maxLuma: maxTargetLuma,
-        });
-      }
+      if (hasNonZeroOutput) nonZeroProducers.push({ passIndex: idx, kind: p.kind, pipelineId: p.pipelineId, vsHash: node.vsHash, fsHash: node.fsHash, csHash: node.csHash, outputTextureIds: outputTexIds, maxLuma: maxTargetLuma });
     }
 
     const firstZeroOutputPasses = [];
     for (let i = 0; i < chainIndices.length; i += 1) {
-      const idx = chainIndices[i];
-      const node = chainMeta.get(idx);
+      const idx = chainIndices[i], node = chainMeta.get(idx);
       const hasDirectDefect = node.skippedDraws > 0 || node.skippedDispatches > 0 || node.dummyBindings > 0;
       const zeroOrNaN = node.allZeroOutput || node.hasNaNOutput;
       if (!zeroOrNaN && !hasDirectDefect) continue;
-
       let anyUpstreamAllZero = false, anyUpstreamNonZero = false;
       for (let u = 0; u < node.readsFromPasses.length; u += 1) {
         const up = chainMeta.get(node.readsFromPasses[u]);
@@ -554,18 +587,11 @@
           passIndex: idx, depth: node.depth, kind: node.kind, pipelineId: node.pipelineId,
           vsHash: node.vsHash, fsHash: node.fsHash, csHash: node.csHash,
           outputTextureIds: node.outputTextureIds, readsFromPasses: node.readsFromPasses,
-          skippedDraws: node.skippedDraws, skippedDispatches: node.skippedDispatches, dummyBindings: node.dummyBindings,
-          reasons,
+          skippedDraws: node.skippedDraws, skippedDispatches: node.skippedDispatches, dummyBindings: node.dummyBindings, reasons,
         });
       }
     }
-
-    return {
-      swapchainTextureIds: Array.from(swapchainSet),
-      swapchainPassIndices,
-      swapchainChain: chainIndices.map((idx) => chainMeta.get(idx)),
-      dagEdges, maxDepthReached, cyclesSkipped, firstZeroOutputPasses, nonZeroProducers,
-    };
+    return { swapchainTextureIds: Array.from(swapchainSet), swapchainPassIndices, swapchainChain: chainIndices.map((idx) => chainMeta.get(idx)), dagEdges, maxDepthReached, cyclesSkipped, firstZeroOutputPasses, nonZeroProducers };
   }
 
   /**
@@ -574,10 +600,7 @@
    */
   async function probeWrittenTargets(device, targets, opts) {
     const options = opts && typeof opts === 'object' ? opts : {};
-    if (
-      !device || typeof device.createBuffer !== 'function' || typeof device.createCommandEncoder !== 'function' ||
-      !device.queue || typeof device.queue.submit !== 'function' || !Array.isArray(targets) || targets.length === 0
-    ) {
+    if (!device || typeof device.createBuffer !== 'function' || typeof device.createCommandEncoder !== 'function' || !device.queue || typeof device.queue.submit !== 'function' || !Array.isArray(targets) || targets.length === 0) {
       return { targetProbes: {}, probedCount: 0, skippedTargets: 0, stagingBuffer: options.stagingBuffer || null };
     }
     const maxTargets = clampedInt(options.maxProbeTargets, MAX_PROBE_TARGETS, MAX_PROBE_TARGETS);
@@ -595,45 +618,24 @@
       const sampleCount = t.sampleCount !== undefined ? t.sampleCount : tex && tex.sampleCount !== undefined ? tex.sampleCount : 1;
       const fmt = sanitizeFormat(t.format || (tex && tex.format) || '');
       const usage = t.usage !== undefined ? t.usage : tex && tex.usage;
-      const width = ((t.width || (tex && tex.width) || 0) | 0);
-      const height = ((t.height || (tex && tex.height) || 0) | 0);
-      if (
-        !tex || tex.destroyed === true || dim !== '2d' || sampleCount > 1 ||
-        !fmt || !isCopyCompatibleColorFormat(fmt) ||
-        (typeof usage === 'number' && (usage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) ||
-        width <= 0 || height <= 0
-      ) {
-        skippedTargets += 1;
-        continue;
+      const width = ((t.width || (tex && tex.width) || 0) | 0), height = ((t.height || (tex && tex.height) || 0) | 0);
+      if (!tex || tex.destroyed === true || dim !== '2d' || sampleCount > 1 || !fmt || !isCopyCompatibleColorFormat(fmt) || (typeof usage === 'number' && (usage & GPU_TEXTURE_USAGE_COPY_SRC) === 0) || width <= 0 || height <= 0) {
+        skippedTargets += 1; continue;
       }
-      const regions = computeProbeRegions(width, height);
-      const bpp = bytesPerPixelForColorFormat(fmt);
-      const slices = regions.map((reg, r) => ({
-        x: reg.x, y: reg.y, width: reg.width, height: reg.height,
-        bytesPerRow: align256(reg.width * bpp),
-        offset: (totalBlocks + r) * BYTES_PER_BLOCK_SLICE,
-      }));
+      const regions = computeProbeRegions(width, height), bpp = bytesPerPixelForColorFormat(fmt);
+      const slices = regions.map((reg, r) => ({ x: reg.x, y: reg.y, width: reg.width, height: reg.height, bytesPerRow: align256(reg.width * bpp), offset: (totalBlocks + r) * BYTES_PER_BLOCK_SLICE }));
       totalBlocks += regions.length;
       planned.push({ textureId: tid, texture: tex, format: fmt, width, height, slices, scopePromise: null, submitted: false });
     }
-
-    if (planned.length === 0 || totalBlocks === 0) {
-      return { targetProbes: {}, probedCount: 0, skippedTargets, stagingBuffer: options.stagingBuffer || null };
-    }
+    if (planned.length === 0 || totalBlocks === 0) return { targetProbes: {}, probedCount: 0, skippedTargets, stagingBuffer: options.stagingBuffer || null };
 
     const requiredBytes = totalBlocks * BYTES_PER_BLOCK_SLICE;
     let stagingBuffer = options.stagingBuffer || null;
     if (!stagingBuffer || stagingBuffer.destroyed === true || (typeof stagingBuffer.size === 'number' && stagingBuffer.size < requiredBytes)) {
       if (stagingBuffer && typeof stagingBuffer.destroy === 'function') { try { stagingBuffer.destroy(); } catch (_) {} }
       try {
-        stagingBuffer = device.createBuffer({
-          size: Math.max(requiredBytes, MAX_PROBE_TARGETS * MAX_BLOCKS_PER_TARGET * BYTES_PER_BLOCK_SLICE),
-          usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_MAP_READ,
-          label: 'frame_graph_tracer_staging',
-        });
-      } catch (_) {
-        return { targetProbes: {}, probedCount: 0, skippedTargets: skippedTargets + planned.length, stagingBuffer: null };
-      }
+        stagingBuffer = device.createBuffer({ size: Math.max(requiredBytes, MAX_PROBE_TARGETS * MAX_BLOCKS_PER_TARGET * BYTES_PER_BLOCK_SLICE), usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_MAP_READ, label: 'frame_graph_tracer_staging' });
+      } catch (_) { return { targetProbes: {}, probedCount: 0, skippedTargets: skippedTargets + planned.length, stagingBuffer: null }; }
     }
 
     const hasErrorScope = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
@@ -646,33 +648,22 @@
         const encoder = device.createCommandEncoder({ label: 'frame_graph_tracer_probe' });
         for (let r = 0; r < job.slices.length; r += 1) {
           const s = job.slices[r];
-          encoder.copyTextureToBuffer(
-            { texture: job.texture, mipLevel: 0, origin: { x: s.x, y: s.y, z: 0 }, aspect: 'all' },
-            { buffer: stagingBuffer, offset: s.offset, bytesPerRow: s.bytesPerRow, rowsPerImage: s.height },
-            { width: s.width, height: s.height, depthOrArrayLayers: 1 }
-          );
+          encoder.copyTextureToBuffer({ texture: job.texture, mipLevel: 0, origin: { x: s.x, y: s.y, z: 0 }, aspect: 'all' }, { buffer: stagingBuffer, offset: s.offset, bytesPerRow: s.bytesPerRow, rowsPerImage: s.height }, { width: s.width, height: s.height, depthOrArrayLayers: 1 });
         }
         cmdBuffers.push(encoder.finish());
         job.submitted = true;
-      } catch (_) {
-        job.submitted = false;
-      } finally {
+      } catch (_) { job.submitted = false; } finally {
         if (scopePushed) {
           try {
             const popped = device.popErrorScope();
-            if (job.submitted) {
-              job.scopePromise = popped && typeof popped.then === 'function'
-                ? popped.then((err) => err || null, () => ({ message: 'popErrorScope rejected' })) : popped || null;
-            } else if (popped && typeof popped.catch === 'function') popped.catch(() => null);
+            if (job.submitted) job.scopePromise = popped && typeof popped.then === 'function' ? popped.then((err) => err || null, () => ({ message: 'popErrorScope rejected' })) : popped || null;
+            else if (popped && typeof popped.catch === 'function') popped.catch(() => null);
           } catch (_) { job.scopePromise = null; }
         }
       }
     }
-
     if (cmdBuffers.length === 0) return { targetProbes: {}, probedCount: 0, skippedTargets: skippedTargets + planned.length, stagingBuffer };
-    try { device.queue.submit(cmdBuffers); } catch (_) {
-      return { targetProbes: {}, probedCount: 0, skippedTargets: skippedTargets + planned.length, stagingBuffer };
-    }
+    try { device.queue.submit(cmdBuffers); } catch (_) { return { targetProbes: {}, probedCount: 0, skippedTargets: skippedTargets + planned.length, stagingBuffer }; }
 
     const targetProbes = {};
     let probedCount = 0, mapped = false;
@@ -683,17 +674,11 @@
       const bytes = new Uint8Array(stagingBuffer.getMappedRange(0, requiredBytes));
       for (let i = 0; i < planned.length; i += 1) {
         const job = planned[i];
-        if (!job.submitted) { skippedTargets += 1; continue; }
-        if (job.scopePromise !== null && job.scopePromise !== undefined && (await job.scopePromise)) { skippedTargets += 1; continue; }
+        if (!job.submitted || (job.scopePromise !== null && job.scopePromise !== undefined && (await job.scopePromise))) { skippedTargets += 1; continue; }
         const stats = summarizeMultiRegionLuma(bytes, job.format, job.slices);
-        if (stats) {
-          targetProbes[String(job.textureId)] = Object.assign({ textureId: job.textureId, format: job.format, width: job.width, height: job.height }, stats);
-          probedCount += 1;
-        }
+        if (stats) { targetProbes[String(job.textureId)] = Object.assign({ textureId: job.textureId, format: job.format, width: job.width, height: job.height }, stats); probedCount += 1; }
       }
-    } catch (_) {
-      // Non-fatal readback error.
-    } finally {
+    } catch (_) {} finally {
       if (mapped && typeof stagingBuffer.unmap === 'function') { try { stagingBuffer.unmap(); } catch (_) {} }
     }
     return { targetProbes, probedCount, skippedTargets, stagingBuffer };
@@ -702,17 +687,16 @@
   function sanitizeTraceReport(report) {
     const src = report && typeof report === 'object' ? report : {};
     const rawPasses = Array.isArray(src.passes) ? src.passes : [];
-    const cap = Math.min(rawPasses.length, MAX_PASSES_PER_FRAME);
-    const passes = new Array(cap);
+    const cap = Math.min(rawPasses.length, MAX_PASSES_PER_FRAME), passes = new Array(cap);
     for (let i = 0; i < cap; i += 1) passes[i] = sanitizePassRecord(rawPasses[i], i);
-
     const targetProbes = {};
     if (src.targetProbes && typeof src.targetProbes === 'object') {
       const keys = Object.keys(src.targetProbes);
       for (let i = 0; i < keys.length && i < MAX_PROBE_TARGETS; i += 1) {
         const p = src.targetProbes[keys[i]];
         if (!p || typeof p !== 'object') continue;
-        const tid = sanitizeResourceId(p.textureId !== undefined ? p.textureId : keys[i]);
+        const rawKeyTid = p.textureId !== undefined ? p.textureId : keys[i];
+        const tid = rawKeyTid === 0 || rawKeyTid === '0' ? 'swapchain' : sanitizeResourceId(rawKeyTid);
         if (tid === null) continue;
         targetProbes[String(tid)] = {
           textureId: tid, format: sanitizeFormat(p.format),
@@ -726,30 +710,18 @@
         };
       }
     }
-
-    const dag = src.dag && typeof src.dag === 'object'
-      ? src.dag
-      : walkBackwardsFromSwapchain(passes, targetProbes, { swapchainTextureIds: src.swapchainTextureIds, maxDagDepth: src.maxDagDepth });
-
+    const dag = src.dag && typeof src.dag === 'object' ? src.dag : walkBackwardsFromSwapchain(passes, targetProbes, { swapchainTextureIds: src.swapchainTextureIds, maxDagDepth: src.maxDagDepth });
     return {
-      version: 1,
-      frameIndex: Number.isFinite(src.frameIndex) ? src.frameIndex | 0 : 0,
+      version: 1, frameIndex: Number.isFinite(src.frameIndex) ? src.frameIndex | 0 : 0,
       presentCount: Number.isFinite(src.presentCount) ? src.presentCount | 0 : 0,
       elapsedMs: Number.isFinite(src.elapsedMs) ? Math.round(src.elapsedMs) : 0,
       captureIndex: Number.isFinite(src.captureIndex) ? src.captureIndex | 0 : 1,
-      passCount: passes.length,
-      truncatedPasses: Boolean(src.truncatedPasses || rawPasses.length > MAX_PASSES_PER_FRAME),
+      passCount: passes.length, truncatedPasses: Boolean(src.truncatedPasses || rawPasses.length > MAX_PASSES_PER_FRAME),
       probedTargetCount: Object.keys(targetProbes).length,
-      swapchainTextureIds: dag.swapchainTextureIds,
-      swapchainPassIndices: dag.swapchainPassIndices,
-      maxDepthReached: dag.maxDepthReached,
-      cyclesSkipped: dag.cyclesSkipped,
-      firstZeroOutputPasses: dag.firstZeroOutputPasses,
-      nonZeroProducers: dag.nonZeroProducers,
-      dagEdges: dag.dagEdges,
-      swapchainChain: dag.swapchainChain,
-      targetProbes,
-      passes,
+      swapchainTextureIds: dag.swapchainTextureIds, swapchainPassIndices: dag.swapchainPassIndices,
+      maxDepthReached: dag.maxDepthReached, cyclesSkipped: dag.cyclesSkipped,
+      firstZeroOutputPasses: dag.firstZeroOutputPasses, nonZeroProducers: dag.nonZeroProducers,
+      dagEdges: dag.dagEdges, swapchainChain: dag.swapchainChain, targetProbes, passes,
     };
   }
 
@@ -892,45 +864,116 @@
     };
   }
 
-  function extractRenderPassAttachments(processor, isSwapchain, descriptor) {
+  function isHeavy3dFrame(hint, cfg) {
+    if (!hint || typeof hint !== 'object') return false;
+    if (hint.isHeavy3d === true) return true;
+    const minP = (cfg && cfg.minPassCount3d) || HEAVY_3D_MIN_PASSES;
+    const minD = (cfg && cfg.minDrawDispatch3d) || HEAVY_3D_MIN_DRAWS_DISPATCHES;
+    if (Number.isFinite(hint.passCount) && hint.passCount >= minP) return true;
+    const dd = (Number.isFinite(hint.drawCount) ? hint.drawCount : 0) + (Number.isFinite(hint.indirectDrawCount) ? hint.indirectDrawCount : 0) +
+      (Number.isFinite(hint.dispatchCount) ? hint.dispatchCount : 0) + (Number.isFinite(hint.indirectDispatchCount) ? hint.indirectDispatchCount : 0) +
+      (Number.isFinite(hint.drawDispatchCount) ? hint.drawDispatchCount : 0);
+    return dd >= minD;
+  }
+
+  function estimateFrameComplexity(proc, cfg) {
+    const cmds = proc && Array.isArray(proc._passCommands) ? proc._passCommands : null;
+    if (!cmds || cmds.length === 0) return { passCount: 0, drawDispatchCount: 0, isHeavy3d: false };
+    const minP = (cfg && cfg.minPassCount3d) || HEAVY_3D_MIN_PASSES;
+    const minD = (cfg && cfg.minDrawDispatch3d) || HEAVY_3D_MIN_DRAWS_DISPATCHES;
+    let passCount = 0, drawDispatchCount = 0, inCompute = false, inImplicitRender = false;
+    for (let i = 0, n = cmds.length; i < n; i += 1) {
+      const c = cmds[i];
+      if (!c) continue;
+      const t = c.type;
+      if (t === 'renderState') {
+        const k = (c._wgpuMeta && c._wgpuMeta.kind) || c._rsPassOp || c.kind;
+        if (k === 'beginRenderPass') { passCount += 1; inCompute = false; inImplicitRender = false; }
+        else if (k === 'endRenderPass') inImplicitRender = false;
+      } else if (t === 'dispatchCompute' || t === 'dispatchIndirect') {
+        drawDispatchCount += 1;
+        if (!inCompute) { passCount += 1; inCompute = true; inImplicitRender = false; }
+      } else if (t === 'draw' || t === 'drawIndexed' || t === 'drawIndirect' || t === 'drawIndexedIndirect') {
+        drawDispatchCount += 1;
+        if (inCompute) { inCompute = false; passCount += 1; inImplicitRender = true; }
+        else if (!inImplicitRender && passCount === 0) { passCount += 1; inImplicitRender = true; }
+      }
+      if (passCount >= minP || drawDispatchCount >= minD) return { passCount, drawDispatchCount, isHeavy3d: true };
+    }
+    return { passCount, drawDispatchCount, isHeavy3d: false };
+  }
+
+  function resolveTexMeta(processor, id) {
+    if (!processor || !(id > 0) || id === SWAPCHAIN_TEXTURE_ID) return null;
+    const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : null;
+    const tpExt = typeof processor._getTexturePacketsExtension === 'function' ? processor._getTexturePacketsExtension() : null;
+    return (rsExt && rsExt.textureMeta && rsExt.textureMeta.get(id)) ||
+      (tpExt && tpExt._textureMeta && tpExt._textureMeta.get(id)) ||
+      (processor._textureMeta && processor._textureMeta.get(id)) || null;
+  }
+
+  function makeSwapchainColorAtt(processor, ps, swapCtx, loadOp, storeOp, fmtHint) {
+    const tex = (ps && ps.swapchainTexture) || (swapCtx && (swapCtx.swapchainTexture || swapCtx.canvasTexture)) || null;
+    return {
+      textureId: 'swapchain',
+      format: sanitizeFormat(fmtHint || (tex && tex.format) || (processor && (processor._swapchainFormat || processor.format)) || 'bgra8unorm'),
+      width: ((tex && tex.width) || (processor && processor._viewportWidth) || 0) | 0,
+      height: ((tex && tex.height) || (processor && processor._viewportHeight) || 0) | 0,
+      loadOp: sanitizeOp(loadOp) || 'load',
+      storeOp: sanitizeOp(storeOp) || 'store',
+    };
+  }
+
+  function extractRenderPassAttachments(processor, isSwapchain, descriptor, texRev, swapCtx) {
     const ps = processor ? processor._presentState : null;
     const colorAttachments = [];
     let depthAttachment = null;
     if (isSwapchain) {
-      const tex = ps && ps.swapchainTexture ? ps.swapchainTexture : null;
-      colorAttachments.push({
-        textureId: 'swapchain',
-        format: sanitizeFormat((tex && tex.format) || (processor && (processor._swapchainFormat || processor.format)) || 'bgra8unorm'),
-        width: ((tex && tex.width) || (processor && processor._viewportWidth) || 0) | 0,
-        height: ((tex && tex.height) || (processor && processor._viewportHeight) || 0) | 0,
-        loadOp: ps && ps.renderPassOpened ? 'load' : 'clear',
-        storeOp: 'store',
-      });
+      colorAttachments.push(makeSwapchainColorAtt(processor, ps, swapCtx, ps && ps.renderPassOpened ? 'load' : 'clear', 'store', null));
       return { colorAttachments, depthAttachment };
     }
     if (!descriptor || typeof descriptor !== 'object') return { colorAttachments, depthAttachment };
     const activeAtts = ps && Array.isArray(ps.activeRenderPassAttachments) ? ps.activeRenderPassAttachments : [];
-    const tpExt = processor && typeof processor._getTexturePacketsExtension === 'function' ? processor._getTexturePacketsExtension() : null;
-    const tpMeta = tpExt && tpExt._textureMeta ? tpExt._textureMeta : null;
-    const procMeta = processor && processor._textureMeta ? processor._textureMeta : null;
+    const swapTexA = ps && ps.swapchainTexture ? ps.swapchainTexture : null;
+    const swapTexB = swapCtx ? swapCtx.swapchainTexture : null;
+    const swapTexC = swapCtx ? swapCtx.canvasTexture : null;
+    const swapViewA = ps && ps.swapchainView ? ps.swapchainView : null;
+    const swapViewB = swapCtx ? swapCtx.swapchainView : null;
+    const swapViewC = swapCtx ? swapCtx.canvasView : null;
 
-    const resolveAtt = (att, isColor, slotHint, fallbackIdx) => {
-      const rawId =
-        (Number.isInteger(att.textureId) && att.textureId > 0 && att.textureId) ||
-        (att.view && Number.isInteger(att.view.textureId) && att.view.textureId > 0 && att.view.textureId) ||
-        (slotHint && Number.isInteger(slotHint.textureId) && slotHint.textureId > 0 && slotHint.textureId) || 0;
-      const texObj = (att.view && att.view.texture) || (slotHint && slotHint.texture) ||
-        (rawId > 0 && processor && processor.textures ? processor.textures.get(rawId) : null) || null;
-      const tm = rawId > 0 ? (tpMeta && tpMeta.get(rawId)) || (procMeta && procMeta.get(rawId)) || null : null;
-      const textureId = rawId === SWAPCHAIN_TEXTURE_ID ? 'swapchain' : rawId > 0 ? rawId : fallbackIdx;
-      const format = sanitizeFormat((slotHint && slotHint.format) || (tm && tm.format) || (texObj && texObj.format) || '');
-      if (!isColor) return { textureId, format };
-      return {
-        textureId, format,
-        width: ((slotHint && slotHint.width) || (tm && tm.width) || (texObj && texObj.width) || 0) | 0,
-        height: ((slotHint && slotHint.height) || (tm && tm.height) || (texObj && texObj.height) || 0) | 0,
-        loadOp: sanitizeOp(att.loadOp) || 'load', storeOp: sanitizeOp(att.storeOp) || 'store',
-      };
+    const resolveAtt = (att, isColor, slotHint) => {
+      const viewObj = att.view && typeof att.view === 'object' ? att.view : null;
+      const idAtt = extractExplicitTexId(att);
+      const idView = extractExplicitTexId(viewObj);
+      const idSlot = extractExplicitTexId(slotHint);
+      const explicitPos = (typeof idAtt === 'number' && idAtt > 0 && idAtt) ||
+        (typeof idView === 'number' && idView > 0 && idView) ||
+        (typeof idSlot === 'number' && idSlot > 0 && idSlot) || 0;
+      const texObj = (att.texture && typeof att.texture === 'object' && att.texture) ||
+        (viewObj && ((viewObj.texture && typeof viewObj.texture === 'object' && viewObj.texture) ||
+          (viewObj._wgpuOwnerTexture && typeof viewObj._wgpuOwnerTexture === 'object' && viewObj._wgpuOwnerTexture))) ||
+        (slotHint && slotHint.texture && typeof slotHint.texture === 'object' && slotHint.texture) ||
+        (explicitPos > 0 && processor && processor.textures ? processor.textures.get(explicitPos) : null) || null;
+      const revId = !explicitPos && texObj ? ((texRev && texRev.get(texObj)) || extractExplicitTexId(texObj)) : null;
+      const posId = explicitPos || (typeof revId === 'number' && revId > 0 ? revId : 0);
+      const isSwap = isColor && Boolean(
+        att.isSwapchain === true || (viewObj && viewObj.isSwapchain === true) || (slotHint && slotHint.isSwapchain === true) ||
+        idAtt === 'swapchain' || idView === 'swapchain' || idSlot === 'swapchain' ||
+        (viewObj && (viewObj === swapViewA || viewObj === swapViewB || viewObj === swapViewC)) ||
+        (texObj && (texObj === swapTexA || texObj === swapTexB || texObj === swapTexC)) ||
+        (!posId && (idAtt === 0 || idView === 0 || idSlot === 0))
+      );
+      if (isSwap) return makeSwapchainColorAtt(processor, ps, swapCtx, att.loadOp, att.storeOp, (slotHint && slotHint.format) || (att.format) || (viewObj && viewObj.format) || null);
+      const tm = resolveTexMeta(processor, posId);
+      const format = sanitizeFormat((slotHint && slotHint.format) || (att.format) || (viewObj && viewObj.format) || (tm && tm.format) || (texObj && texObj.format) || '');
+      const width = ((slotHint && slotHint.width) || (tm && tm.width) || (texObj && texObj.width) || 0) | 0;
+      const height = ((slotHint && slotHint.height) || (tm && tm.height) || (texObj && texObj.height) || 0) | 0;
+      if (!isColor) return posId > 0 ? { textureId: posId, format } : null;
+      if (!posId && !texObj && format === null && width === 0 && height === 0) {
+        return makeSwapchainColorAtt(processor, ps, swapCtx, att.loadOp, att.storeOp, null);
+      }
+      if (!posId) return null;
+      return { textureId: posId, format, width, height, loadOp: sanitizeOp(att.loadOp) || 'load', storeOp: sanitizeOp(att.storeOp) || 'store' };
     };
 
     const rawColors = Array.isArray(descriptor.colorAttachments) ? descriptor.colorAttachments : [];
@@ -942,20 +985,64 @@
         const cand = activeAtts[cursor++];
         if (cand && cand.isColor) { slotHint = cand; break; }
       }
-      colorAttachments.push(resolveAtt(att, true, slotHint, i));
+      const resolved = resolveAtt(att, true, slotHint);
+      if (resolved) colorAttachments.push(resolved);
     }
     if (descriptor.depthStencilAttachment && descriptor.depthStencilAttachment.view) {
       let depthSlot = null;
       for (let i = 0; i < activeAtts.length; i += 1) if (activeAtts[i] && !activeAtts[i].isColor) { depthSlot = activeAtts[i]; break; }
-      depthAttachment = resolveAtt(descriptor.depthStencilAttachment, false, depthSlot, 0);
+      depthAttachment = resolveAtt(descriptor.depthStencilAttachment, false, depthSlot);
     }
     return { colorAttachments, depthAttachment };
+  }
+
+  function syncPassAttachmentsFromDecoded(processor, passRec, decoded, swapCtx) {
+    if (!processor || !passRec || !decoded || typeof decoded !== 'object') return;
+    const ps = processor._presentState || null;
+    const activeAtts = ps && Array.isArray(ps.activeRenderPassAttachments) ? ps.activeRenderPassAttachments : [];
+    const reloadColors = ps && ps.activeRenderPassDesc && Array.isArray(ps.activeRenderPassDesc.colorAttachments) ? ps.activeRenderPassDesc.colorAttachments : null;
+    if (Array.isArray(decoded.colors) && decoded.colors.length > 0) {
+      const nextColors = [];
+      for (let i = 0, cap = Math.min(decoded.colors.length, 8); i < cap; i += 1) {
+        const c = decoded.colors[i];
+        if (!c || (reloadColors && (!reloadColors[i] || !reloadColors[i].view))) continue;
+        const rawTid = extractExplicitTexId(c);
+        const prev = passRec.colorAttachments && passRec.colorAttachments[nextColors.length];
+        if (c.isSwapchain === true || rawTid === 'swapchain' || rawTid === SWAPCHAIN_TEXTURE_ID || rawTid === 0) {
+          nextColors.push(makeSwapchainColorAtt(processor, ps, swapCtx, c.loadOp || (prev && prev.loadOp), c.storeOp || (prev && prev.storeOp), c.view && c.view.format));
+        } else if (typeof rawTid === 'number' && rawTid > 0) {
+          let slot = null;
+          for (let j = 0; j < activeAtts.length; j += 1) if (activeAtts[j] && activeAtts[j].isColor && activeAtts[j].textureId === rawTid) { slot = activeAtts[j]; break; }
+          const tm = resolveTexMeta(processor, rawTid);
+          const texObj = (slot && slot.texture) || (processor.textures ? processor.textures.get(rawTid) : null) || null;
+          nextColors.push({
+            textureId: rawTid,
+            format: sanitizeFormat((slot && slot.format) || (c.view && c.view.format) || (tm && tm.format) || (texObj && texObj.format) || (prev && prev.format) || ''),
+            width: ((slot && slot.width) || (tm && tm.width) || (texObj && texObj.width) || (prev && prev.width) || 0) | 0,
+            height: ((slot && slot.height) || (tm && tm.height) || (texObj && texObj.height) || (prev && prev.height) || 0) | 0,
+            loadOp: sanitizeOp(c.loadOp) || (prev && prev.loadOp) || 'load',
+            storeOp: sanitizeOp(c.storeOp) || (prev && prev.storeOp) || 'store',
+          });
+        }
+      }
+      if (nextColors.length > 0) passRec.colorAttachments = nextColors;
+    }
+    const d = decoded.depthStencil;
+    if (d && typeof d === 'object') {
+      const dtid = extractExplicitTexId(d);
+      if (typeof dtid === 'number' && dtid > 0 && dtid !== SWAPCHAIN_TEXTURE_ID) {
+        const tm = resolveTexMeta(processor, dtid);
+        const texObj = processor.textures ? processor.textures.get(dtid) : null;
+        passRec.depthAttachment = { textureId: dtid, format: sanitizeFormat((d.view && d.view.format) || (tm && tm.format) || (texObj && texObj.format) || '') };
+      }
+    }
   }
 
   const DISABLED_TRACER = Object.freeze({
     enabled: false,
     isEnabled() { return false; },
     isArmed() { return false; },
+    isAwaiting3d() { return false; },
     isCapturing() { return false; },
     shouldTrigger() { return false; },
     beginFrameCapture() { return false; },
@@ -967,12 +1054,13 @@
     disarm() {},
   });
 
-  function createFrameGraphTracer(opts) {
-    const cfg = resolveFrameGraphTraceConfig(opts);
+  function createFrameGraphTracer(opts, extraOpts) {
+    const cfg = resolveFrameGraphTraceConfig(opts, extraOpts);
     if (!cfg || cfg.enabled !== true) return DISABLED_TRACER;
 
     const startMs = cfg.now();
-    let armed = true, capturing = false, capturesRemaining = cfg.count, capturesCompleted = 0, seenPresents = 0;
+    let armed = true, capturing = false, finishing = false, capturesRemaining = cfg.count, capturesCompleted = 0, seenPresents = 0;
+    let awaiting3dCapture = cfg.mode === '3d', followup3dArmed = cfg.mode === '3d';
     let passes = [], truncatedPasses = false, currentPass = null, currentFrameMeta = null;
     let lastReport = null, stagingBuffer = null, uninstallHook = null;
 
@@ -982,20 +1070,25 @@
     }
 
     function disarm() {
-      armed = false; capturing = false; currentPass = null;
+      armed = false; capturing = false; awaiting3dCapture = false; currentPass = null;
       if (typeof uninstallHook === 'function') { try { uninstallHook(); } catch (_) {} uninstallHook = null; }
       destroyStagingBuffer();
     }
 
-    function shouldTrigger(presentCount, elapsedMs) {
-      if (!armed || capturing || capturesRemaining <= 0) return false;
+    function abortFrameCapture() {
+      capturing = false; passes = []; truncatedPasses = false; currentPass = null; currentFrameMeta = null;
+    }
+
+    function shouldTrigger(presentCount, elapsedMs, frameHint) {
+      if (!armed || capturing || finishing || capturesRemaining <= 0) return false;
+      if (awaiting3dCapture) return isHeavy3dFrame(frameHint, cfg);
       const pCount = Number.isFinite(presentCount) ? presentCount : seenPresents;
       const elapsed = Number.isFinite(elapsedMs) ? elapsedMs : Math.max(0, cfg.now() - startMs);
       return pCount >= cfg.triggerPresent || (Number.isFinite(cfg.triggerDelayMs) && elapsed >= cfg.triggerDelayMs);
     }
 
     function beginFrameCapture(meta) {
-      if (!armed || capturesRemaining <= 0) return false;
+      if (!armed || finishing || capturesRemaining <= 0) return false;
       capturing = true; passes = []; truncatedPasses = false; currentPass = null;
       const m = meta && typeof meta === 'object' ? meta : {};
       currentFrameMeta = {
@@ -1048,8 +1141,9 @@
 
     function collectWrittenTargetDescriptors(passList, textureMap, swapchainTex) {
       const out = [], seen = new Set();
-      const pushTarget = (tid, fmt, w, h) => {
-        if (tid === null || seen.has(tid)) return;
+      const pushTarget = (rawTid, fmt, w, h) => {
+        const tid = rawTid === 0 || rawTid === SWAPCHAIN_TEXTURE_ID ? 'swapchain' : rawTid;
+        if (tid === null || tid === undefined || seen.has(tid)) return;
         seen.add(tid);
         if (tid === 'swapchain') {
           if (swapchainTex) {
@@ -1082,7 +1176,7 @@
         if (!p) continue;
         if (Array.isArray(p.colorAttachments)) for (let ci = 0; ci < p.colorAttachments.length; ci += 1) {
           const att = p.colorAttachments[ci];
-          if (att) pushTarget(att.textureId, att.format, att.width, att.height);
+          if (att) pushTarget(resolveColorAttachmentId(att, null), att.format, att.width, att.height);
         }
         if (Array.isArray(p.writtenTextures)) for (let ti = 0; ti < p.writtenTextures.length; ti += 1) pushTarget(p.writtenTextures[ti], null, 0, 0);
       }
@@ -1093,6 +1187,7 @@
       if (!capturing) return null;
       finalizeCurrentPass();
       capturing = false;
+      finishing = true;
       capturesCompleted += 1;
       capturesRemaining = Math.max(0, capturesRemaining - 1);
 
@@ -1101,30 +1196,39 @@
       const wasTruncated = truncatedPasses;
       passes = []; truncatedPasses = false; currentFrameMeta = null;
 
-      const fo = finishOpts && typeof finishOpts === 'object' ? finishOpts : {};
-      let targetProbes = fo.targetProbes && typeof fo.targetProbes === 'object' ? fo.targetProbes : null;
-      if (!targetProbes && device) {
-        const probeRes = await probeWrittenTargets(
-          device, collectWrittenTargetDescriptors(capturedPasses, textureLookup, fo.swapchainTexture || null),
-          { maxProbeTargets: cfg.maxProbeTargets, stagingBuffer }
-        );
-        stagingBuffer = probeRes.stagingBuffer;
-        targetProbes = probeRes.targetProbes;
+      if (capturesRemaining === 0 && cfg.autoFollowup3d && !followup3dArmed && capturedPasses.length < cfg.lightFramePassThreshold) {
+        followup3dArmed = true;
+        awaiting3dCapture = true;
+        capturesRemaining = 1;
       }
 
-      const dag = walkBackwardsFromSwapchain(capturedPasses, targetProbes || {}, {
-        swapchainTextureIds: fo.swapchainTextureIds || meta.swapchainTextureIds, maxDagDepth: cfg.maxDagDepth,
-      });
-      const report = sanitizeTraceReport({
-        frameIndex: meta.frameIndex, presentCount: meta.presentCount, elapsedMs: meta.elapsedMs,
-        captureIndex: capturesCompleted, truncatedPasses: wasTruncated,
-        swapchainTextureIds: dag.swapchainTextureIds, maxDagDepth: cfg.maxDagDepth,
-        targetProbes: targetProbes || {}, dag, passes: capturedPasses,
-      });
-      lastReport = report;
-      try { cfg.logFn(formatTraceLogLine(report)); } catch (_) {}
-      if (capturesRemaining <= 0) disarm();
-      return report;
+      try {
+        const fo = finishOpts && typeof finishOpts === 'object' ? finishOpts : {};
+        let targetProbes = fo.targetProbes && typeof fo.targetProbes === 'object' ? fo.targetProbes : null;
+        if (!targetProbes && device) {
+          const probeRes = await probeWrittenTargets(
+            device, collectWrittenTargetDescriptors(capturedPasses, textureLookup, fo.swapchainTexture || null),
+            { maxProbeTargets: cfg.maxProbeTargets, stagingBuffer }
+          );
+          stagingBuffer = probeRes.stagingBuffer;
+          targetProbes = probeRes.targetProbes;
+        }
+        const dag = walkBackwardsFromSwapchain(capturedPasses, targetProbes || {}, {
+          swapchainTextureIds: fo.swapchainTextureIds || meta.swapchainTextureIds, maxDagDepth: cfg.maxDagDepth,
+        });
+        const report = sanitizeTraceReport({
+          frameIndex: meta.frameIndex, presentCount: meta.presentCount, elapsedMs: meta.elapsedMs,
+          captureIndex: capturesCompleted, truncatedPasses: wasTruncated,
+          swapchainTextureIds: dag.swapchainTextureIds, maxDagDepth: cfg.maxDagDepth,
+          targetProbes: targetProbes || {}, dag, passes: capturedPasses,
+        });
+        lastReport = report;
+        try { cfg.logFn(formatTraceLogLine(report)); } catch (_) {}
+        return report;
+      } finally {
+        finishing = false;
+        if (capturesRemaining <= 0) disarm();
+      }
     }
 
     function installOnProcessor(device, processor) {
@@ -1176,19 +1280,22 @@
       }
 
       function wrappedFlushPresent(proc, opts) {
-        if ((opts && opts.readbackOnly === true) || !armed || capturing) return origFlushPresent.call(this, proc, opts);
+        if ((opts && opts.readbackOnly === true) || !armed || capturing || finishing) return origFlushPresent.call(this, proc, opts);
         seenPresents += 1;
         const effectivePresent = Math.max(seenPresents, (proc._presentCount || 0) + 1);
         const elapsedMs = Math.max(0, cfg.now() - startMs);
-        if (!shouldTrigger(effectivePresent, elapsedMs)) return origFlushPresent.call(this, proc, opts);
+        const hasCmdList = Array.isArray(proc._passCommands);
+        const speculative3d = awaiting3dCapture && !hasCmdList;
+        const frameHint = awaiting3dCapture && hasCmdList ? estimateFrameComplexity(proc, cfg) : null;
+        if (!speculative3d && !shouldTrigger(effectivePresent, elapsedMs, frameHint)) return origFlushPresent.call(this, proc, opts);
 
         beginFrameCapture({ frameIndex: (proc.frameCount || 0) + 1, presentCount: effectivePresent, elapsedMs });
         const texRev = buildObjectIdLookup(proc.textures);
         const bufRev = buildObjectIdLookup(proc.buffers);
-        let capturedSwapchainTex = null;
+        const swapCtx = { canvasTexture: null, swapchainTexture: null, canvasView: null, swapchainView: null };
         let lastCounters = readDispatchCounters(proc, this);
 
-        const hookNames = ['ensurePresentRenderPass', 'beginExtensionRenderPass', 'ensurePresentComputePass', 'endPresentActivePass', 'executePresentRenderDraw', 'passSetBindGroup'];
+        const hookNames = ['ensurePresentRenderPass', 'beginExtensionRenderPass', 'ensurePresentComputePass', 'endPresentActivePass', 'executePresentRenderDraw', 'passSetBindGroup', '_updatePassFormatsFromDecodedBeginRenderPass'];
         const savedHooks = {};
         for (let i = 0; i < hookNames.length; i += 1) {
           const k = hookNames[i];
@@ -1198,18 +1305,37 @@
         const acquireWasOwn = presentSurface ? Object.prototype.hasOwnProperty.call(presentSurface, 'acquirePresentTarget') : false;
         const origAcquireTarget = presentSurface && typeof presentSurface.acquirePresentTarget === 'function' ? presentSurface.acquirePresentTarget : null;
 
+        const noteSwapFromState = (p) => {
+          const ps = p && p._presentState;
+          if (!ps) return;
+          if (ps.swapchainTexture && !swapCtx.swapchainTexture) swapCtx.swapchainTexture = ps.swapchainTexture;
+          if (ps.swapchainView && !swapCtx.swapchainView) swapCtx.swapchainView = ps.swapchainView;
+        };
+
+        const openRenderPassRec = (p, pass, pid, isSwap, descriptor) => {
+          const hashes = resolvePipelineHashes(p, 'render', pid);
+          const atts = extractRenderPassAttachments(p, isSwap, descriptor, texRev, swapCtx);
+          const rec = beginPass({ kind: 'render', pipelineId: pid, vsHash: hashes.vsHash, fsHash: hashes.fsHash, colorAttachments: atts.colorAttachments, depthAttachment: atts.depthAttachment });
+          if (rec) { snapshotActivePassBindGroups(p, rec, texRev, bufRev); wrapPassObject(pass, rec, false); }
+        };
+
         const flushActive = () => {
           const cur = readDispatchCounters(proc, this);
           if (currentPass) {
+            if (currentPass.kind === 'render' && currentPass.colorAttachments.length === 0 && proc._presentState && Array.isArray(proc._presentState.activeRenderPassAttachments) && proc._presentState.activeRenderPassAttachments.length > 0) {
+              const colors = [];
+              for (let i = 0; i < proc._presentState.activeRenderPassAttachments.length; i += 1) {
+                const s = proc._presentState.activeRenderPassAttachments[i];
+                if (s && s.isColor) colors.push(s);
+              }
+              if (colors.length > 0) syncPassAttachmentsFromDecoded(proc, currentPass, { colors }, swapCtx);
+            }
             snapshotActivePassBindGroups(proc, currentPass, texRev, bufRev);
             const dDummy = Math.max(0, cur.dummies - lastCounters.dummies);
             if (dDummy > 0) currentPass.dummyBindings += dDummy;
             if (currentPass.kind === 'compute') {
-              const dDispSkip = Math.max(0, cur.noPipeDisp - lastCounters.noPipeDisp) +
-                Math.max(0, cur.overLimDisp - lastCounters.overLimDisp) +
-                Math.max(0, cur.bglDisp - lastCounters.bglDisp) +
-                Math.max(0, cur.indSkips - lastCounters.indSkips) +
-                Math.max(0, cur.pendingSkips - lastCounters.pendingSkips);
+              const dDispSkip = Math.max(0, cur.noPipeDisp - lastCounters.noPipeDisp) + Math.max(0, cur.overLimDisp - lastCounters.overLimDisp) +
+                Math.max(0, cur.bglDisp - lastCounters.bglDisp) + Math.max(0, cur.indSkips - lastCounters.indSkips) + Math.max(0, cur.pendingSkips - lastCounters.pendingSkips);
               if (dDispSkip > 0) currentPass.skippedDispatches += dDispSkip;
             }
             finalizeCurrentPass();
@@ -1220,7 +1346,12 @@
         if (origAcquireTarget) {
           presentSurface.acquirePresentTarget = function (...args) {
             const res = origAcquireTarget.apply(this, args);
-            if (res && typeof res === 'object') capturedSwapchainTex = res.canvasTexture || res.swapchainTexture || capturedSwapchainTex;
+            if (res && typeof res === 'object') {
+              if (res.canvasTexture) swapCtx.canvasTexture = res.canvasTexture;
+              if (res.swapchainTexture) swapCtx.swapchainTexture = res.swapchainTexture;
+              if (res.canvasView) swapCtx.canvasView = res.canvasView;
+              if (res.swapchainView) swapCtx.swapchainView = res.swapchainView;
+            }
             return res;
           };
         }
@@ -1229,29 +1360,27 @@
           const prevPass = p._presentState ? p._presentState.activePass : null;
           const pass = savedHooks.ensurePresentRenderPass.fn.call(this, p, pipelineIdHint);
           if (pass && pass !== prevPass) {
-            flushActive();
-            if (p._presentState && p._presentState.swapchainTexture && !capturedSwapchainTex) capturedSwapchainTex = p._presentState.swapchainTexture;
+            flushActive(); noteSwapFromState(p);
             const pid = pipelineIdHint !== undefined && pipelineIdHint !== null ? pipelineIdHint : p._presentState ? p._presentState.activePipelineId : null;
-            const hashes = resolvePipelineHashes(p, 'render', pid);
-            const atts = extractRenderPassAttachments(p, true, null);
-            const rec = beginPass({ kind: 'render', pipelineId: pid, vsHash: hashes.vsHash, fsHash: hashes.fsHash, colorAttachments: atts.colorAttachments, depthAttachment: atts.depthAttachment });
-            if (rec) { snapshotActivePassBindGroups(p, rec, texRev, bufRev); wrapPassObject(pass, rec, false); }
+            openRenderPassRec(p, pass, pid, true, null);
           }
           return pass;
         };
 
         this.beginExtensionRenderPass = function (p, descriptor) {
-          flushActive();
+          flushActive(); noteSwapFromState(p);
           const pass = savedHooks.beginExtensionRenderPass.fn.call(this, p, descriptor);
-          if (pass) {
-            const pid = p._presentState ? p._presentState.activePipelineId : null;
-            const hashes = resolvePipelineHashes(p, 'render', pid);
-            const atts = extractRenderPassAttachments(p, false, descriptor);
-            const rec = beginPass({ kind: 'render', pipelineId: pid, vsHash: hashes.vsHash, fsHash: hashes.fsHash, colorAttachments: atts.colorAttachments, depthAttachment: atts.depthAttachment });
-            if (rec) { snapshotActivePassBindGroups(p, rec, texRev, bufRev); wrapPassObject(pass, rec, false); }
-          }
+          if (pass) openRenderPassRec(p, pass, p._presentState ? p._presentState.activePipelineId : null, false, descriptor);
           return pass;
         };
+
+        if (typeof savedHooks._updatePassFormatsFromDecodedBeginRenderPass.fn === 'function') {
+          this._updatePassFormatsFromDecodedBeginRenderPass = function (p, decoded) {
+            const res = savedHooks._updatePassFormatsFromDecodedBeginRenderPass.fn.call(this, p, decoded);
+            if (currentPass && currentPass.kind === 'render' && decoded) syncPassAttachmentsFromDecoded(p, currentPass, decoded, swapCtx);
+            return res;
+          };
+        }
 
         this.ensurePresentComputePass = function (p, pipelineIdHint) {
           const prevPass = p._presentState ? p._presentState.activePass : null;
@@ -1259,8 +1388,7 @@
           if (pass && pass !== prevPass) {
             flushActive();
             const pid = pipelineIdHint !== undefined && pipelineIdHint !== null ? pipelineIdHint : p._presentState ? p._presentState.activeComputePipelineId : null;
-            const hashes = resolvePipelineHashes(p, 'compute', pid);
-            const rec = beginPass({ kind: 'compute', pipelineId: pid, csHash: hashes.csHash });
+            const rec = beginPass({ kind: 'compute', pipelineId: pid, csHash: resolvePipelineHashes(p, 'compute', pid).csHash });
             if (rec) { snapshotActivePassBindGroups(p, rec, texRev, bufRev); wrapPassObject(pass, rec, true); }
           }
           return pass;
@@ -1298,18 +1426,20 @@
           result = origFlushPresent.call(this, proc, opts);
         } finally {
           flushActive();
-          if (origAcquireTarget) {
-            if (acquireWasOwn) presentSurface.acquirePresentTarget = origAcquireTarget;
-            else delete presentSurface.acquirePresentTarget;
-          }
-          for (let i = 0; i < hookNames.length; i += 1) {
-            const k = hookNames[i];
-            if (savedHooks[k].hadOwn) this[k] = savedHooks[k].fn;
-            else delete this[k];
-          }
+          if (origAcquireTarget) { if (acquireWasOwn) presentSurface.acquirePresentTarget = origAcquireTarget; else delete presentSurface.acquirePresentTarget; }
+          for (let i = 0; i < hookNames.length; i += 1) { const k = hookNames[i]; if (savedHooks[k].hadOwn) this[k] = savedHooks[k].fn; else delete this[k]; }
         }
 
-        const finishPromise = finishFrameCapture(proc.device || device, proc.textures, { swapchainTexture: capturedSwapchainTex });
+        if (speculative3d) {
+          let dd = 0;
+          for (let i = 0; i < passes.length; i += 1) dd += (passes[i].drawCount || 0) + (passes[i].indirectDrawCount || 0) + (passes[i].dispatchCount || 0) + (passes[i].indirectDispatchCount || 0);
+          if (!isHeavy3dFrame({ passCount: passes.length, drawDispatchCount: dd }, cfg)) { abortFrameCapture(); return result; }
+        }
+
+        const cTex = swapCtx.canvasTexture;
+        const sTex = swapCtx.swapchainTexture || (proc._presentState && proc._presentState.swapchainTexture) || null;
+        const probeSwapTex = (cTex && (typeof cTex.usage !== 'number' || (cTex.usage & GPU_TEXTURE_USAGE_COPY_SRC) !== 0)) ? cTex : (sTex || cTex || null);
+        const finishPromise = finishFrameCapture(proc.device || device, proc.textures, { swapchainTexture: probeSwapTex });
         if (finishPromise && typeof finishPromise.catch === 'function') proc._lastFrameGraphTracePromise = finishPromise.catch(() => null);
         return result;
       }
@@ -1322,10 +1452,13 @@
       enabled: true,
       config: Object.freeze({
         mode: cfg.mode, triggerPresent: cfg.triggerPresent, triggerDelayMs: cfg.triggerDelayMs,
+        autoFollowup3d: cfg.autoFollowup3d, lightFramePassThreshold: cfg.lightFramePassThreshold,
+        minPassCount3d: cfg.minPassCount3d, minDrawDispatch3d: cfg.minDrawDispatch3d,
         count: cfg.count, maxPasses: cfg.maxPasses, maxProbeTargets: cfg.maxProbeTargets, maxDagDepth: cfg.maxDagDepth,
       }),
       isEnabled() { return true; },
       isArmed() { return armed; },
+      isAwaiting3d() { return armed && awaiting3dCapture; },
       isCapturing() { return capturing; },
       shouldTrigger, beginFrameCapture, beginPass, recordPass, endPass: finalizeCurrentPass,
       finishFrameCapture, installOnProcessor, getLastReport() { return lastReport; }, disarm,
@@ -1343,13 +1476,14 @@
   }
 
   const api = {
-    DEFAULT_TRIGGER_PRESENT, DEFAULT_TRIGGER_DELAY_MS, MAX_PASSES_PER_FRAME,
+    DEFAULT_TRIGGER_PRESENT, DEFAULT_TRIGGER_DELAY_MS, LIGHT_FRAME_MAX_PASSES,
+    HEAVY_3D_MIN_PASSES, HEAVY_3D_MIN_DRAWS_DISPATCHES, MAX_PASSES_PER_FRAME,
     MAX_READ_TEXTURES_PER_PASS, MAX_READ_BUFFERS_PER_PASS, MAX_PROBE_TARGETS,
     MAX_DAG_DEPTH, PROBE_BLOCK_SIZE, BYTES_PER_BLOCK_SLICE, DISABLED_TRACER,
     resolveFrameGraphTraceConfig, isCopyCompatibleColorFormat, bytesPerPixelForColorFormat,
     computeProbeRegions, computePixelLumaStats, summarizeMultiRegionLuma,
-    probeWrittenTargets, walkBackwardsFromSwapchain, sanitizeTraceReport, formatTraceLogLine,
-    createFrameGraphTracer, installIfEnabled,
+    estimateFrameComplexity, probeWrittenTargets, walkBackwardsFromSwapchain,
+    sanitizeTraceReport, formatTraceLogLine, createFrameGraphTracer, installIfEnabled,
   };
 
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

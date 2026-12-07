@@ -9,7 +9,7 @@
 // and Node.js CommonJS (`module.exports`).
 
 (function initPlayGta6LoaderAssetManifest(root) {
-  const DEFAULT_HTTPFS_MAILBOX_LANES = 8;
+  const DEFAULT_HTTPFS_MAILBOX_LANES = 16;
   const DEFAULT_GUEST_MANIFEST_RELATIVE = './dist/guest_manifest.json';
   const V8_SIDE_MODULE_CAP_BYTES = 1024 * 1024 * 1024;
   const V8_SIDE_MODULE_WARN_RATIO = 0.85;

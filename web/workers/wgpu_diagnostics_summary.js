@@ -35,9 +35,12 @@
   const MAX_WARNINGS = 32;
   const MAX_WARNING_LENGTH = 240;
   const MAX_NON_INTEGER_SLOTS = 16384;
+  const MAX_VIEW_DIM_UNFIXABLE_KINDS = 64;
+  const DEFAULT_PACKET_TIMING_SAMPLE_STRIDE = 60;
   const ZERO_STAGE_HASH_HEX = '0x0000000000000000';
   const NON_INT_SLOT_HASH_RE = /^(?:wgpk:(?:(?:vertex|fragment|compute):)?)?(?:0[xX])?([0-9a-fA-F]{1,16})$/;
   const NON_INT_SLOT_FORMAT_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+  const VIEW_DIM_KIND_KEY_RE = /^[A-Za-z0-9_.:>-]{1,64}$/;
 
   const FULL_RENDER_STATE_INT_KEYS = Object.freeze([
     'computeDispatchCount',
@@ -68,6 +71,8 @@
     'overLimitPipelineLayouts',
     'remapLayoutsOverLimits',
     'remapOverLimitSkips',
+    'viewDimDummySubstitutions',
+    'viewDimCoercions',
   ]);
 
   const OVER_LIMIT_STAGE_MAP = Object.freeze({
@@ -224,6 +229,41 @@
     return out.length > 0 ? out : null;
   }
 
+  function isSafeViewDimKindKey(k) {
+    return (
+      typeof k === 'string' &&
+      k !== '__proto__' &&
+      k !== 'constructor' &&
+      k !== 'prototype' &&
+      VIEW_DIM_KIND_KEY_RE.test(k)
+    );
+  }
+
+  function sanitizeViewDimUnfixableKinds(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    let count = 0;
+    if (raw instanceof Map) {
+      for (const [k, v] of raw.entries()) {
+        if (count >= MAX_VIEW_DIM_UNFIXABLE_KINDS) break;
+        if (isSafeViewDimKindKey(k)) {
+          out[k] = toNonNegInt(v, 0);
+          count += 1;
+        }
+      }
+    } else {
+      const keys = Object.keys(raw);
+      for (let i = 0; i < keys.length && count < MAX_VIEW_DIM_UNFIXABLE_KINDS; i += 1) {
+        const k = keys[i];
+        if (isSafeViewDimKindKey(k)) {
+          out[k] = toNonNegInt(raw[k], 0);
+          count += 1;
+        }
+      }
+    }
+    return out;
+  }
+
   function extractFullRenderStateStats(renderStateTelemetry) {
     const src =
       renderStateTelemetry && typeof renderStateTelemetry === 'object' ? renderStateTelemetry : null;
@@ -239,6 +279,10 @@
         if (/^[a-z0-9_]{1,48}$/.test(k)) outReasons[k] = toNonNegInt(reasons[k], 0);
       }
       out.bindGroupValidationFallbackReasons = outReasons;
+    }
+    const viewDimKinds = sanitizeViewDimUnfixableKinds(src && src.viewDimUnfixableKinds);
+    if (viewDimKinds !== null) {
+      out.viewDimUnfixableKinds = viewDimKinds;
     }
     const conflictSummary = sanitizeSampleTypeHintsConflictSummary(
       src && src.sampleTypeHintsConflictSummary
@@ -555,6 +599,48 @@
             : null;
       this._activeComputePipelineId = null;
       this._timelineOriginMs = null;
+      // Packet & draw timing gate (#2419 Wave 6G-2):
+      // - true: time every heavy packet (including DISPATCH_COMPUTE/INDIRECT) and draw on every frame.
+      // - false: never take per-packet / per-draw performance.now() timestamps.
+      // - null (default when omitted): sample frame 0 and 1-in-N frames (default 60) so single-frame
+      //   diagnostics/tests preserve full timings while steady-state gameplay cuts ~98.3% of clock calls.
+      this._detailedPacketTiming =
+        options.enableDetailedPacketTiming === true
+          ? true
+          : options.enableDetailedPacketTiming === false
+            ? false
+            : null;
+      const rawStride = toNonNegInt(
+        options.packetTimingSampleStride,
+        DEFAULT_PACKET_TIMING_SAMPLE_STRIDE
+      );
+      this._packetTimingSampleStride = rawStride > 0 ? rawStride : DEFAULT_PACKET_TIMING_SAMPLE_STRIDE;
+      this._packetTimingFrameIndex = 0;
+      this._timingActiveThisFrame = this._detailedPacketTiming !== false;
+    }
+
+    get detailedPacketTiming() {
+      return this._detailedPacketTiming;
+    }
+
+    get packetTimingSampleStride() {
+      return this._packetTimingSampleStride;
+    }
+
+    get timingActiveThisFrame() {
+      return this._timingActiveThisFrame;
+    }
+
+    setDetailedPacketTiming(enabled, sampleStride) {
+      this._detailedPacketTiming = enabled === true ? true : enabled === false ? false : null;
+      if (sampleStride !== undefined) {
+        const s = toNonNegInt(sampleStride, DEFAULT_PACKET_TIMING_SAMPLE_STRIDE);
+        this._packetTimingSampleStride = s > 0 ? s : DEFAULT_PACKET_TIMING_SAMPLE_STRIDE;
+      }
+      this._timingActiveThisFrame =
+        this._detailedPacketTiming === true ||
+        (this._detailedPacketTiming === null &&
+          this._packetTimingFrameIndex % this._packetTimingSampleStride === 0);
     }
 
     configureShaderQuarantine(options = {}) {
@@ -612,16 +698,24 @@
       return false;
     }
 
-    // Only time heavy packet categories to avoid per-packet clock overhead on hot NOP/state loops.
+    needsDrawTiming() {
+      return this._timingActiveThisFrame;
+    }
+
+    // Only time heavy packet categories on active timing frames to avoid ~65k/frame clock overhead.
     needsPacketTiming(opcode) {
+      if (!this._timingActiveThisFrame) return false;
+      if (opcode === 21 || opcode === 38) {
+        // DISPATCH_COMPUTE / DISPATCH_INDIRECT only enqueue into _passCommands (~50 ns);
+        // time only when explicit detailed packet timing is enabled.
+        return this._detailedPacketTiming === true;
+      }
       return (
         opcode === 4 || // WRITE_BUFFER
         opcode === 13 || // WRITE_TEXTURE
         opcode === 15 || // CREATE_BIND_GROUP
-        opcode === 21 || // DISPATCH_COMPUTE
         opcode === 22 || // CREATE_BIND_GROUP_LAYOUT
         opcode === 32 || // CREATE_BIND_GROUP2
-        opcode === 38 || // DISPATCH_INDIRECT
         opcode === 62 || // COPY_TEXTURE
         opcode === 63 // CLEAR_TEXTURE
       );
@@ -695,6 +789,11 @@
           );
         }
       }
+      this._packetTimingFrameIndex += 1;
+      this._timingActiveThisFrame =
+        this._detailedPacketTiming === true ||
+        (this._detailedPacketTiming === null &&
+          this._packetTimingFrameIndex % this._packetTimingSampleStride === 0);
     }
 
     recordRenderPipeline(id, info = {}) {
@@ -1154,6 +1253,8 @@
       this._overLimitPipelineLayouts = 0;
       this._layoutOverLimitRowsDropped = 0;
       this._activeComputePipelineId = null;
+      this._packetTimingFrameIndex = 0;
+      this._timingActiveThisFrame = this._detailedPacketTiming !== false;
       if (this._quarantine) {
         this._quarantine.resetRuntimeState();
       }
@@ -1272,9 +1373,11 @@
   }
 
   const exportedApi = Object.freeze({
+    DEFAULT_PACKET_TIMING_SAMPLE_STRIDE,
     FULL_RENDER_STATE_INT_KEYS,
     MAX_LAYOUT_OVER_LIMIT_ROWS,
     MAX_NON_INTEGER_SLOTS,
+    MAX_VIEW_DIM_UNFIXABLE_KINDS,
     WgpuDiagnosticsTracker,
     extractFullRenderStateStats,
     parseOverLimitReason,

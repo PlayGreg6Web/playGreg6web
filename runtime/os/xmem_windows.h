@@ -177,6 +177,8 @@ struct PageMappingResult {
     uint64_t repeated_single_runs = 0;  // kind-1 entries with count > 1
 };
 PageMappingResult apply_gpu_page_mappings(std::span<const PageMappingRange> ranges, uint64_t pool_va, uint64_t pool_pages);
+// Monotonic generation bumped whenever apply_gpu_page_mappings maps or unmaps GPU pages.
+uint64_t gpu_mapping_generation();
 // Pool page mapped at the GPU page containing `gpu_va`, or -1.
 int64_t gpu_page_pool_index(uint64_t gpu_va);
 

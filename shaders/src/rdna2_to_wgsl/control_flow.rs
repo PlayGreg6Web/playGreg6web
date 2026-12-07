@@ -14,8 +14,13 @@ use crate::rdna2_cfg::{
 };
 
 use super::dpp::is_dpp_src0;
+use super::exec_dataflow::{
+    ExecCfgAnalysis, ExecFlowState, refine_branch_edge, summarize_blocks_exec_effects,
+    summarize_structured_exec_effects, transfer_exec_inst,
+};
 use super::exec_predication::{
     dispatch_block_entry_exec_known_one, is_exec_masked_side_effect_inst,
+    is_exec_run_gateable_inst, is_exec_run_memory_or_image_inst, is_exec_run_noop_bridge_inst,
 };
 use super::ir_state::IrEmitter;
 use super::isa_helpers::{ChoiceWrite, vopc_sdwab_sdst};
@@ -64,13 +69,28 @@ impl IrEmitter {
                 sdst,
                 ssrc0,
                 literal,
-            } => self.translate_sop1(
-                *op,
-                *sdst,
-                *ssrc0,
-                *literal,
-                inst.offset.saturating_add(inst.size) as u32,
-            ),
+            } => {
+                // In single-lane mode, `s_mov_b32/b64 sdst, exec_lo` when `exec_known_one == true`
+                // directly saves literal `1u` (preserving `(1u, 0u)` for `_b64`) so downstream
+                // restores and `ir_opt` local forwarding see the exact constant without a load.
+                let eff_ssrc0 = if self.exec_local.is_some()
+                    && !self.subgroups_active()
+                    && self.exec_known_one
+                    && *ssrc0 == 126
+                    && matches!(*op, 0x03 | 0x04)
+                {
+                    129
+                } else {
+                    *ssrc0
+                };
+                self.translate_sop1(
+                    *op,
+                    *sdst,
+                    eff_ssrc0,
+                    *literal,
+                    inst.offset.saturating_add(inst.size) as u32,
+                )
+            }
             Rdna2Detail::Sopk {
                 op, sdst, simm16, ..
             } => self.translate_sopk(*op, *sdst, *simm16),
@@ -355,7 +375,11 @@ impl IrEmitter {
             };
             self.emit_bin(BinaryOperator::And, src, one)
         };
-        let old = self.load_exec();
+        let old = if self.exec_known_one {
+            self.lit_u32(1)
+        } else {
+            self.load_exec()
+        };
         let (bin, not_s, not_e, not_result) = match write.op {
             ExecMaskOp::AndSaveExec => (BinaryOperator::And, false, false, false),
             ExecMaskOp::OrSaveExec => (BinaryOperator::InclusiveOr, false, false, false),
@@ -532,17 +556,82 @@ impl IrEmitter {
         id: BlockId,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
+        exec_cfg: &ExecCfgAnalysis,
+        exec_state: &mut ExecFlowState,
     ) {
         let Some(block) = cfg.blocks.get(id) else {
             return;
         };
-        for idx in block.instr_range.clone() {
+        *exec_state = exec_state.combine_sound(exec_cfg.block_in(id));
+        self.exec_known_one = exec_state.exec_known_one;
+
+        let mut idx = block.instr_range.start;
+        let end = block.instr_range.end;
+        let subgroups_active = self.subgroups_active();
+        while idx < end {
             if self.body_terminated() {
                 break;
             }
+            if !subgroups_active
+                && self.exec_may_be_zero()
+                && let Some(first_inst) = insts.get(idx)
+                && is_exec_run_gateable_inst(first_inst, self.stage, false)
+            {
+                let mut scan = idx;
+                let mut run_end = idx;
+                let mut gateable_count = 0usize;
+                let mut has_mem_or_image = false;
+                let mut has_nontrivial_valu = false;
+                while scan < end {
+                    let Some(cur) = insts.get(scan) else {
+                        break;
+                    };
+                    if is_exec_run_gateable_inst(cur, self.stage, false) {
+                        gateable_count += 1;
+                        let is_mem = is_exec_run_memory_or_image_inst(cur);
+                        has_mem_or_image |= is_mem;
+                        if !is_mem
+                            && !matches!(
+                                cur.detail,
+                                Rdna2Detail::Vop1 { op: 0x01, src0, .. } if src0 != 0xF9
+                            )
+                        {
+                            has_nontrivial_valu = true;
+                        }
+                        scan += 1;
+                        run_end = scan;
+                    } else if is_exec_run_noop_bridge_inst(cur) {
+                        scan += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if has_mem_or_image
+                    || gateable_count >= 3
+                    || (gateable_count >= 2 && has_nontrivial_valu)
+                {
+                    self.emit_exec_guarded_side_effect(|s| {
+                        for k in idx..run_end {
+                            if s.body_terminated() {
+                                break;
+                            }
+                            if let Some(inst) = insts.get(k) {
+                                s.translate_instruction(k, inst);
+                            }
+                        }
+                    });
+                    // Gateable ops and zero-statement bridges never write EXEC or SGPRs;
+                    // `emit_exec_guarded_side_effect` restored `self.exec_known_one = false`.
+                    idx = run_end;
+                    continue;
+                }
+            }
             if let Some(inst) = insts.get(idx) {
                 self.translate_instruction(idx, inst);
+                transfer_exec_inst(exec_state, inst, subgroups_active);
+                self.exec_known_one = exec_state.exec_known_one;
             }
+            idx += 1;
         }
     }
 
@@ -570,7 +659,17 @@ impl IrEmitter {
         } else {
             None
         };
-        self.lower_structured_with_budget(node, cfg, insts, shared_budget);
+        let exec_cfg = ExecCfgAnalysis::analyze(cfg, insts, self.subgroups_active());
+        let mut exec_state = ExecFlowState::ENTRY;
+        self.exec_known_one = exec_state.exec_known_one;
+        self.lower_structured_with_budget(
+            node,
+            cfg,
+            insts,
+            shared_budget,
+            &exec_cfg,
+            &mut exec_state,
+        );
     }
 
     fn count_structured_loops(node: &StructuredNode) -> usize {
@@ -601,18 +700,29 @@ impl IrEmitter {
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
         shared_budget: Option<Handle<LocalVariable>>,
+        exec_cfg: &ExecCfgAnalysis,
+        exec_state: &mut ExecFlowState,
     ) {
         if self.body_terminated() {
             return;
         }
         match node {
-            StructuredNode::Block(id) => self.lower_basic_block(*id, cfg, insts),
+            StructuredNode::Block(id) => {
+                self.lower_basic_block(*id, cfg, insts, exec_cfg, exec_state);
+            }
             StructuredNode::Seq(nodes) => {
                 for n in nodes {
                     if self.body_terminated() {
                         break;
                     }
-                    self.lower_structured_with_budget(n, cfg, insts, shared_budget);
+                    self.lower_structured_with_budget(
+                        n,
+                        cfg,
+                        insts,
+                        shared_budget,
+                        exec_cfg,
+                        exec_state,
+                    );
                 }
             }
             StructuredNode::If {
@@ -622,35 +732,47 @@ impl IrEmitter {
                 ..
             } => {
                 let condition = self.branch_condition(*cond);
-                let entry_known = self.exec_known_one;
+                let entry_state = *exec_state;
                 let subgroups_active = self.subgroups_active();
-                let mut then_end = entry_known;
+                let mut then_state = refine_branch_edge(entry_state, *cond, true, subgroups_active);
+                let mut then_terminated = false;
                 let accept = self.lower_nested(|s| {
-                    // Under `WaveEmulMode::Subgroups`, `Execz`/`Execnz` tests wave-uniform
-                    // `subgroupBallot(exec_mask != 0u)`, which proves at least one lane is active
-                    // rather than all lanes having `exec_mask == 1u`.
-                    s.exec_known_one = match cond {
-                        BranchKind::Execnz if !subgroups_active => true,
-                        BranchKind::Execz => false,
-                        _ => entry_known,
-                    };
-                    s.lower_structured_with_budget(then_branch, cfg, insts, shared_budget);
-                    then_end = s.exec_known_one || s.body_terminated();
+                    s.exec_known_one = then_state.exec_known_one;
+                    s.lower_structured_with_budget(
+                        then_branch,
+                        cfg,
+                        insts,
+                        shared_budget,
+                        exec_cfg,
+                        &mut then_state,
+                    );
+                    then_terminated = s.body_terminated();
                 });
-                let mut else_end = match cond {
-                    BranchKind::Execz if !subgroups_active => true,
-                    BranchKind::Execnz => false,
-                    _ => entry_known,
-                };
+                let mut else_state =
+                    refine_branch_edge(entry_state, *cond, false, subgroups_active);
+                let mut else_terminated = false;
                 let reject = match else_branch {
                     Some(e) => self.lower_nested(|s| {
-                        s.exec_known_one = else_end;
-                        s.lower_structured_with_budget(e, cfg, insts, shared_budget);
-                        else_end = s.exec_known_one || s.body_terminated();
+                        s.exec_known_one = else_state.exec_known_one;
+                        s.lower_structured_with_budget(
+                            e,
+                            cfg,
+                            insts,
+                            shared_budget,
+                            exec_cfg,
+                            &mut else_state,
+                        );
+                        else_terminated = s.body_terminated();
                     }),
                     None => naga::Block::new(),
                 };
-                self.exec_known_one = then_end && else_end;
+                *exec_state = match (then_terminated, else_terminated) {
+                    (true, true) => ExecFlowState::BOTTOM,
+                    (true, false) => else_state,
+                    (false, true) => then_state,
+                    (false, false) => then_state.meet(else_state),
+                };
+                self.exec_known_one = exec_state.exec_known_one;
                 self.push_stmt(Statement::If {
                     condition,
                     accept,
@@ -666,12 +788,31 @@ impl IrEmitter {
                     self.store_local(g, zero);
                     g
                 };
+                let summary = summarize_structured_exec_effects(body, cfg, insts);
+                let loop_invariant_state = ExecFlowState {
+                    exec_known_one: if summary.modifies_exec {
+                        false
+                    } else {
+                        exec_state.exec_known_one
+                    },
+                    sgpr_known_one_mask: exec_state.sgpr_known_one_mask
+                        & !summary.clobbered_sgpr_mask,
+                };
                 let body = self.lower_nested(|s| {
-                    s.exec_known_one = false;
+                    let mut body_state = loop_invariant_state;
+                    s.exec_known_one = body_state.exec_known_one;
                     s.emit_iteration_guard(guard, STRUCTURED_LOOP_MAX_ITERATIONS);
-                    s.lower_structured_with_budget(body, cfg, insts, shared_budget);
+                    s.lower_structured_with_budget(
+                        body,
+                        cfg,
+                        insts,
+                        shared_budget,
+                        exec_cfg,
+                        &mut body_state,
+                    );
                 });
-                self.exec_known_one = false;
+                *exec_state = loop_invariant_state;
+                self.exec_known_one = exec_state.exec_known_one;
                 self.push_stmt(Statement::Loop {
                     body,
                     continuing: naga::Block::new(),
@@ -689,7 +830,16 @@ impl IrEmitter {
                 blocks,
                 max_iterations,
             } => {
-                self.lower_dispatch(*entry, blocks, *max_iterations, shared_budget, cfg, insts);
+                self.lower_dispatch(
+                    *entry,
+                    blocks,
+                    *max_iterations,
+                    shared_budget,
+                    cfg,
+                    insts,
+                    exec_cfg,
+                    exec_state,
+                );
                 // Same WGSL §16.4 rule: dispatcher exits via conditional `if (pc == EXIT) { break; }`.
                 self.cf_nonuniform_return = true;
             }
@@ -736,6 +886,7 @@ impl IrEmitter {
     }
 
     /// Bounded `loop { switch (pc) { ... } }` fallback for irreducible regions.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_dispatch(
         &mut self,
         entry: BlockId,
@@ -744,6 +895,8 @@ impl IrEmitter {
         shared_budget: Option<Handle<LocalVariable>>,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
+        exec_cfg: &ExecCfgAnalysis,
+        exec_state: &mut ExecFlowState,
     ) {
         let members: BTreeSet<BlockId> = blocks
             .iter()
@@ -770,7 +923,8 @@ impl IrEmitter {
             None
         };
 
-        let entry_known_one = self.exec_known_one;
+        let entry_known_one = exec_state.exec_known_one;
+        let summary = summarize_blocks_exec_effects(blocks, cfg, insts);
         let body = self.lower_nested(|s| {
             if let Some(budget) = shared_budget {
                 s.emit_iteration_guard(budget, STRUCTURED_LOOP_MAX_ITERATIONS);
@@ -789,14 +943,18 @@ impl IrEmitter {
                 };
                 let terminator = block.terminator;
                 let case_body = s.lower_nested(|s| {
-                    s.exec_known_one = dispatch_block_entry_exec_known_one(
+                    let mut case_state = exec_cfg.block_in(id);
+                    if dispatch_block_entry_exec_known_one(
                         id,
                         entry,
                         entry_known_one,
                         s.subgroups_active(),
                         cfg,
-                    );
-                    s.lower_basic_block(id, cfg, insts);
+                    ) {
+                        case_state.exec_known_one = true;
+                    }
+                    s.exec_known_one = case_state.exec_known_one;
+                    s.lower_basic_block(id, cfg, insts, exec_cfg, &mut case_state);
                     if s.body_terminated() {
                         return;
                     }
@@ -847,7 +1005,15 @@ impl IrEmitter {
             });
             emit_dispatch_switch_body(s, cur, exit, cases);
         });
-        self.exec_known_one = false;
+        *exec_state = ExecFlowState {
+            exec_known_one: if summary.modifies_exec {
+                false
+            } else {
+                exec_state.exec_known_one
+            },
+            sgpr_known_one_mask: exec_state.sgpr_known_one_mask & !summary.clobbered_sgpr_mask,
+        };
+        self.exec_known_one = exec_state.exec_known_one;
         self.push_stmt(Statement::Loop {
             body,
             continuing: naga::Block::new(),

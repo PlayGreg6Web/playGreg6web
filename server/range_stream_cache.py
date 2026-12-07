@@ -53,10 +53,12 @@ CACHEABLE_IMMUTABLE_SUFFIXES = (
     ".reflect.json",
 )
 DEFAULT_FILE_HANDLE_CACHE_SIZE = 32
-DEFAULT_CONCURRENT_FD_POOL_SIZE = 8  # Concurrent read-only FDs per cached file on non-pread OSes
+DEFAULT_CONCURRENT_FD_POOL_SIZE = 16  # Concurrent read-only FDs per cached file on non-pread OSes
 DEFAULT_MAX_TOTAL_OPEN_FDS = 256  # Global open FD budget across all cached entries
 DEFAULT_RESOLVED_PATH_CACHE_SIZE = 512  # Bounded LRU cache for verified non-symlink resolved paths
 DEFAULT_STAT_METADATA_CACHE_SIZE = 256  # Bounded LRU cache for identity -> (ETag, Last-Modified)
+DEFAULT_CONN_BORROWED_HANDLES_MAX = 8  # Per-connection pinned immutable handle cap
+IMMUTABLE_STAT_TTL_SECONDS = 5.0  # Monotonic stat TTL for immutable /game/* archives
 SOCKET_SNDBUF_BYTES = 1024 * 1024  # 1 MiB TCP send buffer hint for loopback Range throughput
 
 _MAX_HEADER_LINE = getattr(http.client, "_MAXLINE", 65536)
@@ -275,15 +277,53 @@ def parse_http_headers_fast(
 _FILE_IDENTITY_USES_CTIME = os.name != "nt"
 
 
-def file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+class CachedFileStat:
+    """Monotonic TTL stat snapshot for immutable `/game/*` archives (skips per-206 `os.lstat()`)."""
+
+    __slots__ = (
+        "st_mode",
+        "st_size",
+        "st_mtime_ns",
+        "st_mtime",
+        "st_dev",
+        "st_ino",
+        "st_ctime_ns",
+        "identity",
+        "expires_at",
+    )
+
+    def __init__(
+        self,
+        st_size: int,
+        st_mtime_ns: int,
+        identity: tuple[int, int, int, int, int],
+        expires_at: float,
+        *,
+        st_mode: int = stat.S_IFREG,
+        st_mtime: float | None = None,
+    ) -> None:
+        self.st_mode = st_mode
+        self.st_size = st_size
+        self.st_mtime_ns = st_mtime_ns
+        self.st_mtime = float(st_mtime_ns // 1_000_000_000) if st_mtime is None else st_mtime
+        self.st_dev = identity[0]
+        self.st_ino = identity[1]
+        self.st_ctime_ns = identity[4]
+        self.identity = identity
+        self.expires_at = expires_at
+
+
+def file_identity(st: os.stat_result | CachedFileStat) -> tuple[int, int, int, int, int]:
     """Track file replacement as well as size/time changes for cached descriptors."""
+    if type(st) is CachedFileStat:
+        return st.identity
     # Some Windows/Python versions expose creation time in stat(), but change
     # time in fstat(). Comparing those values would mismatch the same file.
     ctime_ns = st.st_ctime_ns if _FILE_IDENTITY_USES_CTIME else 0
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, ctime_ns)
 
 
-def compute_file_etag(st: os.stat_result) -> str:
+def compute_file_etag(st: os.stat_result | CachedFileStat) -> str:
     """Return a deterministic validator for the observed identity and metadata."""
     return '"' + '-'.join(f'{part:x}' for part in file_identity(st)) + '"'
 
@@ -295,7 +335,7 @@ class StatMetadataCache:
     Range bursts never contend on a global lock just to compute `ETag` / `Last-Modified`.
     """
 
-    __slots__ = ("_max_entries", "_lock", "_entries", "_fast_map", "_mtime_dates")
+    __slots__ = ("_max_entries", "_lock", "_entries", "_fast_map", "_mtime_dates", "_mru_key")
 
     def __init__(self, max_entries: int = DEFAULT_STAT_METADATA_CACHE_SIZE) -> None:
         self._max_entries = max(1, max_entries)
@@ -303,6 +343,7 @@ class StatMetadataCache:
         self._entries: OrderedDict[tuple[int, int, int, int, int], tuple[str, str]] = OrderedDict()
         self._fast_map: dict[tuple[int, int, int, int, int], tuple[str, str]] = {}
         self._mtime_dates: OrderedDict[int, str] = OrderedDict()
+        self._mru_key: tuple[int, int, int, int, int] | None = None
 
     def format_mtime_http_date(self, mtime: float) -> str:
         """Return RFC 9110 Last-Modified HTTP-date cached by integer mtime second."""
@@ -321,7 +362,7 @@ class StatMetadataCache:
                 self._mtime_dates.popitem(last=False)
         return formatted
 
-    def get_etag_and_last_modified(self, st: os.stat_result) -> tuple[str, str]:
+    def get_etag_and_last_modified(self, st: os.stat_result | CachedFileStat) -> tuple[str, str]:
         """Return deterministic strong `(ETag, Last-Modified)` for `st` with lock-free cache hits."""
         key = file_identity(st)
         cached = self._fast_map.get(key)
@@ -331,11 +372,16 @@ class StatMetadataCache:
         last_modified = self.format_mtime_http_date(st.st_mtime)
         pair = (etag, last_modified)
         with self._lock:
+            existed = key in self._entries
             self._entries[key] = pair
-            self._entries.move_to_end(key)
+            if existed and self._mru_key != key:
+                self._entries.move_to_end(key)
+            self._mru_key = key
             self._fast_map[key] = pair
             while len(self._entries) > self._max_entries:
                 evicted_key, _ = self._entries.popitem(last=False)
+                if evicted_key == self._mru_key:
+                    self._mru_key = None
                 self._fast_map.pop(evicted_key, None)
         return pair
 
@@ -344,6 +390,7 @@ class StatMetadataCache:
             self._entries.clear()
             self._fast_map.clear()
             self._mtime_dates.clear()
+            self._mru_key = None
 
     def __len__(self) -> int:
         with self._lock:
@@ -358,8 +405,8 @@ def format_mtime_http_date(mtime: float) -> str:
     return _DEFAULT_STAT_METADATA_CACHE.format_mtime_http_date(mtime)
 
 
-def get_cached_stat_metadata(st: os.stat_result) -> tuple[str, str]:
-    """Return cached `(ETag, Last-Modified)` pair for `os.stat_result`."""
+def get_cached_stat_metadata(st: os.stat_result | CachedFileStat) -> tuple[str, str]:
+    """Return cached `(ETag, Last-Modified)` pair for `os.stat_result` or `CachedFileStat`."""
     return _DEFAULT_STAT_METADATA_CACHE.get_etag_and_last_modified(st)
 
 
@@ -377,12 +424,13 @@ class ResolvedPathCache:
     missing/non-regular/symlink changes.
     """
 
-    __slots__ = ("_max_entries", "_lock", "_entries")
+    __slots__ = ("_max_entries", "_lock", "_entries", "_mru_key")
 
     def __init__(self, max_entries: int = DEFAULT_RESOLVED_PATH_CACHE_SIZE) -> None:
         self._max_entries = max(0, max_entries)
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple[str, str], tuple[Path, str, str, bool]] = OrderedDict()
+        self._mru_key: tuple[str, str] | None = None
 
     def get(self, key: tuple[str, str]) -> tuple[Path, str, str] | None:
         """Backwards-compatible 3-tuple getter `(target, realpath, content_type)`."""
@@ -397,8 +445,9 @@ class ResolvedPathCache:
             return None
         with self._lock:
             val = self._entries.get(key)
-            if val is not None:
+            if val is not None and self._mru_key != key:
                 self._entries.move_to_end(key)
+                self._mru_key = key
             return val
 
     def put(
@@ -413,20 +462,28 @@ class ResolvedPathCache:
             return
         cacheable = is_cacheable_file_path(target) if is_cacheable is None else bool(is_cacheable)
         with self._lock:
+            existed = key in self._entries
             self._entries[key] = (target, realpath, content_type, cacheable)
-            self._entries.move_to_end(key)
+            if existed and self._mru_key != key:
+                self._entries.move_to_end(key)
+            self._mru_key = key
             while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+                evicted_key, _ = self._entries.popitem(last=False)
+                if evicted_key == self._mru_key:
+                    self._mru_key = None
 
     def invalidate(self, key: tuple[str, str]) -> None:
         if self._max_entries <= 0:
             return
         with self._lock:
             self._entries.pop(key, None)
+            if key == self._mru_key:
+                self._mru_key = None
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._mru_key = None
 
     def __len__(self) -> int:
         with self._lock:
@@ -995,6 +1052,7 @@ class ReadOnlyFileHandleCache:
         *,
         max_concurrent_fds_per_file: int = DEFAULT_CONCURRENT_FD_POOL_SIZE,
         max_total_open_fds: int | None = DEFAULT_MAX_TOTAL_OPEN_FDS,
+        immutable_stat_ttl_seconds: float = IMMUTABLE_STAT_TTL_SECONDS,
     ) -> None:
         if max_entries < 0:
             raise ValueError("max_entries must be >= 0")
@@ -1002,11 +1060,17 @@ class ReadOnlyFileHandleCache:
             raise ValueError("max_concurrent_fds_per_file must be >= 1")
         if max_total_open_fds is not None and max_total_open_fds < 1:
             raise ValueError("max_total_open_fds must be >= 1")
+        if immutable_stat_ttl_seconds < 0:
+            raise ValueError("immutable_stat_ttl_seconds must be >= 0")
         self._max_entries = max_entries
         self._max_concurrent_fds_per_file = max_concurrent_fds_per_file
         self._max_total_open_fds = max_total_open_fds
+        self._immutable_stat_ttl = float(immutable_stat_ttl_seconds)
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, _CachedFileHandle] = OrderedDict()
+        self._mru_key: str | None = None
+        self._stat_cache: dict[str, CachedFileStat] = {}
+        self._stat_cache_max = max(256, max_entries * 2)
         self._closed = False
         self._hits = 0
         self._misses = 0
@@ -1016,6 +1080,50 @@ class ReadOnlyFileHandleCache:
         self._pooled_handles = 0
         self._pool_opens = 0
         self._reserved_pool_opens = 0
+
+    def get_cached_stat(
+        self, realpath: str, *, now: float | None = None
+    ) -> CachedFileStat | None:
+        """Return non-expired `CachedFileStat` for an immutable `/game/*` path (lock-free read)."""
+        if self._immutable_stat_ttl <= 0.0:
+            return None
+        entry = self._stat_cache.get(realpath)
+        if entry is None:
+            return None
+        cur_now = time.monotonic() if now is None else now
+        if cur_now < entry.expires_at:
+            return entry
+        self._stat_cache.pop(realpath, None)
+        return None
+
+    def put_cached_stat(
+        self, realpath: str, st: os.stat_result | CachedFileStat, *, now: float | None = None
+    ) -> CachedFileStat:
+        """Cache `(st_size, st_mtime_ns, file_identity)` with monotonic TTL for immutable `/game/*`."""
+        cur_now = time.monotonic() if now is None else now
+        ident = file_identity(st)
+        entry = CachedFileStat(
+            st.st_size,
+            st.st_mtime_ns,
+            ident,
+            cur_now + self._immutable_stat_ttl,
+            st_mode=st.st_mode,
+            st_mtime=st.st_mtime,
+        )
+        if self._immutable_stat_ttl > 0.0:
+            with self._lock:
+                if not self._closed:
+                    if len(self._stat_cache) >= self._stat_cache_max and realpath not in self._stat_cache:
+                        try:
+                            self._stat_cache.pop(next(iter(self._stat_cache)), None)
+                        except StopIteration:
+                            pass
+                    self._stat_cache[realpath] = entry
+        return entry
+
+    def invalidate_cached_stat(self, realpath: str) -> None:
+        """Immediately evict cached immutable stat for `realpath`."""
+        self._stat_cache.pop(realpath, None)
 
     def __len__(self) -> int:
         with self._lock:
@@ -1115,7 +1223,7 @@ class ReadOnlyFileHandleCache:
     def acquire(
         self,
         path: Path,
-        st: os.stat_result,
+        st: os.stat_result | CachedFileStat,
         *,
         realpath: str | None = None,
     ) -> _CachedFileHandle | None:
@@ -1136,11 +1244,16 @@ class ReadOnlyFileHandleCache:
             existing = self._entries.get(realpath)
             if existing is not None:
                 if existing.key == expected_key:
-                    self._entries.move_to_end(realpath)
+                    if self._mru_key != realpath:
+                        self._entries.move_to_end(realpath)
+                        self._mru_key = realpath
                     existing.refcount += 1
                     self._hits += 1
                     return existing
                 self._entries.pop(realpath, None)
+                if self._mru_key == realpath:
+                    self._mru_key = None
+                self._stat_cache.pop(realpath, None)
                 self._invalidations += 1
                 self._retire_entry_locked(existing, stale_fds)
 
@@ -1173,7 +1286,9 @@ class ReadOnlyFileHandleCache:
             else:
                 existing = self._entries.get(realpath)
                 if existing is not None and existing.key == expected_key:
-                    self._entries.move_to_end(realpath)
+                    if self._mru_key != realpath:
+                        self._entries.move_to_end(realpath)
+                        self._mru_key = realpath
                     existing.refcount += 1
                     self._hits += 1
                     donated = False
@@ -1201,6 +1316,9 @@ class ReadOnlyFileHandleCache:
                 else:
                     if existing is not None:
                         self._entries.pop(realpath, None)
+                        if self._mru_key == realpath:
+                            self._mru_key = None
+                        self._stat_cache.pop(realpath, None)
                         self._invalidations += 1
                         self._retire_entry_locked(existing, fds_to_close)
                     if (
@@ -1225,10 +1343,13 @@ class ReadOnlyFileHandleCache:
                         on_pool_fd_closed=self._record_pool_fd_closed,
                     )
                     self._entries[realpath] = entry
+                    self._mru_key = realpath
                     self._open_handles += 1
                     self._misses += 1
                     while len(self._entries) > self._max_entries:
-                        _, evicted = self._entries.popitem(last=False)
+                        evicted_key, evicted = self._entries.popitem(last=False)
+                        if evicted_key == self._mru_key:
+                            self._mru_key = None
                         self._evictions += 1
                         self._retire_entry_locked(evicted, fds_to_close)
                     while (
@@ -1241,7 +1362,9 @@ class ReadOnlyFileHandleCache:
                         )
                         if self._open_handles <= self._max_total_open_fds:
                             break
-                        _, evicted = self._entries.popitem(last=False)
+                        evicted_key, evicted = self._entries.popitem(last=False)
+                        if evicted_key == self._mru_key:
+                            self._mru_key = None
                         self._evictions += 1
                         self._retire_entry_locked(evicted, fds_to_close)
 
@@ -1275,7 +1398,10 @@ class ReadOnlyFileHandleCache:
                 return
         fds_to_close: list[int] = []
         with self._lock:
+            self._stat_cache.pop(realpath, None)
             existing = self._entries.pop(realpath, None)
+            if self._mru_key == realpath:
+                self._mru_key = None
             if existing is not None:
                 self._invalidations += 1
                 self._retire_entry_locked(existing, fds_to_close)
@@ -1286,8 +1412,11 @@ class ReadOnlyFileHandleCache:
         """Retire a specific cached entry (e.g., on mid-stream truncation)."""
         fds_to_close: list[int] = []
         with self._lock:
+            self._stat_cache.pop(entry.realpath, None)
             if self._entries.get(entry.realpath) is entry:
                 self._entries.pop(entry.realpath, None)
+                if self._mru_key == entry.realpath:
+                    self._mru_key = None
                 self._invalidations += 1
                 self._retire_entry_locked(entry, fds_to_close)
         for fd in fds_to_close:
@@ -1298,6 +1427,8 @@ class ReadOnlyFileHandleCache:
         fds_to_close: list[int] = []
         with self._lock:
             self._closed = True
+            self._mru_key = None
+            self._stat_cache.clear()
             while self._entries:
                 _, entry = self._entries.popitem(last=False)
                 self._retire_entry_locked(entry, fds_to_close)
@@ -1308,11 +1439,14 @@ class ReadOnlyFileHandleCache:
 __all__ = [
     "CACHEABLE_IMMUTABLE_SUFFIXES",
     "DEFAULT_CONCURRENT_FD_POOL_SIZE",
+    "DEFAULT_CONN_BORROWED_HANDLES_MAX",
     "DEFAULT_FILE_HANDLE_CACHE_SIZE",
     "DEFAULT_MAX_TOTAL_OPEN_FDS",
     "DEFAULT_RESOLVED_PATH_CACHE_SIZE",
     "DEFAULT_STAT_METADATA_CACHE_SIZE",
+    "IMMUTABLE_STAT_TTL_SECONDS",
     "SOCKET_SNDBUF_BYTES",
+    "CachedFileStat",
     "FastHTTPHeaders",
     "ReadOnlyFileHandleCache",
     "ResolvedPathCache",

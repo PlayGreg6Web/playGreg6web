@@ -21,14 +21,19 @@ inline constexpr char kPgimMagic[4] = {'P', 'G', 'I', 'M'};
 inline constexpr size_t kPgimMagicBytes = 4;
 
 // Default pso::WgpuFeature bitmask matching the optional WebGPU adapter features negotiated by
-// web/workers/wgpu_worker.js (W92) that the C++ GPU bridge gates on.
+// web/workers/wgpu_device_recovery.js (OPTIONAL_ADAPTER_FEATURES) that the C++ GPU bridge gates
+// on. Browser workers safely strip/fallback DepthClipControl, Float32Blendable, and
+// DualSourceBlending per-device on GPUs lacking any of those optional features.
 inline constexpr uint32_t kDefaultWasmWgpuFeatures =
     gpu::pso::WgpuFeature::TextureCompressionBc |
     gpu::pso::WgpuFeature::Depth32FloatStencil8 |
     gpu::pso::WgpuFeature::Rg11b10UfloatRenderable |
     gpu::pso::WgpuFeature::TextureFormatsTier1 |
     gpu::pso::WgpuFeature::Bgra8UnormStorage |
-    gpu::pso::WgpuFeature::Float32Filterable;
+    gpu::pso::WgpuFeature::Float32Filterable |
+    gpu::pso::WgpuFeature::DepthClipControl |
+    gpu::pso::WgpuFeature::Float32Blendable |
+    gpu::pso::WgpuFeature::DualSourceBlending;
 // DirectStorage worker thread bounds and browser default (#2419, #663).
 // Base steady-state default is 4 workers (keeping long-lived idle pthreads minimal under
 // SPLIT_DEFAULT_PTHREAD_POOL_SIZE=16) with budget-gated burst scaling up to 6 workers under

@@ -540,7 +540,25 @@ void test_owners() {
     s.owners[static_cast<size_t>(HostOwner::kShaderWgsl)] = 7 * MiB;
     const std::string j = host_memory_sample_json(s);
     CHECK(j.find("\"owners\": {\"shader_wgsl\": 7340032, \"deferred_pipelines\": 0, \"replay_text\": 0, "
-                 "\"live_queue\": 0, \"cmd_encoders\": 0, \"descriptor_mirrors\": 0}") != std::string::npos);
+                 "\"live_queue\": 0, \"cmd_encoders\": 0, \"descriptor_mirrors\": 0, "
+                 "\"stage_reflection\": 0, \"shader_pack_index\": 0, \"httpfs_block_cache\": 0, "
+                 "\"vmem_metadata\": 0, \"xmem_metadata\": 0}") != std::string::npos);
+
+    host_memory_set_owner_bytes(HostOwner::kStageReflection, 4 * MiB);
+    host_memory_set_owner_bytes(HostOwner::kShaderPackIndex, 512 * 1024);
+    host_memory_set_owner_bytes(HostOwner::kHttpfsBlockCache, 32 * MiB);
+    host_memory_set_owner_bytes(HostOwner::kVmemMetadata, 2 * MiB);
+    host_memory_set_owner_bytes(HostOwner::kXmemMetadata, 1 * MiB);
+    CHECK(owner(HostOwner::kStageReflection) == 4 * MiB);
+    CHECK(owner(HostOwner::kShaderPackIndex) == 512 * 1024);
+    CHECK(owner(HostOwner::kHttpfsBlockCache) == 32 * MiB);
+    CHECK(owner(HostOwner::kVmemMetadata) == 2 * MiB);
+    CHECK(owner(HostOwner::kXmemMetadata) == 1 * MiB);
+    host_memory_set_owner_bytes(HostOwner::kStageReflection, 0);
+    host_memory_set_owner_bytes(HostOwner::kShaderPackIndex, 0);
+    host_memory_set_owner_bytes(HostOwner::kHttpfsBlockCache, 0);
+    host_memory_set_owner_bytes(HostOwner::kVmemMetadata, 0);
+    host_memory_set_owner_bytes(HostOwner::kXmemMetadata, 0);
 
     host_memory_set_owner_bytes(HostOwner::kLiveQueue, 1234);
     CHECK(owner(HostOwner::kLiveQueue) == 1234);

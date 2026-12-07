@@ -30,6 +30,7 @@
 #include "gpu/descriptor_words.h"
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
+#include "gpu/reloc_eviction_policy.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/small_texture_pool.h"
@@ -41,6 +42,7 @@
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "os/guest_window.h"
+#include "os/host_sleep.h"
 #include "os/os_shim.h"
 #include "os/shim_exports.h"
 #include "os/vmem.h"
@@ -1552,9 +1554,9 @@ void test_frame_end_to_end() {
     CHECK(write != SIZE_MAX && pass != SIZE_MAX && write < pass);
     if (write != SIZE_MAX) {
         const auto w = payload_as<GpuWriteBufferPayload>(ps[write]);
-        CHECK(w.id == object_of<dg::Resource>(scene.vb)->id() && w.dst_offset == 0 && w.data_len == 36);
+        CHECK(w.id == object_of<dg::Resource>(scene.vb)->id() && w.dst_offset == 4 && w.data_len == 28);
         float first = 1;
-        std::memcpy(&first, ps[write].payload.data() + sizeof(GpuWriteBufferPayload) + 4, 4);
+        std::memcpy(&first, ps[write].payload.data() + sizeof(GpuWriteBufferPayload), 4);
         CHECK(first == 0.5f);
     }
     const Packet* pipe = find_op(ps, GpuOpcode::CreateRenderPipeline2);
@@ -1590,11 +1592,11 @@ void test_frame_end_to_end() {
     const auto ps3 = packets_since(fx, mark3);
     CHECK(count_op(ps3, GpuOpcode::WriteBuffer) == 1);
     CHECK(count_op(ps3, GpuOpcode::Draw) == 1);  // a closed list can be executed again
-    CHECK(dev->stats().upload_bytes == 72);
+    CHECK(dev->stats().upload_bytes == 32);
     // O36: the written buffer's (one, short) shadow chunk was allocated by its first upload.
     CHECK(object_of<dg::Resource>(scene.vb)->shadow_resident_bytes() == object_of<dg::Resource>(scene.vb)->shadow_bytes());
     // A plain store through the translated pointer (how lifted code writes) is found as well, and
-    // only its page is compared and uploaded.
+    // only its dirty sub-range is uploaded.
     auto* vb_host = static_cast<float*>(com::guest_to_host(scene.vb_cpu, 36));
     CHECK(vb_host != nullptr);
     if (vb_host != nullptr) {
@@ -1603,7 +1605,7 @@ void test_frame_end_to_end() {
         scene.execute({list});
         const auto ps5 = packets_since(fx, mark5);
         CHECK(count_op(ps5, GpuOpcode::WriteBuffer) == 1);
-        CHECK(dev->stats().upload_bytes == 108);
+        CHECK(dev->stats().upload_bytes == 36);
         const size_t mark6 = fx.captured.size();
         scene.execute({list});
         CHECK(count_op(packets_since(fx, mark6), GpuOpcode::WriteBuffer) == 0);
@@ -2695,6 +2697,8 @@ void test_ring_reuse_waits_for_the_frame() {
     CHECK(create_guest_thread(fx.arena, 512 * 1024, worker));
 
     // Frame event: the worker waits for frame T's present, then reuses the ring.
+    // Use a 4 ms frame interval so a 12 ms delay spans multiple pacer ticks while staying under the 34 ms PRESENT wait cap.
+    CHECK(hr(fx.vcall(scene.device, XSlot::SetFrameInterval, {I(0), I(4000), I(1), I(0)})) == 0);
     const uint64_t tok_slot = put<uint64_t>(0);
     CHECK(hr(fx.vcall(scene.device, XSlot::WaitFrameEvent, {I(0), I(0), I(0), I(2), I(tok_slot)})) == 0);
     const uint64_t frame_token = load64(tok_slot);
@@ -2718,7 +2722,7 @@ void test_ring_reuse_waits_for_the_frame() {
     const float data = 111.0f;  // the frame's data, written while recording it
     CHECK(com::write_guest(scene.vb_cpu, &data, sizeof(data)));
     scene.record(fx.thread, list);
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));  // several pacer intervals
+    playgta6::os::host_sleep::sleep_for(std::chrono::milliseconds(10));  // several 4 ms pacer intervals (< 34 ms cap)
     CHECK(!reused);  // the frame has not been presented
     size_t mark = fx.captured.size();
     scene.execute({list});
@@ -3182,11 +3186,12 @@ void test_frame_pacer_events() {
     // A different kind has its own memory.
     uint64_t c = 0;
     CHECK(pacer.wait_event(2, 1000, &c) == WR::Ok && c >= b);
-    // A late wait (more than one tick behind) returns at once on the overdue tick.
+    // A late wait (at least one tick behind) returns at once and catches up directly to current.
     std::this_thread::sleep_for(std::chrono::milliseconds(70));
+    const uint64_t cur_before = pacer.current_frame();
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t late = 0;
-    CHECK(pacer.wait_event(1, 1000, &late) == WR::Ok && late == b + 1);
+    CHECK(pacer.wait_event(1, 1000, &late) == WR::Ok && late >= cur_before && late > b);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
     // A timeout shorter than the tick times out.
     pacer.set_interval(100000, 1);
@@ -6849,7 +6854,7 @@ void test_storage_relocation_reuse_waits_for_presents() {
     Fixture fx;
     Scene scene(fx);
     dg::Device* dev = host_device(scene.device);
-    constexpr size_t kEntries = 512;  // Device::relocate_storage_buffer's soft bound
+    constexpr size_t kEntries = playgta6::gpu::reloc_policy::kSoftMaxEntries;  // Device::relocate_storage_buffer's effective soft bound
     std::vector<uint8_t> ring((kEntries + 2) * 256);
     for (size_t i = 0; i < ring.size(); ++i) {
         ring[i] = static_cast<uint8_t>(i * 7u + 1u);
@@ -6894,8 +6899,8 @@ void test_storage_relocation_keeps_large_frame_working_set() {
     Fixture fx;
     Scene scene(fx);
     dg::Device* dev = host_device(scene.device);
-    constexpr size_t kRanges = 3000;
-    static_assert(kRanges > 4 * dg::Device::kStorageRelocationSoftEntries);
+    constexpr size_t kRanges = playgta6::gpu::reloc_policy::kSoftMaxEntries + 1024;
+    static_assert(kRanges > playgta6::gpu::reloc_policy::kSoftMaxEntries);
     std::vector<uint8_t> ring((kRanges + 1) * 256);
     for (size_t i = 0; i < ring.size(); ++i) {
         ring[i] = static_cast<uint8_t>(i * 5u + 3u);
@@ -7368,7 +7373,7 @@ void test_window_write_marks_flush() {
         CHECK(com::write_guest(C + 4 * k64K + 0x100, two));
         mark = fx.captured.size();
         scene.execute({list});
-        CHECK((writes(mark) == std::vector<uint32_t>{0}));
+        CHECK((writes(mark) == std::vector<uint32_t>{0x100}));
         CHECK(res->shadow_resident_bytes() == 2 * 4096);
         // An unmarked write is not compared...
         auto* raw = static_cast<uint32_t*>(gw::translate(C + 5 * k64K + 0x3000));
@@ -7403,11 +7408,11 @@ void test_window_write_marks_flush() {
         CHECK(com::write_guest(C + 4 * k64K + 0x8010, two));
         mark = fx.captured.size();
         scene.execute({list});
-        CHECK((writes(mark) == std::vector<uint32_t>{0, 0x8000}));  // (the second buffer lies inside the first)
+        CHECK((writes(mark) == std::vector<uint32_t>{0x200, 0x8010}));  // (the second buffer lies inside the first)
         bool second_uploaded = false;
         for (const Packet& p : packets_since(fx, mark)) {
             second_uploaded |= p.opcode == GpuOpcode::WriteBuffer && payload_as<GpuWriteBufferPayload>(p).id == id2 &&
-                               payload_as<GpuWriteBufferPayload>(p).dst_offset == 0;
+                               payload_as<GpuWriteBufferPayload>(p).dst_offset == 0x10;
         }
         CHECK(second_uploaded);
         CHECK(object_of<dg::Resource>(buf2)->shadow_resident_bytes() == 0x1000);  // its one (short) chunk
@@ -8394,7 +8399,7 @@ void test_shared_view_write_tracking_flush() {
         mark = fx.captured.size();
         before = compared();
         scene.execute({list});
-        CHECK((writes(mark, id) == std::vector<uint32_t>{static_cast<uint32_t>(k64K)}));
+        CHECK((writes(mark, id) == std::vector<uint32_t>{static_cast<uint32_t>(k64K + 0x100)}));
         CHECK(compared() - before == k64K);
         // A buffer inside the first: both see the next write in their range.
         const uint64_t buf2 = fx.create(scene.device, Slot2::CreatePlacedResourceX,
@@ -8407,13 +8412,13 @@ void test_shared_view_write_tracking_flush() {
         CHECK(com::write_guest(C + 4 * k64K + 0x8010, two));
         mark = fx.captured.size();
         scene.execute({list});
-        CHECK((writes(mark, id) == std::vector<uint32_t>{0x8000}));
-        CHECK((writes(mark, id2) == std::vector<uint32_t>{0}));
+        CHECK((writes(mark, id) == std::vector<uint32_t>{0x8010}));
+        CHECK((writes(mark, id2) == std::vector<uint32_t>{0x10}));
         // Remapping a slot: other bytes appear there and are compared and uploaded.
         CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&slots[3], 1, &pfn[1]) == 1);
         mark = fx.captured.size();
         scene.execute({list});
-        CHECK((writes(mark, id) == std::vector<uint32_t>{static_cast<uint32_t>(3 * k64K)}));
+        CHECK((writes(mark, id) == std::vector<uint32_t>{static_cast<uint32_t>(3 * k64K + 0x100)}));
         fx.vcall(buf2, Slot::Release);
         fx.vcall(buf, Slot::Release);
         fx.vcall(list, Slot::Release);
@@ -9664,7 +9669,7 @@ void test_g79_resolve_subresource_msaa() {
     dg::GuestResourceDesc dst_depth_desc = texture_desc(32, 32, 40, 2 /* ALLOW_DEPTH_STENCIL */);
     const uint64_t dst_depth = committed(fx, scene.device, 1, dst_depth_desc, 0x400);
 
-    // Non-render-target destination for safe fallback test.
+    // Non-render-target CopyDst destination (resolved via scratch RT + CopyTexture).
     dg::GuestResourceDesc non_rt_desc = texture_desc(32, 32, 28, 0);
     const uint64_t non_rt_dst = committed(fx, scene.device, 1, non_rt_desc, 0x400);
 
@@ -9676,18 +9681,22 @@ void test_g79_resolve_subresource_msaa() {
     // 2) Depth MSAA resolve: src sub 0 -> dst sub 0.
     fx.vcall(list, 19 /* ResolveSubresource */, {I(dst_depth), I(0), I(msaa_depth), I(0), I(40)});
 
-    // 3) Safe fallback (dst lacks AllowRenderTarget) -> counted as fallback + unsupported_copy, zero invalid pass.
+    // 3) Non-RT CopyDst destination resolves cleanly via scratch RT + CopyTexture (R5 Bug 3c).
     const uint64_t unsup_before = dev->stats().unsupported_copies;
     fx.vcall(list, 19 /* ResolveSubresource */, {I(non_rt_dst), I(0), I(msaa_color), I(0), I(28)});
+    CHECK(dev->stats().unsupported_copies == unsup_before);
+
+    // 4) Safe fallback (1x source -> 1x destination) -> counted as fallback + unsupported_copy.
+    fx.vcall(list, 19 /* ResolveSubresource */, {I(non_rt_dst), I(0), I(dst_color), I(1), I(28)});
     CHECK(dev->stats().unsupported_copies == unsup_before + 1);
 
-    // 4) Dimension mismatch -> diagnosed as bad argument, skipped cleanly.
+    // 5) Dimension mismatch -> diagnosed as bad argument, skipped cleanly.
     const uint64_t bad_before = dev->stats().bad_arguments;
     fx.vcall(list, 19 /* ResolveSubresource */, {I(dst_color), I(0) /* 64x64 */, I(msaa_color), I(0) /* 32x32 */, I(28)});
     CHECK(dev->stats().bad_arguments == bad_before + 1);
 
     const auto snap = dg::inspect_command_list_state(host_list);
-    CHECK(snap.resolves_emitted == 2 && snap.resolves_fallback == 1);
+    CHECK(snap.resolves_emitted == 3 && snap.resolves_fallback == 1);
 
     CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
     const size_t mark = fx.captured.size();
@@ -9696,8 +9705,10 @@ void test_g79_resolve_subresource_msaa() {
 
     const uint32_t dst_color_id = object_of<dg::Resource>(dst_color)->id();
     const uint32_t dst_depth_id = object_of<dg::Resource>(dst_depth)->id();
+    const uint32_t non_rt_dst_id = object_of<dg::Resource>(non_rt_dst)->id();
     bool saw_color_resolve = false;
     bool saw_depth_resolve = false;
+    bool saw_scratch_copy = false;
     for (const Packet& p : ps) {
         if (p.opcode == GpuOpcode::BeginRenderPass) {
             const auto rp = payload_as<GpuBeginRenderPassPayload>(p);
@@ -9709,11 +9720,16 @@ void test_g79_resolve_subresource_msaa() {
                 rp.depth_stencil.depth_store_op == static_cast<uint8_t>(GpuStoreOp::Store)) {
                 saw_depth_resolve = true;
             }
+        } else if (p.opcode == static_cast<GpuOpcode>(kGpuOpcodeCopyTexture)) {
+            const auto cp = payload_as<GpuCopyTexturePayload>(p);
+            if (cp.dst_id == non_rt_dst_id && cp.width == 32 && cp.height == 32) {
+                saw_scratch_copy = true;
+            }
         }
     }
-    CHECK(saw_color_resolve && saw_depth_resolve);
-    CHECK(count_op(ps, GpuOpcode::Draw) == 2);
-    CHECK(count_op(ps, GpuOpcode::EndRenderPass) == 2);
+    CHECK(saw_color_resolve && saw_depth_resolve && saw_scratch_copy);
+    CHECK(count_op(ps, GpuOpcode::Draw) == 3);
+    CHECK(count_op(ps, GpuOpcode::EndRenderPass) == 3);
     CHECK(t_balanced);
     scene.release_all({list, msaa_color, dst_color, msaa_depth, dst_depth, non_rt_dst});
 }
@@ -9807,7 +9823,7 @@ void test_xbox_wait_frame_event_no_2fps_stall() {
         while (!entered.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        playgta6::os::host_sleep::sleep_for(std::chrono::milliseconds(10));
         CHECK(!woke.load(std::memory_order_acquire));
         // Plane passes Token == 0 (D3D12XBOX_FRAME_PIPELINE_TOKEN_NULL):
         present_with_token(0);
@@ -9842,7 +9858,7 @@ void test_xbox_wait_frame_event_no_2fps_stall() {
         const uint64_t wait_slot = put<uint64_t>(prime_tok);
         std::thread prime_worker([&] {
             CHECK(hr(fx.vcall_on(worker, scene.device, XSlot::WaitFrameEvent,
-                                 {I(2), I(100), I(0), I(0), I(wait_slot)})) == dg::kSFalse);
+                                 {I(2), I(20), I(0), I(0), I(wait_slot)})) == dg::kSFalse);
         });
         prime_worker.join();
 
@@ -10423,11 +10439,11 @@ void test_native_flush_page_index() {
             return std::any_of(w.begin(), w.end(), [&](const Write& x) { return x.id == id && x.offset == offset; });
         };
         const uint32_t one = 1, two = 2;
-        CHECK(com::write_guest(uni, one));  // the uniform range's first bytes (in B)
+        CHECK(com::write_guest(uni, one));  // the uniform range's first bytes (in B at +0x800)
         {
             const auto w = flush();  // index (A: zeros, nothing to upload)
-            CHECK(w.size() == 4 && has_write(w, id_b, 0) && has_write(w, id_u, off_u) && has_write(w, id_u2, off_u2) &&
-                  has_write(w, id_u3, off_u3));
+            CHECK(w.size() == 4 && has_write(w, id_b, 0x800) && has_write(w, id_u, off_u) &&
+                  has_write(w, id_u2, off_u2) && has_write(w, id_u3, off_u3));
         }
         CHECK(flush().empty());                                     // prime
         const uint64_t skipped_b0 = dg::work_total(dg::Work::FlushBuffersSkipped);
@@ -10444,19 +10460,19 @@ void test_native_flush_page_index() {
         } else {
             CHECK(dg::work_total(dg::Work::FlushBuffersSkipped) == skipped_b0);
         }
-        // One page of A: only that page is uploaded, B and the uniform range stay skipped.
+        // One page of A: only its dirty dword is uploaded, B and the uniform range stay skipped.
         CHECK(com::write_guest(mem + 2 * kPage + 8, two));
-        CHECK(only(flush(), id_a, static_cast<uint32_t>(2 * kPage)));
+        CHECK(only(flush(), id_a, static_cast<uint32_t>(2 * kPage + 8)));
         // The straddling tail of A (its fourth page).
         CHECK(com::write_guest(mem + 3 * kPage + 96, one));
-        CHECK(only(flush(), id_a, static_cast<uint32_t>(3 * kPage)));
+        CHECK(only(flush(), id_a, static_cast<uint32_t>(3 * kPage + 96)));
         // B, then the uniform range.
         CHECK(com::write_guest(mem + k64K + 0x10, one));
-        CHECK(only(flush(), id_b, 0));
+        CHECK(only(flush(), id_b, 0x10));
         CHECK(com::write_guest(uni + 8, two));
         {
             const auto w = flush();
-            CHECK(w.size() == 2 && has_write(w, id_b, 0) && has_write(w, id_u, off_u));
+            CHECK(w.size() == 2 && has_write(w, id_b, 0x808) && has_write(w, id_u, off_u));
         }
         CHECK(com::write_guest(uni2 + 8, two));
         {
@@ -10499,7 +10515,7 @@ void test_native_flush_page_index() {
         CHECK(com::write_guest(mem, two));
         CHECK(com::write_guest(mem + k64K, two));
         CHECK(com::write_guest(uni, two));
-        CHECK(flush().size() == 3);  // A, B, the uniform range in B
+        CHECK(flush().size() == 4);  // A, two disjoint spans in B (0 and 0x800), and the uniform range in B
         CHECK(flush().empty());
         // A relocated storage range outside every buffer: page-indexed like the uniform ranges
         // (compared while unprimed, then skipped until a take reports one of its pages written).
@@ -10564,7 +10580,7 @@ void test_native_flush_page_index() {
             CHECK(flush().empty());
         }
         CHECK(com::write_guest(mem + 2 * kPage + 12, one));
-        CHECK(only(flush(), id_a, static_cast<uint32_t>(2 * kPage)));
+        CHECK(only(flush(), id_a, static_cast<uint32_t>(2 * kPage + 12)));
         CHECK(flush().empty());
         // A uniform range relocated after the others were primed: compared at the next flush (it is
         // unprimed, so the indexed flush visits it without a take naming its page), then skipped.
@@ -10963,24 +10979,23 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
             }
         }
 
-        // 2. 1 dirty page in a large buffer (page 37 of 64).
+        // 2. 1 dirty page in a large buffer (page 37 of 64): emits only the changed 4-byte dword.
         const uint32_t v1 = 0x12345678u, v2 = 0x87654321u;
         CHECK(com::write_guest(large_va + 37 * kPage + 16, v1));
         {
             const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
             const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
             gpu::CommandEncoder enc;
-            CHECK(r_large->flush_shadow(enc) == kPage);
+            CHECK(r_large->flush_shadow(enc) == 4);
             const auto ws = decode_writes(enc, id_large);
-            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(37 * kPage) &&
-                  ws[0].bytes == static_cast<uint32_t>(kPage));
+            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(37 * kPage + 16) && ws[0].bytes == 4u);
             if (tracking) {
                 CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
                 CHECK(dg::work_total(dg::Work::ShadowComparedBytes) - cmp0 == kPage);
             }
         }
 
-        // 3. Coalesced adjacent dirty pages (10, 11, 12) + separate page (20).
+        // 3. Disjoint sparse dwords across pages (10, 11, 12, 20): uploads 4 minimal 4-byte slices (16 B total).
         CHECK(com::write_guest(large_va + 10 * kPage + 4, v1));
         CHECK(com::write_guest(large_va + 11 * kPage + 8, v1));
         CHECK(com::write_guest(large_va + 12 * kPage + 12, v1));
@@ -10989,25 +11004,26 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
             const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
             const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
             gpu::CommandEncoder enc;
-            CHECK(r_large->flush_shadow(enc) == 4 * kPage);
+            CHECK(r_large->flush_shadow(enc) == 16);
             const auto ws = decode_writes(enc, id_large);
-            CHECK(ws.size() == 2 && ws[0].offset == static_cast<uint32_t>(10 * kPage) &&
-                  ws[0].bytes == static_cast<uint32_t>(3 * kPage) &&
-                  ws[1].offset == static_cast<uint32_t>(20 * kPage) && ws[1].bytes == static_cast<uint32_t>(kPage));
+            CHECK(ws.size() == 4 && ws[0].offset == static_cast<uint32_t>(10 * kPage + 4) && ws[0].bytes == 4u &&
+                  ws[1].offset == static_cast<uint32_t>(11 * kPage + 8) && ws[1].bytes == 4u &&
+                  ws[2].offset == static_cast<uint32_t>(12 * kPage + 12) && ws[2].bytes == 4u &&
+                  ws[3].offset == static_cast<uint32_t>(20 * kPage + 16) && ws[3].bytes == 4u);
             if (tracking) {
                 CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
                 CHECK(dg::work_total(dg::Work::ShadowComparedBytes) - cmp0 == 4 * kPage);
             }
         }
 
-        // 4. Unaligned tail page (100 bytes), and coalescing page 2 + tail page 3.
+        // 4. Unaligned tail page (100 bytes), and sparse writes in page 2 + tail page 3.
         CHECK(com::write_guest(tail_va + 3 * kPage + 96, v1));
         {
             const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
             gpu::CommandEncoder enc;
-            CHECK(r_tail->flush_shadow(enc) == 100);
+            CHECK(r_tail->flush_shadow(enc) == 4);
             const auto ws = decode_writes(enc, id_tail);
-            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(3 * kPage) && ws[0].bytes == 100);
+            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(3 * kPage + 96) && ws[0].bytes == 4u);
             if (tracking) {
                 CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
             }
@@ -11017,10 +11033,10 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
         {
             const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
             gpu::CommandEncoder enc;
-            CHECK(r_tail->flush_shadow(enc) == kPage + 100);
+            CHECK(r_tail->flush_shadow(enc) == 8);
             const auto ws = decode_writes(enc, id_tail);
-            CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(2 * kPage) &&
-                  ws[0].bytes == static_cast<uint32_t>(kPage + 100));
+            CHECK(ws.size() == 2 && ws[0].offset == static_cast<uint32_t>(2 * kPage + 4) && ws[0].bytes == 4u &&
+                  ws[1].offset == static_cast<uint32_t>(3 * kPage + 92) && ws[1].bytes == 4u);
             if (tracking) {
                 CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
             }
@@ -11089,28 +11105,27 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
             }
 
             // 1 dirty slot via direct flush_shadow: compares only that 64 KiB slot (not 3*64 KiB + 100),
-            // uploads only the changed 4 KiB page, and never falls through to full compare_pages.
+            // uploads only the changed 4-byte dword, and never falls through to full compare_pages.
             const uint32_t val = 0xAABBCCDDu;
             CHECK(com::write_guest(C + 5 * k64K + kPage + 8, val));
             {
                 const uint64_t full0 = dg::work_total(dg::Work::ShadowFullCompares);
                 const uint64_t cmp0 = dg::work_total(dg::Work::ShadowComparedBytes);
                 gpu::CommandEncoder enc;
-                CHECK(r_win->flush_shadow(enc) == kPage);
+                CHECK(r_win->flush_shadow(enc) == 4);
                 const auto ws = decode_writes(enc, id_win);
-                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(k64K + kPage) &&
-                      ws[0].bytes == static_cast<uint32_t>(kPage));
+                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(k64K + kPage + 8) && ws[0].bytes == 4u);
                 CHECK(dg::work_total(dg::Work::ShadowFullCompares) == full0);
                 CHECK(dg::work_total(dg::Work::ShadowComparedBytes) - cmp0 == k64K);
             }
 
-            // Coalesce across slot boundary into the unaligned 100-byte tail page.
+            // Sparse writes across slot boundary into the unaligned 100-byte tail page.
             CHECK(com::write_guest(C + 7 * k64K - kPage + 8, val));
             CHECK(com::write_guest(C + 7 * k64K + 96, val));
             {
                 const auto ws = flush_dev();
-                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(3 * k64K - kPage) &&
-                      ws[0].bytes == static_cast<uint32_t>(kPage + 100));
+                CHECK(ws.size() == 2 && ws[0].offset == static_cast<uint32_t>(3 * k64K - kPage + 8) &&
+                      ws[0].bytes == 4u && ws[1].offset == static_cast<uint32_t>(3 * k64K + 96) && ws[1].bytes == 4u);
             }
 
             // Verify mode with 1 marked slot + 1 unmarked direct write: uploads both, flags only the unmarked one.
@@ -11122,8 +11137,8 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
             {
                 const uint64_t misses0 = gw::verify_misses();
                 const auto ws = flush_dev();
-                CHECK(ws.size() == 2 && ws[0].offset == 0 && ws[0].bytes == static_cast<uint32_t>(kPage) &&
-                      ws[1].offset == static_cast<uint32_t>(2 * k64K) && ws[1].bytes == static_cast<uint32_t>(kPage));
+                CHECK(ws.size() == 2 && ws[0].offset == 8u && ws[0].bytes == 4u &&
+                      ws[1].offset == static_cast<uint32_t>(2 * k64K + 16) && ws[1].bytes == 4u);
                 CHECK(gw::verify_misses() == misses0 + 1);
             }
 
@@ -11134,8 +11149,7 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
             {
                 const uint64_t misses1 = gw::verify_misses();
                 const auto ws = flush_dev();
-                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(k64K) &&
-                      ws[0].bytes == static_cast<uint32_t>(kPage));
+                CHECK(ws.size() == 1 && ws[0].offset == static_cast<uint32_t>(k64K + 32) && ws[0].bytes == 4u);
                 CHECK(gw::verify_misses() == misses1 + 1);
             }
             gw::set_write_marks_verified(false);
@@ -11191,7 +11205,7 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
         CHECK(com::write_guest(mem + 3 * kPage + 8, one));
         CHECK(com::write_guest(ia_straddle + 40, one));  // second page of straddling IA range
         flush_both(&wb, &wia);
-        CHECK(wb.size() == 1 && wb[0].offset == static_cast<uint32_t>(3 * kPage));
+        CHECK(wb.size() == 1 && wb[0].offset == static_cast<uint32_t>(3 * kPage + 8));
         CHECK(wia.size() == 1 && wia[0].offset == 0 && wia[0].bytes == 64);
 
         // Switch Full -> CrossCheck (every=2), re-prime, skip 3 flushes, then write to first page of straddling IA.
@@ -11205,7 +11219,7 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
         CHECK(wb.empty() && wia.size() == 1 && wia[0].offset == 0 && wia[0].bytes == 64);
         CHECK(com::write_guest(mem + kPage + 16, two));
         flush_both(&wb, &wia);
-        CHECK(wb.size() == 1 && wb[0].offset == static_cast<uint32_t>(kPage) && wia.empty());
+        CHECK(wb.size() == 1 && wb[0].offset == static_cast<uint32_t>(kPage + 16) && wia.empty());
         flush_both(&wb, &wia);
         CHECK(wb.empty() && wia.empty());
         CHECK(dg::work_total(dg::Work::FlushCrosscheckMisses) == misses0);

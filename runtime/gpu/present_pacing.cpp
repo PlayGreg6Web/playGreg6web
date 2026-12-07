@@ -142,7 +142,11 @@ uint64_t PresentPacer::present(uint32_t interval) {
     stats_.last_interval = interval;
     const uint32_t clamped_interval = interval > kMaxInterval ? kMaxInterval : interval;
     if (title_driven_) {
-        if (interval == 0) {
+        // When the title already owns frame pacing via SetFrameIntervalX / WaitFrameEventX, skip
+        // the redundant PresentPacer sleep by default so enabling `--present-pacing=1` never
+        // double-waits on top of FramePacer. Explicit `--present-interval honor` still enforces
+        // the requested sync-interval gap.
+        if (interval == 0 || !honor_interval_) {
             ++stats_.immediate;
             last_present_time_ = now;
             have_last_present_time_ = true;

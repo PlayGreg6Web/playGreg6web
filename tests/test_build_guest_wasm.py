@@ -1435,11 +1435,11 @@ class TestStripPthreadOptAndV8SizeLimit(unittest.TestCase):
             self.assertTrue(report.ok, report.errors)
             self.assertEqual(len(runner.link_calls), 1)
             link = runner.link_calls[0]
-            self.assertIn("-Wl,--strip-all", link)
+            self.assertIn("--emit-symbol-map", link)
             self.assertIn("-sASSERTIONS=0", link)
-            self.assertIn("-Wl,--strip-all", report.link_flags)
+            self.assertIn("--emit-symbol-map", report.link_flags)
             self.assertIn("-sASSERTIONS=0", report.link_flags)
-            self.assertIn("-Wl,--strip-all", report.link_argv)
+            self.assertIn("--emit-symbol-map", report.link_argv)
             self.assertIn("-sASSERTIONS=0", report.link_argv)
             # Default LINK_FLAGS constant remains untouched for CMake contract.
             self.assertNotIn("-Wl,--strip-all", bgw.LINK_FLAGS)
@@ -1462,9 +1462,9 @@ class TestStripPthreadOptAndV8SizeLimit(unittest.TestCase):
             )
             self.assertEqual(code, 0, err)
             payload = json.loads(out)
-            self.assertIn("-Wl,--strip-all", payload["link_flags"])
+            self.assertIn("--emit-symbol-map", payload["link_flags"])
             self.assertIn("-sASSERTIONS=0", payload["link_flags"])
-            self.assertIn("-Wl,--strip-all", payload["link_argv"])
+            self.assertIn("--emit-symbol-map", payload["link_argv"])
             self.assertIn("-sASSERTIONS=0", payload["link_argv"])
 
     def test_extra_link_flag_cli_and_api(self) -> None:
@@ -1645,7 +1645,7 @@ class TestStripPthreadOptAndV8SizeLimit(unittest.TestCase):
             self.assertIn("-Oz", payload["compile_flags"])
             self.assertIn("-Oz", payload["link_flags"])
             self.assertIn("-Oz", payload["link_argv"])
-            self.assertIn("-Wl,--strip-all", payload["link_argv"])
+            self.assertIn("--emit-symbol-map", payload["link_argv"])
 
     def test_v8_1gib_size_check_and_warning(self) -> None:
         self.assertEqual(bgw.V8_MAX_WASM_MODULE_BYTES, 1024 * 1024 * 1024)
@@ -1758,7 +1758,7 @@ class TestNoLinkOptAndShrinkLargestShards(unittest.TestCase):
                 any(f.startswith("-O") for f in flags),
                 f"unexpected -O* flag in {flags}",
             )
-            self.assertIn("-Wl,--strip-all", flags)
+            self.assertIn("--emit-symbol-map", flags)
             self.assertIn("-sASSERTIONS=0", flags)
 
         # Backwards compatibility: no_link_opt=False (default) still appends -Oz/-Os.
@@ -1775,7 +1775,7 @@ class TestNoLinkOptAndShrinkLargestShards(unittest.TestCase):
             no_link_opt=True,
         )
         self.assertFalse(any(t.startswith("-O") for t in link_argv), link_argv)
-        self.assertIn("-Wl,--strip-all", link_argv)
+        self.assertIn("--emit-symbol-map", link_argv)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1807,7 +1807,7 @@ class TestNoLinkOptAndShrinkLargestShards(unittest.TestCase):
             self.assertFalse(any(t.startswith("-O") for t in link), link)
             self.assertFalse(any(t.startswith("-O") for t in report.link_flags), report.link_flags)
             self.assertFalse(any(t.startswith("-O") for t in report.link_argv), report.link_argv)
-            self.assertIn("-Wl,--strip-all", link)
+            self.assertIn("--emit-symbol-map", link)
             self.assertIn("-sASSERTIONS=0", link)
 
             payload = json.loads(bgw.report_to_json(report))
@@ -1846,7 +1846,7 @@ class TestNoLinkOptAndShrinkLargestShards(unittest.TestCase):
             self.assertIn("-Oz", cli_payload["compile_flags"])
             self.assertFalse(any(t.startswith("-O") for t in cli_payload["link_flags"]))
             self.assertFalse(any(t.startswith("-O") for t in cli_payload["link_argv"]))
-            self.assertIn("-Wl,--strip-all", cli_payload["link_argv"])
+            self.assertIn("--emit-symbol-map", cli_payload["link_argv"])
             for unit in cli_payload["sources"]:
                 self.assertIn("-Oz", unit["argv"])
 
@@ -2302,20 +2302,20 @@ class TestBrowserBootFlags(unittest.TestCase):
         self.assertIn("-sASSERTIONS=1", flags1)
         self.assertNotIn("-sASSERTIONS=0", flags1)
 
-        # Explicit assertions=1 overrides --strip's -sASSERTIONS=0 while keeping --strip-all.
+        # Explicit assertions=1 overrides --strip's -sASSERTIONS=0 while keeping the symbol map.
         strip_and_assert1 = bgw.resolve_link_flags(strip=True, assertions=1)
-        self.assertIn("-Wl,--strip-all", strip_and_assert1)
+        self.assertIn("--emit-symbol-map", strip_and_assert1)
         self.assertIn("-sASSERTIONS=1", strip_and_assert1)
         self.assertNotIn("-sASSERTIONS=0", strip_and_assert1)
 
         # Explicit assertions=0 with --strip does not duplicate -sASSERTIONS=0.
         strip_and_assert0 = bgw.resolve_link_flags(strip=True, assertions=0)
-        self.assertIn("-Wl,--strip-all", strip_and_assert0)
+        self.assertIn("--emit-symbol-map", strip_and_assert0)
         self.assertEqual(strip_and_assert0.count("-sASSERTIONS=0"), 1)
 
         # Default strip=True, assertions=None retains backwards-compatible -sASSERTIONS=0.
         strip_only = bgw.resolve_link_flags(strip=True)
-        self.assertIn("-Wl,--strip-all", strip_only)
+        self.assertIn("--emit-symbol-map", strip_only)
         self.assertIn("-sASSERTIONS=0", strip_only)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2340,7 +2340,7 @@ class TestBrowserBootFlags(unittest.TestCase):
             self.assertTrue(report.ok, report.errors)
             self.assertEqual(report.assertions, 1)
             link = runner.link_calls[0]
-            self.assertIn("-Wl,--strip-all", link)
+            self.assertIn("--emit-symbol-map", link)
             self.assertIn("-sASSERTIONS=1", link)
             self.assertNotIn("-sASSERTIONS=0", link)
             payload = json.loads(bgw.report_to_json(report))
@@ -2403,7 +2403,7 @@ class TestBrowserBootFlags(unittest.TestCase):
                 "-sINITIAL_MEMORY=64MB",
                 "-sSTACK_SIZE=8MB",
                 "-sDEFAULT_PTHREAD_STACK_SIZE=8MB",
-                "-Wl,--strip-all",
+                "--emit-symbol-map",
                 "-sASSERTIONS=1",
                 self.EXPECTED_INCOMING_API,
                 self.EXPECTED_RUNTIME_METHODS,
@@ -2859,7 +2859,7 @@ class TestSplitModules(unittest.TestCase):
             self.assertIn("-sINITIAL_MEMORY=64MB", main_call)
             self.assertIn("-lexports.js", main_call)
             self.assertIn("-fwasm-exceptions", main_call)
-            self.assertIn("-Wl,--strip-all", main_call)
+            self.assertIn("--emit-symbol-map", main_call)
             incoming_tokens = [t for t in main_call if t.startswith("-sINCOMING_MODULE_JS_API=")]
             self.assertEqual(len(incoming_tokens), 1)
             self.assertIn("dynamicLibraries", incoming_tokens[0].split("=", 1)[1].split(","))

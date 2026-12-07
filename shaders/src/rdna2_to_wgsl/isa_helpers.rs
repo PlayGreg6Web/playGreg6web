@@ -916,9 +916,11 @@ pub(super) struct ProgramPlan {
     pub(super) choice_count: usize,
     pub(super) tex_dims: BTreeMap<ResourceKey, TexDim>,
     pub(super) tex_is_depth: BTreeSet<ResourceKey>,
+    pub(super) tex_compare_split: BTreeSet<ResourceKey>,
     /// Textures declared `texture_*<u32|i32>` (from `tex_component_types`).
     pub(super) tex_int_types: BTreeMap<ResourceKey, MrtOutputType>,
     pub(super) samp_is_comparison: BTreeSet<ResourceKey>,
+    pub(super) samp_compare_split: BTreeSet<ResourceKey>,
     pub(super) storage_tex_dims: BTreeMap<ResourceKey, TexDim>,
     /// Explicit storage-texture formats (from `storage_tex_formats`); absent keys default to `Rgba8Unorm`.
     pub(super) storage_tex_formats: BTreeMap<ResourceKey, StorageFormat>,
@@ -947,6 +949,7 @@ pub(super) struct ProgramPlan {
     pub(super) ps_mrts: Vec<u8>,
     pub(super) ps_mrt_types: BTreeMap<u8, MrtOutputType>,
     pub(super) ps_exports_depth: bool,
+    pub(super) ps_exports_sample_mask: bool,
     pub(super) vgprs: BTreeSet<u8>,
     pub(super) sgprs: BTreeSet<u8>,
     /// Dedicated `(vgpr, lane)` local spill slots written by constant-lane `v_writelane_b32`.

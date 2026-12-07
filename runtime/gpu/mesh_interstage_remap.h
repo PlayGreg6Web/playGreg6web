@@ -24,7 +24,7 @@ struct MeshInterstageRemap {
 inline bool build_mesh_interstage_remap(const d3d12_guest::xbox::FssmStageParam* ms_params, uint8_t ms_count,
                                         const d3d12_guest::xbox::FssmStageParam* ps_params, uint8_t ps_count,
                                         uint32_t attr_count, MeshInterstageRemap* out) noexcept {
-    if (out == nullptr || ms_params == nullptr || ps_params == nullptr || ms_count == 0 || ps_count == 0) {
+    if (out == nullptr || ps_params == nullptr || ps_count == 0 || (ms_count > 0 && ms_params == nullptr)) {
         return false;
     }
     uint8_t ms_loc_by_sem[256];
@@ -44,21 +44,27 @@ inline bool build_mesh_interstage_remap(const d3d12_guest::xbox::FssmStageParam*
     }
     max_loc = std::min<uint32_t>(max_loc, kMaxMeshAttributes);
     out->count = static_cast<uint8_t>(max_loc);
+    out->slot.fill(MeshInterstageRemap::kMissing);
     for (uint32_t i = 0; i < max_loc; ++i) {
         out->slot[i] = i < attr_count ? static_cast<uint8_t>(i) : MeshInterstageRemap::kMissing;
     }
-    bool matched_ps_loc[kMaxMeshAttributes]{};
     bool any_non_identity = (max_loc != attr_count);
+    if (ms_count == 0) {
+        return any_non_identity;
+    }
+    bool matched_ps_loc[kMaxMeshAttributes]{};
     for (uint8_t i = 0; i < ps_count; ++i) {
         const auto& inp = ps_params[i];
         if (inp.location >= max_loc || matched_ps_loc[inp.location]) {
             continue;
         }
+        matched_ps_loc[inp.location] = true;
         const uint8_t src = ms_loc_by_sem[inp.semantic_reg];
         if (src == MeshInterstageRemap::kMissing || src >= attr_count) {
+            out->slot[inp.location] = MeshInterstageRemap::kMissing;
+            any_non_identity = true;
             continue;
         }
-        matched_ps_loc[inp.location] = true;
         out->slot[inp.location] = src;
         if (src != inp.location) {
             any_non_identity = true;

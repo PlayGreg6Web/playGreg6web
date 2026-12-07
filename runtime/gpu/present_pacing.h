@@ -51,17 +51,17 @@ public:
     };
     Stats stats() const;
 
-    // The title drives the frame interval (SetFrameIntervalX): presents are not quantized to the
-    // global 60 Hz vblank grid (zero phase beat when the title paces itself at <= 60 Hz), but
-    // interval > 0 presents still enforce a 1-vblank (60 Hz) minimum gap from the previous present
-    // so unpaced/catch-up bursts cannot flood asynchronous WebGPU queues (G74).
+    // The title drives the frame interval (SetFrameIntervalX / WaitFrameEventX): by default
+    // (`honor_interval() == false`), `present()` records stats and returns immediately without
+    // sleeping so enabling `--present-pacing=1` never double-waits on top of `FramePacer`.
+    // Opt-in `--present-interval honor` (`honor_interval() == true`) enforces `interval` vblanks
+    // from the previous present without quantizing to the global 60 Hz vblank grid.
     void set_title_driven(bool on);
     bool title_driven() const;
 
-    // Title-driven minimum gap between interval > 0 presents. false ("min1", default): one vblank
-    // whatever the interval (menus the title paces at interval 2 run at 60 fps, faster than the
-    // console). true ("honor", --present-interval honor): interval vblanks, so interval 2 (SetFrameIntervalX
-    // 33333 us, period 3) gives the console's 30 fps.
+    // Title-driven present-sleep policy for interval > 0 presents. false (default): skip the
+    // redundant PresentPacer sleep so FramePacer owns pacing with zero double-wait. true ("honor",
+    // --present-interval honor / -ConsoleTiming): enforce interval vblanks from the previous present.
     void set_honor_interval(bool on);
     bool honor_interval() const;
     // The gap in vblanks title-driven mode enforces for `interval` (> 0) in each mode.

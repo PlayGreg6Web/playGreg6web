@@ -814,6 +814,9 @@ public:
         if (!had_waiters) {
             return;
         }
+        if (spin_credit.load(std::memory_order_relaxed) == 0u) {
+            spin_credit.store(1u, std::memory_order_relaxed);
+        }
         for (size_t i = 0; i < waiters.size();) {
             WaitBlock* block = waiters[i].block;
             if (!is_signaled_for(block->thread_id)) {
@@ -861,6 +864,8 @@ public:
     std::vector<WaiterLink> waiters;  // FIFO
     std::atomic<bool> has_waiters{false};
     std::atomic<uint32_t> signal_seq{0};
+    // Adaptive pre-park spin credit [0, 8]: raised on spin hits / contended wakes, decayed on misses.
+    std::atomic<uint8_t> spin_credit{0};
     std::atomic<int64_t> last_signal_ns{0};  // steady clock, 0 = never
     std::atomic<uint32_t> last_signal_tid{0};
     std::atomic<uint64_t> last_signal_caller{0};
@@ -1252,50 +1257,103 @@ private:
 
 using ObjectArray = std::array<std::shared_ptr<DispatcherObject>, MAXIMUM_WAIT_OBJECTS>;
 
-// Upper bound of the spin phase before a blocking wait parks the thread (native only).
-constexpr auto kWaitSpinWindow = std::chrono::microseconds(20);
+// Upper bound of the spin phase before a blocking wait parks the thread (multi-object / cold waits).
+constexpr auto kWaitSpinWindow = std::chrono::microseconds(host_sleep::AdaptiveWaitSpinPolicy::kNativeColdUs);
+host_sleep::ConcurrentSpinGate g_wait_spin_gate;
 
-// Short bounded spin before parking: producer/consumer pairs (render thread, Bink workers)
-// usually signal within microseconds, and a futex sleep + wake costs far more. Only a
-// wake_waiters_locked() on one of the objects ends the spin early; the caller then re-checks the
-// state under the object locks, so no wait is ever skipped.
-//
-// Under Emscripten Wasm64, cpu_pause() and std::this_thread::yield() are no-ops and Clock::now()
-// crosses Wasm->JS, so spinning for 20 us wastes hundreds of JS calls and starves Chrome's
-// pthread pool (including audio/GPU workers). Do a tiny pure-atomic poll and park immediately.
-void spin_for_single_signal(const DispatcherObject& object,
+void update_spin_credit(DispatcherObject& object, bool hit) noexcept {
+    const uint8_t cur = object.spin_credit.load(std::memory_order_relaxed);
+    const uint8_t next = host_sleep::AdaptiveWaitSpinPolicy::next_credit(cur, hit);
+    if (next != cur) {
+        object.spin_credit.store(next, std::memory_order_relaxed);
+    }
+}
+
+// Adaptive bounded pre-park spin (host_sleep::AdaptiveWaitSpinPolicy): catches fast signals within
+// ~25-40 us BEFORE constructing ScopedBlockedWait and parking on condition_variable::wait_until.
+// Idle/long-waiting Emscripten threads exit after a 64-iter zero-JS atomic poll; short timeouts
+// (<= 2 ms) or recently contended objects spin with coarse clock checks under g_wait_spin_gate.
+void spin_for_single_signal(DispatcherObject& object,
                             uint32_t seen,
+                            uint32_t timeout_ms,
                             bool infinite,
                             Clock::time_point now,
                             Clock::time_point deadline) {
     if (object.signal_seq.load(std::memory_order_acquire) != seen) {
+        update_spin_credit(object, true);
         return;
     }
+    const uint8_t credit = object.spin_credit.load(std::memory_order_relaxed);
 #ifdef __EMSCRIPTEN__
-    (void)infinite;
-    (void)now;
-    (void)deadline;
-    for (uint32_t iter = 0; iter < 32u; ++iter) {
+    for (uint32_t iter = 0; iter < 64u; ++iter) {
         if (object.signal_seq.load(std::memory_order_acquire) != seen) {
+            update_spin_credit(object, true);
             return;
         }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
     }
+    const int64_t budget_us =
+        host_sleep::AdaptiveWaitSpinPolicy::budget_us(timeout_ms, infinite, credit, /*emscripten=*/true);
+    if (budget_us <= 0) {
+        return;
+    }
+    const host_sleep::ConcurrentSpinGate::Lease lease(g_wait_spin_gate);
+    if (!lease.acquired()) {
+        return;
+    }
+    const Clock::time_point spin_start = (!infinite && now != Clock::time_point{}) ? now : Clock::now();
+    if (!infinite && spin_start >= deadline) {
+        update_spin_credit(object, false);
+        return;
+    }
+    const Clock::time_point window_end = spin_start + std::chrono::microseconds(budget_us);
+    const Clock::time_point spin_end = (!infinite && deadline < window_end) ? deadline : window_end;
+    uint32_t backoff = 1u;
+    for (uint32_t batch = 0; batch < 16u; ++batch) {
+        for (uint32_t poll = 0; poll < 64u; ++poll) {
+            if (object.signal_seq.load(std::memory_order_acquire) != seen) {
+                update_spin_credit(object, true);
+                return;
+            }
+            for (uint32_t p = 0; p < backoff; ++p) {
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+        }
+        if (Clock::now() >= spin_end) {
+            break;
+        }
+        if (backoff < 32u) {
+            backoff <<= 1;
+        }
+    }
+    update_spin_credit(object, false);
 #else
     if (infinite) {
         now = Clock::now();
     } else if (now >= deadline) {
         return;
     }
-    const Clock::time_point window_end = now + kWaitSpinWindow;
-    const Clock::time_point spin_end =
-        (!infinite && deadline < window_end) ? deadline : window_end;
+    const int64_t budget_us =
+        host_sleep::AdaptiveWaitSpinPolicy::budget_us(timeout_ms, infinite, credit, /*emscripten=*/false);
+    const Clock::time_point window_end = now + std::chrono::microseconds(budget_us);
+    const Clock::time_point spin_end = (!infinite && deadline < window_end) ? deadline : window_end;
+    uint32_t backoff = 1u;
     for (uint32_t iter = 1;; ++iter) {
         if (object.signal_seq.load(std::memory_order_acquire) != seen) {
+            update_spin_credit(object, true);
             return;
         }
-        cpu_pause();
-        if ((iter & 63u) == 0 && Clock::now() >= spin_end) {
-            return;
+        for (uint32_t p = 0; p < backoff; ++p) {
+            cpu_pause();
+        }
+        if ((iter & 63u) == 0) {
+            if (Clock::now() >= spin_end) {
+                update_spin_credit(object, false);
+                return;
+            }
+            if (backoff < 8u) {
+                backoff <<= 1;
+            }
         }
         if ((iter & 31u) == 0) {
             std::this_thread::yield();
@@ -1505,7 +1563,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
         gpu_wait.emplace();
     }
 
-    spin_for_single_signal(*object, initial_seq, infinite, now, deadline);
+    spin_for_single_signal(*object, initial_seq, timeout_ms, infinite, now, deadline);
 
     ScopedWaitBlock scoped_block(thread_id, false);
     WaitBlock& block = scoped_block.get();

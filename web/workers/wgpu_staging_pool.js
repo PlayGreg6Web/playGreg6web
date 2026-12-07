@@ -704,30 +704,29 @@
     }
   }
 
-  /**
-   * Cohesive staging-pool & upload helper for `WgpuCommandProcessor` (and standalone use).
-   *
-   * Provides:
-   * - Reusable bounded GPU staging slab pool (`acquire` / `release` / `trim` / `destroy`)
-   * - Pressure-trimmable idle-staging accounting (`getTrimmableBytes` / `trimIdleToBytes`)
-   * - Reusable CPU direct-write scratch (`<= 4 MiB`), ClearTexture zero GPU buffer & CPU scratch,
-   *   and 4 KiB-aligned GPU detile source staging buffer
-   * - Zero-alloc per-packet `writeBuffer`, `writeTexture`, `clearTextureById`, and
-   *   `flushPendingUploads` helpers used directly by `WgpuCommandProcessor`.
-   */
+  function resolveWriteBufferCoalescerCtor() {
+    if (root && root.PlayGta6WriteBufferCoalescer && typeof root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer === 'function') {
+      return root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer;
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./write_buffer_coalescer.js');
+        if (root && root.PlayGta6WriteBufferCoalescer && typeof root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer === 'function') {
+          return root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer;
+        }
+      } catch (_) {}
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./write_buffer_coalescer.js');
+        if (mod && typeof mod.WriteBufferCoalescer === 'function') return mod.WriteBufferCoalescer;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /** Cohesive staging-pool & upload helper for `WgpuCommandProcessor` (and standalone use). */
   class WgpuStagingPool {
-    /**
-     * @param {{
-     *   device?: GPUDevice | null,
-     *   backingPool?: object | null,
-     *   memoryProfile?: string,
-     *   maxPoolBytes?: number,
-     *   maxIdleSlabs?: number,
-     *   maxWriteBufferChunkBytes?: number,
-     *   maxDirectWriteChunkBytes?: number,
-     *   maxDirectWriteTextureChunkBytes?: number,
-     * }} [options]
-     */
     constructor(options = {}) {
       if (options !== undefined && options !== null && typeof options !== 'object') {
         throw new TypeError('WgpuStagingPool options must be an object');
@@ -798,6 +797,10 @@
       this._cachedWriteSrcBuf = null;
       this._cachedWriteSrcBytes = null;
       this._sharedWriteBufferSupported = null;
+      this._writeCoalescer = opts.writeBufferCoalescer || null;
+      this._WriteBufferCoalescerCtor =
+        typeof opts.WriteBufferCoalescer === 'function' ? opts.WriteBufferCoalescer : null;
+      this._writeCoalescerCapacityBytes = opts.writeCoalescerCapacityBytes;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
 
@@ -819,16 +822,9 @@
 
       // Pre-allocated zero-alloc descriptor scratches for writeBuffer/writeTexture.
       this._stageOutScratch = {
-        buffer: null,
-        offset: 0,
-        size: 0,
-        srcByteLength: 0,
-        bytesPerRow: 0,
-        unalignedBytesPerRow: 0,
-        rowsPerImage: 0,
-        width: 0,
-        height: 0,
-        depthOrArrayLayers: 1,
+        buffer: null, offset: 0, size: 0, srcByteLength: 0,
+        bytesPerRow: 0, unalignedBytesPerRow: 0, rowsPerImage: 0,
+        width: 0, height: 0, depthOrArrayLayers: 1,
       };
       this._wtOriginScratch = { x: 0, y: 0, z: 0 };
       this._wtDstScratch = { texture: null, mipLevel: 0, origin: this._wtOriginScratch };
@@ -838,13 +834,8 @@
       this._wtLayoutRpiScratch = { offset: 0, rowsPerImage: 0 };
       this._wtLayoutFullScratch = { offset: 0, bytesPerRow: 0, rowsPerImage: 0 };
       this._wtStageLayoutScratch = {
-        width: 0,
-        height: 0,
-        depthOrArrayLayers: 1,
-        mipLevel: 0,
-        origin: this._wtOriginScratch,
-        bytesPerRow: undefined,
-        rowsPerImage: undefined,
+        width: 0, height: 0, depthOrArrayLayers: 1, mipLevel: 0,
+        origin: this._wtOriginScratch, bytesPerRow: undefined, rowsPerImage: undefined,
       };
     }
 
@@ -1998,6 +1989,7 @@
      * @returns {boolean}
      */
     flushPendingUploads(host, retireStaging = true) {
+      this.flushPendingWrites();
       if (
         host._textureClearTracker &&
         host._textureClearTracker.pendingCount > 0 &&
@@ -2061,17 +2053,26 @@
       return true;
     }
 
-    /**
-     * Upload `data` into `buffer` at `dstOffset` via `host.stagingPool` when available,
-     * falling back cleanly to 4-byte-aligned bounded chunked `queue.writeBuffer` reusing
-     * a single bounded scratch `Uint8Array` (<= `maxWriteBufferChunkBytes`).
-     *
-     * @param {object} host WgpuCommandProcessor, `{ device }`, or `GPUDevice`
-     * @param {GPUBuffer} buffer
-     * @param {number} dstOffset
-     * @param {Uint8Array} data
-     */
+    _getWriteCoalescer() {
+      if (this._writeCoalescer) return this._writeCoalescer;
+      const Ctor = this._WriteBufferCoalescerCtor || resolveWriteBufferCoalescerCtor();
+      if (!Ctor) return null;
+      this._writeCoalescer = new Ctor(
+        this._writeCoalescerCapacityBytes > 0 ? { capacityBytes: this._writeCoalescerCapacityBytes } : undefined
+      );
+      return this._writeCoalescer;
+    }
+
+    flushPendingWrites() {
+      const c = this._writeCoalescer;
+      if (!c || !c.hasPending) return 0;
+      const emitted = c.flush();
+      this._writeBufferChunkCalls += emitted;
+      return emitted;
+    }
+
     writeBuffer(host, buffer, dstOffset, data) {
+      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
       const bytes =
         data instanceof Uint8Array
           ? data
@@ -2234,6 +2235,7 @@
       const isShared = typeof SharedArrayBuffer !== 'undefined' && srcBuffer instanceof SharedArrayBuffer;
       const chunkMax = this._maxDirectWriteChunkBytes;
       if (dataLen > chunkMax) {
+        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
         for (let off = 0; off < dataLen; off += chunkMax) {
           const rawLen = Math.min(chunkMax, dataLen - off);
           const rem = rawLen & 3;
@@ -2259,6 +2261,7 @@
       }
       const rem = dataLen & 3;
       if (!isShared && rem === 0) {
+        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
         queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
         this._writeBufferChunkCalls += 1;
         return;
@@ -2269,6 +2272,7 @@
           this._sharedWriteBufferSupported = null;
         }
         if (this._sharedWriteBufferSupported !== false) {
+          if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
           try {
             queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
             this._sharedWriteBufferSupported = true;
@@ -2283,6 +2287,18 @@
         }
       }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
+      if (isShared) {
+        const coalescer = this._getWriteCoalescer();
+        if (coalescer && alignedLen <= coalescer.capacity) {
+          const prevFlushes = coalescer.flushesOut;
+          coalescer.enqueue(queue, buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
+          this._writeBufferChunkCalls += coalescer.flushesOut - prevFlushes;
+          return;
+        }
+        if (coalescer && coalescer.hasPending) this.flushPendingWrites();
+      } else if (this._writeCoalescer && this._writeCoalescer.hasPending) {
+        this.flushPendingWrites();
+      }
       const scratch = this.acquireDirectWriteScratch(alignedLen);
       if (dataLen <= 256) {
         for (let i = 0; i < dataLen; i += 1) scratch[i] = srcBytes[srcByteOffset + i];
@@ -2294,28 +2310,8 @@
       this._writeBufferChunkCalls += 1;
     }
 
-    /**
-     * Upload `data` into `texture` via `host.stagingPool` when available, falling back cleanly
-     * to block-aligned `<= 2 MiB` row-chunked `queue.writeTexture` with zero per-packet
-     * descriptor allocations.
-     *
-     * @param {object} host
-     * @param {GPUTexture} texture
-     * @param {number} textureId
-     * @param {Uint8Array} data
-     * @param {{
-     *   mipLevel: number,
-     *   originX: number,
-     *   originY: number,
-     *   originZ: number,
-     *   width: number,
-     *   height: number,
-     *   depthOrArrayLayers: number,
-     *   bytesPerRow: number,
-     *   rowsPerImage: number,
-     * }} params
-     */
     writeTexture(host, texture, textureId, data, params) {
+      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
       const {
         mipLevel,
         originX,
@@ -3513,6 +3509,7 @@
         clearZeroScratchBytes: this._clearZeroScratch ? this._clearZeroScratch.byteLength : 0,
         gpuDetileSrcBufferBytes: this._gpuDetileSrcBufferBytes,
         trimmableBytes: this.getTrimmableBytes(),
+        writeCoalescer: this._writeCoalescer ? this._writeCoalescer.getStats() : null,
       };
     }
 
@@ -3555,6 +3552,7 @@
       this._cachedWriteSrcBuf = null;
       this._cachedWriteSrcBytes = null;
       this._sharedWriteBufferSupported = null;
+      if (this._writeCoalescer) this._writeCoalescer.reset(true);
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
     }
