@@ -193,6 +193,7 @@ test('prewarms a loaded list with <= maxInFlight builds, pauses while the title 
     isTitleBusy: () => titleBusy,
   });
   warm.instrumentDevice(gpu.device);
+  await warm._loadPromise;
   await clock.advance(50);
   assert.equal(warm.stats.loaded, 2);
   assert.equal(gpu.calls.pipelines, 0, 'nothing before startDelayMs');
@@ -584,6 +585,7 @@ test('first launch prewarms the gzipped pack-shipped list in list order, behind 
   let titleBusy = true;
   const { warm, fetched } = packWarm(null, new Uint8Array(zlib.gzipSync(bytes)), clock, () => titleBusy);
   warm.instrumentDevice(gpu.device);
+  await warm._loadPromise;
   await clock.advance(50);
   assert.deepEqual(fetched, ['/shaders/synthetic.wgsl.pack.prewarm.pg6w']);
   assert.equal(warm.stats.loadedFrom, 'pack');
