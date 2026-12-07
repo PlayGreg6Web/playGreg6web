@@ -18,9 +18,9 @@ struct DirtySpan {
 };
 
 // Nearby dirty dwords separated by at most this many unchanged bytes coalesce into a single
-// WriteBuffer packet, avoiding packet-header amplification on dense struct updates while
-// preventing whole-4 KiB-page amplification on sparse writes.
-inline constexpr uint64_t kDefaultGapMergeBytes = 64;
+// WriteBuffer packet, avoiding packet-header amplification on dense struct updates inside
+// already-dirty 4 KiB pages while preventing whole-page amplification on sparse writes.
+inline constexpr uint64_t kDefaultGapMergeBytes = 256;
 
 // Byte equality check (`memcmp == 0`) with Wasm SIMD128 (`wasm_v128_load` / `wasm_v128_xor` /
 // `wasm_i8x16_bitmask`) and x86 SSE2 fast paths.

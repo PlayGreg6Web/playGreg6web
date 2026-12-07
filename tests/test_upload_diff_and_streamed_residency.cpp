@@ -166,20 +166,34 @@ void test_coalesced_subrange_diffing() {
     CHECK(spans.size() == 1);
     CHECK(spans[0].offset == 300 && spans[0].length == 4);
 
-    // Second change within 64-byte gap threshold (at offset 368: gap = 368 - 304 = 64 <= 64) coalesces.
+    // Second change within 256-byte default gap threshold (at offset 368: gap = 368 - 304 = 64 <= 256) coalesces.
     spans.clear();
     new_buf[368] = 0xBB;
     ud::append_dirty_spans(0, old_buf.data(), new_buf.data(), kPage, kPage, ud::kDefaultGapMergeBytes, &spans);
     CHECK(spans.size() == 1);
     CHECK(spans[0].offset == 300 && spans[0].length == 72);
 
-    // Third change past gap threshold (at offset 440: gap = 440 - 372 = 68 > 64) starts a new span.
+    // Third change at exact 256-byte default gap boundary (at offset 628: gap = 628 - 372 = 256 <= 256) coalesces.
     spans.clear();
-    new_buf[440] = 0xCC;
+    new_buf[628] = 0xCC;
     ud::append_dirty_spans(0, old_buf.data(), new_buf.data(), kPage, kPage, ud::kDefaultGapMergeBytes, &spans);
+    CHECK(spans.size() == 1);
+    CHECK(spans[0].offset == 300 && spans[0].length == 332);
+
+    // Explicit 64-byte gap override still splits gaps > 64 (gap = 628 - 372 = 256 > 64).
+    spans.clear();
+    ud::append_dirty_spans(0, old_buf.data(), new_buf.data(), kPage, kPage, 64u, &spans);
     CHECK(spans.size() == 2);
     CHECK(spans[0].offset == 300 && spans[0].length == 72);
-    CHECK(spans[1].offset == 440 && spans[1].length == 4);
+    CHECK(spans[1].offset == 628 && spans[1].length == 4);
+
+    // Fourth change past default 256-byte gap threshold (at offset 892: gap = 892 - 632 = 260 > 256) starts a new span.
+    spans.clear();
+    new_buf[892] = 0xDD;
+    ud::append_dirty_spans(0, old_buf.data(), new_buf.data(), kPage, kPage, ud::kDefaultGapMergeBytes, &spans);
+    CHECK(spans.size() == 2);
+    CHECK(spans[0].offset == 300 && spans[0].length == 332);
+    CHECK(spans[1].offset == 892 && spans[1].length == 4);
 
     // Null old_bytes (lazy all-zero shadow chunk) + cross-page coalescing.
     spans.clear();
@@ -270,7 +284,7 @@ void test_coalesced_subrange_diffing() {
             CHECK(res->flush_shadow(enc) == 0);
         }
 
-        // Two nearby writes (gap = 28 <= 64) coalesce; distant write (> 64) splits.
+        // Two nearby writes (gap = 28 <= 256) coalesce; distant write (gap = 460 > 256) splits.
         CHECK(com::write_guest(buf_va + 8192 + 16, uint32_t{0xAAAA0001u}));
         CHECK(com::write_guest(buf_va + 8192 + 48, uint32_t{0xAAAA0002u}));
         CHECK(com::write_guest(buf_va + 8192 + 512, uint32_t{0xAAAA0003u}));
@@ -352,8 +366,8 @@ void test_storage_home_dedup_and_uniform_subrange_diff() {
         const std::pair<uint32_t, uint64_t> check_homes[2] = {{parent_id, parent_off}, {sub_id, sub_off}};
         CHECK(dev->storage_homes_unmoved(check_homes, 2, ~uint64_t{0}));
 
-        // First 4B edit inside the 12 KiB parent storage home uploads only ONE 4 KiB block (thanks to
-        // pre-populated block_hashes), not all 12 KiB!
+        // First 4B edit inside the 12 KiB parent storage home uploads only ONE 256 B sub-block (thanks
+        // to pre-populated block_hashes), not all 4 KiB or 12 KiB!
         {
             gpu::CommandEncoder prime_enc;
             dev->begin_submission();
@@ -368,7 +382,7 @@ void test_storage_home_dedup_and_uniform_subrange_diff() {
             dev->end_submission();
             const auto ws = decode_write_buffers(enc.data(), enc.size(), parent_id);
             CHECK(ws.size() == 1);
-            CHECK(ws[0].offset == parent_off + 8192 && ws[0].bytes.size() == 4096);
+            CHECK(ws[0].offset == parent_off + 8192 && ws[0].bytes.size() == 256);
         }
 
         // C. Large RelocatedUniform (> 256 B) diffs at sub-range granularity on subsequent updates.
