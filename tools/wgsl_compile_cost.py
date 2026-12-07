@@ -395,7 +395,7 @@ def run_timing(args: argparse.Namespace) -> dict:
             full_s = time_compile(args.tint, args.dxc, src_path, out_path, args.timeout) if args.dxc else None
             if tint_s is None or (args.dxc and full_s is None):
                 continue
-            samples.append(dict(rows[i], tint_s=tint_s, dxc_s=(full_s - tint_s) if full_s else None,
+            samples.append(dict(rows[i], tint_s=tint_s, dxc_s=max(0.0, full_s - tint_s) if full_s else None,
                                 timed_out=full_s == args.timeout))
     finally:
         for p in (src_path, out_path):
