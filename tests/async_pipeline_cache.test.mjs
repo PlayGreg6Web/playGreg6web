@@ -133,6 +133,7 @@ test('defaults: maxConcurrent 4 and initial stats', () => {
     peakConcurrentCompiles: 0,
     queuedCompiles: 0,
     failedAsyncCompiles: 0,
+    failRetriesScheduled: 0,
     avgAsyncCompileMs: 0,
     avgCompileMs: 0,
     maxCompileMs: 0,
