@@ -269,7 +269,7 @@ test('wgpu_device_recovery defaults (64 MiB / 65,536 bind groups) and preserves 
 
 test('wgpu_device_recovery prunes dead bind-group replay records on buffer, texture, sampler, layout destroy and preserves live ones', () => {
   const dev1 = createMockDevice('dev1');
-  const proc = makeProcessor(dev1);
+  const proc = makeProcessor(dev1, { replayLazyBindGroups: false }); // eager dependency index under test
 
   const bglEntries = [
     { binding: 0, visibility: 3, type: 0, subtype: 0, minBindingSize: 16 },
@@ -364,7 +364,7 @@ test('wgpu_device_recovery prunes dead bind-group replay records on buffer, text
 });
 
 test('wgpu_device_recovery prunes superseded bind groups when referenced resources are recreated and updates deps on bind-group rebind', () => {
-  const proc = makeProcessor(createMockDevice('dev1'));
+  const proc = makeProcessor(createMockDevice('dev1'), { replayLazyBindGroups: false }); // eager dependency index under test
   const bglEntries = [
     { binding: 0, visibility: 3, type: 0, subtype: 0, minBindingSize: 16 },
   ];

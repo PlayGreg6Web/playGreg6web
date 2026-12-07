@@ -43,6 +43,7 @@
   const fallbackShadersMod = resolveSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
   const deviceRecoveryMod = resolveSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
   const bindGroupBudgetMod = resolveSiblingModule('PlayGta6WgpuBindGroupBudget', './wgpu_bind_group_budget.js') || {};
+  const replayBgStageMod = resolveSiblingModule('PlayGta6ReplayBindGroupStage', './replay_bind_group_stage.js') || {};
   const shaderModuleLruMod = resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js') || {};
   const textureTwinsMod = resolveSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
   const shaderPackBridgeMod = resolveSiblingModule('PlayGta6WgpuShaderPackBridge', './wgpu_shader_pack_bridge.js') || {};
@@ -642,6 +643,7 @@
     proc._frameBegunForIndex = -1;
     // W104: drop the replay log and shadow buffer cache.
     proc._replayLog.clear();
+    if (replayBgStageMod.clear) replayBgStageMod.clear(proc);
     proc._replayBindGroupKeys.clear();
     proc._replayLogBytes = 0;
     proc._replayAsyncActive = false;
