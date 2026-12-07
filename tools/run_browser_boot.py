@@ -119,6 +119,7 @@ import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
 import artifact_stamps  # noqa: E402
 import shader_pack_freshness  # noqa: E402
+import bcpack_browser_config  # noqa: E402
 
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
 SOURCE_SUFFIXES = {".cpp", ".h", ".hpp", ".c", ".cmake", ".txt", ".rs", ".toml"}
@@ -504,7 +505,7 @@ BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
 BOOT_OPTIONS_PROBES_KEY = "probes"
 _PROBES_RE = re.compile(r"[0-9A-Za-z_.:,+=; -]{1,4096}")
 BOOT_OPTIONS_ALLOWED_KEYS: frozenset[str] = (
-    BOOT_OPTIONS_UINT_KEYS | BOOT_OPTIONS_BOOL_KEYS | BOOT_OPTIONS_STR_KEYS | {BOOT_OPTIONS_PROBES_KEY}
+    BOOT_OPTIONS_UINT_KEYS | BOOT_OPTIONS_BOOL_KEYS | BOOT_OPTIONS_STR_KEYS | {BOOT_OPTIONS_PROBES_KEY, bcpack_browser_config.BOOT_OPTIONS_BCPACK_TABLES_KEY}
 )
 _UINT64_MAX = (1 << 64) - 1
 
@@ -2473,6 +2474,8 @@ def parse_and_validate_boot_options(
                     "(letters, digits, '_.:,+=-', spaces; at most 4096 characters)"
                 )
             validated[key] = value
+        elif key == bcpack_browser_config.BOOT_OPTIONS_BCPACK_TABLES_KEY:
+            validated[key] = bcpack_browser_config.require_boot_options_bcpack_tables(value, RunnerError)
 
     if report_to_log:
         validated["report_to_log"] = True
@@ -6760,6 +6763,7 @@ def run_browser_session(
     cleanup_user_data_dir: bool = True,
     log_prefix: str = "",
     web_dir: Path | None = None,
+    bcpack_tables_path: Path | None = None,
     runner: CommandRunner = run_command,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     cdp_factory: Callable[[str], CdpClient] = CdpClient,
@@ -6986,10 +6990,8 @@ def run_browser_session(
 
         server_log_fh = server_log_path.open("wb")
         server_proc = popen_fn(
-            server_cmd,
-            cwd=repo,
-            stdout=server_log_fh,
-            stderr=subprocess.STDOUT,
+            server_cmd, cwd=repo, stdout=server_log_fh, stderr=subprocess.STDOUT,
+            **bcpack_browser_config.server_popen_kwargs(bcpack_tables_path),
         )
         proc_guard.adopt(server_proc)
         result.server_ready = wait_server_fn(host, server_port, timeout_s=SERVER_READY_TIMEOUT_S, proc=server_proc)
@@ -9589,6 +9591,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="warm-reload pass duration in seconds when --warm-boot-check is set (default: same as --duration-s)",
     )
+    p.add_argument("--bcpack-tables", type=Path, default=None, metavar="FILE", help="user-supplied BCPack .pg6bcpak tables (docs/BCPACK.md)")
     return p
 
 
@@ -9809,6 +9812,7 @@ def _run(
     elif env.get("PLAYGTA6_EXE"):
         exe = resolve_against_repo(env["PLAYGTA6_EXE"], repo)
     game_dir = None if args.smoke else _resolve_game_dir(args, env, repo)
+    bcpack_cfg = bcpack_browser_config.resolve_for_browser_boot(args.bcpack_tables, env, repo, RunnerError, sys.stderr)
     shader_pack = resolve_against_repo(args.shader_pack, repo) if args.shader_pack else None
     if low_ram_enabled and shader_pack is None and not args.smoke:
         env_v2_raw = (env.get("PLAYGTA6_NATIVE_SHADER_PACK") or "").strip()
@@ -10026,6 +10030,7 @@ def _run(
                     {"kind": s["kind"], "name": s["name"], "method": s["method"]} for s in shader_plan
                 ],
                 "server_command": sanitize_cmd(server_preview, repo),
+                "bcpack_tables": bcpack_cfg.to_sanitized_dict(),
                 "url": preview_url,
             }
         )
@@ -10185,6 +10190,8 @@ def _run(
             cold_kwargs["visual_probe"] = True
         if args.compute_no_skip:
             cold_kwargs["compute_no_skip"] = True
+        if bcpack_cfg.active_path is not None:
+            cold_kwargs["bcpack_tables_path"] = bcpack_cfg.active_path
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
@@ -10301,6 +10308,8 @@ def _run(
                 warm_kwargs["visual_probe"] = True
             if args.compute_no_skip:
                 warm_kwargs["compute_no_skip"] = True
+            if bcpack_cfg.active_path is not None:
+                warm_kwargs["bcpack_tables_path"] = bcpack_cfg.active_path
             warm_session = session_runner(**warm_kwargs)
             if args.smoke:
                 _classify_smoke_session(warm_session)

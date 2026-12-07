@@ -238,46 +238,40 @@ def extract_runtime_diagnostics(payload: Any) -> Mapping[str, Any] | None:
 def _summarize_dstorage(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, Mapping) or not raw:
         return None
-
     counter_keys = (
-        "requests_completed",
-        "requests_failed",
-        "bytes_delivered",
-        "submits",
-        "bcpack_requests",
-        "bcpack_decoded",
+        "requests_completed", "requests_failed", "bytes_delivered",
+        "submits", "bcpack_requests", "bcpack_decoded",
     )
     valid_seen = False
     out: dict[str, Any] = {}
     for key in counter_keys:
         parsed = _coerce_non_neg_int(raw.get(key))
+        valid_seen = valid_seen or parsed is not None
+        out[key] = parsed if parsed is not None else 0
+    for key in ("requests_submitted", "physical_page_requests", "decompressed_requests"):
+        parsed = _coerce_non_neg_int(raw.get(key))
         if parsed is not None:
             valid_seen = True
             out[key] = parsed
-        else:
-            out[key] = 0
-
+    loaded = _coerce_bool(raw.get("bcpack_tables_loaded"))
+    if loaded is not None:
+        valid_seen = True
+        out["bcpack_tables_loaded"] = loaded
+    raw_fmts = raw.get("bcpack_formats")
+    if isinstance(raw_fmts, str):
+        valid_seen = True
+        out["bcpack_formats"] = _sanitize_inline(raw_fmts, max_len=MAX_LABEL_LEN)
     raw_debug = raw.get("debug_state")
     if isinstance(raw_debug, str):
         valid_seen = True
         out["debug_state"] = _sanitize_inline(raw_debug, max_len=MAX_DEBUG_STATE_LEN)
     else:
         out["debug_state"] = ""
-
     if not valid_seen:
-        # Check secondary known dstorage counters so a valid partial snapshot isn't dropped.
-        for secondary in (
-            "requests_cancelled",
-            "file_reads",
-            "coalesced_requests",
-            "decompressed_requests",
-            "live_queues",
-            "physical_page_requests",
-        ):
+        for secondary in ("requests_cancelled", "file_reads", "coalesced_requests", "live_queues"):
             if _coerce_non_neg_int(raw.get(secondary)) is not None:
                 valid_seen = True
                 break
-
     return out if valid_seen else None
 
 
@@ -2075,13 +2069,20 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
 
     ds = summary.get("dstorage")
     if isinstance(ds, Mapping) and ds:
+        bc_str = f"bcpack={ds.get('bcpack_decoded', 0)}/{ds.get('bcpack_requests', 0)}"
+        if "bcpack_tables_loaded" in ds or "bcpack_formats" in ds:
+            fmts = (
+                ",".join(p.strip() for p in _sanitize_inline(ds.get("bcpack_formats"), max_len=MAX_LABEL_LEN).split(",") if p.strip())
+                if ds.get("bcpack_tables_loaded", True) else ""
+            )
+            bc_str += f" (tables={fmts or 'none'})"
         parts = [
-            f"completed={ds.get('requests_completed', 0)}",
-            f"failed={ds.get('requests_failed', 0)}",
-            f"bytes={ds.get('bytes_delivered', 0)}",
-            f"submits={ds.get('submits', 0)}",
-            f"bcpack={ds.get('bcpack_decoded', 0)}/{ds.get('bcpack_requests', 0)}",
+            f"completed={ds.get('requests_completed', 0)}", f"failed={ds.get('requests_failed', 0)}",
+            f"bytes={ds.get('bytes_delivered', 0)}", f"submits={ds.get('submits', 0)}", bc_str,
         ]
+        for key, label in (("requests_submitted", "submitted"), ("physical_page_requests", "phys_pages"), ("decompressed_requests", "decompressed")):
+            if key in ds:
+                parts.append(f"{label}={ds[key]}")
         debug_state = _sanitize_inline(ds.get("debug_state"), max_len=MAX_DEBUG_STATE_LEN)
         if debug_state:
             parts.append(f'debug="{debug_state}"')
