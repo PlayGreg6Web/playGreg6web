@@ -31,8 +31,11 @@ inline constexpr uint32_t kBindBase = 40;
 inline constexpr uint32_t kMaxDirect = 15;  // 16 storage buffers per stage minus pg6_ro_pack
 inline constexpr uint32_t kFlag = 0x80000000u;
 inline constexpr uint64_t kOffsetAlign = ro_pack::kSliceAlignBytes;
-// WebGPU baseline maxStorageBufferBindingSize (the runtime requests no more).
-inline constexpr uint64_t kMaxBindingBytes = 128ull << 20;
+// Largest direct binding: the maxStorageBufferBindingSize the worker requests when the adapter
+// offers it (wgpu_device_recovery.js caps it at 512 MiB). The WebGPU baseline 128 MiB cut the
+// largest views (up to ~174 MiB in game) on every dispatch; on an adapter below this the worker
+// clamps the binding to the device limit, as it does for every other storage binding.
+inline constexpr uint64_t kMaxBindingBytes = 512ull << 20;
 
 struct Binding {
     uint32_t buffer_id = 0;

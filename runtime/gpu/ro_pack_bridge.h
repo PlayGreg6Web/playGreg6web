@@ -109,6 +109,7 @@ struct PackPlan {
     uint64_t over_default_bytes = 0;
     uint32_t direct_entries = 0;       // views bound in place to a direct alternate (ro_pack_direct.h)
     uint64_t direct_bytes = 0;         // bytes those bindings expose (not copied)
+    uint32_t direct_truncated_entries = 0;  // of truncated_entries: direct views cut at one binding
 
     void clear() noexcept {
         header_words.clear();
@@ -128,6 +129,7 @@ struct PackPlan {
         over_default_bytes = 0;
         direct_entries = 0;
         direct_bytes = 0;
+        direct_truncated_entries = 0;
     }
 };
 

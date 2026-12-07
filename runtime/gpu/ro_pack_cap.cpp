@@ -55,19 +55,21 @@ void note_plan(const PackPlan& plan) noexcept {
     c.over_default_bytes.fetch_add(plan.over_default_bytes, std::memory_order_relaxed);
     c.direct.fetch_add(plan.direct_entries, std::memory_order_relaxed);
     c.direct_bytes.fetch_add(plan.direct_bytes, std::memory_order_relaxed);
+    c.direct_truncated.fetch_add(plan.direct_truncated_entries, std::memory_order_relaxed);
     store_max(c.max_entry_bytes, plan.max_view_bytes);
     store_max(c.max_set_bytes, plan.view_bytes);
 }
 
 std::string report_window(uint64_t presents) {
-    static constexpr size_t kFields = 9;
+    static constexpr size_t kFields = 10;
     static bool armed = false;
     static uint64_t prev_presents = 0;
     static uint64_t prev[kFields] = {};
     CapCounters& c = cap_counters();
     const std::atomic<uint64_t>* fields[kFields] = {&c.sets,      &c.entries,         &c.copied_bytes,
                                                     &c.truncated, &c.truncated_bytes, &c.over_default,
-                                                    &c.over_default_bytes, &c.direct, &c.direct_bytes};
+                                                    &c.over_default_bytes, &c.direct, &c.direct_bytes,
+                                                    &c.direct_truncated};
     uint64_t now[kFields];
     for (size_t i = 0; i < kFields; ++i) {
         now[i] = fields[i]->load(std::memory_order_relaxed);
@@ -83,13 +85,13 @@ std::string report_window(uint64_t presents) {
     const double n = static_cast<double>(presents - prev_presents);
     auto per = [&](size_t i) { return static_cast<double>(now[i] - prev[i]) / n; };
     auto mb = [&](size_t i) { return per(i) / (1024.0 * 1024.0); };
-    char buf[448];
+    char buf[480];
     std::snprintf(buf, sizeof(buf),
                   "[ro_pack] presents=%llu mode=%s per_present: sets=%.0f entries=%.0f copy_mb=%.1f truncated=%.0f "
-                  "truncated_mb=%.1f over4m=%.0f over4m_mb=%.1f direct=%.0f direct_mb=%.1f window_max_entry_mb=%.1f "
+                  "truncated_mb=%.1f over4m=%.0f over4m_mb=%.1f direct=%.0f direct_mb=%.1f direct_truncated=%.0f window_max_entry_mb=%.1f "
                   "window_max_set_mb=%.1f",
                   static_cast<unsigned long long>(presents - prev_presents), uncapped() ? "uncapped" : "capped",
-                  per(0), per(1), mb(2), per(3), mb(4), per(5), mb(6), per(7), mb(8),
+                  per(0), per(1), mb(2), per(3), mb(4), per(5), mb(6), per(7), mb(8), per(9),
                   static_cast<double>(max_entry) / (1024.0 * 1024.0), static_cast<double>(max_set) / (1024.0 * 1024.0));
     prev_presents = presents;
     std::copy(now, now + kFields, prev);
