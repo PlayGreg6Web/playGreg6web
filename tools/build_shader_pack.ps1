@@ -46,6 +46,9 @@
                table goes to <OutDir>\wgsl-check.tsv. Optional: without it only naga runs.
   -Target      Browser (default) or Native: `pack-rdna2 --target`. Browser drops the runtime-array index clamps Tint's
                robustness transform repeats (zero-OOB guards stay; #2419). Native keeps them (a pack for Dawn native only).
+  -PrewarmList  a browser pipeline warm list saved by an earlier run (.pg6w; `?pipelineWarmExport=1` with --dump-pipelines,
+               web/workers/pipeline_warm_list.js). Written next to the final pack as <pack>.prewarm.pg6w by
+               tools/pack_prewarm_list.py; a first browser launch then compiles those pipelines during the intro (#2419).
   -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
   build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
                dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
@@ -68,6 +71,7 @@ param(
     [switch]$Verify,
     [string]$Tint = "",
     [ValidateSet("Browser", "Native")][string]$Target = "Browser",
+    [string]$PrewarmList = "",
     [switch]$DryRun,
     [switch]$Help
 )
@@ -100,6 +104,7 @@ if ($StorageFormatHints) {
         Write-Host "[pack] auto-using work/storage_format_hints.json"
     }
 }
+if ($PrewarmList -and -not (Test-Path -LiteralPath $PrewarmList -PathType Leaf)) { throw "-PrewarmList not found: $PrewarmList" }
 foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
 if (-not $OutDir) {
     $short = (& git -C $repo rev-parse --short=8 HEAD).Trim()
@@ -147,7 +152,7 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
         from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant() }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); prewarm_list = [bool]$PrewarmList }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
         wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
@@ -180,6 +185,7 @@ try {
             Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
             Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
         }
+        if ($PrewarmList) { Write-Host "[dry-run] python tools/pack_prewarm_list.py $PrewarmList --pack <final pack>" }
         if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck$(if ($Tint) { " --tint $Tint --detail-out $wgslDetail" })" }
         exit 0
     }
@@ -206,6 +212,10 @@ try {
         if ($Manifest) { $mergedStampArgs += "--manifest-used" }
         & python @mergedStampArgs
         if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
+    }
+    if ($PrewarmList) {
+        & python tools/pack_prewarm_list.py $PrewarmList --pack $final
+        if ($LASTEXITCODE -ne 0) { throw "pack_prewarm_list failed (exit $LASTEXITCODE)" }
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))
     if ($Verify) {
