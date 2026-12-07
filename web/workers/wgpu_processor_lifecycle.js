@@ -844,6 +844,16 @@
     ) {
       proc.wgslPackCache.clear();
     }
+    proc._wgslPackMetaGen = (proc._wgslPackMetaGen || 0) + 1;
+    if (proc._wgslPackMetaApi && typeof proc._wgslPackMetaApi.clearForProcessor === 'function') {
+      proc._wgslPackMetaApi.clearForProcessor(proc);
+    } else {
+      if (proc._wgslPackMeta && typeof proc._wgslPackMeta.clear === 'function') {
+        proc._wgslPackMeta.clear();
+      }
+      proc._wgslPackMeta = null;
+      proc._wgslPackMetaApi = null;
+    }
     if (proc.splashFrameBridge && typeof proc.splashFrameBridge.destroy === 'function') {
       proc.splashFrameBridge.destroy();
     }

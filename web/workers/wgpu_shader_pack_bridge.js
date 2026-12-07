@@ -675,6 +675,35 @@
   }
 
   async function loadShaderPackUrl(proc, url, opts = {}) {
+    const result = await loadShaderPackUrlImpl(proc, url, opts);
+    // #2419: precomputed WGSL metadata next to the pack (wgsl_pack_meta.js); best-effort, not awaited.
+    if (!proc._destroyed && proc._wgslPackMetaMode && proc._wgslPackMetaMode !== 'off') {
+      const metaMod = resolveSiblingModule('PlayGta6WgslPackMeta', './wgsl_pack_meta.js');
+      const fetchFn =
+        opts && typeof opts.fetch === 'function'
+          ? opts.fetch
+          : typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
+            ? globalThis.fetch
+            : null;
+      const subgroupsUrl =
+        (opts && (opts.subgroupsPackUrl || opts.wgslSubgroupsPackUrl || opts.subgroupsShaderPackUrl)) ||
+        (proc.wgslPackCache && proc.wgslPackCache._subgroupsPackUrl) ||
+        null;
+      const loadedUrl =
+        (result && typeof result.url === 'string' && result.url.length > 0 ? result.url : null) ||
+        (proc.wgslPackCache &&
+        proc.wgslPackCache.activePackVariant === 'subgroups' &&
+        typeof subgroupsUrl === 'string' &&
+        subgroupsUrl.length > 0
+          ? subgroupsUrl
+          : null) ||
+        url;
+      if (metaMod && fetchFn) metaMod.loadForPack(proc, loadedUrl, fetchFn, opts ? opts.fetchInit : undefined);
+    }
+    return result;
+  }
+
+  async function loadShaderPackUrlImpl(proc, url, opts = {}) {
     if (proc._destroyed) {
       throw new Error('WgpuCommandProcessor has been destroyed');
     }

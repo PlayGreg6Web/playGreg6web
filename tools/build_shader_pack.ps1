@@ -190,6 +190,7 @@ try {
             Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
         }
         if ($resolvedPrewarmList) { Write-Host "[dry-run] python tools/pack_prewarm_list.py $resolvedPrewarmList --pack <final pack>" }
+        Write-Host "[dry-run] node tools/wgsl_pack_meta.cjs write --pack <final pack>"
         if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck$(if ($Tint) { " --tint $Tint --detail-out $wgslDetail" })" }
         exit 0
     }
@@ -220,6 +221,13 @@ try {
     if ($resolvedPrewarmList) {
         & python tools/pack_prewarm_list.py $resolvedPrewarmList --pack $final
         if ($LASTEXITCODE -ne 0) { throw "pack_prewarm_list failed (exit $LASTEXITCODE)" }
+    }
+    # #2419: the worker's per-shader WGSL metadata (<pack>.wgslmeta.json), so it skips the JS parse in game.
+    if (Get-Command node -ErrorAction SilentlyContinue) {
+        & node --no-warnings tools/wgsl_pack_meta.cjs write --pack $final
+        if ($LASTEXITCODE -ne 0) { throw "wgsl_pack_meta write failed (exit $LASTEXITCODE)" }
+    } else {
+        Write-Warning "node not found: no $final.wgslmeta.json (the worker parses WGSL in JS instead)"
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))
     if ($Verify) {

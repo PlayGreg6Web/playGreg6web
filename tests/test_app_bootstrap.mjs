@@ -7305,6 +7305,7 @@ test('plain URL defaults to 64 MiB auto-streaming end-to-end: small packs load i
           ...gpuInit,
           canvas: webgpu.canvas,
           interstageReflectionUrl: false,
+          wgslPackMeta: false,
           ...extraGpuInit,
         });
         const proc = handler.processor;

@@ -271,6 +271,7 @@
       }
       // Capture full static reachable @group(0..3) bindings + exact struct/array minBindingSize
       // BEFORE >2 KiB metadata compaction strips struct definitions and function bodies (#2419, #663).
+      let packMetaStub;
       if (
         entry.source !== 'builtin' &&
         typeof code === 'string' &&
@@ -291,14 +292,31 @@
         }
         if (bgCodec && typeof bgCodec.parseWgslStaticReachableBindings === 'function') {
           const stageName = this._stageCodeToName(entry.stage);
-          try {
-            entry._parsedWgslBindings = bgCodec.parseWgslStaticReachableBindings(
-              code,
-              stageName || null,
-              entry.entryPoint || null
-            );
-          } catch (_) {
-            // Non-fatal: downstream can fall back to reflection/code parsing.
+          // #2419: precomputed pack metadata (<pack>.wgslmeta.json, wgsl_pack_meta.js) skips the parse.
+          const packMeta = processor._wgslPackMeta
+            ? processor._wgslPackMetaMode === 'verify'
+              ? processor._wgslPackMetaApi.resolveForEntry(
+                  processor,
+                  entry,
+                  stageName,
+                  () => bgCodec.parseWgslStaticReachableBindings(code, stageName || null, entry.entryPoint || null),
+                  () => this._compactWgslForMetadata(entry.code)
+                )
+              : processor._wgslPackMetaApi.resolveForEntry(processor, entry, stageName)
+            : null;
+          if (packMeta) {
+            entry._parsedWgslBindings = packMeta.parsed;
+            if (packMeta.stub !== null) packMetaStub = packMeta.stub;
+          } else {
+            try {
+              entry._parsedWgslBindings = bgCodec.parseWgslStaticReachableBindings(
+                code,
+                stageName || null,
+                entry.entryPoint || null
+              );
+            } catch (_) {
+              // Non-fatal: downstream can fall back to reflection/code parsing.
+            }
           }
         }
       }
@@ -309,7 +327,12 @@
         typeof entry.code === 'string' &&
         entry.code.length > this._compactWgslThresholdChars
       ) {
-        entry.code = this._compactWgslForMetadata(entry.code);
+        if (packMetaStub !== undefined) {
+          entry.code = packMetaStub;
+          if (processor._wgslPackMetaStats) processor._wgslPackMetaStats.stubHits += 1;
+        } else {
+          entry.code = this._compactWgslForMetadata(entry.code);
+        }
         entry._wasCompacted = true;
       }
       return entry;

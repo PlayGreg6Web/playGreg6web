@@ -432,19 +432,11 @@
                 if (wgslSubgroupsPackUrl) {
                   loadOpts.subgroupsPackUrl = wgslSubgroupsPackUrl;
                 }
-                if (
-                  Number.isInteger(initialRangeBytes) &&
-                  initialRangeBytes >= WGPK_HEADER_BYTES
-                ) {
-                  loadOpts.initialRangeBytes = initialRangeBytes;
-                }
-                if (Number.isInteger(maxCachedWgslBytes) && maxCachedWgslBytes >= 0) {
-                  loadOpts.maxCachedWgslBytes = maxCachedWgslBytes;
-                }
-                if (fetchInit !== undefined) {
-                  loadOpts.fetchInit = fetchInit;
-                }
-                await targetProcessor.wgslPackCache.loadPackUrl(effectivePackUrl, loadOpts);
+                if (Number.isInteger(initialRangeBytes) && initialRangeBytes >= WGPK_HEADER_BYTES) loadOpts.initialRangeBytes = initialRangeBytes;
+                if (Number.isInteger(maxCachedWgslBytes) && maxCachedWgslBytes >= 0) loadOpts.maxCachedWgslBytes = maxCachedWgslBytes;
+                if (fetchInit !== undefined) loadOpts.fetchInit = fetchInit;
+                const loadedPack = await targetProcessor.wgslPackCache.loadPackUrl(effectivePackUrl, loadOpts);
+                if (targetProcessor._wgslPackMetaMode && targetProcessor._wgslPackMetaMode !== 'off') resolveSiblingModule('PlayGta6WgslPackMeta', './wgsl_pack_meta.js')?.loadForPack(targetProcessor, (loadedPack && typeof loadedPack.url === 'string' && loadedPack.url) || (targetProcessor.wgslPackCache.activePackVariant === 'subgroups' && wgslSubgroupsPackUrl) || effectivePackUrl, activeFetch, fetchInit);
                 if (
                   targetProcessor.shaderFallbackRouter &&
                   targetProcessor.shaderFallbackRouter._packLoader == null &&
@@ -1428,7 +1420,7 @@
       bindProcessorPrewarmBridge(state.processor, initPayload);
       installPacketExtensions(state.processor);
       resolveSiblingModule('PlayGta6GpuSubmitBreadcrumbs', './gpu_submit_breadcrumbs.js')?.installIfEnabled(device, state.processor, initPayload.gpuBreadcrumbs ?? options.gpuBreadcrumbs); // #2419 opt-in submit breadcrumbs
-      resolveSiblingModule('PlayGta6GpuSubmitCap', './gpu_submit_cap.js')?.installIfEnabled(state.processor, initPayload.submitCap ?? options.submitCap); resolveSiblingModule('PlayGta6ShaderModuleChurn', './shader_module_churn.js')?.installIfEnabled(device, state.processor, initPayload.shaderChurn ?? options.shaderChurn); resolveSiblingModule('PlayGta6GpuPassTimestamps', './gpu_pass_timestamps.js')?.installIfEnabled(device, state.processor, initPayload.gpuPassTime ?? options.gpuPassTime); resolveSiblingModule('PlayGta6FrameGraphTracer', './frame_graph_tracer.js')?.installIfEnabled(device, state.processor, initPayload.frameGraphTrace ?? options.frameGraphTrace); // #2419 opt-in smaller submits; shader-module churn counters; per-pass GPU timestamps; 1-frame backwards swapchain tracer
+      resolveSiblingModule('PlayGta6GpuSubmitCap', './gpu_submit_cap.js')?.installIfEnabled(state.processor, initPayload.submitCap ?? options.submitCap); resolveSiblingModule('PlayGta6ShaderModuleChurn', './shader_module_churn.js')?.installIfEnabled(device, state.processor, initPayload.shaderChurn ?? options.shaderChurn); resolveSiblingModule('PlayGta6GpuPassTimestamps', './gpu_pass_timestamps.js')?.installIfEnabled(device, state.processor, initPayload.gpuPassTime ?? options.gpuPassTime); resolveSiblingModule('PlayGta6FrameGraphTracer', './frame_graph_tracer.js')?.installIfEnabled(device, state.processor, initPayload.frameGraphTrace ?? options.frameGraphTrace); resolveSiblingModule('PlayGta6WgslPackMeta', './wgsl_pack_meta.js')?.installIfEnabled(state.processor, initPayload.wgslPackMeta ?? options.wgslPackMeta); // #2419 opt-in smaller submits; shader-module churn counters; per-pass GPU timestamps; 1-frame backwards swapchain tracer; precomputed pack WGSL metadata (on by default)
       if (initPayload.computeNoSkip ?? options.computeNoSkip) state.processor._computeNoSkip = true; resolveSiblingModule('PlayGta6PresentPolicy', './present_policy.js')?.installIfEnabled(state.processor, initPayload.presentPolicy ?? options.presentPolicy); // #2419 opt-in: build pending compute pipelines synchronously instead of skipping dispatches; ?presentPolicy re-presents the last fully rendered frame
       if (initPayload.bgTrace ?? options.bgTrace) resolveSiblingModule('PlayGta6BindGroupLifecycleTrace', './bind_group_lifecycle_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in bind-group id lifecycle trace
       if (initPayload.rbTrace ?? options.rbTrace) resolveSiblingModule('PlayGta6ReadbackStallTrace', './readback_stall_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in read-back / drain stall trace
