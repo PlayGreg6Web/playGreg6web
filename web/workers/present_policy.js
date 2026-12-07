@@ -18,7 +18,14 @@
 // has it, instead of switching itself off for the rest of the run. A held frame draws
 // that copy back with a fullscreen textureLoad pass (no filtering, same format: bit-exact), so the
 // canvas needs no COPY_DST. Never stalls forever: once frames have been held for `maxHoldMs`
-// (`?presentHoldMs=N`, default 2000) the bad frames are presented until a good frame arrives.
+// (`?presentHoldMs=N`, default 2000) AND for `maxHoldFrames` presented frames (`?presentHoldFrames=N`,
+// default 120) the bad frames are presented until a good frame arrives. Both must pass: at world entry
+// frames arrive seconds apart, and a hold measured in ms alone expired at the second held frame.
+//
+// Every `windowMs` (10 s) a frame logs `[present_policy] window ...`: frames, captured / held frames, and
+// the frames presented as rendered with the reason (no good frame yet, hold expired, restore failed, no
+// canvas), plus the skipped draws seen, so the boot tool's run data shows whether the policy acted. A black
+// frame without skipped draws (tainted_draws=0) is rendered black: not a case for the policy.
 //
 // UMD: classic Web Workers (importScripts -> globalThis.PlayGta6PresentPolicy) and Node CommonJS.
 (function initPlayGta6PresentPolicy(root) {
@@ -32,6 +39,9 @@
   const MODE_LAST_GOOD_ANY = 'lastGoodAny';
   const DEFAULT_MAX_HOLD_MS = 2000;
   const MAX_HOLD_MS_LIMIT = 60000;
+  const DEFAULT_MAX_HOLD_FRAMES = 120;
+  const MAX_HOLD_FRAMES_LIMIT = 100000;
+  const DEFAULT_WINDOW_MS = 10000;
   const SWAPCHAIN_TEXTURE_ID = 0xffffffff;
   const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
   const GPU_TEXTURE_USAGE_COPY_DST = 0x02;
@@ -71,6 +81,12 @@
     return Math.min(MAX_HOLD_MS_LIMIT, Math.floor(n));
   }
 
+  function normalizeMaxHoldFrames(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 1) return DEFAULT_MAX_HOLD_FRAMES;
+    return Math.min(MAX_HOLD_FRAMES_LIMIT, Math.floor(n));
+  }
+
   /** True when the open render pass of present state `ps` writes the swapchain (canvas) texture. */
   function activePassWritesSwapchain(ps) {
     if (!ps || ps.activePassKind !== 'render') return false;
@@ -89,15 +105,18 @@
   }
 
   /**
-   * Pure per-frame decision. `state` = { hasLastGood, holdStartMs } (holdStartMs -1 = not holding).
-   * Returns ACTION_CAPTURE (good frame: keep a copy), ACTION_RESTORE (draw the last good frame over
-   * this one) or ACTION_PRESENT (present as rendered: no good frame yet, or the hold timed out).
+   * Pure per-frame decision. `state` = { hasLastGood, holdStartMs, holdFrames } (holdStartMs -1 = not
+   * holding; holdFrames = frames held so far). Returns ACTION_CAPTURE (good frame: keep a copy),
+   * ACTION_RESTORE (draw the last good frame over this one) or ACTION_PRESENT (present as rendered: no
+   * good frame yet, or the hold timed out: `maxHoldMs` and `maxHoldFrames` both reached).
    */
-  function decideFrameAction(mode, tainted, state, nowMs, maxHoldMs) {
+  function decideFrameAction(mode, tainted, state, nowMs, maxHoldMs, maxHoldFrames = 0) {
     if (mode === MODE_ALWAYS) return ACTION_PRESENT;
     if (!tainted) return ACTION_CAPTURE;
     if (!state.hasLastGood) return ACTION_PRESENT;
-    if (state.holdStartMs >= 0 && nowMs - state.holdStartMs >= maxHoldMs) return ACTION_PRESENT;
+    if (state.holdStartMs >= 0 && nowMs - state.holdStartMs >= maxHoldMs && (state.holdFrames || 0) >= maxHoldFrames) {
+      return ACTION_PRESENT;
+    }
     return ACTION_RESTORE;
   }
 
@@ -106,10 +125,12 @@
       const opts = options && typeof options === 'object' ? options : {};
       this.mode = normalizeMode(opts.mode);
       this.maxHoldMs = normalizeMaxHoldMs(opts.maxHoldMs);
+      this.maxHoldFrames = normalizeMaxHoldFrames(opts.maxHoldFrames);
+      this.windowMs = Number.isFinite(opts.windowMs) && opts.windowMs > 0 ? opts.windowMs : DEFAULT_WINDOW_MS;
       this._now = typeof opts.now === 'function' ? opts.now : defaultNowMs;
       this._log = typeof opts.log === 'function' ? opts.log : null;
       this._tainted = false;
-      this._state = { hasLastGood: false, holdStartMs: -1 };
+      this._state = { hasLastGood: false, holdStartMs: -1, holdFrames: 0 };
       this._device = null;
       this._lastGood = null;
       this._lastGoodKey = '';
@@ -120,7 +141,15 @@
       this._ensureCopySrc = typeof opts.ensureCopySrc === 'function' ? opts.ensureCopySrc : null;
       this._defer = typeof opts.defer === 'function' ? opts.defer : (fn) => setTimeout(fn, 0);
       this._copySrcMissKey = ''; // canvas key COPY_SRC was already re-requested for
-      this.stats = { captured: 0, restored: 0, presentedTainted: 0, holdTimeouts: 0, taintedDraws: 0, errors: 0, copySrcMisses: 0, rearms: 0 };
+      // presentedTainted = inactiveNoLastGood + inactiveHoldExpired + inactiveRestoreFailed (frames with
+      // skipped draws shown as rendered); inactiveNoCanvas counts the frames finishFrame could not act on.
+      this.stats = {
+        frames: 0, captured: 0, restored: 0, presentedTainted: 0, holdTimeouts: 0, taintedDraws: 0, errors: 0,
+        copySrcMisses: 0, rearms: 0, inactiveNoLastGood: 0, inactiveHoldExpired: 0, inactiveRestoreFailed: 0,
+        inactiveNoCanvas: 0,
+      };
+      this._windowStartMs = -1;
+      this._windowPrev = { ...this.stats };
     }
 
     get enabled() {
@@ -152,33 +181,51 @@
     finishFrame(device, encoder, canvasTexture) {
       const tainted = this._tainted;
       this._tainted = false;
-      if (!this.enabled || !device || !encoder || !canvasTexture || canvasTexture.destroyed === true) {
+      if (!this.enabled) return ACTION_PRESENT;
+      const nowMs = this._now();
+      this.stats.frames += 1;
+      try {
+        return this._finishFrame(device, encoder, canvasTexture, tainted, nowMs);
+      } finally {
+        this._maybeLogWindow(nowMs);
+      }
+    }
+
+    _finishFrame(device, encoder, canvasTexture, tainted, nowMs) {
+      if (!device || !encoder || !canvasTexture || canvasTexture.destroyed === true) {
+        this.stats.inactiveNoCanvas += 1;
         return ACTION_PRESENT;
       }
       if (this._device !== device) this._dropResources(device);
-      const nowMs = this._now();
-      const action = decideFrameAction(this.mode, tainted, this._state, nowMs, this.maxHoldMs);
+      const action = decideFrameAction(this.mode, tainted, this._state, nowMs, this.maxHoldMs, this.maxHoldFrames);
       try {
         if (action === ACTION_CAPTURE) {
           if (!this._capture(device, encoder, canvasTexture)) return ACTION_PRESENT;
           this._state.hasLastGood = true;
           this._state.holdStartMs = -1;
+          this._state.holdFrames = 0;
           this.stats.captured += 1;
         } else if (action === ACTION_RESTORE) {
           if (!this._restore(device, encoder, canvasTexture)) {
             this.stats.presentedTainted += 1;
+            this.stats.inactiveRestoreFailed += 1;
             return ACTION_PRESENT;
           }
           if (this._state.holdStartMs < 0) this._state.holdStartMs = nowMs;
+          this._state.holdFrames += 1;
           this.stats.restored += 1;
-        } else {
-          if (tainted) this.stats.presentedTainted += 1;
-          if (tainted && this._state.holdStartMs >= 0) {
+        } else if (tainted) {
+          this.stats.presentedTainted += 1;
+          if (this._state.holdStartMs >= 0) {
             // Hold timed out: present the bad frames until a good one arrives, then hold again.
             this.stats.holdTimeouts += 1;
+            this.stats.inactiveHoldExpired += 1;
             this._state.holdStartMs = -1;
+            this._state.holdFrames = 0;
             this._state.hasLastGood = false;
-            if (this._log) this._log('warn', `[present_policy] no fully rendered frame for ${this.maxHoldMs} ms; presenting frames with skipped draws`);
+            if (this._log) this._log('warn', `[present_policy] no fully rendered frame for ${this.maxHoldMs} ms and ${this.maxHoldFrames} frames; presenting frames with skipped draws`);
+          } else {
+            this.stats.inactiveNoLastGood += 1;
           }
         }
       } catch (err) {
@@ -188,6 +235,32 @@
         return ACTION_PRESENT;
       }
       return action;
+    }
+
+    /** Logs a `[present_policy] window` line once `windowMs` passed since the previous one. */
+    _maybeLogWindow(nowMs) {
+      if (this._windowStartMs < 0) {
+        this._windowStartMs = nowMs;
+        return;
+      }
+      if (nowMs - this._windowStartMs < this.windowMs) return;
+      const line = this.windowLine(nowMs);
+      if (this._log) this._log('info', line);
+    }
+
+    /** The counts since the previous window line; starts the next window. */
+    windowLine(nowMs) {
+      const d = {};
+      for (const k of Object.keys(this.stats)) d[k] = this.stats[k] - (this._windowPrev[k] || 0);
+      const ms = this._windowStartMs >= 0 ? Math.round(nowMs - this._windowStartMs) : 0;
+      this._windowPrev = { ...this.stats };
+      this._windowStartMs = nowMs;
+      return `[present_policy] window ms=${ms} mode=${this.mode} active=${this._disabledReason === null ? 1 : 0} ` +
+        `frames=${d.frames} captured=${d.captured} held=${d.restored} tainted_draws=${d.taintedDraws} ` +
+        `presented_tainted=${d.presentedTainted} inactive_no_last_good=${d.inactiveNoLastGood} ` +
+        `inactive_hold_expired=${d.inactiveHoldExpired} inactive_restore_failed=${d.inactiveRestoreFailed} ` +
+        `inactive_no_canvas=${d.inactiveNoCanvas} copy_src_misses=${d.copySrcMisses} errors=${d.errors} ` +
+        `holding_frames=${this._state.holdFrames}`;
     }
 
     _capture(device, encoder, canvasTexture) {
@@ -226,6 +299,7 @@
         this._destroyLastGood();
         this._state.hasLastGood = false; // resized or reformatted: the copy no longer fits
         this._state.holdStartMs = -1;
+        this._state.holdFrames = 0;
         return false;
       }
       const pipeline = this._ensurePipeline(device, canvasTexture.format);
@@ -300,12 +374,13 @@
       this._device = device || null;
       this._state.hasLastGood = false;
       this._state.holdStartMs = -1;
+      this._state.holdFrames = 0;
       this._disabledReason = null;
       this._copySrcMissKey = '';
     }
 
     snapshot() {
-      return { mode: this.mode, maxHoldMs: this.maxHoldMs, active: this.enabled && this._disabledReason === null, disabledReason: this._disabledReason, ...this.stats };
+      return { mode: this.mode, maxHoldMs: this.maxHoldMs, maxHoldFrames: this.maxHoldFrames, active: this.enabled && this._disabledReason === null, disabledReason: this._disabledReason, ...this.stats };
     }
 
     destroy() {
@@ -394,7 +469,7 @@
 
   /**
    * Installs a PresentPolicy as `processor._presentPolicy` when `config` names a non-`always` mode.
-   * `config` is a mode string or `{ mode, maxHoldMs }`.
+   * `config` is a mode string or `{ mode, maxHoldMs, maxHoldFrames }`.
    */
   function installIfEnabled(processor, config) {
     if (!processor || config === undefined || config === null) return null;
@@ -402,13 +477,13 @@
     if (typeof cfg !== 'object' || normalizeMode(cfg.mode) === MODE_ALWAYS) return null;
     const log = typeof processor._logDiagnostic === 'function' ? (level, line) => processor._logDiagnostic(level, line) : null;
     const ensureCopySrc = () => ensureSwapchainCopySrc(processor);
-    const policy = new PresentPolicy({ mode: cfg.mode, maxHoldMs: cfg.maxHoldMs, log, ensureCopySrc });
+    const policy = new PresentPolicy({ mode: cfg.mode, maxHoldMs: cfg.maxHoldMs, maxHoldFrames: cfg.maxHoldFrames, log, ensureCopySrc });
     processor._presentPolicy = policy;
     if (!processor._destroyed && processor._swapchain && typeof processor._swapchain.setRequireCopySrc === 'function') {
       processor._swapchain.setRequireCopySrc(true);
     }
     try { ensureCopySrc(); } catch (_) { /* raw-context canvases already request COPY_SRC on configure */ }
-    if (log) log('info', `[present_policy] mode=${policy.mode} maxHoldMs=${policy.maxHoldMs}`);
+    if (log) log('info', `[present_policy] mode=${policy.mode} maxHoldMs=${policy.maxHoldMs} maxHoldFrames=${policy.maxHoldFrames}`);
     return policy;
   }
 
@@ -417,11 +492,14 @@
     MODE_LAST_GOOD,
     MODE_LAST_GOOD_ANY,
     DEFAULT_MAX_HOLD_MS,
+    DEFAULT_MAX_HOLD_FRAMES,
+    DEFAULT_WINDOW_MS,
     ACTION_CAPTURE,
     ACTION_RESTORE,
     ACTION_PRESENT,
     normalizeMode,
     normalizeMaxHoldMs,
+    normalizeMaxHoldFrames,
     activePassWritesSwapchain,
     decideFrameAction,
     ensureSwapchainCopySrc,

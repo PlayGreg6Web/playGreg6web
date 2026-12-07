@@ -964,15 +964,17 @@ export function bootstrapPlayGta6App(options = {}) {
     if (typeof skipShaderQuery.gpuPassTime === 'number') fields.gpuPassTime = skipShaderQuery.gpuPassTime;
     if (typeof skipShaderQuery.frameGraphTrace === 'number' || skipShaderQuery.frameGraphTrace === true) fields.frameGraphTrace = skipShaderQuery.frameGraphTrace;
     if (typeof skipShaderQuery.shaderModuleMb === 'number') fields.shaderModuleMb = skipShaderQuery.shaderModuleMb;
-    // #2419 ?presentPolicy=always|lastGood|lastGoodAny and ?presentHoldMs=N (web/workers/present_policy.js).
+    // #2419 ?presentPolicy=always|lastGood|lastGoodAny, ?presentHoldMs=N, ?presentHoldFrames=N (web/workers/present_policy.js).
     try {
       const qs = String(rawUrlSearch || '');
       const presentParams = new URLSearchParams(qs.indexOf('?') >= 0 ? qs.slice(qs.indexOf('?') + 1) : qs);
       const presentMode = presentParams.get('presentPolicy');
       const presentHoldMs = presentParams.get('presentHoldMs');
+      const presentHoldFrames = presentParams.get('presentHoldFrames');
       if (presentMode && /^[A-Za-z_-]{1,16}$/.test(presentMode)) {
         fields.presentPolicy = { mode: presentMode };
         if (presentHoldMs && /^\d{1,5}$/.test(presentHoldMs)) fields.presentPolicy.maxHoldMs = Number(presentHoldMs);
+        if (presentHoldFrames && /^\d{1,6}$/.test(presentHoldFrames)) fields.presentPolicy.maxHoldFrames = Number(presentHoldFrames);
       }
     } catch {}
     if (typeof skipShaderQuery.wgslPackMeta === 'string') fields.wgslPackMeta = skipShaderQuery.wgslPackMeta; // #2419 ?wgslPackMeta=0|1|verify
