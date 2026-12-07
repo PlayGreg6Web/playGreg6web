@@ -1,0 +1,137 @@
+'use strict';
+
+// #2419 CopyBuffer (kGpuOpcodeCopyBuffer = 57, runtime/abi/playgta6_abi.h): one packet per runtime
+// buffer copy (ro_pack entry / header copies, dyn-heap arena refreshes, relocation-home copies,
+// GPU-ordered CopyBufferRegion) where the runtime used to send a params WriteBuffer +
+// SetComputePipeline + SetBindGroup2 + DispatchCompute. The packet queues a 'copyBuffer' pass
+// command; at replay a run of consecutive copies is encoded with copyBufferToBuffer outside any pass.
+// An open render pass ends first. An open compute pass ends and is reopened after the run with the
+// same pipeline and bind groups (_reopenComputePassAround), so the dispatches that follow see the
+// state they had; the runtime sets the pipeline and group 0 again anyway.
+//
+// UMD: classic workers (importScripts -> globalThis.PlayGta6WgpuPassBufferCopyOps) and Node CommonJS.
+(function (root) {
+  const OPCODE_COPY_BUFFER = 57;
+  const COPY_BUFFER_PAYLOAD_BYTES = 32;
+  const BUFFER_USAGE_COPY_SRC = 0x0004;
+  const BUFFER_USAGE_COPY_DST = 0x0008;
+
+  function readU64(view, off) {
+    return view.getUint32(off, true) + view.getUint32(off + 4, true) * 0x100000000;
+  }
+
+  function bufferUsage(processor, id, buffer) {
+    if (typeof buffer.usage === 'number' && buffer.usage !== 0) return buffer.usage;
+    const meta = processor._bufferMeta ? processor._bufferMeta.get(id) : null;
+    return meta && typeof meta.usage === 'number' ? meta.usage : -1;
+  }
+
+  function bufferBytes(processor, id, buffer) {
+    if (typeof buffer.size === 'number') return buffer.size;
+    const meta = processor._bufferMeta ? processor._bufferMeta.get(id) : null;
+    return meta && typeof meta.byteSize === 'number' ? meta.byteSize : -1;
+  }
+
+  /** Why `cmd` cannot be encoded as copyBufferToBuffer, or null. Usage / size checks only when known. */
+  function copyBufferError(processor, cmd, src, dst) {
+    if (!src || src.destroyed === true) return `unknown source buffer ${cmd.srcBufferId}`;
+    if (!dst || dst.destroyed === true) return `unknown destination buffer ${cmd.bufferId}`;
+    if (src === dst) return `source and destination are one buffer (${cmd.srcBufferId})`;
+    if (cmd.size <= 0 || cmd.size % 4 !== 0 || cmd.srcOffset % 4 !== 0 || cmd.offset % 4 !== 0) {
+      return `offsets ${cmd.srcOffset} -> ${cmd.offset} and size ${cmd.size} must be multiples of 4`;
+    }
+    const srcUsage = bufferUsage(processor, cmd.srcBufferId, src);
+    if (srcUsage !== -1 && (srcUsage & BUFFER_USAGE_COPY_SRC) === 0) {
+      return `source buffer ${cmd.srcBufferId} lacks COPY_SRC usage`;
+    }
+    const dstUsage = bufferUsage(processor, cmd.bufferId, dst);
+    if (dstUsage !== -1 && (dstUsage & BUFFER_USAGE_COPY_DST) === 0) {
+      return `destination buffer ${cmd.bufferId} lacks COPY_DST usage`;
+    }
+    const srcBytes = bufferBytes(processor, cmd.srcBufferId, src);
+    const dstBytes = bufferBytes(processor, cmd.bufferId, dst);
+    if ((srcBytes !== -1 && cmd.srcOffset + cmd.size > srcBytes) || (dstBytes !== -1 && cmd.offset + cmd.size > dstBytes)) {
+      return `range out of bounds (${cmd.srcOffset}+${cmd.size} of ${srcBytes}, ${cmd.offset}+${cmd.size} of ${dstBytes})`;
+    }
+    return null;
+  }
+
+  function installWgpuPassBufferCopyOps(TargetProto) {
+    /** Queues a CopyBuffer packet as a 'copyBuffer' pass command (dst in bufferId / offset). */
+    TargetProto.queueCopyBuffer = function queueCopyBuffer(processor, view, payloadOffset, payloadBytes) {
+      if (payloadBytes < COPY_BUFFER_PAYLOAD_BYTES) {
+        processor._recordOpValidationError(
+          'CopyBuffer',
+          `truncated payload (${payloadBytes}B < ${COPY_BUFFER_PAYLOAD_BYTES}B)`
+        );
+        return;
+      }
+      const cmd = processor._acquirePassCommand('copyBuffer');
+      cmd.bufferId = view.getUint32(payloadOffset, true);
+      cmd.srcBufferId = view.getUint32(payloadOffset + 4, true);
+      cmd.offset = readU64(view, payloadOffset + 8);
+      cmd.srcOffset = readU64(view, payloadOffset + 16);
+      cmd.size = readU64(view, payloadOffset + 24);
+      processor._passCommands.push(cmd);
+      this._copyBufferPackets = (this._copyBufferPackets || 0) + 1;
+    };
+
+    TargetProto._encodeCopyBuffer = function _encodeCopyBuffer(processor, encoder, cmd) {
+      const src = processor.buffers.get(cmd.srcBufferId);
+      const dst = processor.buffers.get(cmd.bufferId);
+      const error = copyBufferError(processor, cmd, src, dst);
+      if (error !== null) {
+        this._copyBufferErrors = (this._copyBufferErrors || 0) + 1;
+        processor._recordOpValidationError('CopyBuffer', error);
+        return;
+      }
+      try {
+        encoder.copyBufferToBuffer(src, cmd.srcOffset, dst, cmd.offset, cmd.size);
+        this._copyBufferCopies = (this._copyBufferCopies || 0) + 1;
+      } catch (err) {
+        this._copyBufferErrors = (this._copyBufferErrors || 0) + 1;
+        processor._recordOpValidationError('CopyBuffer', err);
+      }
+    };
+
+    /**
+     * Encodes cmds[i] and the 'copyBuffer' commands right after it; returns the index of the last one.
+     * Each run ends (and for compute reopens) the open pass once.
+     */
+    TargetProto.encodeCopyBufferRun = function encodeCopyBufferRun(processor, cmds, i, rsExt) {
+      let last = i;
+      while (last + 1 < cmds.length && cmds[last + 1] && cmds[last + 1].type === 'copyBuffer') last += 1;
+      const ps = processor._presentState;
+      if (!ps || !ps.encoder) {
+        this._copyBufferErrors = (this._copyBufferErrors || 0) + (last - i + 1);
+        processor._recordOpValidationError('CopyBuffer', 'no command encoder');
+        return last;
+      }
+      const encodeRun = (encoder) => {
+        for (let k = i; k <= last; k += 1) this._encodeCopyBuffer(processor, encoder, cmds[k]);
+        return true;
+      };
+      if (ps.activePass && ps.activePassKind === 'compute') {
+        this._reopenComputePassAround(processor, rsExt, encodeRun);
+      } else {
+        if (ps.activePass || ps.activePassKind !== null) processor._endPresentActivePass();
+        if (ps.encoder) encodeRun(ps.encoder);
+      }
+      this._copyBufferRuns = (this._copyBufferRuns || 0) + 1;
+      return last;
+    };
+  }
+
+  const api = {
+    OPCODE_COPY_BUFFER,
+    COPY_BUFFER_PAYLOAD_BYTES,
+    copyBufferError,
+    installWgpuPassBufferCopyOps,
+  };
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+  if (root) {
+    root.PlayGta6WgpuPassBufferCopyOps = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : this);

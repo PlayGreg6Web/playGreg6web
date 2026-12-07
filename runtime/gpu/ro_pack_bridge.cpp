@@ -1,6 +1,7 @@
 #include "gpu/ro_pack_bridge.h"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 
 #include "abi/playgta6_abi.h"
@@ -384,7 +385,6 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
         const uint32_t chunk_bytes = chunk_words * static_cast<uint32_t>(sizeof(uint32_t));
         const uint32_t hdr_off = alloc_ring(alloc_ctx, chunk_bytes);
         encoder.write_buffer(params_ring_id, hdr_off, src_words + word_pos, chunk_bytes);
-        const uint32_t params_off = alloc_ring(alloc_ctx, static_cast<uint32_t>(sizeof(CopyPassParams)));
         CopyOp op{};
         op.src_buffer_id = params_ring_id;
         op.dst_buffer_id = dst_buffer_id;
@@ -392,9 +392,41 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
         op.dst_byte_offset = dst_byte_offset + static_cast<uint64_t>(word_pos) * 4ull;
         op.word_offset = word_pos;
         op.word_len = chunk_words;
-        emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op);
+        if (copy_as_packet(op)) {
+            emit_copy_buffer(encoder, op);  // no params slot
+        } else {
+            const uint32_t params_off = alloc_ring(alloc_ctx, static_cast<uint32_t>(sizeof(CopyPassParams)));
+            emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op);
+        }
         word_pos += chunk_words;
     }
+}
+
+namespace {
+std::atomic<bool> g_copy_buffer_packet{false};
+}  // namespace
+
+void set_copy_buffer_packet(bool on) noexcept {
+    g_copy_buffer_packet.store(on, std::memory_order_relaxed);
+}
+
+bool copy_buffer_packet() noexcept {
+    return g_copy_buffer_packet.load(std::memory_order_relaxed);
+}
+
+bool copy_as_packet(const CopyOp& op) noexcept {
+    return op.word_len != 0u && op.src_buffer_id != 0u && op.dst_buffer_id != 0u &&
+           op.src_buffer_id != op.dst_buffer_id && copy_buffer_packet();
+}
+
+void emit_copy_buffer(CommandEncoder& encoder, const CopyOp& op) {
+    GpuCopyBufferPayload c{};
+    c.dst_id = op.dst_buffer_id;
+    c.src_id = op.src_buffer_id;
+    c.dst_offset = op.dst_byte_offset;
+    c.src_offset = op.src_byte_offset;
+    c.size = uint64_t{op.word_len} * 4u;
+    encoder.emit_packet(kGpuOpcodeCopyBuffer, &c, sizeof(c));
 }
 
 CopyPassParams copy_pass_params(const CopyOp& op) {
@@ -414,6 +446,10 @@ void emit_copy_dispatch(CommandEncoder& encoder,
                         const CopyOp& op,
                         bool write_params) {
     if (op.word_len == 0u || copy_pipeline_id == 0u || copy_bind_group_id == 0u || params_ring_id == 0u) {
+        return;
+    }
+    if (copy_as_packet(op)) {
+        emit_copy_buffer(encoder, op);
         return;
     }
     const uint32_t groups = copy_dispatch_workgroups(op.word_len);

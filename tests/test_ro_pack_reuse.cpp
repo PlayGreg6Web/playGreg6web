@@ -258,6 +258,15 @@ void test_tracker_ranges() {
     c.create_buffer(kOther, GpuBufferUsage::Uniform, 4096);
     feed(t, c);
     CHECK(!t.unchanged_since(kOther, 0, 4, s3));
+    // A CopyBuffer packet writes its destination range only (#2419).
+    const uint64_t s5 = t.seq();
+    CommandEncoder cb;
+    const GpuCopyBufferPayload copy{kSrc, kOther, 8192, 0, 64};
+    cb.emit_packet(kGpuOpcodeCopyBuffer, &copy, sizeof(copy));
+    feed(t, cb);
+    CHECK(!t.unchanged_since(kSrc, 8192 + 60, 4, s5));
+    CHECK(t.unchanged_since(kSrc, 0, 8192, s5));
+    CHECK(t.unchanged_since(kOther, 0, 4096, s5));
     // An opcode the tracker does not know invalidates everything.
     const uint64_t s4 = t.seq();
     CHECK(t.unchanged_since(kSrc, 0, 4, s4));

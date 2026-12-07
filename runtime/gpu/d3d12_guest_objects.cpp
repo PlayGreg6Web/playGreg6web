@@ -642,9 +642,9 @@ void for_each_resource_ref(uint16_t opcode, const uint8_t* p, uint32_t len, Fn&&
             fn(read_u32(p + offsetof(GpuClearTexturePayload, texture_id)));
         }
         break;
-    case kGpuOpcodeCopyTexture:
-        // Both textures: a deferred create must precede the copy like it does a draw or bind.
-        if (len >= sizeof(GpuCopyTexturePayload)) {
+    case kGpuOpcodeCopyTexture:  // both resources: a deferred create must precede the copy
+    case kGpuOpcodeCopyBuffer:   // same dst_id / src_id offsets as GpuCopyTexturePayload (playgta6_abi.h)
+        if (len >= (opcode == uint16_t{57} ? sizeof(GpuCopyBufferPayload) : sizeof(GpuCopyTexturePayload))) {
             fn(read_u32(p + offsetof(GpuCopyTexturePayload, dst_id)));
             fn(read_u32(p + offsetof(GpuCopyTexturePayload, src_id)));
         }

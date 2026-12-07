@@ -254,12 +254,26 @@ void emit_gpu_ordered_header_copy(CommandEncoder& encoder,
                                   std::span<const uint32_t> header_words,
                                   uint32_t min_zero_words);
 
+// #2419: copies go out as one kGpuOpcodeCopyBuffer packet each (the consumer's copyBufferToBuffer)
+// instead of the compute copy below. Off by default; on only for a consumer that implements the
+// packet (wasm_boot: the bundled browser worker). The native executor keeps the compute copy.
+void set_copy_buffer_packet(bool on) noexcept;
+bool copy_buffer_packet() noexcept;
+
+// Whether `op` goes out as a CopyBuffer packet: the switch is on, the op copies something, and source
+// and destination differ (copyBufferToBuffer cannot copy within one buffer).
+bool copy_as_packet(const CopyOp& op) noexcept;
+
+// One kGpuOpcodeCopyBuffer packet for `op` (word_len * 4 bytes).
+void emit_copy_buffer(CommandEncoder& encoder, const CopyOp& op);
+
 // The CopyPassParams emit_copy_dispatch uploads for `op`.
 CopyPassParams copy_pass_params(const CopyOp& op);
 
 // Emits one GPU-side entry copy using existing v2 opcodes (`WriteBuffer` params into `params_ring`,
 // `SetComputePipeline`, `SetBindGroup2` with dynamic offset, `DispatchCompute`). With `write_params`
 // false the WriteBuffer is left out: `params_ring_offset` already holds copy_pass_params(op).
+// With copy_as_packet(op) it emits emit_copy_buffer(op) instead.
 void emit_copy_dispatch(CommandEncoder& encoder,
                         uint32_t copy_pipeline_id,
                         uint32_t copy_bind_group_id,

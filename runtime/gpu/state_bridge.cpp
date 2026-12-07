@@ -7992,8 +7992,10 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     thread_local std::vector<std::pair<size_t, size_t>> copy_ranges;  // each copy's packets in the segment
     copy_bgs.clear();
     for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
-        copy_bgs.push_back(
-            cached ? device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_) : 0u);
+        copy_bgs.push_back(cached && !ro_pack::copy_as_packet(op)
+                               ? device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id,
+                                                            encoder_)
+                               : 0u);
     }
     if (cached) {
         copy_params_.clear();  // params slots written in a segment are not reused outside it, nor before
@@ -8010,6 +8012,11 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     ro_pack_pin_scratch_.push_back(slice.buffer_id);
     ro_pack_pin_scratch_.push_back(params_ring);
     ro_pack_pin_scratch_.push_back(hdr_copy_bg);
+    for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
+        if (op.word_len != 0u) {
+            ro_pack_pin_scratch_.push_back(op.src_buffer_id);  // CopyBuffer packets get no bind_group call
+        }
+    }
     // #2419: the copies' params go up as one WriteBuffer per run of adjacent ring slots, and the copy
     // pipeline is set once for the run (was WriteBuffer + SetComputePipeline per copy).
     copy_params_.emit_batch(
@@ -8018,7 +8025,6 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
             const uint32_t copy_bg =
                 cached ? copy_bgs[&op - ro_pack_plan_scratch_.copies.data()]
                        : device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
-            ro_pack_pin_scratch_.push_back(op.src_buffer_id);
             ro_pack_pin_scratch_.push_back(copy_bg);
             return copy_bg;
         },
