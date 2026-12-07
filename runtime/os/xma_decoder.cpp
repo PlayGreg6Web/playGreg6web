@@ -829,6 +829,7 @@ public:
             ch.saved_sf_rate = 0u;
             ch.has_saved_sf = false;
         }
+        fade_in_ = false;
     }
 
     bool decode(const Frame& frame, uint32_t channels, uint32_t sample_rate, int16_t* pcm) override {
@@ -839,7 +840,27 @@ public:
             return false;
         }
         auto fail_silence = [&]() -> bool {
-            std::fill(pcm, pcm + size_t{kFrameSamples} * channels, int16_t{0});
+            // #2419: a rejected frame must not leave a waveform step. Fade out what the previous
+            // frame left pending, drop the overlap history the next frame would join onto, and
+            // fade the next good frame in.
+            for (uint32_t c = 0u; c < channels; ++c) {
+                ChannelState& cs = channels_[c];
+                if (cs.prev_len != 0u) {  // the previous subframe's tail, as if no new subframe followed
+                    const float* win = get_sine_window(cs.prev_len);
+                    const uint32_t base = kFrameSamples / 2u - cs.prev_len / 2u;
+                    for (uint32_t j = 0u; j < cs.prev_len; ++j) {
+                        cs.overlap_buf[base + j] += cs.prev_right[j] * win[cs.prev_len - 1u - j];
+                    }
+                }
+                for (uint32_t i = 0u; i < kFrameSamples; ++i) {
+                    const float gain = i < kFailFade ? 1.0f - static_cast<float>(i + 1u) / kFailFade : 0.0f;
+                    pcm[i * channels + c] = gain > 0.0f ? float_to_int16_safe(cs.overlap_buf[i] * gain) : int16_t{0};
+                }
+                cs.overlap_buf.fill(0.0f);
+                cs.prev_right.fill(0.0f);
+                cs.prev_len = 0u;
+            }
+            fade_in_ = true;
             return false;
         };
 
@@ -1242,16 +1263,20 @@ public:
             auto& buf = channels_[c].overlap_buf;
             for (uint32_t i = 0u; i < kFrameSamples; ++i) {
                 const bool skipped = (i < start_skip) || (i >= kFrameSamples - end_skip);
-                pcm[i * channels + c] = skipped ? int16_t{0} : float_to_int16_safe(buf[i]);
+                const float gain = fade_in_ && i < kFailFade ? static_cast<float>(i + 1u) / kFailFade : 1.0f;
+                pcm[i * channels + c] = skipped ? int16_t{0} : float_to_int16_safe(buf[i] * gain);
             }
             // Shift pending tail [512..1023] -> [0..511] and clear upper half.
             std::copy(buf.begin() + kFrameSamples, buf.end(), buf.begin());
             std::fill(buf.begin() + kFrameSamples, buf.end(), 0.0f);
         }
+        fade_in_ = false;
         return true;
     }
 
 private:
+    static constexpr uint32_t kFailFade = 128u;  // samples (~2.7 ms at 48 kHz) around a rejected frame
+
     struct ChannelState {
         std::array<float, 2u * kFrameSamples> overlap_buf{};  // [0..511] current frame, [512..1023] next tail
         std::array<float, kMaxSubframeLen> prev_right{};      // unwindowed right half of previous subframe
@@ -1321,6 +1346,7 @@ private:
     }
 
     std::array<ChannelState, kMaxChannels> channels_{};
+    bool fade_in_ = false;  // the previous frame was rejected: ramp the next good one in
 };
 
 }  // namespace
@@ -1563,10 +1589,10 @@ void emit(Context ctx, Voice& v, const Frame& frame, uint32_t cut) {
     int16_t pcm[kFrameSamples * kMaxChannels];
     const size_t total_samples = size_t{kFrameSamples} * channels;
     ++v.stats.frames;
+    // A frame that does not decode is silence, faded around by the decoder (fail_silence).
+    std::fill(pcm, pcm + total_samples, int16_t{0});
     if (v.decoder != nullptr && v.decoder->decode(frame, channels, ctx.sample_rate(), pcm)) {
         ++v.stats.frames_decoded;
-    } else {
-        std::fill(pcm, pcm + total_samples, int16_t{0});
     }
     const uint32_t keep = cut != 0 ? std::min(cut, kFrameSamples) : kFrameSamples;
     const uint32_t drop = std::min(v.skip, keep);

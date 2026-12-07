@@ -146,7 +146,7 @@ std::optional<uint32_t> first_frame_from(const uint8_t* data, uint32_t packets, 
 bool continue_frame(const uint8_t* data, uint32_t packets, uint32_t count, Frame& frame);
 
 // Turns one frame's bits into 512 * channels interleaved samples. False: the frame did not
-// decode (its samples are silence).
+// decode (its samples are silence, or a short fade-out of what the previous frame left pending).
 class FrameDecoder {
 public:
     virtual ~FrameDecoder() = default;

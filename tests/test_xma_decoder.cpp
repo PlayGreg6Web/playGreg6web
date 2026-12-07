@@ -1143,6 +1143,50 @@ void test_wmapro_stereo_decorrelation_and_pump() {
     CHECK(std::all_of(std::begin(sil_pcm), std::end(sil_pcm), [](int16_t v) { return v == 0; }));
 }
 
+// #2419: a rejected frame between good ones fades out, resets the overlap history and fades the
+// next good frame in, so neither boundary steps (a click).
+void test_wmapro_failed_frame_has_no_step() {
+    constexpr uint32_t kTotalSamples = 8u * x::kFrameSamples;
+    std::array<std::vector<float>, 2> sig;
+    sig[0].resize(kTotalSamples);
+    for (uint32_t i = 0u; i < kTotalSamples; ++i) {
+        sig[0][i] = 14000.0f * static_cast<float>(std::sin(2.0 * kTestPi * 1000.0 * i / 48000.0));
+    }
+    EncodeFrameOpts opts;
+    opts.channels = 1u;
+    opts.sample_rate = 48000u;
+    opts.subframe_lens = {512u};
+    auto dec = x::make_wmapro_decoder();
+    std::vector<int16_t> out(6u * x::kFrameSamples, 0);
+    for (uint32_t f = 0u; f < 6u; ++f) {
+        int16_t* pcm = out.data() + f * x::kFrameSamples;
+        if (f == 3u) {
+            x::Frame bad;
+            bad.length = 256u;
+            bad.bits_gathered = 128u;
+            bad.complete = false;
+            CHECK(!dec->decode(bad, 1u, 48000u, pcm));
+            continue;
+        }
+        const x::Frame frame = encode_wmapro_frame(sig, static_cast<int64_t>(f * x::kFrameSamples), opts);
+        CHECK(dec->decode(frame, 1u, 48000u, pcm));
+    }
+    // A 1 kHz sine at 14000 moves at most ~1850 per sample; a hard cut to or from silence steps
+    // by up to 14000. Every sample-to-sample change around the failed frame stays sine-like.
+    int max_step = 0;
+    for (uint32_t i = 3u * x::kFrameSamples - 4u; i < 5u * x::kFrameSamples; ++i) {
+        max_step = std::max(max_step, std::abs(static_cast<int>(out[i]) - static_cast<int>(out[i - 1u])));
+    }
+    CHECK(max_step < 2500);
+    // The failed frame ends in silence and the stream recovers.
+    CHECK(out[4u * x::kFrameSamples - 1u] == 0);
+    int32_t peak = 0;
+    for (uint32_t i = 5u * x::kFrameSamples; i < 6u * x::kFrameSamples; ++i) {
+        peak = std::max<int32_t>(peak, std::abs(static_cast<int32_t>(out[i])));
+    }
+    CHECK(peak > 10000);
+}
+
 void test_wmapro_malformed_fuzz_and_overflow_safety() {
     auto dec = x::make_wmapro_decoder();
     int16_t pcm[x::kFrameSamples * 2u];
@@ -1541,6 +1585,7 @@ int main(int argc, char** argv) {
     test_pump_loop();
     test_wmapro_mono_and_subframe_layouts();
     test_wmapro_stereo_decorrelation_and_pump();
+    test_wmapro_failed_frame_has_no_step();
     test_wmapro_malformed_fuzz_and_overflow_safety();
     test_xapu_opus_lifecycle_and_mixing();
     test_xma_zero_alloc_hotpath_and_bit_parity();
