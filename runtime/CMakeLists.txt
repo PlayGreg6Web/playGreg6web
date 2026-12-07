@@ -1031,6 +1031,10 @@ else()
     target_link_libraries(test_d3d12_xs_exports PRIVATE playgta6_core)
     add_test(NAME playgta6_d3d12_xs_exports_tests COMMAND test_d3d12_xs_exports)
 
+    add_executable(test_presentx_hdr_tonemap ../tests/test_presentx_hdr_tonemap.cpp)
+    target_link_libraries(test_presentx_hdr_tonemap PRIVATE playgta6_core)
+    add_test(NAME playgta6_presentx_hdr_tonemap_tests COMMAND test_presentx_hdr_tonemap)
+
     add_executable(test_wasm_boot ../tests/test_wasm_boot.cpp)
     target_link_libraries(test_wasm_boot PRIVATE playgta6_core)
     add_test(NAME test_wasm_boot COMMAND test_wasm_boot)
