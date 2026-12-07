@@ -178,6 +178,20 @@ test('inspectGpuPacketBatchForPresent keeps complete packets before a truncated 
   assert.equal(info.truncated, true);
 });
 
+test('createHostImports host_wgpu_device_generation reads the recovery generation the GPU worker publishes', () => {
+  const { GpuRingBuffer } = require('../web/workers/gpu_ring.js');
+  const recoveryGen = require('../web/workers/wgpu_recovery_gen.js');
+  const sab = new SharedArrayBuffer(64 + 4096);
+  const processor = { ring: new GpuRingBuffer(sab, { initialize: true }) };
+  assert.equal(createHostImports({ memory: new SharedArrayBuffer(4096) }).env.host_wgpu_device_generation(), 0);
+  const imports = createHostImports({ memory: new SharedArrayBuffer(4096), gpuRing: sab });
+  assert.equal(imports.env.host_wgpu_device_generation(), 0);
+  recoveryGen.recordSuccessfulDeviceRecovery(processor);
+  recoveryGen.recordSuccessfulDeviceRecovery(processor);
+  assert.equal(imports.env.host_wgpu_device_generation(), 2);
+  assert.equal(createHostImports({ memory: new SharedArrayBuffer(4096), gpuRing: processor.ring }).env.host_wgpu_device_generation(), 2);
+});
+
 test('createHostImports host_wgpu_submit fires onFirstPresent and [boot] FIRST_PRESENT exactly once', () => {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 });
   const presents = [];

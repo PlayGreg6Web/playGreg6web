@@ -35,6 +35,10 @@
 // written. Each copy of a segment is a SetBindGroup2 + DispatchCompute of its own after the params
 // uploads and SetComputePipeline, so any subset of them can go out.
 //
+// Device loss: the GPU worker's recovery recreates every buffer zeroed and bumps its device generation
+// (os::wgpu_device_generation). The submit side checks it before deciding a part's segments: when it
+// grows it forgets every build, so each set's next use sends all of its copies again.
+//
 // GPU hazards: a slice is only rewritten by packets later in the device stream than the work that
 // read it, and the stream is one WebGPU queue, which orders a later pass's writes after an earlier
 // pass's reads (across submits and presents too). A set's copies run in a compute pass outside any
@@ -55,6 +59,7 @@
 
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/ro_pack_cap.h"
+#include "os/os_shim.h"
 
 namespace playgta6::gpu::ro_pack_reuse {
 
@@ -313,6 +318,7 @@ struct SubmitStats {
     uint64_t copy_moved = 0;     // copies whose source buffer, offset or length differ from the build
     uint64_t copy_written = 0;   // copies whose source range was written since
     uint64_t copy_dest = 0;      // copies whose slice range was written since
+    uint64_t device_resets = 0;  // device generation bumps (every build forgotten)
 };
 
 enum class Send : uint8_t { None, All, Part };
@@ -335,6 +341,8 @@ public:
     void note_sent(const Segment& seg, const Segments& all, Send send);
     WriteTracker& tracker() noexcept { return tracker_; }
     const SubmitStats& stats() const noexcept { return stats_; }
+    // The worker's device generation: when it grows, nothing is known built any more.
+    void note_device_generation(uint32_t gen);
     // One `[ro_pack_reuse]` line with per-present averages since the previous call ("" on the first).
     std::string report_window(uint64_t presents, const StoreStats& store);
 
@@ -360,6 +368,7 @@ private:
     StoreStats prev_store_{};
     uint64_t prev_presents_ = 0;
     bool armed_ = false;
+    uint32_t device_gen_ = 0;
     bool send_header_ = false;
     std::vector<uint8_t> send_copy_;
 };
@@ -370,6 +379,7 @@ void log_line(const std::string& line);
 // Sends `bytes` through `emit` in order, leaving out the segments `state` finds unchanged.
 template <typename Emit>
 void emit_with_segments(SubmitState& state, const uint8_t* bytes, size_t n, const Segments& segs, Emit&& emit) {
+    state.note_device_generation(os::wgpu_device_generation());
     size_t at = 0;
     for (const Segment& s : segs.segs) {
         if (s.begin < at || s.end > n || s.end < s.begin) {

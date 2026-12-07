@@ -21,6 +21,7 @@ EM_IMPORT(host_httpfs_close) void host_httpfs_close(int32_t handle);
 EM_IMPORT(host_httpfs_readv) int32_t host_httpfs_readv(void* items, size_t count);
 EM_IMPORT(host_httpfs_stat) int64_t host_httpfs_stat(const char* ptr, size_t len);
 EM_IMPORT(host_wgpu_submit) void host_wgpu_submit(const uint8_t* ptr, size_t len);
+EM_IMPORT(host_wgpu_device_generation) uint32_t host_wgpu_device_generation();
 
 EMSCRIPTEN_KEEPALIVE void playgta6_attach_httpfs_mailbox(playgta6::os::HttpfsMailbox* mailbox) {
     playgta6::os::httpfs_attach_mailbox(mailbox);
@@ -222,6 +223,14 @@ void wgpu_submit(const uint8_t* data, size_t len) {
 #else
     (void)data;
     (void)len;
+#endif
+}
+
+uint32_t wgpu_device_generation() {
+#ifdef __EMSCRIPTEN__
+    return host_wgpu_device_generation();
+#else
+    return 0;
 #endif
 }
 
