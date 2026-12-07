@@ -888,6 +888,10 @@ else()
     target_link_libraries(test_audio_downmix PRIVATE playgta6_core)
     add_test(NAME playgta6_audio_downmix_tests COMMAND test_audio_downmix)
 
+    add_executable(test_audio_downmix_and_pacing ../tests/test_audio_downmix_and_pacing.cpp)
+    target_link_libraries(test_audio_downmix_and_pacing PRIVATE playgta6_core)
+    add_test(NAME playgta6_audio_downmix_and_pacing_tests COMMAND test_audio_downmix_and_pacing)
+
     add_executable(test_xma_decoder ../tests/test_xma_decoder.cpp)
     target_link_libraries(test_xma_decoder PRIVATE playgta6_core)
     add_test(NAME playgta6_xma_decoder_tests COMMAND test_xma_decoder)
