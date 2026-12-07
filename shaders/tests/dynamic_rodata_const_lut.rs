@@ -334,8 +334,14 @@ fn exec_compute_uav(module: &Module, lid_x: u32, uav_words: usize) -> Vec<u32> {
                         _ => EvalVal::U32(l.as_u32().wrapping_sub(r.as_u32())),
                     },
                     BinaryOperator::Multiply => EvalVal::U32(l.as_u32().wrapping_mul(r.as_u32())),
-                    BinaryOperator::And => EvalVal::U32(l.as_u32() & r.as_u32()),
-                    BinaryOperator::InclusiveOr => EvalVal::U32(l.as_u32() | r.as_u32()),
+                    BinaryOperator::And => match (&l, &r) {
+                        (EvalVal::Bool(a), EvalVal::Bool(b)) => EvalVal::Bool(*a & *b),
+                        _ => EvalVal::U32(l.as_u32() & r.as_u32()),
+                    },
+                    BinaryOperator::InclusiveOr => match (&l, &r) {
+                        (EvalVal::Bool(a), EvalVal::Bool(b)) => EvalVal::Bool(*a | *b),
+                        _ => EvalVal::U32(l.as_u32() | r.as_u32()),
+                    },
                     BinaryOperator::ExclusiveOr => EvalVal::U32(l.as_u32() ^ r.as_u32()),
                     BinaryOperator::ShiftLeft => {
                         EvalVal::U32(l.as_u32().wrapping_shl(r.as_u32() & 31))
