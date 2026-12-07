@@ -77,6 +77,11 @@
     );
   }
 
+  const viewSwizzle = resolveSiblingModule(
+    'PlayGta6TextureViewSwizzle',
+    './texture_view_swizzle.js'
+  );
+
   const {
     BIND_RESOURCE_TYPE,
     GPU_BUFFER_USAGE_UNIFORM,
@@ -941,6 +946,14 @@
         }
         const effectiveTexFormat = resolveEffectiveViewFormat(texFormat, effectiveAspect);
         if (effectiveTexFormat) textureFormat = effectiveTexFormat;
+        // GpuBindGroupEntry2 offset 14: the SRV's channel order (0 = identity).
+        const swizzleCode = view.getUint16(o + 14, true);
+        if (swizzleCode !== 0 && viewSwizzle) {
+          sampledViewDesc = viewSwizzle.applySampledViewSwizzle(
+            handler, swizzleCode, sampledViewDesc, effectiveTexFormat, texObj, texMeta,
+            copyViewDescWithOverrides
+          );
+        }
         if (
           ctx.sampleTypeNonIntegers !== null &&
           isKnownNonIntegerTextureFormat(effectiveTexFormat)

@@ -682,10 +682,11 @@
     const mipCount = desc.mipLevelCount || 0;
     const baseLayer = desc.baseArrayLayer || 0;
     const layerCount = desc.arrayLayerCount || 0;
-    if (!fmt && !dim && !aspect && !baseMip && !mipCount && !baseLayer && !layerCount) {
+    const swizzled = Boolean(desc.swizzle && desc.swizzle !== 'rgba');
+    if (!fmt && !dim && !aspect && !baseMip && !mipCount && !baseLayer && !layerCount && !swizzled) {
       return 0;
     }
-    if (typeof packTextureViewKeyFn === 'function') {
+    if (typeof packTextureViewKeyFn === 'function' && !swizzled) {
       const packed = packTextureViewKeyFn(
         fmt,
         dim,
