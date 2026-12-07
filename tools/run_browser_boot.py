@@ -1804,28 +1804,17 @@ def plan_shader_staging(
                 "method": method,
             }
         )
-    interstage_primary = Path(str(shader_pack) + ".interstage.json")
-    if interstage_primary.is_file():
-        entries.append(
-            {
-                "kind": "stage_interstage",
-                "src": str(interstage_primary),
-                "dst": str(target_dir / interstage_primary.name),
-                "name": interstage_primary.name,
-                "method": method,
-            }
-        )
-    stamp_primary = Path(str(shader_pack) + ".stamp.json")
-    if stamp_primary.is_file():
-        entries.append(
-            {
-                "kind": "shader_stamp",
-                "src": str(stamp_primary),
-                "dst": str(target_dir / stamp_primary.name),
-                "name": stamp_primary.name,
-                "method": method,
-            }
-        )
+    # `.prewarm.pg6w`: pipeline warm list shipped with the pack (tools/pack_prewarm_list.py, #2419).
+    for kind, suffix in (
+        ("stage_interstage", ".interstage.json"),
+        ("shader_stamp", ".stamp.json"),
+        ("pipeline_prewarm", ".prewarm.pg6w"),
+    ):
+        side = Path(str(shader_pack) + suffix)
+        if side.is_file():
+            entries.append(
+                {"kind": kind, "src": str(side), "dst": str(target_dir / side.name), "name": side.name, "method": method}
+            )
     return entries
 
 
@@ -1840,7 +1829,7 @@ def _prune_stale_staged_shader_packs(stage_dir: Path, keep_names: set[str]) -> N
             lower = entry.name.lower()
             if (
                 lower.endswith(
-                    (".wgsl.pack", ".wgpk", ".reflect.json", ".interstage.json", ".stamp.json")
+                    (".wgsl.pack", ".wgpk", ".reflect.json", ".interstage.json", ".stamp.json", ".prewarm.pg6w")
                 )
                 and entry.is_file()
             ):
