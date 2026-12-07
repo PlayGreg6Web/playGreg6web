@@ -24,6 +24,22 @@
 // Lists record ahead of execution and may execute several times, so record time only picks the
 // slice; whether the copies run is decided per execution. A Store eviction never breaks a recorded
 // list: its segment no longer matches the slice's state and is sent again.
+//
+// Per-copy reuse across presents: the sources of most sets move between presents (rotated buffers,
+// ring offsets), so a set's exact plan is rarely seen again, while its layout (total size, header,
+// per copy destination and length) is. A new key adopts the entry of a key with the same layout that
+// was not used in the current present: same slice, same generation. The submit side keeps the build
+// state per copy (source buffer, offset, length, sequence number when it was copied): a segment whose
+// slice holds a build of its generation sends only the copies whose source moved or was written
+// since, or whose slice range was written by anything else since, plus the header if its range was
+// written. Each copy of a segment is a SetBindGroup2 + DispatchCompute of its own after the params
+// uploads and SetComputePipeline, so any subset of them can go out.
+//
+// GPU hazards: a slice is only rewritten by packets later in the device stream than the work that
+// read it, and the stream is one WebGPU queue, which orders a later pass's writes after an earlier
+// pass's reads (across submits and presents too). A set's copies run in a compute pass outside any
+// render pass, so a draw that read the earlier contents is in an earlier pass. This is the rule the
+// full re-send of a changed set already relies on; a per-copy send writes a subset of those bytes.
 
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +50,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "gpu/ro_pack_bridge.h"
@@ -95,6 +112,11 @@ struct StoreStats {
     uint64_t layout_bytes = 0;
     uint64_t layout_changed_bytes = 0;
     uint64_t layout_one_copy = 0;        // exactly one copy differs
+    // New keys that took over the entry of a key with the same layout not used in this present, and
+    // how many of their copies read the same source range as that key's.
+    uint64_t adopted = 0;
+    uint64_t adopted_copies = 0;
+    uint64_t adopted_same = 0;
 };
 
 // Slices for cached sets: 256 B aligned best-fit ranges in up to `max_slabs` slabs of `slab_bytes`
@@ -102,15 +124,16 @@ struct StoreStats {
 // this present or the previous one, then add a slab while under the cap, then evict entries of
 // the previous present; an entry used in the current present is never evicted (the set is refused
 // and gets a one-off slice instead), so when the working set exceeds the cap, a stable subset of
-// it stays cached across presents instead of LRU cycling through all of it. Not thread-safe (the
-// caller locks).
+// it stays cached across presents instead of LRU cycling through all of it. A key not in the Store
+// first adopts an entry of the same layout not used in this present (the one with the most equal
+// sources; see the header comment). Not thread-safe (the caller locks).
 class Store {
 public:
     explicit Store(uint64_t slab_bytes = kSlabBytes, uint32_t max_slabs = kAutoSlabs,
                    uint32_t max_entries = kMaxEntries);
     // The slice for `key` (`bytes` long) at record-time present `present`: its entry's (hit) or a
     // new one. `new_slab()` returns the buffer id of a new `slab_bytes` slab (0: none). False: not
-    // cached (use a one-off slice).
+    // cached (use a one-off slice). An adopted entry keeps its slice and generation (hit false).
     bool place(std::span<const uint32_t> key, uint64_t bytes, uint64_t present,
                const std::function<uint32_t()>& new_slab, Placement* out);
     const StoreStats& stats() const noexcept { return stats_; }
@@ -128,6 +151,7 @@ private:
         uint64_t gen = 0;
         uint64_t size = 0;
         uint64_t last_present = 0;
+        uint64_t layout = 0;  // layout hash (0: the key is not a build_key)
         std::list<uint32_t>::iterator lru;
         bool live = false;
     };
@@ -138,6 +162,9 @@ private:
 
     void note_use(Entry& e, uint64_t present, bool fresh = false);
     void note_layout(std::span<const uint32_t> key);
+    // The entry with `key`'s layout not used in `present` with the most equal sources, or -1.
+    int64_t adoptable(std::span<const uint32_t> key, uint64_t layout, uint64_t bytes, uint64_t present) const;
+    void erase_index(std::unordered_multimap<uint64_t, uint32_t>& map, uint64_t hash, uint32_t idx);
     bool alloc_range(uint64_t bytes, uint32_t* slab, uint64_t* offset);
     void free_range(uint32_t slab, uint64_t offset, uint64_t bytes);
     void evict(uint32_t idx);
@@ -153,17 +180,24 @@ private:
     std::unordered_multimap<uint64_t, uint32_t> by_hash_;
     std::unordered_set<uint64_t> evicted_;  // key hashes evicted (reinserts), bounded
     std::unordered_map<uint64_t, std::vector<uint32_t>> layouts_;  // layout hash -> last key, bounded
+    std::unordered_multimap<uint64_t, uint32_t> by_layout_;          // layout hash -> live entries
     std::list<uint32_t> lru_;  // front = most recent
     uint64_t next_gen_ = 1;
     StoreStats stats_;
 };
 
 // One recorded set: bytes [begin, end) of the list's stream are its header copy and entry copies.
+// A split segment (header_end != 0) is [begin, header_end) the header copy, [header_end, copies_at)
+// the copies' params uploads and SetComputePipeline, then each copy's own packets (Segments::ranges);
+// any other segment only goes out whole.
 struct Segment {
     size_t begin = 0;
     size_t end = 0;
+    size_t header_end = 0;
+    size_t copies_at = 0;
+    uint64_t header_bytes = 0;  // slice bytes the header copy writes
     Placement place;
-    uint32_t src_begin = 0;  // into Segments::sources
+    uint32_t src_begin = 0;  // into Segments::sources (and Segments::ranges)
     uint32_t src_count = 0;
     uint32_t copies = 0;
     uint64_t copy_bytes = 0;
@@ -173,19 +207,25 @@ struct SourceRange {
     uint32_t buffer_id = 0;
     uint64_t offset = 0;
     uint64_t bytes = 0;
+    uint64_t dst = 0;  // byte offset in the slice
 };
 
 // A command list's segments in stream order (cleared with the list's Reset).
 struct Segments {
     std::vector<Segment> segs;
     std::vector<SourceRange> sources;
+    std::vector<std::pair<size_t, size_t>> ranges;  // per source: its copy's stream bytes (empty: whole only)
 
     void clear() noexcept {
         segs.clear();
         sources.clear();
+        ranges.clear();
     }
     bool empty() const noexcept { return segs.empty(); }
     void add(size_t begin, size_t end, const Placement& place, const ro_pack::PackPlan& plan);
+    // A split segment; `copy_ranges` per plan copy (CopyParamsCache::emit_batch with ranges).
+    void add(size_t begin, size_t header_end, size_t end, const Placement& place, const ro_pack::PackPlan& plan,
+             std::span<const std::pair<size_t, size_t>> copy_ranges);
 };
 
 // ---- Submit side ----
@@ -265,9 +305,17 @@ struct SubmitStats {
     uint64_t skipped_copy_bytes = 0;
     uint64_t skipped_stream_bytes = 0;
     uint64_t miss_unbuilt = 0;   // slice holds no build of this entry (first build, evicted, overwritten)
-    uint64_t miss_source = 0;    // a source range was written since the build
-    uint64_t miss_slice = 0;     // the slice range was written since the build
+    uint64_t miss_source = 0;    // a copy's source moved or was written since it was built
+    uint64_t miss_slice = 0;     // the header's or a copy's slice range was written since it was built
+    uint64_t partial = 0;        // segments sent in part
+    uint64_t copies_sent = 0;
+    uint64_t header_skipped = 0; // header copies left out of partial segments
+    uint64_t copy_moved = 0;     // copies whose source buffer, offset or length differ from the build
+    uint64_t copy_written = 0;   // copies whose source range was written since
+    uint64_t copy_dest = 0;      // copies whose slice range was written since
 };
+
+enum class Send : uint8_t { None, All, Part };
 
 // Submit-time state: the tracker plus the build state of every cached slice.
 class SubmitState {
@@ -279,21 +327,31 @@ public:
             tracker_.note_stream(bytes, n);
         }
     }
-    // Whether `seg` can be left out (counts the decision).
-    bool skip(const Segment& seg, const Segments& all);
-    // `seg` was sent: its slice now holds its build.
-    void note_sent(const Segment& seg);
+    // What of `seg` goes out (counts the decision); for Part, send_header() and send_copy(i).
+    Send decide(const Segment& seg, const Segments& all);
+    bool send_header() const noexcept { return send_header_; }
+    bool send_copy(uint32_t i) const noexcept { return i < send_copy_.size() && send_copy_[i] != 0; }
+    // `seg` went out as decided: its slice now holds the builds of what was sent.
+    void note_sent(const Segment& seg, const Segments& all, Send send);
     WriteTracker& tracker() noexcept { return tracker_; }
     const SubmitStats& stats() const noexcept { return stats_; }
     // One `[ro_pack_reuse]` line with per-present averages since the previous call ("" on the first).
     std::string report_window(uint64_t presents, const StoreStats& store);
 
 private:
+    struct CopyBuilt {
+        uint32_t buffer = 0;
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+        uint64_t dst = 0;
+        uint64_t seq = 0;  // 0: not built
+    };
     struct Built {
         uint64_t size = 0;
         uint64_t gen = 0;
-        uint64_t seq = 0;
+        uint64_t seq = 0;  // header
         uint64_t present = 0;
+        std::vector<CopyBuilt> copies;
     };
     WriteTracker tracker_;
     std::unordered_map<uint32_t, std::map<uint64_t, Built>> built_;  // slab -> offset -> build
@@ -302,6 +360,8 @@ private:
     StoreStats prev_store_{};
     uint64_t prev_presents_ = 0;
     bool armed_ = false;
+    bool send_header_ = false;
+    std::vector<uint8_t> send_copy_;
 };
 
 // Writes `line` to the host log (nothing for "").
@@ -318,18 +378,52 @@ void emit_with_segments(SubmitState& state, const uint8_t* bytes, size_t n, cons
         if (s.begin > at) {
             emit(bytes + at, s.begin - at);
         }
-        if (state.skip(s, segs)) {
-            at = s.end;
+        at = s.end;
+        const Send send = state.decide(s, segs);
+        if (send == Send::None) {
             continue;
         }
         state.tracker().set_in_segment(true);
         state.tracker().note_managed(s.place.buffer_id);
-        if (s.end > s.begin) {
-            emit(bytes + s.begin, s.end - s.begin);
+        if (send == Send::All) {
+            if (s.end > s.begin) {
+                emit(bytes + s.begin, s.end - s.begin);
+            }
+        } else {
+            size_t run_begin = 0, run_end = 0;  // adjacent pieces go out as one
+            auto piece = [&](size_t b, size_t e) {
+                if (e <= b) {
+                    return;
+                }
+                if (run_end > run_begin && run_end == b) {
+                    run_end = e;
+                    return;
+                }
+                if (run_end > run_begin) {
+                    emit(bytes + run_begin, run_end - run_begin);
+                }
+                run_begin = b;
+                run_end = e;
+            };
+            if (state.send_header()) {
+                piece(s.begin, s.header_end);
+            }
+            bool params = false;
+            for (uint32_t i = 0; i < s.src_count; ++i) {
+                if (state.send_copy(i)) {
+                    if (!params) {
+                        piece(s.header_end, s.copies_at);
+                        params = true;
+                    }
+                    piece(segs.ranges[s.src_begin + i].first, segs.ranges[s.src_begin + i].second);
+                }
+            }
+            if (run_end > run_begin) {
+                emit(bytes + run_begin, run_end - run_begin);
+            }
         }
         state.tracker().set_in_segment(false);
-        state.note_sent(s);
-        at = s.end;
+        state.note_sent(s, segs, send);
     }
     if (n > at) {
         emit(bytes + at, n - at);
