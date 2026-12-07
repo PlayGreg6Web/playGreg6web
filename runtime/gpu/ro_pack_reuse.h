@@ -361,12 +361,19 @@ private:
     std::vector<const Segments*>* table_;
 };
 
-// The `[ro_pack]` and `[ro_pack_reuse]` window lines of one present (reuse's only with reuse on and a bridge).
+// The store stats `log_windows` prints. Read them before taking submit_mutex_: the bridge's stats take
+// objects_mutex_, which deferred creates hold while they wait for submit_mutex_ (#2419).
 template <typename Bridge>
-void log_windows(SubmitState& state, uint64_t presents, const Bridge* bridge) {
+StoreStats read_store(const Bridge* bridge) {
+    return enabled() && bridge != nullptr ? bridge->ro_pack_reuse_stats() : StoreStats{};
+}
+
+// The `[ro_pack]` and `[ro_pack_reuse]` window lines of one present (reuse's only with reuse on and
+// `store` set).
+inline void log_windows(SubmitState& state, uint64_t presents, const StoreStats* store) {
     ro_pack::log_window(presents);
-    if (enabled() && bridge != nullptr) {
-        log_line(state.report_window(presents, bridge->ro_pack_reuse_stats()));
+    if (enabled() && store != nullptr) {
+        log_line(state.report_window(presents, *store));
     }
 }
 
