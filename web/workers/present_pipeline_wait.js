@@ -9,7 +9,11 @@
 // runs this frame. "Expected soon" = its WGSL is already fetched and at most `maxWgslBytes`
 // (default 64 KiB); larger ones and pipelines still waiting for their ranged WGSL keep the skip.
 // The frame stops waiting once X ms of synchronous compiles were spent in it; one compile may run
-// past X (a compile cannot be cut short). Draws in other passes are never waited for.
+// past X (a compile cannot be cut short). Draws in other passes are never waited for, unless
+// `?pipelineWaitAll=1`: then a still-compiling pipeline is built in every render pass and the WGSL
+// size limit is lifted (the per-frame budget still bounds the stall). At world entry most scene
+// pipelines are still compiling; without it their draws are dropped and the scene targets stay
+// black, so whole frames present black (#2419).
 //
 // UMD: classic Web Workers (importScripts -> globalThis.PlayGta6PresentPipelineWait) and Node CommonJS.
 (function initPlayGta6PresentPipelineWait(root) {
@@ -55,7 +59,8 @@
       const opts = options && typeof options === 'object' ? options : {};
       this.budgetMs = normalizeWaitMs(opts.waitMs);
       const maxBytes = Number(opts.maxWgslBytes);
-      this.maxWgslBytes = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : DEFAULT_MAX_WGSL_BYTES;
+      this.allPasses = opts.allPasses === true;
+      this.maxWgslBytes = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : this.allPasses ? Infinity : DEFAULT_MAX_WGSL_BYTES;
       this._now = typeof opts.now === 'function' ? opts.now : defaultNowMs;
       this._log = typeof opts.log === 'function' ? opts.log : null;
       this._frame = -1;
@@ -68,7 +73,7 @@
      * pipeline was built now and is in `processor.pipelines` (the caller re-runs the draw).
      */
     tryResolve(processor, ps, pipelineId) {
-      if (this.budgetMs <= 0 || !processor || !activePassWritesSwapchain(ps)) return false;
+      if (this.budgetMs <= 0 || !processor || (!this.allPasses && !activePassWritesSwapchain(ps))) return false;
       const frame = processor.frameCount;
       if (frame !== this._frame) {
         this._frame = frame;
@@ -103,17 +108,17 @@
       const total = this.stats.ready + this.stats.notReady;
       if (this._log && (total & (total - 1)) === 0) {
         const s = this.stats;
-        this._log('info', `[pipeline_wait] budgetMs=${this.budgetMs} ready=${s.ready} notReady=${s.notReady} budgetSkips=${s.budgetSkips} tooLarge=${s.tooLarge} ranged=${s.ranged} waitedMs=${Math.round(s.waitedMs)} maxWaitMs=${Math.round(s.maxWaitMs)} frame=${frame}`);
+        this._log('info', `[pipeline_wait] budgetMs=${this.budgetMs} scope=${this.allPasses ? 'all' : 'swapchain'} ready=${s.ready} notReady=${s.notReady} budgetSkips=${s.budgetSkips} tooLarge=${s.tooLarge} ranged=${s.ranged} waitedMs=${Math.round(s.waitedMs)} maxWaitMs=${Math.round(s.maxWaitMs)} frame=${frame}`);
       }
       return ok;
     }
   }
 
-  /** Installs `processor._presentPipelineWait` when `waitMs` > 0. */
-  function installIfEnabled(processor, waitMs) {
+  /** Installs `processor._presentPipelineWait` when `waitMs` > 0; `allPasses` (`?pipelineWaitAll=1`) waits in every render pass. */
+  function installIfEnabled(processor, waitMs, allPasses) {
     if (!processor || normalizeWaitMs(waitMs) <= 0) return null;
     const log = typeof processor._logDiagnostic === 'function' ? (level, line) => processor._logDiagnostic(level, line) : null;
-    const wait = new PresentPipelineWait({ waitMs, log });
+    const wait = new PresentPipelineWait({ waitMs, log, allPasses: allPasses === true || allPasses === 1 || allPasses === '1' });
     processor._presentPipelineWait = wait;
     return wait;
   }

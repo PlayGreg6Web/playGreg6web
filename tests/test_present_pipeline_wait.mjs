@@ -105,3 +105,21 @@ test('off when waitMs is 0; installIfEnabled only installs for > 0', () => {
   assert.equal(p._presentPipelineWait, w);
   assert.equal(w.budgetMs, 16);
 });
+
+test('allPasses: builds pending pipelines in offscreen passes too, with no WGSL size limit', () => {
+  const { proc, clock, calls } = fakeProcessor({ wgslBytes: DEFAULT_MAX_WGSL_BYTES * 4 });
+  const wait = new PresentPipelineWait({ waitMs: 10, now: () => clock.t, allPasses: true });
+  assert.equal(wait.tryResolve(proc, offscreenPass(), 9), true);
+  assert.deepEqual(calls, [['render', 9]]);
+  const swapOnly = new PresentPipelineWait({ waitMs: 10, now: () => clock.t });
+  assert.equal(swapOnly.tryResolve(fakeProcessor({ wgslBytes: DEFAULT_MAX_WGSL_BYTES * 4 }).proc, swapPass(), 9), false);
+  assert.equal(swapOnly.stats.tooLarge, 1);
+});
+
+test('installIfEnabled: third argument selects all passes', () => {
+  const a = {};
+  assert.equal(installIfEnabled(a, 50, true).allPasses, true);
+  const b = {};
+  assert.equal(installIfEnabled(b, 50).allPasses, false);
+  assert.equal(installIfEnabled({}, 0, true), null);
+});
