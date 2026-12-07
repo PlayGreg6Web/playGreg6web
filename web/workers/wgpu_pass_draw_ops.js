@@ -630,6 +630,8 @@
       }
       if (activePipelineId !== null && !activePipeline && ps.specializedActiveKey === null) {
         if (ps.activePipelinePassPending || processor.isAsyncPipelinePending(activePipelineId)) {
+          // #2419 ?pipelineWaitMs (present_pipeline_wait.js): build a swapchain pass's pipeline now and re-run the draw.
+          if (processor._presentPipelineWait && processor._presentPipelineWait.tryResolve(processor, ps, activePipelineId)) { ps.activePipelinePassFormatsChecked = null; return this._executePresentRenderDrawInner(processor, drawOpName, cmd, isIndexed, indirectBuffer); }
           // W103 / #2419 / #663: still compiling; immediately promote actively-drawn render
           // pipeline to CRITICAL/DEMAND priority (zero-alloc) so it preempts queued compiles.
           this._promotePendingAsyncPipeline(processor, activePipelineId, 'render');
