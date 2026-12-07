@@ -66,6 +66,7 @@
 //!      `@group/@binding` and non-{`WorkGroup`, `Private`} globals.
 
 mod algebraic;
+mod bool_bitwise;
 mod cfg_coalesce;
 mod coalesce_locals;
 mod compact;
@@ -93,12 +94,17 @@ mod type_infer;
 mod wgsl_safety;
 
 #[cfg(test)]
+mod tests_bool_bitwise;
+#[cfg(test)]
 mod tests_compute_perf;
 #[cfg(test)]
 mod tests_dispatch_loops_coalesce;
 #[cfg(test)]
 mod tests_scoped_single_def;
 
+pub use self::bool_bitwise::{
+    lower_function_logical_ops_to_bitwise, lower_module_logical_ops_to_bitwise,
+};
 pub use self::cfg_coalesce::CfgCoalesceStats;
 pub use self::coalesce_locals::{
     CoalesceLocalsStats, coalesce_function_locals, coalesce_module_locals,

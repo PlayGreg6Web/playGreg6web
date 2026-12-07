@@ -750,8 +750,8 @@ impl<'a> ComputeInterp<'a> {
                         other => panic!("unsupported i32 binary op {other:?}"),
                     },
                     (Val::Bool(a), Val::Bool(b)) => match op {
-                        BinaryOperator::LogicalAnd => Val::Bool(*a && *b),
-                        BinaryOperator::LogicalOr => Val::Bool(*a || *b),
+                        BinaryOperator::LogicalAnd | BinaryOperator::And => Val::Bool(*a && *b),
+                        BinaryOperator::LogicalOr | BinaryOperator::InclusiveOr => Val::Bool(*a || *b),
                         BinaryOperator::Equal => Val::Bool(a == b),
                         BinaryOperator::NotEqual => Val::Bool(a != b),
                         other => panic!("unsupported bool binary op {other:?}"),

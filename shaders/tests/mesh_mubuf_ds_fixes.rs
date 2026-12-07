@@ -368,7 +368,7 @@ fn mesh_masked_lane0_still_emits_unconditional_gs_alloc_req_and_zeroes_inactive_
         .find(|l| l.contains("local_idx == 0u"))
         .unwrap_or_else(|| panic!("expected `local_idx == 0u` condition:\n{}", out.wgsl));
     assert!(
-        !lane0_cond_line.contains("exec_mask") && !alloc_if_line.contains("&&"),
+        !lane0_cond_line.contains("exec_mask") && !alloc_if_line.contains(" & "),
         "GS_ALLOC_REQ guard must NOT depend on exec_mask:\ncond: {lane0_cond_line}\nif: {alloc_if_line}\nWGSL:\n{}",
         out.wgsl
     );
@@ -382,7 +382,7 @@ fn mesh_masked_lane0_still_emits_unconditional_gs_alloc_req_and_zeroes_inactive_
         .find(|l| l.contains("select(511u, 0u,"))
         .unwrap_or_else(|| panic!("expected `select(511u, 0u, ...)` prim mask in WGSL:\n{}", out.wgsl));
     assert!(
-        prim_select_line.contains("2147483648u") && prim_select_line.contains("||"),
+        prim_select_line.contains("2147483648u") && prim_select_line.contains(" | "),
         "exp prim mask must OR `null_prim` bit 31 with inactive lane check:\nline: {prim_select_line}\nWGSL:\n{}",
         out.wgsl
     );
@@ -393,7 +393,7 @@ fn mesh_masked_lane0_still_emits_unconditional_gs_alloc_req_and_zeroes_inactive_
         .find(|l| l.trim_start().starts_with("if "))
         .unwrap_or_else(|| panic!("expected outer `if` before exp prim:\n{}", out.wgsl));
     assert!(
-        !prim_if_line.contains("exec_mask") && !prim_if_line.contains("&&"),
+        !prim_if_line.contains("exec_mask") && !prim_if_line.contains(" & "),
         "exp prim outer `if` must guard only `local_idx < max_primitives && rec_ok` (no exec guard):\nline: {prim_if_line}\nWGSL:\n{}",
         out.wgsl
     );
