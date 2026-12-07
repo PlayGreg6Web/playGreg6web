@@ -262,12 +262,43 @@ void test_audio_pacer_brief_stall_bounded_catchup() {
     }
 }
 
+// #2419: with a live consumer the output position, not wall time, paces the guest audio clock.
+void test_output_pacer_follows_consumption() {
+    using P = ga::OutputPacer;
+    // No consumer ever read the ring (native sink, headless): wall-clock periods pass unchanged.
+    {
+        P p{};
+        CHECK(p.adjust(1, 0, 0, 0) == 1);
+        CHECK(p.adjust(2, 0, 100000, 10000) == 2);
+        CHECK(p.ticks_withheld == 0 && p.periods_refilled == 0);
+    }
+    // A consumer reads: an over-full buffer withholds ticks, a low one refills, the band passes.
+    {
+        P p{};
+        CHECK(p.adjust(1, 0, 0, 0) == 1);
+        CHECK(p.adjust(1, 960, P::kHighFrames + 1, 10000) == 0);  // output behind: guest waits
+        CHECK(p.adjust(1, 1920, P::kLowFrames - 1, 20000) == 2);  // buffer low: one extra period
+        CHECK(p.adjust(1, 2880, (P::kLowFrames + P::kHighFrames) / 2, 30000) == 1);
+        CHECK(p.adjust(0, 3840, 0, 35000) == 0);  // no tick owed: nothing credited
+        CHECK(p.adjust(ga::kAudioMaxCatchupPeriods, 4800, 0, 40000) == ga::kAudioMaxCatchupPeriods);
+        CHECK(p.ticks_withheld == 1 && p.periods_refilled == 1);
+    }
+    // The consumer stops (tab suspended, worker gone): back to wall time after kConsumerIdleUs.
+    {
+        P p{};
+        CHECK(p.adjust(1, 0, 0, 0) == 1);
+        CHECK(p.adjust(1, 960, P::kHighFrames + 1, 10000) == 0);
+        CHECK(p.adjust(1, 960, P::kHighFrames + 1, 10000 + P::kConsumerIdleUs + 1) == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_lossless_headroom_and_lfe_fold();
     test_xapu_lockfree_decode_logging_and_fast_voices();
     test_audio_pacer_brief_stall_bounded_catchup();
+    test_output_pacer_follows_consumption();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_audio_downmix_and_pacing failed with %d failure(s)\n", g_failures);
         return 1;

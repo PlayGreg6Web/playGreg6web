@@ -598,6 +598,28 @@ struct AudioPacer {
     uint32_t step(int64_t now_us);
 };
 
+// #2419: the output's real consumption drives the guest audio clock, not wall time alone. The
+// browser's audio worker reads the runtime PCM ring (playgta6_audio_ring) only as the AudioWorklet
+// plays, so `read_index` advancing is the output position. While it moves, the periods the wall
+// clock owes are corrected to keep a small safety buffer (ring + staged, `buffered_frames`) in
+// [kLowFrames, kHighFrames]: above it the tick is withheld (the output has not consumed what the
+// guest already rendered), below it one extra period is credited to refill. With no consumer
+// (native WASAPI sink, headless) the wall clock is used unchanged.
+struct OutputPacer {
+    static constexpr size_t kLowFrames = 1440;    // 30 ms at 48 kHz (plus the worklet's own buffer)
+    static constexpr size_t kHighFrames = 2880;   // 60 ms
+    static constexpr int64_t kConsumerIdleUs = 200000;
+
+    uint32_t last_read_index = 0;
+    int64_t last_read_change_us = 0;
+    bool consumer_seen = false;
+    uint64_t ticks_withheld = 0;
+    uint64_t periods_refilled = 0;
+
+    // `due` periods from AudioPacer::step; returns the periods to credit now.
+    uint32_t adjust(uint32_t due, uint32_t read_index, size_t buffered_frames, int64_t now_us);
+};
+
 // Tests only: with a manual clock the 10 ms period thread is stopped and audio_engine_tick()
 // advances every started stream by one period (padding drains, the stream's event is set).
 void audio_engine_manual_clock(bool manual);

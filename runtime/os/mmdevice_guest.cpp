@@ -503,6 +503,7 @@ private:
         host_sleep::raise_timer_resolution();
         const auto origin = std::chrono::steady_clock::now();
         AudioPacer pacer{};
+        OutputPacer output_pacer{};
         pacer.step(0);  // arm first deadline at origin + kAudioPeriodUs
         // Pump any XMA voices already enabled before pg6-mmdevice attached, and sample GameInput.
         bool xma_active = playgta6::os::acp_hal_pump_once();
@@ -524,11 +525,20 @@ private:
             const auto now = std::chrono::steady_clock::now();
             const int64_t now_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(now - origin).count();
-            const uint32_t due = pacer.step(now_us);
+            const uint32_t wall_due = pacer.step(now_us);
             const bool do_xma = xma_woken || (have_xma && now >= next_xma_deadline);
             lock.unlock();
+            audio_downmix::PcmRing& ring = audio_downmix::runtime_ring();
+            const uint32_t due = output_pacer.adjust(
+                wall_due, std::atomic_ref<uint32_t>(*ring.read_index).load(std::memory_order_acquire),
+                audio_downmix::ring_readable(ring) / 2 + audio_downmix::staged_frames(), now_us);
+            if (wall_due > 0 && due == 0) {
+                audio_downmix::flush_pending(kPeriodFrames, 1);  // keep the ring fed while withheld
+            }
             if (due > 0) {
                 tick_periods(due);
+            }
+            if (wall_due > 0) {
                 // Drive GameInput press-edge latching on the 10 ms audio tick (100 Hz) rather than
                 // every 2 ms XMA wakeup (500 Hz), eliminating the dedicated `pg6-gameinput` thread.
                 playgta6::os::scarlett::sample_game_input_presses();
@@ -1960,6 +1970,26 @@ uint32_t AudioPacer::step(int64_t now_us) {
         ++catchup_bursts;
     }
     periods_emitted += due;
+    return due;
+}
+
+uint32_t OutputPacer::adjust(uint32_t due, uint32_t read_index, size_t buffered_frames, int64_t now_us) {
+    if (!consumer_seen || read_index != last_read_index) {
+        consumer_seen = consumer_seen || read_index != last_read_index;
+        last_read_index = read_index;
+        last_read_change_us = now_us;
+    }
+    if (due == 0 || !consumer_seen || now_us - last_read_change_us > kConsumerIdleUs) {
+        return due;
+    }
+    if (buffered_frames > kHighFrames) {
+        ++ticks_withheld;
+        return 0;
+    }
+    if (buffered_frames < kLowFrames && due < kAudioMaxCatchupPeriods) {
+        ++periods_refilled;
+        return due + 1;
+    }
     return due;
 }
 
