@@ -4,6 +4,7 @@
 #include "gpu/dyn_heap_arena.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/ro_pack_bridge.h"
+#include "gpu/ro_pack_direct.h"
 #include "gpu/rt_arena.h"
 #include "gpu/st_spill_bridge.h"
 
@@ -2004,6 +2005,27 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                         return false;
                                     }
                                     return true;
+                                }
+                                if (rkey == "direct" && (rp_seen & 8u) == 0) {
+                                    rp_seen |= 8u;  // [40, 41, ...]: alternates of ro_pack_direct.h
+                                    return rd.for_each_array_element(
+                                        depth + 2,
+                                        [&](bool* s3) -> bool {
+                                            uint32_t b = 0;
+                                            bool b_ok = false;
+                                            if (!rd.read_u32_field(depth + 3, &b, &b_ok)) {
+                                                *s3 = true;
+                                                return false;
+                                            }
+                                            if (!b_ok || out->ro_pack_direct >= ro_pack_direct::kMaxDirect ||
+                                                b != ro_pack_direct::kBindBase + out->ro_pack_direct) {
+                                                set_err("ro_pack.direct must list bindings 40.. in order");
+                                            } else {
+                                                ++out->ro_pack_direct;
+                                            }
+                                            return true;
+                                        },
+                                        s2);
                                 }
                                 if (rkey == "entries" && (rp_seen & 4u) == 0) {
                                     rp_seen |= 4u;
@@ -4420,7 +4442,7 @@ size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shif
                 b.binding = static_cast<uint16_t>(b.binding + shift);
             }
         }
-        r.group0_binding_shift = shift;
+        r.group0_binding_shift = static_cast<uint16_t>(shift);  // < kMaxGroup0Binding
         ++shifted;
     }
     return shifted;
@@ -4456,7 +4478,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     bool dyn_heap = false;
     std::vector<rt_residency::AddressSource> rt_sources;
     bool has_ro_pack = false;
-    uint32_t ro_pack_visibility = 0;
+    uint32_t ro_pack_visibility = 0, ro_pack_direct = 0;
     std::vector<JoinedBinding> ro_pack_joined;
     bool has_ro_pack_entries = false;
     bool has_st_spill = false;
@@ -4506,6 +4528,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                                                         ? GpuShaderStageBits::Fragment
                                                         : GpuShaderStageBits::Vertex);
             ro_pack_visibility |= stage_vis;
+            ro_pack_direct = std::max<uint32_t>(ro_pack_direct, st.reflection->ro_pack_direct);
         }
         if (st.reflection->has_st_spill || !st.reflection->st_spill_entries().empty()) {
             has_st_spill = true;
@@ -4941,6 +4964,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             return false;
         }
         layout.ro_pack = true;
+        layout.ro_pack_direct = ro_pack_direct;
         layout.ro_pack_visibility =
             ro_pack_visibility != 0
                 ? ro_pack_visibility
@@ -5876,29 +5900,6 @@ StageReflectionPoolStats stage_reflection_pool_stats() noexcept {
     s.inline_sampler_bytes = inline_sampler_pool().allocated_bytes();
     s.extended_source_bytes = binding_ext_pool().allocated_bytes();
     return s;
-}
-
-UnresolvedReasonSummary summarize_unresolved_reasons(const StageReflectionIndex& index) noexcept {
-    UnresolvedReasonSummary summary;
-    for (const auto& [hash, stage] : index) {
-        (void)hash;
-        bool stage_had_unresolved = false;
-        for (const ReflectedBinding& b : stage.bindings) {
-            if (b.source != ReflectedSource::Unresolved) {
-                continue;
-            }
-            stage_had_unresolved = true;
-            ++summary.total_unresolved_bindings;
-            const size_t ridx = static_cast<size_t>(b.unresolved_reason_kind);
-            if (ridx < summary.by_reason.size()) {
-                ++summary.by_reason[ridx];
-            }
-        }
-        if (stage_had_unresolved) {
-            ++summary.stages_with_unresolved;
-        }
-    }
-    return summary;
 }
 
 }  // namespace playgta6::gpu
