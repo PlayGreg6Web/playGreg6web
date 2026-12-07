@@ -1102,6 +1102,9 @@ else()
     add_executable(test_alias_scratch_model ../tests/test_alias_scratch_model.cpp)
     target_link_libraries(test_alias_scratch_model PRIVATE playgta6_core)
     add_test(NAME test_alias_scratch_model COMMAND test_alias_scratch_model)
+    add_executable(test_wgpu_features_and_blit_srgb ../tests/test_wgpu_features_and_blit_srgb.cpp)
+    target_link_libraries(test_wgpu_features_and_blit_srgb PRIVATE playgta6_core)
+    add_test(NAME playgta6_wgpu_features_and_blit_srgb_tests COMMAND test_wgpu_features_and_blit_srgb)
 
     # Native WebGPU executor (docs/NATIVE_EXECUTOR_DESIGN.md): consumes the packet stream with Dawn,
     # the WebGPU implementation inside Chrome (BSD-3-Clause). Off by default; when on, the official
@@ -1170,6 +1173,10 @@ else()
         if(TARGET playgta6_boot)
             target_link_libraries(playgta6_boot PRIVATE playgta6_native_exec)
             target_compile_definitions(playgta6_boot PRIVATE PLAYGTA6_NATIVE_EXECUTOR=1)
+        endif()
+        if(TARGET test_wgpu_features_and_blit_srgb)
+            target_link_libraries(test_wgpu_features_and_blit_srgb PRIVATE playgta6_native_exec)
+            target_compile_definitions(test_wgpu_features_and_blit_srgb PRIVATE PLAYGTA6_NATIVE_EXECUTOR=1)
         endif()
 
         add_executable(pg6_native_exec gpu/native_exec/pg6_native_exec_main.cpp)
@@ -1289,7 +1296,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_dawn_pooled_heap_trim test_dawn_own_heap_midsize test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_dawn_pooled_heap_trim test_dawn_own_heap_midsize test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu test_wgpu_features_and_blit_srgb playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"

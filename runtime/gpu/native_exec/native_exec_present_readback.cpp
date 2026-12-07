@@ -60,13 +60,14 @@ void NativeExecutor::Impl::encode_overlay(wgpu::CommandEncoder& enc, const wgpu:
     layout.rowsPerImage = bm.h;
     const wgpu::Extent3D size{bm.w, bm.h, 1};
     queue.WriteTexture(&dst, bm.rgba.data(), bm.rgba.size(), &layout, &size);
-    if (!blit_module) {
+    wgpu::ShaderModule& passthrough_mod = blit_cache.slot(false).module;
+    if (!passthrough_mod) {
         wgpu::ShaderSourceWGSL wgsl{};
         wgsl.code = {kBlitWgsl, WGPU_STRLEN};
         wgpu::ShaderModuleDescriptor md{};
         md.nextInChain = &wgsl;
         md.label = {"playgta6-swapchain-blit-wgsl", WGPU_STRLEN};
-        blit_module = device.CreateShaderModule(&md);
+        passthrough_mod = device.CreateShaderModule(&md);
     }
     if (!ov_sampler) {
         wgpu::SamplerDescriptor sd{};
@@ -82,13 +83,13 @@ void NativeExecutor::Impl::encode_overlay(wgpu::CommandEncoder& enc, const wgpu:
         ct.format = swap_format;
         ct.blend = &blend;
         wgpu::FragmentState fs{};
-        fs.module = blit_module;
+        fs.module = passthrough_mod;
         fs.entryPoint = {"fs_main", 7};
         fs.targetCount = 1;
         fs.targets = &ct;
         wgpu::RenderPipelineDescriptor rd{};
         rd.label = {"playgta6-overlay-pipeline", WGPU_STRLEN};
-        rd.vertex.module = blit_module;
+        rd.vertex.module = passthrough_mod;
         rd.vertex.entryPoint = {"vs_main", 7};
         rd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
         rd.primitive.cullMode = wgpu::CullMode::None;
@@ -174,7 +175,7 @@ void NativeExecutor::Impl::ensure_intermediate() {
         return;
     if (intermediate) intermediate.Destroy();  // before the new allocation, like the worker (no VRAM leak)
     have_last_frame = false;
-    blit_bind_group = nullptr;
+    blit_cache.invalidate_bind_groups();
     wgpu::TextureDescriptor td{};
     td.label = {"playgta6-swapchain-intermediate", WGPU_STRLEN};
     td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding |
@@ -191,52 +192,68 @@ void NativeExecutor::Impl::ensure_intermediate() {
 
 // WgpuSwapchain._ensureBlitPipeline / _ensureBlitBindGroup / blitToCanvasIfNeeded: a fullscreen
 // triangle sampling the intermediate texture into the canvas, inside the letterbox viewport.
-void NativeExecutor::Impl::encode_blit(wgpu::CommandEncoder& enc, const wgpu::TextureView& canvas_view) {
-    if (!blit_module) {
-        wgpu::ShaderSourceWGSL wgsl{};
-        wgsl.code = {kBlitWgsl, WGPU_STRLEN};
-        wgpu::ShaderModuleDescriptor md{};
-        md.nextInChain = &wgsl;
-        md.label = {"playgta6-swapchain-blit-wgsl", WGPU_STRLEN};
-        blit_module = device.CreateShaderModule(&md);
+// Selects passthrough (kBlitWgsl) vs IEC 61966-2-1 linear -> sRGB encode (kBlitSrgbEncodeWgsl)
+// via blit_model.h and caches pipelines in a bounded 2-slot table keyed on (target_format, apply_srgb).
+void NativeExecutor::Impl::encode_blit(wgpu::CommandEncoder& enc, const wgpu::TextureView& canvas_view,
+                                       bool target_view_is_srgb) {
+    const wgpu::TextureFormat src_fmt =
+        intermediate_format != wgpu::TextureFormat::Undefined ? intermediate_format : stream_format;
+    const uint8_t stream_code = wgpu_format_code(src_fmt);
+    const uint8_t swap_code = wgpu_format_code(swap_format);
+    const bool apply_srgb = should_apply_srgb_encode_on_blit(stream_code, swap_code, target_view_is_srgb);
+    const char* wgsl_code = blit_shader_wgsl(stream_code, swap_code, target_view_is_srgb);
+    const uint8_t target_code = target_view_is_srgb ? compatible_view_format_code(swap_code) : 0;
+    const wgpu::TextureFormat target_format = target_code != 0 ? wgpu_format(target_code) : swap_format;
+
+    if (!blit_cache.sampler) {
         wgpu::SamplerDescriptor sd{};
         sd.magFilter = wgpu::FilterMode::Linear;
         sd.minFilter = wgpu::FilterMode::Linear;
         sd.addressModeU = wgpu::AddressMode::ClampToEdge;
         sd.addressModeV = wgpu::AddressMode::ClampToEdge;
-        blit_sampler = device.CreateSampler(&sd);
+        blit_cache.sampler = device.CreateSampler(&sd);
     }
-    if (!blit_pipeline || blit_pipeline_format != swap_format) {
+    BlitPipelineSlot& slot = blit_cache.slot(apply_srgb);
+    if (!slot.module) {
+        wgpu::ShaderSourceWGSL wgsl{};
+        wgsl.code = {wgsl_code, WGPU_STRLEN};
+        wgpu::ShaderModuleDescriptor md{};
+        md.nextInChain = &wgsl;
+        md.label = {apply_srgb ? "playgta6-swapchain-blit-srgb-wgsl" : "playgta6-swapchain-blit-wgsl", WGPU_STRLEN};
+        slot.module = device.CreateShaderModule(&md);
+    }
+    if (!slot.pipeline || slot.format != target_format) {
         wgpu::ColorTargetState ct{};
-        ct.format = swap_format;
+        ct.format = target_format;
         wgpu::FragmentState fs{};
-        fs.module = blit_module;
+        fs.module = slot.module;
         fs.entryPoint = {"fs_main", 7};
         fs.targetCount = 1;
         fs.targets = &ct;
         wgpu::RenderPipelineDescriptor rd{};
-        rd.label = {"playgta6-swapchain-blit-pipeline", WGPU_STRLEN};
-        rd.vertex.module = blit_module;
+        rd.label = {apply_srgb ? "playgta6-swapchain-blit-srgb-pipeline" : "playgta6-swapchain-blit-pipeline",
+                    WGPU_STRLEN};
+        rd.vertex.module = slot.module;
         rd.vertex.entryPoint = {"vs_main", 7};
         rd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
         rd.primitive.cullMode = wgpu::CullMode::None;
         rd.fragment = &fs;
-        blit_pipeline = device.CreateRenderPipeline(&rd);
-        blit_pipeline_format = swap_format;
-        blit_bind_group = nullptr;
+        slot.pipeline = device.CreateRenderPipeline(&rd);
+        slot.format = target_format;
+        slot.bind_group = nullptr;
     }
-    if (!blit_bind_group) {
+    if (!slot.bind_group) {
         wgpu::BindGroupEntry e[2]{};
         e[0].binding = 0;
         e[0].textureView = intermediate_view;
         e[1].binding = 1;
-        e[1].sampler = blit_sampler;
+        e[1].sampler = blit_cache.sampler;
         wgpu::BindGroupDescriptor bd{};
-        bd.label = {"playgta6-swapchain-blit-bg", WGPU_STRLEN};
-        bd.layout = blit_pipeline.GetBindGroupLayout(0);
+        bd.label = {apply_srgb ? "playgta6-swapchain-blit-srgb-bg" : "playgta6-swapchain-blit-bg", WGPU_STRLEN};
+        bd.layout = slot.pipeline.GetBindGroupLayout(0);
         bd.entryCount = 2;
         bd.entries = e;
-        blit_bind_group = device.CreateBindGroup(&bd);
+        slot.bind_group = device.CreateBindGroup(&bd);
     }
     wgpu::RenderPassColorAttachment a{};
     a.view = canvas_view;
@@ -254,8 +271,8 @@ void NativeExecutor::Impl::encode_blit(wgpu::CommandEncoder& enc, const wgpu::Te
     if (r.w && r.h) {
         pass.SetViewport(static_cast<float>(r.x), static_cast<float>(r.y), static_cast<float>(r.w),
                          static_cast<float>(r.h), 0.0f, 1.0f);
-        pass.SetPipeline(blit_pipeline);
-        pass.SetBindGroup(0, blit_bind_group);
+        pass.SetPipeline(slot.pipeline);
+        pass.SetBindGroup(0, slot.bind_group);
         pass.Draw(3);
     }
     pass.End();
