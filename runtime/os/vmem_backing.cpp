@@ -900,6 +900,21 @@ void erase_lazy_range_locked(uintptr_t lo, uintptr_t hi,
     g_lazy_range_count.store(g_lazy_ranges.size(), std::memory_order_release);
 }
 
+// True when the OS mapping at `addr` now permits `access` (0 read, 1 write): another thread
+// materialized the page after this one faulted, so the access can be retried. Cold-parked, guard,
+// and externally re-protected pages stay false and pass to the next handler instead of livelocking.
+bool os_access_now_permitted(uintptr_t addr, ULONG_PTR access) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    const DWORD prot = mbi.Protect;
+    const bool write_ok = (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE);
+    const bool read_ok = write_ok || prot == PAGE_READONLY || prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READ ||
+                         prot == PAGE_EXECUTE_WRITECOPY;
+    return access == 1 ? write_ok : read_ok;
+}
+
 LONG CALLBACK lazy_commit_fault(EXCEPTION_POINTERS* info) {
     const EXCEPTION_RECORD* rec = info->ExceptionRecord;
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) {
@@ -914,19 +929,27 @@ LONG CALLBACK lazy_commit_fault(EXCEPTION_POINTERS* info) {
     if (access == 1 && cold_unpark_at(static_cast<uintptr_t>(rec->ExceptionInformation[1]))) {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    if (g_lazy_range_count.load(std::memory_order_acquire) == 0) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
     const uintptr_t addr = static_cast<uintptr_t>(rec->ExceptionInformation[1]);
+    // No range covering addr: the page may have been materialized by another thread after this
+    // access faulted and its range then dropped as fully materialized (a protect/decommit/commit
+    // split elsewhere re-slices every overlapping range). Retry when the page is accessible now.
+    const auto uncovered = [&] {
+        return os_access_now_permitted(addr, access) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    };
+    if (g_lazy_range_count.load(std::memory_order_acquire) == 0) {
+        return uncovered();
+    }
     std::shared_lock<std::shared_mutex> table_lock(g_lazy_mutex);
     auto it = g_lazy_ranges.upper_bound(addr);
     if (it == g_lazy_ranges.begin()) {
-        return EXCEPTION_CONTINUE_SEARCH;
+        table_lock.unlock();
+        return uncovered();
     }
     --it;
     LazyRange& r = *it->second;
     if (addr < r.lo || addr >= r.hi) {
-        return EXCEPTION_CONTINUE_SEARCH;
+        table_lock.unlock();
+        return uncovered();
     }
     // Enforce guest protection before committing: a write to ReadOnly or any access to NoAccess
     // must remain a genuine access violation.
@@ -941,18 +964,7 @@ LONG CALLBACK lazy_commit_fault(EXCEPTION_POINTERS* info) {
         // guard, or externally re-protected pages do not livelock).
         range_lock.unlock();
         table_lock.unlock();
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
-            mbi.State == MEM_COMMIT) {
-            const DWORD prot = mbi.Protect;
-            const bool write_ok = (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE);
-            const bool read_ok = write_ok || prot == PAGE_READONLY || prot == PAGE_WRITECOPY ||
-                                 prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_WRITECOPY;
-            if (access == 1 ? write_ok : read_ok) {
-                return EXCEPTION_CONTINUE_EXECUTION;
-            }
-        }
-        return EXCEPTION_CONTINUE_SEARCH;
+        return os_access_now_permitted(addr, access) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
     }
     const uintptr_t page_addr = addr & ~(uintptr_t{kPageSize} - 1);
     const uintptr_t gran_base = page_addr & ~(uintptr_t{kLazyFaultGranule} - 1);
