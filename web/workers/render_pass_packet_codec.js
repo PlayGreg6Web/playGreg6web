@@ -269,10 +269,12 @@
     const mipCount = desc.mipLevelCount || 0;
     const baseLayer = desc.baseArrayLayer || 0;
     const layerCount = desc.arrayLayerCount || 0;
-    if (!fmt && !dim && !aspect && !baseMip && !mipCount && !baseLayer && !layerCount) {
+    const swizzle = desc.swizzle && desc.swizzle !== 'rgba' ? desc.swizzle : '';
+    if (!fmt && !dim && !aspect && !baseMip && !mipCount && !baseLayer && !layerCount && !swizzle) {
       return '';
     }
-    return `${fmt}|${dim}|${aspect}|${baseMip}|${mipCount}|${baseLayer}|${layerCount}`;
+    const key = `${fmt}|${dim}|${aspect}|${baseMip}|${mipCount}|${baseLayer}|${layerCount}`;
+    return swizzle ? `${key}|${swizzle}` : key;
   }
 
   // W101/W354: normalize a setBindGroup dynamicOffsets argument (Array / typed array / null) into a

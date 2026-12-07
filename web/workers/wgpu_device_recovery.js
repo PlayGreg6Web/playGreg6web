@@ -445,6 +445,8 @@
     'dual-source-blending',
     'depth-clip-control',
     'indirect-first-instance',
+    // GPUTextureViewDescriptor.swizzle for D3D12 SRV component mappings (texture_view_swizzle.js).
+    'texture-component-swizzle',
   ]);
 
   const OPTIONAL_ADAPTER_LIMIT_SPECS = Object.freeze([

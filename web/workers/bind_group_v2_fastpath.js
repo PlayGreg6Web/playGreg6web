@@ -320,11 +320,19 @@
       out.arrayLayerCount = viewDesc.arrayLayerCount;
       hasAny = true;
     }
+    if (typeof viewDesc.swizzle === 'string' && viewDesc.swizzle !== '') {
+      out.swizzle = viewDesc.swizzle;
+      hasAny = true;
+    }
     return hasAny ? Object.freeze(out) : EMPTY_FROZEN_VIEW_DESC;
   }
 
   function internTextureViewDesc(viewDesc) {
     if (!viewDesc || typeof viewDesc !== 'object') return EMPTY_FROZEN_VIEW_DESC;
+    // Swizzled views are rare; the packed intern key has no room for the swizzle.
+    if (typeof viewDesc.swizzle === 'string' && viewDesc.swizzle !== '') {
+      return cloneCleanViewDesc(viewDesc);
+    }
     const fmt = typeof viewDesc.format === 'string' && viewDesc.format !== 'undefined' ? viewDesc.format : '';
     const dim = typeof viewDesc.dimension === 'string' && viewDesc.dimension !== 'undefined' ? viewDesc.dimension : '';
     const asp = typeof viewDesc.aspect === 'string' && viewDesc.aspect !== 'undefined' ? viewDesc.aspect : '';
