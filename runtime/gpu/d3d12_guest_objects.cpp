@@ -19,6 +19,7 @@
 #include "gpu/descriptor_words.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/pipeline_prewarm.h"
+#include "gpu/ro_pack_cap.h"
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
 #include "gpu/indirect_writer_trace.h"
@@ -1476,6 +1477,7 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
             !line.empty()) {
             os::log(line);
             os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
+            ro_pack::log_window(presented);
         }
         ring_span_guard_.end_span();
         const RingSpanStats& rs = ring_span_guard_.stats();

@@ -44,6 +44,8 @@ mod ir_globals;
 mod limits;
 #[path = "binding_pack_ro_coalesce.rs"]
 mod ro_coalesce;
+#[path = "binding_pack_ro_direct.rs"]
+mod ro_direct;
 #[path = "binding_pack_ro_pack.rs"]
 mod ro_pack;
 #[path = "binding_pack_st_spill.rs"]
@@ -99,6 +101,7 @@ pub use self::limits::{
 use self::limits::RUNTIME_OWNED_GROUP;
 pub use self::ro_coalesce::coalesce_readonly_storage_buffers_with_offsets;
 use self::ro_coalesce::coalesce_root_constant_readonly_storage_buffers;
+pub use self::ro_direct::{RO_DIRECT_FLAG, RO_DIRECT_GLOBAL_PREFIX};
 pub use self::ro_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4, RO_PACK_GLOBAL_NAME};
 pub use self::st_spill::{
     ST_SPILL_FN_STORE_RAW, ST_SPILL_GLOBAL_NAME, naga_storage_format_to_wgpu_code,
@@ -665,7 +668,7 @@ pub fn compact_module_bindings_with_packs(
     }
 
     // Step 8: Lossless over-limit read-only buffer compaction (`ro_pack`, `@group(3) @binding(5)`).
-    let ro_pack =
+    let mut ro_pack =
         ro_pack::pack_over_limit_readonly_buffers(module, bindings, rt_arena, has_mesh_output, limits);
 
     // Step 9: Lossless over-limit write-only storage-texture spill (`st_spill`, `@group(3) @binding(6)`).
@@ -676,6 +679,19 @@ pub fn compact_module_bindings_with_packs(
         has_mesh_output,
         limits,
     );
+
+    // Step 10: spend the storage-buffer slots left over on `ro_pack` direct alternates
+    // (`@group(3) @binding(40 + j)`), so the runtime can bind large packed views instead of copying.
+    if let Some(rp) = ro_pack.as_mut() {
+        ro_direct::add_ro_pack_direct_alternates(
+            module,
+            bindings,
+            rt_arena,
+            has_mesh_output,
+            limits,
+            rp,
+        );
+    }
 
     (stats, ro_pack, st_spill)
 }

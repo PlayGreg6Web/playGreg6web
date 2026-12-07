@@ -98,6 +98,17 @@ struct PackPlan {
     uint64_t total_bytes = 0;            // total_words * 4 (16-byte aligned, >= 16)
     uint32_t non_zero_entries = 0;
     uint32_t zero_entries = 0;
+    // Size accounting (ro_pack_cap.h): a view copied shorter than its size is truncated (the shader
+    // reads 0 past the copied length) by the per-entry or per-set cap.
+    uint32_t truncated_entries = 0;
+    uint64_t truncated_bytes = 0;      // view bytes past the copied length
+    uint64_t copied_bytes = 0;
+    uint64_t view_bytes = 0;           // sum of the views' sizes
+    uint64_t max_view_bytes = 0;
+    uint32_t over_default_entries = 0; // views larger than kDefaultMaxEntryBytes
+    uint64_t over_default_bytes = 0;
+    uint32_t direct_entries = 0;       // views bound in place to a direct alternate (ro_pack_direct.h)
+    uint64_t direct_bytes = 0;         // bytes those bindings expose (not copied)
 
     void clear() noexcept {
         header_words.clear();
@@ -108,6 +119,15 @@ struct PackPlan {
         total_bytes = 0;
         non_zero_entries = 0;
         zero_entries = 0;
+        truncated_entries = 0;
+        truncated_bytes = 0;
+        copied_bytes = 0;
+        view_bytes = 0;
+        max_view_bytes = 0;
+        over_default_entries = 0;
+        over_default_bytes = 0;
+        direct_entries = 0;
+        direct_bytes = 0;
     }
 };
 
