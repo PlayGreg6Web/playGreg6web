@@ -364,6 +364,30 @@ def _send_batch_binary_response(handler: Any, results: Sequence[tuple[int, int, 
         raise
 
 
+def parse_batch_range_entry(item: Any) -> tuple[str, int, int] | None:
+    """Parse one `POST /__pg6_range_batch` entry into `(path, start, length)` or `None` if invalid.
+
+    Canonical schema is `{path, start, length}` (preserving per-entry 416 handling for
+    out-of-range start/length). When `length` is omitted, inclusive `{path, start, end}` is
+    accepted as a backwards-compatible fallback (`end >= start >= 0 -> length = end - start + 1`).
+    """
+    if not isinstance(item, dict):
+        return None
+    p = item.get("path")
+    s = item.get("start")
+    if not isinstance(p, str) or not isinstance(s, int) or isinstance(s, bool):
+        return None
+    if "length" in item:
+        length = item["length"]
+        if not isinstance(length, int) or isinstance(length, bool):
+            return None
+        return (p, s, length)
+    end = item.get("end")
+    if not isinstance(end, int) or isinstance(end, bool) or s < 0 or end < s:
+        return None
+    return (p, s, end - s + 1)
+
+
 def _read_batch_request_ranges(handler: Any, is_disconnect_fn: Any) -> dict[str, list[tuple[int, int, int]]] | None:
     content_length, len_status, len_msg = handler._parse_content_length()
     if content_length is None:
@@ -411,10 +435,14 @@ def _read_batch_request_ranges(handler: Any, is_disconnect_fn: Any) -> dict[str,
         if not isinstance(item, dict):
             handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "each range entry must be an object"})
             return None
-        p, s, l = item.get("path"), item.get("start"), item.get("length")
-        if not isinstance(p, str) or not isinstance(s, int) or isinstance(s, bool) or not isinstance(l, int) or isinstance(l, bool):
-            handler._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "each range entry requires string path and int start/length"})
+        parsed = parse_batch_range_entry(item)
+        if parsed is None:
+            handler._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": "each range entry requires string path and int start/length (or non-negative int start <= end)"},
+            )
             return None
+        p, s, l = parsed
         groups.setdefault(p, []).append((idx, s, l))
     return groups
 
@@ -491,6 +519,7 @@ __all__ = [
     "DEFAULT_CONN_BORROWED_HANDLES_MAX", "MAX_BATCH_RANGES", "MAX_BATCH_REQUEST_BYTES",
     "MAX_BATCH_TOTAL_BYTES", "RANGE_BATCH_ALLOWED_METHODS", "RANGE_BATCH_MAGIC", "RANGE_BATCH_URL",
     "acquire_pinned_or_cached_handle", "decode_range_batch_response", "encode_range_batch_response",
-    "handle_range_batch_post", "invalidate_immutable_stat", "recheck_stat_after_ttl_failure",
-    "release_all_conn_handles", "unpin_conn_handle", "validate_batch_entry_path",
+    "handle_range_batch_post", "invalidate_immutable_stat", "parse_batch_range_entry",
+    "recheck_stat_after_ttl_failure", "release_all_conn_handles", "unpin_conn_handle",
+    "validate_batch_entry_path",
 ]
