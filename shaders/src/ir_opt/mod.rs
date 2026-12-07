@@ -66,6 +66,7 @@
 //!      `@group/@binding` and non-{`WorkGroup`, `Private`} globals.
 
 mod algebraic;
+mod cfg_coalesce;
 mod coalesce_locals;
 mod compact;
 mod cse;
@@ -74,6 +75,7 @@ mod dead_locals;
 mod dead_module_items;
 mod dead_stores;
 mod dispatch_cfg;
+mod dispatch_loops;
 mod expr_depth;
 mod hoist;
 mod hoist_ro_loads;
@@ -91,7 +93,10 @@ mod wgsl_safety;
 
 #[cfg(test)]
 mod tests_compute_perf;
+#[cfg(test)]
+mod tests_dispatch_loops_coalesce;
 
+pub use self::cfg_coalesce::CfgCoalesceStats;
 pub use self::coalesce_locals::{
     CoalesceLocalsStats, coalesce_function_locals, coalesce_module_locals,
 };
@@ -112,6 +117,7 @@ use naga::{
     Module, Override, Scalar, Span, Statement, Type, TypeInner, UniqueArena,
 };
 
+use self::cfg_coalesce::coalesce_cfg_non_interfering_locals;
 use self::coalesce_locals::{coalesce_non_interfering_locals, promote_single_def_locals};
 use self::compact::compact_live_expressions_and_emits;
 use self::cse::eliminate_common_subexpressions;
@@ -135,6 +141,11 @@ use self::simplify::{collapse_single_use_chained_bitcasts, simplify_expressions}
 
 /// Maximum fixed-point optimization iterations per function.
 const MAX_OPT_PASSES: usize = 12;
+
+/// Minimum surviving `LocalVariable` count before running full structured-CFG interference-graph
+/// coloring (`cfg_coalesce`). Functions with fewer than 6 locals have zero GPU VGPR spill
+/// pressure, so skipping coloring avoids unnecessary WAR/WAW serialization on tiny kernels.
+const CFG_COALESCE_MIN_LOCALS: usize = 6;
 
 /// Sanitized counters summarizing Naga IR optimizations applied to a shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -735,7 +746,12 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
     // Post-fixpoint pass: coalesce trivial copy pairs and non-interfering same-type locals AFTER
     // all forwarding, DSE, and scalar retyping have converged (#2419).
     let coalesce_stats = coalesce_non_interfering_locals(func);
-    if !coalesce_stats.is_zero() {
+    let cfg_coalesce_stats = if func.local_variables.len() >= CFG_COALESCE_MIN_LOCALS {
+        coalesce_cfg_non_interfering_locals(ctx.types, func)
+    } else {
+        CfgCoalesceStats::default()
+    };
+    if !coalesce_stats.is_zero() || !cfg_coalesce_stats.is_zero() {
         let mut coalesce_cleanup = IrOptStats::default();
         compact_live_expressions_and_emits(func, &mut coalesce_cleanup);
         total.merge_from(coalesce_cleanup);
