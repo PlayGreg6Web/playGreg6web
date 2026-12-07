@@ -19,56 +19,10 @@ use super::{
 };
 use crate::lift::{BitIntrinsic, Support};
 
-/// `pdep`: scatters the low bits of `src` to the set bits of `mask` (lowest first).
-pub(in crate::lift) const PDEP_IR: &str = "\
-define internal i64 @__playgta6_pdep(i64 %src, i64 %mask) unnamed_addr nounwind readnone willreturn #0 {
-entry:
-  br label %loop
-loop:
-  %m = phi i64 [ %mask, %entry ], [ %m.next, %body ]
-  %s = phi i64 [ %src, %entry ], [ %s.next, %body ]
-  %r = phi i64 [ 0, %entry ], [ %r.next, %body ]
-  %done = icmp eq i64 %m, 0
-  br i1 %done, label %exit, label %body
-body:
-  %neg = sub i64 0, %m
-  %low = and i64 %m, %neg
-  %take = trunc i64 %s to i1
-  %add = select i1 %take, i64 %low, i64 0
-  %r.next = or i64 %r, %add
-  %m.next = xor i64 %m, %low
-  %s.next = lshr i64 %s, 1
-  br label %loop
-exit:
-  ret i64 %r
-}
-";
+#[path = "pdep_pext.rs"]
+mod pdep_pext;
 
-/// `pext`: gathers the bits of `src` at the set bits of `mask` into the low bits.
-pub(in crate::lift) const PEXT_IR: &str = "\
-define internal i64 @__playgta6_pext(i64 %src, i64 %mask) unnamed_addr nounwind readnone willreturn #0 {
-entry:
-  br label %loop
-loop:
-  %m = phi i64 [ %mask, %entry ], [ %m.next, %body ]
-  %k = phi i64 [ 1, %entry ], [ %k.next, %body ]
-  %r = phi i64 [ 0, %entry ], [ %r.next, %body ]
-  %done = icmp eq i64 %m, 0
-  br i1 %done, label %exit, label %body
-body:
-  %neg = sub i64 0, %m
-  %low = and i64 %m, %neg
-  %hit = and i64 %src, %low
-  %take = icmp ne i64 %hit, 0
-  %add = select i1 %take, i64 %k, i64 0
-  %r.next = or i64 %r, %add
-  %m.next = xor i64 %m, %low
-  %k.next = shl i64 %k, 1
-  br label %loop
-exit:
-  ret i64 %r
-}
-";
+pub(in crate::lift) use pdep_pext::{PDEP_IR, PEXT_IR};
 
 impl FunctionLifter<'_> {
     /// Emits a call to `llvm.<kind>.iN` (`cttz`/`ctlz` with a defined result for zero).
@@ -729,11 +683,12 @@ impl FunctionLifter<'_> {
                 } else if m == M::Pdep && cs == Some(mask(bits)) {
                     msk
                 } else if let (Some(vs), Some(vm)) = (cs, cm) {
-                    imm(eval_const_pdep_pext(m == M::Pdep, vs, vm, bits), bits)
-                } else if let Some(m_val) = cm
-                    && let Some(fast) = self.try_const_pdep_pext(m == M::Pdep, &s, m_val, bits)
-                {
-                    fast
+                    imm(
+                        pdep_pext::eval_const_pdep_pext(m == M::Pdep, vs, vm, bits),
+                        bits,
+                    )
+                } else if let Some(m_val) = cm {
+                    self.try_const_pdep_pext(m == M::Pdep, &s, m_val, bits)
                 } else {
                     let (ws, wm) = if bits == 64 {
                         (s, msk)
@@ -764,30 +719,34 @@ impl FunctionLifter<'_> {
 
     /// Fast path for `pdep`/`pext` with a compile-time constant mask `m_val`:
     /// - `0` -> `0`, `all_ones(bits)` -> `src`
-    /// - 1..=4 contiguous runs of 1-bits -> direct shift + mask + or sequence without calling
-    ///   `@__playgta6_pdep`/`@__playgta6_pext`.
+    /// - 1..=4 contiguous runs of 1-bits -> direct shift + mask + or sequence.
+    /// - >4 runs (e.g. Morton masks `0x5555...` / `0xAAAA...`) -> precomputed parallel-prefix
+    ///   stage masks `mv[0..6]` emitted inline for non-zero stages only (zero runtime prefix-XOR,
+    ///   zero `@__playgta6_pdep`/`@__playgta6_pext` helper call).
     fn try_const_pdep_pext(
         &mut self,
         is_pdep: bool,
         src: &str,
         m_val: u64,
         bits: u32,
-    ) -> Option<String> {
+    ) -> String {
         let full = mask(bits);
         let m_val = m_val & full;
         if m_val == 0 {
-            return Some("0".to_string());
+            return "0".to_string();
         }
         if m_val == full {
-            return Some(src.to_string());
+            return src.to_string();
         }
         // Decompose `m_val` into up to 4 contiguous runs `(pos, len)` from LSB to MSB.
         let mut runs: [(u32, u32); 4] = [(0, 0); 4];
         let mut run_count = 0usize;
         let mut rem = m_val;
+        let mut too_many_runs = false;
         while rem != 0 {
             if run_count == runs.len() {
-                return None;
+                too_many_runs = true;
+                break;
             }
             let start = rem.trailing_zeros();
             let shifted = rem >> start;
@@ -800,42 +759,123 @@ impl FunctionLifter<'_> {
             rem &= !(mask(len) << start);
         }
         let t = ty(bits);
-        let mut packed_pos = 0u32;
-        let mut acc: Option<String> = None;
-        for &(pos, len) in &runs[..run_count] {
-            let shift = pos - packed_pos;
-            let part = if is_pdep {
-                let shifted = if shift == 0 {
-                    src.to_string()
+        if !too_many_runs {
+            let mut packed_pos = 0u32;
+            let mut acc: Option<String> = None;
+            for &(pos, len) in &runs[..run_count] {
+                let shift = pos - packed_pos;
+                let part = if is_pdep {
+                    let shifted = if shift == 0 {
+                        src.to_string()
+                    } else {
+                        self.val(&format!("shl {t} {src}, {shift}"))
+                    };
+                    if packed_pos == 0 && pos + len == bits {
+                        shifted
+                    } else {
+                        let cm = imm(mask(len) << pos, bits);
+                        self.val(&format!("and {t} {shifted}, {cm}"))
+                    }
                 } else {
-                    self.val(&format!("shl {t} {src}, {shift}"))
+                    let shifted = if shift == 0 {
+                        src.to_string()
+                    } else {
+                        self.val(&format!("lshr {t} {src}, {shift}"))
+                    };
+                    if packed_pos == 0 && pos + len == bits {
+                        shifted
+                    } else {
+                        let cm = imm(mask(len) << packed_pos, bits);
+                        self.val(&format!("and {t} {shifted}, {cm}"))
+                    }
                 };
-                if packed_pos == 0 && pos + len == bits {
-                    shifted
-                } else {
-                    let cm = imm(mask(len) << pos, bits);
-                    self.val(&format!("and {t} {shifted}, {cm}"))
-                }
-            } else {
-                let shifted = if shift == 0 {
-                    src.to_string()
-                } else {
-                    self.val(&format!("lshr {t} {src}, {shift}"))
-                };
-                if packed_pos == 0 && pos + len == bits {
-                    shifted
-                } else {
-                    let cm = imm(mask(len) << packed_pos, bits);
-                    self.val(&format!("and {t} {shifted}, {cm}"))
-                }
-            };
-            acc = Some(match acc {
-                Some(prev) => self.val(&format!("or {t} {prev}, {part}")),
-                None => part,
-            });
-            packed_pos += len;
+                acc = Some(match acc {
+                    Some(prev) => self.val(&format!("or {t} {prev}, {part}")),
+                    None => part,
+                });
+                packed_pos += len;
+            }
+            return acc.unwrap_or_else(|| "0".to_string());
         }
-        acc
+
+        // >4 runs: emit only the non-zero precomputed butterfly stages inline.
+        let stages = pdep_pext::stage_masks(m_val, bits);
+        let stage_count = if bits == 32 { 5 } else { 6 };
+        if is_pdep {
+            let mut active = [(0u32, 0u64); 6];
+            let mut active_len = 0usize;
+            for i in (0..stage_count).rev() {
+                let mv = stages[i].0;
+                if mv != 0 {
+                    active[active_len] = (1u32 << i, mv);
+                    active_len += 1;
+                }
+            }
+            let mut x = src.to_string();
+            for (idx, &(s, mv)) in active[..active_len].iter().enumerate() {
+                let is_last = idx + 1 == active_len;
+                let moved_mask = if is_last { mv & m_val } else { mv };
+                let keep_mask = if is_last {
+                    (!mv) & m_val
+                } else {
+                    (!mv) & full
+                };
+                let shifted = self.val(&format!("shl {t} {x}, {s}"));
+                let cmv = imm(moved_mask, bits);
+                let moved = self.val(&format!("and {t} {shifted}, {cmv}"));
+                x = if keep_mask == 0 {
+                    moved
+                } else {
+                    let ckeep = imm(keep_mask, bits);
+                    let kept = self.val(&format!("and {t} {x}, {ckeep}"));
+                    self.val(&format!("or {t} {kept}, {moved}"))
+                };
+            }
+            if active_len == 0 {
+                let cm0 = imm(m_val, bits);
+                self.val(&format!("and {t} {x}, {cm0}"))
+            } else {
+                x
+            }
+        } else {
+            let mut x = src.to_string();
+            let mut masked_src = false;
+            for (i, &(mv, stage_m)) in stages[..stage_count].iter().enumerate() {
+                if mv == 0 {
+                    continue;
+                }
+                let s = 1u32 << i;
+                if !masked_src {
+                    masked_src = true;
+                    if mv == m_val {
+                        let cm0 = imm(m_val, bits);
+                        let masked = self.val(&format!("and {t} {x}, {cm0}"));
+                        x = self.val(&format!("lshr {t} {masked}, {s}"));
+                    } else {
+                        let cmv = imm(mv, bits);
+                        let t_val = self.val(&format!("and {t} {x}, {cmv}"));
+                        let moved = self.val(&format!("lshr {t} {t_val}, {s}"));
+                        let ckeep = imm(m_val & !mv, bits);
+                        let kept = self.val(&format!("and {t} {x}, {ckeep}"));
+                        x = self.val(&format!("or {t} {kept}, {moved}"));
+                    }
+                } else if mv == stage_m {
+                    x = self.val(&format!("lshr {t} {x}, {s}"));
+                } else {
+                    let cmv = imm(mv, bits);
+                    let t_val = self.val(&format!("and {t} {x}, {cmv}"));
+                    let moved = self.val(&format!("lshr {t} {t_val}, {s}"));
+                    let kept = self.val(&format!("xor {t} {x}, {t_val}"));
+                    x = self.val(&format!("or {t} {kept}, {moved}"));
+                }
+            }
+            if !masked_src {
+                let cm0 = imm(m_val, bits);
+                self.val(&format!("and {t} {x}, {cm0}"))
+            } else {
+                x
+            }
+        }
     }
 
     fn set_sign_zero(&mut self, r: &str, bits: u32) {
@@ -1336,33 +1376,4 @@ impl FunctionLifter<'_> {
         }
         self.write_op(ins, 0, &r, bits)
     }
-}
-
-/// Evaluates `pdep`/`pext` at lift time when both `src` and `m_val` are compile-time constants.
-fn eval_const_pdep_pext(is_pdep: bool, src: u64, m_val: u64, bits: u32) -> u64 {
-    let full = mask(bits);
-    let mut m = m_val & full;
-    let mut s = src & full;
-    let mut res = 0u64;
-    if is_pdep {
-        while m != 0 {
-            let low = m & m.wrapping_neg();
-            if (s & 1) != 0 {
-                res |= low;
-            }
-            m ^= low;
-            s >>= 1;
-        }
-    } else {
-        let mut k = 1u64;
-        while m != 0 {
-            let low = m & m.wrapping_neg();
-            if (s & low) != 0 {
-                res |= k;
-            }
-            m ^= low;
-            k <<= 1;
-        }
-    }
-    res & full
 }

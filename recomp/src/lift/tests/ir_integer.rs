@@ -784,15 +784,24 @@ fn r71_bit_ops_const_fast_paths_lzcnt_tzcnt_mulx_and_adcx_adox() {
         "1..=4 run constant masks must bypass loop helpers:\n{pext_fast}"
     );
 
-    // 3. `pext` with >4 runs (`0x5555_5555_5555_5555`) falls back to `@__playgta6_pext`.
+    // 3. `pext` with >4-run constant mask (`0x5555_5555_5555_5555`) inlines via butterfly stages;
+    //    dynamic masks call the branch-free `@__playgta6_pext` helper.
     let pext_many = module_ir(|a| {
         a.mov(r8, 0x5555_5555_5555_5555u64)?;
         a.pext(rax, rcx, r8)?;
         a.ret()
     });
     assert!(
-        pext_many.contains("@__playgta6_pext("),
-        ">4 runs mask must keep helper call:\n{pext_many}"
+        !pext_many.contains("@__playgta6_pext("),
+        ">4 runs constant mask should inline butterfly stages:\n{pext_many}"
+    );
+    let pext_dyn = module_ir(|a| {
+        a.pext(rax, rcx, r8)?;
+        a.ret()
+    });
+    assert!(
+        pext_dyn.contains("@__playgta6_pext("),
+        "dynamic mask must call @__playgta6_pext:\n{pext_dyn}"
     );
 
     // 4. `lzcnt`/`tzcnt` compute ZF from `src` directly (breaking dependency on ctlz/cttz).

@@ -83,33 +83,77 @@ struct Fma {
 }
 
 fn fma(m: Mnemonic) -> Option<Fma> {
+    use Elem::{F32, F64};
     use FmaOrder::*;
-    let name = format!("{m:?}");
-    let rest = name.strip_prefix("Vf")?;
-    let (kind, rest) = ["maddsub", "msubadd", "nmadd", "nmsub", "madd", "msub"]
-        .iter()
-        .find_map(|k| rest.strip_prefix(k).map(|r| (*k, r)))?;
-    let (order, suffix) = if let Some(r) = rest.strip_prefix("132") {
-        (O132, r)
-    } else if let Some(r) = rest.strip_prefix("213") {
-        (O213, r)
-    } else {
-        (O231, rest.strip_prefix("231")?)
-    };
-    let (e, scalar) = match suffix {
-        "ps" => (Elem::F32, false),
-        "pd" => (Elem::F64, false),
-        "ss" => (Elem::F32, true),
-        "sd" => (Elem::F64, true),
+    use Mnemonic as M;
+    const ADD: (bool, [bool; 2]) = (false, [false, false]);
+    const SUB: (bool, [bool; 2]) = (false, [true, true]);
+    const NADD: (bool, [bool; 2]) = (true, [false, false]);
+    const NSUB: (bool, [bool; 2]) = (true, [true, true]);
+    const ADDSUB: (bool, [bool; 2]) = (false, [true, false]);
+    const SUBADD: (bool, [bool; 2]) = (false, [false, true]);
+    let (order, (neg_product, neg_addend), e, scalar) = match m {
+        M::Vfmadd132ps => (O132, ADD, F32, false),
+        M::Vfmadd213ps => (O213, ADD, F32, false),
+        M::Vfmadd231ps => (O231, ADD, F32, false),
+        M::Vfmsub132ps => (O132, SUB, F32, false),
+        M::Vfmsub213ps => (O213, SUB, F32, false),
+        M::Vfmsub231ps => (O231, SUB, F32, false),
+        M::Vfnmadd132ps => (O132, NADD, F32, false),
+        M::Vfnmadd213ps => (O213, NADD, F32, false),
+        M::Vfnmadd231ps => (O231, NADD, F32, false),
+        M::Vfnmsub132ps => (O132, NSUB, F32, false),
+        M::Vfnmsub213ps => (O213, NSUB, F32, false),
+        M::Vfnmsub231ps => (O231, NSUB, F32, false),
+        M::Vfmaddsub132ps => (O132, ADDSUB, F32, false),
+        M::Vfmaddsub213ps => (O213, ADDSUB, F32, false),
+        M::Vfmaddsub231ps => (O231, ADDSUB, F32, false),
+        M::Vfmsubadd132ps => (O132, SUBADD, F32, false),
+        M::Vfmsubadd213ps => (O213, SUBADD, F32, false),
+        M::Vfmsubadd231ps => (O231, SUBADD, F32, false),
+        M::Vfmadd132pd => (O132, ADD, F64, false),
+        M::Vfmadd213pd => (O213, ADD, F64, false),
+        M::Vfmadd231pd => (O231, ADD, F64, false),
+        M::Vfmsub132pd => (O132, SUB, F64, false),
+        M::Vfmsub213pd => (O213, SUB, F64, false),
+        M::Vfmsub231pd => (O231, SUB, F64, false),
+        M::Vfnmadd132pd => (O132, NADD, F64, false),
+        M::Vfnmadd213pd => (O213, NADD, F64, false),
+        M::Vfnmadd231pd => (O231, NADD, F64, false),
+        M::Vfnmsub132pd => (O132, NSUB, F64, false),
+        M::Vfnmsub213pd => (O213, NSUB, F64, false),
+        M::Vfnmsub231pd => (O231, NSUB, F64, false),
+        M::Vfmaddsub132pd => (O132, ADDSUB, F64, false),
+        M::Vfmaddsub213pd => (O213, ADDSUB, F64, false),
+        M::Vfmaddsub231pd => (O231, ADDSUB, F64, false),
+        M::Vfmsubadd132pd => (O132, SUBADD, F64, false),
+        M::Vfmsubadd213pd => (O213, SUBADD, F64, false),
+        M::Vfmsubadd231pd => (O231, SUBADD, F64, false),
+        M::Vfmadd132ss => (O132, ADD, F32, true),
+        M::Vfmadd213ss => (O213, ADD, F32, true),
+        M::Vfmadd231ss => (O231, ADD, F32, true),
+        M::Vfmsub132ss => (O132, SUB, F32, true),
+        M::Vfmsub213ss => (O213, SUB, F32, true),
+        M::Vfmsub231ss => (O231, SUB, F32, true),
+        M::Vfnmadd132ss => (O132, NADD, F32, true),
+        M::Vfnmadd213ss => (O213, NADD, F32, true),
+        M::Vfnmadd231ss => (O231, NADD, F32, true),
+        M::Vfnmsub132ss => (O132, NSUB, F32, true),
+        M::Vfnmsub213ss => (O213, NSUB, F32, true),
+        M::Vfnmsub231ss => (O231, NSUB, F32, true),
+        M::Vfmadd132sd => (O132, ADD, F64, true),
+        M::Vfmadd213sd => (O213, ADD, F64, true),
+        M::Vfmadd231sd => (O231, ADD, F64, true),
+        M::Vfmsub132sd => (O132, SUB, F64, true),
+        M::Vfmsub213sd => (O213, SUB, F64, true),
+        M::Vfmsub231sd => (O231, SUB, F64, true),
+        M::Vfnmadd132sd => (O132, NADD, F64, true),
+        M::Vfnmadd213sd => (O213, NADD, F64, true),
+        M::Vfnmadd231sd => (O231, NADD, F64, true),
+        M::Vfnmsub132sd => (O132, NSUB, F64, true),
+        M::Vfnmsub213sd => (O213, NSUB, F64, true),
+        M::Vfnmsub231sd => (O231, NSUB, F64, true),
         _ => return None,
-    };
-    let (neg_product, neg_addend) = match kind {
-        "madd" => (false, [false, false]),
-        "msub" => (false, [true, true]),
-        "nmadd" => (true, [false, false]),
-        "nmsub" => (true, [true, true]),
-        "maddsub" => (false, [true, false]),
-        _ => (false, [false, true]), // msubadd
     };
     Some(Fma {
         order,
