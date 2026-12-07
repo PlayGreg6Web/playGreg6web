@@ -265,7 +265,7 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     if (const char* env = std::getenv("PG6_QUEUE_WAIT_HOLD"); env == nullptr || std::strcmp(env, "0") != 0) {
         const char* ms = std::getenv("PG6_QUEUE_WAIT_TIMEOUT_MS");
         queue_wait_gate_ = std::make_unique<QueueWaitGate>(
-            std::chrono::milliseconds(ms != nullptr && ms[0] != ' ' ? std::strtoul(ms, nullptr, 10) : 50),
+            std::chrono::milliseconds(ms != nullptr && ms[0] != '\0' ? std::strtoul(ms, nullptr, 10) : 50),
             [this](const std::string& line) { note_bad_argument(line); });
     }
     // #2419: guest waits on host GPU work past this freeze the guest clock (0: off).
