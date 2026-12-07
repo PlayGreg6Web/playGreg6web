@@ -533,6 +533,12 @@
             ? ps.activePipelineMeta
             : processor._pipelineMeta.get(activePipelineId) || null
           : null;
+      if (pipeMeta && pipeMeta.isMeshDraw && ps.lastMeshStageSkipped) {
+        processor._pendingAsyncPipelineSkips += 1;
+        processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        return;
+      }
       let activePipeline =
         activePipelineId !== null
           ? ps.activePipeline || processor.pipelines.get(activePipelineId) || null
