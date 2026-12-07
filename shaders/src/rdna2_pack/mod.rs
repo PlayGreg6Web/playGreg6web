@@ -25,6 +25,7 @@ mod scan;
 mod storage_format_hints;
 mod streaming_pack;
 mod summary;
+mod swizzle_hints;
 mod types;
 mod wgpk_stream;
 
@@ -45,6 +46,9 @@ pub use self::sample_type_hints::{
 pub use self::storage_format_hints::{
     StorageFormatHints, load_storage_format_hints_file, parse_storage_format_hints,
     parse_storage_format_name,
+};
+pub use self::swizzle_hints::{
+    SrvSwizzleHints, load_swizzle_hints_file, parse_swizzle_hints_json,
 };
 pub use self::scan::{
     is_supported_rdna2_extension, load_priority_hashes_file, parse_filename_hint,

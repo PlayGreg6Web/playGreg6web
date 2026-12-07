@@ -18,7 +18,7 @@ use super::fssm_link::{
     link_manifest_fssm_metadata, merge_duplicate_stage_metadata, resolve_stage_fssm_metadata,
 };
 use super::json::{JsonParser, JsonValue};
-use super::storage_format_hints::translate_with_hints;
+use super::storage_format_hints::translate_with_all_hints;
 use super::scan::{
     parse_filename_hint, parse_manifest_hex_u64, parse_manifest_stage, stage_to_override,
     validate_manifest_relative_path,
@@ -1289,6 +1289,7 @@ pub(super) fn translate_manifest_stage(
         tex_component_types_by_source: options.translate.tex_component_types_by_source.clone(),
         storage_tex_formats: options.translate.storage_tex_formats.clone(),
         storage_tex_formats_by_source: options.translate.storage_tex_formats_by_source.clone(),
+        srv_swizzles: options.translate.srv_swizzles.clone(),
         extra_vs_output_params: vs_extra_params,
     };
     let sample_hints = &options.sample_type_hints;
@@ -1303,8 +1304,20 @@ pub(super) fn translate_manifest_stage(
             .then(|| storage_hints.for_hash(mesh_compute_pack_key(entry.code_identity)))
             .flatten()
     });
+    let swizzle_hints = &options.swizzle_hints;
+    let swizzle_hinted = swizzle_hints.get(&entry.code_identity).or_else(|| {
+        effective_is_mesh
+            .then(|| swizzle_hints.get(&mesh_compute_pack_key(entry.code_identity)))
+            .flatten()
+    });
 
-    match translate_with_hints(&bytes, &translate_opts, sample_hinted, storage_hinted) {
+    match translate_with_all_hints(
+        &bytes,
+        &translate_opts,
+        sample_hinted,
+        storage_hinted,
+        swizzle_hinted,
+    ) {
         Ok(out) if out.naga_validated => {
             if let Some(max_wgsl) = options.max_wgsl_bytes
                 && out.wgsl.len() > max_wgsl

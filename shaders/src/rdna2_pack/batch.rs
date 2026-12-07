@@ -27,7 +27,7 @@ use super::manifest::{
     infer_manifest_rect_list_vs_ids, manifest_stage_pack_key, parse_pipeline_dump_manifest,
     prepare_manifest_stages, reject_missing_vs_output_pairs, translate_manifest_stage,
 };
-use super::storage_format_hints::translate_with_hints;
+use super::storage_format_hints::translate_with_all_hints;
 use super::scan::{
     collect_directory_blobs_filtered, load_priority_hashes_file, override_to_stage,
     parse_filename_hint, stage_override_key,
@@ -718,15 +718,24 @@ pub(super) fn translate_blob_task(
         tex_component_types_by_source: options.translate.tex_component_types_by_source.clone(),
         storage_tex_formats: options.translate.storage_tex_formats.clone(),
         storage_tex_formats_by_source: options.translate.storage_tex_formats_by_source.clone(),
+        srv_swizzles: options.translate.srv_swizzles.clone(),
         extra_vs_output_params,
     };
     let content_hash = (!options.sample_type_hints.is_empty()
-        || !options.storage_format_hints.is_empty())
+        || !options.storage_format_hints.is_empty()
+        || !options.swizzle_hints.is_empty())
     .then(|| fnv1a_64(task.bytes));
     let sample_hinted = content_hash.and_then(|h| options.sample_type_hints.for_hash(h));
     let storage_hinted = content_hash.and_then(|h| options.storage_format_hints.for_hash(h));
+    let swizzle_hinted = content_hash.and_then(|h| options.swizzle_hints.get(&h));
 
-    match translate_with_hints(task.bytes, &translate_opts, sample_hinted, storage_hinted) {
+    match translate_with_all_hints(
+        task.bytes,
+        &translate_opts,
+        sample_hinted,
+        storage_hinted,
+        swizzle_hinted,
+    ) {
         Ok(out) if out.naga_validated => {
             if let Some(max_wgsl) = options.max_wgsl_bytes
                 && out.wgsl.len() > max_wgsl

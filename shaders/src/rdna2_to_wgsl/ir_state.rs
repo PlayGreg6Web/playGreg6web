@@ -96,6 +96,7 @@ pub(super) struct IrEmitter {
     pub(super) tex_compare_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)>,
     /// `texture_*<u32|i32>` globals: their `textureLoad` is bitcast back to `vec4<f32>` registers.
     pub(super) int_tex_globals: BTreeSet<Handle<GlobalVariable>>,
+    pub(super) tex_swizzles: BTreeMap<Handle<GlobalVariable>, super::srv_swizzle::SrvComponentMapping>,
     pub(super) samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
     pub(super) samp_compare_globals: BTreeMap<ResourceKey, Handle<GlobalVariable>>,
     pub(super) storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)>,
@@ -1847,6 +1848,7 @@ impl IrEmitter {
             vertex_fetch_vb_slots: plan.vertex_fetch_vb_slots.clone(),
             cb_globals,
             cb_dynamic_storage_globals,
+            tex_swizzles: super::srv_swizzle::bind_tex_swizzles(&plan.tex_swizzles, &tex_globals),
             tex_globals,
             tex_compare_globals,
             int_tex_globals,

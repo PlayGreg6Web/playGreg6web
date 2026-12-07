@@ -14,6 +14,7 @@ use super::isa_helpers::{
     ResourceKey, StorageDispatch, TexDim, checked_sgpr_reg, checked_vgpr_reg,
     gather_component_from_dmask, mimg_addr_layout,
 };
+use super::srv_swizzle::{IntGatherSwizzle, swizzle_component_index};
 use super::types::{MAX_INTER_STAGE_LOCATIONS, MeshOutputLayout, MrtOutputType};
 
 impl IrEmitter {
@@ -147,24 +148,6 @@ impl IrEmitter {
         }
     }
 
-    /// `textureLoad` of a `texture_*<u32|i32>` returns integer texels; the VGPRs hold their bits
-    /// as `vec4<f32>`, exactly as an RDNA `image_load` of a 32-bit integer format.
-    fn tex_load_as_f32_bits(
-        &mut self,
-        tex_global: Handle<GlobalVariable>,
-        loaded: Handle<Expression>,
-    ) -> Handle<Expression> {
-        if self.int_tex_globals.contains(&tex_global) {
-            self.emit_expr(Expression::As {
-                expr: loaded,
-                kind: ScalarKind::Float,
-                convert: None,
-            })
-        } else {
-            loaded
-        }
-    }
-
     fn emit_math(
         &mut self,
         fun: MathFunction,
@@ -201,13 +184,12 @@ impl IrEmitter {
     }
 
     /// WGSL cannot sample a `texture_*<u32|i32>`, so an `image_sample*` / `image_gather4*` of a
-    /// hinted integer SRV becomes the `textureLoad`(s) of the texel(s) point filtering hits:
-    /// `floor(uv * textureDimensions(level))` (gather: the 2x2 footprint at `uv * dims - 0.5`),
-    /// clamp addressing, the slice clamped to the layer count, and the mip `round(lod)` for
-    /// explicit-LOD forms (level 0 otherwise). The texels' bits land in `vec4<f32>` registers
-    /// exactly as a load of the integer format.
+    /// hinted integer SRV becomes the `textureLoad`(s) of the texel(s) point filtering hits,
+    /// applying any SRV component swizzle in native `vec4<u32|i32>` BEFORE bitcasting to `vec4<f32>`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn int_tex_point_sample(
         &mut self,
+        tex_global: Handle<GlobalVariable>,
         image: Handle<Expression>,
         tex_dim: TexDim,
         coord: Handle<Expression>,
@@ -215,12 +197,20 @@ impl IrEmitter {
         explicit_lod: Option<Handle<Expression>>,
         gather: Option<SwizzleComponent>,
     ) -> Handle<Expression> {
+        let scalar_kind = self.tex_sampled_scalar_kind(tex_global);
+        let resolved_gather = match gather {
+            Some(comp) => match self.resolve_int_gather_swizzle(tex_global, comp) {
+                IntGatherSwizzle::ConstVec4F32(v) => return v,
+                IntGatherSwizzle::Channel(mapped) => Some(mapped),
+            },
+            None => None,
+        };
         let (size, vec_f_ty) = if tex_dim == TexDim::D3 {
             (VectorSize::Tri, self.types.vec3_f32_ty)
         } else {
             (VectorSize::Bi, self.types.vec2_f32_ty)
         };
-        let level = match explicit_lod.filter(|_| gather.is_none()) {
+        let level = match explicit_lod.filter(|_| resolved_gather.is_none()) {
             Some(lod) => {
                 let num_levels = self.emit_expr(Expression::ImageQuery {
                     image,
@@ -276,65 +266,74 @@ impl IrEmitter {
         let one_vec = self.emit_expr(Expression::Splat { size, value: one });
         let max_texel = self.emit_bin(BinaryOperator::Subtract, dims_f, one_vec);
         let scaled = self.emit_bin(BinaryOperator::Multiply, coord, dims_f);
-        let load_at = |s: &mut Self, texel: Handle<Expression>| -> Handle<Expression> {
-            let loaded = s.emit_expr(Expression::ImageLoad {
+        let vec4_int_ty = if scalar_kind == ScalarKind::Sint {
+            self.types.vec4_i32_ty
+        } else {
+            self.types.vec4_u32_ty
+        };
+        let load_raw = |s: &mut Self, texel: Handle<Expression>| -> Handle<Expression> {
+            s.emit_expr(Expression::ImageLoad {
                 image,
                 coordinate: texel,
                 array_index,
                 sample: None,
                 level: Some(level),
-            });
-            s.emit_expr(Expression::As {
-                expr: loaded,
-                kind: ScalarKind::Float,
-                convert: None,
             })
         };
-        match gather {
+        match resolved_gather {
             Some(comp) if tex_dim.supports_gather() => {
                 // `textureGather` tap order: (i0, j1), (i1, j1), (i1, j0), (i0, j0).
                 let half = self.lit_f32(0.5);
                 let half_vec = self.emit_expr(Expression::Splat { size, value: half });
                 let base = self.emit_bin(BinaryOperator::Subtract, scaled, half_vec);
                 let base = self.emit_math(MathFunction::Floor, base, None, None);
+                let ch_idx = swizzle_component_index(comp) as u32;
                 let mut taps = Vec::with_capacity(4);
                 for (dx, dy) in [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
-                    let dx = self.lit_f32(dx);
-                    let dy = self.lit_f32(dy);
+                    let (dx, dy) = (self.lit_f32(dx), self.lit_f32(dy));
                     let off = self.emit_expr(Expression::Compose {
                         ty: vec_f_ty,
                         components: vec![dx, dy],
                     });
                     let tap = self.emit_bin(BinaryOperator::Add, base, off);
                     let texel = self.clamp_texel_coord(tap, max_texel, size);
-                    let texel_val = load_at(self, texel);
+                    let raw = load_raw(self, texel);
                     taps.push(self.emit_expr(Expression::AccessIndex {
-                        base: texel_val,
-                        index: comp as u32,
+                        base: raw,
+                        index: ch_idx,
                     }));
                 }
-                self.emit_expr(Expression::Compose {
-                    ty: self.types.vec4_f32_ty,
+                let gathered_int = self.emit_expr(Expression::Compose {
+                    ty: vec4_int_ty,
                     components: taps,
+                });
+                self.emit_expr(Expression::As {
+                    expr: gathered_int,
+                    kind: ScalarKind::Float,
+                    convert: None,
                 })
             }
-            _ => {
+            Some(comp) => {
                 let texel = self.clamp_texel_coord(scaled, max_texel, size);
-                let texel_val = load_at(self, texel);
-                match gather {
-                    // 3D gather: the selected channel of the one point-sampled texel, splatted.
-                    Some(comp) => {
-                        let ch = self.emit_expr(Expression::AccessIndex {
-                            base: texel_val,
-                            index: comp as u32,
-                        });
-                        self.emit_expr(Expression::Splat {
-                            size: VectorSize::Quad,
-                            value: ch,
-                        })
-                    }
-                    None => texel_val,
-                }
+                let raw = load_raw(self, texel);
+                let ch = self.emit_expr(Expression::AccessIndex {
+                    base: raw,
+                    index: swizzle_component_index(comp) as u32,
+                });
+                let splat_int = self.emit_expr(Expression::Splat {
+                    size: VectorSize::Quad,
+                    value: ch,
+                });
+                self.emit_expr(Expression::As {
+                    expr: splat_int,
+                    kind: ScalarKind::Float,
+                    convert: None,
+                })
+            }
+            None => {
+                let texel = self.clamp_texel_coord(scaled, max_texel, size);
+                let raw = load_raw(self, texel);
+                self.finalize_int_tex_vec4(tex_global, raw, scalar_kind)
             }
         }
     }
@@ -1334,15 +1333,7 @@ impl IrEmitter {
                         sample: None,
                         level: Some(level_val),
                     });
-                    let loaded = s.tex_load_as_f32_bits(arm_global, loaded);
-                    let loaded_vec4 = if arm_is_depth {
-                        s.emit_expr(Expression::Splat {
-                            size: VectorSize::Quad,
-                            value: loaded,
-                        })
-                    } else {
-                        loaded
-                    };
+                    let loaded_vec4 = s.finalize_tex_load(arm_global, loaded, arm_is_depth);
                     s.store_local(res_local, loaded_vec4);
                 })
             };
@@ -1436,15 +1427,7 @@ impl IrEmitter {
                             sample: None,
                             level: Some(level_val),
                         });
-                        let loaded = s.tex_load_as_f32_bits(arm_global, loaded);
-                        let loaded_vec4 = if arm_is_depth {
-                            s.emit_expr(Expression::Splat {
-                                size: VectorSize::Quad,
-                                value: loaded,
-                            })
-                        } else {
-                            loaded
-                        };
+                        let loaded_vec4 = s.finalize_tex_load(arm_global, loaded, arm_is_depth);
                         s.store_local(res_local, loaded_vec4);
                     })
                 } else {
@@ -1550,15 +1533,7 @@ impl IrEmitter {
                     sample: None,
                     level: Some(level_val),
                 });
-                let loaded = self.tex_load_as_f32_bits(tex_global, loaded);
-                if tex_is_depth {
-                    self.emit_expr(Expression::Splat {
-                        size: VectorSize::Quad,
-                        value: loaded,
-                    })
-                } else {
-                    loaded
-                }
+                self.finalize_tex_load(tex_global, loaded, tex_is_depth)
             } else {
             // image_sample* / image_gather4* across 1D/1D-Array, 2D, 2D-Array, Cube, Cube-Array, and 3D
             let skey = self
@@ -1801,8 +1776,15 @@ impl IrEmitter {
             {
                 let lod = explicit_lod.filter(|_| layout.lod_off.is_some() && !layout.is_zero_lod);
                 let gather = layout.is_gather4.then(|| gather_component_from_dmask(dmask));
-                return emitter
-                    .int_tex_point_sample(image, tex_dim, coord, array_index, lod, gather);
+                return emitter.int_tex_point_sample(
+                    tex_global,
+                    image,
+                    tex_dim,
+                    coord,
+                    array_index,
+                    lod,
+                    gather,
+                );
             }
 
             let allow_implicit_deriv =
@@ -1812,7 +1794,7 @@ impl IrEmitter {
             if layout.is_gather4 {
                 let gather_comp = gather_component_from_dmask(dmask);
                 if hw_depth_compare {
-                    // Hardware depth comparison gather: `textureGatherCompare` -> vec4<f32>.
+                    // Hardware depth comparison gather: `textureGatherCompare` -> vec4<f32> (never swizzled).
                     let z_ref = load_addr_f32(emitter, layout.compare_off.unwrap_or(0), 0);
                     emitter.emit_expr(Expression::ImageSample {
                         image,
@@ -1825,79 +1807,29 @@ impl IrEmitter {
                         depth_ref: Some(z_ref),
                         clamp_to_edge: false,
                     })
-                } else if tex_dim.supports_gather() {
-                    // Regular `textureGather(component, tex, sampler, ...)` -> vec4<f32>.
-                    let gathered = emitter.emit_expr(Expression::ImageSample {
-                        image,
-                        sampler,
-                        gather: Some(gather_comp),
-                        coordinate: coord,
-                        array_index,
-                        offset: None,
-                        level: SampleLevel::Zero,
-                        depth_ref: None,
-                        clamp_to_edge: false,
-                    });
-                    if let Some(cmp_off) = layout.compare_off {
-                        // Mixed-use texture/sampler fallback: compare all 4 gathered depth taps against z_ref.
-                        let z_ref = load_addr_f32(emitter, cmp_off, 0);
-                        let one = emitter.lit_f32(1.0);
-                        let zero = emitter.lit_f32(0.0);
-                        let mut cmp_comps = Vec::with_capacity(4);
-                        for ch in 0..4u32 {
-                            let tap = emitter.emit_expr(Expression::AccessIndex {
-                                base: gathered,
-                                index: ch,
-                            });
-                            let passed = emitter.emit_bin(BinaryOperator::LessEqual, z_ref, tap);
-                            let res = emitter.emit_select(passed, one, zero);
-                            cmp_comps.push(res);
-                        }
-                        emitter.emit_expr(Expression::Compose {
-                            ty: emitter.types.vec4_f32_ty,
-                            components: cmp_comps,
-                        })
-                    } else {
-                        gathered
-                    }
                 } else {
-                    // WGSL has no `textureGather` on `texture_3d`; fall back to `textureSampleLevel(..., 0.0)`
-                    // and splat the selected component (or compare result) across 4 lanes.
-                    let zero_lod = emitter.lit_f32(0.0);
-                    let raw_sample = emitter.emit_expr(Expression::ImageSample {
-                        image,
-                        sampler,
-                        gather: None,
-                        coordinate: coord,
-                        array_index: None,
-                        offset: None,
-                        level: SampleLevel::Exact(zero_lod),
-                        depth_ref: None,
-                        clamp_to_edge: false,
-                    });
-                    let ch_idx = match gather_comp {
-                        SwizzleComponent::X => 0,
-                        SwizzleComponent::Y => 1,
-                        SwizzleComponent::Z => 2,
-                        SwizzleComponent::W => 3,
-                    };
-                    let val = emitter.emit_expr(Expression::AccessIndex {
-                        base: raw_sample,
-                        index: ch_idx,
-                    });
-                    let lane_val = if let Some(cmp_off) = layout.compare_off {
-                        let z_ref = load_addr_f32(emitter, cmp_off, 0);
-                        let passed = emitter.emit_bin(BinaryOperator::LessEqual, z_ref, val);
-                        let one = emitter.lit_f32(1.0);
-                        let zero = emitter.lit_f32(0.0);
-                        emitter.emit_select(passed, one, zero)
+                    let cmp_z_ref = layout.compare_off.map(|off| load_addr_f32(emitter, off, 0));
+                    if tex_dim.supports_gather() {
+                        emitter.emit_swizzled_gather(
+                            tex_global,
+                            image,
+                            sampler,
+                            gather_comp,
+                            coord,
+                            array_index,
+                            tex_is_depth,
+                            cmp_z_ref,
+                        )
                     } else {
-                        val
-                    };
-                    emitter.emit_expr(Expression::Splat {
-                        size: VectorSize::Quad,
-                        value: lane_val,
-                    })
+                        emitter.emit_swizzled_gather_3d(
+                            tex_global,
+                            image,
+                            sampler,
+                            gather_comp,
+                            coord,
+                            cmp_z_ref,
+                        )
+                    }
                 }
             } else if hw_depth_compare {
                 // Hardware shadow PCF on `texture_depth_*` + `sampler_comparison`:
@@ -2044,8 +1976,9 @@ impl IrEmitter {
                     let depth_val = if tex_is_depth {
                         raw_sample
                     } else {
+                        let swizzled = emitter.finalize_tex_sample(tex_global, raw_sample, false);
                         emitter.emit_expr(Expression::AccessIndex {
-                            base: raw_sample,
+                            base: swizzled,
                             index: 0,
                         })
                     };
@@ -2065,13 +1998,8 @@ impl IrEmitter {
                         size: VectorSize::Quad,
                         value: cmp_f,
                     })
-                } else if tex_is_depth {
-                    emitter.emit_expr(Expression::Splat {
-                        size: VectorSize::Quad,
-                        value: raw_sample,
-                    })
                 } else {
-                    raw_sample
+                    emitter.finalize_tex_sample(tex_global, raw_sample, tex_is_depth)
                 }
             }
             };

@@ -38,6 +38,7 @@ mod rt_address_sources;
 mod scalar_root_constants;
 mod sdwa;
 mod shadow_split;
+mod srv_swizzle;
 mod storage_format_infer;
 mod subgroup_exec;
 mod types;
@@ -86,5 +87,6 @@ pub(crate) use self::types::{
     write_wgsl_vertex_inputs_json,
 };
 pub use self::rectlist_expand::expand_rectlist_vertex_shader;
+pub use self::srv_swizzle::{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, SrvChannel, SrvComponentMapping, SrvSwizzleOverrides};
 pub use self::wgsl_compact::compact_wgsl_temp_names;
 pub use self::wgsl_emit::{compact_wgsl_whitespace, translate_rdna2_to_wgsl};

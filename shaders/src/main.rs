@@ -28,9 +28,10 @@ use playgta6_shaders::rdna2::{
     analyze_instructions, decode_program, format_disasm_with_summary, to_json_with_disasm,
 };
 use playgta6_shaders::rdna2_pack::{
-    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, SampleTypeHints, StorageFormatHints,
-    load_only_hashes_file, load_priority_hashes_file, load_sample_type_hints_file,
-    load_storage_format_hints_file, pack_rdna2_sources_to_file,
+    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, SampleTypeHints, SrvSwizzleHints,
+    StorageFormatHints, load_only_hashes_file, load_priority_hashes_file,
+    load_sample_type_hints_file, load_storage_format_hints_file, load_swizzle_hints_file,
+    pack_rdna2_sources_to_file,
 };
 use playgta6_shaders::rdna2_to_wgsl::{
     Rdna2StageOverride, Rdna2TranslateOptions, WaveEmulMode, parse_fssm_stage_metadata,
@@ -106,6 +107,7 @@ enum Command {
         only_hashes_path: Option<PathBuf>,
         sample_type_hints_path: Option<PathBuf>,
         storage_format_hints_path: Option<PathBuf>,
+        swizzle_hints_path: Option<PathBuf>,
         jobs: Option<usize>,
         json: bool,
     },
@@ -131,7 +133,7 @@ fn print_usage() {
         "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--json]"
     );
     eprintln!(
-        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--target browser|native] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--jobs <N>] [--json]"
+        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--target browser|native] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--jobs <N>] [--json]"
     );
     eprintln!(
         "  --best-effort skips individual failed stages, including vertex shaders that lack outputs read by a paired fragment shader (recorded as failures); strict mode lists every such pair and fails."
@@ -504,6 +506,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut only_hashes_path: Option<PathBuf> = None;
             let mut sample_type_hints_path: Option<PathBuf> = None;
             let mut storage_format_hints_path: Option<PathBuf> = None;
+            let mut swizzle_hints_path: Option<PathBuf> = None;
             let mut jobs: Option<usize> = None;
             let mut json = false;
 
@@ -627,6 +630,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         }
                         storage_format_hints_path = Some(PathBuf::from(val));
                     }
+                    "--swizzle-hints" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| "missing value for --swizzle-hints".to_string())?;
+                        if swizzle_hints_path.is_some() {
+                            return Err("duplicate option --swizzle-hints for pack-rdna2".to_string());
+                        }
+                        swizzle_hints_path = Some(PathBuf::from(val));
+                    }
                     flag @ ("--jobs" | "-j") => {
                         i += 1;
                         let val = args
@@ -658,7 +669,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
             if input_dir.is_none() && manifest_path.is_none() {
                 return Err(
-                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--target browser|native] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--jobs <N>] [--json]"
+                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--target browser|native] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--jobs <N>] [--json]"
                         .to_string(),
                 );
             }
@@ -682,6 +693,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 only_hashes_path,
                 sample_type_hints_path,
                 storage_format_hints_path,
+                swizzle_hints_path,
                 jobs,
                 json,
             })
@@ -1600,6 +1612,7 @@ fn main() -> ExitCode {
             only_hashes_path,
             sample_type_hints_path,
             storage_format_hints_path,
+            swizzle_hints_path,
             jobs,
             json,
         }) => {
@@ -1637,6 +1650,13 @@ fn main() -> ExitCode {
                 },
                 None => StorageFormatHints::default(),
             };
+            let swizzle_hints = match swizzle_hints_path.as_deref() {
+                Some(p) => match load_swizzle_hints_file(p) {
+                    Ok(hints) => hints,
+                    Err(err) => { eprintln!("error: {err}"); return ExitCode::FAILURE; }
+                },
+                None => SrvSwizzleHints::default(),
+            };
             let mut options = Rdna2PackOptions {
                 pack_version,
                 best_effort,
@@ -1648,6 +1668,7 @@ fn main() -> ExitCode {
                 jobs,
                 sample_type_hints,
                 storage_format_hints,
+                swizzle_hints,
                 ..Rdna2PackOptions::default()
             };
             options.translate.wave_emul_mode = wave_mode;
@@ -2482,6 +2503,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: None,
                 json: true,
             }
@@ -2512,6 +2534,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2558,6 +2581,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: Some(4),
                 json: true,
             }
@@ -2592,6 +2616,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2624,6 +2649,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2657,6 +2683,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: Some(1),
                 json: false,
             }
@@ -2689,6 +2716,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: Some(4),
                 json: false,
             }
@@ -2722,6 +2750,7 @@ mod tests {
                 only_hashes_path: None,
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
+                swizzle_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -3306,19 +3335,13 @@ mod tests {
             manifest_path: parsed_manifest,
             out_path,
             pack_version,
-            wave_mode: _,
             best_effort,
-            strict_barriers: _,
-            tint_robust_indexing: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
-            priority_hashes_path: _,
-            only_hashes_path: _,
-            sample_type_hints_path: _,
-            storage_format_hints_path: _,
             jobs,
             json,
+            ..
         } = parsed_cmd
         else {
             panic!("expected Command::PackRdna2");
@@ -3504,19 +3527,13 @@ mod tests {
             manifest_path,
             out_path,
             pack_version,
-            wave_mode: _,
             best_effort,
-            strict_barriers: _,
-            tint_robust_indexing: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
-            priority_hashes_path: _,
-            only_hashes_path: _,
-            sample_type_hints_path: _,
-            storage_format_hints_path: _,
             jobs,
             json,
+            ..
         } = parsed
         else {
             panic!("expected Command::PackRdna2");
@@ -3627,19 +3644,13 @@ mod tests {
                 manifest_path,
                 out_path,
                 pack_version,
-                wave_mode: _,
                 best_effort,
-                strict_barriers: _,
-                tint_robust_indexing: _,
                 max_wgsl_bytes,
                 max_pack_bytes,
                 budget_order,
-                priority_hashes_path: _,
-                only_hashes_path: _,
-            sample_type_hints_path: _,
-            storage_format_hints_path: _,
                 jobs,
                 json,
+                ..
             } = cmd
             else {
                 panic!("expected Command::PackRdna2");
@@ -3742,6 +3753,7 @@ mod tests {
             only_hashes_path: _,
             sample_type_hints_path: _,
             storage_format_hints_path: _,
+            swizzle_hints_path: _,
             jobs,
             json,
         } = cmd
@@ -3873,6 +3885,7 @@ mod tests {
             only_hashes_path: _,
             sample_type_hints_path: _,
             storage_format_hints_path: _,
+            swizzle_hints_path: _,
             jobs,
             json,
         } = cmd
@@ -4031,6 +4044,7 @@ mod tests {
             only_hashes_path: _,
             sample_type_hints_path: _,
             storage_format_hints_path: _,
+            swizzle_hints_path: _,
             jobs,
             json,
         } = cmd
@@ -4149,6 +4163,7 @@ mod tests {
                 only_hashes_path,
                 sample_type_hints_path: _,
             storage_format_hints_path: _,
+            swizzle_hints_path: _,
                 jobs,
                 json,
             } = cmd
