@@ -51,6 +51,7 @@ use naga::{
     Span, Statement, SwitchCase, SwitchValue, TypeInner, UnaryOperator,
 };
 
+use super::dispatch_loops::{try_extract_self_loop, try_extract_two_node_loop};
 use super::ir_helpers::{
     compute_escaped_locals, compute_local_ptr_origins, is_emittable_expr, remap_block_exprs,
     remap_expr_children, visit_expr_children,
@@ -61,7 +62,7 @@ use super::{IrOptStats, ModuleContext};
 /// Maximum structured control-flow nesting depth (`if`/`loop`/`switch`) allowed inside any merged
 /// case body (well below Dawn/Tint's 128-bracket parser recursion limit and `expr_depth.rs`'s
 /// 48-bracket budget).
-const MAX_STRUCTURED_NESTING: usize = 14;
+pub(super) const MAX_STRUCTURED_NESTING: usize = 22;
 
 /// Returns `true` iff `block` contains a `ControlBarrier`, `MemoryBarrier`,
 /// `WorkGroupUniformLoad`, `Subgroup*`, `Derivative`, implicit-LOD `ImageSample` (`Auto`/`Bias`),
@@ -212,7 +213,7 @@ fn stmt_has_direct_break(stmt: &Statement) -> bool {
     }
 }
 
-fn block_has_direct_break(block: &Block) -> bool {
+pub(super) fn block_has_direct_break(block: &Block) -> bool {
     block.iter().any(stmt_has_direct_break)
 }
 
@@ -231,7 +232,7 @@ fn stmt_has_direct_continue(stmt: &Statement) -> bool {
     }
 }
 
-fn block_has_direct_continue(block: &Block) -> bool {
+pub(super) fn block_has_direct_continue(block: &Block) -> bool {
     block.iter().any(stmt_has_direct_continue)
 }
 
@@ -659,6 +660,12 @@ fn compute_watchdog_only_locals(
     is_watchdog
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WatchdogSpec {
+    pub(super) local: Handle<LocalVariable>,
+    pub(super) limit: u32,
+}
+
 struct DispatcherHeaderInfo {
     exit_pc: Option<u32>,
     header_pc_loads: usize,
@@ -666,6 +673,9 @@ struct DispatcherHeaderInfo {
     /// or a dead-outside-header iteration-guard counter check/increment (no observable side effects
     /// that would be skipped when merging acyclic cases or unwrapping a single-case loop).
     pure_for_structuring: bool,
+    /// Monotonic loop-iteration watchdog `(local, limit)` detected in the dispatcher header
+    /// (preferring a shared function-wide `_pg6_loop` watchdog over a local-only `_pg6_iter`).
+    watchdog: Option<WatchdogSpec>,
 }
 
 /// Inspect `body[..switch_idx]` of a dispatcher loop to verify it never writes `pc_lv`, extract
@@ -688,7 +698,7 @@ fn analyze_dispatcher_header(
     let mut pure_for_structuring = true;
     let mut header_other_loads: HashMap<Handle<LocalVariable>, usize> = HashMap::new();
     let mut header_stored_locals: Vec<Handle<LocalVariable>> = Vec::new();
-    let mut guard_locals: Vec<Handle<LocalVariable>> = Vec::new();
+    let mut guard_locals: Vec<(Handle<LocalVariable>, u32)> = Vec::new();
 
     for stmt in header {
         let mut l = 0usize;
@@ -755,9 +765,10 @@ fn analyze_dispatcher_header(
                                 if let Expression::Load { pointer } = exprs[left]
                                     && let Expression::LocalVariable(lv) = exprs[pointer]
                                     && lv != pc_lv
-                                    && extract_u32_lit(ctx, exprs, right).is_some_and(|k| k >= 2)
+                                    && let Some(k) =
+                                        extract_u32_lit(ctx, exprs, right).filter(|&k| k >= 2)
                                 {
-                                    Some(lv)
+                                    Some((lv, k))
                                 } else {
                                     None
                                 }
@@ -766,9 +777,10 @@ fn analyze_dispatcher_header(
                                 if let Expression::Load { pointer } = exprs[left]
                                     && let Expression::LocalVariable(lv) = exprs[pointer]
                                     && lv != pc_lv
-                                    && extract_u32_lit(ctx, exprs, right).is_some_and(|k| k >= 1)
+                                    && let Some(k) =
+                                        extract_u32_lit(ctx, exprs, right).filter(|&k| k >= 1)
                                 {
-                                    Some(lv)
+                                    Some((lv, k.saturating_add(1)))
                                 } else {
                                     None
                                 }
@@ -777,9 +789,10 @@ fn analyze_dispatcher_header(
                                 if let Expression::Load { pointer } = exprs[right]
                                     && let Expression::LocalVariable(lv) = exprs[pointer]
                                     && lv != pc_lv
-                                    && extract_u32_lit(ctx, exprs, left).is_some_and(|k| k >= 2)
+                                    && let Some(k) =
+                                        extract_u32_lit(ctx, exprs, left).filter(|&k| k >= 2)
                                 {
-                                    Some(lv)
+                                    Some((lv, k))
                                 } else {
                                     None
                                 }
@@ -788,17 +801,18 @@ fn analyze_dispatcher_header(
                                 if let Expression::Load { pointer } = exprs[right]
                                     && let Expression::LocalVariable(lv) = exprs[pointer]
                                     && lv != pc_lv
-                                    && extract_u32_lit(ctx, exprs, left).is_some_and(|k| k >= 1)
+                                    && let Some(k) =
+                                        extract_u32_lit(ctx, exprs, left).filter(|&k| k >= 1)
                                 {
-                                    Some(lv)
+                                    Some((lv, k.saturating_add(1)))
                                 } else {
                                     None
                                 }
                             }
                             _ => None,
                         };
-                        if let Some(lv) = iter_check {
-                            guard_locals.push(lv);
+                        if let Some((lv, limit)) = iter_check {
+                            guard_locals.push((lv, limit));
                             recognized = true;
                         }
                     }
@@ -813,10 +827,15 @@ fn analyze_dispatcher_header(
         }
     }
 
+    let mut watchdog: Option<WatchdogSpec> = None;
     if pure_for_structuring {
         // Every local written in the header (or checked as an iteration watchdog) must be
         // unescaped and either private to this header or a pure monotonic watchdog local.
-        for lv in header_stored_locals.into_iter().chain(guard_locals) {
+        for lv in header_stored_locals
+            .iter()
+            .copied()
+            .chain(guard_locals.iter().map(|&(lv, _)| lv))
+        {
             let private_to_header =
                 total_local_loads[lv.index()] == header_other_loads.get(&lv).copied().unwrap_or(0);
             if escaped_locals.contains(&lv) || (!private_to_header && !watchdog_locals[lv.index()])
@@ -826,16 +845,33 @@ fn analyze_dispatcher_header(
             }
         }
     }
+    if pure_for_structuring {
+        // Pick the preferred monotonic watchdog guard (preferring a shared function-wide
+        // watchdog like `_pg6_loop` over a header-private `_pg6_iter`).
+        let mut preferred_shared = false;
+        for &(lv, limit) in &guard_locals {
+            if !watchdog_locals[lv.index()] || !header_stored_locals.contains(&lv) {
+                continue;
+            }
+            let is_shared =
+                total_local_loads[lv.index()] != header_other_loads.get(&lv).copied().unwrap_or(0);
+            if watchdog.is_none() || (is_shared && !preferred_shared) {
+                watchdog = Some(WatchdogSpec { local: lv, limit });
+                preferred_shared = is_shared;
+            }
+        }
+    }
 
     Some(DispatcherHeaderInfo {
         exit_pc,
         header_pc_loads,
         pure_for_structuring,
+        watchdog,
     })
 }
 
 #[derive(Debug, Clone)]
-enum CaseTransfer {
+pub(super) enum CaseTransfer {
     Uncond(u32),
     Cond {
         cond: Handle<Expression>,
@@ -846,16 +882,16 @@ enum CaseTransfer {
     Other(Vec<u32>),
 }
 
-struct CaseNode {
+pub(super) struct CaseNode {
     /// Body statements with trailing `Break` and (for `Uncond`/`Cond`) trailing `pc` transfer
     /// stripped so merges only append/wrap `body`.
-    body: Block,
-    transfer: CaseTransfer,
-    nest_depth: usize,
+    pub(super) body: Block,
+    pub(super) transfer: CaseTransfer,
+    pub(super) nest_depth: usize,
     /// `true` once modified by any merge/redirect; unmodified nodes can be re-emitted verbatim.
-    modified: bool,
+    pub(super) modified: bool,
     /// Original `SwitchCase` body saved for zero-churn re-emission when `!modified`.
-    orig_body: Option<Block>,
+    pub(super) orig_body: Option<Block>,
 }
 
 /// Extract a single `Store(pc_lv, Lit(k))` (with optional trailing `Break`) from an `If` arm.
@@ -1009,7 +1045,7 @@ fn classify_case(
 
 /// Return a handle representing `!cond` (unwrapping `Unary::LogicalNot` when possible, otherwise
 /// appending a fresh `Unary::LogicalNot` expression and pushing its `Statement::Emit` to `dst`).
-fn emit_negated_cond(
+pub(super) fn emit_negated_cond(
     cond: Handle<Expression>,
     dst: &mut Block,
     exprs: &mut Arena<Expression>,
@@ -1163,6 +1199,7 @@ fn try_structure_dispatcher_loop(
         selector,
     )?;
     let exit_pc = header_info.exit_pc;
+    let watchdog = header_info.watchdog;
 
     // Exclusivity check: `pc_lv` must NEVER be loaded anywhere outside this loop's header
     // (proving no case body or post-loop code observes the raw `_pg6_pc` value).
@@ -1459,6 +1496,22 @@ fn try_structure_dispatcher_loop(
                         did_reduce = true;
                         changed = true;
                     }
+                    // Rule 2b (Pattern 1): Self-loop extraction `u -> cond(u, y)` (or swapped).
+                    else if try_extract_self_loop(
+                        u,
+                        cond,
+                        b,
+                        c,
+                        exit_pc,
+                        watchdog,
+                        &mut nodes,
+                        &mut in_deg,
+                        exprs,
+                        stats,
+                    ) {
+                        did_reduce = true;
+                        changed = true;
+                    }
                     // Rule 3a: 1-sided hammock `u -> cond(b, c)` where `in_deg[b] == 1` & `b -> c`.
                     else if b != u
                         && in_deg.get(&b).copied().unwrap_or(0) == 1
@@ -1600,6 +1653,23 @@ fn try_structure_dispatcher_loop(
                         u_node.nest_depth = u_node.nest_depth.max(c_node.nest_depth + 1);
                         u_node.modified = true;
                         stats.dead_branches_folded += 1;
+                        did_reduce = true;
+                        changed = true;
+                    }
+                    // Rule 6 (Pattern 2): 2-node natural loop `u -> cond(b, exit)` with `in_deg[b] == 1` & `b -> u`.
+                    else if try_extract_two_node_loop(
+                        u,
+                        cond,
+                        b,
+                        c,
+                        entry_pc,
+                        exit_pc,
+                        watchdog,
+                        &mut nodes,
+                        &mut in_deg,
+                        exprs,
+                        stats,
+                    ) {
                         did_reduce = true;
                         changed = true;
                     }

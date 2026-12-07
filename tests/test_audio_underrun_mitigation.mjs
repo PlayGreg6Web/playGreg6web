@@ -284,6 +284,7 @@ test('Genuine mid-playback stall counts 1 underrun event (not 375/sec during sta
     AudioContextCtor: host.MockAudioContext,
     AudioWorkletNodeCtor: host.MockAudioWorkletNode,
     listenTelemetryBroadcast: false,
+    prebufferOnStart: false,
   });
   await engine.start();
 

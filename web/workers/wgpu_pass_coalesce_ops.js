@@ -376,6 +376,7 @@
           ps.activePipelineId = null;
           ps.activePipeline = null;
           ps.activeComputePipelineId = null;
+          ps.lastMeshStageSkipped = false;
           ps.specializedActiveKey = null;
           ps.cachedFrameSummary = null;
           clearFrameGroupBindings(ps);
@@ -555,6 +556,7 @@
 
             if (cmd.type === 'dispatchCompute') {
               inOffscreenRenderPass = false;
+              ps.lastMeshStageSkipped = true;
               const activeComputeId = ps.activeComputePipelineId;
               if (
                 activeComputeId !== null &&
@@ -608,6 +610,7 @@
                 }
                 try {
                   pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
+                  ps.lastMeshStageSkipped = false;
                   processor._computeDispatchCount += 1;
                   if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);
@@ -623,6 +626,7 @@
 
             if (cmd.type === 'dispatchIndirect') {
               inOffscreenRenderPass = false;
+              ps.lastMeshStageSkipped = true;
               const activeComputeId = ps.activeComputePipelineId;
               if (
                 activeComputeId !== null &&
@@ -704,6 +708,7 @@
                 }
                 try {
                   pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
+                  ps.lastMeshStageSkipped = false;
                   processor._computeDispatchCount += 1;
                   if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
                   this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, renderStateExt);

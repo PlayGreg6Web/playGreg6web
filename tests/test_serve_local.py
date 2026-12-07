@@ -1062,8 +1062,8 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                 self.assertIs(captured_kwargs.get("quiet"), expected_quiet)
 
     def test_range_chunk_bytes_and_max_concurrent_fds_validation_and_cli_flags(self) -> None:
-        self.assertEqual(serve_local.RANGE_STREAM_CHUNK_BYTES, 256 * 1024)
-        self.assertEqual(serve_local.DEFAULT_CONCURRENT_FD_POOL_SIZE, 8)
+        self.assertEqual(serve_local.RANGE_STREAM_CHUNK_BYTES, 1024 * 1024)
+        self.assertEqual(serve_local.DEFAULT_CONCURRENT_FD_POOL_SIZE, 16)
         self.assertEqual(serve_local.STREAM_CHUNK_BYTES, 1024 * 1024)
         self.assertEqual(serve_local.STREAM_CHUNK_SIZE, 1024 * 1024)
 
@@ -1102,14 +1102,14 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
                         max_concurrent_fds_per_file=bad_fds,
                     )
 
-        # Verify chunk-size precedence: default 206 -> 256 KiB, 200 -> 1 MiB;
+        # Verify chunk-size precedence: default 206 -> 1 MiB, 200 -> 1 MiB;
         # explicit stream_chunk_bytes alone applies to both; explicit range_stream_chunk_bytes
         # overrides 206 only.
         h_default = object.__new__(serve_local.PlayGta6Handler)
         h_default._stream_chunk_bytes = None
         h_default._range_stream_chunk_bytes = None
         self.assertEqual(h_default._get_stream_chunk_bytes(), 1024 * 1024)
-        self.assertEqual(h_default._get_range_stream_chunk_bytes(), 256 * 1024)
+        self.assertEqual(h_default._get_range_stream_chunk_bytes(), 1024 * 1024)
 
         h_stream_only = object.__new__(serve_local.PlayGta6Handler)
         h_stream_only._stream_chunk_bytes = 64 * 1024
@@ -1149,7 +1149,7 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
             self.assertEqual(len(body200), self.large_size)
             full_reads = list(observed_read_sizes)
 
-        self.assertEqual(range_reads, [256 * 1024] * 4)
+        self.assertEqual(range_reads, [1024 * 1024])
         self.assertEqual(full_reads, [1024 * 1024, 1024 * 1024, 1024 * 1024, 512 * 1024])
 
         # Verify CLI --range-chunk-bytes and --max-concurrent-fds forwarding & validation.

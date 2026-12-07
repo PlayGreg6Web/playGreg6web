@@ -144,6 +144,7 @@
       ps.activePipelineId = null;
       ps.activePipeline = null;
       ps.activeComputePipelineId = null;
+      ps.lastMeshStageSkipped = false;
       ps.specializedActiveKey = null;
       ps.cachedFrameSummary = null;
       if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
@@ -462,6 +463,7 @@
             break;
           }
           case 'dispatchCompute': {
+            ps.lastMeshStageSkipped = true;
             const activeComputeId = ps.activeComputePipelineId;
             const liveActiveCompute =
               ps.activeComputePipeline !== null && ps.activeComputePipeline.destroyed !== true
@@ -528,6 +530,7 @@
             }
             try {
               pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
+              ps.lastMeshStageSkipped = false;
               processor._computeDispatchCount += 1;
               if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
                 visualProbe.noteIndirectDispatch('dispatch', activeComputeId, null, 0, ps, processor, cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
@@ -566,6 +569,7 @@
             break;
           }
           case 'dispatchIndirect': {
+            ps.lastMeshStageSkipped = true;
             const activeComputeId = ps.activeComputePipelineId;
             if (activeComputeId !== null && !processor.computePipelines.get(activeComputeId)) {
               if (processor.isAsyncPipelinePending(activeComputeId)) {
@@ -657,6 +661,7 @@
             }
             try {
               pass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
+              ps.lastMeshStageSkipped = false;
               processor._computeDispatchCount += 1;
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               if (!indWatermarkHit) {

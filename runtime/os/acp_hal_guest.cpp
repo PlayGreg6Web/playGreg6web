@@ -978,23 +978,39 @@ struct XApuConn {
     std::mutex queue_mutex;
     XApuResultRing results;
     bool disconnected = false;
+    std::atomic<bool> disconnected_atomic{false};
+    std::atomic<size_t> results_size_atomic{0};
 
     std::mutex voices_mutex;
     std::array<std::shared_ptr<XApuVoiceSlot>, kXApuFastVoices> fast_voices{};
+    std::array<std::atomic<XApuVoiceSlot*>, kXApuFastVoices> fast_voice_ptrs{};
     std::unordered_map<uint32_t, std::shared_ptr<XApuVoiceSlot>> extra_voices;
 
     std::mutex event_mutex;
     uint64_t event = 0;  // auto-reset result event (0 if none or disconnected)
+    std::atomic<bool> has_event{false};
 
-    std::shared_ptr<XApuVoiceSlot> get_or_create_voice(uint32_t voice, bool create) {
-        std::lock_guard<std::mutex> lock(voices_mutex);
-        if (voice < kXApuFastVoices) {
-            auto& entry = fast_voices[voice];
-            if (!entry && create) {
-                entry = std::make_shared<XApuVoiceSlot>();
-            }
-            return entry;
+    // Lock-free steady-state lookup for fast voice slots (< kXApuFastVoices): slots are owned by
+    // `fast_voices` for the entire lifetime of `XApuConn`, so a raw pointer stays valid while the
+    // caller holds a `std::shared_ptr<XApuConn>`.
+    XApuVoiceSlot* get_or_create_fast_voice(uint32_t voice, bool create) {
+        if (XApuVoiceSlot* cached = fast_voice_ptrs[voice].load(std::memory_order_acquire); cached != nullptr) {
+            return cached;
         }
+        if (!create) {
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        auto& entry = fast_voices[voice];
+        if (!entry) {
+            entry = std::make_shared<XApuVoiceSlot>();
+            fast_voice_ptrs[voice].store(entry.get(), std::memory_order_release);
+        }
+        return entry.get();
+    }
+
+    std::shared_ptr<XApuVoiceSlot> get_or_create_extra_voice(uint32_t voice, bool create) {
+        std::lock_guard<std::mutex> lock(voices_mutex);
         if (create) {
             auto& entry = extra_voices[voice];
             if (!entry) {
@@ -1015,6 +1031,7 @@ struct XApuState {
     std::atomic<uint64_t> decoded_packets{0};
     std::atomic<uint64_t> failed_packets{0};
     std::atomic<uint64_t> decoded_bytes{0};
+    std::atomic<uint64_t> decode_log_count{0};  // lock-free hot-path xapu_decode counter
     std::atomic<uint64_t> type3_results{0};   // type-3 results queued (one per decode command)
     std::atomic<uint64_t> results_posted{0};  // results of every type queued
     std::atomic<uint64_t> unhandled{0};       // commands of a type the model does not know (no result)
@@ -1116,6 +1133,7 @@ HResult xapu_connect(uint64_t params, GuestPtr<uint64_t> shared, OutPtr out) {
     if (cp.result_event) {
         event = static_cast<uint64_t>(win32::CreateEventA(nullptr, false, false, nullptr));
         conn->event = event;
+        conn->has_event.store(event != 0, std::memory_order_release);
     }
     if (!shared.write(memory) ||
         (cp.result_event && !com::write_guest(shared.va() + 8, &event, sizeof(event)))) {
@@ -1156,10 +1174,12 @@ HResult xapu_disconnect(uint64_t handle) {
     {
         std::lock_guard<std::mutex> qlock(conn->queue_mutex);
         conn->disconnected = true;
+        conn->disconnected_atomic.store(true, std::memory_order_release);
     }
     {
         // Close the event under conn->event_mutex so an in-flight SetEvent can never touch a recycled handle.
         std::lock_guard<std::mutex> elock(conn->event_mutex);
+        conn->has_event.store(false, std::memory_order_release);
         if (conn->event != 0) {
             win32::CloseHandle(static_cast<win32::Handle>(conn->event));
             conn->event = 0;
@@ -1206,7 +1226,7 @@ struct DecodeOutcome {
 
 // Command 3 (runs WITHOUT holding xapu().mutex — only the per-voice slot mutex): decodes the Opus
 // packet into the guest output area so concurrent voices never serialize on a global decode lock.
-DecodeOutcome decode_command_unlocked(const std::shared_ptr<XApuVoiceSlot>& slot, const uint8_t* cmd) {
+DecodeOutcome decode_command_unlocked(XApuVoiceSlot* slot, const uint8_t* cmd) {
     DecodeOutcome out{};
     out.voice = field<uint32_t>(cmd, 0x04);
     const float rate = field<float>(cmd, 0x1C);
@@ -1300,21 +1320,24 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
     }
 
     const bool needs_reset = (type == 1 || type == 2 || type == 5);
-    {
-        std::lock_guard<std::mutex> qlock(conn->queue_mutex);
-        if (conn->disconnected) {
-            return com::E_INVALIDARG_HR;
-        }
-        if (conn->limit != 0 && conn->results.size() >= conn->limit) {
-            return kXApuQueueFull;
-        }
+    // Lock-free fast-fail before decoding; queue_mutex re-checks authoritatively on push.
+    if (conn->disconnected_atomic.load(std::memory_order_acquire)) {
+        return com::E_INVALIDARG_HR;
+    }
+    if (conn->limit != 0 && conn->results_size_atomic.load(std::memory_order_acquire) >= conn->limit) {
+        return kXApuQueueFull;
     }
 
-    std::shared_ptr<XApuVoiceSlot> slot;
-    if (type == 3) {
-        slot = conn->get_or_create_voice(voice, true);
-    } else if (needs_reset) {
-        slot = conn->get_or_create_voice(voice, false);
+    std::shared_ptr<XApuVoiceSlot> extra_slot;
+    XApuVoiceSlot* slot = nullptr;
+    if (type == 3 || needs_reset) {
+        const bool create = (type == 3);
+        if (voice < kXApuFastVoices) {
+            slot = conn->get_or_create_fast_voice(voice, create);
+        } else {
+            extra_slot = conn->get_or_create_extra_voice(voice, create);
+            slot = extra_slot.get();
+        }
     }
 
     // Run Opus decode or decoder reset OUTSIDE queue_mutex and xapu().mutex so concurrent voices
@@ -1322,7 +1345,7 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
     DecodeOutcome decoded{};
     if (type == 3) {
         decoded = decode_command_unlocked(slot, decode);
-    } else if (needs_reset && slot) {
+    } else if (needs_reset && slot != nullptr) {
         std::lock_guard<std::mutex> vlock(slot->mutex);
         slot->decoder.reset();
     }
@@ -1340,6 +1363,7 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
         } else {
             conn->results.push_bounded(make_result(type, voice));
         }
+        conn->results_size_atomic.store(conn->results.size(), std::memory_order_release);
     }
 
     auto& s = xapu();
@@ -1386,12 +1410,17 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
     s.results_posted.fetch_add(1u, std::memory_order_relaxed);
 
     // Record stream log outside locks so it never nests under queue_mutex or xapu().mutex.
-    if (type != 3 || seen <= 8) {
+    // Count hot-path Opus decode packets with a lock-free atomic and only log the first 8
+    // decode events to audio_stream_log for boot diagnostics (eliminating per-packet mutex+map).
+    if (type == 3) {
+        const uint64_t decode_n = s.decode_log_count.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (decode_n <= 8u) {
+            audio_stream_log::log().record("xapu_decode", handle, head[1], type);
+        }
+    } else {
         static const char* const kNames[] = {"xapu_cmd_0", "xapu_voice_start", "xapu_voice_free",
                                              "xapu_decode", "xapu_cmd_4", "xapu_cmd_5"};
         audio_stream_log::log().record(type < 6 ? kNames[type] : "xapu_cmd_other", handle, head[1], type);
-    } else if (type == 3) {
-        audio_stream_log::log().record("xapu_decode", handle, head[1], type);  // counted, not kept
     }
     if (seen == 1) {
         diag("XApu: first command of type " + std::to_string(type) + ": acknowledged with a result");
@@ -1403,7 +1432,7 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
 
     // Wake the title's audio thread after releasing queue_mutex, guarded by conn->event_mutex
     // against concurrent xapu_disconnect() closing the Win32 event handle.
-    {
+    if (conn->has_event.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> elock(conn->event_mutex);
         if (conn->event != 0) {
             win32::SetEvent(static_cast<win32::Handle>(conn->event));
@@ -1441,6 +1470,7 @@ HResult xapu_dequeue_result(uint64_t handle, uint64_t result) {
         return com::E_POINTER_HR;
     }
     conn->results.pop_front();
+    conn->results_size_atomic.store(conn->results.size(), std::memory_order_release);
     return kOk;
 }
 

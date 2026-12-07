@@ -3,40 +3,11 @@
 #include <algorithm>
 #include <cstring>
 
+#include "gpu/upload_diff_helpers.h"
+
 namespace playgta6::gpu::storage_block_diff {
 
 namespace {
-
-uint64_t mix(uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xFF51AFD7ED558CCDull;
-    x ^= x >> 33;
-    x *= 0xC4CEB9FE1A85EC53ull;
-    x ^= x >> 33;
-    return x;
-}
-
-uint64_t hash_block(const uint8_t* p, size_t n) {
-    // Two lanes so the multiplies overlap; the length is mixed in (a shorter last block differs).
-    uint64_t a = 0x9E3779B97F4A7C15ull ^ n;
-    uint64_t b = 0xC2B2AE3D27D4EB4Full;
-    size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        uint64_t w0 = 0;
-        uint64_t w1 = 0;
-        std::memcpy(&w0, p + i, 8);
-        std::memcpy(&w1, p + i + 8, 8);
-        a = (a ^ mix(w0)) * 0x9E3779B97F4A7C15ull;
-        b = (b ^ mix(w1)) * 0xC2B2AE3D27D4EB4Full;
-    }
-    if (i < n) {
-        uint64_t w[2] = {0, 0};
-        std::memcpy(w, p + i, n - i);
-        a = (a ^ mix(w[0])) * 0x9E3779B97F4A7C15ull;
-        b = (b ^ mix(w[1] + 1)) * 0xC2B2AE3D27D4EB4Full;
-    }
-    return mix(a ^ (b + 0x165667B19E3779F9ull));
-}
 
 // Writes [begin, end) of `src`; `end == size` with size % 4 != 0 pads the tail to 4.
 uint64_t write_run(CommandEncoder& encoder, uint32_t buffer_id, uint64_t home_offset, const uint8_t* src,
@@ -58,40 +29,82 @@ uint64_t write_run(CommandEncoder& encoder, uint32_t buffer_id, uint64_t home_of
 }  // namespace
 
 void hash_blocks(const uint8_t* data, uint64_t size, std::vector<uint64_t>* out) {
+    if (out == nullptr) {
+        return;
+    }
+    if (size == 0 || data == nullptr) {
+        out->clear();
+        return;
+    }
     const size_t blocks = static_cast<size_t>((size + kBlockBytes - 1) / kBlockBytes);
     out->resize(blocks);
     for (size_t b = 0; b < blocks; ++b) {
         const uint64_t off = uint64_t{b} * kBlockBytes;
-        (*out)[b] = hash_block(data + off, static_cast<size_t>(std::min(kBlockBytes, size - off)));
+        const size_t len = static_cast<size_t>(std::min(kBlockBytes, size - off));
+        (*out)[b] = upload_diff::content_hash_simd(data + off, len);
     }
 }
 
 uint64_t encode_changed(CommandEncoder& encoder, uint32_t buffer_id, uint64_t home_offset, const uint8_t* src,
                         uint64_t size, const std::vector<uint64_t>& prev, const std::vector<uint64_t>& cur,
                         uint64_t max_packet_bytes) {
-    if (size == 0 || max_packet_bytes < 4) {
+    if (size == 0 || src == nullptr || max_packet_bytes < 4) {
         return 0;
     }
     max_packet_bytes &= ~uint64_t{3};
-    if (prev.size() != cur.size()) {
+    const size_t expected_blocks = static_cast<size_t>((size + kBlockBytes - 1) / kBlockBytes);
+    if (prev.size() != cur.size() || cur.size() != expected_blocks) {
         return write_run(encoder, buffer_id, home_offset, src, size, 0, size, max_packet_bytes);
     }
+
     uint64_t written = 0;
+    bool run_open = false;
+    size_t run_begin = 0;
+    size_t run_end = 0;
+
+    auto flush_run = [&]() {
+        if (!run_open) {
+            return;
+        }
+        const uint64_t begin = uint64_t{run_begin} * kBlockBytes;
+        const uint64_t end = std::min(size, uint64_t{run_end} * kBlockBytes);
+        written += write_run(encoder, buffer_id, home_offset, src, size, begin, end, max_packet_bytes);
+        run_open = false;
+    };
+
+    const size_t total_blocks = cur.size();
     size_t b = 0;
-    while (b < cur.size()) {
-        if (prev[b] == cur[b]) {
-            ++b;
+    while (b < total_blocks) {
+        const size_t page_end = std::min(total_blocks, b + kBlocksPerCoarsePage);
+        const size_t page_blocks = page_end - b;
+        // Level 1 (4 KiB coarse fast-skip): skip an unchanged 4 KiB page (16 x 256 B = 128 B of
+        // hashes) in one SIMD compare.
+        if (page_blocks == kBlocksPerCoarsePage &&
+            upload_diff::same_bytes_simd(reinterpret_cast<const uint8_t*>(prev.data() + b),
+                                         reinterpret_cast<const uint8_t*>(cur.data() + b),
+                                         kBlocksPerCoarsePage * sizeof(uint64_t))) {
+            flush_run();
+            b = page_end;
             continue;
         }
-        size_t e = b + 1;
-        while (e < cur.size() && prev[e] != cur[e]) {
-            ++e;
+        // Level 2 (256 B sub-block diff): coalesce adjacent dirty sub-blocks (including across
+        // 4 KiB coarse page boundaries) into contiguous WriteBuffer runs.
+        for (size_t i = b; i < page_end; ++i) {
+            if (prev[i] != cur[i]) {
+                if (!run_open) {
+                    run_begin = i;
+                    run_end = i + 1;
+                    run_open = true;
+                } else {
+                    run_end = i + 1;
+                }
+            } else {
+                flush_run();
+            }
         }
-        const uint64_t begin = uint64_t{b} * kBlockBytes;
-        const uint64_t end = std::min(size, uint64_t{e} * kBlockBytes);
-        written += write_run(encoder, buffer_id, home_offset, src, size, begin, end, max_packet_bytes);
-        b = e;
+        b = page_end;
     }
+    flush_run();
     return written;
 }
 

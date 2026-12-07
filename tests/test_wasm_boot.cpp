@@ -1823,10 +1823,10 @@ void test_wgpu_features_and_dstorage_defaults() {
     CHECK((cfg.wgpu_features & pso::WgpuFeature::Depth32FloatStencil8) != 0);
     CHECK((cfg.wgpu_features & pso::WgpuFeature::Rg11b10UfloatRenderable) != 0);
     CHECK((cfg.wgpu_features & pso::WgpuFeature::TextureFormatsTier1) != 0);
-    // Non-negotiated features must remain off by default.
-    CHECK((cfg.wgpu_features & pso::WgpuFeature::DepthClipControl) == 0);
-    CHECK((cfg.wgpu_features & pso::WgpuFeature::Float32Blendable) == 0);
-    CHECK((cfg.wgpu_features & pso::WgpuFeature::DualSourceBlending) == 0);
+    // Browser-negotiated optional features (R22 P0 #2) enabled by default with per-device worker fallbacks.
+    CHECK((cfg.wgpu_features & pso::WgpuFeature::DepthClipControl) != 0);
+    CHECK((cfg.wgpu_features & pso::WgpuFeature::Float32Blendable) != 0);
+    CHECK((cfg.wgpu_features & pso::WgpuFeature::DualSourceBlending) != 0);
 
     // 2. Trailing-field aggregate initialization keeps the new defaults intact.
     {

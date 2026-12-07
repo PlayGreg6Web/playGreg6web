@@ -104,11 +104,8 @@ struct NativeExecutor::Impl {
     wgpu::TextureView intermediate_view;
     wgpu::TextureFormat intermediate_format = wgpu::TextureFormat::Undefined;
     uint32_t intermediate_w = 0, intermediate_h = 0;
-    wgpu::ShaderModule blit_module;
-    wgpu::Sampler blit_sampler;
-    wgpu::RenderPipeline blit_pipeline;
-    wgpu::TextureFormat blit_pipeline_format = wgpu::TextureFormat::Undefined;
-    wgpu::BindGroup blit_bind_group;
+    BlitPipelineCache blit_cache;
+    bool surface_srgb_view_supported = false;
     // Per-frame state (wgpu_worker.js _resetFrameState).
     ClearValue clear_color = kDefaultClearColor;
     std::vector<PassCmd> pass_cmds;
@@ -334,7 +331,8 @@ struct NativeExecutor::Impl {
     void encode_overlay(wgpu::CommandEncoder& enc, const wgpu::TextureView& canvas_view);
     void overlay_idle_redraw();
     void ensure_intermediate();
-    void encode_blit(wgpu::CommandEncoder& enc, const wgpu::TextureView& canvas_view);
+    void encode_blit(wgpu::CommandEncoder& enc, const wgpu::TextureView& canvas_view,
+                     bool target_view_is_srgb = false);
 
     // ---- --show-target: present any render target / texture instead of the swapchain image ----
     // Read-only: the frame is encoded and the digest copy taken exactly as without it; afterwards one more
