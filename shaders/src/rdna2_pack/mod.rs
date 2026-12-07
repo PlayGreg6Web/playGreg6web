@@ -17,6 +17,7 @@
 //! * Strictly sanitized JSON and text summaries (zero host paths, zero usernames, zero raw bytes).
 
 mod batch;
+mod fssm_link;
 mod json;
 mod manifest;
 mod sample_type_hints;

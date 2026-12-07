@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::convert::{ShaderStage, fnv1a_64, format_shader_hash};
 use crate::dxbc::parse_dxbc_chunks;
@@ -10,10 +10,13 @@ use crate::dxil_reflect::{
 use crate::rdna2::{Rdna2InferredStage, analyze_program};
 use crate::rdna2_to_wgsl::{
     MrtOutputType, Rdna2TranslateOptions, WgslStageParamInfo, dxgi_format_mrt_output_type,
-    mesh_compute_pack_key, parse_fssm_stage_metadata,
+    mesh_compute_pack_key,
 };
 
 use super::batch::{TranslatedStageData, TranslatedStageOutcome};
+use super::fssm_link::{
+    link_manifest_fssm_metadata, merge_duplicate_stage_metadata, resolve_stage_fssm_metadata,
+};
 use super::json::{JsonParser, JsonValue};
 use super::storage_format_hints::translate_with_hints;
 use super::scan::{
@@ -167,7 +170,6 @@ pub fn parse_pipeline_dump_manifest(
             register_metadata_file: None,
         });
     }
-    link_compute_register_metadata(&root, &mut native_stages);
 
     let mut dxil = Vec::new();
     if let Some(dxil_arr) = root.get("dxil").and_then(JsonValue::as_array) {
@@ -288,57 +290,17 @@ pub fn parse_pipeline_dump_manifest(
         }
     }
 
-    Ok(PipelineDumpManifest {
+    let mut manifest = PipelineDumpManifest {
         schema: schema.to_string(),
         schema_version,
         native_stages,
         dxil,
         pipelines,
         compute_pipelines,
-    })
-}
-
-/// Points each compute native stage at the `.meta` of its DXIL container's own native stage
-/// (`compute_pipelines[].cs`: `native_code_identity` -> `embedded_code_identity`), the one whose
-/// `FSSM` compute record holds the stage's `COMPUTE_PGM_RSRC2` / `COMPUTE_NUM_THREAD_*`.
-fn link_compute_register_metadata(root: &JsonValue, native_stages: &mut [PipelineDumpNativeStage]) {
-    let hex = |v: Option<&JsonValue>| {
-        v.and_then(JsonValue::as_str)
-            .filter(|s| !s.is_empty())
-            .and_then(parse_manifest_hex_u64)
     };
-    let mut twins = BTreeMap::new();
-    for item in root
-        .get("compute_pipelines")
-        .and_then(JsonValue::as_array)
-        .unwrap_or_default()
-    {
-        let Some(cs) = item.get("cs") else { continue };
-        if let (Some(native), Some(embedded)) = (
-            hex(cs.get("native_code_identity")),
-            hex(cs.get("embedded_code_identity")),
-        ) && native != embedded
-        {
-            twins.entry(native).or_insert(embedded);
-        }
-    }
-    if twins.is_empty() {
-        return;
-    }
-    let meta_by_code: BTreeMap<u64, String> = native_stages
-        .iter()
-        .filter(|s| s.stage == ShaderStage::Compute && !s.is_mesh)
-        .filter_map(|s| Some((s.code_identity, s.metadata_file.clone()?)))
-        .collect();
-    for stage in native_stages
-        .iter_mut()
-        .filter(|s| s.stage == ShaderStage::Compute && !s.is_mesh)
-    {
-        stage.register_metadata_file = twins
-            .get(&stage.code_identity)
-            .and_then(|twin| meta_by_code.get(twin))
-            .cloned();
-    }
+    link_manifest_fssm_metadata(&mut manifest);
+
+    Ok(manifest)
 }
 
 /// Extract per-MRT `SV_TargetN` output types (`Float`/`Uint`/`Sint`) from a DXBC/DXIL
@@ -711,27 +673,44 @@ pub(super) fn collect_missing_vs_output_pairs_from_meta(
 
         for &ps_loc in &ps_meta.locations {
             // Mirror runtime SPI_PS_INPUT_CNTL remap (`stage_reflection.cpp`):
-            // if FSSM maps this PS input's semantic_reg onto a VS output location, require that
-            // VS output location; otherwise require `ps_loc` directly.
-            let mapped_vs_loc = ps_meta
-                .params
-                .iter()
-                .find(|p| p.location == ps_loc && p.mask != Some(0))
-                .and_then(|p| {
-                    vs_meta
+            // - When both VS and PS carry non-empty FSSM parameter tables, match by `semantic_reg`.
+            //   If PS's `semantic_reg` is absent from VS's FSSM outputs, flag `ps_loc` as missing
+            //   rather than silently aliasing to an unrelated VS output at raw `ps_loc`.
+            // - When either side lacks FSSM parameters, preserve identity fallback (`ps_loc`).
+            let ps_param = (!vs_meta.params.is_empty() && !ps_meta.params.is_empty())
+                .then(|| {
+                    ps_meta
                         .params
                         .iter()
-                        .find(|v| v.semantic_reg == p.semantic_reg)
-                        .map(|v| v.location)
-                });
-            let required_vs_loc = mapped_vs_loc.unwrap_or(ps_loc);
-            if required_vs_loc < MAX_INTER_STAGE_LOCATIONS
-                && !vs_meta.locations.contains(&required_vs_loc)
-            {
+                        .find(|p| p.location == ps_loc && p.mask != Some(0))
+                })
+                .flatten();
+            if let Some(p) = ps_param {
+                if let Some(vs_param) = vs_meta
+                    .params
+                    .iter()
+                    .find(|v| v.semantic_reg == p.semantic_reg)
+                {
+                    let required_vs_loc = vs_param.location;
+                    if required_vs_loc < MAX_INTER_STAGE_LOCATIONS
+                        && !vs_meta.locations.contains(&required_vs_loc)
+                    {
+                        missing
+                            .entry((vs_id, ps_id))
+                            .or_default()
+                            .insert(required_vs_loc as u8);
+                    }
+                } else if ps_loc < MAX_INTER_STAGE_LOCATIONS {
+                    missing
+                        .entry((vs_id, ps_id))
+                        .or_default()
+                        .insert(ps_loc as u8);
+                }
+            } else if ps_loc < MAX_INTER_STAGE_LOCATIONS && !vs_meta.locations.contains(&ps_loc) {
                 missing
                     .entry((vs_id, ps_id))
                     .or_default()
-                    .insert(required_vs_loc as u8);
+                    .insert(ps_loc as u8);
             }
         }
     }
@@ -876,7 +855,7 @@ pub(super) fn prepare_manifest_stages(
         }
     }
 
-    let mut seen_pack_keys: BTreeSet<u64> = BTreeSet::new();
+    let mut seen_pack_keys: HashMap<u64, usize> = HashMap::with_capacity(manifest.native_stages.len());
     let mut unique_stages: Vec<PreparedManifestStage> =
         Vec::with_capacity(manifest.native_stages.len());
     let mut duplicates_skipped = 0usize;
@@ -891,10 +870,13 @@ pub(super) fn prepare_manifest_stages(
             promoted.stage = ShaderStage::Compute;
             promoted.is_mesh = true;
             let pack_key = mesh_compute_pack_key(code_id);
-            if !seen_pack_keys.insert(pack_key) {
+            if let Some(&existing_idx) = seen_pack_keys.get(&pack_key) {
+                merge_duplicate_stage_metadata(&mut unique_stages[existing_idx].entry, &promoted);
                 duplicates_skipped += 1;
                 continue;
             }
+            let idx = unique_stages.len();
+            seen_pack_keys.insert(pack_key, idx);
             let source_order = *next_source_order;
             *next_source_order = next_source_order.saturating_add(1);
             unique_stages.push(PreparedManifestStage {
@@ -904,9 +886,12 @@ pub(super) fn prepare_manifest_stages(
             });
         } else {
             let pack_key = code_id;
-            if !seen_pack_keys.insert(pack_key) {
+            if let Some(&existing_idx) = seen_pack_keys.get(&pack_key) {
+                merge_duplicate_stage_metadata(&mut unique_stages[existing_idx].entry, entry);
                 duplicates_skipped += 1;
             } else {
+                let idx = unique_stages.len();
+                seen_pack_keys.insert(pack_key, idx);
                 let source_order = *next_source_order;
                 *next_source_order = next_source_order.saturating_add(1);
                 unique_stages.push(PreparedManifestStage {
@@ -918,7 +903,11 @@ pub(super) fn prepare_manifest_stages(
 
             if entry.stage != ShaderStage::Fragment && in_vs && in_mesh {
                 let mesh_key = mesh_compute_pack_key(code_id);
-                if seen_pack_keys.insert(mesh_key) {
+                if let Some(&existing_idx) = seen_pack_keys.get(&mesh_key) {
+                    merge_duplicate_stage_metadata(&mut unique_stages[existing_idx].entry, entry);
+                } else {
+                    let idx = unique_stages.len();
+                    seen_pack_keys.insert(mesh_key, idx);
                     let mut mesh_entry = entry.clone();
                     mesh_entry.stage = ShaderStage::Compute;
                     mesh_entry.is_mesh = true;
@@ -1263,35 +1252,14 @@ pub(super) fn translate_manifest_stage(
         entry.stage
     };
 
-    let read_fssm = |candidate: Option<PathBuf>| {
-        candidate
-            .and_then(|candidate| fs::canonicalize(candidate).ok())
-            .filter(|canon| {
-                canon.starts_with(canonical_parent)
-                    && fs::metadata(canon).is_ok_and(|m| m.is_file())
-            })
-            .and_then(|canon| fs::read(canon).ok())
-            .and_then(|meta_bytes| parse_fssm_stage_metadata(&meta_bytes))
-    };
-    let relative = |rel: Option<&str>| {
-        rel.and_then(|meta_rel| validate_manifest_relative_path(meta_rel).ok())
-            .map(|rel| canonical_parent.join(rel))
-    };
-    let mut fssm_meta = read_fssm(
-        relative(entry.metadata_file.as_deref())
-            .or_else(|| Some(canonical_file.with_extension("meta"))),
-    )
-    .or_else(|| options.translate.fssm_meta.clone());
-    if effective_stage == ShaderStage::Compute
-        && !effective_is_mesh
-        && fssm_meta.as_ref().is_none_or(|m| m.cs_pgm_rsrc2.is_none())
-        && let Some(twin) = read_fssm(relative(entry.register_metadata_file.as_deref()))
-        && twin.cs_pgm_rsrc2.is_some()
-    {
-        let meta = fssm_meta.get_or_insert_with(Default::default);
-        meta.cs_pgm_rsrc2 = twin.cs_pgm_rsrc2;
-        meta.cs_num_threads = twin.cs_num_threads;
-    }
+    let fssm_meta = resolve_stage_fssm_metadata(
+        entry,
+        &canonical_file,
+        canonical_parent,
+        effective_stage,
+        effective_is_mesh,
+        options.translate.fssm_meta.as_ref(),
+    );
 
     let mut ps_mrt_types = options.translate.ps_mrt_types.clone();
     if let Some(inferred) = inferred_ps_mrt_types {
