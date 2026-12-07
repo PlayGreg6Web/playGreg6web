@@ -552,12 +552,15 @@
         return false;
       }
 
+      // ?submitBatch=K (gpu_submit_batch.js): the chunk is held and submitted with the next ones.
+      const batcher = processor._submitBatcher || null;
       if (
         processor.uniformRing &&
         !processor.uniformRing._destroyed &&
         typeof processor.uniformRing.flush === 'function'
       ) {
-        processor.uniformRing.flush();
+        if (batcher) batcher.writeAhead(() => processor.uniformRing.flush());
+        else processor.uniformRing.flush();
       }
       if (
         processor.stagingPool &&
@@ -577,7 +580,9 @@
       if (chunkCb !== null) {
         try {
           if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('chunk');
-          if (submitSingleCommandBuffer) {
+          if (batcher) {
+            batcher.defer(chunkCb);
+          } else if (submitSingleCommandBuffer) {
             submitSingleCommandBuffer(device.queue, chunkCb, this._scratchSubmitList, true);
           } else {
             device.queue.submit([chunkCb]);

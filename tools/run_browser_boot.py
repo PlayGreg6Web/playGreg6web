@@ -9503,13 +9503,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "[gpu_call_slow] line per WebGPU call over 250 ms and a per-second [gpu_call] histogram (#2419)",
     )
     p.add_argument(
-        "--submit-cap",
-        type=int,
-        default=None,
-        metavar="N",
+        "--submit-cap", type=int, default=None, metavar="N",
         help="opt-in smaller GPU submits (?submitCap=N, web/workers/gpu_submit_cap.js): N compute dispatches "
         "per queue.submit (1..64; passes and draws scale with N) without the breadcrumb bookkeeping (#2419)",
     )
+    p.add_argument("--submit-batch", type=int, default=None, metavar="K", help="opt-in: K mid-frame chunks per queue.submit (?submitBatch=K, 2..64, #2419)")
     p.add_argument(
         "--gpu-pass-time",
         type=int,
@@ -9743,6 +9741,8 @@ def _run(
         if not 1 <= args.submit_cap <= 64:
             raise RunnerError("--submit-cap must be 1..64")
         pipeline_warm_query = [*pipeline_warm_query, ("submitCap", str(args.submit_cap))]
+    if args.submit_batch is not None:
+        pipeline_warm_query = [*pipeline_warm_query, ("submitBatch", str(min(64, max(2, args.submit_batch))))]
     if args.gpu_pass_time is not None:
         if args.gpu_pass_time <= 0:
             raise RunnerError("--gpu-pass-time must be > 0")
