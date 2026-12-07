@@ -20,12 +20,15 @@ const {
   decodeWarmList,
   canonicalJson,
   PipelineWarmList,
+  packPrewarmUrl,
+  createWorkerAttacher,
 } = require('../web/workers/pipeline_warm_list.js');
+const zlib = require('node:zlib');
 
 // Minimal GPUDevice double: create* return tagged objects; *Async resolve when `release()` is called.
 function makeDevice() {
   const pending = [];
-  const calls = { pipelines: 0, modules: 0 };
+  const calls = { pipelines: 0, modules: 0, order: [] };
   const scopes = [];
   const proto = {
     createShaderModule(desc) {
@@ -48,10 +51,12 @@ function makeDevice() {
     },
     createRenderPipelineAsync(desc) {
       calls.pipelines += 1;
+      calls.order.push('render');
       return new Promise((resolve) => pending.push(() => resolve({ kind: 'render', desc })));
     },
     createComputePipelineAsync(desc) {
       calls.pipelines += 1;
+      calls.order.push('compute');
       return new Promise((resolve) => pending.push(() => resolve({ kind: 'compute', desc })));
     },
     pushErrorScope(filter) {
@@ -547,4 +552,99 @@ test('a title that never goes quiet (in-game compile backlog) still saves late-a
   assert.equal(pipelineKeys(writes[writes.length - 1]).length, 1000);
   assert.equal(warm.stats.saveError, null);
   warm.destroy();
+});
+
+// Pack-shipped list (<pack>.prewarm.pg6w, tools/pack_prewarm_list.py): synthetic WGSL / descriptors only.
+function packWarm(storeBytes, packBytes, clock, isTitleBusy) {
+  const fetched = [];
+  const warm = new PipelineWarmList({
+    store: { load: async () => storeBytes, save: async () => {} },
+    packUrl: '/shaders/synthetic.wgsl.pack.prewarm.pg6w',
+    fetch: async (url) => {
+      fetched.push(url);
+      if (!packBytes) return { ok: false, status: 404 };
+      const { buffer, byteOffset, byteLength } = packBytes;
+      return { ok: true, arrayBuffer: async () => buffer.slice(byteOffset, byteOffset + byteLength) };
+    },
+    logger: null,
+    now: clock.now,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    maxInFlight: 1,
+    startDelayMs: 100,
+    isTitleBusy,
+  });
+  return { warm, fetched };
+}
+
+test('first launch prewarms the gzipped pack-shipped list in list order, behind demand compiles', async () => {
+  const { bytes } = recordList();
+  const clock = makeClock();
+  const gpu = makeDevice();
+  let titleBusy = true;
+  const { warm, fetched } = packWarm(null, new Uint8Array(zlib.gzipSync(bytes)), clock, () => titleBusy);
+  warm.instrumentDevice(gpu.device);
+  await clock.advance(50);
+  assert.deepEqual(fetched, ['/shaders/synthetic.wgsl.pack.prewarm.pg6w']);
+  assert.equal(warm.stats.loadedFrom, 'pack');
+  assert.equal(warm.stats.packLoaded, 2);
+  assert.equal(warm.stats.loadError, null);
+  await clock.advance(1000);
+  assert.equal(gpu.calls.pipelines, 0, 'demand compiles keep priority over the pack list');
+  titleBusy = false;
+  for (let i = 0; i < 3; i += 1) {
+    await clock.advance(200);
+    gpu.release();
+  }
+  const expected = decodeWarmList(bytes)
+    .entries.filter((e) => e.kind <= KIND_COMPUTE)
+    .map((e) => (e.kind === KIND_RENDER ? 'render' : 'compute'));
+  assert.deepEqual(gpu.calls.order, expected, 'list order kept');
+  assert.equal(warm.stats.prewarmed, 2);
+  warm.destroy();
+});
+
+test('pack list tops up a smaller profile list only; a missing pack list is not an error', async () => {
+  const { bytes } = recordList();
+  const all = decodeWarmList(bytes).entries;
+  const firstPipe = all.find((e) => e.kind <= KIND_COMPUTE);
+  const smaller = encodeWarmList(all.filter((e) => e.kind > KIND_COMPUTE || e === firstPipe));
+  const clock = makeClock();
+
+  const topUp = packWarm(smaller, bytes, clock, () => false);
+  topUp.warm.instrumentDevice(makeDevice().device);
+  await clock.advance(50);
+  assert.equal(topUp.warm.stats.loadedFrom, 'store+pack');
+  assert.equal(topUp.warm.stats.packLoaded, 1, 'profile entries are not queued twice');
+  assert.equal(topUp.warm.stats.loaded, 2);
+  topUp.warm.destroy();
+
+  const same = packWarm(bytes, bytes, clock, () => false);
+  same.warm.instrumentDevice(makeDevice().device);
+  await clock.advance(50);
+  assert.equal(same.warm.stats.loadedFrom, 'store');
+  assert.equal(same.warm.stats.packLoaded, 0);
+  same.warm.destroy();
+
+  const missing = packWarm(null, null, clock, () => false);
+  missing.warm.instrumentDevice(makeDevice().device);
+  await clock.advance(50);
+  assert.equal(missing.warm.stats.loaded, 0);
+  assert.equal(missing.warm.stats.loadError, null);
+  missing.warm.destroy();
+});
+
+test('worker attacher derives the pack list URL from shaderPackUrl; pipelineWarmPack: false turns it off', () => {
+  assert.equal(packPrewarmUrl('/shaders/a.wgsl.pack?v=1'), '/shaders/a.wgsl.pack.prewarm.pg6w');
+  assert.equal(packPrewarmUrl(''), null);
+  assert.equal(packPrewarmUrl(undefined), null);
+  for (const [payload, want] of [
+    [{ shaderPackUrl: '/shaders/a.wgsl.pack' }, '/shaders/a.wgsl.pack.prewarm.pg6w'],
+    [{ shaderPackUrl: '/shaders/a.wgsl.pack', pipelineWarmPack: false }, null],
+  ]) {
+    const attacher = createWorkerAttacher({ logger: null }, () => null);
+    attacher.attach(makeDevice().device, { ...payload, pipelineWarm: true });
+    assert.equal(attacher.list._packUrl, want);
+    attacher.list.destroy();
+  }
 });

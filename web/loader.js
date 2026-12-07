@@ -1734,10 +1734,9 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
   if (parseVisualProbeQueryOption(null, msg) === true) {
     gpuInit.visualProbe = true;
   }
-  // #2419: pipeline warm list options (app_bootstrap.js ?pipelineWarm= / ?pipelineWarmUrl= / ?pipelineWarmExport=).
+  // #2419: pipeline warm list options (app_bootstrap.js ?pipelineWarm= / ?pipelineWarmUrl= / ?pipelineWarmExport= / ?pipelineWarmPack=).
   if (msg && typeof msg === 'object') {
-    if (typeof msg.pipelineWarm === 'boolean') gpuInit.pipelineWarm = msg.pipelineWarm;
-    if (typeof msg.pipelineWarmExport === 'boolean') gpuInit.pipelineWarmExport = msg.pipelineWarmExport;
+    for (const k of ['pipelineWarm', 'pipelineWarmExport', 'pipelineWarmPack']) if (typeof msg[k] === 'boolean') gpuInit[k] = msg[k];
     if (typeof msg.pipelineWarmUrl === 'string') gpuInit.pipelineWarmUrl = msg.pipelineWarmUrl;
     if (typeof msg.lazyPso === 'boolean' || typeof msg.lazyPso === 'number') gpuInit.lazyPso = msg.lazyPso;
     if (typeof msg.gpuBreadcrumbs === 'boolean' || typeof msg.gpuBreadcrumbs === 'number') gpuInit.gpuBreadcrumbs = msg.gpuBreadcrumbs;
