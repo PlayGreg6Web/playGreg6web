@@ -267,7 +267,7 @@ test('recordShadowBufferWrite uses numeric _bufferReplayMeta with zero DataView 
 
 test('replay log uses compact numeric keys internally while preserving legacy string-key compatibility', () => {
   const dev1 = createMockDevice('dev1');
-  const proc = makeProcessor(dev1.device);
+  const proc = makeProcessor(dev1.device, { replayLazyBindGroups: false }); // eager replay-log keys under test
 
   proc.executeCommandBuffer(
     concat(
