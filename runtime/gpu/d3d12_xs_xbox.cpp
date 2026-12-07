@@ -42,7 +42,8 @@ namespace {
 constexpr uint32_t kInfinite = 0xFFFFFFFFu;
 // Longest a PRESENT wait (WaitFrameEventX type 2) waits for its token's PresentX before it falls
 // back to the pacer tick (a token the caller itself would present later never arrives).
-constexpr uint32_t kPresentWaitCapMs = 500;
+// Capped to one 30 Hz frame (34 ms) so the first missed PRESENT token never burns a 500 ms stall.
+constexpr uint32_t kPresentWaitCapMs = 34;
 constexpr uint64_t kMaxStreamBytes = 64u << 10;
 constexpr uint32_t kMaxOverrides = 16;
 constexpr uint32_t kMaxPlanes = 8;
@@ -511,15 +512,18 @@ FramePacer::WaitResult FramePacer::wait_event(uint32_t kind, uint32_t timeout_ms
     std::unique_lock<std::mutex> lock(mutex_);
     uint64_t& last = last_tick_[kind % kKinds];
     const uint64_t current = frame_locked(Clock::now());
-    if (!shutdown_ && last != 0 && current > last + 1) {
-        // More than one tick behind: end at once on the overdue tick.
-        last = last + 1;
+    if (!shutdown_ && last != 0 && current > last) {
+        // A new vblank tick has already elapsed since this kind's last returned tick: advance
+        // directly to `current` and return immediately. This avoids the 34ms -> 66.7ms (15 FPS)
+        // quantization cliff when a frame finishes slightly past a 30 Hz boundary, and prevents
+        // multi-tick overdue catch-up bursts from replaying stale ticks one by one.
+        last = current;
         if (frame != nullptr) {
             *frame = last;
         }
         return WaitResult::Ok;
     }
-    // Otherwise the next tick after both now and the kind's last tick.
+    // Otherwise sleep only while ahead of schedule (current <= last, or initial wait with last == 0).
     uint64_t reached = 0;
     const WaitResult r = wait_locked(lock, std::max(current, last), timeout_ms, &reached);
     if (frame != nullptr) {

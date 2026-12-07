@@ -41,6 +41,7 @@
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "os/guest_window.h"
+#include "os/host_sleep.h"
 #include "os/os_shim.h"
 #include "os/shim_exports.h"
 #include "os/vmem.h"
@@ -2695,6 +2696,8 @@ void test_ring_reuse_waits_for_the_frame() {
     CHECK(create_guest_thread(fx.arena, 512 * 1024, worker));
 
     // Frame event: the worker waits for frame T's present, then reuses the ring.
+    // Use a 4 ms frame interval so a 12 ms delay spans multiple pacer ticks while staying under the 34 ms PRESENT wait cap.
+    CHECK(hr(fx.vcall(scene.device, XSlot::SetFrameInterval, {I(0), I(4000), I(1), I(0)})) == 0);
     const uint64_t tok_slot = put<uint64_t>(0);
     CHECK(hr(fx.vcall(scene.device, XSlot::WaitFrameEvent, {I(0), I(0), I(0), I(2), I(tok_slot)})) == 0);
     const uint64_t frame_token = load64(tok_slot);
@@ -2718,7 +2721,7 @@ void test_ring_reuse_waits_for_the_frame() {
     const float data = 111.0f;  // the frame's data, written while recording it
     CHECK(com::write_guest(scene.vb_cpu, &data, sizeof(data)));
     scene.record(fx.thread, list);
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));  // several pacer intervals
+    playgta6::os::host_sleep::sleep_for(std::chrono::milliseconds(10));  // several 4 ms pacer intervals (< 34 ms cap)
     CHECK(!reused);  // the frame has not been presented
     size_t mark = fx.captured.size();
     scene.execute({list});
@@ -3182,11 +3185,12 @@ void test_frame_pacer_events() {
     // A different kind has its own memory.
     uint64_t c = 0;
     CHECK(pacer.wait_event(2, 1000, &c) == WR::Ok && c >= b);
-    // A late wait (more than one tick behind) returns at once on the overdue tick.
+    // A late wait (at least one tick behind) returns at once and catches up directly to current.
     std::this_thread::sleep_for(std::chrono::milliseconds(70));
+    const uint64_t cur_before = pacer.current_frame();
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t late = 0;
-    CHECK(pacer.wait_event(1, 1000, &late) == WR::Ok && late == b + 1);
+    CHECK(pacer.wait_event(1, 1000, &late) == WR::Ok && late >= cur_before && late > b);
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
     // A timeout shorter than the tick times out.
     pacer.set_interval(100000, 1);
@@ -9818,7 +9822,7 @@ void test_xbox_wait_frame_event_no_2fps_stall() {
         while (!entered.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        playgta6::os::host_sleep::sleep_for(std::chrono::milliseconds(10));
         CHECK(!woke.load(std::memory_order_acquire));
         // Plane passes Token == 0 (D3D12XBOX_FRAME_PIPELINE_TOKEN_NULL):
         present_with_token(0);
@@ -9853,7 +9857,7 @@ void test_xbox_wait_frame_event_no_2fps_stall() {
         const uint64_t wait_slot = put<uint64_t>(prime_tok);
         std::thread prime_worker([&] {
             CHECK(hr(fx.vcall_on(worker, scene.device, XSlot::WaitFrameEvent,
-                                 {I(2), I(100), I(0), I(0), I(wait_slot)})) == dg::kSFalse);
+                                 {I(2), I(20), I(0), I(0), I(wait_slot)})) == dg::kSFalse);
         });
         prime_worker.join();
 
