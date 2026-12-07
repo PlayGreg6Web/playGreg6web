@@ -199,7 +199,7 @@ _SCREENSHOT_AT_ALIASES: dict[str, str] = {
     "in-game": "IN_GAME",
 }
 _BOOT_LOG_RELEVANT_RE = re.compile(
-    r"(?:\[pg6-boot\]|\[wasm\]|\[boot\]|\[wgpu_worker\]|\bd3d12_xs:|webgpu|validation\s+error|uncapturederror|device\s+lost|\[pageerror\]|\[milestone\])",
+    r"(?:\[pg6-boot\]|\[wasm\]|\[boot\]|\[wgpu_worker\]|\[frame_graph_trace\]|\bd3d12_xs:|webgpu|validation\s+error|uncapturederror|device\s+lost|\[pageerror\]|\[milestone\])",
     re.IGNORECASE,
 )
 _DEFAULT_PERSIST_PROFILE_NAME = "chrome-profile"
@@ -8241,7 +8241,26 @@ def build_boot_report(
             )
     if effective_chrome_js_flags:
         report["chrome_js_flags"] = effective_chrome_js_flags
+    fgt = _extract_frame_graph_trace(session)
+    if fgt is not None:
+        report["frame_graph_trace"] = fgt
     return sanitize_value(report)
+
+
+def _extract_frame_graph_trace(session: BrowserSessionResult) -> Any:
+    fgt_records: list[Any] = []
+    for raw_line in (*session.boot_log_lines, *session.console_lines):
+        idx = str(raw_line).find("[frame_graph_trace] ")
+        if idx >= 0:
+            try:
+                parsed_fgt = json.loads(str(raw_line)[idx + 20 :].strip())
+                if isinstance(parsed_fgt, Mapping) and parsed_fgt not in fgt_records:
+                    fgt_records.append(dict(parsed_fgt))
+            except (ValueError, TypeError):
+                pass
+    if not fgt_records:
+        return None
+    return fgt_records[0] if len(fgt_records) == 1 else fgt_records
 
 
 def build_telemetry_payload(
@@ -8522,6 +8541,9 @@ def build_telemetry_payload(
     if session.console_wasm_log:
         telemetry_payload["console_wasm_log"] = True
         summary["console_wasm_log"] = True
+    fgt = _extract_frame_graph_trace(session)
+    if fgt is not None:
+        telemetry_payload["frame_graph_trace"] = fgt
     return sanitize_value(telemetry_payload)
 
 
@@ -9487,10 +9509,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "per-10 s [rb_trace] lines with read-back latencies and worker idle split by cause (#2419)",
     )
     p.add_argument(
-        "--no-bg-fast-path",
-        action="store_true",
-        help="turn off the GPU worker's setBindGroup dedup and lazy replay-log bind groups (?bgFastPath=0, "
-        "web/workers/pass_bind_group_dedup.js, replay_bind_group_stage.js); the dedup then only counts calls (#2419)",
+        "--no-bg-fast-path", action="store_true",
+        help="turn off the worker's setBindGroup dedup and lazy replay-log bind groups (?bgFastPath=0; dedup then only counts) (#2419)",
     )
     p.add_argument(
         "--gpu-call-timing",
@@ -9505,6 +9525,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="opt-in smaller GPU submits (?submitCap=N, web/workers/gpu_submit_cap.js): N compute dispatches "
         "per queue.submit (1..64; passes and draws scale with N) without the breadcrumb bookkeeping (#2419)",
+    )
+    p.add_argument(
+        "--gpu-pass-time",
+        type=int,
+        default=None,
+        metavar="MS",
+        help="opt-in per-pass GPU timestamps (?gpuPassTime=MS, web/workers/gpu_pass_timestamps.js): logs passes "
+        "at or over MS of GPU time (1 = 100 ms), a histogram every 60 s and on device loss (#2419)",
+    )
+    p.add_argument(
+        "--frame-graph-trace",
+        nargs="?",
+        const=1,
+        type=int,
+        default=None,
+        metavar="N",
+        help="opt-in 1-frame backwards swapchain tracer (?frameGraphTrace=N, web/workers/frame_graph_tracer.js): "
+        "1 (default) triggers on first present after 360 s or present #4000; N >= 10 triggers on present #N (#2419)",
     )
     p.add_argument(
         "--shader-churn",
@@ -9720,6 +9758,14 @@ def _run(
         if not 1 <= args.submit_cap <= 64:
             raise RunnerError("--submit-cap must be 1..64")
         pipeline_warm_query = [*pipeline_warm_query, ("submitCap", str(args.submit_cap))]
+    if args.gpu_pass_time is not None:
+        if args.gpu_pass_time <= 0:
+            raise RunnerError("--gpu-pass-time must be > 0")
+        pipeline_warm_query = [*pipeline_warm_query, ("gpuPassTime", str(args.gpu_pass_time))]
+    if args.frame_graph_trace is not None:
+        if args.frame_graph_trace <= 0:
+            raise RunnerError("--frame-graph-trace must be > 0")
+        pipeline_warm_query = [*pipeline_warm_query, ("frameGraphTrace", str(args.frame_graph_trace))]
     if args.shader_churn:
         pipeline_warm_query = [*pipeline_warm_query, ("shaderChurn", "1")]
     if args.shader_module_mb is not None:

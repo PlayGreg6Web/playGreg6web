@@ -65,6 +65,7 @@ void test_pressure_tiers() {
 void test_tracker() {
     TextureBudget t;
     t.set_budget_bytes(1000);
+    t.set_pressure_mip_cap_enabled(true);
     CHECK(t.current_cap() == 0);
     t.note_created(720);
     CHECK(t.current_cap() == kTextureCapMedium);
@@ -90,6 +91,7 @@ void test_tracker() {
 void test_host_realloc() {
     TextureBudget t;
     t.set_budget_bytes(1000);
+    t.set_pressure_mip_cap_enabled(true);
     t.note_created(900);  // 90%: cap 256
     CHECK(t.current_cap() == kTextureCapHigh);
     // A 1024x1024 BC1-like texture (4x4 blocks of 8 bytes): shrinking it by 2 levels saves its top two.
@@ -495,24 +497,19 @@ void test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries() {
 
 void test_lossless_pressure_mip_cap_disabled() {
     TextureBudget t;
-    CHECK(t.pressure_mip_cap_enabled());
-    t.set_budget_bytes(1000);
-    t.set_pressure_mip_cap_enabled(false);
     CHECK(!t.pressure_mip_cap_enabled());
-
+    t.set_budget_bytes(1000);
     // Push usage to 95% (Critical tier) with base_cap == 0:
     // mip capping must remain completely disabled (0 px), while pressure tiers and LRU reclamation still fire.
     t.register_texture(1, 200, /*frame=*/1, /*pinned=*/true, /*evictable=*/true);
     t.register_texture(2, 300, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
     t.register_texture(3, 450, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
     t.note_created(950);
-
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
     CHECK(t.current_cap() == 0u);
     CHECK(t.cap_with_extra(200) == 0u);
     CHECK(t.restore_fits(4096, 4096, 13, 0, 200));
     CHECK(t.stats().cap_changes == 0u);
-
     // Pure lossless LRU reclamation must still trigger down to 68% target (950 - 680 = 270).
     CHECK(t.bytes_to_reclaim() == 270u);
     CHECK(t.is_reclaim_active());
@@ -522,20 +519,27 @@ void test_lossless_pressure_mip_cap_disabled() {
     t.note_lru_evicted(cands[0].resource_id, cands[0].bytes);
     CHECK(!t.is_reclaim_active());  // 650 <= 680 -> reclaimed below low watermark
     CHECK(t.bytes_to_reclaim() == 0u);
-
     // Explicit base_cap is still returned verbatim without pressure tightening to 512/256.
     t.note_created(300);  // back to 950 (95%)
     t.set_base_cap(1024);
     CHECK(t.current_cap() == 1024u);
     CHECK(t.cap_with_extra(200) == 1024u);
+}
 
-    // reset() restores the default pressure_mip_cap_enabled() == true.
-    t.reset();
-    CHECK(t.pressure_mip_cap_enabled());
+void test_lossless_default_and_reset() {
+    TextureBudget t;
+    CHECK(!t.pressure_mip_cap_enabled());
     t.set_budget_bytes(1000);
-    t.note_created(950);
-    CHECK(t.current_cap() == kTextureCapHigh);
-    CHECK(t.cap_with_extra(0) == kTextureCapHigh);
+    t.note_created(900);  // 90% budget pressure stays lossless by default
+    CHECK(t.current_cap() == 0u && t.cap_with_extra(0) == 0u);
+    t.set_pressure_mip_cap_enabled(true);
+    CHECK(t.pressure_mip_cap_enabled() && t.current_cap() == kTextureCapHigh);
+    // reset() never re-enables lossy pressure mip-capping.
+    t.reset();
+    CHECK(!t.pressure_mip_cap_enabled());
+    t.set_budget_bytes(1000);
+    t.note_created(900);  // 90% budget pressure remains lossless after reset()
+    CHECK(t.current_cap() == 0u && t.cap_with_extra(0) == 0u);
 }
 
 void test_lossless_768mib_default_budget_reclaim_headroom() {
@@ -2469,6 +2473,7 @@ int main() {
     test_pending_textures_stay_out_of_host_use();
     test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
     test_lossless_pressure_mip_cap_disabled();
+    test_lossless_default_and_reset();
     test_lossless_768mib_default_budget_reclaim_headroom();
     test_deferred_materialization_triggers_reclaim_and_protects_new();
     test_device_deferred_materialization_reclaims_cold_address_textures();

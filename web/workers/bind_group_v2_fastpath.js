@@ -472,81 +472,76 @@
     }
   }
 
-  // 2-level integer Map<pipelineId, Map<bindGroupId, { value, cacheKey }>> for zero-dyn-offset
-  // auto-layout remapped bind groups. Eliminates template-string key allocation on cache hits
-  // while staying strictly synchronized with handler.remappedBindGroups LRU order & invalidation.
-  class RemapFastIndex {
-    constructor() {
-      this.render = new Map();
-      this.compute = new Map();
-    }
-
-    get(isCompute, pipelineId, bindGroupId) {
-      const outer = isCompute ? this.compute : this.render;
-      const inner = outer.get(pipelineId);
-      return inner !== undefined ? inner.get(bindGroupId) : undefined;
-    }
-
-    set(isCompute, pipelineId, bindGroupId, value, cacheKey) {
-      const outer = isCompute ? this.compute : this.render;
-      let inner = outer.get(pipelineId);
-      if (inner === undefined) {
-        inner = new Map();
-        outer.set(pipelineId, inner);
+  function resolveRemapFastIndexModule() {
+    const key = 'PlayGta6BindGroupRemapFastIndex';
+    if (typeof globalThis !== 'undefined' && globalThis[key]) return globalThis[key];
+    if (globalScope && globalScope[key]) return globalScope[key];
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./bind_group_remap_fast_index.js');
+      } catch (_) {
+        // Optional sibling unavailable in bare VM sandbox.
       }
-      const existing = inner.get(bindGroupId);
-      if (existing !== undefined) {
-        existing.value = value;
-        existing.cacheKey = cacheKey;
-      } else {
-        inner.set(bindGroupId, { value, cacheKey });
+      if (typeof globalThis !== 'undefined' && globalThis[key]) return globalThis[key];
+      if (globalScope && globalScope[key]) return globalScope[key];
+    }
+    if (typeof require === 'function') {
+      try {
+        return require('./bind_group_remap_fast_index.js');
+      } catch (_) {
+        // Optional sibling unavailable in bare VM sandbox.
       }
     }
-
-    delete(isCompute, pipelineId, bindGroupId) {
-      const outer = isCompute ? this.compute : this.render;
-      const inner = outer.get(pipelineId);
-      if (inner === undefined) return false;
-      const removed = inner.delete(bindGroupId);
-      if (inner.size === 0) {
-        outer.delete(pipelineId);
-      }
-      return removed;
-    }
-
-    deletePipeline(isCompute, pipelineId) {
-      const outer = isCompute ? this.compute : this.render;
-      return outer.delete(pipelineId);
-    }
-
-    // Parses a zero-dyn-offset cacheKey of the form '<c|r>:<pipelineId>:<bindGroupId>'
-    // (ignores dynamic-offset keys containing '@') and removes it from the 2-level index.
-    deleteByCacheKey(cacheKey) {
-      if (typeof cacheKey !== 'string' || cacheKey.length < 5) return false;
-      if (cacheKey.indexOf('@') >= 0) return false;
-      const c0 = cacheKey.charCodeAt(0);
-      if ((c0 !== 114 && c0 !== 99) || cacheKey.charCodeAt(1) !== 58) return false; // 'r:' or 'c:'
-      const secondColon = cacheKey.indexOf(':', 2);
-      if (secondColon <= 2 || secondColon + 1 >= cacheKey.length) return false;
-      const pipelineId = Number(cacheKey.slice(2, secondColon));
-      const bindGroupId = Number(cacheKey.slice(secondColon + 1));
-      if (!Number.isFinite(pipelineId) || !Number.isFinite(bindGroupId)) return false;
-      return this.delete(c0 === 99, pipelineId, bindGroupId);
-    }
-
-    clear() {
-      this.render.clear();
-      this.compute.clear();
-    }
-
-    onDeviceLost() {
-      this.clear();
-    }
-
-    destroy() {
-      this.clear();
-    }
+    return null;
   }
+
+  const _remapFastIndexMod = resolveRemapFastIndexModule();
+
+  // Delegated to bind_group_remap_fast_index.js (groups 0-3 + dynamic offsets);
+  // minimal fallback preserved only for bare VM sandboxes without importScripts/require.
+  const RemapFastIndex =
+    _remapFastIndexMod && typeof _remapFastIndexMod.RemapFastIndex === 'function'
+      ? _remapFastIndexMod.RemapFastIndex
+      : class FallbackRemapFastIndex {
+          constructor() {
+            this.render = new Map();
+            this.compute = new Map();
+          }
+          get(isCompute, pipelineId, bindGroupId) {
+            const inner = (isCompute ? this.compute : this.render).get(pipelineId);
+            return inner !== undefined ? inner.get(bindGroupId) : undefined;
+          }
+          set(isCompute, pipelineId, bindGroupId, value, cacheKey) {
+            const outer = isCompute ? this.compute : this.render;
+            let inner = outer.get(pipelineId);
+            if (inner === undefined) outer.set(pipelineId, (inner = new Map()));
+            inner.set(bindGroupId, { value, cacheKey, ref: false });
+          }
+          delete(isCompute, pipelineId, bindGroupId) {
+            const outer = isCompute ? this.compute : this.render;
+            const inner = outer.get(pipelineId);
+            if (inner === undefined) return false;
+            const removed = inner.delete(bindGroupId);
+            if (inner.size === 0) outer.delete(pipelineId);
+            return removed;
+          }
+          deletePipeline(isCompute, pipelineId) {
+            return (isCompute ? this.compute : this.render).delete(pipelineId);
+          }
+          deleteByCacheKey() {
+            return false;
+          }
+          clear() {
+            this.render.clear();
+            this.compute.clear();
+          }
+          onDeviceLost() {
+            this.clear();
+          }
+          destroy() {
+            this.clear();
+          }
+        };
 
   // ---- 4. Cached device alignment & binding-size limits per device generation ----
 

@@ -198,6 +198,94 @@ void test_new_consumers() {
     CHECK(late == 16);  // a late shader: its first 16 commands, every one of them
 }
 
+void test_zero_workgroup_yz0_classification() {
+    wt::Trace t;
+    std::vector<std::string> lines;
+    t.configure(16, [&](const std::string& l) { lines.push_back(l); });
+    uint64_t frame = 1;
+    t.set_present_count([&] { return frame; });
+    // Register a covering write on buffer 7 so samples classify into the "same" bucket.
+    t.note_write(write(7, 0, 4096, 0x10000, /*emitted=*/true, /*frame=*/1));
+    // Consumer filter ensures every type-105 command of shader 0x55 is sampled.
+    t.set_consumers({0x55});
+
+    auto land = [&](wt::Sample* s, uint32_t x, uint32_t y, uint32_t z) {
+        CHECK(s != nullptr);
+        if (s != nullptr) {
+            s->words[0] = x;
+            s->words[1] = y;
+            s->words[2] = z;
+            s->done[0].store(1);
+        }
+    };
+
+    // [360, 0, 0] (y==0 && z==0): must be counted in yz0, NOT active xyz>0.
+    land(t.begin_sample(105, 7, 0, 0x10000, 0x55), 360, 0, 0);
+    // [360, 1, 0] (z==0): yz0.
+    land(t.begin_sample(105, 7, 16, 0x10010, 0x55), 360, 1, 0);
+    // [360, 0, 1] (y==0): yz0.
+    land(t.begin_sample(105, 7, 32, 0x10020, 0x55), 360, 0, 1);
+    // [0, 1, 1] (x==0): x0.
+    land(t.begin_sample(105, 7, 48, 0x10030, 0x55), 0, 1, 1);
+    // [360, 1, 1] (x>0, y>0, z>0): truly active xyz>0.
+    land(t.begin_sample(105, 7, 64, 0x10040, 0x55), 360, 1, 1);
+    // Unwritten sentinel: counted in unwritten, not in x0/xyz>0/yz0.
+    wt::Sample* unw = t.begin_sample(105, 7, 80, 0x10050, 0x55);
+    CHECK(unw != nullptr);
+    if (unw != nullptr) {
+        unw->done[0].store(1);
+    }
+    t.poll();
+
+    const std::string sum = t.summary();
+    CHECK(sum.find("(x0/xyz>0/yz0):") != std::string::npos);
+    CHECK(sum.find("unwritten 1") != std::string::npos);
+    CHECK(sum.find("yz0 3") != std::string::npos);
+    // same bucket: 1 x0 ([0,1,1]), 1 active ([360,1,1]), 3 yz0 ([360,0,0], [360,1,0], [360,0,1]).
+    CHECK(sum.find("same 1/1/3") != std::string::npos);
+
+    // Draw / DrawIndexed records: words[2] is start_vertex/start_index (normally 0), so only
+    // instance_count == 0 (words[1] == 0) is yz0; [36, 1, 0] must stay active.
+    wt::Trace draw_trace;
+    draw_trace.configure(8, nullptr);
+    draw_trace.set_consumers({});
+    uint64_t draw_frame = 1;
+    draw_trace.set_present_count([&] { return draw_frame; });
+    draw_trace.note_write(write(8, 0, 4096, 0x20000, /*emitted=*/true, /*frame=*/1));
+    // Every 97th non-10/105 sample is taken (seen == 0, 97).
+    wt::Sample* d_active = draw_trace.begin_sample(0, 8, 0, 0x20000, 0);
+    for (int i = 0; i < 96; ++i) {
+        CHECK(draw_trace.begin_sample(0, 8, 0, 0x20000, 0) == nullptr);
+    }
+    wt::Sample* d_zero_inst = draw_trace.begin_sample(1, 8, 16, 0x20010, 0);
+    land(d_active, 36, 1, 0);     // 36 vertices, 1 instance, start_vertex 0 -> active
+    land(d_zero_inst, 36, 0, 0);  // 36 indices, 0 instances -> zero work (yz0)
+    draw_trace.poll();
+    const std::string dsum = draw_trace.summary();
+    CHECK(dsum.find("yz0 1") != std::string::npos);
+    CHECK(dsum.find("same 0/1/1") != std::string::npos);
+
+    // After 400 samples, zero-work yz0 ([360, 0, 0]) is still logged while small active is suppressed.
+    wt::Trace cap_trace;
+    std::vector<std::string> cap_lines;
+    cap_trace.configure(410, [&](const std::string& l) { cap_lines.push_back(l); });
+    cap_trace.set_consumers({0x77});
+    for (uint32_t i = 0; i < 402; ++i) {
+        wt::Sample* s = cap_trace.begin_sample(105, 9, 0, 0, 0x77);
+        land(s, 360, 1, 1);  // small active
+    }
+    wt::Sample* late_yz0 = cap_trace.begin_sample(105, 9, 0, 0, 0x77);
+    land(late_yz0, 360, 0, 0);
+    cap_trace.poll();
+    bool saw_late_yz0 = false;
+    for (const std::string& l : cap_lines) {
+        if (l.find("xyz 360 0 0") != std::string::npos) {
+            saw_late_yz0 = true;
+        }
+    }
+    CHECK(saw_late_yz0);
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +296,7 @@ int main() {
     test_writer_samples();
     test_gate_and_cpu_view();
     test_new_consumers();
+    test_zero_workgroup_yz0_classification();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

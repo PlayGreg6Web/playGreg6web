@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::convert::ShaderStage;
 use crate::rdna2::{
-    Rdna2Detail, Rdna2Instruction, sop2_src_pair_widths, sopc_src_pair_widths, vop3_is_interp_f16,
+    Rdna2Detail, Rdna2Instruction, mimg_bvh_addr_vgpr_count, sop2_src_pair_widths,
+    sopc_src_pair_widths, vop3_is_interp_f16,
 };
 use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, Terminator};
 
@@ -553,8 +554,14 @@ pub(super) fn compute_unreferenced_initial_user_sgprs(
                     reads |= range_bits_u8(r, 2, user_limit);
                 }
             }
-            Rdna2Detail::Mimg { .. }
-            | Rdna2Detail::Vintrp { .. }
+            Rdna2Detail::Mimg { op, a16, srsrc, .. } => {
+                if mimg_bvh_addr_vgpr_count(*op, *a16).is_some()
+                    && let Some(r) = checked_descriptor_sgpr(*srsrc, 4)
+                {
+                    reads |= range_bits_u8(r, 4, user_limit);
+                }
+            }
+            Rdna2Detail::Vintrp { .. }
             | Rdna2Detail::Ds { .. }
             | Rdna2Detail::Sopp { .. }
             | Rdna2Detail::Exp { .. }
@@ -1323,8 +1330,13 @@ pub(super) fn analyze_vsharp_indirections_with_excluded_user_sgprs(
     for (user_sgpr, loads) in direct_by_sgpr {
         let all_table_slot_loads = loads.iter().all(|l| {
             l.is_32bit_table_ptr
-                && l.const_byte_offset.is_some_and(|off| off >= 0 && off % 32 == 0)
-                && (l.load_dwords >= 4 || (l.ptr_byte_offset > 0 && l.ptr_byte_offset % 32 == 0))
+                && l.const_byte_offset.is_some_and(|off| {
+                    off >= 0
+                        && off % 32 == 0
+                        && (l.load_dwords >= 4
+                            || (l.load_dwords >= 2 && off > 0)
+                            || (l.ptr_byte_offset > 0 && l.ptr_byte_offset % 32 == 0))
+                })
         });
         if all_table_slot_loads {
             for load in loads {

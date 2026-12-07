@@ -37,6 +37,13 @@
       isEntryWritableBuf,
       isEntryWritableTex,
       populateActiveAliasGroupDescs,
+      shouldFlushSubmitChunkAtPassBoundary,
+      resolveAdaptiveMaxDispatchesPerComputePass,
+      submitSingleCommandBuffer,
+      invalidateDrawWatermarks,
+      notePassOpened,
+      clearCachedPassTargetSize,
+      cacheActivePassTargetSize,
     } = deps;
 
     TargetProto._captureUnfixableTexCounts = function _captureUnfixableTexCounts(resolver) {
@@ -161,7 +168,6 @@
             rsExt.telemetry.elidedBindGroupSets += 1;
             continue;
           }
-          processor._invalidateActivePassBindGroup(g);
         }
         try {
           processor._passSetBindGroup(pass, g, bg, dyn);
@@ -243,6 +249,8 @@
         ps.activeRenderPassDesc = null;
         ps.activeRenderPassIsSwapchain = false;
         ps.passHasAppliedAliasRemap = false;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
         clearActiveRenderPassAttachments(ps);
         clearRenderPassReloadScratch(ps);
         clearRenderPassUsageTracking(ps);
@@ -279,6 +287,7 @@
       }
       ps.activePass = newPass;
       ps.activePassKind = 'compute';
+      if (notePassOpened) notePassOpened(ps);
       processor._resetActivePassState();
       if (savedHadPipe && savedPipe && savedPipe.destroyed !== true) {
         try {
@@ -364,6 +373,8 @@
         ps.activeRenderPassDesc = null;
         ps.activeRenderPassIsSwapchain = false;
         ps.passHasAppliedAliasRemap = false;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
         clearActiveRenderPassAttachments(ps);
         clearRenderPassReloadScratch(ps);
         clearRenderPassUsageTracking(ps);
@@ -388,6 +399,7 @@
       }
       ps.activePass = newPass;
       ps.activePassKind = 'compute';
+      if (notePassOpened) notePassOpened(ps);
       processor._resetActivePassState();
       if (savedHadPipe && savedPipe && savedPipe.destroyed !== true) {
         try {
@@ -527,22 +539,16 @@
       ) {
         return false;
       }
-      const maxPasses =
-        typeof processor._submitChunkMaxPasses === 'number'
-          ? processor._submitChunkMaxPasses
-          : DEFAULT_SUBMIT_CHUNK_MAX_PASSES;
-      const maxDispatches =
-        typeof processor._submitChunkMaxDispatches === 'number'
-          ? processor._submitChunkMaxDispatches
-          : DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES;
-      const maxDraws =
-        typeof processor._submitChunkMaxDraws === 'number'
-          ? processor._submitChunkMaxDraws
-          : DEFAULT_SUBMIT_CHUNK_MAX_DRAWS;
-      const hitPasses = maxPasses > 0 && (ps.chunkPassCount || 0) >= maxPasses;
-      const hitDispatches = maxDispatches > 0 && (ps.chunkDispatchCount || 0) >= maxDispatches;
-      const hitDraws = maxDraws > 0 && (ps.chunkDrawCount || 0) >= maxDraws;
-      if (!force && !hitPasses && !hitDispatches && !hitDraws) {
+      const shouldFlush = shouldFlushSubmitChunkAtPassBoundary
+        ? shouldFlushSubmitChunkAtPassBoundary(processor, ps, this._scratchSubmitChunkLimits, force)
+        : force ||
+          ((typeof processor._submitChunkMaxPasses === 'number' ? processor._submitChunkMaxPasses : DEFAULT_SUBMIT_CHUNK_MAX_PASSES) > 0 &&
+            (ps.chunkPassCount || 0) >= (typeof processor._submitChunkMaxPasses === 'number' ? processor._submitChunkMaxPasses : DEFAULT_SUBMIT_CHUNK_MAX_PASSES)) ||
+          ((typeof processor._submitChunkMaxDispatches === 'number' ? processor._submitChunkMaxDispatches : DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES) > 0 &&
+            (ps.chunkDispatchCount || 0) >= (typeof processor._submitChunkMaxDispatches === 'number' ? processor._submitChunkMaxDispatches : DEFAULT_SUBMIT_CHUNK_MAX_DISPATCHES)) ||
+          ((typeof processor._submitChunkMaxDraws === 'number' ? processor._submitChunkMaxDraws : DEFAULT_SUBMIT_CHUNK_MAX_DRAWS) > 0 &&
+            (ps.chunkDrawCount || 0) >= (typeof processor._submitChunkMaxDraws === 'number' ? processor._submitChunkMaxDraws : DEFAULT_SUBMIT_CHUNK_MAX_DRAWS));
+      if (!shouldFlush) {
         return false;
       }
 
@@ -571,7 +577,11 @@
       if (chunkCb !== null) {
         try {
           if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('chunk');
-          device.queue.submit([chunkCb]);
+          if (submitSingleCommandBuffer) {
+            submitSingleCommandBuffer(device.queue, chunkCb, this._scratchSubmitList, true);
+          } else {
+            device.queue.submit([chunkCb]);
+          }
           this._midFrameSubmitChunks += 1;
         } catch (err) {
           processor._notePresentSubmitFailure(err);
@@ -591,6 +601,7 @@
       ps.chunkPassCount = 0;
       ps.chunkDispatchCount = 0;
       ps.chunkDrawCount = 0;
+      ps.chunkStartMs = typeof processor._getNowMs === 'function' ? processor._getNowMs() : 0;
       return nextEncoder !== null;
     };
 
@@ -609,8 +620,9 @@
       ) {
         return false;
       }
-      const maxPerPass =
-        typeof processor._maxDispatchesPerComputePass === 'number'
+      const maxPerPass = resolveAdaptiveMaxDispatchesPerComputePass
+        ? resolveAdaptiveMaxDispatchesPerComputePass(processor)
+        : typeof processor._maxDispatchesPerComputePass === 'number'
           ? processor._maxDispatchesPerComputePass
           : DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS;
       if (maxPerPass <= 0 || ps.activeComputePassDispatches < maxPerPass) {
@@ -660,6 +672,7 @@
       }
       ps.activePass = newPass;
       ps.activePassKind = 'compute';
+      if (notePassOpened) notePassOpened(ps);
       processor._resetActivePassState();
       if (savedHadPipe && savedPipe && savedPipe.destroyed !== true) {
         try {
@@ -718,7 +731,11 @@
       try {
         const uploadCb = pendingEncoder.finish();
         if (uploadCb !== null) {
-          device.queue.submit([uploadCb]);
+          if (submitSingleCommandBuffer) {
+            submitSingleCommandBuffer(device.queue, uploadCb, this._scratchSubmitList, this._reusePassDescScratch);
+          } else {
+            device.queue.submit([uploadCb]);
+          }
           this._midFrameSubmitChunks += 1;
         }
         return null;
@@ -1146,6 +1163,7 @@
       ps.activeRenderPassDesc = canReopenExtension ? savedExtDesc : null;
       ps.activeRenderPassIsSwapchain = canReopenExtension ? false : savedIsSwapchain;
       ps.activePassFormats = savedFormats;
+      if (notePassOpened) notePassOpened(ps);
       processor._resetActivePassState();
 
       if (rsExt) {
@@ -1169,6 +1187,7 @@
           rsExt._passState.pass = null;
         }
       }
+      if (cacheActivePassTargetSize) cacheActivePassTargetSize(processor, ps, newPass, rsExt);
 
       if (savedPipe && savedPipe.destroyed !== true) {
         try {
@@ -1391,6 +1410,8 @@
         ps.activeRenderPassDesc = null;
         ps.activeRenderPassIsSwapchain = false;
         ps.passHasAppliedAliasRemap = false;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
         clearActiveRenderPassAttachments(ps);
         clearRenderPassReloadScratch(ps);
         clearRenderPassUsageTracking(ps);

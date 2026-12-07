@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "abi/playgta6_abi.h"
+#include "os/os_shim.h"
 
 namespace playgta6::gpu::ro_pack_reuse {
 
@@ -920,6 +921,18 @@ void SubmitState::note_sent(const Segment& seg, const Segments& all, Send send) 
         nb.copies.push_back(copy_built(i));
     }
     m[lo] = std::move(nb);
+}
+
+PartSegments::PartSegments(bool reuse, size_t parts) {
+    thread_local std::vector<const Segments*> t_table;
+    table_ = reuse ? &t_table : &own_;
+    table_->assign(parts, nullptr);
+}
+
+void log_line(const std::string& line) {
+    if (!line.empty()) {
+        os::log(line);
+    }
 }
 
 std::string SubmitState::report_window(uint64_t presents, const StoreStats& store) {

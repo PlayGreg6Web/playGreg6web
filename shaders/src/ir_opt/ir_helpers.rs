@@ -596,6 +596,172 @@ pub(super) fn remap_block_exprs(
     }
 }
 
+/// Event emitted by [`visit_block_stmt_exprs`] while walking a statement tree.
+pub(super) enum StmtRef {
+    Expr(Handle<Expression>),
+    Emit(naga::Range<Expression>),
+    Call(Handle<Function>),
+}
+
+/// Iteratively visit every statement expression operand, `Emit` range, and `Call` target in
+/// `block` (including statement `result` handles when `visit_results` is `true`).
+pub(super) fn visit_block_stmt_exprs(
+    block: &Block,
+    visit_results: bool,
+    mut visit: impl FnMut(StmtRef),
+) {
+    let mut stack: Vec<&Block> = vec![block];
+    while let Some(cur) = stack.pop() {
+        for stmt in cur.iter() {
+            match stmt {
+                Statement::Emit(range) => visit(StmtRef::Emit(range.clone())),
+                Statement::Break
+                | Statement::Continue
+                | Statement::Kill
+                | Statement::ControlBarrier(_)
+                | Statement::MemoryBarrier(_) => {}
+                Statement::Block(inner) => {
+                    if !inner.is_empty() {
+                        stack.push(inner);
+                    }
+                }
+                Statement::If { condition, accept, reject } => {
+                    visit(StmtRef::Expr(*condition));
+                    if !reject.is_empty() {
+                        stack.push(reject);
+                    }
+                    if !accept.is_empty() {
+                        stack.push(accept);
+                    }
+                }
+                Statement::Switch { selector, cases } => {
+                    visit(StmtRef::Expr(*selector));
+                    for case in cases.iter().rev() {
+                        if !case.body.is_empty() {
+                            stack.push(&case.body);
+                        }
+                    }
+                }
+                Statement::Loop { body, continuing, break_if } => {
+                    if let Some(cond) = break_if {
+                        visit(StmtRef::Expr(*cond));
+                    }
+                    if !continuing.is_empty() {
+                        stack.push(continuing);
+                    }
+                    if !body.is_empty() {
+                        stack.push(body);
+                    }
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        visit(StmtRef::Expr(*v));
+                    }
+                }
+                Statement::Store { pointer, value } => {
+                    visit(StmtRef::Expr(*pointer));
+                    visit(StmtRef::Expr(*value));
+                }
+                Statement::ImageStore { image, coordinate, array_index, value }
+                | Statement::ImageAtomic { image, coordinate, array_index, value, .. } => {
+                    visit(StmtRef::Expr(*image));
+                    visit(StmtRef::Expr(*coordinate));
+                    if let Some(a) = array_index {
+                        visit(StmtRef::Expr(*a));
+                    }
+                    visit(StmtRef::Expr(*value));
+                }
+                Statement::Atomic { pointer, fun, value, result } => {
+                    visit(StmtRef::Expr(*pointer));
+                    if let AtomicFunction::Exchange { compare: Some(cmp) } = fun {
+                        visit(StmtRef::Expr(*cmp));
+                    }
+                    visit(StmtRef::Expr(*value));
+                    if visit_results && let Some(r) = result {
+                        visit(StmtRef::Expr(*r));
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, result } => {
+                    visit(StmtRef::Expr(*pointer));
+                    if visit_results {
+                        visit(StmtRef::Expr(*result));
+                    }
+                }
+                Statement::Call { function, arguments, result } => {
+                    visit(StmtRef::Call(*function));
+                    for &arg in arguments {
+                        visit(StmtRef::Expr(arg));
+                    }
+                    if visit_results && let Some(r) = result {
+                        visit(StmtRef::Expr(*r));
+                    }
+                }
+                Statement::RayQuery { query, fun } => {
+                    visit(StmtRef::Expr(*query));
+                    match fun {
+                        RayQueryFunction::Initialize { acceleration_structure, descriptor } => {
+                            visit(StmtRef::Expr(*acceleration_structure));
+                            visit(StmtRef::Expr(*descriptor));
+                        }
+                        RayQueryFunction::Proceed { result } => {
+                            if visit_results {
+                                visit(StmtRef::Expr(*result));
+                            }
+                        }
+                        RayQueryFunction::GenerateIntersection { hit_t } => {
+                            visit(StmtRef::Expr(*hit_t));
+                        }
+                        RayQueryFunction::ConfirmIntersection | RayQueryFunction::Terminate => {}
+                    }
+                }
+                Statement::SubgroupBallot { result, predicate } => {
+                    if let Some(p) = predicate {
+                        visit(StmtRef::Expr(*p));
+                    }
+                    if visit_results {
+                        visit(StmtRef::Expr(*result));
+                    }
+                }
+                Statement::SubgroupCollectiveOperation { argument, result, .. } => {
+                    visit(StmtRef::Expr(*argument));
+                    if visit_results {
+                        visit(StmtRef::Expr(*result));
+                    }
+                }
+                Statement::SubgroupGather { mode, argument, result } => {
+                    visit(StmtRef::Expr(*argument));
+                    match mode {
+                        GatherMode::Broadcast(idx)
+                        | GatherMode::Shuffle(idx)
+                        | GatherMode::ShuffleDown(idx)
+                        | GatherMode::ShuffleUp(idx)
+                        | GatherMode::ShuffleXor(idx)
+                        | GatherMode::QuadBroadcast(idx) => visit(StmtRef::Expr(*idx)),
+                        GatherMode::BroadcastFirst | GatherMode::QuadSwap(_) => {}
+                    }
+                    if visit_results {
+                        visit(StmtRef::Expr(*result));
+                    }
+                }
+                Statement::CooperativeStore { target, data } => {
+                    visit(StmtRef::Expr(*target));
+                    visit(StmtRef::Expr(data.pointer));
+                    visit(StmtRef::Expr(data.stride));
+                }
+                Statement::RayPipelineFunction(RayPipelineFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                }) => {
+                    visit(StmtRef::Expr(*acceleration_structure));
+                    visit(StmtRef::Expr(*descriptor));
+                    visit(StmtRef::Expr(*payload));
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 pub(super) fn expr_is_transitively_pure(expr: &Expression, pure: &[bool]) -> bool {
     match expr {

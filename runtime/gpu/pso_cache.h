@@ -752,7 +752,7 @@ struct TextureFormatMapping {
 // * BC formats require "texture-compression-bc"; without it they fall back to an uncompressed format
 //   (NeedsCpuConversion). BC formats are never renderable.
 // * Formats whose renderability or existence depends on a feature fall back to a wider format.
-// * Packed 16-bit B5G5R5A1_UNORM / B4G4R4A4_UNORM have no WebGPU format: Sampled / RenderTarget promote to
+// * Packed 16-bit B5G6R5_UNORM / B5G5R5A1_UNORM / B4G4R4A4_UNORM have no WebGPU format: Sampled / RT promote to
 //   rgba8unorm (FeatureFallback | NeedsCpuConversion: uploads widen 16bpp -> 32bpp, channels swizzled).
 // * Xbox D16_UNORM_S8_UINT (and its R16_UNORM_X8 / X16_G8 views) has no 16-bit depth + stencil WebGPU format:
 //   it promotes to depth24plus-stencil8 (FeatureFallback), with the depth/stencil aspect for the views.
