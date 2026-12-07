@@ -20,7 +20,6 @@
 // Zero external dependencies; UMD export for classic Web Workers loaded through importScripts
 // (globalThis.PlayGta6AsyncPipelineCache) and Node.js (module.exports), like render_state_packets.js.
 // compile*() never rejects: it resolves { id, status: 'ready'|'failed'|'stale'|'deleted', ... }.
-
 (function (globalScope) {
   'use strict';
 
@@ -857,7 +856,7 @@ class AsyncPipelineCache {
     maxQuarantinedKeys,
     maxOomRetries,
     oomRetryDelayMs,
-    maxOomRetryDelayMs,
+    maxOomRetryDelayMs, failRetry, failRetryDelayMs,
     megaHoldTimeoutMs,
     maxDedupeEntries,
     maxCompletedDedupeEntries,
@@ -910,6 +909,7 @@ class AsyncPipelineCache {
     this._oomRetry = oomRetryMod && typeof oomRetryMod.createController === 'function'
       ? oomRetryMod.createController({ maxOomRetries, oomRetryDelayMs, maxOomRetryDelayMs }, this._setTimeoutFn, this._clearTimeoutFn)
       : null;
+    this._failRetry = oomRetryMod && typeof oomRetryMod.createFailRetryController === 'function' ? oomRetryMod.createFailRetryController({ failRetry, failRetryDelayMs }, this._setTimeoutFn, this._clearTimeoutFn) : null; // #2419 one retry of a failed compile
     this._watchdog = watchdogMod && typeof watchdogMod.createWatchdog === 'function'
       ? watchdogMod.createWatchdog({ megaHoldTimeoutMs }, this._setTimeoutFn, this._clearTimeoutFn, () => this._now())
       : null;
@@ -1449,7 +1449,7 @@ class AsyncPipelineCache {
         job._waiterSpecs.delete(id);
       }
       if (job.ids.size === 0 && !job.started) {
-        if (this._oomRetry) this._oomRetry.cancelJob(job);
+        if (this._oomRetry) this._oomRetry.cancelJob(job); if (this._failRetry) this._failRetry.cancelJob(job);
         this._removeQueuedJob(job);
         if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
           this._dedupe.delete(job.dedupeMapKey);
@@ -1532,7 +1532,7 @@ class AsyncPipelineCache {
     this._megaInFlight = 0;
     this._speculativeInFlight = 0;
     this._clearPumpTimer();
-    if (this._oomRetry) this._oomRetry.reset();
+    if (this._oomRetry) this._oomRetry.reset(); if (this._failRetry) this._failRetry.reset();
     if (this._watchdog) this._watchdog.reset();
     this.device = newDevice;
     for (const job of jobsToFinish) {
@@ -1645,7 +1645,7 @@ class AsyncPipelineCache {
       activeCompiles: this._inFlight,
       peakConcurrentCompiles: this._peakInFlightCompiles,
       queuedCompiles: this._queue.length,
-      failedAsyncCompiles: this._failedAsyncCompiles,
+      failedAsyncCompiles: this._failedAsyncCompiles, failRetriesScheduled: this._failRetry ? this._failRetry.totalRetriesScheduled : 0,
       avgAsyncCompileMs: avgCompileMs,
       avgCompileMs,
       maxCompileMs: this._maxCompileMs,
@@ -1749,7 +1749,7 @@ class AsyncPipelineCache {
       completedCount: this._stats.compiled,
       failedCount: this._stats.failed,
       compileErrors: this._compileErrors,
-      failedAsyncCompiles: this._failedAsyncCompiles,
+      failedAsyncCompiles: this._failedAsyncCompiles, failRetriesScheduled: this._failRetry ? this._failRetry.totalRetriesScheduled : 0,
       deviceLostRejections: this._deviceLostRejections,
       quarantinedCount: this._quarantine.size,
       quarantineHits: this._quarantineHits,
@@ -3161,6 +3161,7 @@ class AsyncPipelineCache {
       this._issue(job, job.fallbackDescriptor);
       return; // keeps its concurrency slot
     }
+    if (error && !deviceLost && !oomError && this._failRetry && this._failRetry.tryScheduleRetry(this, job, classifyCompileFailureReason(error))) return; // #2419 retried once on queue idle
 
     let slotReleased = false;
     let settledElapsedMs = 0;
@@ -3520,7 +3521,7 @@ class AsyncPipelineCache {
   }
 
   _isIdle() {
-    return this._inFlight === 0 && this._queue.length === 0 && (!this._oomRetry || this._oomRetry.pendingCount === 0);
+    return this._inFlight === 0 && this._queue.length === 0 && (!this._oomRetry || this._oomRetry.pendingCount === 0) && (!this._failRetry || this._failRetry.pendingCount === 0);
   }
 
   _checkIdle() {

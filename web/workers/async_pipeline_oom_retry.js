@@ -1,4 +1,5 @@
-// Transient WebGPU / D3D12 OOM classification & bounded retry controller for AsyncPipelineCache.
+// Transient WebGPU / D3D12 OOM classification & bounded retry controller for AsyncPipelineCache,
+// plus the one-shot retry of other failed compiles (createFailRetryController, #2419).
 //
 // Prevents transient VRAM spikes (e.g. D3D12 E_OUTOFMEMORY / 0x8007000E / GPUOutOfMemoryError)
 // from permanently quarantining critical 3D compute/render pipelines (such as GPU culling) for
@@ -209,7 +210,105 @@
     };
   }
 
+  const DEFAULT_FAIL_RETRY_DELAY_MS = 250;
+  const DEFAULT_FAIL_RETRY_MAX_WAIT_MS = 5000;
+  const FAIL_RETRY_SKIP_REASONS = new Set(['device_lost', 'out_of_memory']);
+
+  /**
+   * #2419: a compile that failed for another reason than device loss or OOM (those have their own
+   * paths) is retried once: after `failRetryDelayMs`, on the next moment the compile queue is idle
+   * (no queued or in-flight compiles), or after `failRetryMaxWaitMs` at the latest. Its entries stay
+   * pending meanwhile, so draws keep waiting instead of treating the pipeline as gone. A second
+   * failure takes the normal failure path (quarantine). Logs the failure reason only, never the
+   * error message (it can quote shader source).
+   */
+  function createFailRetryController(opts = {}, setTimeoutFn = null, clearTimeoutFn = null) {
+    const delayMs = normalizeNonNegInt(opts.failRetryDelayMs, DEFAULT_FAIL_RETRY_DELAY_MS);
+    const maxWaitMs = Math.max(delayMs, normalizeNonNegInt(opts.failRetryMaxWaitMs, DEFAULT_FAIL_RETRY_MAX_WAIT_MS));
+    const enabled = opts.failRetry === true; // AsyncPipelineCache option; the GPU worker turns it on
+    const pendingTimers = new Map();
+    const byReason = Object.create(null);
+    let scheduled = 0;
+
+    function clearTimer(job) {
+      const timerId = pendingTimers.get(job);
+      if (timerId === undefined) return false;
+      pendingTimers.delete(job);
+      if (typeof clearTimeoutFn === 'function') {
+        try { clearTimeoutFn(timerId); } catch { /* ignore */ }
+      }
+      return true;
+    }
+
+    function tryScheduleRetry(cache, job, reason) {
+      if (!enabled || !cache || !job || typeof setTimeoutFn !== 'function') return false;
+      if (job._failRetried === true || FAIL_RETRY_SKIP_REASONS.has(reason)) return false;
+      if (!job.descriptor || !job.ids || job.ids.size === 0) return false;
+      job._failRetried = true;
+      scheduled += 1;
+      const kindOfFailure = typeof reason === 'string' && reason ? reason : 'other';
+      byReason[kindOfFailure] = (byReason[kindOfFailure] || 0) + 1;
+      const gen = cache.generation;
+      cache._releaseJobSlot(job);
+      if (cache._watchdog) cache._watchdog.trackEnd(job);
+      job.started = false;
+      if (typeof cache._log === 'function') {
+        cache._log(
+          'warn',
+          `pipeline compile failed (reason=${kindOfFailure} kind=${job.kind} id=${job.ownerId}); retrying once on compile-queue idle (>= ${delayMs} ms)`,
+          { kind: job.kind, reason: kindOfFailure, id: job.ownerId }
+        );
+      }
+      const startMs = Date.now();
+      const fire = () => {
+        pendingTimers.delete(job);
+        if (job.generation !== cache.generation || gen !== cache.generation) {
+          cache._checkIdle();
+          return;
+        }
+        if (!job.ids || job.ids.size === 0) {
+          if (job.dedupeMapKey !== null && cache._dedupe && cache._dedupe.get(job.dedupeMapKey) === job) {
+            cache._dedupe.delete(job.dedupeMapKey);
+          }
+          cache._finishJobLifecycle(job);
+          cache._checkIdle();
+          return;
+        }
+        const busy = cache._inFlight > 0 || cache._queue.length > 0;
+        if (busy && Date.now() - startMs < maxWaitMs) {
+          try { pendingTimers.set(job, setTimeoutFn(fire, Math.max(1, delayMs))); return; } catch { /* enqueue now */ }
+        }
+        cache._enqueueJob(job);
+        cache._pump();
+      };
+      try {
+        pendingTimers.set(job, setTimeoutFn(fire, delayMs));
+      } catch {
+        job._failRetried = false;
+        return false;
+      }
+      cache._pump();
+      return true;
+    }
+
+    function reset() {
+      for (const job of Array.from(pendingTimers.keys())) clearTimer(job);
+    }
+
+    return {
+      get pendingCount() { return pendingTimers.size; },
+      get totalRetriesScheduled() { return scheduled; },
+      get retriesByReason() { return { ...byReason }; },
+      tryScheduleRetry,
+      cancelJob: clearTimer,
+      reset,
+    };
+  }
+
   const api = Object.freeze({
+    DEFAULT_FAIL_RETRY_DELAY_MS,
+    DEFAULT_FAIL_RETRY_MAX_WAIT_MS,
+    createFailRetryController,
     DEFAULT_MAX_OOM_RETRIES,
     DEFAULT_OOM_RETRY_DELAY_MS,
     DEFAULT_MAX_OOM_RETRY_DELAY_MS,
