@@ -14,6 +14,34 @@
       SHADER_STAGE,
     } = deps;
 
+    // #2419: a pack shader's reachable-bindings parse and its compacted metadata stub depend only on
+    // its WGSL, so they are memoized by pack hash. In game the shader-module LRU churns (evicts and
+    // recompiles the same pack shaders), and re-parsing multi-MB WGSL in JS on each compile was ~30%
+    // of the worker's time. Keys hold no WGSL text; values are the small parse result and stub.
+    const PACK_WGSL_META_MEMO_MAX = 4096;
+    const packWgslMetaMemo = new Map();
+    const packWgslMetaKey = (entry, stageName, codeLen) =>
+      entry.source === 'pack' && typeof entry.hashHex === 'string' && entry.hashHex.length > 0
+        ? `${entry.hashHex}|${stageName || ''}|${entry.entryPoint || ''}|${codeLen}`
+        : null;
+    const packWgslMetaGet = (key) => {
+      if (key === null) return undefined;
+      const val = packWgslMetaMemo.get(key);
+      if (val !== undefined) {
+        packWgslMetaMemo.delete(key);
+        packWgslMetaMemo.set(key, val);
+      }
+      return val;
+    };
+    const packWgslMetaSet = (key, val) => {
+      if (key === null) return;
+      packWgslMetaMemo.delete(key);
+      packWgslMetaMemo.set(key, val);
+      if (packWgslMetaMemo.size > PACK_WGSL_META_MEMO_MAX) {
+        packWgslMetaMemo.delete(packWgslMetaMemo.keys().next().value);
+      }
+    };
+
     TargetProto._getMaxWgslCompileBytesForStage = function _getMaxWgslCompileBytesForStage(processor, stage) {
       const isGraphicsStage = stage === SHADER_STAGE.VERTEX || stage === SHADER_STAGE.FRAGMENT;
       if (
@@ -287,14 +315,21 @@
         }
         if (bgCodec && typeof bgCodec.parseWgslStaticReachableBindings === 'function') {
           const stageName = this._stageCodeToName(entry.stage);
-          try {
-            entry._parsedWgslBindings = bgCodec.parseWgslStaticReachableBindings(
-              code,
-              stageName || null,
-              entry.entryPoint || null
-            );
-          } catch (_) {
-            // Non-fatal: downstream can fall back to reflection/code parsing.
+          const memoKey = packWgslMetaKey(entry, stageName, code.length);
+          const memoParsed = packWgslMetaGet(memoKey === null ? null : `b|${memoKey}`);
+          if (memoParsed !== undefined) {
+            entry._parsedWgslBindings = memoParsed;
+          } else {
+            try {
+              entry._parsedWgslBindings = bgCodec.parseWgslStaticReachableBindings(
+                code,
+                stageName || null,
+                entry.entryPoint || null
+              );
+              packWgslMetaSet(memoKey === null ? null : `b|${memoKey}`, entry._parsedWgslBindings);
+            } catch (_) {
+              // Non-fatal: downstream can fall back to reflection/code parsing.
+            }
           }
         }
       }
@@ -305,7 +340,15 @@
         typeof entry.code === 'string' &&
         entry.code.length > this._compactWgslThresholdChars
       ) {
-        entry.code = this._compactWgslForMetadata(entry.code);
+        const memoKey = packWgslMetaKey(entry, this._stageCodeToName(entry.stage), entry.code.length);
+        const stubKey = memoKey === null ? null : `c|${memoKey}`;
+        const memoStub = packWgslMetaGet(stubKey);
+        if (memoStub !== undefined) {
+          entry.code = memoStub;
+        } else {
+          entry.code = this._compactWgslForMetadata(entry.code);
+          packWgslMetaSet(stubKey, entry.code);
+        }
         entry._wasCompacted = true;
       }
       return entry;
