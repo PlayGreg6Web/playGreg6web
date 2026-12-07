@@ -65,7 +65,7 @@ impl LocalBits {
     }
 }
 
-fn for_each_child_block<'a>(stmt: &'a Statement, mut f: impl FnMut(&'a Block)) {
+pub(super) fn for_each_child_block<'a>(stmt: &'a Statement, mut f: impl FnMut(&'a Block)) {
     match stmt {
         Statement::Block(b) => f(b),
         Statement::If { accept, reject, .. } => { f(accept); f(reject); }
@@ -89,7 +89,7 @@ fn compute_readonly_global_ptrs(globals: &Arena<GlobalVariable>, func: &Function
     ro
 }
 
-fn compute_is_const_expr(func: &Function) -> Vec<bool> {
+pub(super) fn compute_is_const_expr(func: &Function) -> Vec<bool> {
     let mut is_const = vec![false; func.expressions.len()];
     for (h, expr) in func.expressions.iter() {
         is_const[h.index()] = match expr {
@@ -110,7 +110,7 @@ fn compute_is_const_expr(func: &Function) -> Vec<bool> {
 
 /// Guards WGSL/Tint const-eval traps (`-INT_MIN`, `bitcast<f32>(NaN)`, OOB fixed index,
 /// div-by-zero, shift `>= 32`, domain-restricted math, unsafe `f32` literal).
-fn is_const_promotion_safe(
+pub(super) fn is_const_promotion_safe(
     func: &Function,
     val: Handle<Expression>,
     loads: &[Handle<Expression>],
@@ -241,7 +241,7 @@ fn val_safe_to_promote(
     true
 }
 
-fn compact_removed_locals(func: &mut Function, removed: &[bool]) {
+pub(super) fn compact_removed_locals(func: &mut Function, removed: &[bool]) {
     if !removed.iter().any(|&r| r) { return; }
     let origins = compute_local_ptr_origins(func);
     let mut new_locals: Arena<LocalVariable> = Arena::new();
