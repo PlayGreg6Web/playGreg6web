@@ -964,38 +964,28 @@ export function bootstrapPlayGta6App(options = {}) {
     if (skipShaderQuery.computeNoSkip === true) {
       fields.computeNoSkip = true;
     }
-    if (typeof skipShaderQuery.submitCap === 'number') {
-      fields.submitCap = skipShaderQuery.submitCap;
-    }
+    if (typeof skipShaderQuery.submitCap === 'number') fields.submitCap = skipShaderQuery.submitCap;
     if (skipShaderQuery.shaderChurn === true) fields.shaderChurn = true;
     if (typeof skipShaderQuery.gpuPassTime === 'number') fields.gpuPassTime = skipShaderQuery.gpuPassTime;
     if (typeof skipShaderQuery.frameGraphTrace === 'number' || skipShaderQuery.frameGraphTrace === true) fields.frameGraphTrace = skipShaderQuery.frameGraphTrace;
     if (typeof skipShaderQuery.shaderModuleMb === 'number') fields.shaderModuleMb = skipShaderQuery.shaderModuleMb;
-    // #2419 ?presentPolicy=always|lastGood|lastGoodAny, ?presentHoldMs=N, ?presentHoldFrames=N (web/workers/present_policy.js).
+    if (typeof skipShaderQuery.wgslPackMeta === 'string') fields.wgslPackMeta = skipShaderQuery.wgslPackMeta; // #2419 ?wgslPackMeta=0|1|verify
+    if (skipShaderQuery.gpuCallTiming === true) fields.gpuCallTiming = true;
+    // #2419 ?presentPolicy=always|lastGood|lastGoodAny, ?presentHoldMs=N, ?presentHoldFrames=N, ?pipelineWaitMs=X, ?pipelineWaitAll=1.
     try {
       const qs = String(rawUrlSearch || '');
-      const presentParams = new URLSearchParams(qs.indexOf('?') >= 0 ? qs.slice(qs.indexOf('?') + 1) : qs);
-      const presentMode = presentParams.get('presentPolicy');
-      const presentHoldMs = presentParams.get('presentHoldMs');
-      const presentHoldFrames = presentParams.get('presentHoldFrames');
+      const urlParams = new URLSearchParams(qs.indexOf('?') >= 0 ? qs.slice(qs.indexOf('?') + 1) : qs);
+      const presentMode = urlParams.get('presentPolicy');
+      const presentHoldMs = urlParams.get('presentHoldMs');
+      const presentHoldFrames = urlParams.get('presentHoldFrames');
       if (presentMode && /^[A-Za-z_-]{1,16}$/.test(presentMode)) {
         fields.presentPolicy = { mode: presentMode };
         if (presentHoldMs && /^\d{1,5}$/.test(presentHoldMs)) fields.presentPolicy.maxHoldMs = Number(presentHoldMs);
         if (presentHoldFrames && /^\d{1,6}$/.test(presentHoldFrames)) fields.presentPolicy.maxHoldFrames = Number(presentHoldFrames);
       }
-    } catch {}
-    if (typeof skipShaderQuery.wgslPackMeta === 'string') fields.wgslPackMeta = skipShaderQuery.wgslPackMeta; // #2419 ?wgslPackMeta=0|1|verify
-    if (skipShaderQuery.gpuCallTiming === true) {
-      fields.gpuCallTiming = true;
-    }
-    // #2419 ?pipelineWaitMs=X: wait up to X ms per frame for swapchain-pass pipelines (web/workers/present_pipeline_wait.js);
-    // ?pipelineWaitAll=1 waits in every render pass.
-    try {
-      const qs = String(rawUrlSearch || '');
-      const params = new URLSearchParams(qs.indexOf('?') >= 0 ? qs.slice(qs.indexOf('?') + 1) : qs);
-      const waitMs = params.get('pipelineWaitMs');
+      const waitMs = urlParams.get('pipelineWaitMs');
       if (waitMs && /^\d{1,4}$/.test(waitMs) && Number(waitMs) > 0) fields.pipelineWaitMs = Number(waitMs);
-      if (params.get('pipelineWaitAll') === '1') fields.pipelineWaitAll = true;
+      if (urlParams.get('pipelineWaitAll') === '1') fields.pipelineWaitAll = true;
     } catch {}
     const resolvedVisualProbe =
       typeof options.visualProbe === 'boolean' ? options.visualProbe : skipShaderQuery.visualProbe;

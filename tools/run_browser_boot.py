@@ -112,6 +112,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boot_query_flags  # noqa: E402
 import compare_boot_reports  # noqa: E402
 import browser_boot_diagnostics  # noqa: E402
 import browser_screenshots  # noqa: E402
@@ -9490,8 +9491,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="opt-in smaller GPU submits (?submitCap=N, web/workers/gpu_submit_cap.js): N compute dispatches "
         "per queue.submit (1..64; passes and draws scale with N) without the breadcrumb bookkeeping (#2419)",
     )
-    p.add_argument("--pipeline-wait-ms", type=int, default=None, metavar="MS", help="opt-in: per-frame budget for building still-compiling swapchain-pass pipelines synchronously (?pipelineWaitMs=MS, 1..1000, #2419)")
-    p.add_argument("--pipeline-wait-all", action="store_true", default=False, help="with --pipeline-wait-ms: wait in every render pass, not only the swapchain pass (?pipelineWaitAll=1, #2419)")
+    boot_query_flags.add_pipeline_wait_args(p)
     p.add_argument(
         "--gpu-pass-time",
         type=int,
@@ -9713,26 +9713,16 @@ def _run(
         pipeline_warm_query = [*pipeline_warm_query, ("lazyPso", "1")]
     if args.gpu_breadcrumbs is not None:
         pipeline_warm_query = [*pipeline_warm_query, ("gpuBreadcrumbs", str(max(1, args.gpu_breadcrumbs)))]
-    if args.bg_trace:
-        pipeline_warm_query = [*pipeline_warm_query, ("bgTrace", "1")]
+    pipeline_warm_query = [*pipeline_warm_query, *boot_query_flags.trace_query(args)]
     if args.rb_trace:
         pipeline_warm_query = [*pipeline_warm_query, ("rbTrace", "1")]
     if args.no_bg_fast_path:
         pipeline_warm_query = [*pipeline_warm_query, ("bgFastPath", "0")]
-    if args.gpu_call_timing:
-        pipeline_warm_query = [*pipeline_warm_query, ("gpuCallTiming", "1")]
     if args.submit_cap is not None:
         if not 1 <= args.submit_cap <= 64:
             raise RunnerError("--submit-cap must be 1..64")
         pipeline_warm_query = [*pipeline_warm_query, ("submitCap", str(args.submit_cap))]
-    if args.pipeline_wait_ms is not None:
-        if not 1 <= args.pipeline_wait_ms <= 1000:
-            raise RunnerError("--pipeline-wait-ms must be 1..1000")
-        pipeline_warm_query = [*pipeline_warm_query, ("pipelineWaitMs", str(args.pipeline_wait_ms))]
-        if args.pipeline_wait_all:
-            pipeline_warm_query = [*pipeline_warm_query, ("pipelineWaitAll", "1")]
-    elif args.pipeline_wait_all:
-        raise RunnerError("--pipeline-wait-all needs --pipeline-wait-ms")
+    pipeline_warm_query = [*pipeline_warm_query, *boot_query_flags.pipeline_wait_query(args, RunnerError)]
     if args.gpu_pass_time is not None:
         if args.gpu_pass_time <= 0:
             raise RunnerError("--gpu-pass-time must be > 0")
