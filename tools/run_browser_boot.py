@@ -9469,6 +9469,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="opt-in WebGPU call timing (?gpuCallTiming=1, web/workers/gpu_call_timing.js): one "
         "[gpu_call_slow] line per WebGPU call over 250 ms and a per-second [gpu_call] histogram (#2419)",
     )
+    p.add_argument("--gpu-obj-log", action="store_true", help="opt-in WebGPU object census (?gpuObjLog=1, web/workers/gpu_object_census.js): a [gpu_obj] line per 5 s with created / destroyed / collected objects per kind, live bytes, pipeline / shader-module / compile-queue sizes (#2419)")
     p.add_argument(
         "--submit-cap", type=int, default=None, metavar="N",
         help="opt-in smaller GPU submits (?submitCap=N, web/workers/gpu_submit_cap.js): N compute dispatches "

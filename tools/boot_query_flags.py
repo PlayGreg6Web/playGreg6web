@@ -9,8 +9,13 @@ def add_pipeline_wait_args(p) -> None:
 
 
 def trace_query(args) -> list[tuple[str, str]]:
-    """?bgTrace / ?rbTrace / ?gpuCallTiming, in that order."""
-    flags = (("bgTrace", args.bg_trace), ("rbTrace", args.rb_trace), ("gpuCallTiming", args.gpu_call_timing))
+    """?bgTrace / ?rbTrace / ?gpuCallTiming / ?gpuObjLog, in that order."""
+    flags = (
+        ("bgTrace", args.bg_trace),
+        ("rbTrace", args.rb_trace),
+        ("gpuCallTiming", args.gpu_call_timing),
+        ("gpuObjLog", getattr(args, "gpu_obj_log", False)),
+    )
     return [(name, "1") for name, on in flags if on]
 
 
