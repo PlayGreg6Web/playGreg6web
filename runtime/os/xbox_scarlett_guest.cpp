@@ -30,6 +30,7 @@
 #include "os/dstorage_pipeline.h"
 #include "os/httpfs_mailbox.h"
 #include "os/os_shim.h"
+#include "os/reader_epochs.h"
 #include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 #include "os/vmem.h"
@@ -1939,7 +1940,10 @@ public:
             }
             if (!submitted_.empty() || in_flight_ != 0) {
                 ++waiters_;
-                cv_.wait(lock, [&] { return submitted_.empty() && in_flight_ == 0; });
+                {
+                    reader_epochs::OfflineScope offline;
+                    cv_.wait(lock, [&] { return submitted_.empty() && in_flight_ == 0; });
+                }
                 --waiters_;
             }
         }
@@ -2048,7 +2052,10 @@ private:
                 submit_locked();  // a full queue must make progress
             }
             ++waiters_;
-            cv_.wait(lock);
+            {
+                reader_epochs::OfflineScope offline;
+                cv_.wait(lock);
+            }
             --waiters_;
         }
         if (closed_) {
@@ -2444,6 +2451,7 @@ void Scheduler::run_parallel_impl(size_t count,
                     continue;
                 }
             }
+            reader_epochs::OfflineScope offline;
             done_cv_.wait(lock);
         }
     }
@@ -2486,10 +2494,14 @@ void Scheduler::worker() {
                 const auto base_retire_timeout = std::chrono::milliseconds(idle_retire_timeout_ms_);
                 const bool is_excess = threads_.size() > configured_worker_limit();
                 auto wake_pred = [&] { return has_work() || timeout_gen_ != tgen; };
+                auto wait_until_offline = [&](auto deadline) {
+                    reader_epochs::OfflineScope offline;
+                    return cv_.wait_until(lock, deadline, wake_pred);
+                };
                 if (is_excess) {
                     const auto burst_timeout = std::min(kBurstIdleRetireTimeout, base_retire_timeout);
                     const auto burst_deadline = idle_since + burst_timeout;
-                    if (!cv_.wait_until(lock, burst_deadline, wake_pred)) {
+                    if (!wait_until_offline(burst_deadline)) {
                         if (threads_.size() > configured_worker_limit()) {
                             if (idle_workers_ > 0) {
                                 --idle_workers_;
@@ -2518,7 +2530,7 @@ void Scheduler::worker() {
                 } else if (reader.has_retained_buffers()) {
                     const auto trim_timeout = std::min(kIdleTrimTimeout, base_retire_timeout);
                     const auto trim_deadline = idle_since + trim_timeout;
-                    if (!cv_.wait_until(lock, trim_deadline, wake_pred)) {
+                    if (!wait_until_offline(trim_deadline)) {
                         lock.unlock();
                         reader.release_all_buffers();
                         continue;
@@ -2528,7 +2540,7 @@ void Scheduler::worker() {
                     }
                 } else {
                     const auto retire_deadline = idle_since + base_retire_timeout;
-                    if (!cv_.wait_until(lock, retire_deadline, wake_pred)) {
+                    if (!wait_until_offline(retire_deadline)) {
                         if (idle_workers_ > 0) {
                             --idle_workers_;
                         }

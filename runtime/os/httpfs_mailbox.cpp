@@ -1,6 +1,7 @@
 #include "os/httpfs_mailbox.h"
 #include "os/futex_wait.h"
 #include "os/io_timeline.h"
+#include "os/reader_epochs.h"
 #include "os/vmem.h"
 
 #include <algorithm>
@@ -92,6 +93,7 @@ void HttpfsFairMutex::lock_slow(uint64_t ticket) {
         head_ = &node;
     }
     tail_ = &node;
+    reader_epochs::OfflineScope offline;
     node.cv.wait(lock, [&] { return node.woken; });
 }
 
@@ -266,11 +268,14 @@ void HttpfsMailboxClient::init_mailbox(HttpfsMailbox& mailbox, uint32_t payload_
 bool HttpfsMailboxClient::wait_for_request(HttpfsMailbox& mailbox) {
     std::atomic_ref<int32_t> status_ref(mailbox.status);
     int32_t cur = status_ref.load(std::memory_order_acquire);
-    while (cur == static_cast<int32_t>(HttpfsStatus::Idle) ||
-           cur == static_cast<int32_t>(HttpfsStatus::ResponseReady) ||
-           cur == static_cast<int32_t>(HttpfsStatus::Error)) {
-        futex_wait_value(mailbox.status, cur);
-        cur = status_ref.load(std::memory_order_acquire);
+    {
+        reader_epochs::OfflineScope offline;
+        while (cur == static_cast<int32_t>(HttpfsStatus::Idle) ||
+               cur == static_cast<int32_t>(HttpfsStatus::ResponseReady) ||
+               cur == static_cast<int32_t>(HttpfsStatus::Error)) {
+            futex_wait_value(mailbox.status, cur);
+            cur = status_ref.load(std::memory_order_acquire);
+        }
     }
     return cur == static_cast<int32_t>(HttpfsStatus::RequestReady);
 }
@@ -296,7 +301,10 @@ HttpfsStatus HttpfsMailboxClient::execute_roundtrip_locked(int64_t& out_result) 
     futex_wake_one_value(mailbox_->status);
 
     if (responder_) {
-        responder_(*mailbox_);
+        {
+            reader_epochs::OfflineScope offline;
+            responder_(*mailbox_);
+        }
         const int32_t after = status_ref.load(std::memory_order_acquire);
         if (after == static_cast<int32_t>(HttpfsStatus::RequestReady)) {
             // A synchronous responder ignored this opcode (e.g. legacy mock without HttpfsOp::Stat).
@@ -308,9 +316,12 @@ HttpfsStatus HttpfsMailboxClient::execute_roundtrip_locked(int64_t& out_result) 
     }
 
     int32_t cur = status_ref.load(std::memory_order_acquire);
-    while (cur == static_cast<int32_t>(HttpfsStatus::RequestReady)) {
-        futex_wait_value(mailbox_->status, static_cast<int32_t>(HttpfsStatus::RequestReady));
-        cur = status_ref.load(std::memory_order_acquire);
+    {
+        reader_epochs::OfflineScope offline;
+        while (cur == static_cast<int32_t>(HttpfsStatus::RequestReady)) {
+            futex_wait_value(mailbox_->status, static_cast<int32_t>(HttpfsStatus::RequestReady));
+            cur = status_ref.load(std::memory_order_acquire);
+        }
     }
 
     out_result = mailbox_->result;
@@ -324,9 +335,11 @@ int32_t HttpfsMailboxClient::open(std::string_view rel_path) {
             return -1;
         }
         if (direct_.concurrent) {
+            reader_epochs::OfflineScope offline;
             opened_handle = direct_.open(rel_path);
         } else {
             std::lock_guard<HttpfsFairMutex> lock(mutex_);
+            reader_epochs::OfflineScope offline;
             opened_handle = direct_.open(rel_path);
         }
     } else {
@@ -387,10 +400,13 @@ int64_t HttpfsMailboxClient::read_single_raw(int32_t handle,
         uint32_t backoff = policy.initial_backoff_ms;
         for (uint32_t attempt = 0; attempt < policy.max_retries && got_or_error < 0 && retryable;
              ++attempt) {
-            if (policy.sleep) {
-                policy.sleep(backoff);
-            } else if (backoff > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(backoff));
+            {
+                reader_epochs::OfflineScope offline;
+                if (policy.sleep) {
+                    policy.sleep(backoff);
+                } else if (backoff > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(backoff));
+                }
             }
             backoff = std::min<uint32_t>(backoff * 2, 1000);
             retried_chunks_.fetch_add(1, std::memory_order_relaxed);
@@ -425,10 +441,13 @@ int64_t HttpfsMailboxClient::read_uncached(int32_t handle,
             for (uint32_t attempt = 0; attempt < policy.max_retries && got_or_error < 0 && retryable;
                  ++attempt) {
                 // Backoff outside the lock so other threads' requests are not stalled by it.
-                if (policy.sleep) {
-                    policy.sleep(backoff);
-                } else if (backoff > 0) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(backoff));
+                {
+                    reader_epochs::OfflineScope offline;
+                    if (policy.sleep) {
+                        policy.sleep(backoff);
+                    } else if (backoff > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(backoff));
+                    }
                 }
                 backoff = std::min<uint32_t>(backoff * 2, 1000);
                 retried_chunks_.fetch_add(1, std::memory_order_relaxed);
@@ -843,7 +862,10 @@ void HttpfsMailboxClient::readv(HttpfsReadvItem* items, size_t n) {
                 batch[k] = items[idx];
             }
             io_timeline::FileReadScope timeline_scope;
-            batched = direct_.readv(batch, rem_count);
+            {
+                reader_epochs::OfflineScope offline;
+                batched = direct_.readv(batch, rem_count);
+            }
             if (batched) {
                 int64_t batch_bytes = 0;
                 bool any_ok = false;
@@ -885,9 +907,11 @@ int64_t HttpfsMailboxClient::read_chunk(int32_t handle,
         }
         int64_t n = 0;
         if (direct_.concurrent) {
+            reader_epochs::OfflineScope offline;
             n = direct_.read(handle, offset, dst, chunk);
         } else {
             std::lock_guard<HttpfsFairMutex> lock(mutex_);
+            reader_epochs::OfflineScope offline;
             n = direct_.read(handle, offset, dst, chunk);
         }
         if (n < 0) {
@@ -949,9 +973,11 @@ bool HttpfsMailboxClient::close(int32_t handle) {
             return false;
         }
         if (direct_.concurrent) {
+            reader_epochs::OfflineScope offline;
             return direct_.close(handle);
         }
         std::lock_guard<HttpfsFairMutex> lock(mutex_);
+        reader_epochs::OfflineScope offline;
         return direct_.close(handle);
     }
 
@@ -987,9 +1013,11 @@ int64_t HttpfsMailboxClient::stat(std::string_view rel_path) {
             return -38;
         }
         if (direct_.concurrent) {
+            reader_epochs::OfflineScope offline;
             return direct_.stat(rel_path);
         }
         std::lock_guard<HttpfsFairMutex> lock(mutex_);
+        reader_epochs::OfflineScope offline;
         return direct_.stat(rel_path);
     }
 

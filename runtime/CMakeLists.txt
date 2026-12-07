@@ -974,6 +974,10 @@ else()
     target_link_libraries(test_xmem_slab_reclaim PRIVATE playgta6_core)
     add_test(NAME playgta6_xmem_slab_reclaim_tests COMMAND test_xmem_slab_reclaim)
 
+    add_executable(test_offline_scope_io ../tests/test_offline_scope_io.cpp)
+    target_link_libraries(test_offline_scope_io PRIVATE playgta6_core)
+    add_test(NAME playgta6_offline_scope_io_tests COMMAND test_offline_scope_io)
+
     add_executable(test_vmem_window_stress ../tests/test_vmem_window_stress.cpp)
     target_link_libraries(test_vmem_window_stress PRIVATE playgta6_core)
     add_test(NAME playgta6_vmem_window_stress_tests COMMAND test_vmem_window_stress)
