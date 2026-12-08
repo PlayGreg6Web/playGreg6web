@@ -46,11 +46,13 @@
 // full re-send of a changed set already relies on; a per-copy send writes a subset of those bytes.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <list>
 #include <map>
+#include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -133,11 +135,14 @@ struct StoreStats {
 // and gets a one-off slice instead), so when the working set exceeds the cap, a stable subset of
 // it stays cached across presents instead of LRU cycling through all of it. A key not in the Store
 // first adopts an entry of the same layout not used in this present (the one with the most equal
-// sources; see the header comment). Not thread-safe (the caller locks).
+// sources; see the header comment). Not thread-safe on its own (callers sharing a Store lock mutex()).
 class Store {
 public:
     explicit Store(uint64_t slab_bytes = kSlabBytes, uint32_t max_slabs = kAutoSlabs,
                    uint32_t max_entries = kMaxEntries);
+    // Dedicated lock for callers sharing one Store across recording threads (keeps it off
+    // StateBridgeDevice::objects_mutex_). Lock order: Store::mutex() before submit_mutex_.
+    std::mutex& mutex() const noexcept { return mutex_; }
     // The slice for `key` (`bytes` long) at record-time present `present`: its entry's (hit) or a
     // new one. `new_slab()` returns the buffer id of a new `slab_bytes` slab (0: none). False: not
     // cached (use a one-off slice). An adopted entry keeps its slice and generation (hit false).
@@ -149,6 +154,18 @@ public:
     uint64_t largest_free() const noexcept;
 
 private:
+    struct LayoutSource {
+        uint32_t buffer = 0;
+        uint32_t off_lo = 0;
+        uint32_t off_hi = 0;
+    };
+    struct LayoutRecord {
+        static constexpr uint32_t kInlineCopies = 8;
+        size_t key_size = 0;
+        uint32_t copy_count = 0;
+        std::array<LayoutSource, kInlineCopies> inline_src{};
+        std::vector<LayoutSource> overflow_src;
+    };
     struct Entry {
         std::vector<uint32_t> key;
         uint64_t hash = 0;
@@ -167,10 +184,12 @@ private:
         std::map<uint64_t, uint64_t> free;  // offset -> bytes, coalesced
     };
 
+    static void store_layout_sources(LayoutRecord& rec, std::span<const uint32_t> key, size_t first, uint32_t copies);
     void note_use(Entry& e, uint64_t present, bool fresh = false);
-    void note_layout(std::span<const uint32_t> key);
+    void note_layout(std::span<const uint32_t> key, uint64_t layout, size_t first);
     // The entry with `key`'s layout not used in `present` with the most equal sources, or -1.
-    int64_t adoptable(std::span<const uint32_t> key, uint64_t layout, uint64_t bytes, uint64_t present) const;
+    int64_t adoptable(std::span<const uint32_t> key, uint64_t layout, size_t first, uint64_t bytes,
+                      uint64_t present) const;
     void erase_index(std::unordered_multimap<uint64_t, uint32_t>& map, uint64_t hash, uint32_t idx);
     bool alloc_range(uint64_t bytes, uint32_t* slab, uint64_t* offset);
     void free_range(uint32_t slab, uint64_t offset, uint64_t bytes);
@@ -178,6 +197,7 @@ private:
     // Evicts LRU entries last used before `before` until `bytes` fit (true) or none is left.
     bool evict_until_fits(uint64_t bytes, uint64_t before, uint32_t* slab, uint64_t* offset);
 
+    mutable std::mutex mutex_;
     uint64_t slab_bytes_;
     uint32_t max_slabs_;
     uint32_t max_entries_;
@@ -185,10 +205,10 @@ private:
     std::vector<Entry> entries_;
     std::vector<uint32_t> free_entries_;
     std::unordered_multimap<uint64_t, uint32_t> by_hash_;
-    std::unordered_set<uint64_t> evicted_;  // key hashes evicted (reinserts), bounded
-    std::unordered_map<uint64_t, std::vector<uint32_t>> layouts_;  // layout hash -> last key, bounded
-    std::unordered_multimap<uint64_t, uint32_t> by_layout_;          // layout hash -> live entries
-    std::list<uint32_t> lru_;  // front = most recent
+    std::unordered_set<uint64_t> evicted_;                // key hashes evicted (reinserts), bounded
+    std::unordered_map<uint64_t, LayoutRecord> layouts_;  // layout hash -> last copy sources, bounded
+    std::unordered_multimap<uint64_t, uint32_t> by_layout_;  // layout hash -> live entries
+    std::list<uint32_t> lru_;                             // front = most recent
     uint64_t next_gen_ = 1;
     StoreStats stats_;
 };
@@ -249,11 +269,171 @@ public:
     // Dispatch writes to `buffer` inside a segment are the segment's own copies (its slice): the
     // segment state covers them. Outside a segment they count like any other write.
     void set_in_segment(bool in_segment) noexcept;
-    void note_managed(uint32_t buffer) { managed_.emplace(buffer, true); }
+    void note_managed(uint32_t buffer) { managed_.insert(buffer); }
     void invalidate_all() noexcept { global_seq_ = ++seq_; }
 
 private:
     static constexpr uint64_t kChunkPages = 256;  // 1 MiB
+    static constexpr uint32_t kFlatIdLimit = 65536u;
+    static constexpr uint32_t kEmptySlot = 0xffffffffu;
+
+    // Hybrid O(1) flat-indexed pool for dense low IDs (< kFlatIdLimit) + hash map for high IDs.
+    template <typename T>
+    class FlatIdMap {
+    public:
+        T* find(uint32_t id) noexcept {
+            if (id < flat_idx_.size()) {
+                const uint32_t slot = flat_idx_[id];
+                return slot != kEmptySlot ? &pool_[slot] : nullptr;
+            }
+            if (id < kFlatIdLimit) {
+                return nullptr;
+            }
+            const auto it = overflow_.find(id);
+            return it != overflow_.end() ? &it->second : nullptr;
+        }
+        const T* find(uint32_t id) const noexcept {
+            if (id < flat_idx_.size()) {
+                const uint32_t slot = flat_idx_[id];
+                return slot != kEmptySlot ? &pool_[slot] : nullptr;
+            }
+            if (id < kFlatIdLimit) {
+                return nullptr;
+            }
+            const auto it = overflow_.find(id);
+            return it != overflow_.end() ? &it->second : nullptr;
+        }
+        T& get_or_create(uint32_t id) {
+            if (id < kFlatIdLimit) {
+                if (id >= flat_idx_.size()) {
+                    const size_t need = static_cast<size_t>(id) + 1u;
+                    size_t next = flat_idx_.empty() ? 64u : flat_idx_.size();
+                    while (next < need) {
+                        next *= 2u;
+                    }
+                    if (next > kFlatIdLimit) {
+                        next = kFlatIdLimit;
+                    }
+                    flat_idx_.resize(next, kEmptySlot);
+                }
+                uint32_t slot = flat_idx_[id];
+                if (slot == kEmptySlot) {
+                    if (!free_slots_.empty()) {
+                        slot = free_slots_.back();
+                        free_slots_.pop_back();
+                    } else {
+                        slot = static_cast<uint32_t>(pool_.size());
+                        pool_.emplace_back();
+                    }
+                    flat_idx_[id] = slot;
+                }
+                return pool_[slot];
+            }
+            return overflow_[id];
+        }
+        void erase(uint32_t id) {
+            if (id < kFlatIdLimit) {
+                if (id < flat_idx_.size()) {
+                    const uint32_t slot = flat_idx_[id];
+                    if (slot != kEmptySlot) {
+                        flat_idx_[id] = kEmptySlot;
+                        pool_[slot] = T{};
+                        free_slots_.push_back(slot);
+                    }
+                }
+                return;
+            }
+            overflow_.erase(id);
+        }
+
+    private:
+        std::vector<uint32_t> flat_idx_;
+        std::vector<T> pool_;
+        std::vector<uint32_t> free_slots_;
+        std::unordered_map<uint32_t, T> overflow_;
+    };
+
+    class FlatIdSet {
+    public:
+        void insert(uint32_t id) {
+            if (id < kFlatIdLimit) {
+                if (id >= flat_.size()) {
+                    const size_t need = static_cast<size_t>(id) + 1u;
+                    size_t next = flat_.empty() ? 64u : flat_.size();
+                    while (next < need) {
+                        next *= 2u;
+                    }
+                    if (next > kFlatIdLimit) {
+                        next = kFlatIdLimit;
+                    }
+                    flat_.resize(next, 0u);
+                }
+                flat_[id] = 1u;
+                return;
+            }
+            overflow_.insert(id);
+        }
+        bool contains(uint32_t id) const noexcept {
+            if (id < flat_.size()) {
+                return flat_[id] != 0u;
+            }
+            if (id < kFlatIdLimit) {
+                return false;
+            }
+            return overflow_.find(id) != overflow_.end();
+        }
+        void erase(uint32_t id) {
+            if (id < kFlatIdLimit) {
+                if (id < flat_.size()) {
+                    flat_[id] = 0u;
+                }
+                return;
+            }
+            overflow_.erase(id);
+        }
+
+    private:
+        std::vector<uint8_t> flat_;
+        std::unordered_set<uint32_t> overflow_;
+    };
+
+    template <typename T, size_t InlineCap>
+    struct InlineList {
+        std::array<T, InlineCap> inline_data{};
+        uint32_t count = 0;
+        std::vector<T> overflow;
+
+        void clear() noexcept {
+            count = 0;
+            overflow.clear();
+        }
+        bool empty() const noexcept { return count == 0; }
+        uint32_t size() const noexcept { return count; }
+        void push_back(const T& v) {
+            if (count < InlineCap) {
+                inline_data[count++] = v;
+            } else {
+                overflow.push_back(v);
+                ++count;
+            }
+        }
+        const T& operator[](size_t i) const noexcept {
+            return i < InlineCap ? inline_data[i] : overflow[i - InlineCap];
+        }
+        void copy_from(const InlineList& src) {
+            count = src.count;
+            const uint32_t inline_n = count < InlineCap ? count : static_cast<uint32_t>(InlineCap);
+            for (uint32_t i = 0; i < inline_n; ++i) {
+                inline_data[i] = src.inline_data[i];
+            }
+            if (count > InlineCap) {
+                overflow = src.overflow;
+            } else if (!overflow.empty()) {
+                overflow.clear();
+            }
+        }
+    };
+
     struct Buffer {
         uint64_t size = 0;  // 0: unknown (every write covers it all)
         uint64_t whole = 0;
@@ -263,9 +443,9 @@ private:
     };
     static constexpr int32_t kDynUnknown = -2;
     struct WritableEntry {
-        uint32_t buffer = 0;
         uint64_t offset = 0;
-        uint64_t size = 0;     // 0 = to the end
+        uint64_t size = 0;       // 0 = to the end
+        uint32_t buffer = 0;
         int32_t dyn_index = -1;  // kDynUnknown: layout or binding unknown
     };
     struct Layout {
@@ -274,13 +454,23 @@ private:
         std::vector<int32_t> dyn_index;    // -1: no dynamic offset
     };
     struct Group {
-        std::vector<WritableEntry> writes;
+        uint64_t gen = 0;
+        InlineList<WritableEntry, 4> writes;
     };
     struct Bound {
-        uint32_t group = 0;  // 0: none
-        bool known = true;   // false: a group this tracker did not see created (draws invalidate all)
-        std::vector<WritableEntry> writes;  // the group's writable entries when it was bound
-        std::vector<uint32_t> offsets;
+        uint32_t group = 0;      // 0: none
+        bool known = true;       // false: a group this tracker did not see created (draws invalidate all)
+        uint64_t group_gen = 0;  // Group::gen when `writes` was snapshotted
+        InlineList<WritableEntry, 4> writes;  // the group's writable entries when it was bound
+        InlineList<uint32_t, 8> offsets;
+
+        void reset() noexcept {
+            group = 0;
+            known = true;
+            group_gen = 0;
+            writes.clear();
+            offsets.clear();
+        }
     };
 
     void note_packet(uint16_t op, const uint8_t* p, uint32_t len);
@@ -290,16 +480,17 @@ private:
     uint64_t seq_ = 0;
     uint64_t global_seq_ = 0;
     uint64_t presents_ = 0;
+    uint64_t group_gen_ = 0;
     bool in_render_pass_ = false;
     bool in_segment_ = false;
-    std::unordered_map<uint32_t, Buffer> buffers_;
-    std::unordered_map<uint32_t, Layout> layouts_;
-    std::unordered_map<uint32_t, Group> groups_;
-    std::unordered_map<uint32_t, bool> managed_;
-    std::unordered_map<uint32_t, uint32_t> layout_groups_;    // pipeline layout -> group count
-    std::unordered_map<uint32_t, uint32_t> pipeline_groups_;  // pipeline -> its layout's group count
-    uint32_t used_groups_[2] = {8, 8};                        // [render]: groups the bound pipeline uses
-    Bound bound_[2][8];                                       // [render][group index]
+    FlatIdMap<Buffer> buffers_;
+    FlatIdMap<Layout> layouts_;
+    FlatIdMap<Group> groups_;
+    FlatIdSet managed_;
+    FlatIdMap<uint32_t> layout_groups_;    // pipeline layout -> group count
+    FlatIdMap<uint32_t> pipeline_groups_;  // pipeline -> its layout's group count
+    uint32_t used_groups_[2] = {8, 8};     // [render]: groups the bound pipeline uses
+    Bound bound_[2][8];                    // [render][group index]
 };
 
 struct SubmitStats {
@@ -468,7 +659,7 @@ private:
 };
 
 // The store stats `log_windows` prints. Read them before taking submit_mutex_: the bridge's stats take
-// objects_mutex_, which deferred creates hold while they wait for submit_mutex_ (#2419).
+// the store's mutex, which deferred slab creates hold while they wait for submit_mutex_ (#2419).
 template <typename Bridge>
 StoreStats read_store(const Bridge* bridge) {
     return enabled() && bridge != nullptr ? bridge->ro_pack_reuse_stats() : StoreStats{};
