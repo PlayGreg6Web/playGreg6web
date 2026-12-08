@@ -85,7 +85,7 @@ def read_candidate(path: Path) -> Candidate | None:
         if st.st_size < ppl.HEADER.size or st.st_size > MAX_LIST_BYTES:
             return None
         with path.open("rb") as fh:
-            head = fh.read(64)
+            head = fh.read(256)  # gzip-compressed lists need more than 64 bytes to recognise
             if not _looks_like_warm_list(head):
                 return None
             data = head + fh.read()
