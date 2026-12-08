@@ -93,6 +93,7 @@
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
 #include "gpu/reloc_eviction_policy.h"
+#include "gpu/reloc_home_stats.h"
 #include "gpu/ring_byte_stats.h"
 #include "gpu/ring_packet_stats.h"
 #include "gpu/ro_pack_reuse.h"

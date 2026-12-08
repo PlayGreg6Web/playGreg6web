@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "gpu/reloc_eviction_policy.h"
 #include "gpu/ro_pack_cap.h"
 #include "gpu/ro_pack_reuse.h"
 #include "guest/boot.h"
@@ -38,6 +39,8 @@ void apply_ro_pack_boot_options(std::string_view json, BootConfig& config, JsonV
     apply_json_bool(json, "ro_pack_uncapped", json_value, config.ro_pack_uncapped);
     apply_json_bool(json, "ro_pack_reuse", json_value, config.ro_pack_reuse);
     apply_json_uint32(json, "ro_pack_reuse_mb", json_value, config.ro_pack_reuse_mb);
+    apply_json_uint32(json, "storage_reloc_cap_mb", json_value, config.storage_reloc_cap_mb);
+    apply_json_uint32(json, "storage_reloc_max_entries", json_value, config.storage_reloc_max_entries);
 }
 
 void configure_ro_pack(const BootConfig& config) {
@@ -46,6 +49,8 @@ void configure_ro_pack(const BootConfig& config) {
     const char* mb = std::getenv("PG6_RO_PACK_REUSE_MB");
     gpu::ro_pack_reuse::set_store_mb(mb != nullptr ? static_cast<uint32_t>(std::strtoul(mb, nullptr, 10))
                                                    : config.ro_pack_reuse_mb);
+    gpu::reloc_policy::set_soft_max_bytes(uint64_t{config.storage_reloc_cap_mb} << 20);
+    gpu::reloc_policy::set_soft_max_entries(config.storage_reloc_max_entries);
 }
 
 }  // namespace playgta6::guest

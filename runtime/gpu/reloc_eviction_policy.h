@@ -215,12 +215,37 @@ inline constexpr uint64_t align_up_4(uint64_t v) noexcept {
     return (v + 3u) & ~uint64_t{3u};
 }
 
+// Upper limits of the soft bounds' boot overrides (Device::kStorageRelocationHardBytes / Entries).
+inline constexpr uint64_t kSoftMaxBytesLimit = uint64_t{1u} << 30;
+inline constexpr size_t kSoftMaxEntriesLimit = 65536;
+
+namespace detail {
+inline std::atomic<uint64_t> g_soft_max_bytes{kSoftMaxBytes};
+inline std::atomic<size_t> g_soft_max_entries{kSoftMaxEntries};
+}  // namespace detail
+
+// Effective soft bounds (boot options "storage_reloc_cap_mb" / "storage_reloc_max_entries", #2419).
+inline uint64_t soft_max_bytes() noexcept { return detail::g_soft_max_bytes.load(std::memory_order_relaxed); }
+inline size_t soft_max_entries() noexcept { return detail::g_soft_max_entries.load(std::memory_order_relaxed); }
+// 0 restores the default; other values are clamped to [1 MiB, kSoftMaxBytesLimit] / [64, kSoftMaxEntriesLimit].
+inline void set_soft_max_bytes(uint64_t bytes) noexcept {
+    detail::g_soft_max_bytes.store(bytes == 0 ? kSoftMaxBytes : std::clamp<uint64_t>(bytes, uint64_t{1u} << 20,
+                                                                                     kSoftMaxBytesLimit),
+                                   std::memory_order_relaxed);
+}
+inline void set_soft_max_entries(size_t entries) noexcept {
+    detail::g_soft_max_entries.store(entries == 0 ? kSoftMaxEntries
+                                                  : std::clamp<size_t>(entries, 64, kSoftMaxEntriesLimit),
+                                     std::memory_order_relaxed);
+}
+
 inline bool over_soft_bytes(uint64_t live_bytes, uint64_t need) noexcept {
-    return need > kSoftMaxBytes || live_bytes > kSoftMaxBytes - need;
+    const uint64_t cap = soft_max_bytes();
+    return need > cap || live_bytes > cap - need;
 }
 
 inline bool over_soft_bound(size_t live_entries, uint64_t live_bytes, uint64_t need) noexcept {
-    return live_entries >= kSoftMaxEntries || over_soft_bytes(live_bytes, need);
+    return live_entries >= soft_max_entries() || over_soft_bytes(live_bytes, need);
 }
 
 inline bool over_hard_bound(size_t live_entries, uint64_t live_bytes, uint64_t need, size_t hard_max_entries,

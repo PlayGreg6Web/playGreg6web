@@ -110,6 +110,7 @@ add_library(playgta6_core STATIC
     gpu/bind_group_budget.cpp
     gpu/bind_group_create_log.cpp
     gpu/bind_group_trace.cpp
+    gpu/reloc_home_stats.cpp
     gpu/ring_byte_stats.cpp
     gpu/ring_packet_stats.cpp
     gpu/ring_oversize.cpp
@@ -803,6 +804,9 @@ else()
     add_executable(test_reloc_thrash_and_single_encode ../tests/test_reloc_thrash_and_single_encode.cpp)
     target_link_libraries(test_reloc_thrash_and_single_encode PRIVATE playgta6_core)
     add_test(NAME playgta6_reloc_thrash_and_single_encode_tests COMMAND test_reloc_thrash_and_single_encode)
+    add_executable(test_reloc_home_stats ../tests/test_reloc_home_stats.cpp)
+    target_link_libraries(test_reloc_home_stats PRIVATE playgta6_core)
+    add_test(NAME playgta6_reloc_home_stats_tests COMMAND test_reloc_home_stats)
     add_executable(test_texture_sync_opt ../tests/test_texture_sync_opt.cpp)
     target_link_libraries(test_texture_sync_opt PRIVATE playgta6_core)
     add_test(NAME playgta6_texture_sync_opt_tests COMMAND test_texture_sync_opt)

@@ -1569,6 +1569,10 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
             }
             ro_pack_reuse::log_windows(ro_reuse_, presented, bridge_ ? &reuse_store : nullptr);
         }
+        if (std::string line = reloc_home_stats::window_line(presented, static_cast<uint64_t>(now_ms.count()));
+            !line.empty()) {
+            os::log(line);
+        }
         ring_span_guard_.end_span();
         const RingSpanStats& rs = ring_span_guard_.stats();
         if ((rs.splits != 0 && ring_span_logged_splits_ == 0) ||

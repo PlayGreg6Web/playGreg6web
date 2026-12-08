@@ -3881,6 +3881,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             if (uploaded_bytes != 0) {
                 count_work(Work::BufferUploads);
                 note_upload(uploaded_bytes);
+                reloc_home_stats::global().note_dirty_upload(uploaded_bytes);
             }
             r.last_hash = hres.root_hash;
             r.block_hashes.swap(cur_blocks);
@@ -4085,6 +4086,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
         if (job.upload) {
             count_work(Work::BufferUploads);
             note_upload(job.upload_bytes);
+            reloc_home_stats::global().note_dirty_upload(job.upload_bytes);
         }
     }
     // Relocated index / vertex buffers (G58): re-upload ring buffers the title wrote since.
@@ -4426,11 +4428,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             touch_storage_lru(it->second, present);
             *buffer_id = it->second.buffer_id;
             *offset = it->second.offset;
-            return true;
+            return reloc_home_stats::global().note_hit();
         }
         return upload_diff::find_covering_storage_home<decltype(storage_relocations_), RelocatedStorageKey>(
-            storage_relocations_, va, size, kStorageOffsetAlignment, kMaxBytes,
-            [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset, require_zero_offset);
+                   storage_relocations_, va, size, kStorageOffsetAlignment, kMaxBytes,
+                   [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset,
+                   require_zero_offset) && reloc_home_stats::global().note_hit();
     };
     {
         std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
@@ -4478,6 +4481,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     CommandEncoder released;               // their destroys
     const auto erase_entry = [&](std::map<RelocatedStorageKey, RelocatedStorage>::iterator it,
                                  reloc_policy::EvictReason reason) {
+        reloc_home_stats::global().note_evict(it->second.va, it->second.size, it->second.dedicated, reason);
         storage_relocation_lru_.erase(&it->second.lru_node);
         storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
@@ -4644,6 +4648,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     storage_relocation_lru_.push_back(&placed->second.lru_node, &placed->second, present, target_cap, dedicated);
     storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
     storage_relocation_bytes_ += target_cap;
+    reloc_home_stats::global().note_miss(storage_relocations_, placed, uploaded_bytes, storage_relocation_bytes_);
     if (!dedicated) {
         ++storage_relocation_chunk_live_[target_buf];
     }
@@ -4769,6 +4774,7 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
         storage_unprimed_.erase(&it->second);
         storage_slot_tracker_.erase(&it->second);
         reloc_policy_stats_.note_eviction(it->second.va, reloc_policy::EvictReason::ColdReclaim);
+        reloc_home_stats::global().note_evict(it->first.va, it->first.size, true, reloc_policy::EvictReason::ColdReclaim);
         storage_relocations_.erase(it);
         relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
     }

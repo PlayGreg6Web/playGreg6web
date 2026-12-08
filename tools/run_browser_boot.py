@@ -471,6 +471,8 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "gpu_memory_budget_mb",
         "texture_size_cap",
         "bind_group_slot_budget",
+        "storage_reloc_cap_mb",
+        "storage_reloc_max_entries",
         "present_max_interval",
         "readback_guard_ms",
         "compute_readback_min_presents",

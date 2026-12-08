@@ -566,6 +566,11 @@ struct BootConfig {
     uint32_t gpu_memory_budget_mb = 0;
     uint32_t texture_size_cap = 0;
     uint32_t bind_group_slot_budget = 0;
+    // #2419: soft bounds of the storage relocation home cache (gpu/reloc_eviction_policy.h): MiB of
+    // homes (0 = 512, at most 1024) and homes (0 = 12288, at most 65536). Its `[reloc_homes]` log
+    // line shows whether misses are capacity evictions that a higher bound would keep (guest/boot_ro_pack.h).
+    uint32_t storage_reloc_cap_mb = 0;
+    uint32_t storage_reloc_max_entries = 0;
     // G71 (#663, #1508): optional cap on PresentX sync interval in 60 Hz vblanks (0 = no clamp,
     // honor the title's SetFrameIntervalX interval; > 0 clamps interval = min(interval, cap),
     // e.g. 1 for 60 Hz cap).
@@ -645,6 +650,7 @@ BootResult run_boot(const BootConfig& config);
 //    "import_trace_limit": 0, "report_to_log": true, "verify_window_marks": false,
 //    "present_pacing": false, "present_interval": "min1", "gpu_memory_budget_mb": 0,
 //    "texture_size_cap": 0, "bind_group_slot_budget": 0, "present_max_interval": 0, "readback_guard_ms": 0,
+//    "storage_reloc_cap_mb": 0, "storage_reloc_max_entries": 0,
 //    "readback_nonblocking_kinds": 0, "readback_hold_trace_ms": 0,
 //    "guest_clock_max_per_present_ms": 0,
 //    "fence_publish_lag": false, "fence_publish_lag_frames": 1, "fence_publish_cap_ms": 33,
