@@ -605,7 +605,7 @@ test('back-to-back aged qMega shaders wait for qGfx, space out against non-mega 
 // 3. ShaderModuleLru defaults (256 live, 24 MiB WGSL) & pending-compile pin protection
 // =============================================================================
 
-test('wgpu_worker_init defaults ShaderModuleLru to 1024 live modules and 64 MiB WGSL', async () => {
+test('wgpu_worker_init defaults ShaderModuleLru to 1024 live modules and 32 MiB WGSL', async () => {
   const { device, ctx } = createMockDevice();
   const fakeAdapter = {
     features: new Set(),
@@ -641,7 +641,7 @@ test('wgpu_worker_init defaults ShaderModuleLru to 1024 live modules and 64 MiB 
     await workerHandler.handleMessage({ init: true, canvas: fakeCanvas, width: 1280, height: 720 });
     const stats = workerHandler.processor.getShaderModuleLruStats();
     assert.equal(stats.maxLive, 1024);
-    assert.equal(stats.maxWgslBytes, 64 * 1024 * 1024);
+    assert.equal(stats.maxWgslBytes, 32 * 1024 * 1024);
   } finally {
     if (workerHandler.processor) workerHandler.processor.destroy();
     if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);

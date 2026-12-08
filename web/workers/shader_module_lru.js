@@ -80,15 +80,16 @@
   // 256 MiB / 4096 budget nothing was evicted after world load: ~1.9k live modules, the GPU process
   // grew ~82 MB/s from ~11 GB to ~25 GB and died (device lost). At 16 MiB (~270 live modules, ~2.2k
   // evictions + re-creates per run) it stayed flat at ~14 GB with no device loss. A sweep at 32 / 64 MiB
-  // (~520 / ~590 live, 1.7k / 1.4k evictions) also stayed flat, peaking at 8.5 / 13.2 GB, so 64 MiB, the
-  // largest size that stays flat under ~16 GB, on every device. Evicting a module only drops the JS
+  // (~520 / ~590 live, 1.7k / 1.4k evictions) also stayed flat, peaking at 8.5 / 13.2 GB, but 64 MiB
+  // presented less after world entry (1.3-3.4 vs 3.8-6.9 presents/s) with ~8x the read-back timeouts
+  // (709 vs 88), so 32 MiB on every device. Evicting a module only drops the JS
   // handle: a compiled pipeline doesn't need it, and a pipeline built later re-creates it from the pack.
   // `?shaderModuleMb=N` (8..1024) overrides; the module bound is MODULES_PER_MIB per MiB, at least 1024.
   // WORKER_LRU_POLICY also keeps modules a pipeline create used in the last PROTECT_FRAMES presents, up
   // to HARD_CEILING_FACTOR x the budget, so a burst of new pipelines doesn't evict modules that are
   // still being referenced.
   const MIB = 1024 * 1024;
-  const WORKER_WGSL_BUDGET_MIB = 64;
+  const WORKER_WGSL_BUDGET_MIB = 32;
   const MODULES_PER_MIB = 16;
   const DEFAULT_WORKER_MAX_LIVE = 1024;
   const WORKER_LRU_POLICY = Object.freeze({ protectFrames: 300, hardCeilingFactor: 1.5, windowMs: 10000 });
