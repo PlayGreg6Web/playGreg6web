@@ -1896,9 +1896,7 @@ class AsyncPipelineCache {
         if (!existing.job.started && isMegaShader && !existing.job.isMegaShader) {
           this._markQueuedJobMega(existing.job, estimatedWgslBytes);
         }
-        if (!existing.job.fallbackDescriptor && fallbackDescriptor) {
-          existing.job.fallbackDescriptor = fallbackDescriptor;
-        }
+        if (!existing.job.fallbackDescriptor && fallbackDescriptor) existing.job.fallbackDescriptor = fallbackDescriptor;
         if (existing.kind === kind || hasExplicitPriority) {
           if (this._promoteQueuedJob(existing.job, priority) && isDrawnDemand) {
             this._drawPreemptions += 1;
@@ -1971,9 +1969,7 @@ class AsyncPipelineCache {
             if (isMegaShader && !shared.isMegaShader) {
               this._markQueuedJobMega(shared, estimatedWgslBytes);
             }
-            if (!shared.fallbackDescriptor && fallbackDescriptor) {
-              shared.fallbackDescriptor = fallbackDescriptor;
-            }
+            if (!shared.fallbackDescriptor && fallbackDescriptor) shared.fallbackDescriptor = fallbackDescriptor;
             if (descriptor || fallbackDescriptor || onStart || onSettle) {
               if (shared._waiterSpecs === null) {
                 shared._waiterSpecs = new Map();
@@ -2016,6 +2012,7 @@ class AsyncPipelineCache {
       enqueuedAtMs: this._now(),
       startedAtMs: 0,
       retried: false,
+      warmKey: null, // warm list entry recorded at request time (pipeline_warm_list.js)
       onStart,
       onSettle,
       _waiterSpecs: null,
@@ -2034,7 +2031,7 @@ class AsyncPipelineCache {
     }
 
     if (dedupeMapKey !== null) this._dedupe.set(dedupeMapKey, job);
-    if (device.__playgta6WarmList) device.__playgta6WarmList.noteRequestedPipeline(kind, descriptor); // record at request time (pipeline_warm_use.js)
+    if (device.__playgta6WarmList) job.warmKey = device.__playgta6WarmList.noteRequestedPipeline(kind, descriptor); // record at request time (pipeline_warm_use.js)
     this._enqueueJob(job);
     if (isDemandJob(job)) this._wakePumpForDemand();
     else this._pump();
@@ -2663,6 +2660,7 @@ class AsyncPipelineCache {
           }
         }
       }
+      if (job.warmKey && device.__playgta6WarmList) job.warmKey = device.__playgta6WarmList.noteRequestStarted(job.warmKey);
       if (!error && (pipeline === null || pipeline === undefined)) {
         error = new Error(`AsyncPipelineCache: ${methods.sync} returned no pipeline`);
       }
@@ -3120,6 +3118,7 @@ class AsyncPipelineCache {
       } catch (err) {
         promise = Promise.reject(err);
       }
+      if (job.warmKey && device.__playgta6WarmList) job.warmKey = device.__playgta6WarmList.noteRequestStarted(job.warmKey); // onStart may have swapped the descriptor
     }
     promise.then(
       (pipeline) => this._onSettled(job, pipeline, null),

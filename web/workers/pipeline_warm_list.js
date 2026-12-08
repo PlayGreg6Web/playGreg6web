@@ -500,7 +500,7 @@
       this._destroyed = false;
 
       this.stats = {
-        recorded: 0, unrecordedAuto: 0, unrecordedOther: 0, unrecordedReason: null, overBudget: 0,
+        recorded: 0, unrecordedAuto: 0, unrecordedOther: 0, unrecordedReason: null, overBudget: 0, requestDetached: 0, superseded: 0,
         loaded: 0, loadedFrom: null, packLoaded: 0, loadError: null,
         prewarmStarted: 0, prewarmed: 0, prewarmFailed: 0,
         hits: 0, titleHits: 0, titleSyncHits: 0, titleFirst: 0, raced: 0, titleCreates: 0, titleCreatesDuringPrewarm: 0, pausedMs: 0,
@@ -680,17 +680,17 @@
       this._titlePending = 0;
     }
 
-    _moduleHash(info) {
-      if (info.hash === null) info.hash = hashPrefixedString(0x6d, info.code);
-      return info.hash;
+    _moduleHash(info) { return info.hash !== null ? info.hash : (info.hash = this._hashModuleCode(info.code)); }
+
+    /** The executor queued a compile for `desc` (async_pipeline_cache.js): record it now (pipeline_warm_use.js). Returns its key for noteRequestStarted. */
+    noteRequestedPipeline(kind, desc) {
+      if (!this.enabled || this._destroyed || !this._device || !desc || typeof desc !== 'object') return null;
+      if (!warmUse.stagesKnown(desc, this._moduleInfo)) return (this.stats.requestDetached += 1, null); // recorded at its create instead
+      try { return this._noteTitlePipeline(kind === 'compute' ? 'compute' : 'render', desc, true); } catch (_) { return null; /* never disturb the executor */ } finally { this._noted = null; }
     }
 
-    /** The executor queued a compile for `desc` (async_pipeline_cache.js): record it now (pipeline_warm_use.js). */
-    noteRequestedPipeline(kind, desc) {
-      if (!this.enabled || this._destroyed || !this._device) return;
-      try { this._noteTitlePipeline(kind === 'compute' ? 'compute' : 'render', desc, true); } catch (_) { /* never disturb the executor */ }
-      this._noted = null;
-    }
+    /** That key's job was issued after its onStart hook: a request its create did not reach is dropped. Returns null. */
+    noteRequestStarted(key) { if (this._device && warmUse.supersede(key, this._pipelines, this._titleOrder, this.stats)) this._markDirty(); return null; }
 
     // A failure leaves the saved list; success only changes it when the cap makes compiled ones win.
     _settleUse(entry, ok) {
@@ -703,7 +703,7 @@
       return null;
     }
 
-    // Title create (or, with `requested`, a queued request). A create leaves its entry in this._noted.
+    // Title create (or, with `requested`, a queued request: returns its key). A create leaves its entry in this._noted.
     _noteTitlePipeline(kind, desc, requested = false) {
       this._noted = null;
       if (!requested) {
@@ -739,7 +739,7 @@
         }
         if (requested) {
           if (existing.use === undefined) existing.use = 'requested';
-          return null;
+          return key;
         }
         const built = this._built.get(key) || null;
         if (built) this.stats.titleHits += 1;
@@ -782,12 +782,10 @@
       this._titleOrder.push(key);
       this.stats.recorded += 1;
       this._markDirty();
-      return null;
+      return requested ? key : null;
     }
 
-    _hashModuleCode(code) {
-      return hashPrefixedString(0x6d, code);
-    }
+    _hashModuleCode(code) { return hashPrefixedString(0x6d, code); }
 
     _indexBuiltModules(json) {
       if (typeof json !== 'string') return;

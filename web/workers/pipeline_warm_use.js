@@ -10,6 +10,8 @@
 //   'created'   the title called create; its compile is running
 //   'compiled'  the create succeeded (or the title took the prewarmed pipeline)
 //   'failed'    the create failed: never saved, so the next run's prewarm does not retry it
+// A request whose job then issues a different descriptor (onStart) is dropped (supersede), and one with a
+// detached stage module is not recorded until the job's create (stagesKnown).
 // The list format is unchanged: `use` only decides which entries a save keeps when the cap is reached
 // (compiled first, then requested / created), and the saved list stays in first-request order.
 //
@@ -84,7 +86,37 @@
     return false;
   }
 
-  const api = { isFailed, noteCreate, settle, prewarmable, pickEntriesForSave, evictRequested };
+  // At queue time the executor may detach a stage module (module: null, pipeline_deferred_stage_waiter.js)
+  // until the job starts. Such a descriptor never builds, so a request is only recorded with every stage's
+  // module known to the recorder (`modules`: WeakMap of the recorded GPUShaderModules).
+  function stagesKnown(desc, modules) {
+    const stages = [desc.vertex, desc.fragment, desc.compute];
+    for (let i = 0; i < stages.length; i += 1) {
+      const s = stages[i];
+      if (s && !(s.module && modules.has(s.module))) return false;
+    }
+    return Boolean(desc.vertex || desc.compute);
+  }
+
+  // The job queued as `key` was issued. Its onStart hook may have swapped the descriptor (deferred build,
+  // reattached modules), so an entry the title's create did not reach is not what compiles: drop it (a
+  // loaded one is marked failed). True when the list changed.
+  function supersede(key, pipelines, titleOrder, stats) {
+    const e = pipelines.get(key);
+    if (!e || e.use !== 'requested') return false;
+    stats.superseded += 1;
+    if (e.loaded) {
+      e.use = 'failed';
+      return true;
+    }
+    pipelines.delete(key);
+    const i = titleOrder.lastIndexOf(key);
+    if (i >= 0) titleOrder.splice(i, 1);
+    stats.recorded -= 1;
+    return true;
+  }
+
+  const api = { isFailed, noteCreate, settle, prewarmable, pickEntriesForSave, evictRequested, stagesKnown, supersede };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   if (root) root.PlayGta6PipelineWarmUse = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

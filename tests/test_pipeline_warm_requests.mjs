@@ -20,6 +20,7 @@ function makeDevice(failing = new Set()) {
     createRenderPipeline: (desc) => ({ kind: 'render', desc }),
     createComputePipeline: (desc) => ({ kind: 'compute', desc }),
     createRenderPipelineAsync(desc) {
+      if (!desc.vertex.module) return Promise.reject(new TypeError('synthetic: vertex.module required'));
       calls.push(desc.vertex.entryPoint);
       return new Promise((resolve, reject) =>
         pending.push(() => (failing.has(desc.vertex.entryPoint) ? reject(new Error('synthetic compile error')) : resolve({ kind: 'render', desc })))
@@ -202,3 +203,99 @@ test('a loaded entry the title only requested stays prewarmable; the later creat
   assert.equal(requested[0].use, 'compiled');
   warm.destroy();
 });
+
+// Prewarms every pipeline of `bytes` on a fresh device; returns the warm list's stats.
+async function prewarmList(bytes) {
+  const gpu = makeDevice();
+  const warm = newWarm({ startDelayMs: 0, quietMs: 0, setTimeout: (fn) => (setImmediate(fn), 1), clearTimeout: () => {} });
+  warm.instrumentDevice(gpu.device);
+  warm.loadWarmList(bytes);
+  warm._loaded = true;
+  warm._tick();
+  for (let i = 0; i < 8; i += 1) {
+    await gpu.release();
+    await new Promise((r) => setImmediate(r));
+  }
+  const stats = { ...warm.stats };
+  warm.destroy();
+  return stats;
+}
+
+test('a job queued with a detached stage module (reattached by onStart) is saved with the module it compiles with', async () => {
+  const gpu = makeDevice();
+  const warm = newWarm();
+  warm.instrumentDevice(gpu.device);
+  const cache = new AsyncPipelineCache({ device: gpu.device, maxConcurrentCompiles: 1 });
+  const descs = syntheticDescriptors(gpu.device, 12);
+  // Executor at capacity (pipeline_deferred_stage_waiter.js): vertex modules are detached while queued.
+  for (let i = 0; i < descs.length; i += 1) {
+    const vs = descs[i].vertex.module;
+    descs[i].vertex.module = null;
+    cache.compileRenderPipeline(`p${i}`, descs[i], { onStart: () => { descs[i].vertex.module = vs; } });
+  }
+  // A save while the backlog waits (in game: the periodic save) holds only what has started.
+  const midRun = encodeWarmList(warm.buildWarmList().entries);
+  for (let i = 0; i < 4; i += 1) {
+    await gpu.release();
+    await cache.whenIdle();
+  }
+  assert.deepEqual(savedKeys(warm), referenceKeys(12));
+  // Neither list has an entry that fails to prewarm (before: every queued one was saved with module: null).
+  for (const bytes of [midRun, encodeWarmList(warm.buildWarmList().entries)]) {
+    const stats = await prewarmList(bytes);
+    assert.equal(stats.prewarmFailed, 0);
+    assert.equal(stats.prewarmed, stats.loaded);
+  }
+  assert.equal(warm.stats.requestDetached, 12, 'queue-time placeholders are not recorded');
+  cache.destroy();
+  warm.destroy();
+});
+
+test('a request whose onStart swaps the descriptor is replaced by the one that compiles; a loaded one is not saved again', async () => {
+  const gpu = makeDevice();
+  const warm = newWarm();
+  warm.instrumentDevice(gpu.device);
+  const cache = new AsyncPipelineCache({ device: gpu.device, maxConcurrentCompiles: 1 });
+  const queued = syntheticDescriptors(gpu.device, 6, 'q');
+  const final = syntheticDescriptors(gpu.device, 6, 'v');
+  for (let i = 0; i < queued.length; i += 1) {
+    cache.compileRenderPipeline(`p${i}`, queued[i], { onStart: () => ({ descriptor: final[i] }) });
+  }
+  assert.equal(warm.stats.recorded, 6);
+  for (let i = 0; i < 4; i += 1) {
+    await gpu.release();
+    await cache.whenIdle();
+  }
+  assert.equal(warm.stats.superseded, 6);
+  assert.deepEqual(savedKeys(warm), referenceKeys(6, 'v'));
+  assert.deepEqual(gpu.calls, final.map((d) => d.vertex.entryPoint));
+  cache.destroy();
+  warm.destroy();
+
+  // An older list still holding the queued descriptors: requested again and swapped, they leave the save.
+  const next = makeDevice();
+  const loaded = newWarm();
+  loaded.instrumentDevice(next.device);
+  const bytes = encodeWarmList(warm.buildWarmList().entries);
+  assert.equal(loaded.loadWarmList(encodeWarmList(newWarmWith(queued.length).buildWarmList().entries)), 6);
+  const cache2 = new AsyncPipelineCache({ device: next.device, maxConcurrentCompiles: 1 });
+  const q2 = syntheticDescriptors(next.device, 6, 'q');
+  const f2 = syntheticDescriptors(next.device, 6, 'v');
+  for (let i = 0; i < q2.length; i += 1) cache2.compileRenderPipeline(`p${i}`, q2[i], { onStart: () => ({ descriptor: f2[i] }) });
+  for (let i = 0; i < 4; i += 1) {
+    await next.release();
+    await cache2.whenIdle();
+  }
+  assert.deepEqual(savedKeys(loaded), decodeWarmList(bytes).entries.filter((e) => e.kind === KIND_RENDER).map((e) => e.key));
+  cache2.destroy();
+  loaded.destroy();
+});
+
+// A list recorded from `n` created 'q' pipelines.
+function newWarmWith(n) {
+  const gpu = makeDevice();
+  const warm = newWarm();
+  warm.instrumentDevice(gpu.device);
+  for (const d of syntheticDescriptors(gpu.device, n, 'q')) gpu.device.createRenderPipelineAsync(d);
+  return warm;
+}
