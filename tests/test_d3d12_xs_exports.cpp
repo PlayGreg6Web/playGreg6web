@@ -9498,7 +9498,54 @@ void test_g79_multi_viewport_scissor_stencil_blend_and_clear_state() {
     const uint64_t list = scene.new_list();
     auto* host_list = object_of<dg::CommandList>(list);
 
-    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(scene.pso)})) == 0);
+    // Create a 64x64 D24S8 DSV + a BlendFactor+Stencil PSO so B4 emits SetBlendConstant and SetStencilReference.
+    const uint64_t dsv_tex = committed(fx, scene.device, 1, texture_desc(64, 64, 45 /* D24_UNORM_S8_UINT */, 2), 0x10);
+    const uint64_t dsv_heap = fx.create(scene.device, Slot::CreateDescriptorHeap,
+                                        {I(put(dg::GuestDescriptorHeapDesc{3, 1, 0, 0}))},
+                                        dg::IID_ID3D12DescriptorHeap);
+    const uint64_t dsv_buf = put<uint64_t>(0);
+    fx.sret_call(dsv_heap, Slot::GetCPUStart, dsv_buf);
+    const uint64_t dsv_handle = load64(dsv_buf);
+    fx.vcall(scene.device, 21 /* CreateDepthStencilView */, {I(dsv_tex), I(0), I(dsv_handle)});
+    dg::GuestGraphicsPipelineStateDesc bs_desc{};
+    bs_desc.pRootSignature = scene.rs;
+    bs_desc.VS = {put_bytes(scene.vs_bytes.data(), scene.vs_bytes.size()), scene.vs_bytes.size()};
+    bs_desc.PS = {put_bytes(scene.ps_bytes.data(), scene.ps_bytes.size()), scene.ps_bytes.size()};
+    for (auto& t : bs_desc.BlendState.RenderTarget) {
+        t.SrcBlend = t.SrcBlendAlpha = 2;
+        t.DestBlend = t.DestBlendAlpha = 1;
+        t.BlendOp = t.BlendOpAlpha = 1;
+        t.LogicOp = 4;
+        t.RenderTargetWriteMask = 0xF;
+    }
+    bs_desc.BlendState.RenderTarget[0].BlendEnable = 1;
+    bs_desc.BlendState.RenderTarget[0].SrcBlend = 14;   // BLEND_FACTOR
+    bs_desc.BlendState.RenderTarget[0].DestBlend = 15;  // INV_BLEND_FACTOR
+    bs_desc.SampleMask = 0xFFFFFFFFu;
+    bs_desc.RasterizerState.FillMode = 3;
+    bs_desc.RasterizerState.CullMode = 1;
+    bs_desc.RasterizerState.DepthClipEnable = 1;
+    bs_desc.DepthStencilState.DepthFunc = 2;
+    bs_desc.DepthStencilState.StencilEnable = 1;
+    bs_desc.DepthStencilState.StencilReadMask = 0xFF;
+    bs_desc.DepthStencilState.StencilWriteMask = 0xFF;
+    bs_desc.DepthStencilState.FrontFace = {3, 1, 1, 3};  // Replace / Equal
+    bs_desc.DepthStencilState.BackFace = {1, 1, 1, 8};
+    static const char kPosition[] = "POSITION";
+    dg::GuestInputElementDesc ie{};
+    ie.SemanticName = put_bytes(kPosition, sizeof(kPosition));
+    ie.Format = 6;  // R32G32B32_FLOAT
+    bs_desc.InputLayout = {put(ie), 1};
+    bs_desc.PrimitiveTopologyType = 3;
+    bs_desc.NumRenderTargets = 1;
+    bs_desc.RTVFormats[0] = 87;
+    bs_desc.DSVFormat = 45;
+    bs_desc.SampleCount = 1;
+    const uint64_t bs_pso = fx.create(scene.device, Slot2::CreateGraphicsPipelineState, {I(put(bs_desc))},
+                                      dg::IID_ID3D12PipelineState);
+    CHECK(bs_pso != 0);
+
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(bs_pso)})) == 0);
 
     // Set 2 viewports BEFORE OMSetRenderTargets: vp[0] has negative origin + oversized extent +
     // inverted depth; vp[1] has NaN/negative width.
@@ -9513,8 +9560,8 @@ void test_g79_multi_viewport_scissor_stencil_blend_and_clear_state() {
     fx.vcall(list, Slot2::RSSetViewports, {I(2), I(put_bytes(vps, sizeof(vps)))});
     fx.vcall(list, Slot2::RSSetScissorRects, {I(2), I(put_bytes(rects, sizeof(rects)))});
 
-    // Now bind 64x64 RT: viewports & scissors must re-clamp against 64x64!
-    fx.vcall(list, Slot2::OMSetRenderTargets, {I(1), I(put(scene.rtv)), I(1), I(0)});
+    // Now bind 64x64 RT + DSV: viewports & scissors must re-clamp against 64x64!
+    fx.vcall(list, Slot2::OMSetRenderTargets, {I(1), I(put(scene.rtv)), I(1), I(put(dsv_handle))});
     const auto snap = dg::inspect_command_list_state(host_list);
     CHECK(snap.bound_rt_width == 64 && snap.bound_rt_height == 64);
     CHECK(snap.viewports.size() == 2);
@@ -9592,7 +9639,7 @@ void test_g79_multi_viewport_scissor_stencil_blend_and_clear_state() {
         CHECK(blends[1].r == 1.0f && blends[1].g == 1.0f && blends[1].b == 1.0f && blends[1].a == 1.0f);
     }
     CHECK(t_balanced);
-    scene.release_all({list});
+    scene.release_all({list, bs_pso, dsv_heap, dsv_tex});
 }
 
 // G79 (5): DrawInstanced / DrawIndexedInstanced full parity for start_vertex, signed int32_t

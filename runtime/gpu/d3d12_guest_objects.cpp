@@ -23,6 +23,7 @@
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/gfx10_detile.h"
 #include "gpu/indirect_writer_trace.h"
+#include "gpu/nop_strip.h"
 #include "gpu/rt_tlas_descriptor.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
@@ -838,8 +839,10 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
     if (n == 0) {
         return;
     }
+    static thread_local std::vector<uint8_t> nop_strip_scratch;
     if (deferred_creates_.empty() && deferred_device_objects_.empty()) {
-        write_sink_locked(bytes, n);
+        nop_strip::emit_without_nops(bytes, n, nop_strip_scratch,
+                                     [this](const uint8_t* p, size_t k) { write_sink_locked(p, k); });
         return;
     }
     // Walk the packets: a held create (guest resource or device-global bridge object) goes right
@@ -905,12 +908,15 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
            (!deferred_creates_.empty() || !deferred_device_objects_.empty())) {
         GpuPacketHeader h{};
         std::memcpy(&h, bytes + off, sizeof(h));
-        const size_t next = off + sizeof(GpuPacketHeader) + h.payload_bytes;
-        if (next > n) {
+        if (static_cast<size_t>(h.payload_bytes) > n - off - sizeof(GpuPacketHeader)) {
             break;  // malformed tail: passed through as it is
         }
+        const size_t next = off + sizeof(GpuPacketHeader) + static_cast<size_t>(h.payload_bytes);
         const uint8_t* payload = bytes + off + sizeof(GpuPacketHeader);
-        if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::DestroyResource) {
+        if (nop_strip::is_strippable_nop(h, /*strip_zero_payload=*/false)) {
+            flush_to(off);
+            copied = next;  // drop unused nop_padded reservation slot
+        } else if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::DestroyResource) {
             const uint32_t id = h.payload_bytes >= 4 ? read_u32(payload) : 0u;
             if (const auto it = id != 0 ? deferred_creates_.find(id) : deferred_creates_.end();
                 it != deferred_creates_.end()) {
@@ -947,10 +953,15 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
         off = next;
     }
     if (!rewritten) {
-        write_sink_locked(bytes, n);
+        nop_strip::emit_without_nops(bytes, n, nop_strip_scratch,
+                                     [this](const uint8_t* p, size_t k) { write_sink_locked(p, k); },
+                                     /*strip_zero_payload=*/false, /*scan_from=*/off);
         return;
     }
-    flush_to(n);
+    flush_to(off);
+    if (off < n) {
+        nop_strip::append_without_nops(bytes + off, n - off, out);
+    }
     write_sink_locked(out.data(), out.size());
 }
 

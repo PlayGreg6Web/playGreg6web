@@ -1520,10 +1520,17 @@ void test_viewport_scissor_conversion() {
 
 void test_tracker_dirty_filtering() {
     PipelineCache cache;
-    GraphicsPso pso(basic_desc());
+    D3D12GraphicsPsoDesc desc = basic_desc();
+    desc.BlendState.RenderTarget[0].BlendEnable = true;
+    desc.BlendState.RenderTarget[0].SrcBlend = D3D12Blend::BlendFactor;
+    desc.BlendState.RenderTarget[0].DestBlend = D3D12Blend::InvBlendFactor;
+    desc.DepthStencilState.StencilEnable = true;
+    desc.DepthStencilState.FrontFace.StencilFunc = D3D12ComparisonFunc::Equal;
+    desc.DSVFormat = D::D24_UNORM_S8_UINT;
+    GraphicsPso pso(desc);
     CommandListStateTracker t;
     const RenderTargetViewInfo rt = rtv(1);
-    const DepthStencilViewInfo ds = dsv(2, 1280, 720, D::D32_FLOAT);
+    const DepthStencilViewInfo ds = dsv(2, 1280, 720, D::D24_UNORM_S8_UINT);
     t.set_render_targets(std::span<const RenderTargetViewInfo>(&rt, 1), &ds);
     t.SetPipelineState(&pso);
     set_full_viewport(t);
@@ -1754,7 +1761,8 @@ void test_pass_inference_mid_pass_clear() {
     fb.ClearDepthStencilView(ds, D3D12ClearFlags::Stencil, 1.0f, 0x80);
     CHECK(fb.in_render_pass());
     CHECK(fb.prepare_draw(&cache));
-    CHECK(trace(fb) == "BPCPVSKR");
+    // basic_desc() uses neither blend constant nor stencil: B4 elides K and R.
+    CHECK(trace(fb) == "BPCPVS");
     const ClearFallback& c = fb.clear_fallbacks()[0];
     CHECK(c.depth_stencil && c.view_id == 2 && c.clear_flags == D3D12ClearFlags::Stencil && c.stencil == 0x80);
     CHECK(c.rects.size() == 1 && c.rects[0] == (WgpuScissorRect{0, 0, 1280, 720}));
@@ -1829,18 +1837,18 @@ void test_pending_clear_flush_and_merge() {
     CHECK(has(t.diagnostics(), StateDiag::ClearOnReadOnlyAspect));
 
     t.close();
-    CHECK(trace(t) == "BEBEBE");
-    CHECK(t.stats().clear_only_passes == 2);
-    const RenderPassDesc& color_pass = t.passes()[1];
-    CHECK(color_pass.color[0].view_id == 2 && color_pass.color[0].load_op == WgpuLoadOp::Clear);
-    CHECK(color_pass.color[0].clear_value[0] == 0.5f);
-    CHECK(color_pass.color[0].format == TF::Rgba16Float);
-    const RenderPassDesc& ds_pass = t.passes()[2];
-    CHECK(ds_pass.color_count == 0 && ds_pass.depth_stencil.view_id == 4);
-    CHECK(ds_pass.depth_stencil.depth_load_op == WgpuLoadOp::Clear && ds_pass.depth_stencil.depth_clear_value == 0.25f);
-    CHECK(ds_pass.depth_stencil.stencil_load_op == WgpuLoadOp::Clear && ds_pass.depth_stencil.stencil_clear_value == 7);
+    // Compatible pending clears (same 64x64 extent, 1x MSAA, distinct textures) coalesce into 1 pass.
+    CHECK(trace(t) == "BEBE");
+    CHECK(t.stats().clear_only_passes == 1);
+    const RenderPassDesc& clear_pass = t.passes()[1];
+    CHECK(clear_pass.color[0].view_id == 2 && clear_pass.color[0].load_op == WgpuLoadOp::Clear);
+    CHECK(clear_pass.color[0].clear_value[0] == 0.5f);
+    CHECK(clear_pass.color[0].format == TF::Rgba16Float);
+    CHECK(clear_pass.has_depth_stencil && clear_pass.depth_stencil.view_id == 4);
+    CHECK(clear_pass.depth_stencil.depth_load_op == WgpuLoadOp::Clear && clear_pass.depth_stencil.depth_clear_value == 0.25f);
+    CHECK(clear_pass.depth_stencil.stencil_load_op == WgpuLoadOp::Clear && clear_pass.depth_stencil.stencil_clear_value == 7);
     t.close();
-    CHECK(trace(t) == "BEBEBE");  // idempotent
+    CHECK(trace(t) == "BEBE");  // idempotent
 }
 
 class FakeResolver final : public DescriptorViewResolver {
@@ -2340,12 +2348,14 @@ void test_tracker_pipeline_cache_and_dirty_flags() {
     d.BlendState.RenderTarget[0].DestBlend = D3D12Blend::InvBlendFactor;
     d.DepthStencilState.DepthEnable = true;
     d.DepthStencilState.StencilEnable = true;
+    d.DepthStencilState.FrontFace.StencilFunc = D3D12ComparisonFunc::Equal;
+    d.DSVFormat = D::D24_UNORM_S8_UINT;
     GraphicsPso pso(d);
 
     CommandListStateTracker t;
     const RenderTargetViewInfo rt0 = rtv(60, 256, 128, D::R8G8B8A8_UNORM);
     const RenderTargetViewInfo rt1 = rtv(61, 256, 128, D::R8G8B8A8_UNORM);
-    const DepthStencilViewInfo ds0 = dsv(62, 256, 128, D::D32_FLOAT);
+    const DepthStencilViewInfo ds0 = dsv(62, 256, 128, D::D24_UNORM_S8_UINT);
     const D3D12Viewport vp{10.0f, 12.0f, 200.0f, 100.0f, 0.1f, 0.9f};
     const D3D12Rect sc{10, 12, 180, 90};
     const float bf[4] = {0.2f, 0.4f, 0.6f, 0.8f};

@@ -1009,6 +1009,14 @@ else()
     target_link_libraries(test_home_writeback_freshness PRIVATE playgta6_core)
     add_test(NAME playgta6_home_writeback_freshness_tests COMMAND test_home_writeback_freshness)
 
+    add_executable(test_barrier_pass_filter ../tests/test_barrier_pass_filter.cpp)
+    target_link_libraries(test_barrier_pass_filter PRIVATE playgta6_core)
+    add_test(NAME playgta6_barrier_pass_filter_tests COMMAND test_barrier_pass_filter)
+
+    add_executable(test_gpu_packet_reduction ../tests/test_gpu_packet_reduction.cpp)
+    target_link_libraries(test_gpu_packet_reduction PRIVATE playgta6_core)
+    add_test(NAME playgta6_gpu_packet_reduction_tests COMMAND test_gpu_packet_reduction)
+
     add_executable(test_mesh_pso_dump ../tests/test_mesh_pso_dump.cpp)
     target_link_libraries(test_mesh_pso_dump PRIVATE playgta6_core)
     add_test(NAME playgta6_mesh_pso_dump_tests COMMAND test_mesh_pso_dump)

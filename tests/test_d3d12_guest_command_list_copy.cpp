@@ -782,10 +782,12 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     const uint64_t list = h.create_list(dev, alloc);
     com::Ref<dg::Device> hdev = dx::current_device();
 
-    // Create two RTV textures (different sizes to test OMSetRenderTargets RT-size re-clamping).
+    // Create two RTV textures (different sizes to test OMSetRenderTargets RT-size re-clamping) + matching D24S8 DSVs.
     const uint64_t rt_a = h.create_committed(dev, tex2d_desc(128, 64, 28, dg::ResourceFlags::AllowRenderTarget));
     const uint64_t rt_b = h.create_committed(dev, tex2d_desc(64, 32, 28, dg::ResourceFlags::AllowRenderTarget));
-    // Create an RTV descriptor heap (type 2 = RTV, 2 descriptors).
+    const uint64_t ds_a = h.create_committed(dev, tex2d_desc(128, 64, 45, dg::ResourceFlags::AllowDepthStencil));
+    const uint64_t ds_b = h.create_committed(dev, tex2d_desc(64, 32, 45, dg::ResourceFlags::AllowDepthStencil));
+    // Create an RTV descriptor heap (type 2 = RTV, 2 descriptors) + DSV heap (type 3 = DSV, 2 descriptors).
     dg::GuestDescriptorHeapDesc rtv_hd{};
     rtv_hd.Type = 2;
     rtv_hd.NumDescriptors = 2;
@@ -800,6 +802,21 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     const uint64_t rtv_b_cpu = rtv_hobj->heap()->cpu_handle(1).ptr;
     h.vcall(dev, 20 /* CreateRenderTargetView */, {rt_a, 0, rtv_a_cpu});
     h.vcall(dev, 20 /* CreateRenderTargetView */, {rt_b, 0, rtv_b_cpu});
+
+    dg::GuestDescriptorHeapDesc dsv_hd{};
+    dsv_hd.Type = 3;
+    dsv_hd.NumDescriptors = 2;
+    const uint64_t dsv_heap_out = h.put<uint64_t>(0);
+    CHECK(static_cast<int32_t>(h.vcall(dev, 14, {h.put(dsv_hd), h.put(dg::IID_ID3D12DescriptorHeap), dsv_heap_out})) == 0);
+    uint64_t dsv_heap = 0;
+    CHECK(com::read_guest(dsv_heap_out, dsv_heap));
+    com::detail::Resolved dsv_heap_res{};
+    CHECK(com::detail::lookup_interface(dsv_heap, &dsv_heap_res));
+    auto* dsv_hobj = static_cast<dg::DescriptorHeap*>(dsv_heap_res.object.get());
+    const uint64_t dsv_a_cpu = dsv_hobj->heap()->cpu_handle(0).ptr;
+    const uint64_t dsv_b_cpu = dsv_hobj->heap()->cpu_handle(1).ptr;
+    h.vcall(dev, 21 /* CreateDepthStencilView */, {ds_a, 0, dsv_a_cpu});
+    h.vcall(dev, 21 /* CreateDepthStencilView */, {ds_b, 0, dsv_b_cpu});
 
     // Empty root signature + resolved graphics PSO.
     d3d::RootSignatureDesc rsd{};
@@ -828,6 +845,13 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     g.RasterizerState.FillMode = 3;
     g.RasterizerState.CullMode = 1;
     g.RasterizerState.DepthClipEnable = 1;
+    g.DepthStencilState.DepthFunc = 2;
+    g.DepthStencilState.StencilEnable = 1;
+    g.DepthStencilState.StencilReadMask = 0xFF;
+    g.DepthStencilState.StencilWriteMask = 0xFF;
+    g.DepthStencilState.FrontFace = {3, 1, 1, 3};  // Replace / Equal
+    g.DepthStencilState.BackFace = {1, 1, 1, 8};
+    g.DSVFormat = 45;  // D24_UNORM_S8_UINT
     g.PrimitiveTopologyType = 3;  // Triangle
     const uint64_t pso_out = h.put<uint64_t>(0);
     CHECK(hdev->create_graphics_pso(g, dg::IID_ID3D12PipelineState, com::OutPtr{pso_out}) == dg::kSOk);
@@ -844,10 +868,12 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     const uint64_t bf_va = h.put_bytes(bf, sizeof(bf));
     const uint64_t rtv_a_va = h.put(rtv_a_cpu);
     const uint64_t rtv_b_va = h.put(rtv_b_cpu);
+    const uint64_t dsv_a_va = h.put(dsv_a_cpu);
+    const uint64_t dsv_b_va = h.put(dsv_b_cpu);
 
     CHECK(static_cast<int32_t>(h.vcall(list, 10 /* Reset */, {alloc, pso_ptr})) == 0);
     h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
-    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, 0});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, dsv_a_va});
     h.vcall(list, 20 /* IASetPrimitiveTopology */, {4 /* TriangleList */});
     h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
     h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
@@ -861,7 +887,7 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
     h.vcall(list, 23 /* OMSetBlendFactor */, {bf_va});
     h.vcall(list, 24 /* OMSetStencilRef */, {11});
-    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, 0});  // same RT size -> no redundant clamp
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, dsv_a_va});  // same RT size -> no redundant clamp
     h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});
 
     // Exercise ResourceBarrier scratch overflow (> 32 barriers) without crashing or corrupting state.
@@ -877,7 +903,7 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     h.vcall(list, 26 /* ResourceBarrier */, {static_cast<uint64_t>(many_barriers.size()), bar_va});
 
     // Switch to smaller RT (64x32): must re-clamp viewport/scissor and re-emit all pass state cleanly!
-    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_b_va, 0, 0});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_b_va, 0, dsv_b_va});
     h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});
 
     // ClearState must reset CommandListAux deduplication flags:
@@ -886,7 +912,7 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     //   and emit SetBlendConstant(bf) and SetStencilReference(11) cleanly!
     h.vcall(list, 11 /* ClearState */, {pso_ptr});
     h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
-    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_b_va, 0, 0});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_b_va, 0, dsv_b_va});
     h.vcall(list, 20 /* IASetPrimitiveTopology */, {4});
     h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
     h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
@@ -931,7 +957,7 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
         const uint64_t tmp = h.create_list(dev, alloc);
         CHECK(static_cast<int32_t>(h.vcall(tmp, 10 /* Reset */, {alloc, pso_ptr})) == 0);
         h.vcall(tmp, 34 /* SetGraphicsRootSignature */, {rs->identity()});
-        h.vcall(tmp, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, 0});
+        h.vcall(tmp, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, dsv_a_va});
         h.vcall(tmp, 20 /* IASetPrimitiveTopology */, {4});
         h.vcall(tmp, 21 /* RSSetViewports */, {1, vp_va});
         h.vcall(tmp, 22 /* RSSetScissorRects */, {1, sc_va});
@@ -947,7 +973,7 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
         h.release({tmp});
     }
 
-    h.release({pso_ptr, rtv_heap, rt_b, rt_a, list, alloc, q, dev});
+    h.release({pso_ptr, dsv_heap, ds_b, ds_a, rtv_heap, rt_b, rt_a, list, alloc, q, dev});
 }
 
 void test_unresolved_binding_fallback_reason_recording() {

@@ -99,12 +99,14 @@ std::vector<GpuOpcode> opcodes(const std::vector<Packet>& packets) {
     return ops;
 }
 
-bridge::BridgeOptions counting_options(uint32_t first_id, bool share_bind_groups = true) {
+bridge::BridgeOptions counting_options(uint32_t first_id, bool share_bind_groups = true,
+                                       bool elide_unused_dynamic_state = true) {
     bridge::BridgeOptions o;
     // Atomic: the concurrent-recording case calls the allocator from several threads.
     auto next = std::make_shared<std::atomic<uint32_t>>(first_id);
     o.id_allocator = [next] { return next->fetch_add(1); };
     o.share_bind_groups = share_bind_groups;
+    o.elide_unused_dynamic_state = elide_unused_dynamic_state;
     o.root_constant_ring_bytes = 1u << 20;  // pinned by state_bridge_frame.hex
     return o;
 }
@@ -165,8 +167,9 @@ struct Scene {
     d3d::RootSignature root_signature;
     std::unique_ptr<bridge::GraphicsPipelineState> pso;
 
-    explicit Scene(uint32_t first_id = 1000, bool share_bind_groups = true)
-        : device(heaps, counting_options(first_id, share_bind_groups), &states) {
+    explicit Scene(uint32_t first_id = 1000, bool share_bind_groups = true,
+                   bool elide_unused_dynamic_state = true)
+        : device(heaps, counting_options(first_id, share_bind_groups, elide_unused_dynamic_state), &states) {
         rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 4, false);
         dsv_heap = make_heap(heaps, d3d::DescriptorHeapType::Dsv, 2, false);
         srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 8, true);
@@ -366,7 +369,7 @@ void test_seam_conversions() {
 // The stream is pinned by tests/fixtures/state_bridge_frame.hex, which the JS worker test
 // (tests/test_render_state_packets.mjs) and the disassembler test (tests/test_gpu_trace.py) replay.
 void test_representative_command_list() {
-    Scene scene;
+    Scene scene(1000, true, /*elide_unused_dynamic_state=*/false);  // pinned by state_bridge_frame.hex
     gpu::CommandEncoder enc;
     bridge::CommandListBridge list(scene.device, enc);
 
@@ -6662,6 +6665,9 @@ void test_g81_stencil_faces_masks_and_dynamic_reemission() {
     desc.ps = kPs;
     desc.NumRenderTargets = 1;
     desc.RTVFormats[0] = pso::DxgiFormat::R8G8B8A8_UNORM;
+    desc.BlendState.RenderTarget[0].BlendEnable = true;
+    desc.BlendState.RenderTarget[0].SrcBlend = pso::D3D12Blend::BlendFactor;
+    desc.BlendState.RenderTarget[0].DestBlend = pso::D3D12Blend::InvBlendFactor;
     desc.DSVFormat = pso::DxgiFormat::D24_UNORM_S8_UINT;
     desc.DepthStencilState.DepthEnable = true;
     desc.DepthStencilState.DepthWriteMask = pso::D3D12DepthWriteMask::Zero;
@@ -6806,11 +6812,11 @@ void test_g81_stencil_faces_masks_and_dynamic_reemission() {
             CHECK(bc.r == 1.0f && bc.g == 1.0f && bc.b == 1.0f && bc.a == 1.0f);
             got_bc3 = true;
         } else if (pk.opcode == GpuOpcode::SetStencilReference) {
-            CHECK(pod<GpuSetStencilReferencePayload>(pk).reference == 0x55u);
             got_sr3 = true;
         }
     }
-    CHECK(got_bp3 && got_rp3 && got_bc3 && got_sr3);
+    // D32_FLOAT has no stencil aspect, so B4 elides SetStencilReference in Pass 3.
+    CHECK(got_bp3 && got_rp3 && got_bc3 && !got_sr3);
 }
 
 void test_g81_primitive_topology_and_strip_index_format() {
@@ -7291,14 +7297,14 @@ void test_ui_a8_blend_fidelity() {
             CHECK(bc.r == 0.0f && bc.g == 0.0f && bc.b == 0.0f && bc.a == 0.5f);
             got_bc1 = true;
         } else if (pk.opcode == GpuOpcode::SetStencilReference) {
-            CHECK(pod<GpuSetStencilReferencePayload>(pk).reference == 0x42u);
             got_sr1 = true;
         }
     }
-    CHECK(got_rp1 && got_bc1 && got_sr1);
+    // No DSV / StencilEnable=false: B4 elides SetStencilReference while SetBlendConstant still emits.
+    CHECK(got_rp1 && got_bc1 && !got_sr1);
 
     // Verify Pass 2 packets: first SetBlendConstant is {0.5,0.5,0.5,0.5} (AlphaFactor), second is {0,0,0,0.5} (BlendFactor);
-    // SetStencilReference (0x42) is re-emitted; pipeline write_mask is All on RGBA8 target.
+    // SetStencilReference is elided (no DSV); pipeline write_mask is All on RGBA8 target.
     const std::vector<Packet> p2 = decode(enc, pass2_mark);
     std::vector<GpuSetBlendConstantPayload> bcs2;
     bool got_sr2 = false;
@@ -7312,11 +7318,10 @@ void test_ui_a8_blend_fidelity() {
         } else if (pk.opcode == GpuOpcode::SetBlendConstant) {
             bcs2.push_back(pod<GpuSetBlendConstantPayload>(pk));
         } else if (pk.opcode == GpuOpcode::SetStencilReference) {
-            CHECK(pod<GpuSetStencilReferencePayload>(pk).reference == 0x42u);
             got_sr2 = true;
         }
     }
-    CHECK(got_rp2_all_mask && got_sr2);
+    CHECK(got_rp2_all_mask && !got_sr2);
     CHECK(bcs2.size() == 2);
     if (bcs2.size() == 2) {
         CHECK(bcs2[0].r == 0.5f && bcs2[0].g == 0.5f && bcs2[0].b == 0.5f && bcs2[0].a == 0.5f);
@@ -8795,7 +8800,7 @@ void test_depth_only_mesh_pso_across_root_signatures() {
 }
 
 void test_hotpath_ia_and_state_dedup_and_pass_reset() {
-    Scene scene(18000);
+    Scene scene(18000, true, /*elide_unused_dynamic_state=*/false);
     constexpr uint32_t kVb0 = 700;
     constexpr uint32_t kVb1 = 701;
     constexpr uint32_t kIb0 = 702;

@@ -37,6 +37,7 @@ CommandEncoder::CommandEncoder(const CommandEncoder& other) {
         data_ = static_cast<uint8_t*>(mem);
         size_ = other.size_;
         capacity_ = other.size_;
+        has_nop_padding_ = other.has_nop_padding_;
         note_capacity(0, capacity_);
     }
 }
@@ -50,6 +51,7 @@ CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
     merge_at_ = kNoMerge;
     if (other.size_ == 0) {
         size_ = 0;
+        has_nop_padding_ = false;
         return *this;
     }
     if (other.size_ > capacity_) {
@@ -64,17 +66,19 @@ CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
     }
     std::memcpy(data_, other.data_, other.size_);
     size_ = other.size_;
+    has_nop_padding_ = other.has_nop_padding_;
     return *this;
 }
 
 CommandEncoder::CommandEncoder(CommandEncoder&& other) noexcept
-    : data_(other.data_), size_(other.size_), capacity_(other.capacity_) {
+    : data_(other.data_), size_(other.size_), capacity_(other.capacity_), has_nop_padding_(other.has_nop_padding_) {
     other.merge_at_ = kNoMerge;
     other.data_ = nullptr;
     other.size_ = 0;
     other.capacity_ = 0;
     other.clear_recent_peak_ = 0;
     other.clear_low_streak_ = 0;
+    other.has_nop_padding_ = false;
 }
 
 CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
@@ -90,6 +94,7 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
     capacity_ = other.capacity_;
     clear_recent_peak_ = 0;
     clear_low_streak_ = 0;
+    has_nop_padding_ = other.has_nop_padding_;
     merge_at_ = kNoMerge;
     other.merge_at_ = kNoMerge;
     other.data_ = nullptr;
@@ -97,6 +102,7 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
     other.capacity_ = 0;
     other.clear_recent_peak_ = 0;
     other.clear_low_streak_ = 0;
+    other.has_nop_padding_ = false;
     return *this;
 }
 
@@ -104,6 +110,7 @@ void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     size_ = 0;
     clear_recent_peak_ = 0;
     clear_low_streak_ = 0;
+    has_nop_padding_ = false;
     merge_at_ = kNoMerge;
     if (max_retain_bytes == 0) {
         if (data_ != nullptr) {
@@ -129,6 +136,7 @@ void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
 }
 
 void CommandEncoder::clear_and_maybe_trim() noexcept {
+    has_nop_padding_ = false;
     if (size_ <= capacity_ / 4u) {
         clear_recent_peak_ = std::max(clear_recent_peak_, size_);
         if (++clear_low_streak_ >= kClearAutoTrimStreak) {
@@ -158,6 +166,7 @@ void CommandEncoder::clear_and_maybe_trim() noexcept {
 
 void CommandEncoder::clear_and_trim(size_t floor) {
     merge_at_ = kNoMerge;
+    has_nop_padding_ = false;
     const size_t used = size_;
     if (capacity_ > floor && capacity_ / 4 > used) {
         reset_and_shrink(used > floor / 2 ? used * 2 : floor);
@@ -298,6 +307,7 @@ void CommandEncoder::nop_padded(uint32_t payload_bytes) {
     if (payload_bytes > 0) {
         std::memset(dst + sizeof(GpuPacketHeader), 0, payload_bytes);
     }
+    has_nop_padding_ = true;
 }
 
 void CommandEncoder::create_shader_module(

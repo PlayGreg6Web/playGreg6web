@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/barrier_pass_filter.h"
 #include "gpu/bind_group_budget.h"
 #include "gpu/cmd_encoder.h"
 #include "gpu/copy_params_cache.h"
@@ -333,6 +334,7 @@ struct BridgeOptions {
     // False: unreadable (a zero page is uploaded and counted).
     std::function<bool(uint64_t addr, void* dst, size_t bytes)> rt_page_reader;
     pso::MidPassClearPolicy mid_pass_clear = pso::MidPassClearPolicy::SplitPass;
+    bool elide_unused_dynamic_state = true;
     uint32_t max_texture_dimension_2d = 8192;
     // Uniform ring for root constants (bound with dynamic offsets). Must hold one frame's worth.
     uint32_t root_constant_ring_bytes = 16u << 20;
@@ -377,8 +379,7 @@ struct BridgeOptions {
     // present count is one of `slot_trace_presents` or the one before it, and in the first 8
     // 100-present windows the pipeline draws in; and again at ExecuteCommandLists whether the slot
     // words or CBV contents changed since.
-    std::vector<uint64_t> slot_trace_keys;
-    std::vector<uint64_t> slot_trace_presents;
+    std::vector<uint64_t> slot_trace_keys, slot_trace_presents;
     std::function<uint64_t()> present_count;  // the host's Present count (slot_trace_presents)
     // Guest texture-memory sync hook (G49b): invoked when a texture SRV is bound in a root
     // descriptor table at draw/dispatch or submission refresh time. Inspects guest memory backing
@@ -2392,12 +2393,11 @@ private:
     d3d12_xs::D3D12IndexBufferView pass_index_buffer_{};
 
     // State applied in the open WebGPU pass.
-    bool render_pass_open_ = false;
-    std::vector<BoundGroup> render_groups_;
-    std::vector<BoundGroup> compute_groups_;
-    std::unordered_set<uint32_t> scoped_bind_groups_;  // bind groups already added to the usage scope
-    bool compute_pass_valid_ = false;
+    bool render_pass_open_ = false, compute_pass_valid_ = false;
     uint32_t compute_pipeline_bound_ = 0;
+    std::vector<BoundGroup> render_groups_, compute_groups_;
+    std::unordered_set<uint32_t> scoped_bind_groups_;  // bind groups already added to the usage scope
+    barrier_filter::ActivePassResources pass_resources_;  // open render-pass resources (B1 barrier filter)
     IndirectClampBatch clamp_batch_;  // backlog 41: batched indirect draw clamps
     DispatchClampBatch dispatch_clamp_batch_;
     storage_home_reloc::PassTracker pass_home_tracker_;

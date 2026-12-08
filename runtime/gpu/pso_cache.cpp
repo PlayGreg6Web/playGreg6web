@@ -1830,6 +1830,35 @@ ComputePipelineKey make_compute_pipeline_key(const D3D12ComputePsoDesc& desc) no
     return k;
 }
 
+bool pso_uses_blend_constant(const GraphicsPipelineKey& key) noexcept {
+    const uint32_t count = std::min(key.color_target_count, kMaxColorTargets);
+    auto is_const = [](WgpuBlendFactor f) noexcept {
+        return f == WgpuBlendFactor::Constant || f == WgpuBlendFactor::OneMinusConstant;
+    };
+    for (uint32_t i = 0; i < count; ++i) {
+        const ColorTargetKey& ct = key.color_targets[i];
+        if (ct.format != WgpuTextureFormat::Undefined && ct.blend_enabled != 0 &&
+            (is_const(ct.color.src_factor) || is_const(ct.color.dst_factor) ||
+             is_const(ct.alpha.src_factor) || is_const(ct.alpha.dst_factor))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool pso_uses_stencil_ref(const GraphicsPipelineKey& key) noexcept {
+    if (key.depth_stencil.format == WgpuTextureFormat::Undefined || !has_stencil_aspect(key.depth_stencil.format)) {
+        return false;
+    }
+    auto face_uses_ref = [](const StencilFaceKey& f) noexcept {
+        return (f.compare != WgpuCompareFunction::Undefined && f.compare != WgpuCompareFunction::Always &&
+                f.compare != WgpuCompareFunction::Never) ||
+               f.fail_op == WgpuStencilOperation::Replace || f.depth_fail_op == WgpuStencilOperation::Replace ||
+               f.pass_op == WgpuStencilOperation::Replace;
+    };
+    return face_uses_ref(key.depth_stencil.stencil_front) || face_uses_ref(key.depth_stencil.stencil_back);
+}
+
 // =====================================================================================================
 // PipelineCache
 // =====================================================================================================
@@ -2456,6 +2485,8 @@ void CommandListStateTracker::reset() {
     pass_attachments_ = Attachments{};
     pass_open_ = false;
     pass_state_known_ = false;
+    pass_blend_known_ = false;
+    pass_stencil_known_ = false;
     pass_width_ = 0;
     pass_height_ = 0;
     viewport_set_ = false;
@@ -2702,6 +2733,8 @@ void CommandListStateTracker::begin_pass(const Attachments& a) {
     pass_width_ = p.width;
     pass_height_ = p.height;
     pass_state_known_ = true;
+    pass_blend_known_ = true;
+    pass_stencil_known_ = true;
     pass_viewport_ = WgpuViewport{0.0f, 0.0f, static_cast<float>(p.width), static_cast<float>(p.height), 0.0f, 1.0f};
     pass_scissor_ = WgpuScissorRect{0, 0, p.width, p.height};
     pass_blend_constant_ = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -2749,6 +2782,8 @@ void CommandListStateTracker::emit_clear_fallback(ClearFallback fallback, const 
     events_.push_back(e);
     ++stats_.clear_fallbacks;
     pass_state_known_ = false;
+    pass_blend_known_ = false;
+    pass_stencil_known_ = false;
     viewport_dirty_ = true;
     scissor_dirty_ = true;
     blend_dirty_ = true;
@@ -3146,50 +3181,58 @@ bool CommandListStateTracker::prepare_draw(PipelineCache* cache) {
         scissor_dirty_ = false;
     }
 
-    if (!pass_state_known_ || blend_dirty_) {
-        std::array<float, 4> effective_blend_constant = blend_factor_;
-        if (pso_ != nullptr) {
-            const GraphicsPsoTranslation& t = pso_->translation();
-            if (t.color_alpha_factor_mask != 0) {
+    const GraphicsPipelineKey* active_key =
+        resolution.key != nullptr ? resolution.key : (pso_ != nullptr ? &pso_->translation().base : nullptr);
+    const bool check_elide = options_.elide_unused_dynamic_state && active_key != nullptr;
+    const bool need_blend = !check_elide || pso_uses_blend_constant(*active_key);
+    const bool need_stencil = !check_elide || pso_uses_stencil_ref(*active_key);
+
+    if (!pass_blend_known_ || blend_dirty_) {
+        if (need_blend) {
+            std::array<float, 4> effective_blend_constant = blend_factor_;
+            if (pso_ != nullptr && pso_->translation().color_alpha_factor_mask != 0) {
+                const GraphicsPsoTranslation& t = pso_->translation();
                 const bool bound_targets = (variant_.flags & VariantFlags::BoundTargets) != 0;
                 const uint32_t target_count =
                     bound_targets ? std::min(variant_.num_render_targets, kMaxColorTargets) : t.num_render_targets;
                 uint8_t active_mask = 0;
                 for (uint32_t i = 0; i < target_count; ++i) {
                     const DxgiFormat fmt = bound_targets ? variant_.rtv_formats[i] : t.rtv_formats[i];
-                    const bool pso_declares = i < t.num_render_targets && t.rtv_formats[i] != DxgiFormat::UNKNOWN;
-                    const bool ps_writes = pso_declares && (t.ps_output_mask & (1u << i)) != 0;
-                    if (fmt != DxgiFormat::UNKNOWN && fmt != DxgiFormat::A8_UNORM && ps_writes) {
+                    if (fmt != DxgiFormat::UNKNOWN && fmt != DxgiFormat::A8_UNORM &&
+                        i < t.num_render_targets && t.rtv_formats[i] != DxgiFormat::UNKNOWN &&
+                        (t.ps_output_mask & (1u << i)) != 0) {
                         active_mask |= static_cast<uint8_t>(1u << i);
                     }
                 }
                 if ((t.color_alpha_factor_mask & active_mask) != 0 && (t.color_blend_factor_mask & active_mask) == 0) {
-                    // D3D12_BLEND_(INV_)ALPHA_FACTOR uses blend_factor_.a for RGB; WebGPU only has "constant".
-                    // Broadcast alpha into RGB when no active target also relies on BlendFactor RGB.
                     const float a = blend_factor_[3];
                     effective_blend_constant = {a, a, a, a};
                 }
             }
+            if (!pass_blend_known_ || effective_blend_constant != pass_blend_constant_) {
+                StateEvent e{}; e.type = StateEventType::SetBlendConstant; e.blend_constant = effective_blend_constant;
+                events_.push_back(e);
+                pass_blend_constant_ = effective_blend_constant;
+            }
+            pass_blend_known_ = true;
+            blend_dirty_ = false;
+        } else {
+            blend_dirty_ = true;
         }
-        if (!pass_state_known_ || effective_blend_constant != pass_blend_constant_) {
-            StateEvent e{};
-            e.type = StateEventType::SetBlendConstant;
-            e.blend_constant = effective_blend_constant;
-            events_.push_back(e);
-            pass_blend_constant_ = effective_blend_constant;
-        }
-        blend_dirty_ = false;
     }
 
-    if (!pass_state_known_ || stencil_dirty_) {
-        if (!pass_state_known_ || stencil_ref_ != pass_stencil_ref_) {
-            StateEvent e{};
-            e.type = StateEventType::SetStencilReference;
-            e.stencil_reference = stencil_ref_;
-            events_.push_back(e);
-            pass_stencil_ref_ = stencil_ref_;
+    if (!pass_stencil_known_ || stencil_dirty_) {
+        if (need_stencil) {
+            if (!pass_stencil_known_ || stencil_ref_ != pass_stencil_ref_) {
+                StateEvent e{}; e.type = StateEventType::SetStencilReference; e.stencil_reference = stencil_ref_;
+                events_.push_back(e);
+                pass_stencil_ref_ = stencil_ref_;
+            }
+            pass_stencil_known_ = true;
+            stencil_dirty_ = false;
+        } else {
+            stencil_dirty_ = true;
         }
-        stencil_dirty_ = false;
     }
 
     pass_state_known_ = true;
@@ -3197,26 +3240,75 @@ bool CommandListStateTracker::prepare_draw(PipelineCache* cache) {
     return true;
 }
 
-void CommandListStateTracker::flush_pending_clears() {
-    if (pending_clears_.empty()) {
-        return;
-    }
+void CommandListStateTracker::flush_pending_clears() { flush_pending_clears_matching(nullptr, nullptr); }
+
+void CommandListStateTracker::flush_pending_clears_matching(
+    bool (*predicate)(uint32_t view_id, uint32_t resource_id, void* ctx), void* ctx) {
+    if (pending_clears_.empty()) return;
+    auto matches = [&](const PendingClear& pc) -> bool {
+        return predicate == nullptr || predicate(pc.view_id, pc.depth_stencil ? pc.dsv.resource_id : pc.rtv.resource_id, ctx);
+    };
+    auto find_first = [&]() -> size_t {
+        for (size_t i = 0; i < pending_clears_.size(); ++i) { if (matches(pending_clears_[i])) return i; }
+        return pending_clears_.size();
+    };
+    size_t first = find_first();
+    if (first == pending_clears_.size()) return;
     end_render_pass();
-    while (!pending_clears_.empty()) {
-        const PendingClear pc = pending_clears_.front();
+    auto tex_key = [](const PendingClear& pc) noexcept -> uint32_t {
+        const uint32_t r = pc.depth_stencil ? pc.dsv.resource_id : pc.rtv.resource_id;
+        return r != 0u ? r : pc.view_id;
+    };
+    while (first < pending_clears_.size()) {
+        const PendingClear anchor = pending_clears_[first];
+        const uint32_t w = anchor.depth_stencil ? anchor.dsv.width : anchor.rtv.width;
+        const uint32_t h = anchor.depth_stencil ? anchor.dsv.height : anchor.rtv.height;
+        const uint32_t ws = map_sample_count(anchor.depth_stencil ? anchor.dsv.sample_count : anchor.rtv.sample_count);
+        const TextureFormatMapping anchor_m = map_texture_format(
+            anchor.depth_stencil ? anchor.dsv.format : anchor.rtv.format,
+            anchor.depth_stencil ? FormatUsage::DepthStencil : FormatUsage::RenderTarget, options_.features);
         Attachments temp{};
-        if (pc.depth_stencil) {
-            temp.dsv = pc.dsv;
-        } else {
-            temp.rtvs[0] = pc.rtv;
-            temp.num_rtvs = 1;
+        WgpuTextureFormat color_fmts[kMaxColorTargets] = {};
+        uint32_t batch_views[kMaxColorTargets + 1] = {}, batch_texs[kMaxColorTargets + 1] = {}, batch_count = 0;
+        bool has_dsv = anchor.depth_stencil;
+        if (anchor.depth_stencil) { temp.dsv = anchor.dsv; }
+        else { temp.rtvs[0] = anchor.rtv; temp.num_rtvs = 1; color_fmts[0] = anchor_m.format; }
+        batch_views[batch_count] = anchor.view_id; batch_texs[batch_count++] = tex_key(anchor);
+        if (anchor_m.supported()) {
+            for (size_t i = first + 1; i < pending_clears_.size(); ++i) {
+                const PendingClear& pc = pending_clears_[i];
+                if (!matches(pc)) continue;
+                const uint32_t pw = pc.depth_stencil ? pc.dsv.width : pc.rtv.width;
+                const uint32_t ph = pc.depth_stencil ? pc.dsv.height : pc.rtv.height;
+                const uint32_t pws = map_sample_count(pc.depth_stencil ? pc.dsv.sample_count : pc.rtv.sample_count);
+                if (pw != w || ph != h || pws != ws) continue;
+                const uint32_t tk = tex_key(pc);
+                bool dup = false;
+                for (uint32_t k = 0; k < batch_count && !dup; ++k) dup = (batch_views[k] == pc.view_id || batch_texs[k] == tk);
+                if (dup) continue;
+                if (pc.depth_stencil) {
+                    if (has_dsv || !map_texture_format(pc.dsv.format, FormatUsage::DepthStencil, options_.features).supported()) continue;
+                    temp.dsv = pc.dsv; has_dsv = true;
+                } else {
+                    if (temp.num_rtvs >= kMaxColorTargets) continue;
+                    const TextureFormatMapping m = map_texture_format(pc.rtv.format, FormatUsage::RenderTarget, options_.features);
+                    if (!m.supported()) continue;
+                    color_fmts[temp.num_rtvs] = m.format;
+                    if (color_attachment_bytes_per_sample(std::span<const WgpuTextureFormat>(color_fmts, temp.num_rtvs + 1)) > 32u) continue;
+                    temp.rtvs[temp.num_rtvs++] = pc.rtv;
+                }
+                batch_views[batch_count] = pc.view_id; batch_texs[batch_count++] = tk;
+            }
         }
-        begin_pass(temp);  // consumes the pending clear as loadOp "clear"
+        begin_pass(temp);
         end_render_pass();
         ++stats_.clear_only_passes;
-        if (!pending_clears_.empty() && pending_clears_.front().view_id == pc.view_id) {
-            pending_clears_.erase(pending_clears_.begin());  // defensive: never loop forever
+        for (uint32_t k = 0; k < batch_count; ++k) {
+            if (PendingClear* rem = find_pending(batch_views[k]); rem != nullptr) {
+                pending_clears_.erase(pending_clears_.begin() + (rem - pending_clears_.data()));
+            }
         }
+        first = find_first();
     }
 }
 

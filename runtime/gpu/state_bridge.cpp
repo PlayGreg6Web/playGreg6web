@@ -4169,6 +4169,7 @@ bool StateBridgeDevice::resolve_rtv_with_resource(uint64_t cpu_handle, pso::Rend
     out->width = mip_extent(tex.width, mip);
     out->height = mip_extent(tex.height, mip);
     out->sample_count = tex.sample_count;
+    out->resource_id = v.resource_id;
     return true;
 }
 
@@ -4233,6 +4234,7 @@ bool StateBridgeDevice::resolve_dsv_with_resource(uint64_t cpu_handle, pso::Dept
     out->height = mip_extent(tex.height, mip);
     out->sample_count = tex.sample_count;
     out->flags = flags;
+    out->resource_id = v.resource_id;
     return true;
 }
 
@@ -4427,6 +4429,7 @@ pso::TrackerOptions tracker_options(const BridgeOptions& options) {
     t.mid_pass_clear = options.mid_pass_clear;
     t.features = options.features;
     t.max_texture_dimension_2d = options.max_texture_dimension_2d;
+    t.elide_unused_dynamic_state = options.elide_unused_dynamic_state;
     return t;
 }
 
@@ -5059,6 +5062,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     root_args_.reset();
     resource_states_.reset();
     usage_scope_.clear();
+    pass_resources_.clear();
     prune::clear_and_trim_vector(usage_conflicts_, prune::kCmdListEntryFloor);
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
@@ -5521,6 +5525,7 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
     p.color_count = std::min(pass.color_count, kGpuMaxColorAttachments);
     usage_scope_.clear();
     scoped_bind_groups_.clear();
+    pass_resources_.clear();
     const ViewRecord* color_views[kGpuMaxColorAttachments] = {};
     bool color_is_dummy[kGpuMaxColorAttachments] = {};
     uint32_t att_ids[kGpuMaxColorAttachments * 2 + 2] = {};
@@ -5588,6 +5593,10 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
         }
         if (v != nullptr && v->texture_id != 0) {
             usage_scope_.add(v->resource_id, v->range, v->usage);
+            pass_resources_.add_attachment(v->resource_id);
+            if (v->texture_id != v->resource_id) {
+                pass_resources_.add_attachment(v->texture_id);
+            }
         }
     }
     if (ds_v != nullptr && ds_v->texture_id != 0) {
@@ -5621,6 +5630,10 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
                                                  ds_v->view.array_layer_count);
             }
             usage_scope_.add(ds_v->resource_id, ds_v->range, ds_v->usage);
+            pass_resources_.add_attachment(ds_v->resource_id);
+            if (ds_v->texture_id != ds_v->resource_id) {
+                pass_resources_.add_attachment(ds_v->texture_id);
+            }
             if (!depth_twin_flush_.empty()) {
                 flush_depth_twin(ds_v->resource_id);
             }
@@ -5651,6 +5664,7 @@ void CommandListBridge::end_usage_scope() {
     }
     usage_scope_.clear();
     scoped_bind_groups_.clear();
+    pass_resources_.clear();
 }
 
 // ---- Bind groups ----
@@ -7469,9 +7483,11 @@ void CommandListBridge::emit_stencil_twin_out_sub(const StorageRedirect& r, uint
     const GpuSetBindGroup2Payload set{0u, group, 0u, 0u};
     for (uint32_t bit = 0; bit < 8; ++bit) {
         encoder_.set_pipeline(p.out_pipeline[bit]);
-        encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
+        if (bit == 0) {
+            encoder_.emit_pod(GpuOpcode::SetBindGroup2, set);
+        }
         const GpuSetStencilReferencePayload ref{1u << bit};
-        encoder_.emit_packet(GpuOpcode::SetStencilReference, &ref, sizeof(ref));
+        encoder_.emit_pod(GpuOpcode::SetStencilReference, ref);
         encoder_.draw(3, 1, 0, 0);
         ++stats_.stencil_twin_draws;
     }
@@ -7664,12 +7680,17 @@ void CommandListBridge::add_usage(const d3d::BindGroupEntry& entry, const d3d::S
     }
     if (entry.kind == d3d::BindResourceKind::TextureView) {
         usage_scope_.add(entry.resource_id, d3d::view_subresource_range(entry.view), d3d::view_usage(entry.view));
+        pass_resources_.add_bound_texture_or_uav(entry.resource_id);
     } else if (entry.kind == d3d::BindResourceKind::Buffer) {
         d3d::ResourceUsage usage = d3d::ResourceUsage::Sampled;
         if (join.register_class == d3d::DescriptorRangeType::Uav) {
             usage = d3d::ResourceUsage::StorageWrite;
-        } else if (join.register_class == d3d::DescriptorRangeType::Srv) {
-            usage = d3d::ResourceUsage::StorageRead;
+            pass_resources_.add_bound_texture_or_uav(entry.resource_id);
+        } else {
+            if (join.register_class == d3d::DescriptorRangeType::Srv) {
+                usage = d3d::ResourceUsage::StorageRead;
+            }
+            pass_resources_.add_bound_ro_buffer(entry.resource_id);
         }
         usage_scope_.add(entry.resource_id, d3d::SubresourceRange{}, usage);
     }
@@ -8655,6 +8676,9 @@ bool CommandListBridge::prepare_render_draw() {
     for (int attempt = 0; attempt < 2; ++attempt) {
         ok = tracker_.prepare_draw(&device_.pipeline_cache());
         drain_events();
+        if (ok && graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && graphics_pso_->layout_->dyn_heap) {
+            pass_resources_.note_dyn_heap();
+        }
         slot_trace_draw_ = attempt == 0 && ok && slot_trace_wanted();
         if (ok && graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr &&
             graphics_pso_->plans_ != nullptr && graphics_pso_->plans_->size() == graphics_pso_->layout_->groups.size() &&
@@ -8792,6 +8816,9 @@ void CommandListBridge::apply_input_assembler(bool indexed) {
 
     if (ia_id_count != 0) {
         note_recorded_resources(std::span<const uint32_t>(ia_ids, ia_id_count));
+        for (size_t i = 0; i < ia_id_count; ++i) {
+            pass_resources_.add_bound_ro_buffer(ia_ids[i]);
+        }
     }
 }
 
@@ -9094,14 +9121,17 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
         return false;
     }
     note_recorded_resource(group);
-    const GpuSetBindGroup2Payload set{rt_arena::kBindGroup, group, 0u, 0u};
-    encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
     if (compute_groups_.size() <= rt_arena::kBindGroup) {
         compute_groups_.resize(rt_arena::kBindGroup + 1u);
     }
-    compute_groups_[rt_arena::kBindGroup].bind_group_id = group;
-    compute_groups_[rt_arena::kBindGroup].clear_offsets();
-    compute_groups_[rt_arena::kBindGroup].member = 0;
+    BoundGroup& g3 = compute_groups_[rt_arena::kBindGroup];
+    if (g3.bind_group_id != group || g3.offsets_size() != 0) {
+        const GpuSetBindGroup2Payload set{rt_arena::kBindGroup, group, 0u, 0u};
+        encoder_.emit_pod(GpuOpcode::SetBindGroup2, set);
+        g3.bind_group_id = group;
+        g3.clear_offsets();
+        g3.member = 0;
+    }
     ++stats_.rt_dispatches;
     return true;
 }
@@ -9455,9 +9485,19 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
         rb.seq = indirect_split::readback().issue(&rb.dst_addr, &rb.done_addr);
         Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), clamp.stats);
     }
-    // The stage's pipeline and bind groups are set again by the next dispatch.
+    // The clamp pass ran inside the open compute pass and bound only group 0: preserve groups 1..3
+    // when the compute pass stays open (no split readback ended it).
     compute_pipeline_bound_ = 0;
-    compute_groups_.clear();
+    if (split_readback_ready || !compute_pass_valid_ || compute_groups_.empty()) {
+        compute_groups_.clear();
+        if (split_readback_ready) {
+            compute_pass_valid_ = false;
+        }
+    } else {
+        compute_groups_[0].bind_group_id = 0;
+        compute_groups_[0].clear_offsets();
+        compute_groups_[0].member = 0;
+    }
     if (batchable) {
         const size_t reserve_at = encoder_.size();
         for (uint32_t i = 1; i < kIndirectClampBatchSize; ++i) {
@@ -9801,9 +9841,15 @@ bool CommandListBridge::emit_indirect_constants(const IndirectExecution& e, uint
     const GpuSetBindGroup2Payload set{0u, group, 1u, 0u};
     encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set), &offset, sizeof(offset));
     encoder_.dispatch_compute((count + 63u) / 64u, 1, 1);
-    // The stage's pipeline and bind groups are set again by the next dispatch.
+    // The constants pass ran inside the open compute pass and bound only group 0: preserve groups 1..3.
     compute_pipeline_bound_ = 0;
-    compute_groups_.clear();
+    if (!compute_pass_valid_ || compute_groups_.empty()) {
+        compute_groups_.clear();
+    } else {
+        compute_groups_[0].bind_group_id = 0;
+        compute_groups_[0].clear_offsets();
+        compute_groups_[0].member = 0;
+    }
     *chunk_offset = offset;
     *window_bytes = window;
     return true;
@@ -9815,10 +9861,32 @@ void CommandListBridge::ResourceBarrier(uint32_t num_barriers, const d3d::Resour
     }
     dispatch_clamp_batch_.note_barrier();
     tex_sync_dedup_.clear();
-    // G7: anything that reads or copies a render target must see pending clears, and WebGPU usage
-    // scopes end with the pass.
-    tracker_.flush_pending_clears();
-    tracker_.end_render_pass();
+    const barrier_filter::BarrierAction action =
+        barrier_filter::analyze_barriers(num_barriers, barriers, tracker_.in_render_pass(), pass_resources_);
+    if (action.flush_all_clears) {
+        tracker_.flush_pending_clears();
+    } else if (action.has_specific_clear_ids()) {
+        struct ClearMatchCtx {
+            const barrier_filter::BarrierAction* action;
+            const StateBridgeDevice* device;
+        } ctx{&action, &device_};
+        tracker_.flush_pending_clears_matching(
+            [](uint32_t view_id, uint32_t resource_id, void* raw) -> bool {
+                const auto* c = static_cast<const ClearMatchCtx*>(raw);
+                if (resource_id != 0u && c->action->matches_clear_id(resource_id)) {
+                    return true;
+                }
+                if (const ViewRecord* v = c->device->view(view_id); v != nullptr) {
+                    return c->action->matches_clear_id(v->resource_id) ||
+                           (v->texture_id != v->resource_id && c->action->matches_clear_id(v->texture_id));
+                }
+                return false;
+            },
+            &ctx);
+    }
+    if (action.end_render_pass) {
+        tracker_.end_render_pass();
+    }
     drain_events();
     if (num_barriers != 0 && barriers != nullptr) {
         resource_states_.resource_barrier(num_barriers, barriers);

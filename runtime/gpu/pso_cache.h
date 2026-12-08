@@ -1055,6 +1055,8 @@ GraphicsKeyResult make_graphics_pipeline_key(const D3D12GraphicsPsoDesc& desc,
                                              const PipelineKeyOptions& options = {});
 
 ComputePipelineKey make_compute_pipeline_key(const D3D12ComputePsoDesc& desc) noexcept;
+bool pso_uses_blend_constant(const GraphicsPipelineKey& key) noexcept;
+bool pso_uses_stencil_ref(const GraphicsPipelineKey& key) noexcept;
 
 // =====================================================================================================
 // Pipeline cache
@@ -1199,6 +1201,7 @@ struct RenderTargetViewInfo {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t sample_count = 1;
+    uint32_t resource_id = 0;  // optional underlying texture id (0 = unknown)
 };
 
 struct DepthStencilViewInfo {
@@ -1207,7 +1210,8 @@ struct DepthStencilViewInfo {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t sample_count = 1;
-    uint32_t flags = 0;  // D3D12DsvFlags
+    uint32_t flags = 0;        // D3D12DsvFlags
+    uint32_t resource_id = 0;  // optional underlying texture id (0 = unknown)
 };
 
 // Implemented by the descriptor-heap layer: turns CPU descriptor handles into view contents.
@@ -1329,6 +1333,7 @@ struct TrackerOptions {
     MidPassClearPolicy mid_pass_clear = MidPassClearPolicy::SplitPass;
     uint32_t features = 0;                      // WgpuFeature bits (attachment format mapping)
     uint32_t max_texture_dimension_2d = 8192;   // device limit used for viewport validation
+    bool elide_unused_dynamic_state = true;     // skip SetBlendConstant/SetStencilReference when PSO ignores them
 };
 
 struct TrackerStats {
@@ -1402,6 +1407,7 @@ public:
     bool prepare_draw(PipelineCache* cache);
 
     void flush_pending_clears();
+    void flush_pending_clears_matching(bool (*predicate)(uint32_t view_id, uint32_t resource_id, void* ctx), void* ctx);
     void end_render_pass();
     void close();  // flush_pending_clears() + end_render_pass()
 
@@ -1457,43 +1463,28 @@ private:
     std::vector<ClearFallback> clear_fallbacks_;
     std::vector<PendingClear> pending_clears_;
 
-    Attachments bound_{};
-    Attachments pass_attachments_{};
-    bool pass_open_ = false;
-    bool pass_state_known_ = false;  // false right after a ClearFallback clobbered encoder state
-    uint32_t pass_width_ = 0;
-    uint32_t pass_height_ = 0;
-
+    Attachments bound_{}, pass_attachments_{};
+    bool pass_open_ = false, pass_state_known_ = false, pass_blend_known_ = false, pass_stencil_known_ = false;
+    uint32_t pass_width_ = 0, pass_height_ = 0;
     // D3D12 command-list state.
-    bool viewport_set_ = false;
-    bool scissor_set_ = false;
+    bool viewport_set_ = false, scissor_set_ = false;
     D3D12Viewport viewport_{};
     D3D12Rect scissor_{};
     std::array<float, 4> blend_factor_ = {0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t stencil_ref_ = 0;
     GraphicsPso* pso_ = nullptr;
     PipelineVariantState variant_{};
-
     // WebGPU state currently applied in the open pass.
     WgpuViewport pass_viewport_{};
     WgpuScissorRect pass_scissor_{};
     std::array<float, 4> pass_blend_constant_ = {0.0f, 0.0f, 0.0f, 0.0f};
-    uint32_t pass_stencil_ref_ = 0;
-    uint32_t pass_pipeline_id_ = 0;
-
-    // Hot-path caches: skip pso_->resolve() (shared_mutex + hash) and redundant dynamic-state
-    // conversions when nothing affecting them changed since the previous draw.
-    uint64_t pipeline_state_gen_ = 1;
-    uint64_t cached_pipeline_gen_ = 0;
+    uint32_t pass_stencil_ref_ = 0, pass_pipeline_id_ = 0;
+    // Hot-path caches: skip pso_->resolve() and redundant conversions when state is unchanged.
+    uint64_t pipeline_state_gen_ = 1, cached_pipeline_gen_ = 0;
     const PipelineCache* cached_pipeline_cache_ = nullptr;
     PipelineResolution cached_resolution_{};
-    bool viewport_dirty_ = true;
-    bool scissor_dirty_ = true;
-    bool blend_dirty_ = true;
-    bool stencil_dirty_ = true;
-
-    uint64_t diagnostics_ = 0;
-    uint64_t pipeline_diagnostics_ = 0;
+    bool viewport_dirty_ = true, scissor_dirty_ = true, blend_dirty_ = true, stencil_dirty_ = true;
+    uint64_t diagnostics_ = 0, pipeline_diagnostics_ = 0;
     TrackerStats stats_{};
 };
 

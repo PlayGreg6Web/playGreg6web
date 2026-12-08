@@ -139,6 +139,7 @@ bool CommandListBridge::emit_home_copies_list(std::span<const storage_home_reloc
 
     StateBridgeDevice::RoPackCopyPipeline copy_pass{};
     uint32_t params_ring = 0;
+    bool any_copy_dispatched = false;
     ro_pack_pin_scratch_.clear();
     for (const storage_home_reloc::HomeEntry& w : entries) {
         home_writeback::Copy c{};
@@ -170,8 +171,9 @@ bool CommandListBridge::emit_home_copies_list(std::span<const storage_home_reloc
             op.dst_buffer_id = dst_id;
             op.dst_byte_offset = dst_base + copied;
             op.word_len = static_cast<uint32_t>(chunk / 4u);
-            copy_params_.emit(encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline,
-                              copy_bg, params_ring, op);
+            any_copy_dispatched |= copy_params_.emit(
+                encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, copy_bg,
+                params_ring, op);
             copied += chunk;
         }
         ro_pack_pin_scratch_.push_back(c.home_id);
@@ -195,11 +197,10 @@ bool CommandListBridge::emit_home_copies_list(std::span<const storage_home_reloc
             stats_.home_writeback_bytes += c.bytes;
         }
     }
-    if (ro_pack_pin_scratch_.empty()) {
-        return false;
+    if (!ro_pack_pin_scratch_.empty()) {
+        note_recorded_resources(ro_pack_pin_scratch_);
     }
-    note_recorded_resources(ro_pack_pin_scratch_);
-    return true;
+    return any_copy_dispatched;
 }
 
 bool CommandListBridge::emit_home_copies(bool in) {
@@ -346,6 +347,7 @@ bool CommandListBridge::CopyBuffer(uint32_t dst_id, uint64_t dst_offset, uint32_
     const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
     const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, src_id, dst_id, encoder_);
     uint64_t copied = 0;
+    bool any_copy_dispatched = false;
     while (copied < bytes) {
         const uint64_t chunk = std::min(bytes - copied, kMaxHomeCopyChunkBytes);
         ro_pack::CopyOp op{};
@@ -354,13 +356,24 @@ bool CommandListBridge::CopyBuffer(uint32_t dst_id, uint64_t dst_offset, uint32_
         op.dst_buffer_id = dst_id;
         op.dst_byte_offset = dst_offset + copied;
         op.word_len = static_cast<uint32_t>(chunk / 4u);
-        copy_params_.emit(encoder_, [this](uint32_t n) { return allocate_ring(n); }, copy_pass.pipeline,
-                          copy_bg, params_ring, op);
+        any_copy_dispatched |= copy_params_.emit(
+            encoder_, [this](uint32_t n) { return allocate_ring(n); }, copy_pass.pipeline, copy_bg, params_ring, op);
         copied += chunk;
     }
-    compute_pipeline_bound_ = 0;
-    compute_groups_.clear();
-    compute_pass_valid_ = false;
+    // Copies emitted as CopyBuffer packets leave an open compute pass's pipeline and bind groups
+    // intact (the consumer ends the pass around CopyBuffer and reopens it with the same bindings).
+    // Compute-shader copies inside an open compute pass only clobber the pipeline and group 0.
+    if (any_copy_dispatched || !compute_pass_valid_) {
+        compute_pipeline_bound_ = 0;
+        if (!compute_pass_valid_ || compute_groups_.empty()) {
+            compute_groups_.clear();
+            compute_pass_valid_ = false;
+        } else {
+            compute_groups_[0].bind_group_id = 0;
+            compute_groups_[0].clear_offsets();
+            compute_groups_[0].member = 0;
+        }
+    }
     const uint32_t pins[4] = {params_ring, src_id, dst_id, copy_bg};
     note_recorded_resources(std::span<const uint32_t>(pins, 4));
     return true;

@@ -38,6 +38,7 @@ public:
 
     void clear() noexcept {
         merge_at_ = kNoMerge;
+        has_nop_padding_ = false;
         if (capacity_ > kClearAutoTrimFloor) [[unlikely]] {
             clear_and_maybe_trim();
             return;
@@ -262,6 +263,7 @@ public:
     size_t size() const noexcept { return size_; }
     size_t capacity() const noexcept { return capacity_; }
     bool empty() const noexcept { return size_ == 0; }
+    bool has_nop_padding() const noexcept { return has_nop_padding_; }
 
 private:
     uint8_t* reserve_append(size_t extra_bytes) {
@@ -315,6 +317,7 @@ private:
     size_t capacity_ = 0;
     size_t clear_recent_peak_ = 0;
     uint8_t clear_low_streak_ = 0;
+    bool has_nop_padding_ = false;
     size_t merge_at_ = kNoMerge;  // the last write_buffer_merging packet's header offset
 };
 
