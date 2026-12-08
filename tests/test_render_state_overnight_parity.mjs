@@ -709,7 +709,7 @@ test('Orch-42 BeginRenderPass enforces Dawn depth-stencil readOnly/aspect/loadOp
     // Pass 2: depth32float with depthLoadOp=0 (missing!) and depthStoreOp=0 -> normalized to load/store (never 'undefined')
     .raw(
       beginRenderPassPacket({
-        colors: [{ textureId: 10, loadOp: 1, storeOp: 1 }],
+        colors: [{ textureId: 10, loadOp: 2, storeOp: 1 }],
         depthStencil: { textureId: 11, depthLoadOp: 0, depthStoreOp: 0, depthReadOnly: false },
       })
     )
@@ -725,7 +725,7 @@ test('Orch-42 BeginRenderPass enforces Dawn depth-stencil readOnly/aspect/loadOp
     // Pass 4: combined depth24plus-stencil8 with sub-aspect depth-only view -> coerced to aspect 'all'
     .raw(
       beginRenderPassPacket({
-        colors: [{ textureId: 10, loadOp: 1, storeOp: 1 }],
+        colors: [{ textureId: 10, loadOp: 2, storeOp: 1 }],
         depthStencil: { textureId: 13, view: viewDesc({ aspect: 1 }), depthLoadOp: 1, depthStoreOp: 1, stencilReadOnly: true },
       })
     )

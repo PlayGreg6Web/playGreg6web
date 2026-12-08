@@ -16,6 +16,11 @@
       detectPotentialPassAliasMask, populateActiveAliasGroupDescs,
     } = deps;
     const fastPathMod = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassBindGroupFastPath) || (root && root.PlayGta6WgpuPassBindGroupFastPath) || (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_bindgroup_fastpath.js'); } catch (_) { return null; } })() : null);
+    const lazyPassMod =
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuLazyRenderPass) ||
+      (root && root.PlayGta6WgpuLazyRenderPass) ||
+      (typeof importScripts === 'function' ? (() => { try { importScripts('./wgpu_lazy_render_pass.js'); return (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuLazyRenderPass) || (root && root.PlayGta6WgpuLazyRenderPass) || null; } catch (_) { return null; } })() : null) ||
+      (typeof require === 'function' ? (() => { try { return require('./wgpu_lazy_render_pass.js'); } catch (_) { return null; } })() : null);
 
     /**
      * @param {{ readbackOnly?: boolean }} [opts] G66: `readbackOnly` submits the recorded work up to
@@ -146,6 +151,7 @@
       if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
       clearFrameGroupBindings(ps);
       processor._clearPresentPassBindings();
+      if (lazyPassMod) lazyPassMod.resetLazyStateOnFrameEnd(ps);
 
       const passControl = processor._passControl;
       passControl.encoder = encoder;
@@ -184,6 +190,11 @@
             ) {
               processor._redundantStateCallsSkipped += 1;
               processor._redundantStateSkippedBreakdown.pipeline += 1;
+              break;
+            }
+            if (lazyPassMod && !(ps.activePassKind === 'render' && ps.activePass)) {
+              if (ps.activePassKind === 'compute') processor._endPresentActivePass();
+              lazyPassMod.recordPrePassPipeline(processor, ps, cmd, basePipeline);
               break;
             }
             const pass = ps.activePassKind === 'render' && ps.activePass ? ps.activePass : processor._ensurePresentRenderPass(cmd.pipelineId);
@@ -243,27 +254,29 @@
             break;
           }
           case 'setVertexBuffer': {
-            const pass = processor._ensurePresentRenderPass();
             const buffer = processor.buffers.get(cmd.bufferId);
+            if (lazyPassMod && !(ps.activePassKind === 'render' && ps.activePass)) {
+              if (ps.activePassKind === 'compute') processor._endPresentActivePass();
+              if (buffer) lazyPassMod.recordPrePassVertexBuffer(this, processor, ps, cmd, buffer);
+              break;
+            }
+            const pass = processor._ensurePresentRenderPass();
             if (buffer) {
               processor._bindPresentVertexBuffer(cmd.slot, cmd.bufferId, buffer, cmd.offset);
-              try {
-                processor._passSetVertexBuffer(pass, cmd.slot, buffer, cmd.offset, cmd.size);
-              } catch (err) {
-                processor._recordOpValidationError('SetVertexBuffer', err);
-              }
+              try { processor._passSetVertexBuffer(pass, cmd.slot, buffer, cmd.offset, cmd.size); } catch (err) { processor._recordOpValidationError('SetVertexBuffer', err); }
             }
             break;
           }
           case 'setIndexBuffer': {
-            const pass = processor._ensurePresentRenderPass();
             const buffer = processor.buffers.get(cmd.bufferId);
+            if (lazyPassMod && !(ps.activePassKind === 'render' && ps.activePass)) {
+              if (ps.activePassKind === 'compute') processor._endPresentActivePass();
+              if (buffer) lazyPassMod.recordPrePassIndexBuffer(ps, cmd, buffer);
+              break;
+            }
+            const pass = processor._ensurePresentRenderPass();
             if (buffer) {
-              try {
-                processor._passSetIndexBuffer(pass, buffer, cmd.indexFormat, cmd.offset, cmd.size);
-              } catch (err) {
-                processor._recordOpValidationError('SetIndexBuffer', err);
-              }
+              try { processor._passSetIndexBuffer(pass, buffer, cmd.indexFormat, cmd.offset, cmd.size); } catch (err) { processor._recordOpValidationError('SetIndexBuffer', err); }
             }
             break;
           }
@@ -304,89 +317,46 @@
               );
             }
             if (bindGroup && !isOverLimitBg) {
+              const extBgDesc = rsExt && rsExt.bindGroupDescriptors ? rsExt.bindGroupDescriptors.get(cmd.bindGroupId) || null : null;
+              if (lazyPassMod && !ps.activePass && processor._bindGroupKinds.get(cmd.bindGroupId) !== 'compute') {
+                lazyPassMod.recordPrePassBindGroup(this, processor, ps, cmd, bindGroup, bgMeta, extBgDesc);
+                break;
+              }
               const pass =
                 ps.activePass ||
                 (processor._bindGroupKinds.get(cmd.bindGroupId) === 'compute'
                   ? processor._ensurePresentComputePass()
                   : processor._ensurePresentRenderPass());
-              const extBgDesc =
-                rsExt && rsExt.bindGroupDescriptors
-                  ? rsExt.bindGroupDescriptors.get(cmd.bindGroupId) || null
-                  : null;
               try {
                 const bgRes = this._applyBindGroupWithAutoLayoutGuard(
-                  processor,
-                  pass,
-                  ps.activePassKind === 'compute',
-                  cmd.groupIndex,
-                  cmd.bindGroupId,
-                  bindGroup,
-                  extBgDesc,
-                  cmd.dynamicOffsets,
-                  false,
-                  rsExt,
-                  null,
-                  passControl,
-                  null,
-                  this._scratchApplyBgResult
+                  processor, pass, ps.activePassKind === 'compute', cmd.groupIndex, cmd.bindGroupId, bindGroup,
+                  extBgDesc, cmd.dynamicOffsets, false, rsExt, null, passControl, null, this._scratchApplyBgResult
                 );
-                if (bgRes.overLimits) {
-                  processor._bindPresentBindGroup(
-                    cmd.groupIndex,
-                    cmd.bindGroupId,
-                    null,
-                    bgMeta || OVER_LIMIT_BG_META
-                  );
-                } else if (bgRes.remappedBg && bgRes.remappedBg !== bindGroup) {
-                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bgRes.remappedBg, bgMeta);
-                }
+                if (bgRes.overLimits) processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta || OVER_LIMIT_BG_META);
+                else if (bgRes.remappedBg && bgRes.remappedBg !== bindGroup) processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bgRes.remappedBg, bgMeta);
               } catch (err) {
                 processor._recordOpValidationError('SetBindGroup', err);
               }
             }
             break;
           }
-          case 'setViewport': {
-            const pass = processor._ensurePresentRenderPass();
-            try {
-              processor._passSetViewport(
-                pass,
-                cmd.x,
-                cmd.y,
-                cmd.width,
-                cmd.height,
-                cmd.minDepth,
-                cmd.maxDepth
-              );
-            } catch (err) {
-              processor._recordOpValidationError('SetViewport', err);
-            }
-            break;
-          }
-          case 'setScissorRect': {
-            const pass = processor._ensurePresentRenderPass();
-            try {
-              processor._passSetScissorRect(pass, cmd.x, cmd.y, cmd.width, cmd.height);
-            } catch (err) {
-              processor._recordOpValidationError('SetScissorRect', err);
-            }
-            break;
-          }
-          case 'setBlendConstant': {
-            const pass = processor._ensurePresentRenderPass();
-            try {
-              processor._passSetBlendConstant(pass, cmd.r, cmd.g, cmd.b, cmd.a);
-            } catch (err) {
-              processor._recordOpValidationError('SetBlendConstant', err);
-            }
-            break;
-          }
+          case 'setViewport':
+          case 'setScissorRect':
+          case 'setBlendConstant':
           case 'setStencilReference': {
+            if (lazyPassMod && !(ps.activePassKind === 'render' && ps.activePass)) {
+              if (ps.activePassKind === 'compute') processor._endPresentActivePass();
+              lazyPassMod.recordPrePassStateCmd(ps, cmd);
+              break;
+            }
             const pass = processor._ensurePresentRenderPass();
             try {
-              processor._passSetStencilReference(pass, cmd.reference);
+              if (cmd.type === 'setViewport') processor._passSetViewport(pass, cmd.x, cmd.y, cmd.width, cmd.height, cmd.minDepth, cmd.maxDepth);
+              else if (cmd.type === 'setScissorRect') processor._passSetScissorRect(pass, cmd.x, cmd.y, cmd.width, cmd.height);
+              else if (cmd.type === 'setBlendConstant') processor._passSetBlendConstant(pass, cmd.r, cmd.g, cmd.b, cmd.a);
+              else processor._passSetStencilReference(pass, cmd.reference);
             } catch (err) {
-              processor._recordOpValidationError('SetStencilReference', err);
+              processor._recordOpValidationError(cmd.type, err);
             }
             break;
           }
@@ -719,9 +689,18 @@
                 } else {
                   ps.verifiedComputePass = null;
                   const isBeginRp = Boolean(meta && meta.kind === 'beginRenderPass');
+                  const isEndRp = Boolean(meta && meta.kind === 'endRenderPass');
+                  if (lazyPassMod && !ps.activePass && !isBeginRp && !isEndRp && lazyPassMod.maybeRecordPrePassRenderStateCmd(ps, cmd)) break;
+                  if (lazyPassMod) {
+                    if (isEndRp && i + 1 < cmdLen) lazyPassMod.maybeStashPendingClearForFusion(this, processor, rsExt, cmds[i + 1]);
+                    else if (isBeginRp) lazyPassMod.maybeStashPendingClearForFusion(this, processor, rsExt, cmd);
+                  }
                   if (isBeginRp) ps._pendingDecodedBeginRenderPass = cmd._decoded || null;
                   cmd.run(passControl);
-                  if (isBeginRp) ps._pendingDecodedBeginRenderPass = null;
+                  if (isBeginRp) {
+                    ps._pendingDecodedBeginRenderPass = null;
+                    if (lazyPassMod) lazyPassMod.flushDeferredClearForFusion(this, processor);
+                  }
                   if (visualProbe && !ps.activePass && typeof visualProbe.noteIndirectDispatch === 'function') {
                     visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
                   }
@@ -739,6 +718,10 @@
 
       ps.allowMidFrameSubmitSplit = false;
       processor._endPresentActivePass();
+      if (lazyPassMod) {
+        lazyPassMod.flushDeferredClearForFusion(this, processor);
+        lazyPassMod.clearPrePassState(ps, false, null);
+      }
       if (visualProbe && typeof visualProbe.noteIndirectDispatch === 'function') {
         visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
       }
@@ -1195,6 +1178,7 @@
         } else {
           processor._clearPresentPassBindings();
         }
+        if (lazyPassMod) lazyPassMod.resetLazyStateOnFrameEnd(ps);
         ps.encoder = null;
         ps.lastFinishedEncoder = null;
         ps.activeSwapchain = null;

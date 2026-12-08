@@ -35,10 +35,23 @@
       cacheActivePassTargetSize, clearCachedPassTargetSize,
     } = deps;
     const fastPathMod = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassBindGroupFastPath) || (root && root.PlayGta6WgpuPassBindGroupFastPath) || (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_bindgroup_fastpath.js'); } catch (_) { return null; } })() : null);
+    const lazyPassMod =
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuLazyRenderPass) ||
+      (root && root.PlayGta6WgpuLazyRenderPass) ||
+      (typeof importScripts === 'function' ? (() => { try { importScripts('./wgpu_lazy_render_pass.js'); return (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuLazyRenderPass) || (root && root.PlayGta6WgpuLazyRenderPass) || null; } catch (_) { return null; } })() : null) ||
+      (typeof require === 'function' ? (() => { try { return require('./wgpu_lazy_render_pass.js'); } catch (_) { return null; } })() : null);
+    const origEndPresentActivePass = TargetProto.endPresentActivePass;
+    if (typeof origEndPresentActivePass === 'function' && lazyPassMod) {
+      TargetProto.endPresentActivePass = function endPresentActivePass(processor) {
+        if (lazyPassMod.endLazyRenderPassIfPending(this, processor, deps)) return;
+        return origEndPresentActivePass.call(this, processor);
+      };
+    }
 
     TargetProto.ensurePresentRenderPass = function ensurePresentRenderPass(processor, pipelineIdHint = null) {
       const ps = processor._presentState;
       if (ps.activePassKind === 'render' && ps.activePass) return ps.activePass;
+      if (lazyPassMod) lazyPassMod.flushDeferredClearForFusion(this, processor);
       processor._endPresentActivePass();
       if (!ps.encoder) return null;
       if (
@@ -188,6 +201,10 @@
       if (cacheActivePassTargetSize) cacheActivePassTargetSize(processor, ps, pass, null);
       processor._resetActivePassState();
       this._applyPendingAliasRemappedBindGroups(processor, pass);
+      if (lazyPassMod) {
+        const rsExtSwap = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
+        lazyPassMod.replayPrePassStateToPass(this, processor, pass, rsExtSwap, processor._passControl, deps.OVER_LIMIT_BG_META);
+      }
       if (
         (this._visualProbe && this._visualProbe.enabled) ||
         (processor._visualProbe && processor._visualProbe.enabled)
@@ -200,7 +217,9 @@
     TargetProto.ensurePresentComputePass = function ensurePresentComputePass(processor, pipelineIdHint = null) {
       const ps = processor._presentState;
       if (ps.activePassKind === 'compute' && ps.activePass) return ps.activePass;
+      if (lazyPassMod) lazyPassMod.flushDeferredClearForFusion(this, processor);
       processor._endPresentActivePass();
+      if (lazyPassMod) lazyPassMod.clearPrePassState(ps, false, null);
       if (!ps.encoder) return null;
       this._computePassHasPipeline = false;
       ps.computePassHasPipeline = false;
@@ -312,77 +331,49 @@
     };
 
     TargetProto.beginExtensionRenderPass = function beginExtensionRenderPass(processor, descriptor) {
+      if (lazyPassMod && !lazyPassMod.isFrameGraphTracerCapturing(this)) {
+        return lazyPassMod.beginLazyExtensionRenderPass(this, processor, descriptor, deps, fastPathMod);
+      }
       const ps = processor._presentState;
+      if (lazyPassMod) {
+        lazyPassMod.flushDeferredClearForFusion(this, processor);
+        lazyPassMod.clearPrePassState(ps, true, processor);
+      }
       processor._endPresentActivePass();
       if (!ps.encoder) return null;
       const twins = processor._textureTwins || null;
-      if (twins && typeof twins.refreshPendingTwins === 'function') {
-        twins.refreshPendingTwins(ps.encoder);
-      }
+      if (twins && typeof twins.refreshPendingTwins === 'function') twins.refreshPendingTwins(ps.encoder);
       if (fastPathMod) fastPathMod.prepareBeginExtensionRenderPassAttachments(processor, ps, descriptor, populateActiveRenderPassAttachmentsFromDescriptor, populateActiveRenderPassAttachmentsFromDecoded);
       else populateActiveRenderPassAttachmentsFromDescriptor(processor, ps, descriptor);
-      if (
-        processor._passAliasResolver &&
-        typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
-        ps.encoder
-      ) {
+      if (processor._passAliasResolver && typeof processor._passAliasResolver.resolvePassAliases === 'function' && ps.encoder) {
         const aliasDescs = populateActiveAliasGroupDescs(ps);
         const aliasMask = detectPotentialPassAliasMask(aliasDescs);
-        const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
-          aliasDescs,
-          ps.activeRenderPassAttachments
-        );
-        if (
-          canResolverHandleAliasOnEncoder(
-            processor._passAliasResolver,
-            ps.encoder,
-            aliasMask,
-            hasAttConflict
-          )
-        ) {
+        const hasAttConflict = hasRenderAttachmentTextureConflictSafe(aliasDescs, ps.activeRenderPassAttachments);
+        if (canResolverHandleAliasOnEncoder(processor._passAliasResolver, ps.encoder, aliasMask, hasAttConflict)) {
           const resolver = processor._passAliasResolver;
           const hadBefore = this._captureUnfixableTexCounts(resolver);
           let aliasRes = null;
           try {
-            const activeAtts =
-              ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0
-                ? ps.activeRenderPassAttachments
-                : null;
-            aliasRes = resolver.resolvePassAliases(
-              ps.encoder,
-              aliasDescs,
-              ps.activeGroupDynamicOffsets,
-              activeAtts
-            );
+            const activeAtts = ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0 ? ps.activeRenderPassAttachments : null;
+            aliasRes = resolver.resolvePassAliases(ps.encoder, aliasDescs, ps.activeGroupDynamicOffsets, activeAtts);
             this._passAliasResolutions += 1;
             ps.aliasResolvedGen = ps.bindGroupStateGen;
             if (aliasRes && aliasRes.remappedBindGroups) {
               ps.pendingAliasRemappedBindGroups = aliasRes.remappedBindGroups;
               ps.pendingAliasRemappedDynamicOffsets = aliasRes.remappedDynamicOffsets || null;
             }
-            if (aliasRes && aliasRes.postPassMerges) {
-              ps.pendingPostPassMerges = aliasRes.postPassMerges;
-            }
+            if (aliasRes && aliasRes.postPassMerges) ps.pendingPostPassMerges = aliasRes.postPassMerges;
           } catch (err) {
             processor._recordOpValidationError('PassAliasResolve', err);
           }
-          this._warnUnfixableTexAliases(
-            processor,
-            resolver,
-            Boolean((aliasMask & 2) !== 0 || hasAttConflict),
-            aliasRes,
-            hadBefore
-          );
+          this._warnUnfixableTexAliases(processor, resolver, Boolean((aliasMask & 2) !== 0 || hasAttConflict), aliasRes, hadBefore);
         }
       }
       let appliedScratchTsWrites = false;
       if (ps.timerSupported && descriptor && descriptor.timestampWrites === undefined && canWritePassTimestamp(processor.passTimer)) {
         const pt = processor.passTimer;
-        const passLabel = typeof descriptor.label === 'string' && descriptor.label.length > 0
-          ? descriptor.label : resolvePassSlotLabel(pt, false, ps.renderPassIdx);
-        const tsWrites = pt.getPassTimestampWrites(
-          passLabel, 'render', processor._resolveShaderHashForPipeline(ps.activePipelineId, 'render')
-        );
+        const passLabel = typeof descriptor.label === 'string' && descriptor.label.length > 0 ? descriptor.label : resolvePassSlotLabel(pt, false, ps.renderPassIdx);
+        const tsWrites = pt.getPassTimestampWrites(passLabel, 'render', processor._resolveShaderHashForPipeline(ps.activePipelineId, 'render'));
         if (tsWrites) {
           descriptor.timestampWrites = tsWrites;
           appliedScratchTsWrites = Boolean(descriptor._isScratchPassDescriptor === true);
@@ -393,26 +384,19 @@
       try {
         pass = ps.encoder.beginRenderPass(descriptor);
       } finally {
-        if (appliedScratchTsWrites) {
-          descriptor.timestampWrites = undefined;
-        }
+        if (appliedScratchTsWrites) descriptor.timestampWrites = undefined;
       }
       if (!pass) {
-        ps.activePass = null;
-        ps.activePassKind = null;
+        ps.activePass = ps.activePassKind = null;
         if (fastPathMod) fastPathMod.markBeginExtensionRenderPassPopulated(ps, null);
         clearActiveRenderPassAttachments(ps);
         processor._resetActivePassState();
         return null;
       }
-      ps.activePass = pass;
-      ps.activePassKind = 'render';
-      ps.renderPassOpened = true;
+      ps.activePass = pass; ps.activePassKind = 'render'; ps.renderPassOpened = true;
       ps.activeRenderPassDesc = snapshotRenderPassReloadDesc(ps, descriptor);
-      ps.activeRenderPassIsSwapchain = false;
-      ps.passHasAppliedAliasRemap = false;
-      clearRenderPassUsageTracking(ps);
-      clearDeferredRenderBindGroups(ps);
+      ps.activeRenderPassIsSwapchain = ps.passHasAppliedAliasRemap = false;
+      clearRenderPassUsageTracking(ps); clearDeferredRenderBindGroups(ps);
       this._updatePassFormatsFromDescriptor(processor, descriptor);
       if (fastPathMod) fastPathMod.markBeginExtensionRenderPassPopulated(ps, pass);
       if (twins && descriptor && typeof twins.hasAnyTwins === 'function' && twins.hasAnyTwins()) {
@@ -421,20 +405,14 @@
           for (let i = 0; i < colors.length; i += 1) {
             const att = colors[i];
             if (!att || !att.view) continue;
-            if (Number.isInteger(att.textureId) && att.textureId > 0) {
-              twins.markTextureWritten(att.textureId);
-            } else if (att.view.texture && typeof twins.markTextureObjectWritten === 'function') {
-              twins.markTextureObjectWritten(att.view.texture);
-            }
+            if (Number.isInteger(att.textureId) && att.textureId > 0) twins.markTextureWritten(att.textureId);
+            else if (att.view.texture && typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(att.view.texture);
           }
         }
         const ds = descriptor.depthStencilAttachment;
         if (ds && ds.view && !ds.depthReadOnly && ds.depthLoadOp !== undefined) {
-          if (Number.isInteger(ds.textureId) && ds.textureId > 0) {
-            twins.markTextureWritten(ds.textureId);
-          } else if (ds.view.texture && typeof twins.markTextureObjectWritten === 'function') {
-            twins.markTextureObjectWritten(ds.view.texture);
-          }
+          if (Number.isInteger(ds.textureId) && ds.textureId > 0) twins.markTextureWritten(ds.textureId);
+          else if (ds.view.texture && typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(ds.view.texture);
         }
       }
       if (notePassOpened) notePassOpened(ps);
@@ -518,7 +496,7 @@
 
     TargetProto._executePresentRenderDrawInner = function _executePresentRenderDrawInner(processor, drawOpName, cmd, isIndexed, indirectBuffer = null) {
       const ps = processor._presentState;
-      let pass = ps.activePassKind === 'render' && ps.activePass ? ps.activePass : processor._ensurePresentRenderPass();
+      let pass = ps.activePassKind === 'render' && ps.activePass ? ps.activePass : processor._ensurePresentRenderPass(ps.activePipelineId);
       if (!pass) return;
       const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
       const isIndirect = indirectBuffer !== null;
@@ -755,8 +733,6 @@
       }
       const group0Entry = ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
       if (!drawWatermarkHit) {
-      const syncedPass = this._prepareRenderDrawPassSyncAndAliases(processor);
-      if (syncedPass) pass = syncedPass;
       if (
         (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
         (group0Entry && group0Entry.overLimits === true && !group0Entry.bindGroup)
@@ -768,9 +744,7 @@
       }
       const activeBg0 =
         (ps.activeGroupBindGroups && ps.activeGroupBindGroups[0]) ||
-        (processor._activePassState &&
-          processor._activePassState.bindGroups &&
-          processor._activePassState.bindGroups[0]) ||
+        (processor._activePassState && processor._activePassState.bindGroups && processor._activePassState.bindGroups[0]) ||
         null;
       const hasLiveGroup0 = Boolean(
         (group0Entry && group0Entry.bindGroup) ||
@@ -779,28 +753,22 @@
       if (pipeMeta && pipeMeta.expectsGroup0 && !hasLiveGroup0) {
         processor._unboundBindGroupCount += 1;
         processor._skippedDrawCount += 1;
-        if (processor._diagnosticsTracker) {
-          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
-        }
-        processor._recordOpValidationError(
-          drawOpName,
-          `skipped draw on pipeline ${activePipelineId}: expected @group(0) bind group is not bound`
-        );
+        if (processor._diagnosticsTracker) processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        processor._recordOpValidationError(drawOpName, `skipped draw on pipeline ${activePipelineId}: expected @group(0) bind group is not bound`);
         return;
       }
-      if (
-        requireBoundRenderPipeline &&
-        ps.specializedActiveKey === null &&
-        processor._activePassState &&
-        !processor._activePassState.pipeline
-      ) {
+      if (requireBoundRenderPipeline && ps.specializedActiveKey === null && processor._activePassState && !processor._activePassState.pipeline) {
         this._noPipelineDrawSkips += 1;
         processor._skippedDrawCount += 1;
-        if (processor._diagnosticsTracker) {
-          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
-        }
+        if (processor._diagnosticsTracker) processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
         return;
       }
+      if (ps.pendingRenderPass && lazyPassMod) {
+        pass = lazyPassMod.materializeLazyRenderPassForDraw(this, processor, rsExt, deps, fastPathMod);
+        if (!pass) return;
+      }
+      const syncedPass = this._prepareRenderDrawPassSyncAndAliases(processor);
+      if (syncedPass) pass = syncedPass;
       this._flushDeferredRenderBindGroups(processor, pass, rsExt);
       // Hard pre-draw @group(0) verification: guarantee slot 0 is physically bound on `pass`
       // before Draw / DrawIndexed / DrawIndirect / DrawIndexedIndirect, or cleanly skip if

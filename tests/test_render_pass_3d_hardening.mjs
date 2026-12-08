@@ -565,8 +565,8 @@ test('End-to-end BeginRenderPass clamps viewport/scissor to mip>0 target size, e
       packet(OPCODES.BEGIN_FRAME),
       beginRenderPassPacket({
         colors: [
-          { textureId: 11, loadOp: 1, storeOp: 1 },
-          { textureId: 12, loadOp: 1, storeOp: 1 },
+          { textureId: 11, loadOp: 2, storeOp: 1 },
+          { textureId: 12, loadOp: 2, storeOp: 1 },
         ],
       }),
       packet(V2_OPCODES.END_RENDER_PASS)
