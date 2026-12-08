@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <unordered_map>
 #include <string_view>
 #include <thread>
@@ -130,6 +131,7 @@ std::atomic<const char*> g_stop_fault_kind{nullptr};  // request_boot_stop_fault
 std::mutex g_stop_fault_mutex;
 std::string g_stop_fault_message;  // under g_stop_fault_mutex
 BrowserParityPeakTracker g_parity_peaks;  // browser-parity running peaks (reporting only)
+std::atomic<bool> g_parity_hard_stop{false};  // BootConfig::browser_parity_hard_stop of the current boot
 BudgetSeries g_budget_series;  // GPU memory budget time series (reporting only)
 
 #ifndef __EMSCRIPTEN__
@@ -3815,7 +3817,9 @@ std::string build_report() {
         o += "],\n";
     }
 #ifndef __EMSCRIPTEN__
-    o += "  \"browser_parity\": {\"peaks\": " + g_parity_peaks.json() + "},\n";
+    o += std::string("  \"browser_parity\": {\"hard_stop\": ") +
+         (g_parity_hard_stop.load(std::memory_order_relaxed) ? "true" : "false") +
+         ", \"peaks\": " + g_parity_peaks.json() + "},\n";
     o += "  \"budget_series\": " + g_budget_series.json() + ",\n";
     o += "  \"wasm_threads\": " + g_wasm_thread_peaks.json() + ",\n";
     if (os::win32::park_probe_min_timeout_ms() != 0) {
@@ -4273,13 +4277,14 @@ void run_guest(const BootConfig& config) {
 }
 
 #ifndef __EMSCRIPTEN__
-// Always-on live Chrome Wasm64 browser-parity monitor (#2419, #663): samples native host RAM,
-// GPU local VRAM, process thread count, and DirectStorage worker busy duration every 1 s while
-// guest code runs. No opt-out or disable flag: if any browser ceiling is exceeded, logs the hard
-// stop and triggers `request_boot_stop_fault("browser_parity_limit", ...)` immediately.
+// Live Chrome Wasm64 browser-parity monitor (#2419, #663): samples native host RAM, GPU local
+// VRAM, process thread count, and DirectStorage worker busy duration every 1 s while guest code
+// runs. A crossed ceiling is logged once per metric and reported (peaks' first_over_ms); with
+// `hard_stop` (--browser-profile, #2633) it triggers `request_boot_stop_fault("browser_parity_limit", ...)`.
 class BrowserParityMonitor {
 public:
-    BrowserParityMonitor() {
+    explicit BrowserParityMonitor(bool hard_stop) : hard_stop_(hard_stop) {
+        g_parity_hard_stop.store(hard_stop, std::memory_order_relaxed);
         g_parity_peaks.reset();
         g_budget_series.reset();
         g_wasm_thread_peaks.reset();
@@ -4358,8 +4363,14 @@ private:
             const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage, exact_wasm);
             g_parity_peaks.observe(sample, elapsed_ms(), current_milestone_name());
             observe_budget_series(mem);
-            const BrowserParityBreach breach = check_browser_parity_limits(sample);
-            if (breach.exceeded) {
+            const BrowserParityBreach breach = check_browser_parity_limits(sample, hard_stop_);
+            if (breach.exceeded && !hard_stop_) {
+                // Report only: one log line per metric; the peaks record the first crossing.
+                if (logged_.insert(breach.metric).second) {
+                    os::log(breach.message);
+                    std::fflush(stderr);
+                }
+            } else if (breach.exceeded) {
                 os::log(breach.message);
                 if (std::strcmp(breach.metric, "thread_count") == 0) {
                     char detail[320];
@@ -4390,6 +4401,8 @@ private:
         }
     }
 
+    const bool hard_stop_;
+    std::set<std::string> logged_;  // metrics already logged in report-only mode (monitor thread only)
     std::mutex mutex_;
     std::condition_variable cv_;
     bool stopped_ = false;
@@ -5982,7 +5995,7 @@ BootResult run_boot(const BootConfig& config) {
     t_boot_thread = true;
     {
 #ifndef __EMSCRIPTEN__
-        BrowserParityMonitor parity_monitor;
+        BrowserParityMonitor parity_monitor(config.browser_parity_hard_stop);
 #endif
 #if PG6_BOOT_HAS_EXCEPTIONS
         try {

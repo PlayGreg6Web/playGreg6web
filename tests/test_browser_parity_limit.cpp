@@ -101,7 +101,7 @@ void test_individual_breaches_and_exact_messages() {
         CHECK(b.limit == 64);
         CHECK(b.message ==
               "[browser-parity] HARD STOP: thread_count (65) exceeded Chrome Wasm64 limit (64). "
-              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+              "Fix this browser limit first before continuing native-only work (--browser-profile; see #2419).");
     }
     {
         BrowserParityLiveSample s;
@@ -110,7 +110,7 @@ void test_individual_breaches_and_exact_messages() {
         CHECK(b.exceeded);
         CHECK(b.message ==
               "[browser-parity] HARD STOP: thread_count (67) exceeded Chrome Wasm64 limit (64). "
-              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+              "Fix this browser limit first before continuing native-only work (--browser-profile; see #2419).");
     }
 
     // 2. host_private_bytes boundary (+1) and realistic 12.50 GiB.
@@ -131,7 +131,7 @@ void test_individual_breaches_and_exact_messages() {
         CHECK(std::strcmp(b.metric, "host_private_bytes") == 0);
         CHECK(b.message ==
               "[browser-parity] HARD STOP: host_private_bytes (12.50 GiB) exceeded Chrome Wasm64 limit (12.00 GiB). "
-              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+              "Fix this browser limit first before continuing native-only work (--browser-profile; see #2419).");
     }
 
     // 3. gpu_local_bytes boundary (+1) and realistic 3.50 GiB.
@@ -152,7 +152,7 @@ void test_individual_breaches_and_exact_messages() {
         CHECK(std::strcmp(b.metric, "gpu_local_bytes") == 0);
         CHECK(b.message ==
               "[browser-parity] HARD STOP: gpu_local_bytes (3.50 GiB) exceeded Chrome Wasm64 limit (3.00 GiB). "
-              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+              "Fix this browser limit first before continuing native-only work (--browser-profile; see #2419).");
     }
 
     // 4. dstorage_busy_ms boundary (+1) and realistic 35000 ms.
@@ -166,7 +166,7 @@ void test_individual_breaches_and_exact_messages() {
         CHECK(b.limit == 30000);
         CHECK(b.message ==
               "[browser-parity] HARD STOP: dstorage_busy_ms (30001 ms) exceeded Chrome Wasm64 limit (30000 ms). "
-              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+              "Fix this browser limit first before continuing native-only work (--browser-profile; see #2419).");
     }
 }
 
@@ -773,7 +773,7 @@ void test_boot_fault_record_emission() {
         CHECK(fr_tail.find("\"message\": \"" + breach.message + "\"") != std::string_view::npos);
         CHECK(fr_tail.find("\"browser_parity_peaks\": {\"sample_interval_ms\": 1000") != std::string_view::npos);
     }
-    CHECK(result.report_json.find("\"browser_parity\": {\"peaks\": {\"sample_interval_ms\": 1000") != std::string::npos);
+    CHECK(result.report_json.find("\"browser_parity\": {\"hard_stop\": false, \"peaks\": {\"sample_interval_ms\": 1000") != std::string::npos);
     CHECK(result.report_json.find("\"wasm_threads\": {\"peak\": ") != std::string::npos);
     CHECK(result.report_json.find("\"allowance\": 0, \"limit\": 64}") != std::string::npos);
     reset_boot();
@@ -806,9 +806,9 @@ void test_peaks_track_running_maximum() {
 
     const std::string json = browser_parity_peaks_json(peaks);
     CHECK(json.find("{\"sample_interval_ms\": 1000, \"samples\": 3, ") == 0);
-    CHECK(json.find("\"thread_count\": {\"peak\": 99, \"limit\": 64, \"percent\": 154.7, \"at_ms\": 3600, \"phase\": \"entry\"}") != std::string::npos);
+    CHECK(json.find("\"thread_count\": {\"peak\": 99, \"limit\": 64, \"percent\": 154.7, \"at_ms\": 3600, \"phase\": \"entry\", \"first_over_ms\": 3600}") != std::string::npos);
     CHECK(json.find("\"host_private_bytes\": {\"peak\": 4294967296, \"limit\": 12884901888, \"percent\": 33.3, ") != std::string::npos);
-    CHECK(json.find("\"gpu_local_bytes\": {\"peak\": 0, \"limit\": 3221225472, \"percent\": 0.0, \"at_ms\": null, \"phase\": null}") != std::string::npos);
+    CHECK(json.find("\"gpu_local_bytes\": {\"peak\": 0, \"limit\": 3221225472, \"percent\": 0.0, \"at_ms\": null, \"phase\": null, \"first_over_ms\": null}") != std::string::npos);
     CHECK(json.find("\"dstorage_busy_ms\": {\"peak\": 1280, \"limit\": 30000, \"percent\": 4.3, ") != std::string::npos);
 
     // The peaks never decide a stop: observing an over-ceiling sample leaves the guard's verdict to it.
@@ -829,6 +829,37 @@ void test_peak_tracker_reset_and_phase_escaping() {
     CHECK(tracker.json() == "null");
 }
 
+void test_report_only_message_and_first_over() {
+    // Native default (#2633): same verdict, report-only wording; --browser-profile keeps the hard stop.
+    BrowserParityLiveSample over;
+    over.thread_count = 65;
+    const BrowserParityBreach report = check_browser_parity_limits(over, false);
+    CHECK(report.exceeded);
+    CHECK(std::strcmp(report.metric, "thread_count") == 0);
+    CHECK(report.message ==
+          "[browser-parity] over limit (report only): thread_count (65) exceeded Chrome Wasm64 limit (64). "
+          "The native boot continues; --browser-profile makes this a hard stop (see #2633).");
+    CHECK(check_browser_parity_limits(over, true).message.find("HARD STOP") != std::string::npos);
+    CHECK(check_browser_parity_limits(BrowserParityLiveSample{}, false).message.empty());
+
+    // first_over_ms: the first sample above the limit, kept when a later sample peaks higher.
+    BrowserParityPeaks peaks;
+    BrowserParityLiveSample s;
+    s.thread_count = 64;  // at the limit: not over
+    observe_browser_parity_peaks(peaks, s, 1000, "entry");
+    CHECK(!peaks.metrics[0].over);
+    s.thread_count = 65;
+    observe_browser_parity_peaks(peaks, s, 52000, "title");
+    s.thread_count = 70;
+    observe_browser_parity_peaks(peaks, s, 60000, "world");
+    CHECK(peaks.metrics[0].over && peaks.metrics[0].first_over_ms == 52000);
+    CHECK(peaks.metrics[0].value == 70 && peaks.metrics[0].at_ms == 60000);
+    CHECK(!peaks.metrics[1].over);
+    const std::string json = browser_parity_peaks_json(peaks);
+    CHECK(json.find("\"thread_count\": {\"peak\": 70, \"limit\": 64, \"percent\": 109.4, \"at_ms\": 60000, "
+                    "\"phase\": \"world\", \"first_over_ms\": 52000}") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -845,6 +876,7 @@ int main() {
     test_xma_folded_into_mmdevice_and_fallback_idle_retire();
     test_peaks_track_running_maximum();
     test_peak_tracker_reset_and_phase_escaping();
+    test_report_only_message_and_first_over();
     test_boot_fault_record_emission();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

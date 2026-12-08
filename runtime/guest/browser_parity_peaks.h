@@ -1,9 +1,10 @@
 #pragma once
 
 // Running peaks of the browser-parity ceilings (#2419, #663). Reporting only: reads the same
-// `BrowserParityLiveSample` the always-on guard checks (guest/browser_parity_limit.h) and never
-// decides a stop, so the guard's limits and stop behaviour are untouched. The guard only says
-// that a ceiling was crossed; the peaks show the margin of the runs that stayed under it.
+// `BrowserParityLiveSample` the guard checks (guest/browser_parity_limit.h) and never decides a
+// stop. The peaks show the margin of the runs that stayed under a ceiling and, via
+// `first_over_ms`, when a run first crossed it (native runs continue past a crossing unless
+// `--browser-profile` is on, #2633).
 //
 // Pure logic (no platform calls), unit-tested in tests/test_browser_parity_limit.cpp.
 
@@ -26,6 +27,8 @@ struct BrowserParityPeak {
     uint64_t value = 0;  // running peak; 0 = never seen (or telemetry unavailable)
     uint64_t at_ms = 0;  // boot elapsed ms of the first sample that reached the peak
     std::string phase;   // boot phase (last milestone) at that sample
+    bool over = false;          // a sample read above `limit`
+    uint64_t first_over_ms = 0;  // boot elapsed ms of the first such sample
 };
 
 struct BrowserParityPeaks {
@@ -46,6 +49,10 @@ inline void observe_browser_parity_peaks(BrowserParityPeaks& peaks, const Browse
                                 sample.dstorage_busy_ms};
     for (size_t i = 0; i < 4; ++i) {
         BrowserParityPeak& peak = peaks.metrics[i];
+        if (values[i] > peak.limit && !peak.over) {
+            peak.over = true;
+            peak.first_over_ms = at_ms;
+        }
         if (values[i] > peak.value) {
             peak.value = values[i];
             peak.at_ms = at_ms;
@@ -80,8 +87,9 @@ inline std::string browser_parity_json_string(std::string_view s) {
 }  // namespace detail
 
 // `{"sample_interval_ms": 1000, "samples": N, "<metric>": {"peak": V, "limit": L, "percent": P,
-// "at_ms": T, "phase": "..."}, ...}`; `null` when no sample was taken (run shorter than one interval).
-// `at_ms`/`phase` are null for a metric that never read above 0.
+// "at_ms": T, "phase": "...", "first_over_ms": T}, ...}`; `null` when no sample was taken (run shorter
+// than one interval). `at_ms`/`phase` are null for a metric that never read above 0, `first_over_ms`
+// for one that never read above its limit.
 inline std::string browser_parity_peaks_json(const BrowserParityPeaks& peaks) {
     if (peaks.samples == 0) {
         return "null";
@@ -94,11 +102,12 @@ inline std::string browser_parity_peaks_json(const BrowserParityPeaks& peaks) {
         o += std::string(", \"") + peak.metric + "\": {\"peak\": " + std::to_string(peak.value) +
              ", \"limit\": " + std::to_string(peak.limit) + ", \"percent\": " + percent;
         if (peak.value == 0) {
-            o += ", \"at_ms\": null, \"phase\": null}";
+            o += ", \"at_ms\": null, \"phase\": null";
         } else {
             o += ", \"at_ms\": " + std::to_string(peak.at_ms) +
-                 ", \"phase\": " + detail::browser_parity_json_string(peak.phase) + "}";
+                 ", \"phase\": " + detail::browser_parity_json_string(peak.phase);
         }
+        o += ", \"first_over_ms\": " + (peak.over ? std::to_string(peak.first_over_ms) : std::string("null")) + "}";
     }
     return o + "}";
 }

@@ -1,9 +1,9 @@
 #pragma once
 
-// Always-on live Chrome Wasm64 browser-parity ceilings for native `playgta6_boot` runs (#2419, #663).
-// Native Windows/Linux builds must hard-stop immediately whenever a run crosses a resource ceiling
-// that crashes or hangs Chrome Wasm64 (with NO opt-out or disable flag), so browser-breaking
-// regressions are fixed before continuing native-only work.
+// Live Chrome Wasm64 browser-parity ceilings for native `playgta6_boot` runs (#2419, #663, #2633).
+// Every native run samples them and reports a crossing (log line + boot report). Only with
+// `--browser-profile` (or PG6_BROWSER_PROFILE=1) does a crossing hard-stop the boot, so native runs
+// can reach and inspect phases (the 3D world) that the browser cannot reach yet.
 //
 // Pure logic header (no platform calls, no exceptions, no regex) so all limit checks, telemetry
 // guards, and message formatting are unit-tested deterministically.
@@ -18,7 +18,7 @@
 
 namespace playgta6::guest {
 
-// Fixed Chrome Wasm64 ceilings. Intentionally constant with no opt-out or bypass switch.
+// Fixed Chrome Wasm64 ceilings.
 struct BrowserParityLimits {
     // Chrome em-pthread Web Worker isolate / ArrayBuffer wall (browser crashes at 67 pthreads).
     static constexpr uint64_t kMaxThreads = 64ULL;
@@ -127,16 +127,20 @@ inline BrowserParityBreach make_browser_parity_breach(const char* metric,
                                                       uint64_t value,
                                                       uint64_t limit,
                                                       const std::string& formatted_value,
-                                                      const std::string& formatted_limit) {
+                                                      const std::string& formatted_limit,
+                                                      bool hard_stop) {
     BrowserParityBreach breach;
     breach.exceeded = true;
     breach.metric = metric;
     breach.value = value;
     breach.limit = limit;
-    breach.message = std::string("[browser-parity] HARD STOP: ") + metric + " (" + formatted_value +
-                     ") exceeded Chrome Wasm64 limit (" + formatted_limit +
-                     "). Fix this browser limit first before continuing native-only work "
-                     "(always-on, no opt-out; see #2419).";
+    const std::string what = std::string(metric) + " (" + formatted_value + ") exceeded Chrome Wasm64 limit (" +
+                             formatted_limit + ").";
+    breach.message = hard_stop ? "[browser-parity] HARD STOP: " + what +
+                                     " Fix this browser limit first before continuing native-only work "
+                                     "(--browser-profile; see #2419)."
+                               : "[browser-parity] over limit (report only): " + what +
+                                     " The native boot continues; --browser-profile makes this a hard stop (see #2633).";
     return breach;
 }
 
@@ -147,31 +151,32 @@ inline BrowserParityBreach make_browser_parity_breach(const char* metric,
 //   2. host_private_bytes (> 12 GiB)
 //   3. gpu_local_bytes (> 3 GiB)
 //   4. dstorage_busy_ms (> 30000 ms)
-// Zero values (missing/unavailable telemetry) never breach.
-inline BrowserParityBreach check_browser_parity_limits(const BrowserParityLiveSample& sample) {
+// Zero values (missing/unavailable telemetry) never breach. `hard_stop` only picks the message
+// wording (the caller decides whether a breach stops the boot).
+inline BrowserParityBreach check_browser_parity_limits(const BrowserParityLiveSample& sample, bool hard_stop = true) {
     if (sample.thread_count > BrowserParityLimits::kMaxThreads) {
         return detail::make_browser_parity_breach(
             "thread_count", sample.thread_count, BrowserParityLimits::kMaxThreads,
             detail::format_browser_parity_count(sample.thread_count),
-            detail::format_browser_parity_count(BrowserParityLimits::kMaxThreads));
+            detail::format_browser_parity_count(BrowserParityLimits::kMaxThreads), hard_stop);
     }
     if (sample.host_private_bytes > BrowserParityLimits::kMaxHostPrivateBytes) {
         return detail::make_browser_parity_breach(
             "host_private_bytes", sample.host_private_bytes, BrowserParityLimits::kMaxHostPrivateBytes,
             detail::format_browser_parity_gib(sample.host_private_bytes),
-            detail::format_browser_parity_gib(BrowserParityLimits::kMaxHostPrivateBytes));
+            detail::format_browser_parity_gib(BrowserParityLimits::kMaxHostPrivateBytes), hard_stop);
     }
     if (sample.gpu_local_bytes > BrowserParityLimits::kMaxGpuLocalBytes) {
         return detail::make_browser_parity_breach(
             "gpu_local_bytes", sample.gpu_local_bytes, BrowserParityLimits::kMaxGpuLocalBytes,
             detail::format_browser_parity_gib(sample.gpu_local_bytes),
-            detail::format_browser_parity_gib(BrowserParityLimits::kMaxGpuLocalBytes));
+            detail::format_browser_parity_gib(BrowserParityLimits::kMaxGpuLocalBytes), hard_stop);
     }
     if (sample.dstorage_busy_ms > BrowserParityLimits::kMaxDStorageBusyMs) {
         return detail::make_browser_parity_breach(
             "dstorage_busy_ms", sample.dstorage_busy_ms, BrowserParityLimits::kMaxDStorageBusyMs,
             detail::format_browser_parity_ms(sample.dstorage_busy_ms),
-            detail::format_browser_parity_ms(BrowserParityLimits::kMaxDStorageBusyMs));
+            detail::format_browser_parity_ms(BrowserParityLimits::kMaxDStorageBusyMs), hard_stop);
     }
     return BrowserParityBreach{};
 }

@@ -2676,6 +2676,8 @@ void run_boot_thread() {
     cfg.call_entry = g_options.entry;
     cfg.log_progress = !g_options.quiet;
     cfg.fault_record = g_options.fault_record;
+    cfg.browser_parity_hard_stop =
+        g_options.browser_profile || playgta6::guest::browser_profile::env_truthy(std::getenv("PG6_BROWSER_PROFILE"));
     cfg.watch_guest_va = g_options.watch;
     cfg.probe_specs = g_options.probe_specs;
     cfg.probe_out = g_options.probe_specs.empty() ? std::string()

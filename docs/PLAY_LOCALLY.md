@@ -324,11 +324,11 @@ Builds what is stale (recompiler, lift, harness with the Dawn executor on, all f
 then runs `playgta6_boot --window --audio-out --host-input --shader-pack <pack>`: a window with the live frames, WASAPI
 audio, keyboard and pad.
 
-**Browser-parity stop (#2633).** Native boots now end with `browser_parity_limit` when they pass a Chrome Wasm64 ceiling (threads > 64,
-host private > 12 GiB, GPU local > 3 GiB, DirectStorage stall > 30 s; always on, no flag). Today native is over the thread limit and stops a few
-seconds in, so a prebuilt of current `main` may not reach the 3D phase. A prebuilt from before #2633 still runs past the guard (`prebuilt.json`
-has its commit). Details: [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#10-browser-parity-the-ceilings-native-boots-now-stop-at); the stop is
-explained by `tools\boot_summary.py <run dir>`.
+**Browser-parity ceilings (#2633).** Native boots sample the Chrome Wasm64 ceilings (threads > 64, host private > 12 GiB,
+GPU local > 3 GiB, DirectStorage stall > 30 s) and report a crossing: one `[browser-parity] over limit (report only)` log line
+per metric and `browser_parity.peaks.<metric>.first_over_ms` in the boot report; the run continues. `-BrowserProfile`
+(`--browser-profile`, `PG6_BROWSER_PROFILE=1`) makes a crossing end the boot with `browser_parity_limit`, as every native boot
+did before; that stop is explained by `tools\boot_summary.py <run dir>`.
 
 ### Pipeline prewarm: `-Prewarm`
 

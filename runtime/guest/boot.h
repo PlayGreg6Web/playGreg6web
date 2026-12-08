@@ -488,6 +488,11 @@ struct BootConfig {
     // stack, the last 64 dispatched function entries of the faulting thread, elapsed time and the
     // newest present's draws. Off: the entry ring keeps one slot and no record is written.
     bool fault_record = true;
+    // Native only (guest/browser_parity_limit.h, #2633): a crossed Chrome Wasm64 ceiling stops the
+    // boot (fault kind "browser_parity_limit"). Off: the crossing is logged once per metric and
+    // reported (browser_parity.peaks.*.first_over_ms) and the boot continues. The harness sets it
+    // for --browser-profile / PG6_BROWSER_PROFILE=1.
+    bool browser_parity_hard_stop = false;
     // Inline cache of lifted indirect call sites (guest_runtime.h set_indirect_call_ic_enabled);
     // off: every site goes through __playgta6_indirect_call (A/B runs). Boot option
     // "indirect_call_cache".
