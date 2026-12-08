@@ -52,6 +52,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/barrier_pass_filter.h"
 #include "gpu/bind_group_budget.h"
+#include "gpu/bind_group_hot_meta.h"
 #include "gpu/cmd_encoder.h"
 #include "gpu/copy_params_cache.h"
 #include "gpu/d3d12_xs.h"
@@ -785,6 +786,7 @@ public:
     // Flushes deferred destroys when host `present_count` advances past the last seen count.
     bool advance_present_frame(uint64_t present_count, CommandEncoder& encoder);
     size_t deferred_destroy_count() const;
+    uint64_t frame_flush_epoch() const noexcept { return deferred_flushes_.load(std::memory_order_acquire); }
     // Cached dummy color attachments for D3D12 UAV-only draws (0 RTV, 0 DSV).
     uav_draw_target::Target acquire_uav_dummy_target(uint32_t width, uint32_t height, CommandEncoder& encoder);
     uint64_t uav_dummy_target_epoch() const noexcept { return uav_draw_targets_.epoch(); }
@@ -809,6 +811,7 @@ private:
         std::vector<d3d::ShaderBinding> joins;  // same order as entries
         // The emitted GpuBindGroupLayoutEntry list: one per binding (arrays not expanded).
         std::vector<GpuBindGroupLayoutEntry> layout_entries;
+        bind_group_hot_meta::LayoutHotMeta hot_meta{};
         bool emitted = false, emitted_by_prewarm = false, runtime_owned = false, from_manifest = false;
     };
     struct PipelineLayoutRecord {
@@ -1558,7 +1561,7 @@ private:
     std::vector<uint32_t> deferred_destroys_;
     std::unordered_set<uint32_t> deferred_destroy_set_;
     std::vector<std::pair<uint32_t, uint64_t>> unrecorded_destroys_;  // {id, deferred_flushes_ when queued}
-    uint64_t deferred_flushes_ = 0;
+    std::atomic<uint64_t> deferred_flushes_{0};
     uint64_t synced_present_count_ = 0;
     mutable prune::DevicePruneState prune_state_;
 
@@ -2010,7 +2013,7 @@ private:
         static constexpr size_t kInlineOffsets = 8;
         uint32_t bind_group_id = 0;
         std::array<uint32_t, kInlineOffsets> inline_offsets{};
-        uint32_t offset_count = 0;
+        uint32_t offset_count = 0; uint8_t meta_flags = 0;  // scan mode for metadata vectors (bind_group_hot_meta.h)
         std::vector<uint32_t> heap_offsets;
         uint32_t null_write_entries = 0;  // writable storage bindings of the group bound null
         std::vector<WrittenTexture> written;  // textures a writable storage view of the group names
@@ -2038,18 +2041,13 @@ private:
         void assign_offsets(const uint32_t* ptr, uint32_t count) {
             offset_count = count;
             if (count <= kInlineOffsets) {
-                if (count != 0) {
-                    std::memcpy(inline_offsets.data(), ptr, count * sizeof(uint32_t));
-                }
+                if (count != 0) std::memcpy(inline_offsets.data(), ptr, count * sizeof(uint32_t));
                 heap_offsets.clear();
             } else {
                 heap_offsets.assign(ptr, ptr + count);
             }
         }
-        void clear_offsets() noexcept {
-            offset_count = 0;
-            heap_offsets.clear();
-        }
+        void clear_offsets() noexcept { offset_count = 0; heap_offsets.clear(); }
     };
     struct VertexBinding {
         uint32_t buffer_id = 0;
@@ -2160,7 +2158,7 @@ private:
     const CommandEncoder& encoder() const noexcept { return encoder_; }
     void clear_recorded_resources(bool executed);
     void pin_in_frame_until_submitted();
-    void note_bind_group_used_locked(const d3d::CachedBindGroup& cached, uint32_t bind_group_id);
+    void note_bind_group_used_locked(const d3d::CachedBindGroup& cached, uint32_t bind_group_id, uint64_t bg_key = 0, bool allow_dedup = false);
     void sync_bound_textures(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached, CommandEncoder& target, RecordingTextureSyncDedup* dedup = nullptr);
     void add_usage(const d3d::BindGroupEntry& entry, const d3d::ShaderBinding& join);
     GpuTextureViewDesc texture_view_desc(const d3d::ViewDescriptor& view);
@@ -2402,6 +2400,7 @@ private:
     DispatchClampBatch dispatch_clamp_batch_;
     storage_home_reloc::PassTracker pass_home_tracker_;
     RecordingTextureSyncDedup tex_sync_dedup_;
+    bind_group_hot_meta::ClHotState cl_hot_;
     RingWriteCoalescer ring_coalescer_;
     bool pending_unknown_texture_ = false;
     // Active ExecuteIndirect constant-arg ring offset per (bind point, root param), overriding CPU values.
