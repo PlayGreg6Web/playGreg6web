@@ -222,7 +222,9 @@
         } finally {
           processor._deferReadbackFlushDepth -= 1;
         }
-        flushCoalescedBufferWrites(processor);
+        if (!stoppedBySlicer || !ringHasUnreadBytes(processor.ring, lastRemainingBytes) || processor._readbackFlushWanted) {
+          flushCoalescedBufferWrites(processor);
+        }
         if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
           if (!stoppedBySlicer && ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
             processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
@@ -282,7 +284,9 @@
         } finally {
           processor._deferReadbackFlushDepth -= 1;
         }
-        flushCoalescedBufferWrites(processor);
+        if (!stoppedBySlicer || !ringHasUnreadBytes(processor.ring, lastRemainingBytes) || processor._readbackFlushWanted) {
+          flushCoalescedBufferWrites(processor);
+        }
         if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
           if (!stoppedBySlicer && ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
             processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
@@ -563,7 +567,9 @@
         processor._pendingCommandStreamEndOffset = prevPendingEnd;
         processor._pendingCommandStreamScanned = prevPendingScanned;
       }
-      flushCoalescedBufferWrites(processor);
+      if (!(processor._deferReadbackFlushDepth > 0)) {
+        flushCoalescedBufferWrites(processor);
+      }
       if (processor._readbackFlushWanted) {
         if (processor._deferReadbackFlushDepth > 0) {
           processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
@@ -1136,7 +1142,6 @@
           }
           break;
         case OPCODES.WRITE_TEXTURE:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 48) {
             const prevLen = processor._passCommands.length;
             processor._handleWriteTexture(view, payloadOffset, payloadBytes);
@@ -1148,7 +1153,6 @@
           }
           break;
         case OPCODE_COPY_TEXTURE:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= COPY_TEXTURE_PAYLOAD_BYTES) {
             if (processor.extension) {
               const prevLen = processor._passCommands.length;
@@ -1174,7 +1178,6 @@
           }
           break;
         case OPCODE_CLEAR_TEXTURE:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= CLEAR_TEXTURE_PAYLOAD_BYTES) {
             if (processor.extension) {
               const prevLen = processor._passCommands.length;
@@ -1426,6 +1429,11 @@
             processor._recordOpValidationError('SetStencilReference', `truncated payload (${payloadBytes}B < 4B)`);
           }
           break;
+        case OPCODES.CREATE_BIND_GROUP_LAYOUT:
+        case OPCODES.CREATE_PIPELINE_LAYOUT:
+        case OPCODES.CREATE_RENDER_PIPELINE2:
+        case OPCODES.CREATE_COMPUTE_PIPELINE2:
+        case OPCODES.CREATE_SAMPLER2:
         case OPCODES.CREATE_BIND_GROUP2:
         case OPCODES.SET_BIND_GROUP2:
         case OPCODES.BEGIN_RENDER_PASS:
@@ -1438,16 +1446,6 @@
           this.submitSplit(processor);
           break;
         case OPCODE_COPY_BUFFER: {
-          if (payloadBytes >= 8) {
-            const dstId = view.getUint32(payloadOffset, true);
-            const srcId = view.getUint32(payloadOffset + 4, true);
-            const dstBuf = processor.buffers.get(dstId);
-            const srcBuf = processor.buffers.get(srcId);
-            if (dstBuf !== undefined) flushCoalescedBufferWritesForBuffer(processor, dstBuf, dstId);
-            if (srcBuf !== undefined && srcBuf !== dstBuf) flushCoalescedBufferWritesForBuffer(processor, srcBuf, srcId);
-          } else {
-            flushCoalescedBufferWrites(processor);
-          }
           const prevLen = processor._passCommands.length;
           this.queueCopyBuffer(processor, view, payloadOffset, payloadBytes);
           if (pfMod && processor._passCommands.length > prevLen) {

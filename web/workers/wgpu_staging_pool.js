@@ -2085,7 +2085,7 @@
       const Ctor = this._WriteBufferCoalescerCtor || resolveWriteBufferCoalescerCtor();
       if (!Ctor) return null;
       this._writeCoalescer = new Ctor(
-        this._writeCoalescerCapacityBytes > 0 ? { capacityBytes: this._writeCoalescerCapacityBytes } : undefined
+        this._writeCoalescerCapacityBytes > 0 ? { capacityBytes: this._writeCoalescerCapacityBytes, slotCount: 16, maxRunsPerBuffer: 16 } : { slotCount: 16, maxRunsPerBuffer: 16 }
       );
       return this._writeCoalescer;
     }
@@ -2325,7 +2325,6 @@
     }
 
     writeTexture(host, texture, textureId, data, params) {
-      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
       const {
         mipLevel,
         originX,

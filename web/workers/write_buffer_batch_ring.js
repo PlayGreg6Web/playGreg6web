@@ -17,6 +17,9 @@
 
   const WEBGPU_BUFFER_ALIGNMENT = 4;
   const DEFAULT_SLOT_COUNT = 8;
+  const DEFAULT_MAX_RUNS_PER_BUFFER = 1;
+  const DEFAULT_WORKER_SLOT_COUNT = 16;
+  const DEFAULT_WORKER_MAX_RUNS_PER_BUFFER = 16;
   const MAX_SLOT_COUNT = 32;
   const DEFAULT_SLOT_CAPACITY_BYTES = 64 * 1024;
   const DEFAULT_MAX_NEW_WRITE_BYTES = 16 * 1024;
@@ -29,6 +32,13 @@
 
   const alignUp4 = (v) => ((v & 3) === 0 ? v : v + (4 - (v & 3)));
   const normalizeSlotCount = (raw) => (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.min(MAX_SLOT_COUNT, Math.floor(raw)) : DEFAULT_SLOT_COUNT);
+  const normalizeMaxRunsPerBuffer = (raw, multiRunFlag, slotCount) => {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) {
+      return Math.min(slotCount, Math.floor(raw));
+    }
+    if (multiRunFlag === true) return slotCount;
+    return Math.min(slotCount, DEFAULT_MAX_RUNS_PER_BUFFER);
+  };
   const normalizeSlotCapacity = (raw) => {
     if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < WEBGPU_BUFFER_ALIGNMENT) return DEFAULT_SLOT_CAPACITY_BYTES;
     const clamped = Math.min(MAX_SLOT_CAPACITY_BYTES, Math.floor(raw));
@@ -105,6 +115,11 @@
       const opts = options && typeof options === 'object' ? options : null;
       const rawCap = opts ? (opts.slotCapacityBytes !== undefined ? opts.slotCapacityBytes : opts.capacityBytes) : undefined;
       this._slotCount = normalizeSlotCount(opts ? opts.slotCount : undefined);
+      this._maxRunsPerBuffer = normalizeMaxRunsPerBuffer(
+        opts ? opts.maxRunsPerBuffer : undefined,
+        opts ? opts.multiRunPerBuffer : undefined,
+        this._slotCount
+      );
       this._slotCapacity = normalizeSlotCapacity(rawCap);
       const rawMaxNew = opts && typeof opts.maxNewWriteBytes === 'number' && Number.isFinite(opts.maxNewWriteBytes)
         ? Math.floor(opts.maxNewWriteBytes) : DEFAULT_MAX_NEW_WRITE_BYTES;
@@ -117,6 +132,8 @@
           scratchOffset: i * this._slotCapacity, lastTouchGen: 0, shadowHost: null, shadowDirty: false,
         };
       }
+      this._touchScratch = new Int32Array(this._slotCount);
+      this._flushOrderScratch = new Int32Array(this._slotCount);
       this._activeCount = 0;
       this._gen = 0;
       this.lastEnqueueDeferredShadow = false;
@@ -124,6 +141,7 @@
       this.flushesOut = 0;
       this.bytesCoalesced = 0;
       this.mergedPackets = 0;
+      this.bridgeMerges = 0;
       this.evictions = 0;
       this.shadowFlushes = 0;
       this.shadowMergedPackets = 0;
@@ -132,6 +150,7 @@
     get capacity() { return this._slotCapacity; }
     get slotCapacity() { return this._slotCapacity; }
     get slotCount() { return this._slotCount; }
+    get maxRunsPerBuffer() { return this._maxRunsPerBuffer; }
     get maxNewWriteBytes() { return this._maxNewWriteBytes; }
     get activeSlotCount() { return this._activeCount; }
     get hasPending() { return this._activeCount > 0; }
@@ -152,23 +171,49 @@
       return this._slab;
     }
 
+    _sortSlotIndicesByGen(indices, count) {
+      const slots = this._slots;
+      for (let i = 1; i < count; i += 1) {
+        const idx = indices[i];
+        const gen = slots[idx].lastTouchGen;
+        let j = i - 1;
+        while (j >= 0 && slots[indices[j]].lastTouchGen > gen) {
+          indices[j + 1] = indices[j];
+          j -= 1;
+        }
+        indices[j + 1] = idx;
+      }
+    }
+
+    _flushSlotsInOrder(indices, count, emitToQueue) {
+      if (count <= 0) return 0;
+      if (count > 1) this._sortSlotIndicesByGen(indices, count);
+      const slots = this._slots;
+      let emitted = 0;
+      for (let i = 0; i < count; i += 1) {
+        emitted += this._flushSlot(slots[indices[i]], emitToQueue);
+      }
+      return emitted;
+    }
+
     shouldCoalesce(buffer, dstOffset, alignedLen) {
       if ((dstOffset & 3) !== 0 || alignedLen <= 0 || alignedLen > this._slotCapacity) return false;
       if (alignedLen <= this._maxNewWriteBytes) return true;
       if (this._activeCount === 0) return false;
       const newEnd = dstOffset + alignedLen;
+      let unionStart = dstOffset;
+      let unionEnd = newEnd;
+      let touched = false;
       for (let i = 0, k = this._slotCount; i < k; i += 1) {
         const s = this._slots[i];
         if (!s.active || s.buffer !== buffer) continue;
-        if (dstOffset >= s.baseOffset && dstOffset <= s.endOffset) {
-          return alignUp4((newEnd > s.endOffset ? newEnd : s.endOffset) - s.baseOffset) <= this._slotCapacity;
+        if (dstOffset <= s.endOffset && newEnd >= s.baseOffset) {
+          touched = true;
+          if (s.baseOffset < unionStart) unionStart = s.baseOffset;
+          if (s.endOffset > unionEnd) unionEnd = s.endOffset;
         }
-        if (dstOffset < s.baseOffset && newEnd >= s.baseOffset) {
-          return alignUp4((newEnd > s.endOffset ? newEnd : s.endOffset) - dstOffset) <= this._slotCapacity;
-        }
-        return false;
       }
-      return false;
+      return touched && alignUp4(unionEnd - unionStart) <= this._slotCapacity;
     }
 
     _flushSlot(slot, emitToQueue) {
@@ -209,22 +254,35 @@
       const normBufId = typeof bufferId === 'number' && bufferId >= 0 ? bufferId : -1;
       const wantShadow = shadowHost !== null && shadowHost !== undefined && normBufId >= 0;
 
-      let matchSlot = null;
+      const slots = this._slots;
+      const touchScratch = this._touchScratch;
+      let touchCount = 0;
+      let bufSlotCount = 0;
+      let bufLruSlot = null;
+      let bufLruGen = Infinity;
       let freeSlot = null;
       let lruSlot = null;
       let lruGen = Infinity;
-      const slots = this._slots;
       for (let i = 0, k = this._slotCount; i < k; i += 1) {
         const s = slots[i];
         if (s.active) {
-          if (s.buffer === buffer) { matchSlot = s; break; }
+          if (s.buffer === buffer) {
+            bufSlotCount += 1;
+            if (s.lastTouchGen < bufLruGen) { bufLruGen = s.lastTouchGen; bufLruSlot = s; }
+            if (newStart <= s.endOffset && newEnd >= s.baseOffset) {
+              touchScratch[touchCount] = i;
+              touchCount += 1;
+            }
+          }
           if (s.lastTouchGen < lruGen) { lruGen = s.lastTouchGen; lruSlot = s; }
-        } else if (freeSlot === null) freeSlot = s;
+        } else if (freeSlot === null) {
+          freeSlot = s;
+        }
       }
 
       if ((dstOffset & 3) !== 0 || alignedLen > this._slotCapacity) {
-        if (matchSlot !== null) this._flushSlot(matchSlot, true);
-        const tmpSlot = matchSlot || freeSlot || lruSlot;
+        if (bufSlotCount > 0) this.flushBuffer(buffer);
+        const tmpSlot = bufLruSlot || freeSlot || lruSlot;
         if (tmpSlot.active) { this._flushSlot(tmpSlot, true); this.evictions += 1; }
         const slab = this._ensureSlab();
         for (let pos = 0; pos < len; pos += this._slotCapacity) {
@@ -236,42 +294,81 @@
         return true;
       }
 
-      if (matchSlot !== null) {
+      let target = null;
+      if (touchCount === 1) {
+        const matchSlot = slots[touchScratch[0]];
         const shadowOk = matchSlot.shadowDirty === wantShadow && (!wantShadow || (matchSlot.shadowHost === shadowHost && matchSlot.bufferId === normBufId));
         if (matchSlot.queue === queue && shadowOk) {
-          if (newStart >= matchSlot.baseOffset && newStart <= matchSlot.endOffset) {
-            const mergedEnd = newEnd > matchSlot.endOffset ? newEnd : matchSlot.endOffset;
-            if (alignUp4(mergedEnd - matchSlot.baseOffset) <= this._slotCapacity) {
-              copyBytesIntoSlab(this._ensureSlab(), matchSlot.scratchOffset + (newStart - matchSlot.baseOffset), srcBytes, off, len);
-              matchSlot.endOffset = mergedEnd;
-              matchSlot.lastTouchGen = ++this._gen;
-              this.mergedPackets += 1;
-              this.bytesCoalesced += len;
-              if (wantShadow) { this.lastEnqueueDeferredShadow = true; this.shadowMergedPackets += 1; }
-              return true;
-            }
-          } else if (newStart < matchSlot.baseOffset && newEnd >= matchSlot.baseOffset) {
-            const shift = matchSlot.baseOffset - newStart;
-            const mergedEnd = newEnd > matchSlot.endOffset ? newEnd : matchSlot.endOffset;
-            if (alignUp4(mergedEnd - newStart) <= this._slotCapacity) {
-              const slab = this._ensureSlab();
+          const mergedStart = newStart < matchSlot.baseOffset ? newStart : matchSlot.baseOffset;
+          const mergedEnd = newEnd > matchSlot.endOffset ? newEnd : matchSlot.endOffset;
+          if (alignUp4(mergedEnd - mergedStart) <= this._slotCapacity) {
+            const slab = this._ensureSlab();
+            if (mergedStart < matchSlot.baseOffset) {
+              const shift = matchSlot.baseOffset - mergedStart;
               slab.copyWithin(matchSlot.scratchOffset + shift, matchSlot.scratchOffset, matchSlot.scratchOffset + (matchSlot.endOffset - matchSlot.baseOffset));
-              copyBytesIntoSlab(slab, matchSlot.scratchOffset, srcBytes, off, len);
-              matchSlot.baseOffset = newStart;
-              matchSlot.endOffset = mergedEnd;
-              matchSlot.lastTouchGen = ++this._gen;
-              this.mergedPackets += 1;
-              this.bytesCoalesced += len;
-              if (wantShadow) { this.lastEnqueueDeferredShadow = true; this.shadowMergedPackets += 1; }
-              return true;
             }
+            copyBytesIntoSlab(slab, matchSlot.scratchOffset + (newStart - mergedStart), srcBytes, off, len);
+            matchSlot.baseOffset = mergedStart;
+            matchSlot.endOffset = mergedEnd;
+            matchSlot.lastTouchGen = ++this._gen;
+            this.mergedPackets += 1;
+            this.bytesCoalesced += len;
+            if (wantShadow) { this.lastEnqueueDeferredShadow = true; this.shadowMergedPackets += 1; }
+            return true;
           }
         }
         this._flushSlot(matchSlot, true);
+        target = matchSlot;
+      } else if (touchCount >= 2) {
+        let unionStart = newStart;
+        let unionEnd = newEnd;
+        let allCompatible = true;
+        for (let t = 0; t < touchCount; t += 1) {
+          const s = slots[touchScratch[t]];
+          if (s.baseOffset < unionStart) unionStart = s.baseOffset;
+          if (s.endOffset > unionEnd) unionEnd = s.endOffset;
+          if (
+            s.queue !== queue ||
+            s.shadowDirty !== wantShadow ||
+            (wantShadow && (s.shadowHost !== shadowHost || s.bufferId !== normBufId))
+          ) {
+            allCompatible = false;
+          }
+        }
+        if (allCompatible && alignUp4(unionEnd - unionStart) <= this._slotCapacity) {
+          const slab = this._ensureSlab();
+          const dstSlot = slots[touchScratch[0]];
+          if (dstSlot.baseOffset > unionStart) {
+            const shift = dstSlot.baseOffset - unionStart;
+            slab.copyWithin(dstSlot.scratchOffset + shift, dstSlot.scratchOffset, dstSlot.scratchOffset + (dstSlot.endOffset - dstSlot.baseOffset));
+          }
+          for (let t = 1; t < touchCount; t += 1) {
+            const other = slots[touchScratch[t]];
+            const otherLen = other.endOffset - other.baseOffset;
+            slab.copyWithin(dstSlot.scratchOffset + (other.baseOffset - unionStart), other.scratchOffset, other.scratchOffset + otherLen);
+            clearSlot(other);
+            this._activeCount -= 1;
+          }
+          copyBytesIntoSlab(slab, dstSlot.scratchOffset + (newStart - unionStart), srcBytes, off, len);
+          dstSlot.baseOffset = unionStart;
+          dstSlot.endOffset = unionEnd;
+          dstSlot.lastTouchGen = ++this._gen;
+          this.mergedPackets += touchCount;
+          this.bytesCoalesced += len;
+          this.bridgeMerges += 1;
+          if (wantShadow) { this.lastEnqueueDeferredShadow = true; this.shadowMergedPackets += touchCount; }
+          return true;
+        }
+        this._flushSlotsInOrder(touchScratch, touchCount, true);
+        target = slots[touchScratch[0]];
+      } else if (bufSlotCount >= this._maxRunsPerBuffer) {
+        this._flushSlot(bufLruSlot, true);
+        target = bufLruSlot;
+      } else {
+        target = freeSlot !== null ? freeSlot : lruSlot;
+        if (target.active) { this._flushSlot(target, true); this.evictions += 1; }
       }
 
-      const target = matchSlot !== null ? matchSlot : freeSlot !== null ? freeSlot : lruSlot;
-      if (target.active) { this._flushSlot(target, true); this.evictions += 1; }
       copyBytesIntoSlab(this._ensureSlab(), target.scratchOffset, srcBytes, off, len);
       target.active = true; target.queue = queue; target.buffer = buffer; target.bufferId = normBufId;
       target.baseOffset = newStart; target.endOffset = newEnd; target.lastTouchGen = ++this._gen;
@@ -284,34 +381,49 @@
     flushBuffer(bufferOrId) {
       if (this._activeCount === 0 || bufferOrId === null || bufferOrId === undefined) return 0;
       const isNum = typeof bufferOrId === 'number';
-      let emitted = 0;
+      const order = this._flushOrderScratch;
+      let count = 0;
       for (let i = 0, k = this._slotCount; i < k; i += 1) {
         const s = this._slots[i];
         if (!s.active) continue;
         if (isNum ? s.bufferId === bufferOrId : s.buffer === bufferOrId) {
-          emitted += this._flushSlot(s, true);
-          if (!isNum || this._activeCount === 0) break;
+          order[count] = i;
+          count += 1;
         }
       }
-      return emitted;
+      return this._flushSlotsInOrder(order, count, true);
     }
 
     flush() {
       if (this._activeCount === 0) return 0;
-      let emitted = 0;
+      const order = this._flushOrderScratch;
+      let count = 0;
       for (let i = 0, k = this._slotCount; i < k; i += 1) {
-        if (this._slots[i].active) emitted += this._flushSlot(this._slots[i], true);
+        if (this._slots[i].active) {
+          order[count] = i;
+          count += 1;
+        }
       }
-      return emitted;
+      return this._flushSlotsInOrder(order, count, true);
     }
 
     flushShadowsOnly() {
       if (this._activeCount === 0) return 0;
-      let flushed = 0;
+      const order = this._flushOrderScratch;
+      let count = 0;
       for (let i = 0, k = this._slotCount; i < k; i += 1) {
-        if (this._slots[i].active && this._slots[i].shadowDirty) { this._flushSlot(this._slots[i], false); flushed += 1; }
+        const s = this._slots[i];
+        if (s.active && s.shadowDirty) {
+          order[count] = i;
+          count += 1;
+        }
       }
-      return flushed;
+      if (count <= 0) return 0;
+      if (count > 1) this._sortSlotIndicesByGen(order, count);
+      for (let i = 0; i < count; i += 1) {
+        this._flushSlot(this._slots[order[i]], false);
+      }
+      return count;
     }
 
     reset(releaseStaging = false) {
@@ -330,10 +442,11 @@
     getStats() {
       return {
         packetsIn: this.packetsIn, flushesOut: this.flushesOut, bytesCoalesced: this.bytesCoalesced,
-        mergedPackets: this.mergedPackets, evictions: this.evictions,
+        mergedPackets: this.mergedPackets, bridgeMerges: this.bridgeMerges, evictions: this.evictions,
         shadowFlushes: this.shadowFlushes, shadowMergedPackets: this.shadowMergedPackets,
         pendingBytes: this.pendingBytes, activeSlots: this._activeCount,
-        slotCount: this._slotCount, capacity: this._slotCapacity, maxNewWriteBytes: this._maxNewWriteBytes,
+        slotCount: this._slotCount, maxRunsPerBuffer: this._maxRunsPerBuffer,
+        capacity: this._slotCapacity, maxNewWriteBytes: this._maxNewWriteBytes,
       };
     }
   }
@@ -341,7 +454,8 @@
   const createWriteBufferBatchRing = (options) => new WriteBufferBatchRing(options);
   const exportedApi = Object.freeze({
     WriteBufferBatchRing, createWriteBufferBatchRing, mirrorCoalescedShadowWrite,
-    WEBGPU_BUFFER_ALIGNMENT, DEFAULT_SLOT_COUNT, MAX_SLOT_COUNT,
+    WEBGPU_BUFFER_ALIGNMENT, DEFAULT_SLOT_COUNT, DEFAULT_MAX_RUNS_PER_BUFFER,
+    DEFAULT_WORKER_SLOT_COUNT, DEFAULT_WORKER_MAX_RUNS_PER_BUFFER, MAX_SLOT_COUNT,
     DEFAULT_SLOT_CAPACITY_BYTES, DEFAULT_MAX_NEW_WRITE_BYTES, MAX_SLOT_CAPACITY_BYTES,
   });
 
