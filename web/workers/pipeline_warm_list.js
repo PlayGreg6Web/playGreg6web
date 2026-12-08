@@ -10,28 +10,29 @@
 // deduplicates identical pipelines (and their modules / layouts) while one is alive, so the title's create
 // then returns the compiled pipeline instead of queueing another compile behind the world-load burst.
 //
-// List format: the PG6W container of runtime/gpu/pipeline_prewarm.h (16-byte header {"PG6W", u32 version,
-// u32 count, u32 0}, then per entry {u8 kind, u8 age, u8 reserved[2], u32 detail_len, u64 key0, u64 key1}
-// + detail) under its own version, so the native loader rejects a browser list instead of misreading it.
-// Kinds: 0 render pipeline, 1 compute pipeline (detail: canonical descriptor JSON), 2 shader module (detail:
-// WGSL), 3 bind group layout, 4 pipeline layout (detail: canonical descriptor JSON). key0 is the content
-// hash; `age` counts the runs an entry went unused. The list holds WGSL from the local shader pack: it stays
-// in OPFS or local run directories and is never committed. A first launch has no profile list: a list shipped
-// next to the shader pack (<pack>.prewarm.pg6w, tools/pack_prewarm_list.py) tops up a missing or smaller one.
+// List format (codec: pipeline_warm_codec.js): the PG6W container of runtime/gpu/pipeline_prewarm.h under its
+// own version. Kinds: 0 render pipeline, 1 compute pipeline (detail: canonical descriptor JSON), 2 shader
+// module (detail: WGSL), 3 bind group layout, 4 pipeline layout (detail: canonical descriptor JSON). key0 is
+// the content hash, key1 a module's pack shader key; `age` counts the runs an entry went unused. The list holds
+// WGSL from the local shader pack: it stays in OPFS or local run directories and is never committed. A first
+// launch has no profile list: a list shipped next to the shader pack (<pack>.prewarm.pg6w,
+// tools/pack_prewarm_list.py) tops up a missing or smaller one. Prewarm's shader modules are released as it goes
+// and a list that does not match the loaded pack is skipped (pipeline_warm_modules.js).
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6PipelineWarmList) and Node CommonJS.
 (function initPlayGta6PipelineWarmList(root) {
-  const WARM_MAGIC = [0x50, 0x47, 0x36, 0x57]; // "PG6W"
-  const WARM_VERSION = 0x102; // browser descriptor list (native lists are 1 / 2)
-  const HEADER_BYTES = 16;
-  const ENTRY_BYTES = 24;
-  const KIND_RENDER = 0;
-  const KIND_COMPUTE = 1;
-  const KIND_MODULE = 2;
-  const KIND_BGL = 3;
-  const KIND_LAYOUT = 4;
-  const MAX_DETAIL_BYTES = 8 * 1024 * 1024;
-  const MAX_FILE_ENTRIES = 1 << 16;
+  const loadSibling = (key, file) =>
+    (root && root[key]) ||
+    (typeof importScripts === 'function' && (() => {
+      try { importScripts(file); } catch (_) { /* resolved below */ }
+      return root && root[key];
+    })()) ||
+    (typeof require === 'function' ? require(file) : null);
+  // PG6W codec (pipeline_warm_codec.js); prewarm's shader modules and the list/pack check (pipeline_warm_modules.js).
+  const codec = loadSibling('PlayGta6PipelineWarmCodec', './pipeline_warm_codec.js');
+  const warmModules = loadSibling('PlayGta6PipelineWarmModules', './pipeline_warm_modules.js');
+  const { WARM_VERSION, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_BGL, KIND_LAYOUT } = codec;
+  const { encodeWarmList, encodeWarmListAsync, decodeWarmList, maybeGunzip } = codec;
 
   const DEFAULTS = Object.freeze({
     maxPipelines: 4096,
@@ -47,6 +48,8 @@
     encodeSliceMs: 4,
     encodeSliceBytes: 512 * 1024,
     storeKey: 'default',
+    maxLiveModules: 64,
+    packWaitMs: 30000,
   });
   const HARD_MAX_IN_FLIGHT = 4;
   const MAX_DESCRIPTOR_CACHE_ENTRIES = 4096;
@@ -59,6 +62,7 @@
   const REF_OUT = { tag: 0, key: '' };
   const SCRATCH_BGLS = [];
   const SCRATCH_DEPS = [];
+  const SCRATCH_MODULE_KEYS = [];
 
   const PIPELINE_METHODS = Object.freeze([
     ['createRenderPipeline', 'render', false],
@@ -315,171 +319,6 @@
     return out;
   }
 
-  function hexToU64(hex) {
-    return BigInt('0x' + hex);
-  }
-
-  function u64ToHex(v) {
-    return v.toString(16).padStart(16, '0');
-  }
-
-  const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-  const textDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
-
-  function writeHeader(bytes, view, count) {
-    bytes.set(WARM_MAGIC, 0);
-    view.setUint32(4, WARM_VERSION, true);
-    view.setUint32(8, count, true);
-  }
-
-  function writeEntryHeader(view, off, entry, detailLen) {
-    view.setUint8(off, entry.kind);
-    view.setUint8(off + 1, Math.min(255, entry.age | 0));
-    view.setUint32(off + 4, detailLen, true);
-    view.setBigUint64(off + 8, hexToU64(entry.key), true);
-  }
-
-  /**
-   * Encode warm-list entries ({kind, key (16 hex), detail (string), age}) as a PG6W browser list.
-   */
-  function encodeWarmList(entries) {
-    const details = new Array(entries.length);
-    let total = HEADER_BYTES;
-    for (let i = 0; i < entries.length; i += 1) {
-      details[i] = textEncoder.encode(entries[i].detail);
-      total += ENTRY_BYTES + details[i].byteLength;
-    }
-    const bytes = new Uint8Array(total);
-    const view = new DataView(bytes.buffer);
-    writeHeader(bytes, view, entries.length);
-    let off = HEADER_BYTES;
-    for (let i = 0; i < entries.length; i += 1) {
-      writeEntryHeader(view, off, entries[i], details[i].byteLength);
-      off += ENTRY_BYTES;
-      bytes.set(details[i], off);
-      off += details[i].byteLength;
-    }
-    return bytes;
-  }
-
-  /**
-   * Time-sliced / byte-chunked async PG6W encoder: yields between slices so multi-megabyte shader
-   * lists never stall the GPU worker thread for 50-300 ms during periodic OPFS persistence.
-   * Returns null if cancelled mid-encode; otherwise returns exact PG6W bytes (gzipped if enabled).
-   */
-  async function encodeWarmListAsync(entries, opts = {}) {
-    const sliceMs =
-      typeof opts.sliceMs === 'number' && Number.isFinite(opts.sliceMs) && opts.sliceMs >= 0
-        ? opts.sliceMs
-        : DEFAULTS.encodeSliceMs;
-    const sliceBytes =
-      typeof opts.sliceBytes === 'number' && Number.isFinite(opts.sliceBytes) && opts.sliceBytes > 0
-        ? Math.floor(opts.sliceBytes)
-        : DEFAULTS.encodeSliceBytes;
-    const now = typeof opts.now === 'function' ? opts.now : defaultNow;
-    const yieldFn = typeof opts.yieldFn === 'function' ? opts.yieldFn : null;
-    const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : null;
-    const gzip = opts.compress === true && typeof opts.gzip === 'function' ? opts.gzip : null; // off-thread
-    const canStreamGzip =
-      !gzip &&
-      opts.compress === true &&
-      typeof CompressionStream !== 'undefined' &&
-      typeof Response !== 'undefined' &&
-      typeof Blob !== 'undefined';
-
-    const hdr = new Uint8Array(HEADER_BYTES);
-    writeHeader(hdr, new DataView(hdr.buffer), entries.length);
-    const chunks = [hdr];
-    let total = HEADER_BYTES;
-    let sliceStart = now();
-    let bytesInSlice = 0;
-    for (let i = 0; i < entries.length; i += 1) {
-      if (isCancelled && isCancelled()) return null;
-      const e = entries[i];
-      const detailBytes = textEncoder.encode(e.detail);
-      const entryHdr = new Uint8Array(ENTRY_BYTES);
-      writeEntryHeader(new DataView(entryHdr.buffer), 0, e, detailBytes.byteLength);
-      chunks.push(entryHdr, detailBytes);
-      const added = ENTRY_BYTES + detailBytes.byteLength;
-      total += added;
-      bytesInSlice += added;
-      if (yieldFn && i + 1 < entries.length && (bytesInSlice >= sliceBytes || (sliceMs > 0 && now() - sliceStart >= sliceMs))) {
-        await yieldFn();
-        if (isCancelled && isCancelled()) return null;
-        sliceStart = now();
-        bytesInSlice = 0;
-      }
-    }
-    if (canStreamGzip) {
-      // Stream chunks directly into Blob -> CompressionStream without allocating a 96 MiB contiguous buffer.
-      const stream = new Blob(chunks).stream().pipeThrough(new CompressionStream('gzip'));
-      return new Uint8Array(await new Response(stream).arrayBuffer());
-    }
-    const bytes = new Uint8Array(total);
-    let off = 0;
-    sliceStart = now();
-    bytesInSlice = 0;
-    for (let i = 0; i < chunks.length; i += 1) {
-      if (isCancelled && isCancelled()) return null;
-      const chunk = chunks[i];
-      chunks[i] = null;
-      bytes.set(chunk, off);
-      off += chunk.byteLength;
-      bytesInSlice += chunk.byteLength;
-      if (yieldFn && i + 1 < chunks.length && (bytesInSlice >= sliceBytes || (sliceMs > 0 && now() - sliceStart >= sliceMs))) {
-        await yieldFn();
-        if (isCancelled && isCancelled()) return null;
-        sliceStart = now();
-        bytesInSlice = 0;
-      }
-    }
-    return gzip ? gzip(bytes).catch(() => encodeWarmListAsync(entries, { ...opts, gzip: null })) : bytes;
-  }
-
-  /**
-   * Parse a PG6W browser list. Returns {ok, entries, error}; entries as for encodeWarmList.
-   */
-  function decodeWarmList(input) {
-    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-    if (bytes.byteLength < HEADER_BYTES) return { ok: false, entries: [], error: 'truncated header' };
-    for (let i = 0; i < 4; i += 1) {
-      if (bytes[i] !== WARM_MAGIC[i]) return { ok: false, entries: [], error: 'bad magic' };
-    }
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const version = view.getUint32(4, true);
-    if (version !== WARM_VERSION) {
-      return { ok: false, entries: [], error: `unsupported version ${version}` };
-    }
-    const count = view.getUint32(8, true);
-    if (count > MAX_FILE_ENTRIES) return { ok: false, entries: [], error: 'too many entries' };
-    const entries = [];
-    let off = HEADER_BYTES;
-    for (let i = 0; i < count; i += 1) {
-      if (off + ENTRY_BYTES > bytes.byteLength) return { ok: false, entries: [], error: 'truncated entry' };
-      const kind = view.getUint8(off);
-      const age = view.getUint8(off + 1);
-      const len = view.getUint32(off + 4, true);
-      const key = u64ToHex(view.getBigUint64(off + 8, true));
-      off += ENTRY_BYTES;
-      if (kind > KIND_LAYOUT || len > MAX_DETAIL_BYTES || off + len > bytes.byteLength) {
-        return { ok: false, entries: [], error: 'bad entry' };
-      }
-      const detail = textDecoder.decode(bytes.subarray(off, off + len));
-      off += len;
-      entries.push({ kind, key, detail, age });
-    }
-    return { ok: true, entries, error: null };
-  }
-
-  async function maybeGunzip(bytes) {
-    if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-      if (typeof DecompressionStream === 'undefined') throw new Error('gzip list without DecompressionStream');
-      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-      return new Uint8Array(await new Response(stream).arrayBuffer());
-    }
-    return bytes;
-  }
-
   // OPFS store: <OPFS_DIR>/<key>.pg6w. Null when OPFS is unavailable.
   function createOpfsStore() {
     const storage = typeof navigator !== 'undefined' ? navigator.storage : null;
@@ -514,7 +353,9 @@
      *   enabled, maxPipelines, maxModuleBytes, maxInFlight (<= 4), maxAge, startDelayMs, pollMs, quietMs,
      *   saveIntervalMs, maxSaveDeferMs, logIntervalMs, storeKey, store ({load, save}), url (list to fetch when the store
      *   has none), packUrl (pack-shipped list, used when it has more pipelines), exportUrl (POST target for each save),
-     *   fetch, isTitleBusy(), now(), logger, setTimeout / clearTimeout, compress (gzip saved lists, default true).
+     *   fetch, isTitleBusy(), now(), logger, setTimeout / clearTimeout, compress (gzip saved lists, default true),
+     *   maxLiveModules (prewarm's live shader modules), packReady() / packWaitMs / packWgsl(packKeyHex) -> WGSL or
+     *   null (a loaded list whose modules mostly differ from the pack's WGSL is skipped).
      */
     constructor(options = {}) {
       const o = options && typeof options === 'object' ? options : {};
@@ -561,11 +402,18 @@
             ? () => new Promise((r) => setImmediate(r))
             : () => Promise.resolve();
       this._compress = o.compress !== false;
+      this._maxLiveModules = Math.max(1, Math.floor(num(o.maxLiveModules, DEFAULTS.maxLiveModules)));
+      this._packReady = typeof o.packReady === 'function' ? o.packReady : null;
+      this._packWgsl = typeof o.packWgsl === 'function' ? o.packWgsl : null;
+      this._packCheckRun = null;
+      this._packWaitMs = num(o.packWaitMs, DEFAULTS.packWaitMs);
+      this._packChecks = []; // list sources ('list' | 'pack') not yet checked against the pack
       this._gzip = typeof o.gzip === 'function' ? o.gzip : null; // gzip(bytes) off this thread
 
       // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON (or lazy info).
       this._modules = new Map();
       this._moduleBytes = 0;
+      this._modulePack = new Map(); // module hash -> pack shader key (16 hex)
       this._bgls = new Map();
       this._layouts = new Map();
       // Bounded descriptor dedupe caches so repeated BGL / PipelineLayout creates do zero allocations.
@@ -580,7 +428,7 @@
       // Per-device state.
       this._device = null;
       this._orig = null;
-      this._moduleInfo = new WeakMap(); // GPUShaderModule -> {code, hash}
+      this._moduleInfo = new WeakMap(); // GPUShaderModule -> {code, hash, pack}
       this._bglInfo = new WeakMap(); // GPUBindGroupLayout -> {key, json, snapshot}
       this._layoutInfo = new WeakMap(); // GPUPipelineLayout -> {key, json, snapshot, bgls}
       this._built = new Map(); // key -> prewarmed pipeline (kept alive until the title creates it)
@@ -603,6 +451,7 @@
         const m = this._moduleInfo.get(v);
         if (m) {
           const h = this._moduleHash(m);
+          if (m.pack === undefined) m.pack = warmModules.normalizePackKey(v.__pg6Shader && v.__pg6Shader.hash);
           SCRATCH_DEPS.push(m, h);
           out.tag = 0x6d; // 'm'
           out.key = h;
@@ -650,6 +499,7 @@
         hits: 0, titleFirst: 0, raced: 0, titleCreates: 0, titleCreatesDuringPrewarm: 0, pausedMs: 0,
         firstPrewarmMs: null, lastPrewarmMs: null,
         saves: 0, savedEntries: 0, savedBytes: 0, saveError: null, deviceAttaches: 0,
+        packMatch: null, packSkipped: 0, modulesCreated: 0, modulesRecreated: 0, modulesPeakLive: 0,
       };
     }
 
@@ -673,7 +523,7 @@
         }
         this._device = device;
         this._orig = orig;
-        this._session = { modules: new Map(), bgls: new Map(), layouts: new Map() };
+        this._session = { modules: new warmModules.WarmModulePool({ maxLive: this._maxLiveModules }), bgls: new Map(), layouts: new Map() };
         this._installWrappers(device, orig);
         this.stats.deviceAttaches += 1;
         if (this.stats.deviceAttaches === 1) {
@@ -803,6 +653,7 @@
       this._device = null;
       this._orig = null;
       this._built.clear();
+      this._releaseModules();
       this._session = null;
       this._titlePending = 0;
     }
@@ -874,6 +725,7 @@
             this._modules.set(SCRATCH_DEPS[i + 1], info.code);
             this._moduleBytes += info.code.length;
           }
+          if (info.pack) this._modulePack.set(SCRATCH_DEPS[i + 1], info.pack);
         } else if (!this._layouts.has(info.key)) {
           this._layouts.set(info.key, info.json !== null ? info.json : info);
           for (let b = 0; b < info.bgls.length; b += 1) {
@@ -1009,6 +861,10 @@
             this.stats.pausedMs += now - this._busySinceMs;
             this._busySinceMs = null;
           }
+          if (this._packChecks.length > 0 && !this._checkPack(now)) {
+            this._schedule(this._pollMs * 10);
+            return;
+          }
           while (this._inFlight() < this._maxInFlight && this._queueHead < this._queue.length) {
             const key = this._queue[this._queueHead];
             this._queue[this._queueHead] = null;
@@ -1017,15 +873,58 @@
             if (entry && entry.state === 'queued' && !entry.titleSeen) this._startBuild(key, entry);
           }
         }
-      } else if (!this._doneLogged && this._queue.length > 0) {
-        this._doneLogged = true;
-        this._log('prewarm done');
+      } else if (this._queue.length > 0) {
+        // Compiled pipelines do not need their modules: drop prewarm's references once the queue is done.
+        this._releaseModules();
+        if (!this._doneLogged) {
+          this._doneLogged = true;
+          this._log('prewarm done');
+        }
       }
       this._wakeIfNeeded();
     }
 
     _inFlight() {
       return this.stats.prewarmStarted - this.stats.prewarmed - this.stats.prewarmFailed;
+    }
+
+    _releaseModules() {
+      const pool = this._session && this._session.modules;
+      if (!pool || (pool.size === 0 && !pool.counted)) return;
+      this.stats.modulesCreated += pool.stats.created;
+      this.stats.modulesRecreated += pool.stats.recreated;
+      this.stats.modulesPeakLive = Math.max(this.stats.modulesPeakLive, pool.stats.peakLive);
+      this._session.modules = new warmModules.WarmModulePool({ maxLive: this._maxLiveModules });
+      pool.clear();
+    }
+
+    // Skip a loaded list whose modules mostly differ from the loaded pack's WGSL (made by another translator).
+    // False until checked: waits for the pack index (at most packWaitMs after the start delay), then compares.
+    _checkPack(now) {
+      if (this._packCheckRun) return false;
+      const ready = this._packReady ? Boolean(this._packReady()) : false;
+      if (!ready && this._packReady && now - this._attachMs < this._startDelayMs + this._packWaitMs) return false;
+      const src = this._packChecks.shift();
+      if (!ready || !this._packWgsl) return this._packChecks.length === 0;
+      const loaded = [];
+      for (const e of this._pipelines.values()) if (e.src === src && e.state === 'queued') loaded.push(e);
+      this._packCheckRun = warmModules
+        .samplePackMatch(loaded, this._modules, this._modulePack, this._packWgsl)
+        .then((res) => {
+          if (res.share !== null) this.stats.packMatch = Math.round(res.share * 100);
+          if (res.ok || this._destroyed) return;
+          for (let i = 0; i < loaded.length; i += 1) if (loaded[i].state === 'queued') loaded[i].state = 'failed';
+          this.stats.packSkipped += loaded.length;
+          if (this._logger && typeof this._logger.warn === 'function') {
+            this._logger.warn(`[prewarm] list does not match this pack (${this.stats.packMatch}% of entries)`);
+          }
+        })
+        .catch(() => {})
+        .then(() => {
+          this._packCheckRun = null;
+          this._schedule(0);
+        });
+      return false;
     }
 
     // Recreate the modules / layouts of `json` with the original (unrecorded) device methods.
@@ -1035,14 +934,10 @@
       const session = this._session;
       const make = (tag, key) => {
         if (tag === 'm') {
-          let mod = session.modules.get(key);
-          if (!mod) {
-            const code = this._modules.get(key);
-            if (code === undefined) throw new Error('module missing from list');
-            mod = orig.createShaderModule.call(dev, { code });
-            session.modules.set(key, mod);
-          }
-          return mod;
+          const code = this._modules.get(key);
+          if (code === undefined) throw new Error('module missing from list');
+          SCRATCH_MODULE_KEYS.push(key);
+          return session.modules.acquire(key, () => orig.createShaderModule.call(dev, { code }));
         }
         if (tag === 'b') {
           let bgl = session.bgls.get(key);
@@ -1091,12 +986,26 @@
       if (this.stats.firstPrewarmMs === null) this.stats.firstPrewarmMs = this._now();
       let desc = null;
       const scoped = typeof dev.pushErrorScope === 'function' && typeof dev.popErrorScope === 'function';
+      const pool = this._session.modules;
+      if (!pool.counted) {
+        // Remaining uses: this pipeline plus every queued one, so a module is dropped after its last user.
+        pool.counted = true;
+        pool.retain(warmModules.moduleRefs(entry.json));
+        for (let i = this._queueHead; i < this._queue.length; i += 1) {
+          const q = this._queue[i] !== null ? this._pipelines.get(this._queue[i]) : null;
+          if (q && q.state === 'queued' && !q.titleSeen) pool.retain(warmModules.moduleRefs(q.json));
+        }
+      }
       if (scoped) dev.pushErrorScope('validation');
+      SCRATCH_MODULE_KEYS.length = 0;
       try {
         desc = this._materialize(entry.json);
       } catch (_) {
         desc = null;
       }
+      // The descriptor holds this pipeline's modules until the create call; the pool keeps shared ones.
+      pool.release(SCRATCH_MODULE_KEYS);
+      SCRATCH_MODULE_KEYS.length = 0;
       const scope = scoped ? Promise.resolve(dev.popErrorScope()).catch(() => null) : Promise.resolve(null);
       const finish = (pipeline) => {
         if (pipeline) {
@@ -1175,13 +1084,13 @@
         let bytes = this._store ? await this._store.load(this._storeKey) : null;
         if (bytes) this.stats.loadedFrom = 'store';
         else if (this._url && (bytes = await this._fetchList(this._url))) this.stats.loadedFrom = 'url';
-        const n = bytes && bytes.byteLength > 0 ? this.loadWarmList(await maybeGunzip(bytes)) : 0;
+        const n = bytes && bytes.byteLength > 0 ? this.loadWarmList(await maybeGunzip(bytes), 'list') : 0;
         // Pack-shipped list: queued after the profile's (known keys skipped), same throttle and title-busy gate.
         const pack = this._packUrl ? await this._fetchList(this._packUrl).catch(() => null) : null;
         const parsed = pack && pack.byteLength > 0 ? decodeWarmList(await maybeGunzip(pack)) : null;
         if (parsed && !parsed.ok) this.stats.loadError = `pack: ${parsed.error}`;
         else if (parsed && parsed.entries.filter((e) => e.kind <= KIND_COMPUTE).length > n) {
-          this.stats.packLoaded = this._queueEntries(parsed.entries);
+          this.stats.packLoaded = this._queueEntries(parsed.entries, 'pack');
           this.stats.loadedFrom = this.stats.loadedFrom ? `${this.stats.loadedFrom}+pack` : 'pack';
         }
         if (this.stats.loadedFrom) this._log(`loaded ${this.stats.loaded} pipelines from ${this.stats.loadedFrom}`);
@@ -1193,14 +1102,14 @@
     }
 
     /** Queue the pipelines of a decoded list (bytes). Returns how many were queued. */
-    loadWarmList(bytes) {
+    loadWarmList(bytes, src = 'list') {
       const parsed = decodeWarmList(bytes);
-      if (parsed.ok) return this._queueEntries(parsed.entries);
+      if (parsed.ok) return this._queueEntries(parsed.entries, src);
       this.stats.loadError = parsed.error;
       return 0;
     }
 
-    _queueEntries(entries) {
+    _queueEntries(entries, src) {
       if (this._pipelines.size >= this._maxPipelines) return 0;
       let queued = 0;
       for (let i = 0; i < entries.length; i += 1) {
@@ -1210,6 +1119,7 @@
             this._modules.set(e.key, e.detail);
             this._moduleBytes += e.detail.length;
           }
+          if (e.pack && !this._modulePack.has(e.key)) this._modulePack.set(e.key, e.pack);
         } else if (e.kind === KIND_BGL) {
           this._bgls.set(e.key, e.detail);
         } else if (e.kind === KIND_LAYOUT) {
@@ -1220,12 +1130,13 @@
         const e = entries[i];
         if ((e.kind !== KIND_RENDER && e.kind !== KIND_COMPUTE) || this._pipelines.has(e.key)) continue;
         this._pipelines.set(e.key, {
-          kind: e.kind, json: e.detail, snapshot: null, age: e.age, loaded: true, titleSeen: false, state: 'queued',
+          kind: e.kind, json: e.detail, snapshot: null, age: e.age, loaded: true, titleSeen: false, state: 'queued', src,
         });
         this._queue.push(e.key);
         queued += 1;
       }
       if (queued > 0) {
+        if (this._packChecks.indexOf(src) < 0) this._packChecks.push(src);
         this.stats.loaded += queued;
         this._revision += 1;
         this._wakeIfNeeded();
@@ -1269,7 +1180,12 @@
         for (let r = 0; r < refs.length; r += 2) if (refs[r] === 'b') bgls.add(refs[r + 1]);
       }
       const out = [];
-      for (const m of mods) if (this._modules.has(m)) out.push({ kind: KIND_MODULE, key: m, detail: this._modules.get(m), age: 0 });
+      for (const m of mods) {
+        if (!this._modules.has(m)) continue;
+        const e = { kind: KIND_MODULE, key: m, detail: this._modules.get(m), age: 0 };
+        if (this._modulePack.has(m)) e.pack = this._modulePack.get(m);
+        out.push(e);
+      }
       for (const b of bgls) {
         const bj = this._getBglJson(b);
         if (bj !== undefined) out.push({ kind: KIND_BGL, key: b, detail: bj, age: 0 });
@@ -1387,6 +1303,7 @@
         titlePending: this._titlePending,
         listModules: this._modules.size,
         listModuleBytes: this._moduleBytes,
+        liveModules: this._session ? this._session.modules.size : 0,
       };
     }
 
@@ -1405,7 +1322,7 @@
           `queued=${s.queued} inFlight=${s.inFlight} hits=${s.hits} titleFirst=${s.titleFirst} raced=${s.raced} ` +
           `recorded=${s.recorded} unrecorded=${s.unrecordedAuto}/${s.unrecordedOther} ` +
           `titleCreates=${s.titleCreates} titlePending=${s.titlePending} ` +
-          `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries}` +
+          `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries} liveModules=${s.liveModules}` +
           (s.saveError ? ` saveError=${s.saveError}` : '')
       );
     }
@@ -1454,6 +1371,16 @@
             // lazy_pso_compile.js: with lazyPso enabled, held speculative PSOs are not title work.
             if (cache && cache._lazyPso && cache._lazyPso.enabled) return cache._lazyPso.isDemandBusy(cache);
             return Boolean(cache && ((cache._inFlight | 0) > 0 || (cache._queue && cache._queue.length > 0)));
+          },
+          // The processor's pack (wgsl_pack_loader.js WgslPackCache); list modules carry 16-hex pack keys.
+          packReady: () => {
+            const processor = getProcessor();
+            const pack = processor && processor.wgslPackCache;
+            return Boolean(pack && typeof pack.getWgslAsync === 'function' && pack._shaderEntries && pack._shaderEntries.size > 0);
+          },
+          packWgsl: (key) => {
+            const pack = getProcessor().wgslPackCache;
+            return pack.hasShader(`0x${key}`) ? pack.getWgslAsync(`0x${key}`) : null;
           },
           logger: (options && options.logger) || (typeof console !== 'undefined' ? console : null),
         });

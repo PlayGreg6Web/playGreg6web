@@ -452,6 +452,9 @@ test('pipeline_warm_list.js works in classic Web Worker importScripts global sco
   };
   sandbox.globalThis = sandbox;
   sandbox.self = sandbox;
+  // Sibling modules (codec, prewarm modules) load through importScripts like in the GPU worker.
+  sandbox.importScripts = (rel) =>
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'web', 'workers', rel), 'utf8'), sandbox);
   vm.createContext(sandbox);
   vm.runInContext(src, sandbox);
   vm.runInContext(src, sandbox); // repeated importScripts must not throw

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ship a browser pipeline warm list next to a shader pack as `<pack>.prewarm.pg6w` (#2419).
 
-    python tools/pack_prewarm_list.py <saved warm list .pg6w>... --pack <dir>/merged.wgsl.pack [--merge-existing] [--json]
+    python tools/pack_prewarm_list.py <saved warm list .pg6w>... --pack <dir>/merged.wgsl.pack [--merge-existing] [--force] [--json]
     python tools/pack_prewarm_list.py <saved warm list .pg6w>... --out <file> [--merge-existing]
 
 The input is a list the browser saved in a previous run (web/workers/pipeline_warm_list.js: PG6W
@@ -22,6 +22,12 @@ The result respects the worker's prewarm caps (web/workers/pipeline_warm_list.js
 pipelines and 96 MiB of shader module source over the modules they reference. Past a cap the earliest-ranked
 pipelines are kept (a prefix of the union order). Modules, bind group layouts and pipeline layouts are
 written only when a kept pipeline references them.
+
+With `--pack` the list is checked against that pack first. Pipeline keys hash the WGSL, so a list saved with
+another translator shares no pipeline with the pack and would only queue useless compiles. A pipeline matches
+when one of its shader modules is byte-identical to a pack shader (ignoring the subgroup diagnostic the browser
+inserts); under 50% matching pipelines the tool refuses, `--force` writes the list anyway. Matched modules get
+their pack shader key in the entry's key1, so the browser can re-check the list against the pack it loads.
 
 The list holds WGSL and descriptors derived from the user's game: the output must stay next to the local
 shader pack (gitignored work/ or a path outside the repository). Writing to a tracked path is refused.
@@ -56,6 +62,12 @@ SIDECAR_SUFFIX = ".prewarm.pg6w"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REF_RE = re.compile(rb'\{"\$([mbl])":"([0-9a-f]{16})"\}')
 REF_KINDS = {b"m": KIND_MODULE, b"b": KIND_BGL, b"l": KIND_LAYOUT}
+PACK_MAGIC = b"WGPK"
+PACK_HEADER = struct.Struct("<4sIII")
+PACK_ENTRY_V1 = struct.Struct("<QB3sII")  # hash, stage, reserved, offset, length (tools/inspect_wgsl_pack.py)
+PACK_ENTRY_V2 = struct.Struct("<QB3sIQ")  # hash, stage, reserved, length, offset
+SUBGROUP_DIAGNOSTIC = b"\ndiagnostic(off, subgroup_uniformity);"  # inserted by the browser when absent
+MIN_PACK_MATCH = 0.5
 
 
 class PrewarmListError(ValueError):
@@ -188,6 +200,68 @@ def union_warm_lists(
     return out, {"duplicates": duplicates, "dropped": len(dropped)}
 
 
+def read_pack_toc(pack: Path) -> list[tuple[int, int, int]]:
+    """(shader key, offset, length) of every entry of a WGPK v1/v2 pack (header and entry table only)."""
+    with pack.open("rb") as fh:
+        head = fh.read(PACK_HEADER.size)
+        if len(head) < PACK_HEADER.size or head[:4] != PACK_MAGIC:
+            raise PrewarmListError(f"not a WGPK shader pack: {pack.name}")
+        _, version, count, _ = PACK_HEADER.unpack(head)
+        if version not in (1, 2):
+            raise PrewarmListError(f"unsupported WGPK version {version}: {pack.name}")
+        rec = PACK_ENTRY_V2 if version == 2 else PACK_ENTRY_V1
+        table = fh.read(rec.size * count)
+    if len(table) < rec.size * count:
+        raise PrewarmListError(f"truncated WGPK entry table: {pack.name}")
+    out = []
+    for i in range(count):
+        key, _stage, _res, a, b = rec.unpack_from(table, i * rec.size)
+        out.append((key, a, b) if version == 1 else (key, b, a))
+    return out
+
+
+def _normalize_wgsl(code: bytes) -> bytes:
+    return code.replace(SUBGROUP_DIAGNOSTIC, b"")
+
+
+def match_pack(entries: list[Entry], pack: Path) -> tuple[list[Entry], dict[str, int]]:
+    """Check the list's modules against the pack's WGSL; stamp matched modules' pack keys into key1.
+
+    Returns (entries, stats): `matched` of `checked` pipelines (with module references) have a module whose
+    WGSL equals a pack shader's, and `match_pct` is their share (100 when nothing was checked).
+    """
+    wanted: dict[int, set[bytes]] = {}
+    for e in entries:
+        if e.kind == KIND_MODULE:
+            norm = _normalize_wgsl(e.detail)
+            for length in (len(norm), len(norm) + len(SUBGROUP_DIAGNOSTIC)):
+                wanted.setdefault(length, set()).add(norm)
+    found: dict[bytes, int] = {}
+    with pack.open("rb") as fh:
+        for key, offset, length in read_pack_toc(pack):
+            if length not in wanted:
+                continue
+            fh.seek(offset)
+            norm = _normalize_wgsl(fh.read(length))
+            if norm in wanted[length]:
+                found.setdefault(norm, key)
+    module_key = {e.key0: found.get(_normalize_wgsl(e.detail)) for e in entries if e.kind == KIND_MODULE}
+    out = [
+        e._replace(key1=module_key[e.key0]) if e.kind == KIND_MODULE and module_key.get(e.key0) is not None else e
+        for e in entries
+    ]
+    checked = matched = 0
+    for e in entries:
+        if e.kind not in PIPELINE_KINDS:
+            continue
+        mods = [k for kind, k in _refs(e.detail) if kind == KIND_MODULE]
+        if mods:
+            checked += 1
+            matched += any(module_key.get(k) is not None for k in mods)
+    pct = 100 if checked == 0 else int(100 * matched / checked)
+    return out, {"checked": checked, "matched": matched, "match_pct": pct}
+
+
 def _refuse_tracked_path(out: Path) -> None:
     try:
         rel = out.resolve().relative_to(REPO_ROOT)
@@ -200,7 +274,9 @@ def _refuse_tracked_path(out: Path) -> None:
         raise PrewarmListError("refusing to write a game-derived list to a tracked repository path")
 
 
-def write_sidecar(srcs: list[Path], out: Path, merge_existing: bool = False) -> dict[str, int]:
+def write_sidecar(
+    srcs: list[Path], out: Path, merge_existing: bool = False, pack: Path | None = None, force: bool = False
+) -> dict[str, int]:
     lists = [parse_warm_list(src.read_bytes()) for src in srcs]
     if merge_existing and out.is_file():
         lists.append(parse_warm_list(out.read_bytes()))
@@ -208,6 +284,20 @@ def write_sidecar(srcs: list[Path], out: Path, merge_existing: bool = False) -> 
     counts = count_kinds(entries)
     if counts["pipelines"] == 0:
         raise PrewarmListError("list has no pipelines")
+    if pack is not None:
+        try:
+            entries, match = match_pack(entries, pack)
+        except PrewarmListError as err:
+            if not force:
+                raise
+            print(f"[prewarm] warning: {err}; list not checked against the pack (--force)", file=sys.stderr)
+            match = {"checked": 0, "matched": 0, "match_pct": -1}
+        stats.update(match)
+        if 0 <= match["match_pct"] < MIN_PACK_MATCH * 100:
+            msg = f"list does not match this pack ({match['match_pct']}% of entries)"
+            if not force:
+                raise PrewarmListError(f"{msg}; it was saved with another translator (--force writes it anyway)")
+            print(f"[prewarm] warning: {msg}; written anyway (--force)", file=sys.stderr)
     _refuse_tracked_path(out)
     data = gzip.compress(encode_warm_list(entries), mtime=0)
     tmp = out.with_name(out.name + ".tmp")
@@ -227,6 +317,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--merge-existing", action="store_true", help=f"also fold in the current output (<pack>{SIDECAR_SUFFIX}) if present"
     )
+    ap.add_argument(
+        "--force", action="store_true", help="write the list even when it does not match --pack (or the pack is unreadable)"
+    )
     ap.add_argument("--json", action="store_true", help="print the counts as JSON")
     args = ap.parse_args(argv)
     if args.pack is not None and not args.pack.is_file():
@@ -234,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     out = args.out if args.out is not None else Path(str(args.pack) + SIDECAR_SUFFIX)
     try:
-        counts = write_sidecar(args.warm_list, out, args.merge_existing)
+        counts = write_sidecar(args.warm_list, out, args.merge_existing, args.pack, args.force)
     except (OSError, PrewarmListError, gzip.BadGzipFile) as err:
         print(f"[prewarm] {err}", file=sys.stderr)
         return 1
@@ -244,7 +337,9 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"[prewarm] {counts['pipelines']} pipelines ({counts['render']} render, {counts['compute']} compute), "
             f"{counts['module']} modules, {counts['bytes']} bytes from {counts['inputs']} lists "
-            f"({counts['duplicates']} duplicates, {counts['dropped']} over cap) -> {out.name}"
+            f"({counts['duplicates']} duplicates, {counts['dropped']} over cap)"
+            + (f", {counts['match_pct']}% match the pack" if counts.get("match_pct", -1) >= 0 else "")
+            + f" -> {out.name}"
         )
     return 0
 

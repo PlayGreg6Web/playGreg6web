@@ -41,6 +41,20 @@ def module(key, size=10):
     return (MODULE, key, "x" * size, 0)
 
 
+def synthetic_pack(shaders, version=1):
+    """WGPK pack (layout of tools/inspect_wgsl_pack.py) holding synthetic (key, WGSL text) shaders."""
+    rec = struct.Struct("<QB3sIQ" if version == 2 else "<QB3sII")
+    offset = 16 + rec.size * len(shaders)
+    table, data = b"", b""
+    for key, text in shaders:
+        raw = text.encode()
+        fields = (len(raw), offset) if version == 2 else (offset, len(raw))
+        table += rec.pack(key, 0, b"\0\0\0", *fields)
+        data += raw
+        offset += len(raw)
+    return struct.pack("<4sIII", b"WGPK", version, len(shaders), 0) + table + data
+
+
 def pipeline_keys(data):
     return [e.key0 for e in ppl.parse_warm_list(data) if e.kind in ppl.PIPELINE_KINDS]
 
@@ -66,12 +80,15 @@ class PackPrewarmListTests(unittest.TestCase):
             src = Path(tmp) / "saved.pg6w"
             src.write_bytes(raw)
             pack = Path(tmp) / "merged.wgsl.pack"
-            pack.write_bytes(b"WGPK")
+            pack.write_bytes(synthetic_pack([(0x51, "other"), (0x52, "wgsl a")]))
             self.assertEqual(ppl.main([str(src), "--pack", str(pack)]), 0)
             out = Path(str(pack) + ".prewarm.pg6w")
             data = out.read_bytes()
             self.assertEqual(data[:2], b"\x1f\x8b")
-            self.assertEqual(gzip.decompress(data), raw)
+            # The matched module carries its pack shader key in key1; everything else is unchanged.
+            stamped = [e._replace(key1=0) for e in ppl.parse_warm_list(data)]
+            self.assertEqual(ppl.encode_warm_list(stamped), raw)
+            self.assertEqual([e.key1 for e in ppl.parse_warm_list(data) if e.kind == MODULE], [0x52])
             counts = ppl.summarize_warm_list(data)
             self.assertEqual((counts["pipelines"], counts["render"], counts["module"]), (3, 2, 1))
 
@@ -176,6 +193,53 @@ class PackPrewarmListTests(unittest.TestCase):
             out = Path(tmp) / "pack.prewarm.pg6w"
             self.assertEqual(ppl.main([str(src), "--out", str(out), "--merge-existing"]), 0)
             self.assertEqual(pipeline_keys(out.read_bytes()), [1, 2])
+
+
+class PackMatchTests(unittest.TestCase):
+    """--pack checks the list against the pack's WGSL (#2419): lists from another translator are refused."""
+
+    LIST = [
+        (MODULE, 0xA, "@vertex fn v() {}", 0),
+        (MODULE, 0xB, "@fragment fn f() {}", 0),
+        (RENDER, 0x1, f'{{"v":{ref("m", 0xA)},"f":{ref("m", 0xB)}}}', 0),
+        (RENDER, 0x2, f'{{"v":{ref("m", 0xA)}}}', 0),
+    ]
+
+    def run_tool(self, pack_bytes, *extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "saved.pg6w"
+            src.write_bytes(warm_list(self.LIST))
+            pack = Path(tmp) / "merged.wgsl.pack"
+            pack.write_bytes(pack_bytes)
+            out = Path(str(pack) + ".prewarm.pg6w")
+            code = ppl.main([str(src), "--pack", str(pack), "--json", *extra])
+            return code, (ppl.parse_warm_list(out.read_bytes()) if out.is_file() else None)
+
+    def test_list_from_another_translator_is_refused_unless_forced(self):
+        old_translator = synthetic_pack([(0x70, "@vertex fn v() { /* new */ }"), (0x71, "@fragment fn f() { /* new */ }")])
+        code, written = self.run_tool(old_translator)
+        self.assertEqual((code, written), (1, None))
+        code, written = self.run_tool(old_translator, "--force")
+        self.assertEqual(code, 0)
+        self.assertEqual([e.key1 for e in written if e.kind == MODULE], [0, 0])
+
+    def test_match_ignores_the_browser_subgroup_diagnostic_and_reads_v2_packs(self):
+        entries = [e for e in ppl.parse_warm_list(warm_list(self.LIST))]
+        entries[0] = entries[0]._replace(detail=b"enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n@vertex fn v() {}")
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "p.wgsl.pack"
+            pack.write_bytes(synthetic_pack([(0x70, "enable subgroups;\n@vertex fn v() {}")], version=2))
+            stamped, stats = ppl.match_pack(entries, pack)
+        self.assertEqual(stats, {"checked": 2, "matched": 2, "match_pct": 100})
+        self.assertEqual([e.key1 for e in stamped if e.kind == MODULE], [0x70, 0])
+
+    def test_partial_match_counts_pipelines_and_unreadable_packs_need_force(self):
+        half = synthetic_pack([(0x71, "@fragment fn f() {}")])
+        code, written = self.run_tool(half)
+        self.assertEqual(code, 0)  # 1 of 2 pipelines = 50%: kept
+        self.assertEqual([e.key1 for e in written if e.kind == MODULE], [0, 0x71])
+        self.assertEqual(self.run_tool(b"WGPK")[0], 1)
+        self.assertEqual(self.run_tool(b"WGPK", "--force")[0], 0)
 
 
 if __name__ == "__main__":
