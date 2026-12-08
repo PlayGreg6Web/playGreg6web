@@ -119,6 +119,8 @@ import browser_screenshots  # noqa: E402
 import browser_thread_state_poll  # noqa: E402
 import browser_cpu_profile  # noqa: E402
 import browser_gpu_trace  # noqa: E402
+import browser_proc_mem  # noqa: E402
+import browser_worker_busy  # noqa: E402
 import chrome_host_memory  # noqa: E402
 import guest_symbols  # noqa: E402
 import stop_message  # noqa: E402
@@ -3628,6 +3630,7 @@ class BrowserSessionResult:
     screenshots: dict[str, Any] | None = None
     screenshot_at: list[str] = field(default_factory=list)
     cpu_profile: dict[str, Any] | None = None
+    proc_mem: dict[str, Any] | None = None
     chrome_trace: dict[str, Any] | None = None
     user_data_dir_persisted: bool = False
 
@@ -6710,6 +6713,7 @@ def run_browser_session(
     pipeline_warm_query: Sequence[tuple[str, str]] = (),
     screenshot_at: Sequence[str] | str | None = None,
     cpu_profile: str | None = None,
+    proc_mem_sample_s: float | None = None,
     chrome_trace: str | None = None,
     boot_options: Mapping[str, Any] | None = None,
     dump_pipelines: bool = False,
@@ -7236,6 +7240,7 @@ def run_browser_session(
             except (CdpError, TimeoutError, OSError):
                 return {}
 
+        proc_mem = browser_proc_mem.ProcMemSampler.create(proc_mem_sample_s, profile_dir, run_dir / f"{log_prefix}{browser_proc_mem.CSV_NAME}")
         while time.monotonic() < end_time and not result.crashed:
             if chrome_proc.poll() is not None:
                 result.crashed = True
@@ -7258,6 +7263,8 @@ def run_browser_session(
                 break
             now = time.monotonic()
             elapsed_now_s = max(0.0, now - nav_start)
+            if proc_mem is not None:
+                proc_mem.tick(elapsed_now_s)
             # Non-overlapping windows: the later trace starts once the earlier one is collected.
             if cpu_profiler is not None and not (chrome_tracer is not None and chrome_tracer.busy()):
                 cpu_profiler.tick(elapsed_now_s)
@@ -7333,6 +7340,7 @@ def run_browser_session(
         if cpu_profiler is not None:
             cpu_profiler.finish(max(0.0, time.monotonic() - nav_start))
             result.cpu_profile = cpu_profiler.report()
+        result.proc_mem = proc_mem.report() if proc_mem is not None else None
         if chrome_tracer is not None:
             # Ends early (and still saves) when the run stopped before the window closed, e.g. on a trap.
             chrome_tracer.finish(max(0.0, time.monotonic() - nav_start))
@@ -8126,6 +8134,9 @@ def build_boot_report(
     if isinstance(session.host_memory, Mapping) and session.host_memory:
         report["host_memory"] = dict(session.host_memory)
         summary["host_memory"] = dict(session.host_memory)
+    if session.proc_mem:
+        report["proc_mem"] = dict(session.proc_mem)
+    report.update(browser_worker_busy.report_fields(session.console_lines, effective_m4_milestones))
     if isinstance(session.screenshots, Mapping) and session.screenshots:
         report["screenshots"] = dict(session.screenshots)
         summary["screenshots"] = dict(session.screenshots)
@@ -9455,6 +9466,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "classifies SetBindGroup2 of unknown ids as [bg_trace] lines; pair with --boot-options "
         "'{\"bind_group_trace\": true}' for the runtime side ([bg_trace_rt]) (#2419)",
     )
+    p.add_argument("--proc-mem-sample-s", type=browser_proc_mem.positive_seconds, metavar="N", help="read-only: every N s sum the private bytes / working set of this run's chrome.exe processes (matched by --user-data-dir) per gpu / renderer / browser / utility, plus machine commit, into procmem.csv; peaks go to report proc_mem. worker_busy in the report needs --rb-trace and/or --gpu-call-timing")
     p.add_argument(
         "--rb-trace",
         action="store_true",
@@ -10151,6 +10163,7 @@ def _run(
             cold_kwargs["allow_stale"] = True
         if args.cpu_profile:
             cold_kwargs["cpu_profile"] = args.cpu_profile
+        cold_kwargs["proc_mem_sample_s"] = args.proc_mem_sample_s
         if args.chrome_trace:
             cold_kwargs["chrome_trace"] = args.chrome_trace
         if pipeline_warm_query:
