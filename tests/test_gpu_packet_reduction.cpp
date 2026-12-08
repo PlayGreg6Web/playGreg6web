@@ -306,20 +306,22 @@ void test_b2_rt_group3_dedup() {
     list.SetComputePipelineState(cpso.get());
 
     list.RtRequireRange(0x1000, 1);
-    list.Dispatch(1, 1, 1);
-    const size_t after_first = enc.size();
+    list.Dispatch(1, 1, 1);  // issues first fault ReadbackBuffer (ends compute pass)
     list.RtRequireRange(0x1000, 1);
-    list.Dispatch(1, 1, 1);
+    list.Dispatch(1, 1, 1);  // re-opens compute pass & binds group 3; readback #1 still in flight (no ReadbackBuffer)
+    const size_t after_second = enc.size();
+    list.RtRequireRange(0x1000, 1);
+    list.Dispatch(1, 1, 1);  // compute pass stays open -> identical RT group 3 deduplicated
     list.Close();
 
     uint32_t g3_sets = 0;
-    for (const Packet& p : decode(enc, after_first)) {
+    for (const Packet& p : decode(enc, after_second)) {
         if (p.opcode == GpuOpcode::SetBindGroup2 && pod<GpuSetBindGroup2Payload>(p).group_index == 3u) {
             ++g3_sets;
         }
     }
-    CHECK(list.stats().rt_dispatches == 2u);
-    CHECK(g3_sets == 0u);  // identical RT group 3 deduplicated on second dispatch
+    CHECK(list.stats().rt_dispatches == 3u);
+    CHECK(g3_sets == 0u);  // identical RT group 3 deduplicated on third dispatch while pass stays open
 }
 
 // ---------------------------------------------------------------------------
