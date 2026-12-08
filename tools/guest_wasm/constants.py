@@ -134,8 +134,11 @@ DEFAULT_PTHREAD_STACK_SIZE_PREFIX = "-sDEFAULT_PTHREAD_STACK_SIZE="
 
 ASSERTIONS_PREFIX = "-sASSERTIONS="
 
+# `arguments` carries the page's runtime argv (web/loader.js: --gpu-budget-mb[-force]=N from
+# ?gpuBudgetMb= or the adaptive tier); without it Emscripten drops Module.arguments and main()
+# sees no flags (#2419: the texture budget stayed at the 768 MiB default).
 BROWSER_BOOT_INCOMING_MODULE_JS_API = (
-    "locateFile,instantiateWasm,mainScriptUrlOrBlob,print,printErr,"
+    "arguments,locateFile,instantiateWasm,mainScriptUrlOrBlob,print,printErr,"
     "preRun,onRuntimeInitialized,noInitialRun,setStatus,onExit"
 )
 

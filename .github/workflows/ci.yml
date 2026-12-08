@@ -229,7 +229,7 @@ jobs:
             -Wl,--wrap=sbrk -sENVIRONMENT=worker \
             -sERROR_ON_UNDEFINED_SYMBOLS=1 -lexports.js \
             --js-library tools/wasm_test_support/host_imports.js \
-            -sINCOMING_MODULE_JS_API=locateFile,instantiateWasm,mainScriptUrlOrBlob,print,printErr,preRun,onRuntimeInitialized,noInitialRun,setStatus,onExit \
+            -sINCOMING_MODULE_JS_API=arguments,locateFile,instantiateWasm,mainScriptUrlOrBlob,print,printErr,preRun,onRuntimeInitialized,noInitialRun,setStatus,onExit \
             -sEXPORTED_RUNTIME_METHODS=wasmMemory,FS,HEAPU8,addRunDependency,removeRunDependency \
             -sEXPORTED_FUNCTIONS=_main,_playgta6_get_input_state_ptr,_playgta6_audio_ring,_playgta6_storage_generation,_playgta6_storage_take_changed \
             -Wl,--undefined=__playgta6_indirect_call \

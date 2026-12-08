@@ -1508,7 +1508,7 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
 
 void apply_wasm_boot_overrides(guest::BootConfig& dst, const WasmBootConfig& src) noexcept {
     if (src.present_pacing_override >= 0) dst.present_pacing = src.present_pacing_override != 0;
-    if (src.gpu_memory_budget_mb_override != 0 && (src.gpu_memory_budget_force || dst.gpu_memory_budget_mb == 0)) dst.gpu_memory_budget_mb = src.gpu_memory_budget_mb_override;
+    if (src.gpu_memory_budget_mb_override != 0 && (src.gpu_memory_budget_force || dst.gpu_memory_budget_mb == 0)) { dst.gpu_memory_budget_mb = src.gpu_memory_budget_mb_override; dst.gpu_memory_budget_source = src.gpu_memory_budget_force ? "override" : "adaptive"; }
 }
 WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
     os::calibrate_heap_growth_profiler();

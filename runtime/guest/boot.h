@@ -564,6 +564,9 @@ struct BootConfig {
     // 2D textures (0 = none; tighter caps of 512 / 256 apply at 70 / 85 percent of the budget), and
     // the soft per-cache bind-group slot budget (0 = unlimited; exceeding it only counts).
     uint32_t gpu_memory_budget_mb = 0;
+    // Where a non-zero gpu_memory_budget_mb came from, for the [texture_budget] boot log (#2419):
+    // null = boot-options.json; "override" / "adaptive" = the page's --gpu-budget-mb[-force] argv.
+    const char* gpu_memory_budget_source = nullptr;
     uint32_t texture_size_cap = 0;
     uint32_t bind_group_slot_budget = 0;
     // #2419: soft bounds of the storage relocation home cache (gpu/reloc_eviction_policy.h): MiB of

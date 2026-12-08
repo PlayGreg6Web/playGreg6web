@@ -6,12 +6,14 @@
 #include <cstdio>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "gpu/frame_time_hist.h"
 #include "gpu/present_pacing.h"
 #include "gpu/present_samples.h"
+#include "gpu/texture_budget.h"
 #include "guest/boot.h"
 #include "os/host_sleep.h"
 #include "wasm_boot.h"
@@ -594,6 +596,36 @@ void test_browser_default_and_explicit_override() {
         apply_wasm_boot_overrides(from_json, forced);
         CHECK(from_json.gpu_memory_budget_mb == 4096);
         CHECK(from_json.present_pacing == true);
+    }
+
+    // #2419: a ?gpuBudgetMb=3072 override (argv --gpu-budget-mb-force=3072) is the runtime's
+    // effective texture budget, even over a boot-options.json budget and with video memory known.
+    {
+        using playgta6::gpu::kDefaultMaxTextureBudgetBytes;
+        using playgta6::gpu::resolve_texture_budget;
+        WasmBootConfig wasm{};
+        CHECK(parse_gpu_budget_mb_arg("--gpu-budget-mb-force=3072", wasm.gpu_memory_budget_mb_override,
+                                      wasm.gpu_memory_budget_force));
+        BootConfig cfg{};
+        CHECK(apply_boot_options_json(R"({"gpu_memory_budget_mb": 768})", cfg));
+        apply_wasm_boot_overrides(cfg, wasm);
+        const auto tb = resolve_texture_budget(cfg.gpu_memory_budget_mb, cfg.gpu_memory_budget_source, 8ull << 30);
+        CHECK(tb.bytes == (3072ull << 20));
+        CHECK(std::string_view(tb.source) == "override");
+
+        BootConfig adaptive_cfg{};
+        WasmBootConfig adaptive{};
+        CHECK(parse_gpu_budget_mb_arg("--gpu-budget-mb=2048", adaptive.gpu_memory_budget_mb_override,
+                                      adaptive.gpu_memory_budget_force));
+        apply_wasm_boot_overrides(adaptive_cfg, adaptive);
+        const auto ta = resolve_texture_budget(adaptive_cfg.gpu_memory_budget_mb, adaptive_cfg.gpu_memory_budget_source, 0);
+        CHECK(ta.bytes == (2048ull << 20) && std::string_view(ta.source) == "adaptive");
+
+        CHECK(std::string_view(resolve_texture_budget(1536, nullptr, 0).source) == "boot_options");
+        const auto tv = resolve_texture_budget(0, nullptr, 1ull << 30);
+        CHECK(tv.bytes == (1ull << 30) / 10 * 6 && std::string_view(tv.source) == "vram");
+        const auto td = resolve_texture_budget(0, nullptr, 0);
+        CHECK(td.bytes == kDefaultMaxTextureBudgetBytes && std::string_view(td.source) == "default");
     }
 }
 

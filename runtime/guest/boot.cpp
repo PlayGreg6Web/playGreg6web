@@ -5509,32 +5509,15 @@ BootResult run_boot(const BootConfig& config) {
     gpu::present_pacer().set_enabled(config.present_pacing);
     gpu::present_pacer().set_honor_interval(config.present_honor_interval);
     {
-        // No budget configured: cap at 768 MiB within Chrome WebGPU's 3.0 GiB local VRAM ceiling
-        // (shared with buffers, render targets, depth/swizzles, Dawn allocator overhead, descriptor
-        // heaps, and the desktop) or 60% of dedicated video memory on smaller GPUs. Starting
-        // lossless LRU reclamation at 80% (~614 MiB -> 68% ~522 MiB) and critical eviction at 92%
-        // (~706 MiB) reclaims cold off-screen textures early enough during sustained 3D world
-        // streaming to stay cleanly under 3.0 GiB with zero mip capping or downscaling. When VRAM
-        // is unknown, fall back to 768 MiB so lossless LRU reclamation is always bounded
-        // (#2419, #663).
-        constexpr uint64_t kDefaultMaxTextureBudgetBytes = 768ull << 20;
-        uint64_t budget = uint64_t{config.gpu_memory_budget_mb} << 20;
-        if (budget == 0) {
-            const uint64_t vram = os::dedicated_video_memory_bytes();
-            const uint64_t scaled = vram / 10 * 6;
-            if (scaled != 0) {
-                budget = std::min<uint64_t>(scaled, kDefaultMaxTextureBudgetBytes);
-                std::fprintf(stderr,
-                             "[gpu] texture budget: %llu MiB (60%% of %llu MiB dedicated video memory, capped at %llu MiB)\n",
-                             static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(vram >> 20),
-                             static_cast<unsigned long long>(kDefaultMaxTextureBudgetBytes >> 20));
-            } else {
-                budget = kDefaultMaxTextureBudgetBytes;
-                std::fprintf(stderr, "[gpu] texture budget: %llu MiB (default browser-parity cap)\n",
-                             static_cast<unsigned long long>(budget >> 20));
-            }
-        }
-        gpu::texture_budget().set_budget_bytes(budget);
+        // #2419: the effective budget and where it came from, logged once so a boot shows whether
+        // ?gpuBudgetMb= / the page's adaptive tier reached the runtime.
+        const gpu::TextureBudgetChoice tb = gpu::resolve_texture_budget(
+            config.gpu_memory_budget_mb, config.gpu_memory_budget_source,
+            config.gpu_memory_budget_mb != 0 ? 0 : os::dedicated_video_memory_bytes());
+        std::fprintf(stderr, "[texture_budget] effective=%llu MiB source=%s
+",
+                     static_cast<unsigned long long>(tb.bytes >> 20), tb.source);
+        gpu::texture_budget().set_budget_bytes(tb.bytes);
     }
     gpu::texture_budget().set_base_cap(config.texture_size_cap);
     gpu::texture_budget().set_pressure_mip_cap_enabled(config.texture_size_cap != 0);

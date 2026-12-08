@@ -2117,7 +2117,7 @@ class TestNoLinkOptAndShrinkLargestShards(unittest.TestCase):
 
 class TestBrowserBootFlags(unittest.TestCase):
     EXPECTED_INCOMING_API = (
-        "-sINCOMING_MODULE_JS_API=locateFile,instantiateWasm,mainScriptUrlOrBlob,"
+        "-sINCOMING_MODULE_JS_API=arguments,locateFile,instantiateWasm,mainScriptUrlOrBlob,"
         "print,printErr,preRun,onRuntimeInitialized,noInitialRun,setStatus,onExit"
     )
     EXPECTED_RUNTIME_METHODS = (
@@ -2346,6 +2346,12 @@ class TestBrowserBootFlags(unittest.TestCase):
             payload = json.loads(bgw.report_to_json(report))
             self.assertEqual(payload["assertions"], 1)
             self.assertIn("Assertions: 1", bgw.format_report_text(report))
+
+    def test_browser_boot_receives_module_arguments(self) -> None:
+        # #2419: web/loader.js passes --gpu-budget-mb[-force]=N via Module.arguments; Emscripten
+        # only reads it into main()'s argv when `arguments` is an incoming module API.
+        for api in (bgw.BROWSER_BOOT_INCOMING_MODULE_JS_API, bgw.SPLIT_INCOMING_MODULE_JS_API):
+            self.assertIn("arguments", api.split(","))
 
     def test_browser_boot_exports_and_full_cli_combination(self) -> None:
         default_flags = bgw.resolve_link_flags()

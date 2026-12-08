@@ -138,6 +138,21 @@ uint64_t reclaim_target_bytes(uint64_t used_bytes, uint64_t budget_bytes, bool r
 
 void TextureBudget::set_budget_bytes(uint64_t bytes) noexcept { budget_.store(bytes, std::memory_order_relaxed); }
 
+TextureBudgetChoice resolve_texture_budget(uint32_t configured_mb, const char* configured_source,
+                                           uint64_t dedicated_vram_bytes) noexcept {
+    if (configured_mb != 0) {
+        return {uint64_t{configured_mb} << 20, configured_source != nullptr ? configured_source : "boot_options"};
+    }
+    // Chrome WebGPU's ~3.0 GiB local VRAM ceiling is shared with buffers, render targets, Dawn
+    // allocator overhead and the desktop: 768 MiB keeps lossless LRU reclamation (80% / 92% tiers)
+    // under it with no mip capping (#2419, #663).
+    const uint64_t scaled = dedicated_vram_bytes / 10 * 6;
+    if (scaled != 0) {
+        return {std::min<uint64_t>(scaled, kDefaultMaxTextureBudgetBytes), "vram"};
+    }
+    return {kDefaultMaxTextureBudgetBytes, "default"};
+}
+
 void TextureBudget::set_base_cap(uint32_t cap) noexcept { base_cap_.store(cap, std::memory_order_relaxed); }
 
 void TextureBudget::set_pressure_mip_cap_enabled(bool enabled) noexcept {
