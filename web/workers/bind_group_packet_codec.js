@@ -95,10 +95,8 @@
     'PlayGta6BindGroupV2Builder',
     './bind_group_v2_builder.js'
   );
-  const remapFastIdxMod = resolveSiblingModule(
-    'PlayGta6BindGroupRemapFastIndex',
-    './bind_group_remap_fast_index.js'
-  );
+  const remapFastIdxMod = resolveSiblingModule('PlayGta6BindGroupRemapFastIndex', './bind_group_remap_fast_index.js');
+  const aliasSummaryMod = resolveSiblingModule('PlayGta6WgpuBindGroupAliasSummary', './wgpu_bindgroup_alias_summary.js');
   const isVerifiedAtCurrentEpoch =
     remapFastIdxMod && typeof remapFastIdxMod.isVerifiedAtCurrentEpoch === 'function'
       ? remapFastIdxMod.isVerifiedAtCurrentEpoch
@@ -1073,6 +1071,7 @@
     bindGroupDesc.deviceGen =
       typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
     bindGroupDesc.sampleTypeDummies = rebuiltSampleTypeDummies;
+    if (aliasSummaryMod && typeof aliasSummaryMod.attachBindGroupAliasSummary === 'function') aliasSummaryMod.attachBindGroupAliasSummary(bindGroupDesc);
     if (!fellBackToAllDummies) {
       stampVerifiedEpoch(bindGroupDesc, handler, bindGroupDesc.deviceGen);
     } else {
@@ -1459,11 +1458,7 @@
       'buildAllDummyEntriesForLayout'
     ),
     acquireZeroPaddedBufferCopy,
-    createBindGroup: bindSiblingFn(
-      v2Builder,
-      'PlayGta6BindGroupV2Builder',
-      'createBindGroup'
-    ),
+    createBindGroup: bindSiblingFn(v2Builder, 'PlayGta6BindGroupV2Builder', 'createBindGroup'),
     evictPaddedBuffersForSource: bindSiblingFn(
       fallbackRes,
       'PlayGta6BindGroupFallbackResources',

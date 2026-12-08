@@ -9,19 +9,13 @@
 (function (root) {
   function installWgpuPassPresentFlushOps(TargetProto, deps) {
     const {
-      DRAIN_DEFERRED_OPTS_DEFERRED,
-      DRAIN_DEFERRED_OPTS_IMMEDIATE,
-      OVER_LIMIT_BG_META,
-      SENTINEL_BOUND_BIND_GROUP,
-      clearFrameGroupBindings,
-      readbackFlushNeedsSwapchain,
-      validateBindGroupSlotAndOffsets,
-      submitSingleCommandBuffer,
-      invalidateDrawWatermarks,
-      isComputeDispatchWatermarkValid,
-      stampComputeDispatchWatermark,
-      clearCachedPassTargetSize,
+      DRAIN_DEFERRED_OPTS_DEFERRED, DRAIN_DEFERRED_OPTS_IMMEDIATE, OVER_LIMIT_BG_META,
+      SENTINEL_BOUND_BIND_GROUP, clearFrameGroupBindings, readbackFlushNeedsSwapchain,
+      validateBindGroupSlotAndOffsets, submitSingleCommandBuffer, invalidateDrawWatermarks,
+      isComputeDispatchWatermarkValid, stampComputeDispatchWatermark, clearCachedPassTargetSize,
+      detectPotentialPassAliasMask, populateActiveAliasGroupDescs,
     } = deps;
+    const fastPathMod = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassBindGroupFastPath) || (root && root.PlayGta6WgpuPassBindGroupFastPath) || (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_bindgroup_fastpath.js'); } catch (_) { return null; } })() : null);
 
     /**
      * @param {{ readbackOnly?: boolean }} [opts] G66: `readbackOnly` submits the recorded work up to
@@ -201,6 +195,7 @@
             ps.activePipelinePassIncompatible = false;
             ps.activePipelinePassFormatsChecked = null;
             ps.verifiedRenderPass = null;
+            ps.lastWatermarkRenderIdentityGen = -1;
             if (hasRsPipelineLayoutHook) {
               const isAutoRender = Boolean(
                 rsExt.renderPipelineAutoLayoutMeta &&
@@ -424,6 +419,7 @@
             ps.activeComputePipeline = null;
             ps.autoLayoutBoundGroupsMask = 0;
             ps.verifiedComputePass = null;
+            ps.lastWatermarkComputeIdentityGen = -1;
             this._computePassHasPipeline = false;
             ps.computePassHasPipeline = false;
             if (hasRsPipelineLayoutHook) {
@@ -505,10 +501,12 @@
               break;
             }
             const computeWatermarkHit = Boolean(
-              isComputeDispatchWatermarkValid
-                ? isComputeDispatchWatermarkValid(ps, pass, liveActiveCompute)
-                : liveActiveCompute !== null && ps.verifiedComputePass === pass &&
-                  ps.verifiedComputePipe === liveActiveCompute && ps.verifiedComputeBgGen === ps.bindGroupStateGen
+              fastPathMod
+                ? fastPathMod.isComputeDispatchWatermarkValidFast(ps, pass, liveActiveCompute, isComputeDispatchWatermarkValid)
+                : isComputeDispatchWatermarkValid
+                  ? isComputeDispatchWatermarkValid(ps, pass, liveActiveCompute)
+                  : liveActiveCompute !== null && ps.verifiedComputePass === pass &&
+                    ps.verifiedComputePipe === liveActiveCompute && ps.verifiedComputeBgGen === ps.bindGroupStateGen
             );
             if (!computeWatermarkHit) {
               if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
@@ -540,7 +538,8 @@
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               if (!computeWatermarkHit) {
                 this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
-                if (stampComputeDispatchWatermark) stampComputeDispatchWatermark(ps, pass, liveActiveCompute);
+                if (fastPathMod) fastPathMod.stampComputeDispatchWatermarkFast(ps, pass, liveActiveCompute, stampComputeDispatchWatermark, detectPotentialPassAliasMask, populateActiveAliasGroupDescs);
+                else if (stampComputeDispatchWatermark) stampComputeDispatchWatermark(ps, pass, liveActiveCompute);
                 else if (liveActiveCompute !== null) { ps.verifiedComputePass = pass; ps.verifiedComputePipe = liveActiveCompute; ps.verifiedComputeBgGen = ps.bindGroupStateGen; }
               }
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
@@ -618,7 +617,7 @@
               break;
             }
             const liveIndCompute = ps.activeComputePipeline !== null && ps.activeComputePipeline.destroyed !== true ? ps.activeComputePipeline : null;
-            const indWatermarkHit = Boolean(isComputeDispatchWatermarkValid && isComputeDispatchWatermarkValid(ps, pass, liveIndCompute));
+            const indWatermarkHit = Boolean(fastPathMod ? fastPathMod.isComputeDispatchWatermarkValidFast(ps, pass, liveIndCompute, isComputeDispatchWatermarkValid) : isComputeDispatchWatermarkValid && isComputeDispatchWatermarkValid(ps, pass, liveIndCompute));
             if (!indWatermarkHit) {
               if (!this._ensureAutoLayoutGroupsBound(processor, pass, true, rsExt)) {
                 if (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) this._overLimitDispatchSkips += 1;
@@ -668,7 +667,8 @@
               if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.noteDispatch(processor, activeComputeId, cmd);
               if (!indWatermarkHit) {
                 this._noteSampleTypeHintsForActivePass(processor, true, activeComputeId, rsExt);
-                if (stampComputeDispatchWatermark) stampComputeDispatchWatermark(ps, pass, liveIndCompute);
+                if (fastPathMod) fastPathMod.stampComputeDispatchWatermarkFast(ps, pass, liveIndCompute, stampComputeDispatchWatermark, detectPotentialPassAliasMask, populateActiveAliasGroupDescs);
+                else if (stampComputeDispatchWatermark) stampComputeDispatchWatermark(ps, pass, liveIndCompute);
               }
               this._noteComputeDispatchAndMaybeSplitPass(processor, rsExt);
             } catch (err) {
@@ -677,7 +677,7 @@
             break;
           }
           case 'copyBuffer':
-            i = this.encodeCopyBufferRun(processor, cmds, i, rsExt);
+            i = this.encodeCopyBufferRun(processor, cmds, i, rsExt, true);
             break;
           case 'visualProbePendingSkip': {
             if (visualProbe && this._visualProbePass) {
@@ -691,6 +691,7 @@
               const meta = cmd._wgpuMeta || null;
               try {
                 if (meta && meta.kind === 'setBindGroup2') {
+                  if (fastPathMod && fastPathMod.tryShortCircuitExactSetBindGroup2(processor, ps, rsExt, cmd, meta)) break;
                   const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
                   const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
                   const extBgDesc = cmd.bindGroupDesc || (rsExt && rsExt.bindGroupDescriptors ? rsExt.bindGroupDescriptors.get(meta.bindGroupId) || null : null);
@@ -717,11 +718,14 @@
                   }
                 } else {
                   ps.verifiedComputePass = null;
+                  const isBeginRp = Boolean(meta && meta.kind === 'beginRenderPass');
+                  if (isBeginRp) ps._pendingDecodedBeginRenderPass = cmd._decoded || null;
                   cmd.run(passControl);
+                  if (isBeginRp) ps._pendingDecodedBeginRenderPass = null;
                   if (visualProbe && !ps.activePass && typeof visualProbe.noteIndirectDispatch === 'function') {
                     visualProbe.noteIndirectDispatch('flushPendingCopies', 0, null, 0, ps, processor);
                   }
-                  if (meta && meta.kind === 'beginRenderPass' && ps.activePassKind === 'render') {
+                  if (isBeginRp && ps.activePassKind === 'render') {
                     this._updatePassFormatsFromDecodedBeginRenderPass(processor, cmd._decoded);
                   }
                 }
@@ -1201,6 +1205,9 @@
         ps.cachedFrameSummary = null;
         ps.verifiedComputePass = null;
         ps.verifiedComputePipe = null;
+        ps._pendingDecodedBeginRenderPass = null;
+        ps._beginRenderPassPopulatedPass = null;
+        ps._beginRenderPassPopulatedDecoded = null;
         passControl.encoder = null;
         passControl.swapchainTexture = null;
         passControl.swapchainView = null;

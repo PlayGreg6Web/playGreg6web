@@ -58,6 +58,44 @@
     return null;
   }
 
+  /**
+   * True when the command after a copyBuffer run is guaranteed to end or bypass any open compute
+   * pass (BeginRenderPass, EndRenderPass, Present / end-of-flush, Readback, or render-only draw
+   * commands), so reopening an empty 0-dispatch compute pass would be pure waste.
+   */
+  function shouldSkipComputePassReopen(nextCmd, endSkipsReopen) {
+    if (!nextCmd) return endSkipsReopen === true;
+    const t = nextCmd.type;
+    if (
+      t === 'beginRenderPass' ||
+      t === 'endRenderPass' ||
+      t === 'present' ||
+      t === 'readback' ||
+      t === 'setPipeline' ||
+      t === 'setVertexBuffer' ||
+      t === 'setIndexBuffer' ||
+      t === 'setViewport' ||
+      t === 'setScissorRect' ||
+      t === 'setBlendConstant' ||
+      t === 'setStencilReference' ||
+      t === 'draw' ||
+      t === 'drawIndexed' ||
+      t === 'drawIndirect' ||
+      t === 'drawIndexedIndirect'
+    ) {
+      return true;
+    }
+    if (t === 'renderState') {
+      const kind =
+        (nextCmd._wgpuMeta && nextCmd._wgpuMeta.kind) ||
+        nextCmd._rsPassOp ||
+        nextCmd.kind ||
+        null;
+      if (kind === 'beginRenderPass' || kind === 'endRenderPass') return true;
+    }
+    return false;
+  }
+
   function installWgpuPassBufferCopyOps(TargetProto) {
     /** Queues a CopyBuffer packet as a 'copyBuffer' pass command (dst in bufferId / offset). */
     TargetProto.queueCopyBuffer = function queueCopyBuffer(processor, view, payloadOffset, payloadBytes) {
@@ -96,11 +134,17 @@
       }
     };
 
+    TargetProto._encodeCopyBufferSlice = function _encodeCopyBufferSlice(processor, encoder, cmds, startIdx, endIdx) {
+      for (let k = startIdx; k <= endIdx; k += 1) this._encodeCopyBuffer(processor, encoder, cmds[k]);
+      return true;
+    };
+
     /**
      * Encodes cmds[i] and the 'copyBuffer' commands right after it; returns the index of the last one.
-     * Each run ends (and for compute reopens) the open pass once.
+     * Zero per-run closure allocation. Skips reopening an empty compute pass when the next command
+     * is render/end/present work (or end-of-flush when `endSkipsReopen === true`).
      */
-    TargetProto.encodeCopyBufferRun = function encodeCopyBufferRun(processor, cmds, i, rsExt) {
+    TargetProto.encodeCopyBufferRun = function encodeCopyBufferRun(processor, cmds, i, rsExt, endSkipsReopen = false) {
       let last = i;
       while (last + 1 < cmds.length && cmds[last + 1] && cmds[last + 1].type === 'copyBuffer') last += 1;
       const ps = processor._presentState;
@@ -109,15 +153,37 @@
         processor._recordOpValidationError('CopyBuffer', 'no command encoder');
         return last;
       }
-      const encodeRun = (encoder) => {
-        for (let k = i; k <= last; k += 1) this._encodeCopyBuffer(processor, encoder, cmds[k]);
-        return true;
-      };
       if (ps.activePass && ps.activePassKind === 'compute') {
-        this._reopenComputePassAround(processor, rsExt, encodeRun);
+        const nextCmd = last + 1 < cmds.length ? cmds[last + 1] : null;
+        if (shouldSkipComputePassReopen(nextCmd, endSkipsReopen)) {
+          processor._endPresentActivePass();
+          if (ps.encoder) this._encodeCopyBufferSlice(processor, ps.encoder, cmds, i, last);
+          this._copyBufferReopenSkips = (this._copyBufferReopenSkips || 0) + 1;
+        } else {
+          if (!this._boundCopyRunCallback) {
+            this._boundCopyRunCallback = (encoder) =>
+              this._encodeCopyBufferSlice(
+                this._copyRunProc,
+                encoder,
+                this._copyRunCmds,
+                this._copyRunStart,
+                this._copyRunEnd
+              );
+          }
+          this._copyRunProc = processor;
+          this._copyRunCmds = cmds;
+          this._copyRunStart = i;
+          this._copyRunEnd = last;
+          try {
+            this._reopenComputePassAround(processor, rsExt, this._boundCopyRunCallback);
+          } finally {
+            this._copyRunProc = null;
+            this._copyRunCmds = null;
+          }
+        }
       } else {
         if (ps.activePass || ps.activePassKind !== null) processor._endPresentActivePass();
-        if (ps.encoder) encodeRun(ps.encoder);
+        if (ps.encoder) this._encodeCopyBufferSlice(processor, ps.encoder, cmds, i, last);
       }
       this._copyBufferRuns = (this._copyBufferRuns || 0) + 1;
       return last;
@@ -128,6 +194,7 @@
     OPCODE_COPY_BUFFER,
     COPY_BUFFER_PAYLOAD_BYTES,
     copyBufferError,
+    shouldSkipComputePassReopen,
     installWgpuPassBufferCopyOps,
   };
   if (typeof module !== 'undefined' && module.exports) {

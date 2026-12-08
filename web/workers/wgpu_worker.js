@@ -86,16 +86,15 @@ resolveWgpuSiblingModule('PlayGta6ResourceKindIndex', './resource_kind_index.js'
 resolveWgpuSiblingModule('PlayGta6RetireBatchQueue', './retire_batch_queue.js');
 const wgpuStagingPoolMod = resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', './wgpu_staging_pool.js') || {};
 const wgpuPresentSurfaceMod = resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
-const wgpuFallbackShadersMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
+const wgpuFallbackShadersMod = resolveWgpuSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
 const wgpuDeviceRecoveryMod = resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
 const wgpuRecoveryGenMod = resolveWgpuSiblingModule('PlayGta6WgpuRecoveryGen', './wgpu_recovery_gen.js') || null;
 resolveWgpuSiblingModule('PlayGta6WgpuReplayLog', './wgpu_replay_log.js');
 const wgpuResourceOpsMod = resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
-const textureCopyTranscodeMod =
-  resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
-const wgpuTextureTwinsMod =
-  resolveWgpuSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
+const textureCopyTranscodeMod = resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
+const wgpuTextureTwinsMod = resolveWgpuSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
+resolveWgpuSiblingModule('PlayGta6WgpuBindGroupAliasSummary', './wgpu_bindgroup_alias_summary.js');
+resolveWgpuSiblingModule('PlayGta6WgpuPassBindGroupFastPath', './wgpu_pass_bindgroup_fastpath.js');
 const wgpuPassAliasResolverMod = resolveWgpuSiblingModule('PlayGta6WgpuPassAliasResolver', './wgpu_pass_alias_resolver.js') || {};
 const wgpuPassDispatchMod = resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
 const pipelineWarmListMod = resolveWgpuSiblingModule('PlayGta6PipelineWarmList', './pipeline_warm_list.js') || null;

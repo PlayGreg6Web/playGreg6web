@@ -33,6 +33,8 @@
     return;
   }
 
+  let _aliasSummaryMod = null;
+  function getBgAliasSummaryMod() { return _aliasSummaryMod || (_aliasSummaryMod = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuBindGroupAliasSummary) || (globalScope && globalScope.PlayGta6WgpuBindGroupAliasSummary) || (typeof require === 'function' ? (() => { try { return require('./wgpu_bindgroup_alias_summary.js'); } catch (_) { return null; } })() : null)); }
   // WebGPU GPUBufferUsage flags (spec §5.2).
   const GPU_BUFFER_USAGE_COPY_SRC = 0x0004;
   const GPU_BUFFER_USAGE_COPY_DST = 0x0008;
@@ -501,14 +503,14 @@
     for (let g = 0; g < groupLen; g += 1) {
       const gd = groupDescriptors[g];
       if (!gd) continue;
-      const entries = Array.isArray(gd.entries)
-        ? gd.entries
-        : Array.isArray(gd.resources)
-          ? gd.resources
-          : null;
+      const entries = Array.isArray(gd.entries) ? gd.entries : Array.isArray(gd.resources) ? gd.resources : null;
       if (!entries) continue;
-      for (let i = 0, len = entries.length; i < len; i += 1) {
-        const e = entries[i];
+      const summaryMod = getBgAliasSummaryMod();
+      const summary = summaryMod ? summaryMod.getBindGroupAliasSummary(gd) : null;
+      const texIdxs = summary ? summary.texEntryIndices : null;
+      if (texIdxs && texIdxs.length === 0) continue;
+      for (let i = 0, len = texIdxs ? texIdxs.length : entries.length; i < len; i += 1) {
+        const e = entries[texIdxs ? texIdxs[i] : i];
         if (!e || isEntryAliasDetached(e)) continue;
         if (e.isWritableTexture === false && e.isSampledTexture === false) continue;
         const wTex = isEntryWritableTexture(e);
@@ -1586,6 +1588,14 @@
         return null;
       }
 
+      const summaryMod = getBgAliasSummaryMod();
+      if (summaryMod) {
+        const sFlags = summaryMod.summarizeActiveGroupDescs(activeGroupDescs);
+        if ((sFlags & 8) !== 0 && (sFlags & 3) === 0 && (!(Array.isArray(renderPassAttachments) && renderPassAttachments.length > 0) || (sFlags & 4) === 0 || !hasRenderAttachmentTextureConflict(activeGroupDescs, renderPassAttachments))) {
+          this._stats.fastPathHits += 1;
+          return null;
+        }
+      }
       // ---- Zero-alloc fast-path scan ----
       const scanBufs = this._scanBufs;
       const scanBufIds = this._scanBufIds;

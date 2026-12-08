@@ -31,7 +31,42 @@
   let cachedBindGroupCodec = null;
   let cachedPipelineCodec = null;
   let cachedPassPerfHelpers = null;
+  let cachedBindGroupAliasSummary = null;
   const _scratchV1TexOwner = { texObj: null, texId: 0 };
+  const _immediateReadTexScratch = { desc: null, ps: null, count: 0, texObjs: [], texIds: [] };
+
+  function resolveBindGroupAliasSummary() {
+    if (cachedBindGroupAliasSummary !== null) return cachedBindGroupAliasSummary;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuBindGroupAliasSummary) {
+      cachedBindGroupAliasSummary = globalThis.PlayGta6WgpuBindGroupAliasSummary;
+      return cachedBindGroupAliasSummary;
+    }
+    if (root && root.PlayGta6WgpuBindGroupAliasSummary) {
+      cachedBindGroupAliasSummary = root.PlayGta6WgpuBindGroupAliasSummary;
+      return cachedBindGroupAliasSummary;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./wgpu_bindgroup_alias_summary.js');
+        if (mod) { cachedBindGroupAliasSummary = mod; return mod; }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function getAliasSummaryForDesc(desc) {
+    if (!desc) return null;
+    const mod = resolveBindGroupAliasSummary();
+    return mod && typeof mod.getBindGroupAliasSummary === 'function' ? mod.getBindGroupAliasSummary(desc) : null;
+  }
+
+  function clearImmediateReadTexScratch() {
+    const n = _immediateReadTexScratch.count;
+    for (let k = 0; k < n; k += 1) _immediateReadTexScratch.texObjs[k] = null;
+    _immediateReadTexScratch.count = 0;
+    _immediateReadTexScratch.desc = null;
+    _immediateReadTexScratch.ps = null;
+  }
 
   function resolvePassPerfHelpers() {
     if (cachedPassPerfHelpers !== null) return cachedPassPerfHelpers;
@@ -473,7 +508,7 @@
     return atts;
   }
 
-  function populateActiveRenderPassAttachmentsFromDecoded(processor, ps, decoded) {
+  function populateActiveRenderPassAttachmentsFromDecoded(processor, ps, decoded, descOverride = null) {
     if (!ps || !decoded || typeof decoded !== 'object') return null;
     const atts = ps.activeRenderPassAttachments || (ps.activeRenderPassAttachments = []);
     const pool =
@@ -490,7 +525,7 @@
       (ps.swapchainTexture && ps.swapchainTexture.format) ||
       (processor && (processor._swapchainFormat || processor.format)) ||
       'bgra8unorm';
-    const reloadDesc = ps.activeRenderPassDesc || null;
+    const reloadDesc = descOverride || ps.activeRenderPassDesc || null;
     const reloadColors =
       reloadDesc && Array.isArray(reloadDesc.colorAttachments) ? reloadDesc.colorAttachments : null;
     let count = 0;
@@ -539,6 +574,9 @@
         d.textureId,
         d.view || null
       );
+      if (slot.texture === null && reloadDs && reloadDs.view && reloadDs.view.texture && typeof reloadDs.view.texture === 'object') {
+        slot.texture = reloadDs.view.texture;
+      }
       if (slot.texture !== null || slot.textureId > 0) {
         atts.push(slot);
       }
@@ -936,15 +974,18 @@
     for (let g = 0; g < activeGroupDescs.length; g += 1) {
       const desc = activeGroupDescs[g];
       if (!desc) continue;
+      const summary = getAliasSummaryForDesc(desc);
+      if (summary) {
+        if (summary.hasWritableBuffer) hasAnyWritableBuf = true;
+        if (summary.hasWritableTexture) hasAnyWritableTex = true;
+        if (hasAnyWritableBuf && hasAnyWritableTex) break;
+        continue;
+      }
       if (desc.hasWritableBuffer === true) hasAnyWritableBuf = true;
       if (desc.hasWritableTexture === true) hasAnyWritableTex = true;
       if (hasAnyWritableBuf && hasAnyWritableTex) break;
       if (desc.hasWritableBuffer === undefined || desc.hasWritableTexture === undefined) {
-        const list = Array.isArray(desc.entries)
-          ? desc.entries
-          : Array.isArray(desc.resources)
-            ? desc.resources
-            : null;
+        const list = Array.isArray(desc.entries) ? desc.entries : Array.isArray(desc.resources) ? desc.resources : null;
         if (list) {
           for (let i = 0; i < list.length; i += 1) {
             const r = list[i];
@@ -962,68 +1003,68 @@
     for (let g = 0; g < activeGroupDescs.length; g += 1) {
       const desc = activeGroupDescs[g];
       if (!desc) continue;
-      const list = Array.isArray(desc.entries)
-        ? desc.entries
-        : Array.isArray(desc.resources)
-          ? desc.resources
-          : null;
+      const summary = getAliasSummaryForDesc(desc);
+      if (summary && !summary.hasWritableResource) continue;
+      const list = Array.isArray(desc.entries) ? desc.entries : Array.isArray(desc.resources) ? desc.resources : null;
       if (!list) continue;
-      for (let i = 0; i < list.length; i += 1) {
-        const r = list[i];
-        if (!r || r.entryUsedDummy === true || r.isDummy === true) continue;
-        if ((mask & 1) === 0 && hasAnyWritableBuf && isEntryWritableBuf(r)) {
+      if ((mask & 1) === 0 && hasAnyWritableBuf && (!summary || summary.writableBufEntryIndices.length > 0)) {
+        const wIdxs = summary ? summary.writableBufEntryIndices : null;
+        const wLen = wIdxs ? wIdxs.length : list.length;
+        for (let wi = 0; wi < wLen; wi += 1) {
+          const r = list[wIdxs ? wIdxs[wi] : wi];
+          if (!r || r.entryUsedDummy === true || r.isDummy === true || (!wIdxs && !isEntryWritableBuf(r))) continue;
           const wBuf = extractEntryBufferObj(r);
-          if (wBuf) {
-            for (let g2 = 0; g2 < activeGroupDescs.length; g2 += 1) {
-              const desc2 = activeGroupDescs[g2];
-              if (!desc2) continue;
-              const list2 = Array.isArray(desc2.entries)
-                ? desc2.entries
-                : Array.isArray(desc2.resources)
-                  ? desc2.resources
-                  : null;
-              if (!list2) continue;
-              for (let j = 0; j < list2.length; j += 1) {
-                const o = list2[j];
-                if (!o || o === r || o.entryUsedDummy === true || o.isDummy === true) continue;
-                const oBuf = extractEntryBufferObj(o);
-                if (oBuf === wBuf) {
-                  mask |= 1;
-                  break;
-                }
-              }
-              if ((mask & 1) !== 0) break;
+          if (!wBuf) continue;
+          for (let g2 = 0; g2 < activeGroupDescs.length; g2 += 1) {
+            const desc2 = activeGroupDescs[g2];
+            if (!desc2) continue;
+            const s2 = getAliasSummaryForDesc(desc2);
+            if (s2 && s2.bufEntryIndices.length === 0) continue;
+            const list2 = Array.isArray(desc2.entries) ? desc2.entries : Array.isArray(desc2.resources) ? desc2.resources : null;
+            if (!list2) continue;
+            const bIdxs = s2 ? s2.bufEntryIndices : null;
+            const bLen = bIdxs ? bIdxs.length : list2.length;
+            for (let j = 0; j < bLen; j += 1) {
+              const o = list2[bIdxs ? bIdxs[j] : j];
+              if (!o || o === r || o.entryUsedDummy === true || o.isDummy === true) continue;
+              if (extractEntryBufferObj(o) === wBuf) { mask |= 1; break; }
             }
+            if ((mask & 1) !== 0) break;
           }
-        } else if ((mask & 2) === 0 && hasAnyWritableTex && isEntryWritableTex(r)) {
+          if ((mask & 1) !== 0) break;
+        }
+      }
+      if ((mask & 2) === 0 && hasAnyWritableTex && (!summary || summary.writableTexEntryIndices.length > 0)) {
+        const wtIdxs = summary ? summary.writableTexEntryIndices : null;
+        const wtLen = wtIdxs ? wtIdxs.length : list.length;
+        for (let wi = 0; wi < wtLen; wi += 1) {
+          const r = list[wtIdxs ? wtIdxs[wi] : wi];
+          if (!r || isEntryAliasDetached(r) || (!wtIdxs && !isEntryWritableTex(r))) continue;
           const wTex = extractEntryTextureObj(r);
           const wTexId = extractEntryTextureId(r);
-          if (wTex || wTexId > 0) {
-            for (let g2 = 0; g2 < activeGroupDescs.length; g2 += 1) {
-              const desc2 = activeGroupDescs[g2];
-              if (!desc2) continue;
-              const list2 = Array.isArray(desc2.entries)
-                ? desc2.entries
-                : Array.isArray(desc2.resources)
-                  ? desc2.resources
-                  : null;
-              if (!list2) continue;
-              for (let j = 0; j < list2.length; j += 1) {
-                const o = list2[j];
-                if (!o || o === r || isEntryAliasDetached(o)) continue;
-                const oTex = extractEntryTextureObj(o);
-                const oTexId = extractEntryTextureId(o);
-                if ((wTex && oTex === wTex) || (wTexId > 0 && oTexId === wTexId)) {
-                  mask |= 2;
-                  break;
-                }
-              }
-              if ((mask & 2) !== 0) break;
+          if (!wTex && wTexId <= 0) continue;
+          for (let g2 = 0; g2 < activeGroupDescs.length; g2 += 1) {
+            const desc2 = activeGroupDescs[g2];
+            if (!desc2) continue;
+            const s2 = getAliasSummaryForDesc(desc2);
+            if (s2 && s2.texEntryIndices.length === 0) continue;
+            const list2 = Array.isArray(desc2.entries) ? desc2.entries : Array.isArray(desc2.resources) ? desc2.resources : null;
+            if (!list2) continue;
+            const tIdxs = s2 ? s2.texEntryIndices : null;
+            const tLen = tIdxs ? tIdxs.length : list2.length;
+            for (let j = 0; j < tLen; j += 1) {
+              const o = list2[tIdxs ? tIdxs[j] : j];
+              if (!o || o === r || isEntryAliasDetached(o)) continue;
+              const oTex = extractEntryTextureObj(o);
+              const oTexId = extractEntryTextureId(o);
+              if ((wTex && oTex === wTex) || (wTexId > 0 && oTexId === wTexId)) { mask |= 2; break; }
             }
+            if ((mask & 2) !== 0) break;
           }
+          if ((mask & 2) !== 0) break;
         }
-        if (mask === 3) return 3;
       }
+      if (mask === 3) return 3;
     }
     return mask;
   }
@@ -1194,70 +1235,81 @@
         ? effectiveDesc.resources
         : null;
     if (!list) return false;
-    for (let i = 0; i < list.length; i += 1) {
-      const e = list[i];
+    clearImmediateReadTexScratch();
+    const summary = getAliasSummaryForDesc(effectiveDesc);
+    if (summary) {
+      if (summary.hasWritableResource) return false;
+      if (summary.texEntryIndices.length === 0) {
+        _immediateReadTexScratch.desc = effectiveDesc;
+        _immediateReadTexScratch.ps = ps;
+        return true;
+      }
+    }
+    const texIdxs = summary ? summary.texEntryIndices : null;
+    const scanLen = texIdxs ? texIdxs.length : list.length;
+    let recCount = 0;
+    for (let i = 0; i < scanLen; i += 1) {
+      const e = list[texIdxs ? texIdxs[i] : i];
       if (!e || e.entryUsedDummy === true || e.isDummy === true) continue;
-      if (isEntryWritableTex(e) || isEntryWritableBuf(e)) return false;
-      if (e.isTwinView !== true) {
-        let texId = extractEntryTextureId(e);
-        let texObj = extractEntryTextureObj(e);
-        if (!texObj && texId > 0 && texMap) {
-          texObj = texMap.get(texId) || null;
-        }
-        const isTextureEntry = Boolean(
-          texObj ||
-            texId > 0 ||
-            e.isSampledTexture === true ||
-            e.isWritableTexture === true ||
-            e.type === 'texture' ||
-            e.type === 'sampled-texture' ||
-            e.type === 'storage-texture' ||
-            e.type === 'read-only-storage-texture' ||
-            e.kind === 'texture' ||
-            e.kind === 'storage-texture' ||
-            e.texture ||
-            e.textureObj
+      if (isEntryWritableTex(e) || (!texIdxs && isEntryWritableBuf(e))) {
+        clearImmediateReadTexScratch();
+        return false;
+      }
+      if (e.isTwinView === true) continue;
+      let texId = extractEntryTextureId(e);
+      let texObj = extractEntryTextureObj(e);
+      if (!texObj && texId > 0 && texMap) texObj = texMap.get(texId) || null;
+      const isTextureEntry =
+        texIdxs !== null ||
+        Boolean(
+          texObj || texId > 0 || e.isSampledTexture === true || e.isWritableTexture === true ||
+            e.type === 'texture' || e.type === 'sampled-texture' || e.type === 'storage-texture' ||
+            e.type === 'read-only-storage-texture' || e.kind === 'texture' || e.kind === 'storage-texture' ||
+            e.texture || e.textureObj
         );
-        if (isTextureEntry) {
-          if (!texObj && texId === 0) {
-            const viewCand = e.boundResource || e.resource || null;
-            if (viewCand && resolveV1TextureViewOwner(processor, viewCand, _scratchV1TexOwner)) {
-              texObj = _scratchV1TexOwner.texObj;
-              texId = _scratchV1TexOwner.texId;
-              _scratchV1TexOwner.texObj = null;
-              _scratchV1TexOwner.texId = 0;
-            }
-            if (!texObj && texId === 0) {
-              return false;
-            }
-          }
-          const tm = e.textureMeta || (texId > 0 && texMetaMap ? texMetaMap.get(texId) || null : null);
-          const usage =
-            texObj && typeof texObj.usage === 'number'
-              ? texObj.usage
-              : texObj && texObj.desc && typeof texObj.desc.usage === 'number'
-                ? texObj.desc.usage
-                : tm && typeof tm.usage === 'number'
-                  ? tm.usage
-                  : null;
-          if (usage === null || (usage & GPU_TEXTURE_USAGE_STORAGE_BINDING) !== 0) {
+      if (!isTextureEntry) continue;
+      if (!texObj && texId === 0) {
+        const viewCand = e.boundResource || e.resource || null;
+        if (viewCand && resolveV1TextureViewOwner(processor, viewCand, _scratchV1TexOwner)) {
+          texObj = _scratchV1TexOwner.texObj;
+          texId = _scratchV1TexOwner.texId;
+          _scratchV1TexOwner.texObj = null;
+          _scratchV1TexOwner.texId = 0;
+        }
+        if (!texObj && texId === 0) { clearImmediateReadTexScratch(); return false; }
+      }
+      const tm = e.textureMeta || (texId > 0 && texMetaMap ? texMetaMap.get(texId) || null : null);
+      const usage =
+        texObj && typeof texObj.usage === 'number'
+          ? texObj.usage
+          : texObj && texObj.desc && typeof texObj.desc.usage === 'number'
+            ? texObj.desc.usage
+            : tm && typeof tm.usage === 'number'
+              ? tm.usage
+              : null;
+      if (usage === null || (usage & GPU_TEXTURE_USAGE_STORAGE_BINDING) !== 0) {
+        clearImmediateReadTexScratch();
+        return false;
+      }
+      if (hasAtts) {
+        for (let a = 0; a < activeAtts.length; a += 1) {
+          const att = activeAtts[a];
+          if (!att) continue;
+          if ((texObj && att.texture && texObj === att.texture) || (texId > 0 && att.textureId > 0 && texId === att.textureId)) {
+            clearImmediateReadTexScratch();
             return false;
-          }
-          if (hasAtts) {
-            for (let a = 0; a < activeAtts.length; a += 1) {
-              const att = activeAtts[a];
-              if (!att) continue;
-              if (
-                (texObj && att.texture && texObj === att.texture) ||
-                (texId > 0 && att.textureId > 0 && texId === att.textureId)
-              ) {
-                return false;
-              }
-            }
           }
         }
       }
+      if ((texObj || texId > 0) && isEntryReadTex(e, true)) {
+        _immediateReadTexScratch.texObjs[recCount] = texObj;
+        _immediateReadTexScratch.texIds[recCount] = texId;
+        recCount += 1;
+        _immediateReadTexScratch.count = recCount;
+      }
     }
+    _immediateReadTexScratch.desc = effectiveDesc;
+    _immediateReadTexScratch.ps = ps;
     return true;
   }
 
@@ -1286,31 +1338,56 @@
       }
       return;
     }
-    const list = Array.isArray(desc.entries)
-      ? desc.entries
-      : Array.isArray(desc.resources)
-        ? desc.resources
-        : null;
+    const list = Array.isArray(desc.entries) ? desc.entries : Array.isArray(desc.resources) ? desc.resources : null;
     if (!list) return;
+    const summary = getAliasSummaryForDesc(desc);
+    const hitScratch = _immediateReadTexScratch.desc === desc && _immediateReadTexScratch.ps === ps;
+    if (hitScratch) {
+      for (let k = 0, n = _immediateReadTexScratch.count; k < n; k += 1) {
+        const texObj = _immediateReadTexScratch.texObjs[k];
+        const texId = _immediateReadTexScratch.texIds[k];
+        if (texObj) readTex.add(texObj);
+        if (texId > 0) readTex.add(texId);
+      }
+      clearImmediateReadTexScratch();
+    }
     const texMap = processor && processor.textures ? processor.textures : null;
+    if (summary) {
+      if (!hitScratch) {
+        const ti = summary.texEntryIndices;
+        for (let k = 0, len = ti.length; k < len; k += 1) {
+          const e = list[ti[k]];
+          if (!e || e.entryUsedDummy === true || e.isDummy === true || e.isTwinView === true) continue;
+          const texId = extractEntryTextureId(e);
+          let texObj = extractEntryTextureObj(e);
+          if (!texObj && texId > 0 && texMap) texObj = texMap.get(texId) || null;
+          if ((texObj || texId > 0) && isEntryReadTex(e, true)) {
+            if (texObj) readTex.add(texObj);
+            if (texId > 0) readTex.add(texId);
+          }
+        }
+      }
+      const rb = summary.readBufEntryIndices;
+      for (let k = 0, len = rb.length; k < len; k += 1) {
+        const bufObj = extractEntryBufferObj(list[rb[k]]);
+        if (bufObj) readBuf.add(bufObj);
+      }
+      return;
+    }
     for (let i = 0; i < list.length; i += 1) {
       const e = list[i];
       if (!e || e.entryUsedDummy === true || e.isDummy === true) continue;
-      if (e.isTwinView !== true) {
+      if (!hitScratch && e.isTwinView !== true) {
         const texId = extractEntryTextureId(e);
         let texObj = extractEntryTextureObj(e);
-        if (!texObj && texId > 0 && texMap) {
-          texObj = texMap.get(texId) || null;
-        }
+        if (!texObj && texId > 0 && texMap) texObj = texMap.get(texId) || null;
         if ((texObj || texId > 0) && isEntryReadTex(e, true)) {
           if (texObj) readTex.add(texObj);
           if (texId > 0) readTex.add(texId);
         }
       }
       const bufObj = extractEntryBufferObj(e);
-      if (bufObj && isEntryReadBuf(e, true)) {
-        readBuf.add(bufObj);
-      }
+      if (bufObj && isEntryReadBuf(e, true)) readBuf.add(bufObj);
     }
   }
 

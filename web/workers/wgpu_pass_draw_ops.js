@@ -28,17 +28,13 @@
       clearDeferredRenderBindGroups,
       clearRenderPassReloadScratch,
       clearRenderPassUsageTracking,
-      detectPotentialPassAliasMask,
-      hasRenderAttachmentTextureConflictSafe,
-      populateActiveAliasGroupDescs,
-      populateActiveRenderPassAttachmentsFromDescriptor,
-      populateSwapchainRenderPassAttachment,
-      resolveBindGroupCodec,
-      snapshotRenderPassReloadDesc,
-      toNonNegativeInt,
-      notePassOpened, isRenderDrawWatermarkValid, stampRenderDrawWatermark,
+      detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs,
+      populateActiveRenderPassAttachmentsFromDescriptor, populateActiveRenderPassAttachmentsFromDecoded,
+      populateSwapchainRenderPassAttachment, resolveBindGroupCodec, snapshotRenderPassReloadDesc,
+      toNonNegativeInt, notePassOpened, isRenderDrawWatermarkValid, stampRenderDrawWatermark,
       cacheActivePassTargetSize, clearCachedPassTargetSize,
     } = deps;
+    const fastPathMod = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassBindGroupFastPath) || (root && root.PlayGta6WgpuPassBindGroupFastPath) || (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_bindgroup_fastpath.js'); } catch (_) { return null; } })() : null);
 
     TargetProto.ensurePresentRenderPass = function ensurePresentRenderPass(processor, pipelineIdHint = null) {
       const ps = processor._presentState;
@@ -323,7 +319,8 @@
       if (twins && typeof twins.refreshPendingTwins === 'function') {
         twins.refreshPendingTwins(ps.encoder);
       }
-      populateActiveRenderPassAttachmentsFromDescriptor(processor, ps, descriptor);
+      if (fastPathMod) fastPathMod.prepareBeginExtensionRenderPassAttachments(processor, ps, descriptor, populateActiveRenderPassAttachmentsFromDescriptor, populateActiveRenderPassAttachmentsFromDecoded);
+      else populateActiveRenderPassAttachmentsFromDescriptor(processor, ps, descriptor);
       if (
         processor._passAliasResolver &&
         typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
@@ -403,6 +400,7 @@
       if (!pass) {
         ps.activePass = null;
         ps.activePassKind = null;
+        if (fastPathMod) fastPathMod.markBeginExtensionRenderPassPopulated(ps, null);
         clearActiveRenderPassAttachments(ps);
         processor._resetActivePassState();
         return null;
@@ -416,6 +414,7 @@
       clearRenderPassUsageTracking(ps);
       clearDeferredRenderBindGroups(ps);
       this._updatePassFormatsFromDescriptor(processor, descriptor);
+      if (fastPathMod) fastPathMod.markBeginExtensionRenderPassPopulated(ps, pass);
       if (twins && descriptor && typeof twins.hasAnyTwins === 'function' && twins.hasAnyTwins()) {
         const colors = descriptor.colorAttachments;
         if (Array.isArray(colors)) {
@@ -648,7 +647,7 @@
         );
         return;
       }
-      const drawWatermarkHit = Boolean(isRenderDrawWatermarkValid && isRenderDrawWatermarkValid(processor, ps, pass, activePipelineId, activePipeline));
+      const drawWatermarkHit = Boolean(fastPathMod ? fastPathMod.isRenderDrawWatermarkValidFast(processor, ps, pass, activePipelineId, activePipeline, isRenderDrawWatermarkValid) : isRenderDrawWatermarkValid && isRenderDrawWatermarkValid(processor, ps, pass, activePipelineId, activePipeline));
       if (!drawWatermarkHit) {
         if (!this._ensureAutoLayoutGroupsBound(processor, pass, false, rsExt, true)) {
           this._overLimitDrawSkips += 1;
@@ -975,7 +974,8 @@
         if (ps.specializedActiveKey === null && activePipelineId !== null) {
           this._noteSampleTypeHintsForActivePass(processor, false, activePipelineId, rsExt);
         }
-        if (stampRenderDrawWatermark) stampRenderDrawWatermark(processor, ps, pass, activePipelineId, activePipeline);
+        if (fastPathMod) fastPathMod.stampRenderDrawWatermarkFast(processor, ps, pass, activePipelineId, activePipeline, stampRenderDrawWatermark, detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs);
+        else if (stampRenderDrawWatermark) stampRenderDrawWatermark(processor, ps, pass, activePipelineId, activePipeline);
       }
       if (
         processor._diagnosticsTracker &&

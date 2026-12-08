@@ -705,7 +705,12 @@
         if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 31) {
           ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | (1 << groupIndex)) >>> 0;
           if (groupIndex < 4) {
-            ps.activeGroupBindGroups[groupIndex] = remapRes.bindGroup;
+            if (ps.activeGroupBindGroups[groupIndex] !== remapRes.bindGroup) {
+              ps.activeGroupBindGroups[groupIndex] = remapRes.bindGroup;
+              ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
+              ps.lastWatermarkRenderIdentityGen = -1;
+              ps.lastWatermarkComputeIdentityGen = -1;
+            }
           }
         }
         if (isRenderDeferSlot && !canEmitRenderBindGroupImmediately(processor, ps, effectiveDesc, bindGroupId)) {
@@ -774,8 +779,11 @@
       }
       if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 31) {
         ps.autoLayoutBoundGroupsMask = (ps.autoLayoutBoundGroupsMask | (1 << groupIndex)) >>> 0;
-        if (groupIndex < 4 && ps.activeGroupBindGroups) {
+        if (groupIndex < 4 && ps.activeGroupBindGroups && ps.activeGroupBindGroups[groupIndex] !== null) {
           ps.activeGroupBindGroups[groupIndex] = null;
+          ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
+          ps.lastWatermarkRenderIdentityGen = -1;
+          ps.lastWatermarkComputeIdentityGen = -1;
         }
       }
       return writeApplyBgResult(out, null, false, false, false, true, false);
@@ -899,13 +907,17 @@
             ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask | bit) >>> 0;
             ps.deferredRenderBindGroupIsRemappedMask =
               (ps.deferredRenderBindGroupIsRemappedMask | bit) >>> 0;
+            ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
             ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
             ps.passHasAppliedAliasRemap = false;
+            ps.lastWatermarkRenderIdentityGen = -1;
           } else {
             processor._passSetBindGroup(pass, g, res.bindGroup, null);
             if (isCompute && changed) {
+              ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
               ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
               ps.passHasAppliedAliasRemap = false;
+              ps.lastWatermarkComputeIdentityGen = -1;
             }
             if (rsExt && typeof rsExt._recordPassBindGroup === 'function') {
               rsExt._recordPassBindGroup(pass, g, res.bindGroup, null, isCompute ? 'compute' : 'render');

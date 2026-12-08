@@ -27,6 +27,10 @@
       invalidateDrawWatermarks,
       clearCachedPassTargetSize,
     } = deps;
+    const aliasSumMod =
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuBindGroupAliasSummary) ||
+      (root && root.PlayGta6WgpuBindGroupAliasSummary) ||
+      (typeof require === 'function' ? (() => { try { return require('./wgpu_bindgroup_alias_summary.js'); } catch (_) { return null; } })() : null);
 
     TargetProto.dispatchExtensionPacket = function dispatchExtensionPacket(processor, opcode, view, payloadOffset, payloadBytes) {
       if (!processor.extension || typeof processor.extension.handlePacket !== 'function') {
@@ -382,6 +386,12 @@
               renderStateExt && renderStateExt.bindGroupDescriptors
                 ? renderStateExt.bindGroupDescriptors.get(id) || null
                 : null;
+            if (extBgDesc) {
+              const sumMod = aliasSumMod || (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuBindGroupAliasSummary) || null;
+              if (sumMod && typeof sumMod.attachBindGroupAliasSummary === 'function') {
+                sumMod.attachBindGroupAliasSummary(extBgDesc);
+              }
+            }
             const bgOverLimits = Boolean(extBgDesc && extBgDesc.overLimits === true);
             const existingMeta = processor._bindGroupMeta.get(id);
             if (existingMeta && existingMeta.isV2) {
@@ -414,9 +424,11 @@
         case OPCODES.SET_BIND_GROUP2: {
           if (payloadBytes >= 16 && processor._passCommands.length > prevCmdLen) {
             const pushedCmd = processor._passCommands[processor._passCommands.length - 1];
-            const gi = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.groupIndex : view.getUint32(payloadOffset, true);
-            const bgId = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.bindGroupId : view.getUint32(payloadOffset + 4, true);
-            pushedCmd._wgpuMeta = processor._acquireSetBindGroup2Meta(gi, bgId);
+            if (!pushedCmd._wgpuMeta || pushedCmd._wgpuMeta.kind !== 'setBindGroup2') {
+              const gi = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.groupIndex : view.getUint32(payloadOffset, true);
+              const bgId = pushedCmd._rsSetBindGroup === pushedCmd ? pushedCmd.bindGroupId : view.getUint32(payloadOffset + 4, true);
+              pushedCmd._wgpuMeta = processor._acquireSetBindGroup2Meta(gi, bgId);
+            }
           }
           break;
         }
@@ -481,8 +493,13 @@
       s.stencilRef = 0;
       s.blendConstant.valid = false;
       if (processor._presentState) {
-        if (invalidateDrawWatermarks) invalidateDrawWatermarks(processor._presentState);
-        else processor._presentState.verifiedComputePass = null;
+        const ps = processor._presentState;
+        ps.lastWatermarkRenderIdentityGen = -1;
+        ps.lastWatermarkRenderAliasMask = -1;
+        ps.lastWatermarkComputeIdentityGen = -1;
+        ps.lastWatermarkComputeAliasMask = -1;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        else ps.verifiedComputePass = null;
       }
     };
 
@@ -495,8 +512,14 @@
         s.extraBindGroups.delete(slot);
       }
       if (processor._presentState) {
-        if (invalidateDrawWatermarks) invalidateDrawWatermarks(processor._presentState);
-        else processor._presentState.verifiedComputePass = null;
+        const ps = processor._presentState;
+        ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
+        ps.lastWatermarkRenderIdentityGen = -1;
+        ps.lastWatermarkRenderAliasMask = -1;
+        ps.lastWatermarkComputeIdentityGen = -1;
+        ps.lastWatermarkComputeAliasMask = -1;
+        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+        else ps.verifiedComputePass = null;
       }
     };
 
@@ -858,6 +881,14 @@
       ps.activeRenderPassDesc = null;
       ps.activeRenderPassIsSwapchain = false;
       ps.passHasAppliedAliasRemap = false;
+      ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
+      ps.lastWatermarkRenderIdentityGen = -1;
+      ps.lastWatermarkRenderAliasMask = -1;
+      ps.lastWatermarkComputeIdentityGen = -1;
+      ps.lastWatermarkComputeAliasMask = -1;
+      ps._pendingDecodedBeginRenderPass = null;
+      ps._beginRenderPassPopulatedPass = null;
+      ps._beginRenderPassPopulatedDecoded = null;
       if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
       if (clearCachedPassTargetSize) clearCachedPassTargetSize(ps);
       clearActiveRenderPassAttachments(ps);
@@ -921,6 +952,20 @@
     };
 
     TargetProto.bindPresentBindGroup = function bindPresentBindGroup(processor, groupIndex, bindGroupId, bindGroup, bgMeta) {
+      const nextOverLimits = Boolean(
+        (bgMeta && bgMeta.overLimits === true) || (bindGroup && bindGroup.overLimits === true)
+      );
+      const existingBound = processor._boundBindGroups.get(groupIndex);
+      if (
+        existingBound &&
+        existingBound.bindGroupId === bindGroupId &&
+        existingBound.bindGroup === bindGroup &&
+        existingBound.meta === bgMeta &&
+        existingBound.overLimits === nextOverLimits &&
+        (!processor._presentState || groupIndex !== 0 || processor._presentState.group0Entry === existingBound)
+      ) {
+        return;
+      }
       let entry = processor._boundBindGroupSlots.get(groupIndex);
       if (!entry) {
         entry = {
@@ -938,9 +983,7 @@
       entry.bindGroupId = bindGroupId;
       entry.bindGroup = bindGroup;
       entry.meta = bgMeta;
-      entry.overLimits = Boolean(
-        (bgMeta && bgMeta.overLimits === true) || (bindGroup && bindGroup.overLimits === true)
-      );
+      entry.overLimits = nextOverLimits;
       entry.hasCbv = Boolean(bgMeta && bgMeta.hasCbv);
       entry.hasTexture = Boolean(bgMeta && bgMeta.hasTexture);
       entry.hasSampler = Boolean(bgMeta && bgMeta.hasSampler);

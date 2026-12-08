@@ -807,7 +807,10 @@ test('W359: worker handler throttles telemetry posts and preserves W350 8-strip 
   );
   assert.equal(visibleMsgs.length, 1, 'W350 8-strip swapchain probe must fire first-visible-frame once');
   assert.equal(mock.counts.copyTextureToBuffer, 8, 'W350 probe must encode 8 strips then stop once visible');
-  assert.equal(processor._setBindGroup2MetaPool.length, 1, 'setBindGroup2 _wgpuMeta pool must reuse single slot');
+  assert.ok(
+    processor._setBindGroup2MetaPool.length <= 1,
+    `setBindGroup2 _wgpuMeta pool must stay <= 1 slot (0 when SetBindGroup2Command self-serves _wgpuMeta), got ${processor._setBindGroup2MetaPool.length}`
+  );
 });
 
 test('G75: wgpu_worker cmdBuffer sub-range byteLength and recycle-cmd-buffer round-trip', async () => {

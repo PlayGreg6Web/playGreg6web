@@ -8,7 +8,23 @@
 // (importScripts + globalThis.PlayGta6WgpuPassPipelineCompatOps) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  function resolveOptionalSibling(globalKey, relPath) {
+    if (typeof globalThis !== 'undefined' && globalThis[globalKey]) return globalThis[globalKey];
+    if (root && root[globalKey]) return root[globalKey];
+    if (typeof require === 'function') {
+      try {
+        const mod = require(relPath);
+        if (mod) return mod;
+      } catch (_) {}
+    }
+    return null;
+  }
+
   function installWgpuPassPipelineCompatOps(TargetProto, deps) {
+    const fastPathMod = resolveOptionalSibling(
+      'PlayGta6WgpuPassBindGroupFastPath',
+      './wgpu_pass_bindgroup_fastpath.js'
+    );
     const {
       SKIP_TELEMETRY_SANITIZE_OPTS,
       SWAPCHAIN_TEXTURE_ID,
@@ -131,26 +147,40 @@
           : dynamicOffsets || null;
       if (!ps || !ps.activeGroupDescs) return effectiveOffsets;
       if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 4) {
-        ps.activeGroupIds[groupIndex] = bindGroupId || 0;
-        ps.activeGroupBindGroups[groupIndex] = bindGroup || null;
-        ps.activeGroupDescs[groupIndex] = resolvedDesc || null;
-        ps.activeGroupDynamicOffsets[groupIndex] = effectiveOffsets || null;
-        if (
-          ps.frameGroupIds &&
-          isLiveBindGroup(bindGroup) &&
-          !bindGroup._remappedForPipeline &&
-          !bindGroup._aliasDesc
-        ) {
-          ps.frameGroupIds[groupIndex] = bindGroupId || 0;
-          ps.frameGroupBindGroups[groupIndex] = bindGroup;
-          ps.frameGroupDescs[groupIndex] = resolvedDesc || null;
-          ps.frameGroupDynamicOffsets[groupIndex] = effectiveOffsets || null;
-          ps.frameGroupPassKinds[groupIndex] = ps.activePassKind || 'prepass';
+        if (fastPathMod && typeof fastPathMod.recordActiveGroupSlotWithIdentity === 'function') {
+          fastPathMod.recordActiveGroupSlotWithIdentity(
+            ps,
+            groupIndex,
+            bindGroupId,
+            bindGroup,
+            resolvedDesc,
+            effectiveOffsets,
+            isLiveBindGroup,
+            invalidateDrawWatermarks
+          );
+        } else {
+          ps.activeGroupIds[groupIndex] = bindGroupId || 0;
+          ps.activeGroupBindGroups[groupIndex] = bindGroup || null;
+          ps.activeGroupDescs[groupIndex] = resolvedDesc || null;
+          ps.activeGroupDynamicOffsets[groupIndex] = effectiveOffsets || null;
+          if (
+            ps.frameGroupIds &&
+            isLiveBindGroup(bindGroup) &&
+            !bindGroup._remappedForPipeline &&
+            !bindGroup._aliasDesc
+          ) {
+            ps.frameGroupIds[groupIndex] = bindGroupId || 0;
+            ps.frameGroupBindGroups[groupIndex] = bindGroup;
+            ps.frameGroupDescs[groupIndex] = resolvedDesc || null;
+            ps.frameGroupDynamicOffsets[groupIndex] = effectiveOffsets || null;
+            ps.frameGroupPassKinds[groupIndex] = ps.activePassKind || 'prepass';
+          }
+          ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
+          ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
+          ps.passHasAppliedAliasRemap = false;
+          if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
+          else ps.verifiedComputePass = null;
         }
-        ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
-        ps.passHasAppliedAliasRemap = false;
-        if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
-        else ps.verifiedComputePass = null;
       }
       return effectiveOffsets;
     };
@@ -247,7 +277,9 @@
             (att.view && att.view.format) ||
             (att.view && att.view.texture && att.view.texture.format) ||
             null;
-          if (!fmt && Number.isInteger(att.textureId)) {
+          if (!fmt && att.view === ps.swapchainView) {
+            fmt = swapFmt;
+          } else if (!fmt && Number.isInteger(att.textureId)) {
             if (att.textureId === SWAPCHAIN_TEXTURE_ID) {
               fmt = swapFmt;
             } else if (att.textureId > 0) {
@@ -340,6 +372,16 @@
           stencilReadOnly: false,
         });
       const rsExt = processor._getRenderStateExtension ? processor._getRenderStateExtension() : null;
+      if (
+        fastPathMod &&
+        typeof fastPathMod.canSkipDecodedBeginRenderPassRebuild === 'function' &&
+        fastPathMod.canSkipDecodedBeginRenderPassRebuild(ps, decoded, rsExt)
+      ) {
+        if (cacheActivePassTargetSize && ps.activePass) {
+          cacheActivePassTargetSize(processor, ps, ps.activePass, rsExt);
+        }
+        return;
+      }
       const hasRsActiveFormats = Boolean(rsExt && rsExt._activePassFormatsValid === true);
       const rsColorFormats =
         hasRsActiveFormats && Array.isArray(rsExt._activePassColorFormats)
@@ -643,8 +685,10 @@
         if (ps.activeGroupDynamicOffsets) ps.activeGroupDynamicOffsets[groupIndex] = dyn;
         ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask | bit) >>> 0;
         ps.deferredRenderBindGroupIsRemappedMask = (ps.deferredRenderBindGroupIsRemappedMask & ~bit) >>> 0;
+        ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
+        if (fastPathMod) fastPathMod.invalidateIdentityWatermarks(ps);
         this._explicitBgRebinds += 1;
         return rawBg;
       }
@@ -661,8 +705,10 @@
         ps.deferredRenderBindGroupsMask = (ps.deferredRenderBindGroupsMask & ~bit) >>> 0;
         ps.deferredRenderBindGroupFromV2Mask = (ps.deferredRenderBindGroupFromV2Mask & ~bit) >>> 0;
         ps.deferredRenderBindGroupIsRemappedMask = (ps.deferredRenderBindGroupIsRemappedMask & ~bit) >>> 0;
+        ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
+        if (fastPathMod) fastPathMod.invalidateIdentityWatermarks(ps);
         if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
         else ps.verifiedComputePass = null;
       }
@@ -793,8 +839,10 @@
       if (ps && ps.activeGroupBindGroups && groupIndex >= 0 && groupIndex < 4) {
         ps.activeGroupBindGroups[groupIndex] = bg;
         if (bgDesc) ps.activeGroupDescs[groupIndex] = bgDesc;
+        ps.bindGroupIdentityGen = (ps.bindGroupIdentityGen || 0) + 1;
         ps.bindGroupStateGen = (ps.bindGroupStateGen || 0) + 1;
         ps.passHasAppliedAliasRemap = false;
+        if (fastPathMod) fastPathMod.invalidateIdentityWatermarks(ps);
         if (invalidateDrawWatermarks) invalidateDrawWatermarks(ps);
         else ps.verifiedComputePass = null;
       }
