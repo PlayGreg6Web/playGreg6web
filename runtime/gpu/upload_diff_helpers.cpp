@@ -326,7 +326,6 @@ inline void hash_stripes_simd(uint64_t acc[4], const uint8_t* p, size_t stripe_c
 #if defined(__wasm_simd128__)
     const v128_t sec0 = wasm_u64x2_make(kSecret0, kSecret1);
     const v128_t sec1 = wasm_u64x2_make(kSecret2, kSecret3);
-    const v128_t mask32 = wasm_u64x2_const_splat(0xFFFFFFFFull);
     v128_t v0 = wasm_v128_load(acc);
     v128_t v1 = wasm_v128_load(acc + 2);
     for (size_t s = 0; s < stripe_count; ++s, p += 32) {
@@ -334,8 +333,12 @@ inline void hash_stripes_simd(uint64_t acc[4], const uint8_t* p, size_t stripe_c
         const v128_t x1 = wasm_v128_load(p + 16);
         const v128_t dk0 = wasm_v128_xor(x0, sec0);
         const v128_t dk1 = wasm_v128_xor(x1, sec1);
-        const v128_t p0 = wasm_i64x2_mul(wasm_v128_and(dk0, mask32), wasm_u64x2_shr(dk0, 32));
-        const v128_t p1 = wasm_i64x2_mul(wasm_v128_and(dk1, mask32), wasm_u64x2_shr(dk1, 32));
+        // Deinterleave 32-bit low/high halves of all four 64-bit lanes and use native
+        // widening u32x4 -> u64x2 extmul (2x pmuludq on x86-64 V8 instead of emulated i64x2.mul).
+        const v128_t lo = wasm_i32x4_shuffle(dk0, dk1, 0, 2, 4, 6);
+        const v128_t hi = wasm_i32x4_shuffle(dk0, dk1, 1, 3, 5, 7);
+        const v128_t p0 = wasm_u64x2_extmul_low_u32x4(lo, hi);
+        const v128_t p1 = wasm_u64x2_extmul_high_u32x4(lo, hi);
         const v128_t sw0 = wasm_i64x2_shuffle(x0, x0, 1, 0);
         const v128_t sw1 = wasm_i64x2_shuffle(x1, x1, 1, 0);
         const v128_t r0 = wasm_v128_or(wasm_i64x2_shl(v0, 7), wasm_u64x2_shr(v0, 57));

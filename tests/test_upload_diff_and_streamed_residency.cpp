@@ -811,6 +811,124 @@ void test_relocated_uniform_contiguous_coalescing() {
     os::set_write_tracking(true);
 }
 
+void test_window_indexed_storage_dirty_slot_flush() {
+    os::set_write_tracking(false);
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+
+    constexpr size_t kSlot = static_cast<size_t>(gw::kSlotBytes);  // 64 KiB
+    constexpr size_t kNumSlots = 4;
+    constexpr size_t kTotalBytes = kNumSlots * kSlot;
+    // Allocate backing slots from a 64 KiB-aligned buffer inside a vector.
+    std::vector<uint8_t> backing(kTotalBytes + kSlot, 0x22u);
+    uintptr_t raw_addr = reinterpret_cast<uintptr_t>(backing.data());
+    uint8_t* aligned = reinterpret_cast<uint8_t*>((raw_addr + kSlot - 1u) & ~(kSlot - 1u));
+    const uint64_t win_va = gw::kWindowBase + 0x100000ull;
+    for (size_t s = 0; s < kNumSlots; ++s) {
+        CHECK(gw::map_slot(win_va + s * kSlot, aligned + s * kSlot));
+    }
+
+    // Also map 1 slot for a small (<= 256 B) storage home.
+    std::vector<uint8_t> small_backing(2 * kSlot, 0x33u);
+    uint8_t* small_aligned = reinterpret_cast<uint8_t*>(
+        (reinterpret_cast<uintptr_t>(small_backing.data()) + kSlot - 1u) & ~(kSlot - 1u));
+    const uint64_t small_va = gw::kWindowBase + 0x200000ull;
+    CHECK(gw::map_slot(small_va, small_aligned));
+
+    {
+        dg::DeviceOptions opts;
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        dev->initialize_guest_payload();
+
+        uint32_t big_id = 0, small_id = 0;
+        uint64_t big_off = 0, small_off = 0;
+        CHECK(dev->relocate_storage_buffer(win_va, kTotalBytes, &big_id, &big_off, true));
+        CHECK(dev->relocate_storage_buffer(small_va, 128, &small_id, &small_off, false));
+
+        // Prime flush: nothing changed since relocation -> 0 bytes uploaded, both indexed.
+        {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            CHECK(decode_write_buffers(enc.data(), enc.size(), big_id).empty());
+            CHECK(decode_write_buffers(enc.data(), enc.size(), small_id).empty());
+        }
+
+        // Mark slot 2 dirty WITHOUT changing bytes -> hashes only slot 2, uploads 0 bytes.
+        gw::mark_written(win_va + 2 * kSlot, 64);
+        {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            CHECK(decode_write_buffers(enc.data(), enc.size(), big_id).empty());
+        }
+
+        // Modify 1 byte in slot 2 at offset 2*64K + 512 + 7 and mark slot 2 -> uploads exactly 256 B.
+        aligned[2 * kSlot + 512 + 7] = 0xEEu;
+        gw::mark_written(win_va + 2 * kSlot + 512, 16);
+        {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            const auto ws = decode_write_buffers(enc.data(), enc.size(), big_id);
+            CHECK(ws.size() == 1);
+            if (ws.size() == 1) {
+                CHECK(ws[0].offset == big_off + 2 * kSlot + 512);
+                CHECK(ws[0].bytes.size() == 256);
+                CHECK(ws[0].bytes[7] == 0xEEu);
+            }
+        }
+
+        // Clean-slot skip verification: touch slot 0 WITHOUT marking it, and edit+mark slot 3.
+        // Only slot 3's 256 B block is uploaded (slot 0 is not re-hashed).
+        aligned[64] = 0xAAu;
+        aligned[3 * kSlot + 1024 + 3] = 0xDDu;
+        gw::mark_written(win_va + 3 * kSlot + 1024, 16);
+        {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            const auto ws = decode_write_buffers(enc.data(), enc.size(), big_id);
+            CHECK(ws.size() == 1);
+            if (ws.size() == 1) {
+                CHECK(ws[0].offset == big_off + 3 * kSlot + 1024);
+                CHECK(ws[0].bytes.size() == 256);
+                CHECK(ws[0].bytes[3] == 0xDDu);
+            }
+        }
+
+        // Small (<= 256 B) storage home update works with single-pass root hash.
+        small_aligned[100] = 0x7Fu;
+        gw::mark_written(small_va, 128);
+        {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            const auto ws = decode_write_buffers(enc.data(), enc.size(), small_id);
+            CHECK(ws.size() == 1);
+            if (ws.size() == 1) {
+                CHECK(ws[0].offset == small_off);
+                CHECK(ws[0].bytes.size() == 128);
+                CHECK(ws[0].bytes[100] == 0x7Fu);
+            }
+        }
+    }
+
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+    gw::reset_for_testing();
+    os::set_write_tracking(true);
+}
+
 }  // namespace
 
 int main() {
@@ -820,6 +938,7 @@ int main() {
     test_streamed_texture_residency_fixes();
     test_native_arena_partial_best_effort_read();
     test_relocated_uniform_contiguous_coalescing();
+    test_window_indexed_storage_dirty_slot_flush();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_upload_diff_and_streamed_residency: %d failure(s)\n", g_failures);
         return 1;

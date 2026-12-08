@@ -45,6 +45,14 @@ uint64_t write_run(CommandEncoder& encoder, uint32_t buffer_id, uint64_t home_of
     return end - begin;
 }
 
+inline uint64_t root_hash_of(const std::vector<uint64_t>& blocks) noexcept {
+    return blocks.empty() ? 0u : upload_diff::content_hash_simd(blocks.data(), blocks.size() * sizeof(uint64_t));
+}
+
+inline bool is_power_of_two(uint64_t v) noexcept {
+    return v != 0u && (v & (v - 1u)) == 0u;
+}
+
 }  // namespace
 
 void hash_blocks(const uint8_t* data, uint64_t size, std::vector<uint64_t>* out) {
@@ -62,6 +70,121 @@ void hash_blocks(const uint8_t* data, uint64_t size, std::vector<uint64_t>* out)
         const size_t len = static_cast<size_t>(std::min(kBlockBytes, size - off));
         (*out)[b] = upload_diff::content_hash_simd(data + off, len);
     }
+}
+
+uint64_t hash_blocks_and_root(const uint8_t* data, uint64_t size, std::vector<uint64_t>* out_blocks) {
+    return hash_blocks_and_root(data, size, nullptr, 0u, false, nullptr, out_blocks).root_hash;
+}
+
+HashResult hash_blocks_and_root(const uint8_t* data,
+                                uint64_t size,
+                                const std::vector<uint64_t>* prev_blocks,
+                                uint64_t prev_hash,
+                                bool ever_uploaded,
+                                const DirtySlotFilter* dirty_slots,
+                                std::vector<uint64_t>* out_blocks) {
+    if (size == 0 || data == nullptr) {
+        if (out_blocks != nullptr) {
+            out_blocks->clear();
+        }
+        return HashResult{0u, false};
+    }
+    if (size <= kBlockBytes) {
+        if (out_blocks != nullptr) {
+            out_blocks->clear();
+        }
+        const uint64_t h = upload_diff::content_hash_simd(data, static_cast<size_t>(size));
+        return HashResult{h, !ever_uploaded || h != prev_hash};
+    }
+
+    const size_t expected_blocks = static_cast<size_t>((size + kBlockBytes - 1) / kBlockBytes);
+    std::vector<uint64_t> local_blocks;
+    std::vector<uint64_t>* dst = out_blocks != nullptr ? out_blocks : &local_blocks;
+
+    if (!ever_uploaded || prev_blocks == nullptr || prev_blocks->size() != expected_blocks) {
+        hash_blocks(data, size, dst);
+        const uint64_t root = root_hash_of(*dst);
+        return HashResult{root, !ever_uploaded || root != prev_hash};
+    }
+
+    const bool use_dirty_filter =
+        dirty_slots != nullptr && is_power_of_two(dirty_slots->slot_bytes) &&
+        (dirty_slots->count == 0 || dirty_slots->offsets != nullptr);
+
+    bool changed = false;
+    if (use_dirty_filter) {
+        const uint64_t slot_bytes = dirty_slots->slot_bytes;
+        const uint64_t slot_mask = slot_bytes - 1u;
+        size_t next_block = 0;
+        bool sorted = true;
+        uint64_t prev_dirty_lo = 0;
+        for (size_t s = 0; s < dirty_slots->count; ++s) {
+            const uint64_t dirty_lo = dirty_slots->offsets[s];
+            if (s > 0 && dirty_lo < prev_dirty_lo) {
+                sorted = false;
+            }
+            prev_dirty_lo = dirty_lo;
+            if (dirty_lo >= size) {
+                continue;
+            }
+            const uint64_t slot_rem = slot_bytes - ((dirty_slots->base_va + dirty_lo) & slot_mask);
+            const uint64_t dirty_hi = dirty_lo + std::min<uint64_t>(size - dirty_lo, slot_rem);
+            if (dirty_hi <= dirty_lo) {
+                continue;
+            }
+            size_t b = static_cast<size_t>(dirty_lo / kBlockBytes);
+            const size_t end_b =
+                std::min<size_t>(expected_blocks, static_cast<size_t>((dirty_hi + kBlockBytes - 1u) / kBlockBytes));
+            if (sorted && b < next_block) {
+                b = next_block;
+            }
+            for (; b < end_b; ++b) {
+                const uint64_t off = uint64_t{b} * kBlockBytes;
+                const size_t len = static_cast<size_t>(std::min(kBlockBytes, size - off));
+                const uint64_t h = upload_diff::content_hash_simd(data + off, len);
+                if (!changed) {
+                    if (h != (*prev_blocks)[b]) {
+                        changed = true;
+                        if (dst != prev_blocks) {
+                            *dst = *prev_blocks;
+                        }
+                        (*dst)[b] = h;
+                    }
+                } else {
+                    (*dst)[b] = h;
+                }
+            }
+            if (end_b > next_block) {
+                next_block = end_b;
+            }
+        }
+    } else {
+        for (size_t b = 0; b < expected_blocks; ++b) {
+            const uint64_t off = uint64_t{b} * kBlockBytes;
+            const size_t len = static_cast<size_t>(std::min(kBlockBytes, size - off));
+            const uint64_t h = upload_diff::content_hash_simd(data + off, len);
+            if (!changed) {
+                if (h != (*prev_blocks)[b]) {
+                    changed = true;
+                    if (dst != prev_blocks) {
+                        dst->resize(expected_blocks);
+                        if (b > 0) {
+                            std::memcpy(dst->data(), prev_blocks->data(), b * sizeof(uint64_t));
+                        }
+                    }
+                    (*dst)[b] = h;
+                }
+            } else {
+                (*dst)[b] = h;
+            }
+        }
+    }
+
+    if (!changed) {
+        const uint64_t root = prev_hash != 0u ? prev_hash : root_hash_of(*prev_blocks);
+        return HashResult{root, false};
+    }
+    return HashResult{root_hash_of(*dst), true};
 }
 
 uint64_t encode_changed(CommandEncoder& encoder, uint32_t buffer_id, uint64_t home_offset, const uint8_t* src,
@@ -126,6 +249,30 @@ uint64_t encode_changed(CommandEncoder& encoder, uint32_t buffer_id, uint64_t ho
     }
     flush_run();
     return written;
+}
+
+DiffEncodeResult hash_and_encode(CommandEncoder& encoder,
+                                 uint32_t buffer_id,
+                                 uint64_t home_offset,
+                                 const uint8_t* src,
+                                 uint64_t size,
+                                 const std::vector<uint64_t>* prev_blocks,
+                                 uint64_t prev_hash,
+                                 bool ever_uploaded,
+                                 const DirtySlotFilter* dirty_slots,
+                                 uint64_t max_packet_bytes,
+                                 std::vector<uint64_t>* out_blocks) {
+    const HashResult h = hash_blocks_and_root(src, size, prev_blocks, prev_hash, ever_uploaded, dirty_slots, out_blocks);
+    if (!h.changed) {
+        return DiffEncodeResult{h.root_hash, 0u, false};
+    }
+    static const std::vector<uint64_t> kEmpty;
+    const bool valid_prev = ever_uploaded && prev_blocks != nullptr && prev_blocks != out_blocks;
+    const std::vector<uint64_t>& prev_ref = valid_prev ? *prev_blocks : kEmpty;
+    const std::vector<uint64_t>& cur_ref = out_blocks != nullptr ? *out_blocks : kEmpty;
+    const uint64_t uploaded =
+        encode_changed(encoder, buffer_id, home_offset, src, size, prev_ref, cur_ref, max_packet_bytes);
+    return DiffEncodeResult{h.root_hash, uploaded, true};
 }
 
 }  // namespace playgta6::gpu::storage_block_diff

@@ -427,6 +427,243 @@ void test_upload_diff_default_256b_gap_merge() {
     CHECK(spans[1].offset == 588 && spans[1].length == 4);
 }
 
+void test_hash_blocks_and_root_parity_and_single_byte_edits() {
+    // Empty range.
+    {
+        std::vector<uint64_t> blocks = {42};
+        const uint64_t r = sbd::hash_blocks_and_root(nullptr, 0, &blocks);
+        CHECK(r == 0);
+        CHECK(blocks.empty());
+    }
+
+    // Small range (<= kBlockBytes): leaves out_blocks empty (zero alloc) and uses content_hash_simd directly.
+    for (size_t sz : {size_t{1}, size_t{63}, size_t{128}, size_t{256}}) {
+        std::vector<uint8_t> data(sz);
+        for (size_t i = 0; i < sz; ++i) {
+            data[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+        }
+        std::vector<uint64_t> blocks = {999};
+        const uint64_t init_hash = sbd::hash_blocks_and_root(data.data(), sz, &blocks);
+        CHECK(blocks.empty());
+        CHECK(init_hash == ud::content_hash_simd(data.data(), sz));
+
+        // Unchanged check returns changed == false.
+        const sbd::HashResult same =
+            sbd::hash_blocks_and_root(data.data(), sz, &blocks, init_hash, true, nullptr, &blocks);
+        CHECK(!same.changed);
+        CHECK(same.root_hash == init_hash);
+        CHECK(blocks.empty());
+
+        // Single-byte flip returns changed == true and updates hash.
+        data[sz - 1] ^= 0x80u;
+        const sbd::HashResult diff =
+            sbd::hash_blocks_and_root(data.data(), sz, &blocks, init_hash, true, nullptr, &blocks);
+        CHECK(diff.changed);
+        CHECK(diff.root_hash == ud::content_hash_simd(data.data(), sz));
+        CHECK(diff.root_hash != init_hash);
+        CHECK(blocks.empty());
+    }
+
+    // Multi-block range (> kBlockBytes, including partial tail): bit-identical to hash_blocks + root hash.
+    const size_t sz = 11 * sbd::kBlockBytes + 37;
+    std::vector<uint8_t> data(sz);
+    for (size_t i = 0; i < sz; ++i) {
+        data[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xFFu);
+    }
+    std::vector<uint64_t> ref_blocks;
+    sbd::hash_blocks(data.data(), sz, &ref_blocks);
+    const uint64_t ref_root = ud::content_hash_simd(ref_blocks.data(), ref_blocks.size() * sizeof(uint64_t));
+
+    std::vector<uint64_t> prev_blocks;
+    const uint64_t init_root = sbd::hash_blocks_and_root(data.data(), sz, &prev_blocks);
+    CHECK(init_root == ref_root);
+    CHECK(prev_blocks == ref_blocks);
+
+    // Unchanged full pass: changed == false, zero allocation on out_blocks.
+    {
+        std::vector<uint64_t> out_blocks;
+        const sbd::HashResult same =
+            sbd::hash_blocks_and_root(data.data(), sz, &prev_blocks, init_root, true, nullptr, &out_blocks);
+        CHECK(!same.changed);
+        CHECK(same.root_hash == init_root);
+        CHECK(out_blocks.empty());
+        CHECK(out_blocks.capacity() == 0);
+    }
+
+    // Flip 1 byte in every single block (first, middle, partial tail) and verify exact detection + parity.
+    for (size_t b = 0; b < ref_blocks.size(); ++b) {
+        const size_t pos = std::min(sz - 1, b * sbd::kBlockBytes + (b * 19u) % 256u);
+        data[pos] ^= 0x5Au;
+        std::vector<uint64_t> out_blocks;
+        const sbd::HashResult res =
+            sbd::hash_blocks_and_root(data.data(), sz, &prev_blocks, init_root, true, nullptr, &out_blocks);
+        std::vector<uint64_t> expected_blocks;
+        sbd::hash_blocks(data.data(), sz, &expected_blocks);
+        const uint64_t expected_root =
+            ud::content_hash_simd(expected_blocks.data(), expected_blocks.size() * sizeof(uint64_t));
+        CHECK(res.changed);
+        CHECK(res.root_hash == expected_root);
+        CHECK(res.root_hash != init_root);
+        CHECK(out_blocks == expected_blocks);
+        data[pos] ^= 0x5Au;
+    }
+}
+
+void test_hash_blocks_and_root_dirty_slot_filter() {
+    constexpr uint64_t kSlotBytes = 64ull << 10;
+    constexpr uint64_t kBaseVa = 0x4'0010'0080ull;  // Unaligned (+128 B): block 255 straddles slot 0 / slot 1!
+    constexpr size_t kSize = 4 * static_cast<size_t>(kSlotBytes);  // 256 KiB (4 slots + partial 5th slot)
+
+    std::vector<uint8_t> guest(kSize);
+    for (size_t i = 0; i < kSize; ++i) {
+        guest[i] = static_cast<uint8_t>((i * 29u + 3u) & 0xFFu);
+    }
+    std::vector<uint8_t> home(kHomeOffset + kSize, 0xCC);
+    std::vector<uint64_t> prev_blocks;
+    uint64_t prev_root = sbd::hash_blocks_and_root(guest.data(), kSize, &prev_blocks);
+    CHECK(prev_blocks.size() == kSize / sbd::kBlockBytes);
+    {
+        CommandEncoder enc;
+        sbd::encode_changed(enc, kHomeId, kHomeOffset, guest.data(), kSize, {}, prev_blocks, 1u << 20);
+        replay_into(enc, home);
+        CHECK(home_holds(home, guest));
+    }
+
+    // Clean-slot skip proof: mutate a byte in slot 0 AND a byte in slot 2, but tell filter ONLY slot 2 is dirty.
+    // Slot 0 MUST be skipped (preserving prev_blocks for slot 0) while slot 2 is hashed & updated.
+    const uint64_t slot1_off = kSlotBytes - (kBaseVa & (kSlotBytes - 1u));       // 0xFF80
+    const uint64_t slot2_off = slot1_off + kSlotBytes;                            // 0x1FF80
+    const uint64_t slot3_off = slot2_off + kSlotBytes;                            // 0x2FF80
+
+    // First verify empty dirty-slot list -> 0 hashes, changed == false, zero alloc.
+    {
+        const sbd::DirtySlotFilter empty_filter{kBaseVa, kSlotBytes, nullptr, 0};
+        std::vector<uint64_t> out_blocks;
+        const sbd::HashResult res =
+            sbd::hash_blocks_and_root(guest.data(), kSize, &prev_blocks, prev_root, true, &empty_filter, &out_blocks);
+        CHECK(!res.changed);
+        CHECK(res.root_hash == prev_root);
+        CHECK(out_blocks.capacity() == 0);
+    }
+
+    // Dirty slot 2 with UNCHANGED bytes -> hashes only slot 2, returns changed == false with zero alloc.
+    {
+        const uint64_t offsets[] = {slot2_off};
+        const sbd::DirtySlotFilter filter{kBaseVa, kSlotBytes, offsets, 1};
+        std::vector<uint64_t> out_blocks;
+        const sbd::HashResult res =
+            sbd::hash_blocks_and_root(guest.data(), kSize, &prev_blocks, prev_root, true, &filter, &out_blocks);
+        CHECK(!res.changed);
+        CHECK(res.root_hash == prev_root);
+        CHECK(out_blocks.capacity() == 0);
+    }
+
+    // Prove clean slot 0 is genuinely skipped when only slot 2 is listed in DirtySlotFilter.
+    {
+        std::vector<uint8_t> probe = guest;
+        probe[17] ^= 0xFFu;  // In clean slot 0 (must be skipped!)
+        const uint64_t offsets[] = {slot2_off};
+        const sbd::DirtySlotFilter filter{kBaseVa, kSlotBytes, offsets, 1};
+        std::vector<uint64_t> out_blocks;
+        const sbd::HashResult res =
+            sbd::hash_blocks_and_root(probe.data(), kSize, &prev_blocks, prev_root, true, &filter, &out_blocks);
+        CHECK(!res.changed);
+        CHECK(res.root_hash == prev_root);
+        CHECK(out_blocks.capacity() == 0);
+    }
+
+    // Edit byte inside the boundary-straddling block 255 (at offset 0xFF80, first byte of slot 1)
+    // and verify DirtySlotFilter for slot 1 alone catches it and hash_and_encode replays bit-identically.
+    guest[slot1_off + 2] ^= 0xA5u;
+    {
+        const uint64_t offsets[] = {slot1_off};
+        const sbd::DirtySlotFilter filter{kBaseVa, kSlotBytes, offsets, 1};
+        std::vector<uint64_t> cur_blocks;
+        CommandEncoder enc;
+        const sbd::DiffEncodeResult res = sbd::hash_and_encode(
+            enc, kHomeId, kHomeOffset, guest.data(), kSize, &prev_blocks, prev_root, true, &filter, 1u << 20,
+            &cur_blocks);
+        CHECK(res.changed);
+        CHECK(res.upload_bytes == sbd::kBlockBytes);
+        std::vector<uint64_t> full_blocks;
+        const uint64_t full_root = sbd::hash_blocks_and_root(guest.data(), kSize, &full_blocks);
+        CHECK(res.root_hash == full_root);
+        CHECK(cur_blocks == full_blocks);
+        const Replay r = replay_into(enc, home);
+        CHECK(home_holds(home, guest));
+        CHECK(r.packets == 1);
+        prev_blocks.swap(cur_blocks);
+        prev_root = res.root_hash;
+    }
+
+    // Adjacent dirty slots (slot 0 + slot 1) AND out-of-order offsets (slot 3, slot 0) both match full hash.
+    guest[64] ^= 0x3Cu;               // slot 0
+    guest[slot3_off + 1024] ^= 0xC3u; // slot 3
+    {
+        const uint64_t unsorted_offsets[] = {slot3_off, 0u};
+        const sbd::DirtySlotFilter filter{kBaseVa, kSlotBytes, unsorted_offsets, 2};
+        std::vector<uint64_t> cur_blocks;
+        CommandEncoder enc;
+        const sbd::DiffEncodeResult res = sbd::hash_and_encode(
+            enc, kHomeId, kHomeOffset, guest.data(), kSize, &prev_blocks, prev_root, true, &filter, 1u << 20,
+            &cur_blocks);
+        CHECK(res.changed);
+        CHECK(res.upload_bytes == 2 * sbd::kBlockBytes);
+        std::vector<uint64_t> full_blocks;
+        const uint64_t full_root = sbd::hash_blocks_and_root(guest.data(), kSize, &full_blocks);
+        CHECK(res.root_hash == full_root);
+        CHECK(cur_blocks == full_blocks);
+        const Replay r = replay_into(enc, home);
+        CHECK(home_holds(home, guest));
+        CHECK(r.packets == 2);
+    }
+}
+
+void test_content_hash_simd_scalar_parity_0_to_4096() {
+    std::vector<uint8_t> buf(4096 + 16);
+    for (size_t i = 0; i < buf.size(); ++i) {
+        // High-entropy non-zero bytes including high-bit values (0x80..0xFF) to stress unsigned
+        // 32x32 -> 64 widening multiplication in Wasm SIMD128 extmul / SSE2 pmuludq.
+        buf[i] = static_cast<uint8_t>((i * 131u + (i >> 3) * 73u + 0xA5u) & 0xFFu);
+    }
+
+    // Exhaustive sizes 0..4096 at offset 0.
+    for (size_t sz = 0; sz <= 4096; ++sz) {
+        const uint64_t h_simd = ud::content_hash_simd(buf.data(), sz);
+        const uint64_t h_ref = ud::content_hash_scalar_ref(buf.data(), sz);
+        CHECK(h_simd == h_ref);
+        CHECK(h_simd != 0);
+    }
+
+    // Unaligned starts (1..15) across key stripe/tail boundary sizes + streaming ContentHasher parity.
+    const size_t key_sizes[] = {0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 257, 1023, 1024, 4096};
+    for (size_t align = 1; align < 16; ++align) {
+        for (size_t sz : key_sizes) {
+            const uint8_t* p = buf.data() + align;
+            const uint64_t h_simd = ud::content_hash_simd(p, sz);
+            const uint64_t h_ref = ud::content_hash_scalar_ref(p, sz);
+            CHECK(h_simd == h_ref);
+
+            ud::ContentHasher ch;
+            size_t off = 0;
+            size_t step = 13;
+            while (off < sz) {
+                const size_t n = std::min(step, sz - off);
+                ch.update(p + off, n);
+                off += n;
+                step = (step * 7u + 5u) % 97u + 1u;
+            }
+            CHECK(ch.finish() == h_ref);
+        }
+    }
+
+    // All-0xFF pattern (maximum unsigned 32-bit products: 0xFFFFFFFF * 0xFFFFFFFF).
+    std::vector<uint8_t> all_ff(512, 0xFFu);
+    for (size_t sz : {size_t{32}, size_t{64}, size_t{256}, size_t{512}}) {
+        CHECK(ud::content_hash_simd(all_ff.data(), sz) == ud::content_hash_scalar_ref(all_ff.data(), sz));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -440,6 +677,9 @@ int main() {
     test_small_unaligned_and_unchanged_fast_path();
     test_unaligned_tail_coalesces_with_final_body_chunk();
     test_upload_diff_default_256b_gap_merge();
+    test_hash_blocks_and_root_parity_and_single_byte_edits();
+    test_hash_blocks_and_root_dirty_slot_filter();
+    test_content_hash_simd_scalar_parity_0_to_4096();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

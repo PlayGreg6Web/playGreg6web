@@ -3828,7 +3828,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             }
             // R40: hash the live bytes in place where they are mapped in one piece and copy them
             // only when they changed (most ranges are unchanged at most submissions).
-            uint64_t hash = 0;
+            storage_block_diff::HashResult hres{};
+            std::vector<uint64_t> cur_blocks;
+            const std::vector<uint64_t>* prev_blocks = r.ever_uploaded ? &r.block_hashes : nullptr;
             bool mapped = false;
             bool unchanged = false;
             {
@@ -3839,8 +3841,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     if (native_unwritten(r.write_cursor, r.write_primed, view.data(), r.size) && marks_vouch) {
                         unchanged = true;  // no page written since the last hash: same bytes
                     } else {
-                        hash = content_hash(view.data(), static_cast<size_t>(r.size));
-                        if (r.ever_uploaded && hash == r.last_hash) {
+                        hres = storage_block_diff::hash_blocks_and_root(
+                            view.data(), r.size, prev_blocks, r.last_hash, r.ever_uploaded, nullptr, &cur_blocks);
+                        if (!hres.changed) {
                             unchanged = true;
                         } else {
                             flush_bytes_scratch_.assign(view.data(), view.data() + r.size);
@@ -3862,14 +3865,13 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     reindex();
                     return;
                 }
-                hash = content_hash(flush_bytes_scratch_.data(), flush_bytes_scratch_.size());
-                if (r.ever_uploaded && hash == r.last_hash) {
+                hres = storage_block_diff::hash_blocks_and_root(
+                    flush_bytes_scratch_.data(), r.size, prev_blocks, r.last_hash, r.ever_uploaded, nullptr, &cur_blocks);
+                if (!hres.changed) {
                     reindex();
                     return;
                 }
             }
-            std::vector<uint64_t> cur_blocks;
-            storage_block_diff::hash_blocks(flush_bytes_scratch_.data(), r.size, &cur_blocks);
             if (!r.ever_uploaded) {
                 r.block_hashes.clear();
             }
@@ -3880,7 +3882,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 count_work(Work::BufferUploads);
                 note_upload(uploaded_bytes);
             }
-            r.last_hash = hash;
+            r.last_hash = hres.root_hash;
             r.block_hashes.swap(cur_blocks);
             r.ever_uploaded = true;
             uploaded = uploaded_bytes != 0;
@@ -3927,17 +3929,25 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 // A changed range is encoded straight from the bytes it was hashed from (one copy, while
                 // they are still in cache) to the home taken under the lock; the packets of an entry found
                 // stale when applying are patched to Nops below.
-                // Only the blocks that changed since the entry's last upload (all of them after none).
-                const auto encode_job = [&](StorageHashJob& job, const uint8_t* src) {
-                    job.packets_begin = encoder.size();
-                    storage_block_diff::hash_blocks(src, job.size, &job.blocks);
-                    if (!job.ever_uploaded) {
-                        job.prev_blocks.clear();
+                // Single-pass block + root hash (skipping clean 64 KiB window slots when write marks
+                // vouch) and changed-block encoding straight from the hashed bytes (#2419).
+                const auto hash_and_encode_job = [&](StorageHashJob& job, const uint8_t* src) {
+                    storage_block_diff::DirtySlotFilter filter{};
+                    if (window_indexed && job.marks_vouch && job.size > storage_block_diff::kBlockBytes &&
+                        os::guest_window::in_window(job.cpu) &&
+                        job.size <= os::guest_window::kWindowBase + os::guest_window::kWindowMaxSize - job.cpu) {
+                        flush_marked_.clear();
+                        if (mark_pass_.take(job.cpu, static_cast<size_t>(job.size), &flush_marked_))
+                            filter = {job.cpu, os::guest_window::kSlotBytes, flush_marked_.data(), flush_marked_.size()};
                     }
-                    job.upload_bytes = storage_block_diff::encode_changed(encoder, job.buffer_id, job.offset, src,
-                                                                          job.size, job.prev_blocks, job.blocks,
-                                                                          kMaxWriteChunk);
+                    job.packets_begin = encoder.size();
+                    const auto res = storage_block_diff::hash_and_encode(
+                        encoder, job.buffer_id, job.offset, src, job.size, job.ever_uploaded ? &job.prev_blocks : nullptr,
+                        job.last_hash, job.ever_uploaded, filter.slot_bytes ? &filter : nullptr, kMaxWriteChunk, &job.blocks);
                     job.packets_end = encoder.size();
+                    job.hash = res.root_hash;
+                    job.changed = res.changed;
+                    job.upload_bytes = res.upload_bytes;
                 };
                 const auto hash_job = [&](StorageHashJob& job, const uint8_t* host) {
                     job.host = reinterpret_cast<uintptr_t>(host);
@@ -3953,11 +3963,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     // Pages of the range were written since its last upload (proved by the tracking): counted
                     // as hashed-identical / changed, to tell whether skipping the hash there would pay.
                     job.tracked_written = ok && primed && job.marks_vouch && job.ever_uploaded;
-                    job.hash = content_hash(host, static_cast<size_t>(job.size));
-                    job.changed = !job.ever_uploaded || job.hash != job.last_hash;
-                    if (job.changed) {
-                        encode_job(job, host);
-                    }
+                    hash_and_encode_job(job, host);
                 };
                 // The jobs are in guest VA order: neighbouring ranges share one view (one arena lock round
                 // trip) when their span is mapped in one piece, bounded so the arena lock is not held long.
@@ -4012,11 +4018,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                             unmapped_bytes.resize(static_cast<size_t>(job.size));
                             job.read_ok = read_guest_best_effort(job.cpu, unmapped_bytes.data(), unmapped_bytes.size());
                             if (job.read_ok) {
-                                job.hash = content_hash(unmapped_bytes.data(), unmapped_bytes.size());
-                                job.changed = !job.ever_uploaded || job.hash != job.last_hash;
-                                if (job.changed) {
-                                    encode_job(job, unmapped_bytes.data());
-                                }
+                                hash_and_encode_job(job, unmapped_bytes.data());
                             }
                         }
                     }
@@ -4451,11 +4453,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     if (!read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
         return false;
     }
-    const uint64_t hash = content_hash(bytes.data(), bytes.size());
     std::vector<uint64_t> init_blocks;
-    if (size > storage_block_diff::kBlockBytes) {
-        storage_block_diff::hash_blocks(bytes.data(), size, &init_blocks);
-    }
+    const uint64_t hash = storage_block_diff::hash_blocks_and_root(bytes.data(), size, &init_blocks);
     const uint64_t write_len = align_up(size, 4u);
     bytes.resize(static_cast<size_t>(write_len), 0);
     // Plan non-zero spans outside the lock without speculatively encoding WriteBuffer packets or
