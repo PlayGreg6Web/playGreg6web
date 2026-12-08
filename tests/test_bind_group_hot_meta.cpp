@@ -7,6 +7,8 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -15,15 +17,16 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/pso_cache.h"
 #include "gpu/state_bridge.h"
+#include "gpu/state_bridge_lockfree_hot.h"
 
 namespace {
 
-int g_failures = 0;
+std::atomic<int> g_failures{0};
 
 void check_impl(bool cond, const char* expr, int line) {
     if (!cond) {
         std::fprintf(stderr, "FAIL [test_bind_group_hot_meta.cpp:%d]: %s\n", line, expr);
-        ++g_failures;
+        g_failures.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -576,6 +579,237 @@ void test_home_writebacks_texture_sync_and_written_textures_preserved() {
     list.Close();
 }
 
+void test_atomic_ring_cursor_multithreaded() {
+    // 1. Single-threaded exact wrap & reset semantics.
+    bridge::AtomicRingCursor cursor;
+    CHECK(cursor.cursor() == 0u && cursor.lap() == 0u);
+    const auto a0 = cursor.allocate(256u, 1024u);
+    CHECK(a0.offset == 0u && a0.lap == 0u && !a0.wrapped);
+    const auto a1 = cursor.allocate(512u, 1024u);
+    CHECK(a1.offset == 256u && a1.lap == 0u && !a1.wrapped);
+    const auto a2 = cursor.allocate(256u, 1024u);
+    CHECK(a2.offset == 768u && a2.lap == 0u && !a2.wrapped);
+    const auto a3 = cursor.allocate(256u, 1024u);
+    CHECK(a3.offset == 0u && a3.lap == 1u && a3.wrapped);
+    cursor.reset();
+    CHECK(cursor.cursor() == 0u && cursor.lap() == 0u);
+
+    // 2. 4-thread concurrent stress: 16,000 allocations across a 4096-byte ring (16 slots/lap = 1000 laps).
+    constexpr int kThreads = 4;
+    constexpr int kPerThread = 4000;
+    constexpr uint32_t kStride = 256u;
+    constexpr uint32_t kRingBytes = 4096u;
+    std::vector<std::vector<bridge::AtomicRingCursor::Allocation>> results(kThreads);
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        results[t].reserve(kPerThread);
+        workers.emplace_back([&, t]() {
+            for (int i = 0; i < kPerThread; ++i) {
+                results[t].push_back(cursor.allocate(kStride, kRingBytes));
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(static_cast<size_t>(kThreads) * kPerThread);
+    uint64_t wrapped_count = 0;
+    uint64_t max_lap = 0;
+    for (int t = 0; t < kThreads; ++t) {
+        for (const auto& a : results[t]) {
+            CHECK((a.offset % kStride) == 0u);
+            CHECK(a.offset + kStride <= kRingBytes);
+            const bool expected_wrap = (a.offset == 0u && a.lap > 0u);
+            CHECK(a.wrapped == expected_wrap);
+            if (a.wrapped) ++wrapped_count;
+            if (a.lap > max_lap) max_lap = a.lap;
+            const uint64_t key = (a.lap << 32) | a.offset;
+            CHECK(seen.insert(key).second);
+        }
+    }
+    const size_t total = static_cast<size_t>(kThreads) * kPerThread;
+    CHECK(seen.size() == total);
+    CHECK(max_lap == (total / (kRingBytes / kStride)) - 1u);
+    CHECK(wrapped_count == max_lap);
+}
+
+void test_runtime_group3_cache_and_mru_multithreaded() {
+    // 1. Single-threaded hit/miss, publish race, LRU eviction epoch bump, erase_if & clear invalidation.
+    bridge::RuntimeGroup3Cache cache(/*max_entries=*/2u);
+    bridge::RuntimeGroup3MruSlot mru;
+    auto make_key = [](uint32_t layout, uint32_t ro_buf, uint64_t off) {
+        bridge::RuntimeGroup3BindGroupKey k{};
+        k.layout_id = layout;
+        k.ro_buffer_id = ro_buf;
+        k.ro_byte_offset = off;
+        k.ro_byte_size = 256u;
+        return k;
+    };
+    const auto k1 = make_key(10, 100, 0);
+    const auto k2 = make_key(10, 100, 256);
+    const auto k3 = make_key(10, 200, 0);
+
+    CHECK(cache.find_and_touch(k1).id == 0u);
+    std::vector<uint32_t> evicted;
+    const auto p1 = cache.publish_or_get(k1, 501u, &evicted);
+    CHECK(p1.inserted && p1.id == 501u && evicted.empty());
+    mru.store(k1, p1.id, p1.epoch);
+    CHECK(mru.lookup(cache.epoch(), k1) == 501u);
+
+    // Concurrent publish race on k1 returns winning id 501 with inserted=false.
+    const auto p1_dup = cache.publish_or_get(k1, 999u, &evicted);
+    CHECK(!p1_dup.inserted && p1_dup.id == 501u && evicted.empty());
+
+    // Insert k2 (no eviction yet -> epoch unchanged, k1 MRU still valid).
+    const uint64_t ep_before = cache.epoch();
+    const auto p2 = cache.publish_or_get(k2, 502u, &evicted);
+    CHECK(p2.inserted && p2.id == 502u && evicted.empty());
+    CHECK(cache.epoch() == ep_before);
+    CHECK(mru.lookup(cache.epoch(), k1) == 501u);
+
+    // Insert k3 -> evicts LRU victim k1, bumps epoch -> k1 MRU automatically invalidates!
+    const auto p3 = cache.publish_or_get(k3, 503u, &evicted);
+    CHECK(p3.inserted && p3.id == 503u && evicted.size() == 1u && evicted[0] == 501u);
+    CHECK(cache.epoch() == ep_before + 1u);
+    CHECK(mru.lookup(cache.epoch(), k1) == 0u);
+    mru.store(k3, p3.id, p3.epoch);
+    CHECK(mru.lookup(cache.epoch(), k3) == 503u);
+
+    // erase_if removes k3 (ro_buffer_id == 200) and bumps epoch -> MRU invalidates!
+    std::vector<uint32_t> stale;
+    const size_t removed = cache.erase_if(
+        [](const bridge::RuntimeGroup3BindGroupKey& k) { return k.ro_buffer_id == 200u; }, &stale);
+    CHECK(removed == 1u && stale.size() == 1u && stale[0] == 503u);
+    CHECK(mru.lookup(cache.epoch(), k3) == 0u);
+
+    // clear() bumps epoch and drains remaining entry k2.
+    stale.clear();
+    mru.store(k2, 502u, cache.epoch());
+    CHECK(mru.lookup(cache.epoch(), k2) == 502u);
+    cache.clear(&stale);
+    CHECK(stale.size() == 1u && stale[0] == 502u && cache.size() == 0u);
+    CHECK(mru.lookup(cache.epoch(), k2) == 0u);
+
+    // 2. 4-thread concurrent stress with MRU + concurrent publish + periodic erase_if.
+    bridge::RuntimeGroup3Cache mt_cache(/*max_entries=*/32u);
+    std::atomic<uint32_t> next_id{1000u};
+    std::atomic<bool> stop_retirer{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t]() {
+            bridge::RuntimeGroup3MruSlot local_mru;
+            for (int iter = 0; iter < 1500; ++iter) {
+                const uint32_t slot = static_cast<uint32_t>((iter / 4 + t) % 24);
+                const auto key = make_key(1u, 100u + (slot % 4u), uint64_t{slot} * 256u);
+                uint32_t id = local_mru.lookup(mt_cache.epoch(), key);
+                if (id == 0u) {
+                    if (const auto hit = mt_cache.find_and_touch(key); hit.id != 0u) {
+                        id = hit.id;
+                        local_mru.store(key, hit.id, hit.epoch);
+                    } else {
+                        std::vector<uint32_t> ev;
+                        const uint32_t cand = next_id.fetch_add(1u, std::memory_order_relaxed);
+                        const auto pub = mt_cache.publish_or_get(key, cand, &ev);
+                        id = pub.id;
+                        local_mru.store(key, pub.id, pub.epoch);
+                    }
+                }
+                CHECK(id >= 1000u);
+            }
+        });
+    }
+    std::thread retirer([&]() {
+        uint32_t round = 0;
+        while (!stop_retirer.load(std::memory_order_acquire)) {
+            const uint32_t victim_buf = 100u + (round++ % 4u);
+            std::vector<uint32_t> dropped;
+            mt_cache.erase_if(
+                [victim_buf](const bridge::RuntimeGroup3BindGroupKey& k) { return k.ro_buffer_id == victim_buf; },
+                &dropped);
+            std::this_thread::yield();
+        }
+    });
+    for (auto& th : threads) th.join();
+    stop_retirer.store(true, std::memory_order_release);
+    retirer.join();
+    CHECK(mt_cache.size() <= 32u);
+}
+
+void test_device_multithread_root_constants_recording() {
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    d3d::DescriptorHeap* rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 4, false);
+    constexpr uint32_t kRtv = 100, kVb = 200;
+    constexpr uint32_t kVsMod = 1, kPsMod = 2;
+    constexpr uint64_t kVsId = 0x7001, kPsId = 0x7002;
+
+    std::mutex defer_mu;
+    std::atomic<uint32_t> deferred_objects{0};
+    bridge::BridgeOptions opts = make_options(500);
+    opts.root_constant_ring_bytes = 2048u;  // small ring to force frequent wraps across threads
+    opts.defer_device_object = [&](uint32_t, const gpu::CommandEncoder&) {
+        std::lock_guard lock(defer_mu);
+        deferred_objects.fetch_add(1u, std::memory_order_relaxed);
+    };
+    bridge::StateBridgeDevice dev(heaps, opts, &states);
+    dev.register_texture(kRtv, {pso::DxgiFormat::B8G8R8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+    dev.register_buffer(kVb, 0x600000ull, 4096);
+    dev.register_shader_module(kVsId, kVsMod);
+    dev.register_shader_module(kPsId, kPsMod);
+    CHECK(heaps.create_render_target_view(kRtv, nullptr, rtv_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc rp{};
+    rp.parameter_type = d3d::RootParameterType::Constants32Bit;
+    rp.shader_register = 0;
+    rp.num_32bit_values = 4;
+    rsd.parameters.push_back(rp);
+    d3d::RootSignature rs;
+    CHECK(d3d::RootSignature::build(rsd, &rs).ok());
+
+    bridge::PipelineLayoutDesc pld{};
+    bridge::GroupLayoutDesc g{};
+    g.bindings.push_back({make_layout_entry(0, GpuShaderStageBits::Vertex, GpuBindingLayoutType::Buffer,
+                                            static_cast<uint8_t>(GpuBufferBindingType::Uniform),
+                                            GpuBindGroupLayoutEntryFlags::HasDynamicOffset, 16),
+                          make_join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
+    pld.groups.push_back(g);
+    dev.register_pipeline_layout(kVsId, kPsId, pld);
+    auto gpso = dev.create_graphics_pipeline_state(make_gfx_pso_desc(kVsId, kPsId), &rs);
+    CHECK(gpso != nullptr);
+
+    const d3d::CpuDescriptorHandle rtv0 = rtv_heap->cpu_handle(0);
+    const gpu::d3d12_xs::D3D12VertexBufferView vb{kVb, 0, 36, 12};
+
+    constexpr int kThreads = 4;
+    constexpr int kDrawsPerThread = 64;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            gpu::CommandEncoder enc;
+            bridge::CommandListBridge list(dev, enc);
+            list.Reset(gpso.get());
+            CHECK(list.SetGraphicsRootSignature(&rs) == d3d::Status::Ok);
+            list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+            list.IASetVertexBuffers(0, 1, &vb);
+            list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+            for (int d = 0; d < kDrawsPerThread; ++d) {
+                const uint32_t vals[4] = {static_cast<uint32_t>(t), static_cast<uint32_t>(d), 0x1234u, 0x5678u};
+                CHECK(list.SetGraphicsRoot32BitConstants(0, 4, vals, 0) == d3d::Status::Ok);
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+            list.Close();
+            CHECK(list.stats().draws == static_cast<uint64_t>(kDrawsPerThread));
+            CHECK(!list.ring_laps().empty());
+            CHECK(list.ring_laps().hi >= list.ring_laps().lo);
+            list.mark_submitted();
+        });
+    }
+    for (auto& w : workers) w.join();
+    CHECK(deferred_objects.load(std::memory_order_relaxed) >= 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -583,8 +817,12 @@ int main() {
     test_cl_hot_state_invariants();
     test_repeated_draws_lock_skip_and_present_epoch_reregistration();
     test_home_writebacks_texture_sync_and_written_textures_preserved();
-    if (g_failures != 0) {
-        std::fprintf(stderr, "test_bind_group_hot_meta: %d failure(s)\n", g_failures);
+    test_atomic_ring_cursor_multithreaded();
+    test_runtime_group3_cache_and_mru_multithreaded();
+    test_device_multithread_root_constants_recording();
+    const int failures = g_failures.load(std::memory_order_relaxed);
+    if (failures != 0) {
+        std::fprintf(stderr, "test_bind_group_hot_meta: %d failure(s)\n", failures);
         return 1;
     }
     std::printf("test_bind_group_hot_meta: all checks passed\n");

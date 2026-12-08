@@ -77,6 +77,7 @@
 #include "gpu/ro_pack_reuse.h"
 #include "gpu/rt_residency.h"
 #include "gpu/st_spill_bridge.h"
+#include "gpu/state_bridge_lockfree_hot.h"
 #include "gpu/state_bridge_prune.h"
 #include "gpu/texture_va_lookup.h"
 #include "gpu/uav_draw_target.h"
@@ -991,31 +992,6 @@ private:
             return static_cast<size_t>(hash_combine64(h, k.mesh_spec));
         }
     };
-    struct RuntimeGroup3BindGroupKey {
-        uint32_t layout_id = 0, ro_buffer_id = 0;
-        uint64_t ro_byte_offset = 0, ro_byte_size = 0;
-        uint32_t st_buffer_id = 0;
-        uint64_t st_byte_offset = 0, st_byte_size = 0;
-        bool rt_arena = false;
-        uint32_t dyn_meta = 0, dyn_arena = 0, dyn_ctx = 0;
-        bool mesh_output = false;
-        ro_pack_direct::Bindings direct{};  // ro_pack direct alternates (count 0 = none)
-        bool operator==(const RuntimeGroup3BindGroupKey& o) const noexcept {
-            return layout_id == o.layout_id && ro_buffer_id == o.ro_buffer_id && ro_byte_offset == o.ro_byte_offset &&
-                   ro_byte_size == o.ro_byte_size && st_buffer_id == o.st_buffer_id &&
-                   st_byte_offset == o.st_byte_offset && st_byte_size == o.st_byte_size && rt_arena == o.rt_arena &&
-                   dyn_meta == o.dyn_meta && dyn_arena == o.dyn_arena && dyn_ctx == o.dyn_ctx &&
-                   mesh_output == o.mesh_output && direct == o.direct;
-        }
-    };
-    struct RuntimeGroup3BindGroupKeyHash {
-        size_t operator()(const RuntimeGroup3BindGroupKey& k) const noexcept {
-            uint64_t h = hash_combine64(splitmix64((uint64_t{k.layout_id} << 32) | k.ro_buffer_id), k.ro_byte_offset);
-            h = hash_combine64(hash_combine64(h, k.ro_byte_size), (uint64_t{k.st_buffer_id} << 2) | (k.rt_arena ? 1ull : 0ull) | (k.mesh_output ? 2ull : 0ull));
-            h = hash_combine64(hash_combine64(h, k.st_byte_offset), k.st_byte_size);
-            return static_cast<size_t>(hash_combine64(hash_combine64(hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena), k.dyn_ctx), k.direct.hash()));
-        }
-    };
     struct StSpillScatterGroupKey {
         uint32_t layout_id = 0;
         uint32_t spill_buffer = 0;
@@ -1173,7 +1149,8 @@ private:
     }
     uint32_t create_or_acquire_shared_bind_group(uint64_t content_hash, uint32_t layout_id, uint32_t flags,
                                                  std::span<const GpuBindGroupEntry2> entries, bool allow_warm,
-                                                 bool* out_shared, CommandEncoder& fallback);
+                                                 bool* out_shared, CommandEncoder& fallback,
+                                                 bool skip_budget_touch = false, bool* out_pinned = nullptr);
     bool release_shared_bind_group(uint32_t id, bool allow_warm_park, std::vector<uint32_t>* evicted_warm_ids,
                                    bool count_budget_evict = false);
     size_t evict_warm_shared_bind_groups(size_t max_count, std::vector<uint32_t>* evicted_ids);
@@ -1277,7 +1254,9 @@ private:
     uint32_t runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
                                        const st_spill::Slice* st_slice, CommandEncoder& encoder,
                                        const dyn_heap::Bindings* dyn = nullptr, bool include_mesh_output = false,
-                                       const ro_pack_direct::Bindings* ro_direct = nullptr);
+                                       const ro_pack_direct::Bindings* ro_direct = nullptr,
+                                       RuntimeGroup3MruSlot* mru = nullptr);
+    uint32_t ensure_mesh_output_buffer(CommandEncoder& encoder);
     dyn_heap::DeviceState& dyn_heap_state();
     void retire_dyn_heap_buffer(uint32_t buffer_id);  // drops group-3 BGs over buffer and defers destroy until unrecorded
     using SharedRoPackPlan = std::shared_ptr<const d3d::BindGroupPlan>;
@@ -1452,8 +1431,7 @@ private:
     std::atomic<uint32_t> ring_buffer_id_cached_{0};
     uint32_t default_vertex_buffer_id_ = 0;
     std::atomic<uint32_t> default_vertex_buffer_id_cached_{0};
-    uint32_t ring_cursor_ = 0;
-    uint64_t ring_lap_ = 0;
+    AtomicRingCursor ring_cursor_;
     struct IntermediateUse {
         uint32_t mips = 0;          // levels a redirect stored to (bit per level)
         uint32_t idle_samples = 0;  // census samples since it was last used (age_intermediates)
@@ -1487,10 +1465,7 @@ private:
     std::unordered_map<ResourcePairKey, BoundedGroupEntry, ResourcePairKeyHash> ro_pack_copy_groups_;
     std::deque<std::pair<uint64_t, ResourcePairKey>> ro_pack_copy_group_lru_;
     uint64_t ro_pack_copy_group_tick_ = 0;
-    std::unordered_map<RuntimeGroup3BindGroupKey, BoundedGroupEntry, RuntimeGroup3BindGroupKeyHash>
-        runtime_group3_groups_;
-    std::deque<std::pair<uint64_t, RuntimeGroup3BindGroupKey>> runtime_group3_lru_;
-    uint64_t runtime_group3_tick_ = 0;
+    RuntimeGroup3Cache runtime_group3_cache_{ro_pack::kMaxGroup3BindGroups};
     ro_pack::MegaBufferPool ro_pack_pool_;
     ro_pack_reuse::Store ro_reuse_store_;  // under objects_mutex_
     std::atomic<uint64_t> ro_reuse_present_{0};  // synced_present_count_ for the Store (no retire lock)
@@ -1507,6 +1482,7 @@ private:
     uint64_t st_spill_scatter_group_tick_ = 0;
     st_spill::SpillBufferPool st_spill_pool_;
     uint32_t mesh_output_buffer_ = 0;
+    std::atomic<uint32_t> mesh_output_buffer_cached_{0};
     std::unordered_map<uint32_t, uint32_t, SplitMix32Hash> mesh_output_groups_;  // runtime group layout id -> bind group
     // RT arena (created lazily by the first RT-class dispatch).
     std::unique_ptr<rt_arena::Arena> rt_arena_;
@@ -2137,6 +2113,8 @@ private:
     void drain_invalidations_locked();
     uint64_t budget_owner_id() const noexcept { return budget_owner_id_; }
     void pin_budget_bind_group_locked(uint32_t bg_id);
+    void note_prepinned_budget_bind_group_locked(uint32_t bg_id);
+    void track_and_pin_budget_bind_group_locked(uint32_t bg_id);
     void unpin_all_budget_bind_groups_locked();
     void try_unpin_if_executed();
     void evict_budget_bind_groups_locked(std::span<const uint32_t> candidate_ids,
@@ -2401,6 +2379,7 @@ private:
     storage_home_reloc::PassTracker pass_home_tracker_;
     RecordingTextureSyncDedup tex_sync_dedup_;
     bind_group_hot_meta::ClHotState cl_hot_;
+    RuntimeGroup3MruSlot group3_mru_;
     RingWriteCoalescer ring_coalescer_;
     bool pending_unknown_texture_ = false;
     // Active ExecuteIndirect constant-arg ring offset per (bind point, root param), overriding CPU values.

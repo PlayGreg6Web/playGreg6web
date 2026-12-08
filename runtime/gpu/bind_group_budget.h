@@ -88,8 +88,16 @@ public:
     // present. Returns true if newly inserted, false if id == 0 or already tracked.
     bool track(uint32_t id, uint64_t owner_id = kBindGroupOwnerDevice);
 
+    // Registers a newly created guest bind group directly as pinned (pin_count = 1), or updates
+    // owner and increments pin_count if already tracked. Combines track() + pin() into one lock.
+    bool track_pinned(uint32_t id, uint64_t owner_id = kBindGroupOwnerDevice);
+
     // Moves an unpinned bind group to the MRU head in O(1). Safe no-op for unknown or pinned ids.
     bool touch(uint32_t id);
+
+    // Lock-free fast-path touch: skips acquiring mutex_ when no unpinned entries exist or `id`
+    // is already at the unpinned MRU head; otherwise delegates to touch(id).
+    void touch_if_unpinned(uint32_t id);
 
     // Removes a tracked bind group. When `was_evicted` is true, increments `evicted`.
     // Returns true if the id was present and removed.
@@ -169,11 +177,14 @@ private:
     uint32_t alloc_node_locked();
     void free_node_locked(uint32_t idx) noexcept;
     void untrack_node_locked(uint32_t idx, bool was_evicted) noexcept;
+    void sync_unpinned_atomics_locked() noexcept;
     size_t compute_evict_count_locked(size_t target_live, size_t max_candidates) const noexcept;
 
     mutable std::mutex mutex_;
     std::atomic<size_t> limit_{kDefaultBindGroupBudget};
     std::atomic<size_t> live_{0};
+    std::atomic<size_t> unpinned_count_{0};
+    std::atomic<uint32_t> unpinned_head_id_{0};
     std::atomic<uint64_t> copy_reused_{0};
     std::atomic<uint64_t> copy_destroyed_{0};
 

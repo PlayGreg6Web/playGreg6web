@@ -255,6 +255,12 @@ void BindGroupBudget::free_node_locked(uint32_t idx) noexcept {
     free_head_ = idx;
 }
 
+void BindGroupBudget::sync_unpinned_atomics_locked() noexcept {
+    const size_t cur_live = live_.load(std::memory_order_relaxed);
+    unpinned_count_.store(cur_live > pinned_count_ ? (cur_live - pinned_count_) : 0u, std::memory_order_relaxed);
+    unpinned_head_id_.store(unpinned_head_ != kNone ? nodes_[unpinned_head_].id : 0u, std::memory_order_relaxed);
+}
+
 void BindGroupBudget::untrack_node_locked(uint32_t idx, bool was_evicted) noexcept {
     Node& n = nodes_[idx];
     const uint32_t id = n.id;
@@ -275,6 +281,7 @@ void BindGroupBudget::untrack_node_locked(uint32_t idx, bool was_evicted) noexce
     if (was_evicted) {
         ++evicted_;
     }
+    sync_unpinned_atomics_locked();
 }
 
 bool BindGroupBudget::track(uint32_t id, uint64_t owner_id) {
@@ -289,6 +296,7 @@ bool BindGroupBudget::track(uint32_t id, uint64_t owner_id) {
         if (n.pin_count == 0 && unpinned_head_ != existing) {
             unlink(unpinned_head_, unpinned_tail_, existing);
             link_head(unpinned_head_, unpinned_tail_, existing);
+            sync_unpinned_atomics_locked();
         }
         return false;
     }
@@ -305,6 +313,45 @@ bool BindGroupBudget::track(uint32_t id, uint64_t owner_id) {
         peak_live_ = new_live;
     }
     ++tracked_total_;
+    sync_unpinned_atomics_locked();
+    return true;
+}
+
+bool BindGroupBudget::track_pinned(uint32_t id, uint64_t owner_id) {
+    if (id == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint32_t existing = find_node_locked(id);
+    if (existing != kNone) {
+        Node& n = nodes_[existing];
+        n.owner_id = owner_id;
+        if (n.pin_count == 0) {
+            unlink(unpinned_head_, unpinned_tail_, existing);
+            link_head(pinned_head_, pinned_tail_, existing);
+            ++pinned_count_;
+            sync_unpinned_atomics_locked();
+        }
+        if (n.pin_count < std::numeric_limits<uint32_t>::max()) {
+            ++n.pin_count;
+        }
+        return false;
+    }
+    const uint32_t idx = alloc_node_locked();
+    Node& n = nodes_[idx];
+    n.id = id;
+    n.owner_id = owner_id;
+    n.pin_count = 1;
+    link_head(pinned_head_, pinned_tail_, idx);
+    ++pinned_count_;
+    insert_map_locked(id, idx);
+    const size_t new_live = live_.load(std::memory_order_relaxed) + 1u;
+    live_.store(new_live, std::memory_order_relaxed);
+    if (new_live > peak_live_) {
+        peak_live_ = new_live;
+    }
+    ++tracked_total_;
+    sync_unpinned_atomics_locked();
     return true;
 }
 
@@ -321,8 +368,20 @@ bool BindGroupBudget::touch(uint32_t id) {
     if (n.pin_count == 0 && unpinned_head_ != idx) {
         unlink(unpinned_head_, unpinned_tail_, idx);
         link_head(unpinned_head_, unpinned_tail_, idx);
+        sync_unpinned_atomics_locked();
     }
     return true;
+}
+
+void BindGroupBudget::touch_if_unpinned(uint32_t id) {
+    if (id == 0) {
+        return;
+    }
+    if (unpinned_count_.load(std::memory_order_relaxed) == 0u ||
+        unpinned_head_id_.load(std::memory_order_relaxed) == id) {
+        return;
+    }
+    touch(id);
 }
 
 bool BindGroupBudget::untrack(uint32_t id, bool was_evicted) {
@@ -352,6 +411,7 @@ bool BindGroupBudget::pin(uint32_t id) {
         unlink(unpinned_head_, unpinned_tail_, idx);
         link_head(pinned_head_, pinned_tail_, idx);
         ++pinned_count_;
+        sync_unpinned_atomics_locked();
     }
     if (n.pin_count < std::numeric_limits<uint32_t>::max()) {
         ++n.pin_count;
@@ -379,6 +439,7 @@ bool BindGroupBudget::unpin(uint32_t id) {
         if (pinned_count_ > 0) {
             --pinned_count_;
         }
+        sync_unpinned_atomics_locked();
     }
     return true;
 }
@@ -388,6 +449,7 @@ void BindGroupBudget::unpin_batch(std::span<const uint32_t> ids) {
         return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    bool changed = false;
     for (const uint32_t id : ids) {
         if (id == 0) {
             continue;
@@ -407,7 +469,11 @@ void BindGroupBudget::unpin_batch(std::span<const uint32_t> ids) {
             if (pinned_count_ > 0) {
                 --pinned_count_;
             }
+            changed = true;
         }
+    }
+    if (changed) {
+        sync_unpinned_atomics_locked();
     }
 }
 
@@ -537,6 +603,8 @@ void BindGroupBudget::clear() {
     map_occupied_ = 0;
     map_tombstones_ = 0;
     live_.store(0, std::memory_order_relaxed);
+    unpinned_count_.store(0, std::memory_order_relaxed);
+    unpinned_head_id_.store(0, std::memory_order_relaxed);
 }
 
 BindGroupBudgetStats BindGroupBudget::stats() const {

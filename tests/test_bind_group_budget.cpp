@@ -825,6 +825,111 @@ void test_refreshed_list_pins_groups_until_submitted() {
     }
 }
 
+void test_track_pinned_and_touch_if_unpinned() {
+    gpu::BindGroupBudget budget(2);
+
+    // track_pinned inserts directly into the pinned list in a single lock acquisition.
+    CHECK(budget.track_pinned(10, 1));
+    CHECK(budget.live() == 1);
+    CHECK(budget.is_pinned(10));
+    CHECK(budget.stats().pinned == 1);
+
+    // touch_if_unpinned is a safe lock-free no-op when unpinned_count == 0.
+    budget.touch_if_unpinned(10);
+    budget.touch_if_unpinned(999);
+    CHECK(budget.is_pinned(10));
+
+    // Track two unpinned entries: LRU order is [30 (MRU), 20 (LRU)].
+    CHECK(budget.track(20, 1));
+    CHECK(budget.track(30, 1));
+    CHECK(budget.live() == 3);
+    // Touching already-MRU head (30) is a fast no-op; touching LRU tail (20) promotes it to MRU.
+    budget.touch_if_unpinned(30);
+    budget.touch_if_unpinned(20);
+
+    // Evicting down to 2 must evict 30 (now LRU) while preserving pinned 10 and recently touched 20!
+    std::vector<gpu::BindGroupEvictCandidate> victims;
+    CHECK(budget.evict_to_target(&victims, 2) == 1);
+    CHECK(victims.size() == 1 && victims[0].id == 30);
+    CHECK(budget.contains(10) && budget.is_pinned(10));
+    CHECK(budget.contains(20) && !budget.is_pinned(20));
+    CHECK(!budget.contains(30));
+
+    // Calling track_pinned on an already-tracked unpinned id promotes it to pinned.
+    CHECK(!budget.track_pinned(20, 2));
+    CHECK(budget.is_pinned(20));
+    CHECK(budget.stats().pinned == 2);
+
+    // Unpinning 10 moves it to unpinned MRU; unpinning 20 moves 20 ahead of 10 -> 10 evicts first.
+    CHECK(budget.unpin(10));
+    CHECK(budget.unpin(20));
+    CHECK(budget.evict_to_target(&victims, 1) == 1);
+    CHECK(victims.size() == 1 && victims[0].id == 10);
+    CHECK(budget.contains(20));
+}
+
+void test_device_shared_hit_preserves_budget_lru() {
+    // Device-shared mode: verify that shared hits (with skip_budget_touch=true + immediate pin)
+    // and newly created groups (via track_pinned) maintain exact pin/live/LRU eviction behavior.
+    BudgetScene scene(/*max_live_bind_groups=*/4, /*num_textures=*/8, /*device_shared=*/true);
+    gpu::CommandEncoder enc1, enc2;
+    bridge::CommandListBridge list1(scene.device, enc1);
+    bridge::CommandListBridge list2(scene.device, enc2);
+
+    // list1 records draws over slots 0, 1, 2 (3 newly created shared bind groups, all pinned).
+    scene.begin_list(list1);
+    scene.draw_slot(list1, 0);
+    scene.draw_slot(list1, 1);
+    scene.draw_slot(list1, 2);
+    list1.Close();
+    CHECK(scene.device.bind_group_budget().live() == 3);
+    CHECK(scene.device.bind_group_budget_stats().pinned == 3);
+
+    // list2 hits slot 0 (shared hit while pinned) and creates slot 3.
+    scene.begin_list(list2);
+    scene.draw_slot(list2, 0);
+    scene.draw_slot(list2, 0);  // repeat hit already pinned by list2 (0 budget locks!)
+    scene.draw_slot(list2, 3);
+    list2.Close();
+    CHECK(list2.stats().bind_groups_shared >= 1);
+    CHECK(scene.device.bind_group_budget().live() == 4);
+    CHECK(scene.device.bind_group_budget_stats().pinned == 4);
+
+    // Capture slot 0's shared bind-group id to verify it survives LRU eviction ahead of slots 1 & 2.
+    uint32_t slot0_bg = 0;
+    for (const Packet& pk : decode(enc2)) {
+        if (pk.opcode == GpuOpcode::SetBindGroup2) {
+            slot0_bg = pod<GpuSetBindGroup2Payload>(pk).bind_group_id;
+            break;
+        }
+    }
+    CHECK(slot0_bg != 0);
+
+    // Submit + Reset list1 first: slots 1 & 2 unpin while slot 0 remains pinned by list2!
+    list1.mark_submitted();
+    enc1.clear();
+    list1.Reset();
+    CHECK(scene.device.bind_group_budget_stats().pinned == 2);  // slot 0 + slot 3 still pinned by list2!
+
+    // Submit + Reset list2: slot 0 & slot 3 unpin AFTER slots 1 & 2, so slots 0 & 3 sit at MRU head.
+    list2.mark_submitted();
+    enc2.clear();
+    list2.Reset();
+    CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+
+    // Record slot 4 + 5 on list1 (pushing live from 4 -> 6 > cap 4), then enforce budget:
+    // oldest unpinned entries (slots 1, 2) must be evicted while pinned 4, 5 and MRU slot 0 survive!
+    scene.begin_list(list1);
+    scene.draw_slot(list1, 4);
+    scene.draw_slot(list1, 5);
+    list1.Close();
+    scene.device.enforce_bind_group_budget(nullptr, /*force=*/true);
+    CHECK(scene.device.bind_group_budget().live() <= 4);
+    CHECK(scene.device.bind_group_budget_stats().pinned == 2);
+    CHECK(scene.device.bind_group_budget().contains(slot0_bg));
+    list1.mark_submitted();
+}
+
 int main() {
     test_env_value_parsing();
     test_lru_and_pin_semantics();
@@ -836,6 +941,8 @@ int main() {
     test_shared_bind_group_create_defers_without_shared_lock();
     test_enforce_backs_off_after_no_progress();
     test_refreshed_list_pins_groups_until_submitted();
+    test_track_pinned_and_touch_if_unpinned();
+    test_device_shared_hit_preserves_budget_lru();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {

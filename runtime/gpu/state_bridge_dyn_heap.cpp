@@ -34,17 +34,11 @@ dyn_heap::DeviceState& StateBridgeDevice::dyn_heap_state() {
 
 void StateBridgeDevice::retire_dyn_heap_buffer(uint32_t buffer_id) {
     std::vector<uint32_t> stale;
-    {
-        std::lock_guard lock(objects_mutex_);
-        for (auto it = runtime_group3_groups_.begin(); it != runtime_group3_groups_.end();) {
-            if (it->first.dyn_meta == buffer_id || it->first.dyn_arena == buffer_id) {
-                stale.push_back(it->second.id);
-                it = runtime_group3_groups_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
+    runtime_group3_cache_.erase_if(
+        [buffer_id](const RuntimeGroup3BindGroupKey& k) {
+            return k.dyn_meta == buffer_id || k.dyn_arena == buffer_id;
+        },
+        &stale);
     // A list recorded before the swap may still bind them: both wait for it to execute.
     for (const uint32_t id : stale) {
         defer_destroy_unrecorded(id);
