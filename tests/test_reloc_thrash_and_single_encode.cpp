@@ -20,6 +20,8 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -99,25 +101,39 @@ StreamSummary parse_stream(const uint8_t* data, size_t size) {
 // 1. Pure policy unit tests (bounds, span planning, dirty-prefix merging, SlotDirtyTracker)
 // ---------------------------------------------------------------------------------------------
 void test_policy_bounds_and_span_planning() {
-    static_assert(rp::kSoftMaxEntries == 4096);
-    static_assert(rp::kSoftMaxBytes >= (uint64_t{256u} << 20));
-    static_assert(rp::kSoftMaxBytes <= (uint64_t{512u} << 20));
+    static_assert(rp::kSoftMaxEntries == 12288);
+    static_assert(rp::kSoftMaxBytes == (uint64_t{512u} << 20));
+    static_assert(rp::kDedicatedFreshZeroMinSavedBytes == (uint64_t{32u} << 10));
 
     // Entry & byte soft bounds.
     CHECK(!rp::over_soft_bound(512, uint64_t{16u} << 20, 4096));
-    CHECK(!rp::over_soft_bound(4095, rp::kSoftMaxBytes - 4096, 4096));
-    CHECK(rp::over_soft_bound(4096, 4096, 256));
+    CHECK(!rp::over_soft_bound(rp::kSoftMaxEntries - 1u, rp::kSoftMaxBytes - 4096, 4096));
+    CHECK(rp::over_soft_bound(rp::kSoftMaxEntries, 4096, 256));
     CHECK(rp::over_soft_bound(100, rp::kSoftMaxBytes, 256));
     CHECK(rp::over_soft_bytes(rp::kSoftMaxBytes - 1024, 2048));
     CHECK(!rp::over_soft_bytes(rp::kSoftMaxBytes - 2048, 2048));
 
-    // Dedicated fresh-zero preference.
+    // Overflow-safe max_reuse_capacity.
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    CHECK(rp::max_reuse_capacity(4096) == 4096 + (uint64_t{64u} << 10));
+    CHECK(rp::max_reuse_capacity(uint64_t{64u} << 10) == (uint64_t{128u} << 10));
+    CHECK(rp::max_reuse_capacity(uint64_t{1u} << 20) == (uint64_t{2u} << 20));
+    CHECK(rp::max_reuse_capacity(kMax) == kMax);
+    CHECK(rp::max_reuse_capacity((kMax / 2u) + 1u) == kMax);
+
+    // Dedicated fresh-zero preference (threshold = 32 KiB).
+    constexpr uint64_t k16K = uint64_t{16u} << 10;
+    constexpr uint64_t k64K = uint64_t{64u} << 10;
     constexpr uint64_t k512K = uint64_t{512u} << 10;
     CHECK(!rp::should_prefer_fresh_dedicated_home(/*dedicated=*/false, k512K, k512K, 0));
     CHECK(rp::should_prefer_fresh_dedicated_home(/*dedicated=*/true, k512K, k512K, 0));
     CHECK(rp::should_prefer_fresh_dedicated_home(/*dedicated=*/true, k512K, k512K, 4096));
     CHECK(!rp::should_prefer_fresh_dedicated_home(/*dedicated=*/true, k512K, k512K, k512K / 2));
     CHECK(!rp::should_prefer_fresh_dedicated_home(/*dedicated=*/true, 4096, k512K, 0));
+    // Sparse 64 KiB (< 256 KiB, >= 32 KiB) prefers fresh zeroed buffer; 16 KiB (< 32 KiB) does not.
+    CHECK(rp::should_prefer_fresh_dedicated_home(/*dedicated=*/true, k64K, k64K, 0));
+    CHECK(rp::should_prefer_fresh_dedicated_home(/*dedicated=*/true, k64K, k64K, 4096));
+    CHECK(!rp::should_prefer_fresh_dedicated_home(/*dedicated=*/true, k16K, k16K, 0));
 
     // Fresh non-zero span planning & dirty-prefix merging.
     std::vector<uint8_t> buf(65536, 0);
@@ -342,8 +358,8 @@ void test_dedicated_fresh_zero_and_soft_byte_cap() {
         auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
         dev->initialize_guest_payload();
 
-        // Exceed kSoftMaxBytes (384 MiB) with settled dedicated 4 MiB buffers (100 * 4 MiB = 400 MiB).
-        // Use a single 8 MiB guest backing buffer + distinct GPU aliases so we don't allocate 400 MiB of RAM!
+        // Exceed kSoftMaxBytes (512 MiB) with settled dedicated 4 MiB buffers (129 * 4 MiB = 516 MiB).
+        // Use a single 8 MiB guest backing buffer + distinct GPU aliases so we don't allocate 516 MiB of RAM!
         constexpr uint64_t k4M = uint64_t{4u} << 20;
         const uint64_t cpu_nonzero = com::guest_alloc(k4M);
         const uint64_t cpu_zero = com::guest_alloc(k4M);
@@ -355,7 +371,7 @@ void test_dedicated_fresh_zero_and_soft_byte_cap() {
         CHECK(com::write_guest(cpu_sparse + 4096, uint32_t{0x12345678u}));
 
         constexpr uint64_t kAliasBase = 0x500000000ull;
-        constexpr size_t kSeedCount = 97;  // 97 * 4 MiB = 388 MiB > 384 MiB soft byte cap
+        constexpr size_t kSeedCount = static_cast<size_t>(rp::kSoftMaxBytes / k4M) + 1u;  // 516 MiB > 512 MiB soft cap
         uint32_t first_ded_id = 0;
         for (size_t i = 0; i < kSeedCount; ++i) {
             const uint64_t gva = kAliasBase + i * k4M;
@@ -449,6 +465,266 @@ void test_dedicated_fresh_zero_and_soft_byte_cap() {
     com::set_guest_memory(nullptr);
 }
 
+// ---------------------------------------------------------------------------------------------
+// 5. Wave 9F unit tests: RelocRecentlyEvictedRing, RelocPolicyStats, and covering lookup
+// ---------------------------------------------------------------------------------------------
+void test_evicted_ring_stats_and_covering_lookup() {
+    // A. RelocRecentlyEvictedRing: empty, hit detection, wrap-around past 512, reset.
+    rp::RelocRecentlyEvictedRing ring;
+    CHECK(!ring.was_recently_evicted(0));
+    CHECK(!ring.was_recently_evicted(0x1000));
+    ring.note_evicted_va(0);  // ignored
+    CHECK(!ring.was_recently_evicted(0));
+
+    constexpr size_t kCap = rp::RelocRecentlyEvictedRing::kCapacity;
+    static_assert(kCap == 512);
+    for (size_t i = 1; i <= kCap; ++i) {
+        ring.note_evicted_va(uint64_t{0x100000u} + i * 256u);
+    }
+    CHECK(ring.was_recently_evicted(uint64_t{0x100000u} + 256u));
+    CHECK(ring.was_recently_evicted(uint64_t{0x100000u} + kCap * 256u));
+    // Overwrite slot 0 with 513th entry -> first entry drops out, 2nd..513th remain.
+    ring.note_evicted_va(uint64_t{0x100000u} + (kCap + 1u) * 256u);
+    CHECK(!ring.was_recently_evicted(uint64_t{0x100000u} + 256u));
+    CHECK(ring.was_recently_evicted(uint64_t{0x100000u} + 2u * 256u));
+    CHECK(ring.was_recently_evicted(uint64_t{0x100000u} + (kCap + 1u) * 256u));
+    ring.reset();
+    CHECK(!ring.was_recently_evicted(uint64_t{0x100000u} + (kCap + 1u) * 256u));
+
+    // B. RelocPolicyStats: verify every counter + snapshot + reset.
+    rp::RelocPolicyStats stats;
+    stats.note_eviction(0x4000, rp::EvictReason::SoftEntry);
+    stats.note_eviction(0x5000, rp::EvictReason::SoftBytes);
+    stats.note_eviction(0x6000, rp::EvictReason::Hard);
+    CHECK(stats.was_recently_evicted(0x4000));
+    CHECK(stats.was_recently_evicted(0x5000));
+    CHECK(stats.was_recently_evicted(0x6000));
+
+    stats.note_miss(0x4000, /*dedicated=*/true, /*from_unaligned_resource=*/true, /*fresh_nonzero=*/1024);
+    stats.note_placement(/*reused=*/true, /*uploaded=*/4096);
+    stats.note_miss(0x9000, /*dedicated=*/false, /*from_unaligned_resource=*/false, /*fresh_nonzero=*/256);
+    stats.note_placement(/*reused=*/false, /*uploaded=*/256);
+
+    const rp::RelocPolicyStatsSnapshot snap = stats.snapshot();
+    CHECK(snap.misses_dedicated == 1);
+    CHECK(snap.misses_shared == 1);
+    CHECK(snap.misses_from_unaligned_resource == 1);
+    CHECK(snap.reused_slots == 1);
+    CHECK(snap.fresh_slots == 1);
+    CHECK(snap.soft_entry_evicts == 1);
+    CHECK(snap.soft_byte_evicts == 1);
+    CHECK(snap.hard_evicts == 1);
+    CHECK(snap.re_misses_recently_evicted == 1);
+    CHECK(snap.uploaded_bytes == 4096 + 256);
+    CHECK(snap.fresh_nonzero_bytes == 1024 + 256);
+
+    stats.reset();
+    const rp::RelocPolicyStatsSnapshot zero = stats.snapshot();
+    CHECK(zero.misses_dedicated == 0 && zero.misses_shared == 0 && zero.misses_from_unaligned_resource == 0);
+    CHECK(zero.reused_slots == 0 && zero.fresh_slots == 0);
+    CHECK(zero.soft_entry_evicts == 0 && zero.soft_byte_evicts == 0 && zero.hard_evicts == 0);
+    CHECK(zero.re_misses_recently_evicted == 0 && zero.uploaded_bytes == 0 && zero.fresh_nonzero_bytes == 0);
+    CHECK(!stats.was_recently_evicted(0x4000));
+
+    // C. upload_diff::find_covering_storage_home: zero-offset same-VA covering hit + back-scan > 32 (<= 128).
+    struct MockKey {
+        uint64_t va = 0;
+        uint64_t size = 0;
+        bool dedicated = false;
+        bool operator<(const MockKey& o) const noexcept {
+            if (va != o.va) return va < o.va;
+            if (size != o.size) return size < o.size;
+            return dedicated < o.dedicated;
+        }
+    };
+    struct MockEntry {
+        uint64_t va = 0;
+        uint64_t size = 0;
+        uint32_t buffer_id = 0;
+        uint64_t offset = 0;
+        uint32_t touches = 0;
+    };
+    std::map<MockKey, MockEntry> table;
+    constexpr uint64_t kBaseVa = 0x2000000ull;
+    // Place a 64 KiB covering home at kBaseVa with offset == 0.
+    table.emplace(MockKey{kBaseVa, 65536, true}, MockEntry{kBaseVa, 65536, 77, 0, 0});
+    // Also place a larger shared-chunk entry at kBaseVa with non-zero offset (must be skipped for zero-offset).
+    table.emplace(MockKey{kBaseVa, 131072, false}, MockEntry{kBaseVa, 131072, 88, 4096, 0});
+
+    uint32_t bid = 0;
+    uint64_t boff = 12345;
+    auto find_cov = [&](uint64_t va, uint64_t sz, bool req_zero) {
+        return ud::find_covering_storage_home<decltype(table), MockKey>(
+            table, va, sz, 256, uint64_t{16u} << 20, [](MockEntry& e) { ++e.touches; }, &bid, &boff, req_zero);
+    };
+    // require_zero_offset == true hits exact same-VA offset-0 covering home (entry.size >= size).
+    CHECK(find_cov(kBaseVa, 4096, /*req_zero=*/true));
+    CHECK(bid == 77 && boff == 0);
+    CHECK(table.at(MockKey{kBaseVa, 65536, true}).touches == 1);
+
+    // require_zero_offset == true rejects non-zero offset (entry.va < va) and undersized entry (entry.size < size).
+    CHECK(!find_cov(kBaseVa + 256, 4096, /*req_zero=*/true));
+    CHECK(!find_cov(kBaseVa, 65537, /*req_zero=*/true));
+
+    // Back-scan > 32 (index 96 < 128): insert 96 unrelated entries between kBaseVa and kBaseVa + 32768.
+    static_assert(ud::kCoveringStorageMaxBackScan == 128);
+    for (uint64_t i = 1; i <= 96; ++i) {
+        const uint64_t v = kBaseVa + i * 256u;
+        table.emplace(MockKey{v, 64, false}, MockEntry{v, 64, static_cast<uint32_t>(1000 + i), 256, 0});
+    }
+    // Query at kBaseVa + 97 * 256 (covered by kBaseVa's 64 KiB home, 97 steps back!).
+    const uint64_t deep_va = kBaseVa + 97u * 256u;
+    CHECK(find_cov(deep_va, 1024, /*req_zero=*/false));
+    CHECK(bid == 88 || bid == 77);
+    CHECK(boff == (bid == 88 ? 4096 + 97u * 256u : 97u * 256u));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. End-to-end Wave 9F Device integration: zero-offset covering hit, no oversize slot steal,
+//    < 256 KiB dedicated fresh-zero skip, and RelocPolicyStats attribution
+// ---------------------------------------------------------------------------------------------
+void test_wave9f_device_integration() {
+    os::set_write_tracking(true);
+    gw::reset_for_testing();
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        std::vector<uint8_t> stream;
+        dg::DeviceOptions opts;
+        opts.sink = [&](const uint8_t* data, size_t n) { stream.insert(stream.end(), data, data + n); };
+        auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        dev->initialize_guest_payload();
+
+        // A. Zero-offset covering hit on same VA (larger dedicated home covers smaller require_zero_offset request).
+        constexpr uint64_t k64K = uint64_t{64u} << 10;
+        const uint64_t va_cov = com::guest_alloc(k64K);
+        CHECK(va_cov != 0);
+        CHECK(com::write_guest(va_cov + 16, uint32_t{0x11223344u}));
+        uint32_t big_id = 0, small_id = 0;
+        uint64_t big_off = 0, small_off = 999;
+        CHECK(dev->relocate_storage_buffer(va_cov, k64K, &big_id, &big_off, /*require_zero_offset=*/true));
+        CHECK(big_off == 0);
+        dev->submit(gpu::CommandEncoder{});
+        stream.clear();
+
+        const rp::RelocPolicyStatsSnapshot s_before_cov = dev->reloc_policy_stats();
+        CHECK(s_before_cov.misses_dedicated == 1);
+        CHECK(s_before_cov.fresh_slots == 1);
+        CHECK(s_before_cov.fresh_nonzero_bytes == 4);
+        CHECK(s_before_cov.uploaded_bytes == 4);
+
+        // Smaller require_zero_offset request at exact same VA hits the 64 KiB home with 0 uploads and 0 misses!
+        CHECK(dev->relocate_storage_buffer(va_cov, 4096, &small_id, &small_off, /*require_zero_offset=*/true));
+        CHECK(small_id == big_id && small_off == 0);
+        dev->submit(gpu::CommandEncoder{});
+        CHECK(parse_stream(stream.data(), stream.size()).total_write_bytes == 0);
+        CHECK(dev->reloc_policy_stats().misses_dedicated == s_before_cov.misses_dedicated);
+
+        // B. Unaligned-resource miss attribution via a registered buffer in StateBridge.
+        const uint64_t res_va = com::guest_alloc(8192);
+        CHECK(res_va != 0);
+        CHECK(com::write_guest(res_va + 64, uint32_t{0xAABBCCDDu}));
+        dev->state_bridge().register_buffer(990001u, res_va, 8192);
+        uint32_t unaligned_id = 0;
+        uint64_t unaligned_off = 0;
+        CHECK(dev->relocate_storage_buffer(res_va + 64, 512, &unaligned_id, &unaligned_off, false));
+        const rp::RelocPolicyStatsSnapshot s_unaligned = dev->reloc_policy_stats();
+        CHECK(s_unaligned.misses_shared == 1);
+        CHECK(s_unaligned.misses_from_unaligned_resource == 1);
+
+        // C. Oversize slot-stealing prevention + soft_byte_evicts + re_misses_recently_evicted + 64 KiB fresh-zero.
+        dev->reset_reloc_policy_stats();
+        constexpr uint64_t k4M = uint64_t{4u} << 20;
+        constexpr uint64_t k4K = uint64_t{4u} << 10;
+        const uint64_t cpu_dense = com::guest_alloc(k4M);
+        const uint64_t cpu_zero = com::guest_alloc(k64K);
+        CHECK(cpu_dense != 0 && cpu_zero != 0);
+        std::vector<uint8_t> dense(k4M, 0x77u);
+        CHECK(com::write_guest(cpu_dense, dense.data(), k4M));
+
+        constexpr uint64_t kAliasBase = 0x700000000ull;
+        constexpr size_t kSeed = static_cast<size_t>(rp::kSoftMaxBytes / k4M);  // 128 * 4 MiB = 512 MiB
+        // Place one settled 64 KiB dirty dedicated home at the front of the LRU, followed by 512 MiB
+        // of 4 MiB dedicated homes so bytes > kSoftMaxBytes (512 MiB + 64 KiB).
+        const uint64_t dirty64_va = kAliasBase + 301 * k4M;
+        const uint64_t zero64_va = kAliasBase + 302 * k4M;
+        dev->register_gpu_alias(dirty64_va, cpu_dense, k64K);
+        dev->register_gpu_alias(zero64_va, cpu_zero, k64K);
+        uint32_t dirty64_id = 0;
+        uint64_t dirty64_off = 0;
+        CHECK(dev->relocate_storage_buffer(dirty64_va, k64K, &dirty64_id, &dirty64_off, /*require_zero_offset=*/true));
+
+        uint32_t first_4m_id = 0;
+        for (size_t i = 0; i < kSeed; ++i) {
+            const uint64_t gva = kAliasBase + i * k4M;
+            dev->register_gpu_alias(gva, cpu_dense, k4M);
+            uint32_t id = 0;
+            uint64_t off = 0;
+            CHECK(dev->relocate_storage_buffer(gva, k4M, &id, &off, /*require_zero_offset=*/true));
+            if (i == 0) {
+                first_4m_id = id;
+            }
+        }
+        for (int p = 0; p < 3; ++p) {
+            dev->on_frame_presented();
+        }
+        dev->submit(gpu::CommandEncoder{});
+        stream.clear();
+
+        // 1) 64 KiB all-zero dedicated miss finds the settled 64 KiB dirty home (`dirty64_id`),
+        //    prefers a fresh zeroed buffer (32 KiB threshold < 64 KiB < old 256 KiB), destroys
+        //    `dirty64_id`, and emits 0 WriteBuffer bytes!
+        uint32_t z64_id = 0;
+        uint64_t z64_off = 0;
+        CHECK(dev->relocate_storage_buffer(zero64_va, k64K, &z64_id, &z64_off, /*require_zero_offset=*/true));
+        dev->submit(gpu::CommandEncoder{});
+        {
+            const StreamSummary s = parse_stream(stream.data(), stream.size());
+            CHECK(z64_id != dirty64_id);
+            CHECK(s.total_write_bytes == 0);
+            CHECK(!s.destroys.empty());
+            CHECK(!s.creates.empty());
+        }
+        stream.clear();
+
+        // Re-missing `dirty64_va` (just evicted) increments `re_misses_recently_evicted`.
+        uint32_t remiss64_id = 0;
+        uint64_t remiss64_off = 0;
+        CHECK(dev->relocate_storage_buffer(dirty64_va, k64K, &remiss64_id, &remiss64_off, /*require_zero_offset=*/true));
+        CHECK(dev->reloc_policy_stats().re_misses_recently_evicted >= 1);
+
+        // 2) Now add one more 4 MiB settled home so bytes > kSoftMaxBytes again and the oldest
+        //    settled dedicated slot is a 4 MiB buffer (`first_4m_id`). A 4 KiB dedicated miss must
+        //    NOT steal a settled 4 MiB slot (4 MiB > max_reuse_capacity(4 KiB) = 68 KiB).
+        const uint64_t pad_gva = kAliasBase + 305 * k4M;
+        dev->register_gpu_alias(pad_gva, cpu_dense, k4M);
+        uint32_t pad_id = 0;
+        uint64_t pad_off = 0;
+        CHECK(dev->relocate_storage_buffer(pad_gva, k4M, &pad_id, &pad_off, /*require_zero_offset=*/true));
+        for (int p = 0; p < 3; ++p) {
+            dev->on_frame_presented();
+        }
+        const uint64_t small_gva = kAliasBase + 300 * k4M;
+        dev->register_gpu_alias(small_gva, cpu_zero, k4K);
+        uint32_t small4k_id = 0;
+        uint64_t small4k_off = 0;
+        CHECK(dev->relocate_storage_buffer(small_gva, k4K, &small4k_id, &small4k_off, /*require_zero_offset=*/true));
+        CHECK(small4k_id != first_4m_id);
+        CHECK(dev->relocated_storage_bytes() <= rp::kSoftMaxBytes);
+        const rp::RelocPolicyStatsSnapshot s_after_steal_guard = dev->reloc_policy_stats();
+        CHECK(s_after_steal_guard.soft_byte_evicts >= 1);
+        CHECK(s_after_steal_guard.fresh_slots >= 1);
+
+        com::guest_free(cpu_zero);
+        com::guest_free(cpu_dense);
+        com::guest_free(res_va);
+        com::guest_free(va_cov);
+    }
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -456,6 +732,8 @@ int main() {
     test_no_thrash_above_512_working_set();
     test_single_pass_encode_and_no_ring_bytes_double_count();
     test_dedicated_fresh_zero_and_soft_byte_cap();
+    test_evicted_ring_stats_and_covering_lookup();
+    test_wave9f_device_integration();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_reloc_thrash_and_single_encode: %d failure(s)\n", g_failures);
         return 1;

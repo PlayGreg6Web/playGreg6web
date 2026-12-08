@@ -1,17 +1,21 @@
 #pragma once
 
-// Effective soft eviction bounds, single-pass upload span planning, and lossless dirty-prefix
-// tracking for storage relocation homes (Device::relocate_storage_buffer, #2419 / Wave 7K).
+// Effective soft eviction bounds, single-pass upload span planning, lossless dirty-prefix
+// tracking, and zero-alloc policy counters for storage relocation homes
+// (Device::relocate_storage_buffer, #2419 / Wave 7K / Wave 9F).
 //
-// Keeps 3D gameplay storage working sets (> 512 entries) resident up to 4096 entries / 384 MiB
-// without thrashing settled homes, decides fresh vs reused slots BEFORE encoding WriteBuffer
-// packets (eliminating speculative fresh_writes encoding + discard), and tracks each slot's
-// high-water bound byte length so reused slots skip guaranteed-zero tail bytes losslessly (even
-// when prior occupants may have been written by GPU UAVs inside [0, old_size)).
+// Keeps 3D gameplay storage working sets resident up to 12288 entries / 512 MiB without thrashing
+// settled homes, decides fresh vs reused slots BEFORE encoding WriteBuffer packets (eliminating
+// speculative fresh_writes encoding + discard), and tracks each slot's high-water bound byte
+// length so reused slots skip guaranteed-zero tail bytes losslessly (even when prior occupants may
+// have been written by GPU UAVs inside [0, old_size)).
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -21,15 +25,191 @@
 namespace playgta6::gpu::reloc_policy {
 
 // Effective soft bounds for Device::relocate_storage_buffer:
-// - 4096 entries (up from legacy 512) keeps 3D gameplay working sets resident across presents.
-// - 384 MiB soft byte cap bounds settled VRAM well below the 1 GiB hard bound.
-inline constexpr size_t kSoftMaxEntries = 4096;
-inline constexpr uint64_t kSoftMaxBytes = uint64_t{384u} << 20;
+// - 12288 entries keeps in-world 3D gameplay storage working sets resident across presents.
+// - 512 MiB soft byte cap bounds settled VRAM well below the 1 GiB hard bound.
+inline constexpr size_t kSoftMaxEntries = 12288;
+inline constexpr uint64_t kSoftMaxBytes = uint64_t{512u} << 20;
 // Bounded settled victims evicted per miss when over kSoftMaxBytes so each miss stays O(1).
 inline constexpr size_t kSoftByteEvictCap = 16;
 // Minimum ring-upload bytes saved (and >= 75% zero fraction) before destroying a settled dirty
 // dedicated buffer in favor of a fresh WebGPU zero-initialized CreateBuffer.
-inline constexpr uint64_t kDedicatedFreshZeroMinSavedBytes = uint64_t{256u} << 10;
+inline constexpr uint64_t kDedicatedFreshZeroMinSavedBytes = uint64_t{32u} << 10;
+// Extra capacity slack allowed when reusing a settled slot for a smaller request.
+inline constexpr uint64_t kMaxReuseSlackBytes = uint64_t{64u} << 10;
+
+inline constexpr uint64_t max_reuse_capacity(uint64_t need) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    const uint64_t doubled = need <= kMax / 2u ? need * 2u : kMax;
+    const uint64_t padded = need <= kMax - kMaxReuseSlackBytes ? need + kMaxReuseSlackBytes : kMax;
+    return doubled > padded ? doubled : padded;
+}
+
+enum class EvictReason : uint8_t {
+    SoftEntry = 0,
+    SoftBytes = 1,
+    Hard = 2,
+    ColdReclaim = 3,
+};
+
+inline constexpr EvictReason classify_eviction(bool hard, bool soft_bytes) noexcept {
+    return hard ? EvictReason::Hard : (soft_bytes ? EvictReason::SoftBytes : EvictReason::SoftEntry);
+}
+
+template <typename ResT, typename BridgeT>
+inline bool is_unaligned_resource_va(const BridgeT* bridge, uint64_t va, uint64_t alignment,
+                                     bool require_zero_offset) {
+    if (bridge == nullptr) {
+        return false;
+    }
+    ResT res{};
+    return bridge->resolve_gpu_va(va, &res) && res.offset != 0u &&
+           ((res.offset % alignment) != 0u || require_zero_offset);
+}
+
+// Fixed-size, zero-alloc, lock-free power-of-2 ring of recently evicted guest VAs for detecting
+// thrash re-misses in Device::relocate_storage_buffer (#2419).
+class RelocRecentlyEvictedRing {
+public:
+    static constexpr size_t kCapacity = 512;
+    static_assert((kCapacity & (kCapacity - 1u)) == 0u, "kCapacity must be a power of two");
+
+    RelocRecentlyEvictedRing() noexcept { reset(); }
+
+    void note_evicted_va(uint64_t va) noexcept {
+        if (va == 0u) {
+            return;
+        }
+        const uint64_t slot = cursor_.fetch_add(1u, std::memory_order_relaxed) & (kCapacity - 1u);
+        vas_[static_cast<size_t>(slot)].store(va, std::memory_order_relaxed);
+    }
+
+    bool was_recently_evicted(uint64_t va) const noexcept {
+        if (va == 0u) {
+            return false;
+        }
+        const uint64_t written = cursor_.load(std::memory_order_relaxed);
+        const size_t limit = written < kCapacity ? static_cast<size_t>(written) : kCapacity;
+        for (size_t i = 0; i < limit; ++i) {
+            if (vas_[i].load(std::memory_order_relaxed) == va) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void reset() noexcept {
+        for (auto& slot : vas_) {
+            slot.store(0u, std::memory_order_relaxed);
+        }
+        cursor_.store(0u, std::memory_order_relaxed);
+    }
+
+private:
+    std::array<std::atomic<uint64_t>, kCapacity> vas_{};
+    std::atomic<uint64_t> cursor_{0};
+};
+
+struct RelocPolicyStatsSnapshot {
+    uint64_t misses_dedicated = 0;
+    uint64_t misses_shared = 0;
+    uint64_t misses_from_unaligned_resource = 0;
+    uint64_t reused_slots = 0;
+    uint64_t fresh_slots = 0;
+    uint64_t soft_entry_evicts = 0;
+    uint64_t soft_byte_evicts = 0;
+    uint64_t hard_evicts = 0;
+    uint64_t re_misses_recently_evicted = 0;
+    uint64_t uploaded_bytes = 0;
+    uint64_t fresh_nonzero_bytes = 0;
+};
+
+// Zero-alloc, relaxed-atomic counters + recently-evicted VA ring for storage relocation policy
+// attribution (#2419).
+struct RelocPolicyStats {
+    std::atomic<uint64_t> misses_dedicated{0};
+    std::atomic<uint64_t> misses_shared{0};
+    std::atomic<uint64_t> misses_from_unaligned_resource{0};
+    std::atomic<uint64_t> reused_slots{0};
+    std::atomic<uint64_t> fresh_slots{0};
+    std::atomic<uint64_t> soft_entry_evicts{0};
+    std::atomic<uint64_t> soft_byte_evicts{0};
+    std::atomic<uint64_t> hard_evicts{0};
+    std::atomic<uint64_t> re_misses_recently_evicted{0};
+    std::atomic<uint64_t> uploaded_bytes{0};
+    std::atomic<uint64_t> fresh_nonzero_bytes{0};
+    RelocRecentlyEvictedRing recently_evicted;
+
+    void note_evicted_va(uint64_t va) noexcept { recently_evicted.note_evicted_va(va); }
+    bool was_recently_evicted(uint64_t va) const noexcept { return recently_evicted.was_recently_evicted(va); }
+
+    void note_miss(uint64_t va, bool dedicated, bool from_unaligned_resource, uint64_t fresh_nonzero) noexcept {
+        (dedicated ? misses_dedicated : misses_shared).fetch_add(1u, std::memory_order_relaxed);
+        if (from_unaligned_resource) {
+            misses_from_unaligned_resource.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (was_recently_evicted(va)) {
+            re_misses_recently_evicted.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (fresh_nonzero != 0u) {
+            fresh_nonzero_bytes.fetch_add(fresh_nonzero, std::memory_order_relaxed);
+        }
+    }
+
+    void note_eviction(uint64_t va, EvictReason reason) noexcept {
+        note_evicted_va(va);
+        switch (reason) {
+            case EvictReason::SoftEntry:
+                soft_entry_evicts.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            case EvictReason::SoftBytes:
+                soft_byte_evicts.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            case EvictReason::Hard:
+                hard_evicts.fetch_add(1u, std::memory_order_relaxed);
+                break;
+            case EvictReason::ColdReclaim:
+                break;
+        }
+    }
+
+    void note_placement(bool reused, uint64_t uploaded) noexcept {
+        (reused ? reused_slots : fresh_slots).fetch_add(1u, std::memory_order_relaxed);
+        if (uploaded != 0u) {
+            uploaded_bytes.fetch_add(uploaded, std::memory_order_relaxed);
+        }
+    }
+
+    RelocPolicyStatsSnapshot snapshot() const noexcept {
+        RelocPolicyStatsSnapshot s{};
+        s.misses_dedicated = misses_dedicated.load(std::memory_order_relaxed);
+        s.misses_shared = misses_shared.load(std::memory_order_relaxed);
+        s.misses_from_unaligned_resource = misses_from_unaligned_resource.load(std::memory_order_relaxed);
+        s.reused_slots = reused_slots.load(std::memory_order_relaxed);
+        s.fresh_slots = fresh_slots.load(std::memory_order_relaxed);
+        s.soft_entry_evicts = soft_entry_evicts.load(std::memory_order_relaxed);
+        s.soft_byte_evicts = soft_byte_evicts.load(std::memory_order_relaxed);
+        s.hard_evicts = hard_evicts.load(std::memory_order_relaxed);
+        s.re_misses_recently_evicted = re_misses_recently_evicted.load(std::memory_order_relaxed);
+        s.uploaded_bytes = uploaded_bytes.load(std::memory_order_relaxed);
+        s.fresh_nonzero_bytes = fresh_nonzero_bytes.load(std::memory_order_relaxed);
+        return s;
+    }
+
+    void reset() noexcept {
+        misses_dedicated.store(0u, std::memory_order_relaxed);
+        misses_shared.store(0u, std::memory_order_relaxed);
+        misses_from_unaligned_resource.store(0u, std::memory_order_relaxed);
+        reused_slots.store(0u, std::memory_order_relaxed);
+        fresh_slots.store(0u, std::memory_order_relaxed);
+        soft_entry_evicts.store(0u, std::memory_order_relaxed);
+        soft_byte_evicts.store(0u, std::memory_order_relaxed);
+        hard_evicts.store(0u, std::memory_order_relaxed);
+        re_misses_recently_evicted.store(0u, std::memory_order_relaxed);
+        uploaded_bytes.store(0u, std::memory_order_relaxed);
+        fresh_nonzero_bytes.store(0u, std::memory_order_relaxed);
+        recently_evicted.reset();
+    }
+};
 
 inline constexpr uint64_t align_up_4(uint64_t v) noexcept {
     return (v + 3u) & ~uint64_t{3u};

@@ -7085,8 +7085,9 @@ void test_storage_relocation_evicted_chunks_are_released() {
         }
         max_chunks = std::max(max_chunks, dev->relocated_storage_chunk_count());
     }
-    // Leaking every evicted slot would need ~ sum(1500 * 256 * p) = 52 MiB = 13 chunks.
-    CHECK(max_chunks <= 8);
+    // Leaking every evicted slot would need ~ sum(1500 * 256 * p) = 52 MiB (>= 13 chunks);
+    // with kSoftMaxEntries = 12288, the live tail (~39 MiB) fits in <= 11 chunks once emptied chunks free.
+    CHECK(max_chunks <= 11);
     // The newest homes are distinct, non-overlapping slots and bind again unchanged.
     std::map<std::pair<uint32_t, uint64_t>, uint64_t> slots;
     for (const Live& l : last_phase) {

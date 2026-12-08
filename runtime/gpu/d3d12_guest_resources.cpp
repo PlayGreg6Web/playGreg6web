@@ -4418,8 +4418,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
 
     const uint64_t present = present_epoch();
     // A hit only touches the LRU; false on a miss. Called with storage_relocation_mutex_ held.
-    // For non-zero-offset bindings, also hits any existing home covering [va, va + size) at a
-    // 256-byte aligned sub-offset so overlapping sub-range views emit 0 WriteBuffer bytes (#2419).
+    // Also hits covering homes (256B aligned sub-offset, or exact same VA at offset 0 when
+    // require_zero_offset is set) so overlapping views emit 0 WriteBuffer bytes (#2419).
     const auto take_hit = [&]() {
         const auto it = storage_relocations_.find(key);
         if (it != storage_relocations_.end()) {
@@ -4428,13 +4428,9 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             *offset = it->second.offset;
             return true;
         }
-        if (!require_zero_offset &&
-            upload_diff::find_covering_storage_home<decltype(storage_relocations_), RelocatedStorageKey>(
-                storage_relocations_, va, size, kStorageOffsetAlignment, kMaxBytes,
-                [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset)) {
-            return true;
-        }
-        return false;
+        return upload_diff::find_covering_storage_home<decltype(storage_relocations_), RelocatedStorageKey>(
+            storage_relocations_, va, size, kStorageOffsetAlignment, kMaxBytes,
+            [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset, require_zero_offset);
     };
     {
         std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
@@ -4467,17 +4463,21 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         return true;  // another thread placed the same range meanwhile
     }
     count_work(Work::StorageRelocationMisses);
+    reloc_policy_stats_.note_miss(
+        va, dedicated,
+        reloc_policy::is_unaligned_resource_va<d3d::GpuVaResolution>(bridge_.get(), va, kStorageOffsetAlignment,
+                                                                     require_zero_offset),
+        fresh_upload_bytes);
 
     CommandEncoder enc;
     uint32_t target_buf = 0;
-    uint64_t target_off = 0;
-    uint64_t target_cap = 0;
-    uint64_t prior_dirty_end = 0;
+    uint64_t target_off = 0, target_cap = 0, prior_dirty_end = 0;
     auto& dirty_tracker = reloc_policy::global_slot_dirty_tracker();
 
     std::vector<uint32_t> emptied_chunks;  // shared chunks that lost a home in this call (#2093)
     CommandEncoder released;               // their destroys
-    const auto erase_entry = [&](std::map<RelocatedStorageKey, RelocatedStorage>::iterator it) {
+    const auto erase_entry = [&](std::map<RelocatedStorageKey, RelocatedStorage>::iterator it,
+                                 reloc_policy::EvictReason reason) {
         storage_relocation_lru_.erase(&it->second.lru_node);
         storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
@@ -4496,6 +4496,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
         storage_slot_tracker_.erase(&it->second);
+        reloc_policy_stats_.note_eviction(it->second.va, reason);
         storage_relocations_.erase(it);
         relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
     };
@@ -4523,11 +4524,11 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             return storage_relocations_.find(RelocatedStorageKey{n.entry->va, n.entry->size, n.entry->dedicated});
         };
         // Oldest first, up to the first home still in use or kStorageReuseScan homes: the first settled
-        // home large enough is handed to the new range (indexed, gpu/storage_reuse_lru.h).
+        // home fitting [need, max_reuse_capacity(need)] is handed to the new range (gpu/storage_reuse_lru.h).
         auto reuse_it = storage_relocations_.end();
         size_t looked = 0;
-        if (const StorageLru::Node* n =
-                storage_relocation_lru_.find_reuse(present, forced, need, dedicated, kReuseAfterPresents, &looked)) {
+        if (const StorageLru::Node* n = storage_relocation_lru_.find_reuse(
+                present, forced, need, dedicated, kReuseAfterPresents, &looked, max_reuse_capacity(need))) {
             reuse_it = entry_of(*n);
         }
         count_work(Work::StorageReuseScanSteps, looked);
@@ -4538,14 +4539,14 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             if (reloc_policy::should_prefer_fresh_dedicated_home(dedicated, cand_dirty, write_len,
                                                                  fresh_upload_bytes)) {
                 destroy_dedicated(reuse_it->second.buffer_id);
-                erase_entry(reuse_it);
             } else {
                 target_buf = reuse_it->second.buffer_id;
                 target_off = reuse_it->second.offset;
                 target_cap = reuse_it->second.slot_capacity;
                 prior_dirty_end = cand_dirty;
-                erase_entry(reuse_it);
             }
+            erase_entry(reuse_it, reloc_policy::classify_eviction(
+                                      forced, reloc_policy::over_soft_bytes(storage_relocation_bytes_, need)));
             dropped = true;
         }
         // Past a hard bound the least recently used homes go until the new one fits; past the soft
@@ -4566,7 +4567,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             } else {
                 destroy_dedicated(lru_it->second.buffer_id);
             }
-            erase_entry(lru_it);
+            erase_entry(lru_it, reloc_policy::classify_eviction(hard, soft_bytes));
             dropped = true;
             if (soft_bytes) {
                 ++soft_byte_evicts;
@@ -4584,11 +4585,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             storage_relocation_free_.erase(fit);
         }
     }
+    const bool reused_slot = target_buf != 0;
     // A home is bound as a uniform buffer too: a stage reads constants through a table slot its root
     // signature declares as an SRV (the slot is decoded and relocated as one), and the consumer binds
     // a uniform entry over a buffer without uniform usage as a dummy (zeros: the 3D scene's cameras).
     constexpr uint32_t kHomeUsage = GpuBufferUsage::Storage | GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst;
-    if (target_buf == 0) {
+    if (!reused_slot) {
         prior_dirty_end = 0;
         if (dedicated) {
             target_buf = allocate_id();
@@ -4616,10 +4618,9 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         }
     }
     dirty_tracker.note_bound(this, target_buf, target_off, std::max<uint64_t>(prior_dirty_end, write_len));
-
     std::vector<upload_diff::DirtySpan> upload_spans;
-    const uint64_t uploaded_bytes =
-        reloc_policy::build_reloc_upload_spans(write_len, prior_dirty_end, fresh_spans, &upload_spans);
+    const uint64_t uploaded_bytes = reloc_policy::build_reloc_upload_spans(write_len, prior_dirty_end, fresh_spans, &upload_spans);
+    reloc_policy_stats_.note_placement(reused_slot, uploaded_bytes);
 
     RelocatedStorage entry{};
     entry.va = va;
@@ -4767,6 +4768,7 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
         crosscheck_storage_.erase(&it->second);
         storage_unprimed_.erase(&it->second);
         storage_slot_tracker_.erase(&it->second);
+        reloc_policy_stats_.note_eviction(it->second.va, reloc_policy::EvictReason::ColdReclaim);
         storage_relocations_.erase(it);
         relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
     }

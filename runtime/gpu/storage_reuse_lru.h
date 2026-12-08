@@ -33,6 +33,18 @@
 
 namespace playgta6::gpu::d3d12_guest {
 
+inline constexpr uint64_t kMaxReuseSlackBytes = uint64_t{64u} << 10;
+
+// Upper bound on candidate slot capacity when reusing a settled home for a `need`-byte range:
+// `max(need * 2, need + 64 KiB)` with overflow saturation. Keeps small misses from stealing
+// multi-MiB homes and cascading settled-byte evictions (#2419).
+inline constexpr uint64_t max_reuse_capacity(uint64_t need) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    const uint64_t doubled = need <= kMax / 2u ? need * 2u : kMax;
+    const uint64_t padded = need <= kMax - kMaxReuseSlackBytes ? need + kMaxReuseSlackBytes : kMax;
+    return doubled > padded ? doubled : padded;
+}
+
 template <class Entry>
 class StorageReuseLru {
 public:
@@ -206,15 +218,23 @@ public:
     }
 
     // The reference walk (see the file comment). *steps = nodes looked at.
+    // When `max_capacity > 0`, skips slots whose `slot_capacity > max_capacity` (0 = unbounded).
     Node* find_reuse_linear(uint64_t present, bool forced, uint64_t need, bool dedicated, uint64_t reuse_after,
-                            size_t* steps) const {
+                            size_t* steps, uint64_t max_capacity = 0) const {
+        if (max_capacity != 0 && max_capacity < need) {
+            if (steps != nullptr) {
+                *steps = 0;
+            }
+            return nullptr;
+        }
         size_t scanned = 0;
         Node* found = nullptr;
         for (Node* l = head_; l != nullptr && scanned < window_; l = l->next_, ++scanned) {
             if (!forced && present < l->last_used_present + reuse_after) {
                 break;
             }
-            if (l->dedicated == dedicated && l->slot_capacity >= need) {
+            if (l->dedicated == dedicated && l->slot_capacity >= need &&
+                (max_capacity == 0 || l->slot_capacity <= max_capacity)) {
                 found = l;
                 break;
             }
@@ -226,8 +246,15 @@ public:
     }
 
     // Same answer as find_reuse_linear. *steps = groups, buckets and nodes looked at.
+    // When `max_capacity > 0`, skips slots whose `slot_capacity > max_capacity` (0 = unbounded).
     Node* find_reuse(uint64_t present, bool forced, uint64_t need, bool dedicated, uint64_t reuse_after,
-                     size_t* steps) const {
+                     size_t* steps, uint64_t max_capacity = 0) const {
+        if (max_capacity != 0 && max_capacity < need) {
+            if (steps != nullptr) {
+                *steps = 0;
+            }
+            return nullptr;
+        }
         size_t looked = 0;
         // The walk cannot reach nodes at or after `bound`.
         uint64_t bound = boundary_ != nullptr ? boundary_->seq_ : kNoSeq;
@@ -242,31 +269,51 @@ public:
         const auto& kind = buckets_[dedicated ? 1 : 0];
         const auto& mask = nonempty_[dedicated ? 1 : 0];
         const size_t first = bucket_of(need);
-        // Buckets above need's own: any node is large enough, the front is the bucket's oldest.
+        const size_t last = max_capacity != 0 ? bucket_of(max_capacity) : kBuckets;
+        // Buckets strictly between `first` and `last`: every node fits `[need, max_capacity]`, so
+        // its front is the bucket's oldest valid candidate.
         const size_t above = first + 1;  // < kBuckets: bucket_of() is at most 251
-        for (size_t w = above / 64; w < mask.size(); ++w) {
-            uint64_t bits = mask[w];
-            if (w == above / 64) {
-                bits &= ~uint64_t{0} << (above % 64);
-            }
-            while (bits != 0) {
-                const size_t b = w * 64 + static_cast<size_t>(std::countr_zero(bits));
-                bits &= bits - 1;
-                ++looked;
-                Node* h = kind[b].head;
-                if (h->seq_ < best_seq) {
-                    best = h;
-                    best_seq = h->seq_;
+        if (above < last) {
+            const size_t first_w = above / 64;
+            const size_t last_w = (last - 1) / 64;
+            for (size_t w = first_w; w <= last_w; ++w) {
+                uint64_t bits = mask[w];
+                if (w == first_w) {
+                    bits &= ~uint64_t{0} << (above % 64);
+                }
+                if (w == last_w && (last % 64) != 0) {
+                    bits &= (uint64_t{1} << (last % 64)) - 1u;
+                }
+                while (bits != 0) {
+                    const size_t b = w * 64 + static_cast<size_t>(std::countr_zero(bits));
+                    bits &= bits - 1;
+                    ++looked;
+                    Node* h = kind[b].head;
+                    if (h->seq_ < best_seq) {
+                        best = h;
+                        best_seq = h->seq_;
+                    }
                 }
             }
         }
         // need's own bucket: oldest first, up to the best candidate so far.
         for (Node* n = kind[first].head; n != nullptr && n->seq_ < best_seq; n = n->bnext_) {
             ++looked;
-            if (n->slot_capacity >= need) {
+            if (n->slot_capacity >= need && (max_capacity == 0 || n->slot_capacity <= max_capacity)) {
                 best = n;
                 best_seq = n->seq_;
                 break;
+            }
+        }
+        // max_capacity's own bucket (when distinct from `first`): every node is >= need; check <= max_capacity.
+        if (max_capacity != 0 && last > first) {
+            for (Node* n = kind[last].head; n != nullptr && n->seq_ < best_seq; n = n->bnext_) {
+                ++looked;
+                if (n->slot_capacity <= max_capacity) {
+                    best = n;
+                    best_seq = n->seq_;
+                    break;
+                }
             }
         }
         if (steps != nullptr) {

@@ -90,10 +90,15 @@ struct FlushShadowScratchGuard {
     FlushShadowScratchGuard& operator=(const FlushShadowScratchGuard&) = delete;
 };
 
+// Max backward scan steps in `find_covering_storage_home` over `storage_relocations`.
+inline constexpr size_t kCoveringStorageMaxBackScan = 128;
+
 // Finds an existing storage relocation home in `storage_relocations` whose guest VA range
 // `[entry.va, entry.va + entry.size)` completely covers `[va, va + size)` at an `alignment`-byte
-// aligned sub-offset. On a hit, invokes `touch_lru(entry)` and writes the shared `(buffer_id,
-// offset)` so sub-range storage bindings reuse the live home with 0 WriteBuffer bytes.
+// aligned sub-offset. When `require_zero_offset` is true, allows a lossless covering hit only when
+// an existing entry starts at the exact same base `entry.va == va` with `entry.offset == 0` and
+// `entry.size >= size` (zero sub-offset). On a hit, invokes `touch_lru(entry)` and writes the
+// shared `(buffer_id, offset)` so sub-range storage bindings reuse the live home with 0 WriteBuffer bytes.
 template <typename StorageMap, typename KeyT, typename TouchFn>
 inline bool find_covering_storage_home(StorageMap& storage_relocations,
                                        uint64_t va,
@@ -102,11 +107,12 @@ inline bool find_covering_storage_home(StorageMap& storage_relocations,
                                        uint64_t max_entry_bytes,
                                        TouchFn&& touch_lru,
                                        uint32_t* buffer_id,
-                                       uint64_t* offset) {
+                                       uint64_t* offset,
+                                       bool require_zero_offset = false) {
     if (storage_relocations.empty() || size == 0 || alignment == 0) {
         return false;
     }
-    constexpr size_t kMaxBackScan = 32;
+    constexpr size_t kMaxBackScan = kCoveringStorageMaxBackScan;
     auto it = storage_relocations.upper_bound(KeyT{va, ~uint64_t{0}, true});
     size_t steps = 0;
     while (it != storage_relocations.begin() && steps < kMaxBackScan) {
@@ -114,6 +120,18 @@ inline bool find_covering_storage_home(StorageMap& storage_relocations,
         ++steps;
         const uint64_t base_va = it->first.va;
         if (va < base_va) {
+            continue;
+        }
+        if (require_zero_offset) {
+            if (base_va != va) {
+                break;
+            }
+            if (it->second.offset == 0 && size <= it->second.size) {
+                touch_lru(it->second);
+                *buffer_id = it->second.buffer_id;
+                *offset = 0;
+                return true;
+            }
             continue;
         }
         const uint64_t rel = va - base_va;

@@ -92,6 +92,7 @@
 #include "gpu/msaa_resolve_helpers.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
+#include "gpu/reloc_eviction_policy.h"
 #include "gpu/ring_byte_stats.h"
 #include "gpu/ring_packet_stats.h"
 #include "gpu/ro_pack_reuse.h"
@@ -1034,16 +1035,13 @@ public:
     bool relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id, uint64_t* offset,
                                  bool require_zero_offset = false);
     size_t relocated_storage_count() const;
-    // Bounds of the storage relocation cache. Past kStorageRelocationSoftEntries a home unused for
-    // three presents is handed to the new range; the cache grows otherwise, up to
-    // kStorageRelocationHardEntries entries or kStorageRelocationHardBytes of homes, where the least
-    // recently used home is evicted even if it is recent. A world frame binds thousands of unaligned
-    // read-only storage views: a hard bound below that working set makes every bind a miss (each one
-    // a fresh copy of up to 16 MiB, and each eviction forces every list that binds a home to resolve
-    // its relocations again), which took 20 s per frame in the in-game load (stall after ~66 s).
+    // Storage relocation cache bounds (effective soft bounds live in gpu/reloc_eviction_policy.h).
+    // Past the hard bounds the least recently used home is evicted even if recent (#663 / #2419).
     static constexpr size_t kStorageRelocationSoftEntries = 512;
     static constexpr size_t kStorageRelocationHardEntries = 65536;
     static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{1} << 30;
+    reloc_policy::RelocPolicyStatsSnapshot reloc_policy_stats() const noexcept { return reloc_policy_stats_.snapshot(); }
+    void reset_reloc_policy_stats() noexcept { reloc_policy_stats_.reset(); }
     // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
     static constexpr size_t kStorageReuseScan = 1024;
     // Idle reclamation policy for cold dedicated storage-relocation homes (#2419, #663): when live
@@ -1562,6 +1560,7 @@ private:
     std::atomic<uint64_t> storage_dedicated_bytes_{0};
     // G66 (#691): uniform / storage relocation homes handed to another range (BridgeOptions::relocation_epoch).
     std::atomic<uint64_t> relocation_evictions_{0};
+    reloc_policy::RelocPolicyStats reloc_policy_stats_;
     struct RelocatedIa {
         uint64_t va = 0;
         uint64_t size = 0;

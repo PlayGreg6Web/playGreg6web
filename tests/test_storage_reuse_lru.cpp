@@ -89,9 +89,19 @@ void run_sequence(uint64_t seed, size_t window, size_t pool, size_t ops) {
             const bool dedicated = rng() % 4 == 0;
             const bool forced = rng() % 8 == 0;
             const uint64_t reuse_after = 1 + rng() % 4;
+            uint64_t max_cap = 0;
+            switch (rng() % 5) {
+                case 0: max_cap = 0; break;
+                case 1: max_cap = playgta6::gpu::d3d12_guest::max_reuse_capacity(need); break;
+                case 2: max_cap = need; break;
+                case 3: max_cap = need + 256 * (rng() % 32); break;
+                default: max_cap = need > 256 ? need - 256 : 0; break;  // max_cap < need edge case
+            }
             size_t steps_linear = 0, steps_indexed = 0;
-            const Lru::Node* a = lru.find_reuse_linear(present, forced, need, dedicated, reuse_after, &steps_linear);
-            const Lru::Node* b = lru.find_reuse(present, forced, need, dedicated, reuse_after, &steps_indexed);
+            const Lru::Node* a =
+                lru.find_reuse_linear(present, forced, need, dedicated, reuse_after, &steps_linear, max_cap);
+            const Lru::Node* b =
+                lru.find_reuse(present, forced, need, dedicated, reuse_after, &steps_indexed, max_cap);
             CHECK(a == b);
             if (a != b) {
                 std::fprintf(stderr, "  seed %llu op %zu: linear %p indexed %p\n",
@@ -341,12 +351,50 @@ void test_cold_dedicated_reclamation_policy() {
     CHECK(lru.dedicated_front() == nullptr);
 }
 
+void test_max_reuse_capacity_and_oversize_cap() {
+    using playgta6::gpu::d3d12_guest::max_reuse_capacity;
+    constexpr uint64_t k4K = uint64_t{4u} << 10;
+    constexpr uint64_t k64K = uint64_t{64u} << 10;
+    constexpr uint64_t k1M = uint64_t{1u} << 20;
+    constexpr uint64_t k4M = uint64_t{4u} << 20;
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+
+    // max_reuse_capacity formula + overflow saturation.
+    CHECK(max_reuse_capacity(k4K) == k4K + k64K);
+    CHECK(max_reuse_capacity(k64K) == k64K * 2u);
+    CHECK(max_reuse_capacity(k1M) == k1M * 2u);
+    CHECK(max_reuse_capacity(kMax) == kMax);
+    CHECK(max_reuse_capacity((kMax / 2u) + 1u) == kMax);
+    CHECK(max_reuse_capacity(kMax - 1024u) == kMax);
+
+    // 4 KiB request must NOT steal a settled 4 MiB slot when bounded by max_reuse_capacity(4 KiB),
+    // MUST reuse a settled 64 KiB slot, and max_capacity == 0 retains legacy unbounded reuse.
+    Lru lru(64);
+    Entry big4m{}, med64k{}, exact4k{};
+    lru.push_back(&big4m.node, &big4m, 1, k4M, /*dedicated=*/true);
+    CHECK(lru.find_reuse(10, false, k4K, true, 3, nullptr, max_reuse_capacity(k4K)) == nullptr);
+    CHECK(lru.find_reuse_linear(10, false, k4K, true, 3, nullptr, max_reuse_capacity(k4K)) == nullptr);
+    CHECK(lru.find_reuse(10, false, k4K, true, 3, nullptr, 0) == &big4m.node);
+    CHECK(lru.find_reuse(10, false, k4K, true, 3, nullptr) == &big4m.node);  // default arg = 0
+
+    // Add a 64 KiB slot behind the 4 MiB slot: bounded lookup skips 4 MiB and picks 64 KiB.
+    lru.push_back(&med64k.node, &med64k, 1, k64K, /*dedicated=*/true);
+    CHECK(lru.find_reuse(10, false, k4K, true, 3, nullptr, max_reuse_capacity(k4K)) == &med64k.node);
+    CHECK(lru.find_reuse_linear(10, false, k4K, true, 3, nullptr, max_reuse_capacity(k4K)) == &med64k.node);
+
+    // Same-bucket boundary check: max_capacity == need only matches exact capacity; max_capacity < need returns null.
+    lru.push_back(&exact4k.node, &exact4k, 1, k4K, /*dedicated=*/true);
+    CHECK(lru.find_reuse(10, false, k4K, true, 3, nullptr, k4K) == &exact4k.node);
+    CHECK(lru.find_reuse(10, false, k4K, true, 3, nullptr, k4K - 1u) == nullptr);
+}
+
 }  // namespace
 
 int main() {
     test_window_and_settled_stop();
     test_same_present_and_tail_touch_edge_cases();
     test_cold_dedicated_reclamation_policy();
+    test_max_reuse_capacity_and_oversize_cap();
     test_random_sequences();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

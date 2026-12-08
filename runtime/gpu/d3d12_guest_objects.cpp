@@ -523,6 +523,7 @@ Device::~Device() {
             storage_unprimed_.clear();
             storage_home_index_.clear();
             storage_relocation_lru_.clear();
+            reloc_policy_stats_.reset();
             storage_relocation_bytes_ = 0;
             storage_relocation_buffer_ = 0;
             storage_relocation_used_ = 0;
