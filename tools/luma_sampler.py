@@ -6,8 +6,8 @@ the HUD ring (outer band) vs the scene region (centre rectangle). No images are 
 
 Output: `luma.csv` (one row per sample) and a summary dict for the boot report with the black share
 (mean luma < threshold) overall / before / after world entry plus median/p90 variance. World entry is
-the first poll where the telemetry probe shows >= WORLD_ENTRY_LIVE_TEXTURES live textures or
-`playabilityState == IN_GAME`.
+the first poll where the telemetry probe reports `playabilityState == IN_GAME`; resource counts (e.g.
+live textures) are not a world-entry signal. Visual checkpoints are verified by `--golden-audit`.
 
 The in-page script is stateless apart from a per-document id, so after a page reload the next sample
 simply re-creates its offscreen canvas (counted in `reloads`); a sample that fails mid-navigation is
@@ -22,16 +22,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 DEFAULT_BLACK_THRESHOLD = 8.0  # mean luma on a 0..255 scale below which a sample counts as black
-WORLD_ENTRY_LIVE_TEXTURES = 2000
 RETRY_S = 0.5
 GRID_W = 48
 GRID_H = 27
 SCENE_MARGIN = 0.15  # scene = centre rectangle inside this margin; HUD = the ring around it
 CSV_FIELDS = ("t_s", "phase", "ok", "mean_luma", "variance", "hud_mean", "scene_mean", "black")
 
-_LIVE_TEXTURE_KEYS = frozenset({"liveTextures", "liveTextureCount", "live_textures", "texturesLive"})
-_PROBE_ROOTS = ("gpuMemory", "diagnostics", "bootState", "rendererMemory")
-_SEARCH_DEPTH = 5
 
 LUMA_SAMPLE_JS = r"""(() => {
   const w = window;
@@ -87,29 +83,10 @@ def _num(value: Any) -> float | None:
     return float(value) if value == value and abs(value) != float("inf") else None
 
 
-def _find_live_textures(node: Any, depth: int = _SEARCH_DEPTH, parent: str = "") -> float | None:
-    if depth < 0 or not isinstance(node, Mapping):
-        return None
-    best: float | None = None
-    for key, val in node.items():
-        found = None
-        if key in _LIVE_TEXTURE_KEYS or (parent == "countsByKind" and key == "texture"):
-            found = _num(val)
-        elif isinstance(val, Mapping):
-            found = _find_live_textures(val, depth - 1, str(key))
-        if found is not None and (best is None or found > best):
-            best = found
-    return best
-
-
 def detect_world_entry(probe: Mapping[str, Any] | None) -> str | None:
     """Return the entry signal name seen in a telemetry probe, or None."""
     if not isinstance(probe, Mapping):
         return None
-    for root in _PROBE_ROOTS:
-        tex = _find_live_textures(probe.get(root))
-        if tex is not None and tex >= WORLD_ENTRY_LIVE_TEXTURES:
-            return "live_textures"
     boot = probe.get("bootState")
     state = boot.get("playabilityState") if isinstance(boot, Mapping) else None
     if isinstance(state, str) and state.strip().upper() == "IN_GAME":

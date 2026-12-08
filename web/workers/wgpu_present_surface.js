@@ -3312,7 +3312,11 @@
       return { buffer, texWidth, texHeight };
     }
 
-    recordSwapchainProbeError(host, stage, err, probeTarget = null, opts = null) {
+    /**
+     * Count a luminance-probe failure; after SWAPCHAIN_PROBE_MAX_CONSECUTIVE_ERRORS the probe is
+     * disabled. A failed probe never confirms a visible frame: first-visible-frame needs pixel evidence.
+     */
+    recordSwapchainProbeError(host, stage, err) {
       const target = host || this;
       target._swapchainProbeErrorCount += 1;
       target._swapchainProbeConsecutiveErrors += 1;
@@ -3332,75 +3336,6 @@
       target._swapchainProbeSupported = false;
       this.destroySwapchainProbeBuffer(target);
 
-      const allowImmediateFallback = !(opts && opts.allowImmediateFallback === false);
-      const realPackDrawsThisFrame = probeTarget
-        ? toNonNegativeInt(probeTarget.realPackDrawsThisFrame, 0)
-        : 0;
-      const fallbackDrawsThisFrame = probeTarget
-        ? toNonNegativeInt(probeTarget.fallbackDrawsThisFrame, 0)
-        : 0;
-      const drawsThisFrame = probeTarget ? toNonNegativeInt(probeTarget.drawsThisFrame, 0) : 0;
-      const hasPresentedDraw =
-        target._presentCount > 0 &&
-        (target._realPackDrawCount > 0 ||
-          target._drawCallCount > 0 ||
-          realPackDrawsThisFrame > 0 ||
-          drawsThisFrame > 0);
-      if (
-        allowImmediateFallback &&
-        !target._destroyed &&
-        !target._firstVisibleFrameNotified &&
-        target._requireNonBlackFrameExplicit !== true &&
-        hasPresentedDraw
-      ) {
-        const visibleTs = typeof target._getNowMs === 'function' ? target._getNowMs() : defaultNowMs();
-        const firstPresentMs = target._firstPresentMs !== null ? target._firstPresentMs : visibleTs;
-        const blackLoadingMs = Math.max(0, visibleTs - firstPresentMs);
-        target._firstVisibleFrameMs = visibleTs;
-        target._blackLoadingMs = blackLoadingMs;
-        if (target._swapchain && !target._swapchain.isDestroyed) {
-          if (typeof target._swapchain.confirmVisibleFrame === 'function') {
-            try {
-              target._swapchain.confirmVisibleFrame({
-                timestampMs: visibleTs,
-                realPackDraws: realPackDrawsThisFrame || target._realPackDrawCount,
-              });
-            } catch (_) {
-              // Swapchain telemetry must never break frame presentation.
-            }
-          } else if (typeof target._swapchain.markFrameContent === 'function') {
-            try {
-              target._swapchain.markFrameContent({
-                hasVisibleContent: true,
-                hasDraws: true,
-                nonClearDraw: true,
-                realPackDraws: realPackDrawsThisFrame || target._realPackDrawCount,
-                timestampMs: visibleTs,
-              });
-            } catch (_) {
-              // Ignore custom mock swapchain errors.
-            }
-          }
-        }
-        if (typeof target._notifyFirstVisibleFrame === 'function') {
-          target._notifyFirstVisibleFrame({
-            type: 'first-visible-frame',
-            firstVisibleFrame: true,
-            firstVisibleFrameMs: visibleTs,
-            firstPresentMs,
-            blackLoadingMs,
-            presentCount: target._presentCount,
-            realPackDrawsThisFrame,
-            fallbackDrawsThisFrame,
-            drawsThisFrame,
-            source: 'swapchain-probe-fallback',
-            maxLuma: target._lastSampledMaxLuma,
-            suppressedBlackFrames: target._suppressedBlackFrames,
-            swapchainProbeErrorCount: target._swapchainProbeErrorCount,
-            gpuAdapter: target._gpuAdapter,
-          });
-        }
-      }
       return true;
     }
 
@@ -3437,13 +3372,7 @@
           encoder.copyTextureToBuffer(copySrc, copyDst, copySize);
         }
       } catch (err) {
-        this.recordSwapchainProbeError(
-          target,
-          'copyTextureToBuffer',
-          err,
-          { realPackDrawsThisFrame, fallbackDrawsThisFrame, drawsThisFrame },
-          { allowImmediateFallback: false }
-        );
+        this.recordSwapchainProbeError(target, 'copyTextureToBuffer', err);
         return null;
       } finally {
         copySrc.texture = null;
@@ -3489,14 +3418,14 @@
       } catch (err) {
         if (gen === target._swapchainProbeGeneration) {
           target._swapchainProbeInFlight = false;
-          this.recordSwapchainProbeError(target, 'mapAsync', err, probeTarget);
+          this.recordSwapchainProbeError(target, 'mapAsync', err);
         }
         return false;
       }
       if (!mapPromise || typeof mapPromise.then !== 'function') {
         if (gen === target._swapchainProbeGeneration) {
           target._swapchainProbeInFlight = false;
-          this.recordSwapchainProbeError(target, 'mapAsync', 'mapAsync did not return a Promise', probeTarget);
+          this.recordSwapchainProbeError(target, 'mapAsync', 'mapAsync did not return a Promise');
         }
         return false;
       }
@@ -3535,12 +3464,7 @@
             // Ignore unmap errors on a stalled/lost GPUBuffer.
           }
           this.destroySwapchainProbeBuffer(target);
-          this.recordSwapchainProbeError(
-            target,
-            'mapAsync-timeout',
-            `mapAsync timed out after ${timeoutMs}ms`,
-            probeTarget
-          );
+          this.recordSwapchainProbeError(target, 'mapAsync-timeout', `mapAsync timed out after ${timeoutMs}ms`);
         }, timeoutMs);
         if (timer && typeof timer.unref === 'function') {
           timer.unref();
@@ -3628,8 +3552,7 @@
             this.recordSwapchainProbeError(
               target,
               'getMappedRange',
-              readErr || 'getMappedRange returned empty range',
-              probeTarget
+              readErr || 'getMappedRange returned empty range'
             );
             return;
           }
@@ -3697,7 +3620,7 @@
           if (gen === target._swapchainProbeGeneration) {
             target._swapchainProbeInFlight = false;
             if (!target._destroyed && !target._firstVisibleFrameNotified) {
-              this.recordSwapchainProbeError(target, 'mapAsync', err || 'mapAsync rejected', probeTarget);
+              this.recordSwapchainProbeError(target, 'mapAsync', err || 'mapAsync rejected');
             }
           }
         }

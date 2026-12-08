@@ -24,6 +24,7 @@ Capabilities:
 Usage:
   python tools/visual_frame_audit.py <run_or_frames_dir> [--json | --markdown]
   python tools/visual_frame_audit.py --compare <baseline_run> <candidate_run> [--json | --markdown]
+  python tools/visual_frame_audit.py <run_dir> --golden-checkpoints [--golden-dir DIR] [--json]
 """
 
 from __future__ import annotations
@@ -1978,6 +1979,180 @@ def format_compare_markdown(diff: Mapping[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Golden 5-checkpoint audit (ROADMAP S5)
+# ---------------------------------------------------------------------------
+
+# (checkpoint, boot milestone whose `--screenshot-at` event captures it). The runner saves each one to
+# `<run>/screenshots/shot_<MILESTONE>.png`; FIRST_VISIBLE_FRAME only fires on a pixel-verified frame.
+GOLDEN_CHECKPOINTS: tuple[tuple[str, str], ...] = (
+    ("splash", "FIRST_VISIBLE_FRAME"),
+    ("legal_text", "START_SCREEN"),
+    ("intro_video", "INTRO_VIDEO"),
+    ("main_menu", "MAIN_MENU"),
+    ("world_3d", "IN_GAME"),
+)
+GOLDEN_SCREENSHOT_SPECS: tuple[str, ...] = tuple(milestone for _, milestone in GOLDEN_CHECKPOINTS)
+GOLDEN_SCHEMA = "playgta6-golden-checkpoint-audit"
+GOLDEN_GRID = (64, 36)
+GOLDEN_SSIM_WINDOW = 8
+GOLDEN_SSIM_STRIDE = 4
+GOLDEN_MATCH_MIN_STRUCTURE = 0.6  # windowed luma SSIM (-1..1) at or above which structure matches
+GOLDEN_MATCH_MAX_DIFF = 24.0  # mean absolute RGB difference (0..255) at or below which colours match
+
+
+def default_golden_dir(env: Mapping[str, str] | None = None) -> Path | None:
+    """`PLAYGTA6_GOLDEN_DIR`, else `<PLAYGTA6_DATA_ROOT>/goldens`, else None (goldens never live in the repo)."""
+    src = os.environ if env is None else env
+    explicit = (src.get("PLAYGTA6_GOLDEN_DIR") or "").strip()
+    if explicit:
+        return Path(explicit)
+    data_root = (src.get("PLAYGTA6_DATA_ROOT") or "").strip()
+    return Path(data_root) / "goldens" if data_root else None
+
+
+def encode_png_rgb(img: DecodedImage) -> bytes:
+    """Encode 8-bit RGB as a PNG (filter 0) with the stdlib only."""
+    stride = img.width * 3
+    raw = bytearray()
+    for y in range(img.height):
+        raw.append(0)
+        raw += img.rgb[y * stride : (y + 1) * stride]
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", img.width, img.height, 8, 2, 0, 0, 0)
+    return _PNG_SIGNATURE + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+
+
+def _luma_grid(thumb: bytes) -> list[float]:
+    return [0.2126 * thumb[i] + 0.7152 * thumb[i + 1] + 0.0722 * thumb[i + 2] for i in range(0, len(thumb) - 2, 3)]
+
+
+def structure_score(a: Sequence[float], b: Sequence[float], size: tuple[int, int] = GOLDEN_GRID) -> float:
+    """Mean windowed SSIM over two equal-sized luma grids (1.0 identical, ~0 unrelated, <0 inverted)."""
+    w, h = size
+    c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
+    win = GOLDEN_SSIM_WINDOW
+    scores: list[float] = []
+    for y0 in range(0, max(1, h - win + 1), GOLDEN_SSIM_STRIDE):
+        for x0 in range(0, max(1, w - win + 1), GOLDEN_SSIM_STRIDE):
+            xs = [a[y * w + x] for y in range(y0, min(h, y0 + win)) for x in range(x0, min(w, x0 + win))]
+            ys = [b[y * w + x] for y in range(y0, min(h, y0 + win)) for x in range(x0, min(w, x0 + win))]
+            n = len(xs)
+            mx, my = sum(xs) / n, sum(ys) / n
+            vx = sum((v - mx) ** 2 for v in xs) / n
+            vy = sum((v - my) ** 2 for v in ys) / n
+            cov = sum((p - mx) * (q - my) for p, q in zip(xs, ys)) / n
+            scores.append(((2 * mx * my + c1) * (2 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2)))
+    return round(sum(scores) / len(scores), 4) if scores else 0.0
+
+
+def _load_checkpoint_image(path: Path, *, hide_hud: bool = True) -> tuple[DecodedImage | None, bytes | None, str | None]:
+    """Decode, crop the left HUD (same rule as the runner's screenshot classifier) and thumbnail."""
+    decoded, err = decode_image_rgb(path)
+    if decoded is None:
+        return None, None, err
+    if not hide_hud and decoded.width > CANVAS_MIN_X:
+        decoded = crop_rgb_x(decoded, CANVAS_MIN_X)
+    return decoded, downsample_thumbnail(decoded, GOLDEN_GRID), None
+
+
+def compare_to_golden(capture_thumb: bytes, golden_thumb: bytes) -> dict[str, Any]:
+    """Diff / luma / structure scores of a capture thumbnail against its golden thumbnail."""
+    cap_luma, gold_luma = _luma_grid(capture_thumb), _luma_grid(golden_thumb)
+    cap_mean = sum(cap_luma) / len(cap_luma)
+    gold_mean = sum(gold_luma) / len(gold_luma)
+    diff = thumbnail_mad(capture_thumb, golden_thumb)
+    structure = structure_score(cap_luma, gold_luma)
+    match = structure >= GOLDEN_MATCH_MIN_STRUCTURE and diff <= GOLDEN_MATCH_MAX_DIFF
+    return {
+        "diff_mad": diff,
+        "luma_capture": round(cap_mean, 2),
+        "luma_golden": round(gold_mean, 2),
+        "luma_delta": round(cap_mean - gold_mean, 2),
+        "structure": structure,
+        "verdict": "match" if match else "mismatch",
+    }
+
+
+def audit_golden_checkpoints(
+    run_dir: Path,
+    golden_dir: Path | None,
+    *,
+    hide_hud: bool = True,
+    save_candidates: bool = True,
+) -> dict[str, Any]:
+    """Score each of the 5 boot checkpoints captured in `run_dir` against `<golden_dir>/<checkpoint>.png`.
+
+    Captures are cropped to the game canvas (left HUD removed unless `hide_hud`); goldens are stored
+    already cropped. A captured, non-black checkpoint without a golden is written to
+    `<golden_dir>/candidates/<checkpoint>.png`; promote it by moving it up one level after checking it.
+    Paths are never included in the result.
+    """
+    shots_dir = Path(run_dir) / "screenshots"
+    rows: list[dict[str, Any]] = []
+    for name, milestone in GOLDEN_CHECKPOINTS:
+        row: dict[str, Any] = {"checkpoint": name, "milestone": milestone, "captured": False}
+        rows.append(row)
+        shot = shots_dir / f"shot_{milestone}.png"
+        if not shot.is_file():
+            row["verdict"] = "not_captured"
+            continue
+        capture, cap_thumb, err = _load_checkpoint_image(shot, hide_hud=hide_hud)
+        if capture is None or cap_thumb is None:
+            row["verdict"] = "unreadable"
+            row["error"] = err
+            continue
+        row["captured"] = True
+        cap_luma = _luma_grid(cap_thumb)
+        row["capture_black"] = sum(cap_luma) / len(cap_luma) <= DEFAULT_BLACK_LUMA
+        golden = golden_dir / f"{name}.png" if golden_dir is not None else None
+        if golden is not None and golden.is_file():
+            _, gold_thumb, gerr = _load_checkpoint_image(golden)
+            if gold_thumb is None:
+                row["verdict"] = "golden_unreadable"
+                row["error"] = gerr
+                continue
+            row.update(compare_to_golden(cap_thumb, gold_thumb))
+            continue
+        row["verdict"] = "no_golden"
+        if save_candidates and golden_dir is not None and not row["capture_black"]:
+            cand_dir = golden_dir / "candidates"
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            (cand_dir / f"{name}.png").write_bytes(encode_png_rgb(capture))
+            row["candidate_saved"] = True
+    verdicts = Counter(r["verdict"] for r in rows)
+    return {
+        "schema": GOLDEN_SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "golden_dir_set": golden_dir is not None,
+        "thresholds": {"structure_min": GOLDEN_MATCH_MIN_STRUCTURE, "diff_max": GOLDEN_MATCH_MAX_DIFF},
+        "captured": sum(1 for r in rows if r["captured"]),
+        "matched": verdicts.get("match", 0),
+        "checkpoints": rows,
+    }
+
+
+def format_golden_audit_text(report: Mapping[str, Any]) -> str:
+    total = len(GOLDEN_CHECKPOINTS)
+    lines = [f"golden_audit: captured={report.get('captured')}/{total} matched={report.get('matched')}/{total}"]
+    for row in report.get("checkpoints") or []:
+        parts = [f"  {row.get('checkpoint'):<12} {row.get('verdict'):<13}"]
+        if row.get("captured"):
+            parts.append("black" if row.get("capture_black") else "non-black")
+        if "structure" in row:
+            parts.append(
+                f"structure={_fmt_num(row.get('structure'), digits=3)} diff={_fmt_num(row.get('diff_mad'))} "
+                f"luma={_fmt_num(row.get('luma_capture'))}/{_fmt_num(row.get('luma_golden'))}"
+            )
+        if row.get("candidate_saved"):
+            parts.append("candidate saved")
+        lines.append(" ".join(parts).rstrip())
+    return sanitize_text("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -2012,6 +2187,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fail-on-regression", action="store_true", help="exit 1 when --compare verdict is REGRESSED")
     ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
     ap.add_argument("--markdown", dest="as_markdown", action="store_true", help="output GitHub Markdown")
+    ap.add_argument(
+        "--golden-checkpoints",
+        action="store_true",
+        help="score the run's 5 checkpoint screenshots (splash, legal text, intro video, main menu, 3D world) against goldens",
+    )
+    ap.add_argument(
+        "--golden-dir",
+        type=Path,
+        default=None,
+        help="golden image directory outside the repo (default: $PLAYGTA6_GOLDEN_DIR or $PLAYGTA6_DATA_ROOT/goldens)",
+    )
+    ap.add_argument("--hud-visible", action="store_true", help="captures include the left HUD sidebar (crop it before scoring)")
+    ap.add_argument("--no-save-candidates", action="store_true", help="do not save captures without a golden as candidates")
     return ap
 
 
@@ -2055,6 +2243,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         sample_stride=args.sample_stride,
         include_per_frame=args.per_frame,
     )
+
+    if args.golden_checkpoints:
+        if args.compare or args.target is None:
+            print("error: --golden-checkpoints needs a run directory target", file=sys.stderr)
+            return 2
+        golden_dir = args.golden_dir if args.golden_dir is not None else default_golden_dir()
+        try:
+            report = audit_golden_checkpoints(
+                args.target,
+                golden_dir,
+                hide_hud=not args.hud_visible,
+                save_candidates=not args.no_save_candidates,
+            )
+        except OSError as exc:
+            print(f"error: {sanitize_text(str(exc))}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2) if args.as_json else format_golden_audit_text(report))
+        return 0
 
     try:
         if args.compare:

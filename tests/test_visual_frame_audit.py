@@ -465,5 +465,137 @@ class OptimizedPathParityTests(unittest.TestCase):
             self.assertEqual(rep_pil["framing"], rep_std["framing"])
 
 
+def make_pattern_png(width: int, height: int, *, invert: bool = False, shift: int = 0) -> bytes:
+    """Synthetic diagonal-stripe test card (bright stripes on a dark background), resolution independent."""
+    period = max(2, width // 16)
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            on = ((x + y + shift * period // 8) // period) % 2 == 0
+            v = 220 if on != invert else 20
+            row += bytes((v, v // 2, 255 - v))
+        rows.append(bytes(row))
+    return make_png_bytes(width, height, rows)
+
+
+class GoldenCheckpointAuditTests(unittest.TestCase):
+    def _run_with_shots(self, root: Path, shots: dict[str, bytes]) -> Path:
+        run = root / "run"
+        (run / "screenshots").mkdir(parents=True)
+        for milestone, data in shots.items():
+            (run / "screenshots" / f"shot_{milestone}.png").write_bytes(data)
+        return run
+
+    def test_checkpoints_cover_the_five_roadmap_screens(self):
+        self.assertEqual(
+            [name for name, _ in vfa.GOLDEN_CHECKPOINTS],
+            ["splash", "legal_text", "intro_video", "main_menu", "world_3d"],
+        )
+        self.assertEqual(
+            vfa.GOLDEN_SCREENSHOT_SPECS,
+            ("FIRST_VISIBLE_FRAME", "START_SCREEN", "INTRO_VIDEO", "MAIN_MENU", "IN_GAME"),
+        )
+
+    def test_match_mismatch_not_captured_and_candidate(self):
+        card = make_pattern_png(128, 72)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            goldens = root / "goldens"
+            goldens.mkdir()
+            (goldens / "splash.png").write_bytes(card)
+            (goldens / "legal_text.png").write_bytes(card)
+            run = self._run_with_shots(
+                root,
+                {
+                    "FIRST_VISIBLE_FRAME": make_pattern_png(256, 144),  # same card, other resolution
+                    "START_SCREEN": make_pattern_png(128, 72, invert=True),
+                    "INTRO_VIDEO": make_pattern_png(128, 72, shift=3),
+                    "MAIN_MENU": make_solid_rgb_png(128, 72, (0, 0, 0)),
+                },
+            )
+            rep = vfa.audit_golden_checkpoints(run, goldens)
+            rows = {r["checkpoint"]: r for r in rep["checkpoints"]}
+            self.assertEqual(rows["splash"]["verdict"], "match")
+            self.assertGreater(rows["splash"]["structure"], 0.9)
+            self.assertLess(rows["splash"]["diff_mad"], 10.0)
+            self.assertEqual(rows["legal_text"]["verdict"], "mismatch")
+            self.assertLess(rows["legal_text"]["structure"], vfa.GOLDEN_MATCH_MIN_STRUCTURE)
+            self.assertEqual(rows["intro_video"]["verdict"], "no_golden")
+            self.assertTrue(rows["intro_video"]["candidate_saved"])
+            self.assertEqual(rows["main_menu"]["verdict"], "no_golden")
+            self.assertTrue(rows["main_menu"]["capture_black"])
+            self.assertNotIn("candidate_saved", rows["main_menu"])  # black captures never become goldens
+            self.assertEqual(rows["world_3d"], {"checkpoint": "world_3d", "milestone": "IN_GAME", "captured": False, "verdict": "not_captured"})
+            self.assertEqual((rep["captured"], rep["matched"]), (4, 1))
+
+            candidate = goldens / "candidates" / "intro_video.png"
+            decoded, err = vfa.decode_image_rgb(candidate)
+            self.assertIsNone(err)
+            self.assertEqual((decoded.width, decoded.height), (128, 72))
+            self.assertFalse((goldens / "candidates" / "main_menu.png").exists())
+            # A promoted candidate matches the same capture on the next run.
+            candidate.replace(goldens / "intro_video.png")
+            rep2 = vfa.audit_golden_checkpoints(run, goldens)
+            self.assertEqual(rep2["checkpoints"][2]["verdict"], "match")
+            self.assertNotIn(str(root), json.dumps(rep2))
+
+    def test_hud_crop_and_no_golden_dir(self):
+        card = make_pattern_png(64, 36)
+        hud = make_solid_rgb_png(vfa.CANVAS_MIN_X, 36, (200, 200, 200))
+        dec_card = vfa.decode_png_stdlib(card)
+        dec_hud = vfa.decode_png_stdlib(hud)
+        rows = []
+        for y in range(36):
+            rows.append(
+                dec_hud.rgb[y * vfa.CANVAS_MIN_X * 3 : (y + 1) * vfa.CANVAS_MIN_X * 3]
+                + dec_card.rgb[y * 64 * 3 : (y + 1) * 64 * 3]
+            )
+        with_hud = make_png_bytes(vfa.CANVAS_MIN_X + 64, 36, rows)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            goldens = root / "goldens"
+            goldens.mkdir()
+            (goldens / "splash.png").write_bytes(card)
+            run = self._run_with_shots(root, {"FIRST_VISIBLE_FRAME": with_hud})
+            self.assertEqual(vfa.audit_golden_checkpoints(run, goldens, hide_hud=False)["checkpoints"][0]["verdict"], "match")
+            self.assertEqual(vfa.audit_golden_checkpoints(run, goldens, hide_hud=True)["checkpoints"][0]["verdict"], "mismatch")
+            no_dir = vfa.audit_golden_checkpoints(run, None)
+            self.assertFalse(no_dir["golden_dir_set"])
+            self.assertEqual(no_dir["checkpoints"][0]["verdict"], "no_golden")
+            self.assertNotIn("candidate_saved", no_dir["checkpoints"][0])
+
+    def test_structure_score_bounds_and_png_roundtrip(self):
+        flat = [100.0] * (64 * 36)
+        ramp = [float((i * 7) % 255) for i in range(64 * 36)]
+        self.assertAlmostEqual(vfa.structure_score(ramp, ramp), 1.0, places=4)
+        self.assertLess(vfa.structure_score(ramp, [255.0 - v for v in ramp]), 0.0)
+        self.assertLess(vfa.structure_score(flat, ramp), 0.5)
+        img = vfa.DecodedImage(width=3, height=2, rgb=bytes(range(18)), decoder="test")
+        back = vfa.decode_png_stdlib(vfa.encode_png_rgb(img))
+        self.assertEqual((back.width, back.height, back.rgb), (3, 2, img.rgb))
+
+    def test_default_golden_dir_and_cli(self):
+        self.assertIsNone(vfa.default_golden_dir({}))
+        self.assertEqual(vfa.default_golden_dir({"PLAYGTA6_DATA_ROOT": "D:/data"}), Path("D:/data") / "goldens")
+        self.assertEqual(
+            vfa.default_golden_dir({"PLAYGTA6_DATA_ROOT": "D:/data", "PLAYGTA6_GOLDEN_DIR": "E:/g"}), Path("E:/g")
+        )
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            run = self._run_with_shots(root, {"MAIN_MENU": make_pattern_png(64, 36)})
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = vfa.main([str(run), "--golden-checkpoints", "--golden-dir", str(root / "g"), "--json"])
+            self.assertEqual(code, 0)
+            rep = json.loads(out.getvalue())
+            self.assertEqual(rep["schema"], vfa.GOLDEN_SCHEMA)
+            self.assertEqual(rep["captured"], 1)
+            self.assertTrue((root / "g" / "candidates" / "main_menu.png").is_file())
+            text = vfa.format_golden_audit_text(rep)
+            self.assertIn("golden_audit: captured=1/5 matched=0/5", text)
+            self.assertIn("main_menu", text)
+
+
 if __name__ == "__main__":
     unittest.main()

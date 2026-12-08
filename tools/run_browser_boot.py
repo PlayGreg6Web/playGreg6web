@@ -70,6 +70,8 @@ What it does, in order:
    - `command.json`
    - `digest.txt`
    - optional `screenshots/shot_<tag>.png` (`--screenshot-at`), `frames/frame_0001.jpg`... and `capture.mp4`
+   - optional `golden_audit.json` (`--golden-audit`): splash / legal text / intro video / main menu / 3D world
+     checkpoints scored against golden images kept outside the repo (`--golden-dir`)
 4. Optional `--baseline NAME|DIR` invokes `tools/compare_boot_reports.py`.
 
 Exit code: 0 ok (and matches baseline if given), 1 fault, smoke failure or baseline differences,
@@ -127,6 +129,7 @@ import collect_warm_list  # noqa: E402
 import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
 import luma_sampler  # noqa: E402
+import visual_frame_audit  # noqa: E402
 import shader_pack_guard  # noqa: E402
 import artifact_stamps  # noqa: E402
 import shader_pack_freshness  # noqa: E402
@@ -2123,6 +2126,17 @@ def validate_screenshot_at_specs(
         return browser_screenshots.parse_screenshot_specs(expanded)
     except ValueError as exc:
         raise RunnerError(sanitize_text(str(exc))) from exc
+
+
+def validate_golden_audit_args(args: Any, repo_root: Path) -> tuple[bool, Path | None]:
+    """Resolve `--golden-audit` / `--golden-dir`; golden images are game screenshots and never live in the repo."""
+    explicit = getattr(args, "golden_dir", None)
+    if not (getattr(args, "golden_audit", False) or explicit is not None):
+        return False, None
+    golden_dir = Path(explicit) if explicit is not None else visual_frame_audit.default_golden_dir()
+    if golden_dir is not None and golden_dir.resolve().is_relative_to(repo_root.resolve()):
+        raise RunnerError("--golden-dir must be outside the repository (golden images are game screenshots)")
+    return True, golden_dir
 
 
 def validate_user_data_dir_arg(
@@ -9465,6 +9479,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "instead of skipping their dispatches (?computeNoSkip=1, #2419)",
     )
     p.add_argument("--luma-sample-s", type=float, default=None, metavar="N", help="sample canvas luma every N s (tiny in-page downscale, no images): luma.csv + `luma` report summary")
+    p.add_argument(
+        "--golden-audit",
+        action="store_true",
+        help="capture the 5 visual checkpoints (splash, legal text, intro video, main menu, 3D world) and score them "
+        "against golden images: golden_audit.json + `golden_audit` report section; captures without a golden are "
+        "saved as candidates under <golden-dir>/candidates/",
+    )
+    p.add_argument(
+        "--golden-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="golden image directory, must be outside the repo (implies --golden-audit; default "
+        "$PLAYGTA6_GOLDEN_DIR or $PLAYGTA6_DATA_ROOT/goldens)",
+    )
     p.add_argument("--luma-black-threshold", type=float, default=luma_sampler.DEFAULT_BLACK_THRESHOLD, metavar="L", help="mean luma (0-255) below which a luma sample counts as black (default %(default)s)")
     p.add_argument(
         "--quiet-server",
@@ -9633,6 +9662,9 @@ def _run(
     safe_skips = bool(args.safe_skips)
     skip_shaders = validate_skip_shaders(args.skip_shader)
     console_wasm_log = resolve_console_wasm_log(args.console_wasm_log, smoke=bool(args.smoke))
+    golden_audit, golden_dir = validate_golden_audit_args(args, repo)
+    if golden_audit:
+        args.screenshot_at = [*args.screenshot_at, *visual_frame_audit.GOLDEN_SCREENSHOT_SPECS]
     screenshot_triggers = validate_screenshot_at_specs(args.screenshot_at)
     screenshot_at_specs = [t.raw for t in screenshot_triggers]
     screenshot_at_tags = [t.tag for t in screenshot_triggers]
@@ -10408,6 +10440,10 @@ def _run(
                 cold_report["summary"]["warm_boot"] = sanitize_value(dict(warm_boot_summary))
         if luma is not None:
             cold_report["luma"] = luma.finalize(run_dir)
+        if golden_audit:
+            golden_report = visual_frame_audit.audit_golden_checkpoints(run_dir, golden_dir, hide_hud=hide_hud)
+            (run_dir / "golden_audit.json").write_text(json.dumps(golden_report, indent=2) + "\n", encoding="utf-8")
+            cold_report["golden_audit"] = golden_report
         write_sample_type_hints_from_report(run_dir, cold_report)
         report_path.write_text(json.dumps(cold_report, indent=2) + "\n", encoding="utf-8")
 
@@ -10424,6 +10460,8 @@ def _run(
     if stopped_on_fault:
         report_path.write_text(json.dumps(loaded_report, indent=2) + "\n", encoding="utf-8")
     digest_text = digest(loaded_report, session.exit_code, boot_log_lines=boot_log_lines)
+    if isinstance(loaded_report.get("golden_audit"), Mapping):
+        digest_text = f"{digest_text}\n{visual_frame_audit.format_golden_audit_text(loaded_report['golden_audit'])}"
     if pack_guard.status is not None:
         digest_text = f"{pack_guard.banner()}\n{digest_text}"
     (run_dir / "digest.txt").write_text(digest_text + "\n", encoding="utf-8")
