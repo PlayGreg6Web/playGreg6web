@@ -54,6 +54,16 @@
       }
     }
 
+    function flushCoalescedBufferWritesForBuffer(processor, buffer, bufferId) {
+      const helper = processor && processor._stagingHelper;
+      if (!helper) return;
+      if (typeof helper.flushPendingWritesForBuffer === 'function') {
+        helper.flushPendingWritesForBuffer(buffer !== undefined && buffer !== null ? buffer : bufferId);
+      } else if (typeof helper.flushPendingWrites === 'function') {
+        helper.flushPendingWrites();
+      }
+    }
+
     function ringHasUnreadBytes(ring, reportedRemaining) {
       if (reportedRemaining > 0) return true;
       if (ring && typeof ring.availableBytes === 'function') {
@@ -91,13 +101,25 @@
       }
       processor._packetCount += 1;
       processor._bytesProcessed += totalPktBytes;
+      let deferWriteShadow = false;
       if (processor._resourceReplayEnabled && !processor._replayingResources) {
         const replayKind = opcode < 64 ? REPLAY_OPCODE_MASK[opcode] : 0;
-        if (replayKind === 1 || (replayKind === 2 && processor._shadowBufferReplayEnabled)) {
+        if (replayKind === 1) {
+          if (opcode === OPCODES.CREATE_BUFFER && payloadBytes >= 4) {
+            const createBufId = view.getUint32(payloadOffset, true);
+            const prevBuf = processor.buffers.get(createBufId);
+            if (prevBuf !== undefined) {
+              flushCoalescedBufferWritesForBuffer(processor, prevBuf, createBufId);
+            }
+          }
           processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+        } else if (replayKind === 2 && processor._shadowBufferReplayEnabled) {
+          deferWriteShadow = true;
         }
       }
+      processor._deferWriteBufferShadowMirror = deferWriteShadow;
       processor._drainIntoPresents += processor._dispatchPacket(opcode, view, payloadOffset, payloadBytes);
+      processor._deferWriteBufferShadowMirror = false;
       if (processor._deviceRecovering) {
         return false;
       }
@@ -455,10 +477,20 @@
           }
 
           const tPktStart = detailedTiming ? processor._getNowMs() : 0;
+          let deferWriteShadow = false;
           if (processor._resourceReplayEnabled && !processor._replayingResources) {
             const replayKind = opcode < 64 ? REPLAY_OPCODE_MASK[opcode] : 0;
-            if (replayKind === 1 || (replayKind === 2 && processor._shadowBufferReplayEnabled)) {
+            if (replayKind === 1) {
+              if (opcode === OPCODES.CREATE_BUFFER && payloadBytes >= 4) {
+                const createBufId = view.getUint32(payloadOffset, true);
+                const prevBuf = processor.buffers.get(createBufId);
+                if (prevBuf !== undefined) {
+                  flushCoalescedBufferWritesForBuffer(processor, prevBuf, createBufId);
+                }
+              }
               processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+            } else if (replayKind === 2 && processor._shadowBufferReplayEnabled) {
+              deferWriteShadow = true;
             }
           }
           if (
@@ -471,7 +503,9 @@
             flushCoalescedBufferWrites(processor);
             processor._coalesceIntermediatePresent();
           } else {
+            processor._deferWriteBufferShadowMirror = deferWriteShadow;
             presents += processor._dispatchPacket(opcode, view, payloadOffset, payloadBytes);
+            processor._deferWriteBufferShadowMirror = false;
           }
           if (detailedTiming) {
             const tPktEnd = processor._getNowMs();
@@ -936,20 +970,46 @@
           }
           break;
         case OPCODES.CREATE_BUFFER:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 16) {
+            const createId = view.getUint32(payloadOffset, true);
+            const prevBuf = processor.buffers.get(createId);
+            if (prevBuf !== undefined) {
+              flushCoalescedBufferWritesForBuffer(processor, prevBuf, createId);
+            }
             processor._handleCreateBuffer(view, payloadOffset);
           } else {
             processor._recordOpValidationError('CreateBuffer', `truncated payload (${payloadBytes}B < 16B)`);
           }
           break;
-        case OPCODES.WRITE_BUFFER:
+        case OPCODES.WRITE_BUFFER: {
+          const needShadowMirror = processor._deferWriteBufferShadowMirror === true;
+          processor._deferWriteBufferShadowMirror = false;
           if (payloadBytes >= 16) {
-            processor._handleWriteBuffer(view, payloadOffset, payloadBytes);
+            const helper = processor._stagingHelper;
+            let wasDeferred = false;
+            if (helper) {
+              helper._activeWriteBufferId = view.getUint32(payloadOffset, true);
+              helper._deferShadowMirror = needShadowMirror;
+              helper._shadowMirrorDeferred = false;
+              try {
+                processor._handleWriteBuffer(view, payloadOffset, payloadBytes);
+                wasDeferred = helper._shadowMirrorDeferred === true;
+              } finally {
+                helper._activeWriteBufferId = -1;
+                helper._deferShadowMirror = false;
+                helper._shadowMirrorDeferred = false;
+              }
+            } else {
+              processor._handleWriteBuffer(view, payloadOffset, payloadBytes);
+            }
+            if (needShadowMirror && !wasDeferred) {
+              processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+            }
           } else {
             processor._recordOpValidationError('WriteBuffer', `truncated payload (${payloadBytes}B < 16B)`);
           }
           break;
+        }
         case OPCODES.CREATE_SHADER_MODULE:
           if (payloadBytes >= 16) {
             processor._handleCreateShaderModule(view, payloadOffset, payloadBytes);
@@ -1006,7 +1066,6 @@
           }
           break;
         case OPCODES.DRAW:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 16) {
             const cmd = processor._acquirePassCommand('draw');
             cmd.vertexCount = view.getUint32(payloadOffset, true);
@@ -1030,11 +1089,21 @@
           processor._hasPendingBlockingReadback = false;
           return 1;
         case OPCODES.DESTROY_RESOURCE:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 4) {
             const destroyId = view.getUint32(payloadOffset, true);
+            const destroyBuf = processor.buffers.get(destroyId);
+            if (destroyBuf !== undefined) {
+              flushCoalescedBufferWritesForBuffer(processor, destroyBuf, destroyId);
+            }
             if (invalidateBglCompatMemoForId && typeof processor._getRenderStateExtension === 'function') {
-              invalidateBglCompatMemoForId(processor._getRenderStateExtension(), destroyId);
+              const rsExt = processor._getRenderStateExtension();
+              if (
+                rsExt &&
+                ((processor._v2BindGroupLayouts && processor._v2BindGroupLayouts.has(destroyId)) ||
+                  (rsExt.bindGroupLayouts && rsExt.bindGroupLayouts.has(destroyId)))
+              ) {
+                invalidateBglCompatMemoForId(rsExt, destroyId);
+              }
             }
             if (pfMod && processor._passCommands.length > 0) {
               pfMod.markFramePreflightDirty(processor, pfMod.PREFLIGHT_FLAG_RESOURCE_MUTATED);
@@ -1176,7 +1245,6 @@
           }
           break;
         case OPCODES.DRAW_INDEXED:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 20) {
             const cmd = processor._acquirePassCommand('drawIndexed');
             cmd.indexCount = view.getUint32(payloadOffset, true);
@@ -1253,7 +1321,6 @@
           break;
         }
         case OPCODES.DISPATCH_COMPUTE:
-          flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 12) {
             const cmd = processor._acquirePassCommand('dispatchCompute');
             cmd.workgroupX = view.getUint32(payloadOffset, true);
@@ -1270,7 +1337,6 @@
         case OPCODES.DRAW_INDIRECT:
         case OPCODES.DRAW_INDEXED_INDIRECT:
         case OPCODES.DISPATCH_INDIRECT:
-          flushCoalescedBufferWrites(processor);
           // G66 ExecuteIndirect: GpuIndirectPayload { u32 buffer_id, u32 reserved, u64 offset }.
           if (payloadBytes >= 16) {
             const cmd = processor._acquirePassCommand(
@@ -1356,7 +1422,10 @@
             processor._recordOpValidationError('SetStencilReference', `truncated payload (${payloadBytes}B < 4B)`);
           }
           break;
+        case OPCODES.CREATE_BIND_GROUP2:
         case OPCODES.SET_BIND_GROUP2:
+        case OPCODES.BEGIN_RENDER_PASS:
+        case OPCODES.END_RENDER_PASS:
           if (processor.extension) {
             processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
           }
@@ -1365,6 +1434,16 @@
           this.submitSplit(processor);
           break;
         case OPCODE_COPY_BUFFER: {
+          if (payloadBytes >= 8) {
+            const dstId = view.getUint32(payloadOffset, true);
+            const srcId = view.getUint32(payloadOffset + 4, true);
+            const dstBuf = processor.buffers.get(dstId);
+            const srcBuf = processor.buffers.get(srcId);
+            if (dstBuf !== undefined) flushCoalescedBufferWritesForBuffer(processor, dstBuf, dstId);
+            if (srcBuf !== undefined && srcBuf !== dstBuf) flushCoalescedBufferWritesForBuffer(processor, srcBuf, srcId);
+          } else {
+            flushCoalescedBufferWrites(processor);
+          }
           const prevLen = processor._passCommands.length;
           this.queueCopyBuffer(processor, view, payloadOffset, payloadBytes);
           if (pfMod && processor._passCommands.length > prevLen) {

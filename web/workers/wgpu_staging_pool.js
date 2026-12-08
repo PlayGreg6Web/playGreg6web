@@ -728,24 +728,20 @@
   }
 
   function resolveWriteBufferCoalescerCtor() {
-    if (root && root.PlayGta6WriteBufferCoalescer && typeof root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer === 'function') {
-      return root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer;
-    }
-    if (typeof importScripts === 'function') {
-      try {
-        importScripts('./write_buffer_coalescer.js');
-        if (root && root.PlayGta6WriteBufferCoalescer && typeof root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer === 'function') {
-          return root.PlayGta6WriteBufferCoalescer.WriteBufferCoalescer;
-        }
-      } catch (_) {}
-    }
-    if (typeof require === 'function') {
-      try {
-        const mod = require('./write_buffer_coalescer.js');
-        if (mod && typeof mod.WriteBufferCoalescer === 'function') return mod.WriteBufferCoalescer;
-      } catch (_) {}
-    }
-    return null;
+    const load = (gKey, prop, rel) => {
+      if (root && root[gKey] && typeof root[gKey][prop] === 'function') return root[gKey][prop];
+      if (typeof importScripts === 'function') {
+        try { importScripts(rel); if (root && root[gKey] && typeof root[gKey][prop] === 'function') return root[gKey][prop]; } catch (_) {}
+      }
+      if (typeof require === 'function') {
+        try { const m = require(rel); if (m && typeof m[prop] === 'function') return m[prop]; } catch (_) {}
+      }
+      return null;
+    };
+    return (
+      load('PlayGta6WriteBufferBatchRing', 'WriteBufferBatchRing', './write_buffer_batch_ring.js') ||
+      load('PlayGta6WriteBufferCoalescer', 'WriteBufferCoalescer', './write_buffer_coalescer.js')
+    );
   }
 
   /** Cohesive staging-pool & upload helper for `WgpuCommandProcessor` (and standalone use). */
@@ -827,6 +823,9 @@
       this._WriteBufferCoalescerCtor =
         typeof opts.WriteBufferCoalescer === 'function' ? opts.WriteBufferCoalescer : null;
       this._writeCoalescerCapacityBytes = opts.writeCoalescerCapacityBytes;
+      this._activeWriteBufferId = -1;
+      this._deferShadowMirror = false;
+      this._shadowMirrorDeferred = false;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
 
@@ -1037,7 +1036,9 @@
     }
 
     setDevice(device) {
-      this.device = device || null;
+      const next = device || null;
+      if (this.device !== next && this._writeCoalescer) this._writeCoalescer.reset(false);
+      this.device = next;
     }
 
     setBackingPool(pool) {
@@ -2097,6 +2098,14 @@
       return emitted;
     }
 
+    flushPendingWritesForBuffer(bufferOrId) {
+      const c = this._writeCoalescer;
+      if (!c || !c.hasPending) return 0;
+      const emitted = typeof c.flushBuffer === 'function' ? c.flushBuffer(bufferOrId) : c.flush();
+      this._writeBufferChunkCalls += emitted;
+      return emitted;
+    }
+
     _tryWriteBufferShared(queue, buffer, dstOffset, srcView, byteOffset, byteLen) {
       const prev = sharedUploadProbe.getWriteBufferSharedSupport(queue);
       if (sharedUploadProbe.tryWriteBufferShared(queue, buffer, dstOffset, srcView, byteOffset, byteLen)) {
@@ -2130,7 +2139,7 @@
       if (typeof buffer.size === 'number' && dstOffset + copySize > buffer.size) return false;
       const hasRange = typeof sp.stageBufferUploadRange === 'function';
       if (!hasRange && typeof sp.stageBufferUpload !== 'function') return false;
-      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
+      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWritesForBuffer(buffer);
       const encoder = host._ensurePendingEncoder();
       if (encoder && typeof encoder.copyBufferToBuffer === 'function') {
         try {
@@ -2150,7 +2159,7 @@
     }
 
     writeBuffer(host, buffer, dstOffset, data) {
-      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
+      if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWritesForBuffer(buffer);
       const bytes =
         data instanceof Uint8Array
           ? data
@@ -2249,7 +2258,7 @@
       }
       const chunkMax = this._maxDirectWriteChunkBytes;
       if (dataLen > chunkMax) {
-        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
+        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWritesForBuffer(buffer);
         for (let off = 0; off < dataLen; off += chunkMax) {
           const rawLen = Math.min(chunkMax, dataLen - off);
           const rem = rawLen & 3;
@@ -2277,31 +2286,33 @@
       }
       const rem = dataLen & 3;
       if (!isShared && rem === 0) {
-        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
+        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWritesForBuffer(buffer);
         queue.writeBuffer(buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
         this._writeBufferChunkCalls += 1;
         return;
       }
-      if (isShared && rem === 0 && sharedUploadProbe.getWriteBufferSharedSupport(queue) !== false) {
-        if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWrites();
-        if (this._tryWriteBufferShared(queue, buffer, dstOffset, srcBytes, srcByteOffset, dataLen)) {
-          this._writeBufferChunkCalls += 1;
-          return;
-        }
-      }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
       if (isShared) {
-        const coalescer = this._getWriteCoalescer();
-        if (coalescer && alignedLen <= coalescer.capacity) {
-          const prevFlushes = coalescer.flushesOut;
-          coalescer.enqueue(queue, buffer, dstOffset, srcBytes, srcByteOffset, dataLen);
-          this._writeBufferChunkCalls += coalescer.flushesOut - prevFlushes;
-          return;
+        const c = this._getWriteCoalescer();
+        const shadowHost = this._deferShadowMirror ? host : null;
+        let tryBatch = Boolean(c && typeof c.shouldCoalesce === 'function' && c.shouldCoalesce(buffer, dstOffset, alignedLen));
+        if (!tryBatch) {
+          if (c && c.hasPending) this.flushPendingWritesForBuffer(buffer);
+          if (rem === 0 && sharedUploadProbe.getWriteBufferSharedSupport(queue) !== false && this._tryWriteBufferShared(queue, buffer, dstOffset, srcBytes, srcByteOffset, dataLen)) {
+            this._writeBufferChunkCalls += 1;
+            return;
+          }
+          tryBatch = Boolean(c && alignedLen <= c.capacity);
         }
-        if (coalescer && coalescer.hasPending) this.flushPendingWrites();
-      } else if (this._writeCoalescer && this._writeCoalescer.hasPending) {
-        this.flushPendingWrites();
-      }
+        if (tryBatch) {
+          const prev = c.flushesOut;
+          if (c.enqueue(queue, buffer, dstOffset, srcBytes, srcByteOffset, dataLen, this._activeWriteBufferId, shadowHost)) {
+            this._writeBufferChunkCalls += c.flushesOut - prev;
+            if (shadowHost && c.lastEnqueueDeferredShadow) this._shadowMirrorDeferred = true;
+            return;
+          }
+        }
+      } else if (this._writeCoalescer && this._writeCoalescer.hasPending) this.flushPendingWritesForBuffer(buffer);
       const scratch = this.acquireDirectWriteScratch(alignedLen);
       if (dataLen <= 256) {
         for (let i = 0; i < dataLen; i += 1) scratch[i] = srcBytes[srcByteOffset + i];
@@ -3541,7 +3552,10 @@
       this._cachedRangeQueue = null;
       this._cachedQueueSupportsRange = false;
       this._sharedWriteBufferSupported = null;
-      if (this._writeCoalescer) this._writeCoalescer.reset(true);
+      if (this._writeCoalescer) {
+        if (!this._destroyed && typeof this._writeCoalescer.flushShadowsOnly === 'function') this._writeCoalescer.flushShadowsOnly();
+        this._writeCoalescer.reset(true);
+      }
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
     }
