@@ -450,6 +450,8 @@
 
   const OPTIONAL_ADAPTER_FEATURES = Object.freeze([
     'texture-compression-bc',
+    // #2419: 3D BC textures otherwise fall back to rgba8 (4-8x the bytes, uploads skipped).
+    'texture-compression-bc-sliced-3d',
     'depth32float-stencil8',
     'float32-filterable',
     'bgra8unorm-storage',

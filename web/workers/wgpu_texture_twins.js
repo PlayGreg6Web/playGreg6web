@@ -280,6 +280,33 @@
     return deviceHasFeature(device, 'float32-filterable') ? 'r32float' : 'r16float';
   }
 
+  // #2419: bytes per texel of the twin formats, for activeTwinBytes (twins are not in _liveTextureBytes).
+  const TWIN_FORMAT_BYTES = Object.freeze({
+    r16float: 2,
+    rg16float: 4,
+    rgba16float: 8,
+    r32float: 4,
+    rg32float: 8,
+    rgba32float: 16,
+    r32uint: 4,
+    depth32float: 4,
+  });
+
+  // Full mip chain; 3D mips halve the depth, array layers stay. Unknown formats count 4 bytes/texel.
+  function estimateTwinBytes(format, dimension, width, height, depthOrArrayLayers, mipLevelCount) {
+    const bpp = TWIN_FORMAT_BYTES[format] || 4;
+    const is3d = dimension === '3d';
+    const mips = Math.max(1, mipLevelCount | 0);
+    let total = 0;
+    for (let m = 0; m < mips; m += 1) {
+      const w = Math.max(1, width >> m);
+      const h = Math.max(1, height >> m);
+      const d = is3d ? Math.max(1, depthOrArrayLayers >> m) : Math.max(1, depthOrArrayLayers);
+      total += w * h * d * bpp;
+    }
+    return total;
+  }
+
   function positiveIntOr(a, b, c, fallback) {
     if (typeof a === 'number' && Number.isFinite(a) && a >= 1) return Math.floor(a);
     if (typeof b === 'number' && Number.isFinite(b) && b >= 1) return Math.floor(b);
@@ -431,6 +458,8 @@
         subresourcesSkipped: 0,
         excludedFromRefresh: 0,
       };
+      this._activeTwinBytes = 0;
+      this._peakTwinBytes = 0;
     }
 
     get dirtyCount() {
@@ -514,6 +543,10 @@
       entry.views.length = 0;
       entry.copySlots = null;
       entry.dirtyState = null;
+      if (entry.bytes > 0) {
+        this._activeTwinBytes = Math.max(0, this._activeTwinBytes - entry.bytes);
+        entry.bytes = 0;
+      }
       const tex = entry.twinTexture;
       entry.twinTexture = null;
       entry.sourceTexture = null;
@@ -615,7 +648,17 @@
           : null,
         destroyed: false,
         views: [],
+        bytes: estimateTwinBytes(
+          twinFormat,
+          geom.dimension,
+          geom.width,
+          geom.height,
+          geom.depthOrArrayLayers,
+          geom.mipLevelCount
+        ),
       };
+      this._activeTwinBytes += entry.bytes;
+      if (this._activeTwinBytes > this._peakTwinBytes) this._peakTwinBytes = this._activeTwinBytes;
       map.set(texId, entry);
       this._texObjToId.set(texObj, texId);
       this._twinTexToId.set(twinTexture, texId);
@@ -1296,6 +1339,8 @@
         stencilFloatTwinCopies: this._stats.stencilFloatTwinCopies,
         activeNorm16Twins: this._normTwinSources.size,
         activeDepthTwins: this._depthTwinSources.size,
+        activeTwinBytes: this._activeTwinBytes,
+        peakTwinBytes: this._peakTwinBytes,
         dirtyCount: this._dirtyCount,
         twinViewHits: this._stats.twinViewHits,
         twinViewMisses: this._stats.twinViewMisses,
@@ -1346,6 +1391,7 @@
 
   const exportedApi = Object.freeze({
     TextureTwinManager,
+    estimateTwinBytes,
     attachTextureTwinsToProcessor,
     destroyTextureTwinsForProcessor,
     noteClearResultForTextureTwins,

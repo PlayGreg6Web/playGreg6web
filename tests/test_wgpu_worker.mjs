@@ -1018,6 +1018,7 @@ test('W92 selectSupportedAdapterFeatures picks only supported optional features 
   assert.equal(Object.isFrozen(OPTIONAL_ADAPTER_FEATURES), true);
   assert.deepEqual(OPTIONAL_ADAPTER_FEATURES, [
     'texture-compression-bc',
+    'texture-compression-bc-sliced-3d',
     'depth32float-stencil8',
     'float32-filterable',
     'bgra8unorm-storage',
