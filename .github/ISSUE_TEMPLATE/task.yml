@@ -1,7 +1,18 @@
 name: Workstream Task
-description: Propose or claim a task on one of the 5 playgta6web tracks
+description: Propose or claim a task on one of the playgta6web roadmap phases
 labels: ["task"]
 body:
+  - type: textarea
+    id: plain_english
+    attributes:
+      label: Plain-English Summary (For Non-Technical Reviewers)
+      description: Explain in simple terms (no jargon) what is broken, what a user/player sees, why it matters, and what "done" looks like.
+      placeholder: |
+        - What is wrong (what a player sees):
+        - Why it matters:
+        - What "Done" looks like (including visual proof if applicable):
+    validations:
+      required: true
   - type: dropdown
     id: track
     attributes:
@@ -25,16 +36,17 @@ body:
     validations:
       required: true
   - type: textarea
-    id: goal
+    id: technical
     attributes:
-      label: Goal & Acceptance Criteria
-      placeholder: What should work and what tests should pass when this task is done?
+      label: Technical Details (For Engineers)
+      description: Roadmap phase/item, root cause, file paths/lines, and automated verification plan.
+      placeholder: Roadmap item, file/line references, and acceptance tests...
     validations:
-      required: true
+      required: false
   - type: checkboxes
     id: rules
     attributes:
       label: Repository Rules
       options:
-        - label: I will not attach copyrighted game files, binaries, keys, or extracted assets.
+        - label: I will not commit or paste copyrighted game files, binaries, keys, dumps, generated shaders, or local host paths.
           required: true

@@ -17,11 +17,14 @@ Start by reading [docs/ROADMAP.md](./docs/ROADMAP.md) for the current milestone,
 - **No auto-merge by agents.** Agents must **never** enable auto-merge or merge PRs on their own. Open the PR cleanly and let a human review and merge it.
 - **No "never stall / auto-continue" busywork.** Do **not** invent unrequested tasks, speculative optimization waves, or tiny mini-fix PRs just to keep moving. Work strictly from the active phase in [docs/ROADMAP.md](./docs/ROADMAP.md) or an explicit user request.
 - **One complete problem per PR.** Do not open noisy micro-fix PRs *and* do not bundle 5+ unrelated passes/features into a 10,000-line mega-PR. Each PR solves **one concrete problem/blocker from [docs/ROADMAP.md](./docs/ROADMAP.md) end-to-end**.
+- **Human / Product-Manager-Friendly PRs & Issues (Mandatory):**
+  Humans review and merge every PR. Put a **Plain-English Summary** right at the top of every PR and Issue (zero jargon — what a player/user saw, what changed, why it matters, a **"Safe to Merge?"** decision table, and a **Before vs. After Visual Proof** table), and tuck engineer-level details (file paths, root cause, test logs) inside a collapsible `<details><summary>Technical Details (For Engineers)</summary>` block below.
+  - **Screenshots for Ready visual/emulator PRs:** Include real before/after emulator screenshots in the PR's Visual Proof section (attached via GitHub UI drag-and-drop `user-attachments` — **never commit PNG/JPG files into git**; CLI agents must include the checkpoint table + saved screenshot filenames and deliver the screenshots to the human reviewer).
 - **Mandatory real-emulator proof before opening a Ready PR:**
   Every PR touching `shaders/`, `runtime/`, `recomp/`, or `web/` rendering/execution paths must clearly state:
-  1. **Problem:** Which concrete bug or roadmap item from [docs/ROADMAP.md](./docs/ROADMAP.md) it fixes.
-  2. **Fix:** Root cause and what changed.
-  3. **Emulator Verification (No Regressions + Real Progress):** Tested in the real emulator (`.\tools\play_native.ps1` or `.\tools\play_local.ps1`, using a fresh or delta shader pack whenever `shaders/` changed), confirming visual checkpoints did **not** regress and showing concrete before/after progress.
+  1. **Plain-English Summary & Safe-to-Merge Card:** Non-technical explanation of the bug, fix, risk level, and merge verdict.
+  2. **Visual Proof & Emulator Verification (No Regressions + Real Progress):** Tested in the real emulator (`.\tools\play_native.ps1` or `.\tools\play_local.ps1`, using a fresh or delta shader pack whenever `shaders/` changed), confirming visual checkpoints did **not** regress and showing concrete before/after progress with screenshots.
+  3. **Technical Details (collapsible):** Roadmap item from [docs/ROADMAP.md](./docs/ROADMAP.md), root cause, what changed, and automated check results.
   - **If you cannot run the real emulator** (e.g., no local game files on your machine), you **must** open the PR as a **`DRAFT`** explicitly marked `UNVERIFIED IN EMULATOR` — never as a ready-to-merge PR.
 - **No unmeasured perf PRs.** While Phase 1 (first visible 3D world pixels) is open, speculative performance micro-optimizations are **frozen**. Once unlocked, any perf PR requires a real boot profile proving the hotspot plus before/after boot measurements and visual regression checks.
 
