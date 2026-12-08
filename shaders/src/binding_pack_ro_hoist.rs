@@ -649,6 +649,16 @@ fn prune_dead_orig_ro_pack_helpers(m: &mut Module, orig: RoPackOrigFns) -> usize
 /// reads, and prune now-unused original `pg6_ro_pack_*` helpers.
 pub fn hoist_ro_pack_directory_and_dedup_const_reads(module: &mut Module) -> RoHoistStats {
     let mut stats = RoHoistStats::default();
+    // #3378: Direct alternates (`pg6_ro_direct_*`) repurpose `hdr[2*s]` / `hdr[2*s+1]` (bit 31 =
+    // direct flag) inside `pg6_ro_pack_{u32,vec4,len}`. Rewriting calls to flat `pg6_ro_pack_*_pre`
+    // would clobber direct reads, so bail out whenever any direct alternate binding exists.
+    if module.global_variables.iter().any(|(_, v)| {
+        v.name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("pg6_ro_direct_"))
+    }) {
+        return stats;
+    }
     let Some(pack_global) = find_ro_pack_global(module) else { return stats; };
     let orig = find_orig_ro_pack_fns(module);
     if orig.fn_u32.is_none() && orig.fn_vec4.is_none() && orig.fn_len.is_none() { return stats; }

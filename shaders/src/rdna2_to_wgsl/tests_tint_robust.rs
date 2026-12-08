@@ -18,12 +18,13 @@ fn load_add_store() -> Vec<u8> {
     words_to_bytes(&w)
 }
 
-fn translate(bytes: &[u8], tint_robust_indexing: bool) -> Rdna2WgslOutput {
-    let opts = Rdna2TranslateOptions {
+fn translate(bytes: &[u8], tint_robust_indexing: bool, no_wgsl_minify: bool) -> Rdna2WgslOutput {
+    let mut opts = Rdna2TranslateOptions {
         stage: Rdna2StageOverride::Compute,
         tint_robust_indexing,
         ..Rdna2TranslateOptions::default()
     };
+    opts.bisect.no_wgsl_minify = no_wgsl_minify;
     let out = translate_rdna2_to_wgsl(bytes, &opts).expect("synthetic shader must translate");
     assert!(out.naga_validated);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
@@ -31,8 +32,8 @@ fn translate(bytes: &[u8], tint_robust_indexing: bool) -> Rdna2WgslOutput {
     out
 }
 
-/// Browser output: no `min(` clamps or their `arrayLength` temporaries, the zero-OOB `select`s
-/// and the store's `if (i < arrayLength)` guard stay exactly as on native.
+/// Unminified browser output: no `min(` clamps or their `arrayLength` temporaries, the zero-OOB
+/// `select`s and the store's `if (i < arrayLength)` guard stay exactly as on native.
 const BROWSER_BODY: &str = "let _a = (local_id.x >> 2u);
 let _b = sbuf0_[_a];
 let _c = sbuf1_[_a];
@@ -45,24 +46,32 @@ return;
 #[test]
 fn browser_drops_runtime_array_clamps_and_keeps_zero_oob_guards() {
     let bytes = load_add_store();
-    let native = translate(&bytes, false).wgsl;
+    let native = translate(&bytes, false, false).wgsl;
     assert_eq!(
         native.matches("[min(").count(),
         2,
-        "native keeps its clamps:
-{native}"
+        "native keeps its clamps:\n{native}"
     );
-    let browser = translate(&bytes, true).wgsl;
+    let browser_unminified = translate(&bytes, true, true).wgsl;
     assert!(
-        browser.contains(BROWSER_BODY),
-        "browser WGSL:
-{browser}"
+        browser_unminified.contains(BROWSER_BODY),
+        "browser unminified WGSL:\n{browser_unminified}"
     );
-    assert!(!browser.contains("min("), "{browser}");
+    assert!(!browser_unminified.contains("min("), "{browser_unminified}");
     assert_eq!(
-        browser.matches("select(0u, ").count(),
+        browser_unminified.matches("select(0u, ").count(),
         native.matches("select(0u, ").count(),
         "zero-OOB guards are semantic and must survive"
     );
-    assert!(browser.len() < native.len());
+    assert!(browser_unminified.len() < native.len());
+
+    // Default browser mode minifies BEFORE Naga round-trip validation (#3378).
+    let browser_min = translate(&bytes, true, false).wgsl;
+    assert!(!browser_min.contains("min("), "{browser_min}");
+    assert_eq!(
+        browser_min.matches("select(0u,").count(),
+        native.matches("select(0u, ").count(),
+        "zero-OOB guards must survive pre-validation minification"
+    );
+    assert!(browser_min.len() < browser_unminified.len());
 }

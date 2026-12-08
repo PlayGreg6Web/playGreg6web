@@ -95,9 +95,11 @@ fn analyze_switch_block(block: &Block) -> SwitchBlockFlow {
             break;
         }
         match stmt {
-            Statement::Return { .. } | Statement::Kill | Statement::Continue => {
+            Statement::Return { .. } | Statement::Continue => {
                 can_fall_through = false;
             }
+            // Note: `Statement::Kill` (`discard;`) demotes the fragment invocation to a helper
+            // lane in WGSL/RDNA2 rather than transferring control out of the block/loop (#3378).
             Statement::Break => {
                 can_break_switch = true;
                 can_fall_through = false;
@@ -168,7 +170,9 @@ fn switch_unconditionally_exits_loop(cases: &[SwitchCase]) -> bool {
 fn block_unconditionally_exits_loop(block: &Block) -> bool {
     for stmt in block.iter() {
         let exits = match stmt {
-            Statement::Break | Statement::Return { .. } | Statement::Kill => true,
+            // Do NOT treat `Statement::Kill` (`discard;`) as a loop exit: WGSL `discard;`
+            // demotes the lane to a helper invocation and continues executing the loop (#3378).
+            Statement::Break | Statement::Return { .. } => true,
             Statement::Block(inner) => block_unconditionally_exits_loop(inner),
             Statement::If { accept, reject, .. } => {
                 block_unconditionally_exits_loop(accept) && block_unconditionally_exits_loop(reject)
@@ -188,7 +192,7 @@ fn block_unconditionally_exits_loop(block: &Block) -> bool {
 /// loop (executes at most one iteration with no reachable back edge):
 /// - `continuing` is empty and `break_if` is `None`,
 /// - `body` contains no direct `Statement::Continue` targeting this loop, and
-/// - `body` unconditionally exits via `Break`, `Return`, `Kill`, or an exhaustive `If`/`Switch`
+/// - `body` unconditionally exits via `Break`, `Return`, or an exhaustive `If`/`Switch`
 ///   where every path exits the enclosing loop without falling through to the back edge.
 pub(super) fn is_one_shot_loop(
     body: &Block,

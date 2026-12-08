@@ -1548,6 +1548,17 @@
             if (!groupEntriesHasBufferBinding(g3Entries, RO_PACK_BINDING, 'read-only-storage')) {
               canFastPath = false;
             }
+            const directList =
+              refl.roPack && Array.isArray(refl.roPack.direct)
+                ? refl.roPack.direct
+                : refl.ro_pack && Array.isArray(refl.ro_pack.direct)
+                  ? refl.ro_pack.direct
+                  : EMPTY_ARRAY;
+            for (let dj = 0; canFastPath && dj < directList.length; dj += 1) {
+              if (!groupEntriesHasBufferBinding(g3Entries, directList[dj], 'read-only-storage')) {
+                canFastPath = false;
+              }
+            }
           }
           if (canFastPath && needsStSpill) {
             const g3 = bgls[ST_SPILL_BIND_GROUP];
@@ -1896,40 +1907,53 @@
             slots = new Array(FAST_BINDING_SLOTS);
             denseSlots[g] = slots;
           }
-          const synthEntry = {
-            binding: bSlot,
-            visibility: synthVis,
-            buffer: {
-              type: bufType,
-              hasDynamicOffset: false,
-              minBindingSize: 0,
-            },
-          };
-          let existing = slots[bSlot];
-          if (existing === undefined) {
-            slots[bSlot] = synthEntry;
-            denseCounts[g] += 1;
-            if (bSlot > denseMaxBinding[g]) {
-              denseMaxBinding[g] = bSlot;
-            }
-          } else {
-            if (freezeMode && TRUSTED_LAYOUT_ENTRIES.has(existing)) {
-              existing = cloneLayoutEntry(existing);
-              slots[bSlot] = existing;
-            }
-            const reason = mergeLayoutEntriesInto(existing, synthEntry);
-            if (reason !== null) {
-              const firstSide = findFirstBindingConflictSide(list, i, g, bSlot, -1, -1, -1);
-              const secondSide = buildBindingConflictSide(
-                refl,
-                stage,
-                entryPoint,
-                g,
-                synthEntry,
-                isRoPass ? 'pg6_ro_pack' : 'pg6_st_spill',
-                true
-              );
-              throw new BindingConflictError(g, bSlot, firstSide, secondSide, reason);
+          const roPackObj = isRoPass ? refl.roPack || refl.ro_pack || null : null;
+          const directBindings =
+            roPackObj && Array.isArray(roPackObj.direct) && roPackObj.direct.length > 0
+              ? roPackObj.direct
+              : null;
+          const slotCount = 1 + (directBindings ? directBindings.length : 0);
+          for (let sIdx = 0; sIdx < slotCount; sIdx += 1) {
+            const curSlot = sIdx === 0 ? bSlot : directBindings[sIdx - 1];
+            const synthEntry = {
+              binding: curSlot,
+              visibility: synthVis,
+              buffer: {
+                type: bufType,
+                hasDynamicOffset: false,
+                minBindingSize: 0,
+              },
+            };
+            let existing = slots[curSlot];
+            if (existing === undefined) {
+              slots[curSlot] = synthEntry;
+              denseCounts[g] += 1;
+              if (curSlot > denseMaxBinding[g]) {
+                denseMaxBinding[g] = curSlot;
+              }
+            } else {
+              if (freezeMode && TRUSTED_LAYOUT_ENTRIES.has(existing)) {
+                existing = cloneLayoutEntry(existing);
+                slots[curSlot] = existing;
+              }
+              const reason = mergeLayoutEntriesInto(existing, synthEntry);
+              if (reason !== null) {
+                const firstSide = findFirstBindingConflictSide(list, i, g, curSlot, -1, -1, -1);
+                const secondSide = buildBindingConflictSide(
+                  refl,
+                  stage,
+                  entryPoint,
+                  g,
+                  synthEntry,
+                  isRoPass
+                    ? sIdx === 0
+                      ? 'pg6_ro_pack'
+                      : `pg6_ro_direct_${sIdx - 1}`
+                    : 'pg6_st_spill',
+                  true
+                );
+                throw new BindingConflictError(g, curSlot, firstSide, secondSide, reason);
+              }
             }
           }
         }

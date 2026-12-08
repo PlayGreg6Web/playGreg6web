@@ -101,6 +101,8 @@ mod type_infer;
 mod wgsl_safety;
 
 #[cfg(test)]
+mod tests_bisect_config;
+#[cfg(test)]
 mod tests_bool_bitwise;
 #[cfg(test)]
 mod tests_compute_perf;
@@ -536,11 +538,121 @@ fn compute_pure_const_helpers(module: &Module) -> Vec<bool> {
     pure
 }
 
+/// Canonical pass names recognized by `--ir-opt-disable=<comma-list>` (#3378).
+pub const KNOWN_IR_OPT_PASSES: &[&str] = &[
+    "simplify",
+    "expr_canon",
+    "dead_branch",
+    "oneshot_loop",
+    "diamond_if_select",
+    "dispatch_switch",
+    "local_forward",
+    "ssa_promote",
+    "single_def",
+    "scoped_single_def",
+    "hoist_array_length",
+    "hoist_ro_loads",
+    "licm",
+    "cse",
+    "chained_bitcast",
+    "dead_stores",
+    "dead_locals",
+    "retype_locals",
+    "if_convert",
+    "bounds_guard",
+    "post_bounds_cleanup",
+    "coalesce_locals",
+    "cfg_coalesce",
+    "dedup_const_helpers",
+    "dead_module_items",
+    "promote_ro_private",
+];
+
+/// Fine-grained `ir_opt` bisect configuration (`--no-ir-opt` and `--ir-opt-disable=...`, #3378).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IrOptConfig {
+    pub disable_all: bool,
+    pub disabled_passes: std::collections::BTreeSet<String>,
+}
+
+impl IrOptConfig {
+    #[inline]
+    pub fn is_enabled(&self, pass: &str) -> bool {
+        !self.disable_all && !self.disabled_passes.contains(pass)
+    }
+
+    pub fn parse_disable_list(csv: &str) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut out = std::collections::BTreeSet::new();
+        for raw in csv.split(',') {
+            let name = raw.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            if !KNOWN_IR_OPT_PASSES.contains(&name.as_str()) {
+                return Err(format!(
+                    "unknown ir_opt pass '{name}' for --ir-opt-disable (valid passes: {})",
+                    KNOWN_IR_OPT_PASSES.join(", ")
+                ));
+            }
+            out.insert(name);
+        }
+        if out.is_empty() {
+            return Err("--ir-opt-disable requires at least one pass name".to_string());
+        }
+        Ok(out)
+    }
+}
+
+/// Shader bisect flags shared between `pack-rdna2`, `translate-rdna2`, and `Rdna2TranslateOptions` (#3378).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShaderBisectOptions {
+    pub ir_opt: IrOptConfig,
+    pub no_wgsl_minify: bool,
+}
+
+impl ShaderBisectOptions {
+    /// Try parsing a bisect CLI flag at `args[*idx]`; returns `Ok(true)` if consumed.
+    pub fn try_parse_cli_arg(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
+        let arg = args[*idx].as_str();
+        if arg == "--no-ir-opt" {
+            self.ir_opt.disable_all = true;
+            return Ok(true);
+        }
+        if arg == "--no-wgsl-minify" {
+            self.no_wgsl_minify = true;
+            return Ok(true);
+        }
+        if let Some(val) = arg.strip_prefix("--ir-opt-disable=") {
+            self.ir_opt.disabled_passes.extend(IrOptConfig::parse_disable_list(val)?);
+            return Ok(true);
+        }
+        if arg == "--ir-opt-disable" {
+            *idx += 1;
+            let val = args
+                .get(*idx)
+                .ok_or_else(|| "missing value for --ir-opt-disable".to_string())?;
+            self.ir_opt.disabled_passes.extend(IrOptConfig::parse_disable_list(val)?);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
 /// Optimize every entry point and helper function in `module` in place.
 ///
 /// Never alters `@group/@binding` global declarations, entry point signatures/workgroup sizes,
 /// or reflection metadata.
 pub fn optimize_module(module: &mut Module) -> IrOptStats {
+    optimize_module_with_config(module, &IrOptConfig::default())
+}
+
+/// Optimize `module` in place honoring [`IrOptConfig`] bisect switches (`--no-ir-opt`,
+/// `--ir-opt-disable=...`, #3378). Always runs float-literal / const-bitcast safety sanitization.
+pub fn optimize_module_with_config(module: &mut Module, config: &IrOptConfig) -> IrOptStats {
+    if config.disable_all {
+        sanitize_module_float_literals_and_const_bitcasts(module);
+        return IrOptStats::default();
+    }
     let has_f32_local = module
         .entry_points
         .iter()
@@ -617,7 +729,7 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
                 u32_ty,
                 f32_ty,
             };
-            total.merge_from(optimize_function_with_ctx(&ctx, &mut ep.function));
+            total.merge_from(optimize_function_with_ctx_and_config(&ctx, &mut ep.function, config));
         }
 
         let fn_handles: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
@@ -634,7 +746,7 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
                 f32_ty,
             };
             let func = &mut module.functions[fh];
-            total.merge_from(optimize_function_with_ctx(&ctx, func));
+            total.merge_from(optimize_function_with_ctx_and_config(&ctx, func, config));
         }
     };
 
@@ -642,18 +754,24 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
 
     // Prune unreachable WorkGroup/Private globals and unreachable helper functions first so
     // dead helper writes cannot block read-only `var<private>` promotion.
-    let _ = prune_dead_module_items(module);
+    if config.is_enabled("dead_module_items") {
+        let _ = prune_dead_module_items(module);
+    }
 
     // Promote read-only constant-initialized `var<private>` globals (e.g. `pg6_rodata_*`) to
     // constant-folded reads / immutable module-scope `const` expressions.
-    let promo = promote_readonly_private_globals(module, &mut total);
-    if promo.const_reads_folded > 0 {
-        run_all_functions(module, &mut total);
+    if config.is_enabled("promote_ro_private") {
+        let promo = promote_readonly_private_globals(module, &mut total);
+        if promo.const_reads_folded > 0 {
+            run_all_functions(module, &mut total);
+        }
     }
 
     // Final module-scope dead-item cleanup: removes newly-unreferenced promoted `var<private>`
     // globals and any helper functions / workgroup globals that became dead after folding.
-    let _ = prune_dead_module_items(module);
+    if config.is_enabled("dead_module_items") {
+        let _ = prune_dead_module_items(module);
+    }
 
     // Ensure post-optimization folding/forwarding never leaves an unsafe `f32` literal or
     // Tint-rejected const-eval `bitcast<f32>(...)` / `unpack2x16float(...)` in the module.
@@ -696,6 +814,17 @@ pub fn optimize_function(module: &Module, func: &mut Function) -> IrOptStats {
 }
 
 fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> IrOptStats {
+    optimize_function_with_ctx_and_config(ctx, func, &IrOptConfig::default())
+}
+
+fn optimize_function_with_ctx_and_config(
+    ctx: &ModuleContext<'_>,
+    func: &mut Function,
+    config: &IrOptConfig,
+) -> IrOptStats {
+    if config.disable_all {
+        return IrOptStats::default();
+    }
     let mut total = IrOptStats::default();
 
     for _ in 0..MAX_OPT_PASSES {
@@ -703,56 +832,87 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
 
         // 1. Algebraic simplification, known-zero-bits masking, bitcast cancellation, and
         //    constant folding.
-        simplify_expressions(ctx, func, &mut pass);
+        if config.is_enabled("simplify") {
+            simplify_expressions(ctx, func, &mut pass);
+        }
 
         // 1b. Exact IEEE-754 f32 literal comparisons, nested select/v_bfi recombination,
         //     integer min/max/clamp normalization, and cast-in-equality elimination.
-        let _ = expr_canon::canonicalize_expressions(ctx, func, &mut pass);
+        if config.is_enabled("expr_canon") {
+            let _ = expr_canon::canonicalize_expressions(ctx, func, &mut pass);
+        }
 
         // 2. Path-sensitive & constant-condition dead-branch folding, constant `Switch` folding,
         //    single-iteration `Loop` unwrapping & unreachable statement trimming (#2178, #663).
-        fold_dead_branches_and_trim_unreachable(ctx, func, &mut pass);
+        if config.is_enabled("dead_branch") {
+            fold_dead_branches_and_trim_unreachable(ctx, func, &mut pass);
+        }
 
         // 2b. Unwrap barrier-free one-shot `Statement::Loop`s (1..=3 early breaks) into `If`/`Else`.
-        pass.dead_branches_folded += oneshot_loop_opt::unwrap_one_shot_loops(ctx, func);
+        if config.is_enabled("oneshot_loop") {
+            pass.dead_branches_folded += oneshot_loop_opt::unwrap_one_shot_loops(ctx, func);
+        }
 
         // 3. Branch-free diamond `If/Else -> Select` if-conversion for same-local single-store
         //    diamonds (e.g. dispatcher `_pg6_pc` transfers).
-        convert_diamond_ifs_to_select(ctx, func, &mut pass);
+        if config.is_enabled("diamond_if_select") {
+            convert_diamond_ifs_to_select(ctx, func, &mut pass);
+        }
 
         // 3b. Acyclic `Switch`-dispatcher CFG structuring & unreachable-case pruning.
-        structure_dispatch_switches(ctx, func, &mut pass);
+        if config.is_enabled("dispatch_switch") {
+            structure_dispatch_switches(ctx, func, &mut pass);
+        }
 
         // 4. Cross-block, branch-condition, switch-case & loop-invariant Store-to-Load local
         //    forwarding (including self-updating `lv = f(old_lv)` stores) (#2164), plus
         //    multi-def reaching-definitions & baked-SSA leaf promotion.
-        forward_local_loads(ctx, func, &mut pass);
-        pass.locals_forwarded += ssa_promote::promote_reaching_local_defs(ctx, func);
+        if config.is_enabled("local_forward") {
+            forward_local_loads(ctx, func, &mut pass);
+        }
+        if config.is_enabled("ssa_promote") {
+            pass.locals_forwarded += ssa_promote::promote_reaching_local_defs(ctx, func);
+        }
 
         // 4b. Write-once / single-dominating-def local SSA promotion (#2419).
-        let single_def_promoted = promote_single_def_locals(ctx.global_variables, func);
-        pass.locals_forwarded += single_def_promoted;
+        if config.is_enabled("single_def") {
+            let single_def_promoted = promote_single_def_locals(ctx.global_variables, func);
+            pass.locals_forwarded += single_def_promoted;
+        }
 
         // 4c. Scoped single-def `var` -> `let`: one store in any block preceding every load in
         //     that same block (#2419).
-        pass.locals_forwarded += promote_scoped_single_def_locals(func);
+        if config.is_enabled("scoped_single_def") {
+            pass.locals_forwarded += promote_scoped_single_def_locals(func);
+        }
 
         // 5. Dispatch-invariant `arrayLength` / clamp hoisting.
-        hoist_dispatch_invariant_array_lengths(ctx, func, &mut pass);
+        if config.is_enabled("hoist_array_length") {
+            hoist_dispatch_invariant_array_lengths(ctx, func, &mut pass);
+        }
 
         // 5b. Dispatch-invariant constant-index read-only Uniform & clamped Storage(LOAD) hoisting.
-        hoist_dispatch_invariant_ro_loads(ctx, func, &mut pass);
+        if config.is_enabled("hoist_ro_loads") {
+            hoist_dispatch_invariant_ro_loads(ctx, func, &mut pass);
+        }
 
         // 5c. Loop-Invariant Code Motion (LICM) for pure ALU, bitcasts & safe Uniform loads (#2419).
-        let licm_stats = hoist_loop_invariant_code_with_ctx(ctx, func);
-        let extra_changed = !licm_stats.is_zero();
+        let extra_changed = if config.is_enabled("licm") {
+            !hoist_loop_invariant_code_with_ctx(ctx, func).is_zero()
+        } else {
+            false
+        };
 
         // 6. Scoped Common Subexpression Elimination (CSE) for pure expressions, `arrayLength`,
         //    immutable read-only global loads, and path-sensitive `Select` folding (#2164, #2178).
-        eliminate_common_subexpressions(ctx, func, &mut pass);
+        if config.is_enabled("cse") {
+            eliminate_common_subexpressions(ctx, func, &mut pass);
+        }
 
         // 7. Post-CSE transitive bitcast bypass (`bitcast<T>(bitcast<U>(x))` -> `bitcast<T>(x)`).
-        collapse_single_use_chained_bitcasts(ctx, func, &mut pass);
+        if config.is_enabled("chained_bitcast") {
+            collapse_single_use_chained_bitcasts(ctx, func, &mut pass);
+        }
 
         // Trim newly-unreferenced pure expressions and dead local `Load`s BEFORE DSE so
         // `eliminate_dead_stores` immediately observes exact liveness in the same iteration.
@@ -761,24 +921,32 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         }
 
         // 8. Structured-CFG Dead Store Elimination (DSE) for non-escaped locals.
-        eliminate_dead_stores(func, &mut pass);
+        if config.is_enabled("dead_stores") {
+            eliminate_dead_stores(func, &mut pass);
+        }
 
         // 9. Dead local-variable pruning (locals never loaded or escaped by pointer, whose
         //    stores have transitively pure values and indices).
-        prune_dead_locals(func, &mut pass);
+        if config.is_enabled("dead_locals") {
+            prune_dead_locals(func, &mut pass);
+        }
 
         // 10. Bitcast-free scalar `f32 -> u32` local variable retyping for integer-heavy VGPRs,
         //     and pure-float `u32 -> f32` retyping for float-only SGPRs.
-        if let Some(u32_ty) = ctx.u32_ty {
-            retype_f32_locals_to_u32(ctx, func, u32_ty, &mut pass);
-        }
-        if let Some(f32_ty) = ctx.f32_ty {
-            retype_u32_locals_to_f32(ctx, func, f32_ty, &mut pass);
+        if config.is_enabled("retype_locals") {
+            if let Some(u32_ty) = ctx.u32_ty {
+                retype_f32_locals_to_u32(ctx, func, u32_ty, &mut pass);
+            }
+            if let Some(f32_ty) = ctx.f32_ty {
+                retype_u32_locals_to_f32(ctx, func, f32_ty, &mut pass);
+            }
         }
 
         // 10b. Generalized branchless if-conversion for f32/vecN, 1-sided predicated `If`s, and
         //      small pure-ALU diamonds (after `retype_*` so bitcast-free u32 locals stay u32).
-        pass.dead_branches_folded += if_convert::convert_small_pure_ifs_to_select(ctx, func);
+        if config.is_enabled("if_convert") {
+            pass.dead_branches_folded += if_convert::convert_small_pure_ifs_to_select(ctx, func);
+        }
 
         // 11. Dead pure-expression & dead local-load Emit trimming and order-preserving
         //     expression arena compaction.
@@ -789,18 +957,28 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
             break;
         }
     }
-    bounds_guard_opt::optimize_function_bounds_guards(ctx, func, &mut total);
-    let _ = post_bounds_cleanup::run_post_bounds_cleanup(ctx, func, &mut total);
+    if config.is_enabled("bounds_guard") {
+        bounds_guard_opt::optimize_function_bounds_guards(ctx, func, &mut total);
+    }
+    if config.is_enabled("post_bounds_cleanup") {
+        let _ = post_bounds_cleanup::run_post_bounds_cleanup(ctx, func, &mut total);
+    }
 
     // Post-fixpoint pass: coalesce trivial copy pairs and non-interfering same-type locals AFTER
     // all forwarding, DSE, and scalar retyping have converged (#2419).
-    let coalesce_stats = coalesce_non_interfering_locals(func);
-    let cfg_coalesce_stats = if func.local_variables.len() >= CFG_COALESCE_MIN_LOCALS {
-        coalesce_cfg_non_interfering_locals(ctx.types, func)
+    let coalesce_changed = if config.is_enabled("coalesce_locals") {
+        !coalesce_non_interfering_locals(func).is_zero()
     } else {
-        CfgCoalesceStats::default()
+        false
     };
-    if !coalesce_stats.is_zero() || !cfg_coalesce_stats.is_zero() {
+    let cfg_coalesce_changed =
+        if config.is_enabled("cfg_coalesce") && func.local_variables.len() >= CFG_COALESCE_MIN_LOCALS
+        {
+            !coalesce_cfg_non_interfering_locals(ctx.types, func).is_zero()
+        } else {
+            false
+        };
+    if coalesce_changed || cfg_coalesce_changed {
         let mut coalesce_cleanup = IrOptStats::default();
         compact_live_expressions_and_emits(func, &mut coalesce_cleanup);
         total.merge_from(coalesce_cleanup);
@@ -809,11 +987,13 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
     // Final post-fixpoint pass: deduplicate repeated (`count >= 2`) pure constant-arg helper
     // calls (`pg6_u32_bits_to_float(const)` etc.) AFTER all dead branches and unreachable loops
     // have been pruned so no dead hoisted calls are ever introduced at function entry.
-    let mut dedup_pass = IrOptStats::default();
-    deduplicate_pure_const_helper_calls(ctx, func, &mut dedup_pass);
-    if !dedup_pass.is_zero() {
-        compact_live_expressions_and_emits(func, &mut dedup_pass);
-        total.merge_from(dedup_pass);
+    if config.is_enabled("dedup_const_helpers") {
+        let mut dedup_pass = IrOptStats::default();
+        deduplicate_pure_const_helper_calls(ctx, func, &mut dedup_pass);
+        if !dedup_pass.is_zero() {
+            compact_live_expressions_and_emits(func, &mut dedup_pass);
+            total.merge_from(dedup_pass);
+        }
     }
 
     total

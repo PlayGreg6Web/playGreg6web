@@ -542,6 +542,7 @@ pub struct Rdna2TranslateOptions {
     pub expand_rect_list: bool,
     /// Browser packs: drop runtime-array index clamps Tint's robustness repeats (`ir_opt::tint_robust_clamps`).
     pub tint_robust_indexing: bool,
+    pub bisect: crate::ir_opt::ShaderBisectOptions,
 }
 
 impl Default for Rdna2TranslateOptions {
@@ -565,6 +566,7 @@ impl Default for Rdna2TranslateOptions {
             strict_barrier_uniformity: false,
             expand_rect_list: false,
             tint_robust_indexing: false,
+            bisect: crate::ir_opt::ShaderBisectOptions::default(),
         }
     }
 }

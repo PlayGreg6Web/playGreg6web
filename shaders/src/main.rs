@@ -18,6 +18,7 @@ use playgta6_shaders::dxil_reflect::{
     DxilReflectionErrorRecord, build_dxil_reflection_manifest, reflect_dxil_bytes_with_options,
     sanitize_source_path,
 };
+use playgta6_shaders::ir_opt::ShaderBisectOptions;
 use playgta6_shaders::pack::{
     BlockerReportInput, FailedShaderRecord, PACK_HEADER_BYTES, PackEntry, PackVersion,
     SHADER_INDEX_ABI_VERSION, ShaderIndexEntry, checked_table_data_start_for_version,
@@ -89,6 +90,7 @@ enum Command {
         out_path: Option<PathBuf>,
         stage: Rdna2StageOverride,
         wave_mode: WaveEmulMode,
+        bisect: ShaderBisectOptions,
         json: bool,
     },
     PackRdna2 {
@@ -100,6 +102,7 @@ enum Command {
         best_effort: bool,
         strict_barriers: bool,
         tint_robust_indexing: bool,
+        bisect: ShaderBisectOptions,
         max_wgsl_bytes: Option<usize>,
         max_pack_bytes: Option<u64>,
         budget_order: BudgetOrder,
@@ -130,10 +133,10 @@ fn print_usage() {
     eprintln!("  playgta6-shaders reflect-dxil <file-or-dir> [--out <json>] [--json]");
     eprintln!("  playgta6-shaders disasm-rdna2 <file> [--json] [--max-instructions <N>]");
     eprintln!(
-        "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--json]"
+        "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--json]"
     );
     eprintln!(
-        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--target browser|native] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--jobs <N>] [--json]"
+        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--target browser|native] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--jobs <N>] [--json]"
     );
     eprintln!(
         "  --best-effort skips individual failed stages, including vertex shaders that lack outputs read by a paired fragment shader (recorded as failures); strict mode lists every such pair and fails."
@@ -436,6 +439,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut out_path: Option<PathBuf> = None;
             let mut stage = Rdna2StageOverride::Auto;
             let mut wave_mode = WaveEmulMode::WorkgroupLds;
+            let mut bisect = ShaderBisectOptions::default();
             let mut json = false;
 
             let mut i = 1;
@@ -464,7 +468,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     }
                     "--json" => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("unknown option for translate-rdna2: {other}"));
+                        if !bisect.try_parse_cli_arg(args, &mut i)? {
+                            return Err(format!("unknown option for translate-rdna2: {other}"));
+                        }
                     }
                     path_arg => {
                         if file_path.is_some() {
@@ -482,13 +488,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 "translate-rdna2 requires <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--json]".to_string()
             })?;
 
-            Ok(Command::TranslateRdna2 {
-                file_path,
-                out_path,
-                stage,
-                wave_mode,
-                json,
-            })
+            Ok(Command::TranslateRdna2 { file_path, out_path, stage, wave_mode, bisect, json })
         }
         "pack-rdna2" => {
             let mut input_dir: Option<PathBuf> = None;
@@ -499,6 +499,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut best_effort = false;
             let mut strict_barriers = false;
             let mut tint_robust_indexing = false;
+            let mut bisect = ShaderBisectOptions::default();
             let mut max_wgsl_bytes: Option<usize> = None;
             let mut max_pack_bytes: Option<u64> = None;
             let mut budget_order = BudgetOrder::HashOrder;
@@ -653,7 +654,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     }
                     "--json" => json = true,
                     other if other.starts_with('-') => {
-                        return Err(format!("unknown option for pack-rdna2: {other}"));
+                        if !bisect.try_parse_cli_arg(args, &mut i)? {
+                            return Err(format!("unknown option for pack-rdna2: {other}"));
+                        }
                     }
                     dir_arg => {
                         if input_dir.is_some() {
@@ -685,7 +688,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 wave_mode,
                 best_effort,
                 strict_barriers,
-                tint_robust_indexing,
+                tint_robust_indexing, bisect,
                 max_wgsl_bytes,
                 max_pack_bytes,
                 budget_order,
@@ -1325,10 +1328,11 @@ fn run_disasm_rdna2(
     Ok(())
 }
 
-fn format_translate_rdna2(
+fn format_translate_rdna2_with_bisect(
     file_path: &Path,
     stage: Rdna2StageOverride,
     wave_mode: WaveEmulMode,
+    bisect: ShaderBisectOptions,
     json: bool,
 ) -> Result<(String, playgta6_shaders::rdna2_to_wgsl::Rdna2WgslOutput, String), String> {
     let source = sanitize_source_path(file_path, None);
@@ -1344,12 +1348,7 @@ fn format_translate_rdna2(
             None
         }
     };
-    let options = Rdna2TranslateOptions {
-        stage,
-        fssm_meta,
-        wave_emul_mode: wave_mode,
-        ..Rdna2TranslateOptions::default()
-    };
+    let options = Rdna2TranslateOptions { stage, fssm_meta, wave_emul_mode: wave_mode, bisect, ..Rdna2TranslateOptions::default() };
     let output = translate_rdna2_to_wgsl(&bytes, &options)
         .map_err(|err| format!("failed to translate RDNA2 shader {source}: {err}"))?;
     let rendered = if json {
@@ -1360,14 +1359,25 @@ fn format_translate_rdna2(
     Ok((rendered, output, source))
 }
 
+#[cfg(test)]
+fn format_translate_rdna2(
+    file_path: &Path,
+    stage: Rdna2StageOverride,
+    wave_mode: WaveEmulMode,
+    json: bool,
+) -> Result<(String, playgta6_shaders::rdna2_to_wgsl::Rdna2WgslOutput, String), String> {
+    format_translate_rdna2_with_bisect(file_path, stage, wave_mode, ShaderBisectOptions::default(), json)
+}
+
 fn run_translate_rdna2(
     file_path: &Path,
     out_path: Option<&Path>,
     stage: Rdna2StageOverride,
     wave_mode: WaveEmulMode,
+    bisect: ShaderBisectOptions,
     json: bool,
 ) -> Result<(), String> {
-    let (rendered, output, source) = format_translate_rdna2(file_path, stage, wave_mode, json)?;
+    let (rendered, output, source) = format_translate_rdna2_with_bisect(file_path, stage, wave_mode, bisect, json)?;
     if let Some(dest) = out_path {
         let dest_label = sanitize_source_path(dest, None);
         if let Some(parent) = dest.parent()
@@ -1583,19 +1593,12 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Ok(Command::TranslateRdna2 {
-            file_path,
-            out_path,
-            stage,
-            wave_mode,
-            json,
-        }) => match run_translate_rdna2(&file_path, out_path.as_deref(), stage, wave_mode, json) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
+        Ok(Command::TranslateRdna2 { file_path, out_path, stage, wave_mode, bisect, json }) => {
+            match run_translate_rdna2(&file_path, out_path.as_deref(), stage, wave_mode, bisect, json) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => { eprintln!("error: {err}"); ExitCode::FAILURE }
             }
-        },
+        }
         Ok(Command::PackRdna2 {
             input_dir,
             manifest_path,
@@ -1604,7 +1607,7 @@ fn main() -> ExitCode {
             wave_mode,
             best_effort,
             strict_barriers,
-            tint_robust_indexing,
+            tint_robust_indexing, bisect,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -1674,6 +1677,7 @@ fn main() -> ExitCode {
             options.translate.wave_emul_mode = wave_mode;
             options.translate.strict_barrier_uniformity = strict_barriers;
             options.translate.tint_robust_indexing = tint_robust_indexing;
+            options.translate.bisect = bisect;
             match run_pack_rdna2(
                 input_dir.as_deref(),
                 manifest_path.as_deref(),
@@ -1700,7 +1704,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use playgta6_shaders::pack::{
+    use playgta6_shaders::ir_opt::ShaderBisectOptions;
+use playgta6_shaders::pack::{
         PACK_ENTRY_BYTES, PACK_ENTRY_BYTES_V2, PACK_VERSION_V1, PACK_VERSION_V2, read_pack,
     };
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2351,7 +2356,7 @@ mod tests {
                 file_path: PathBuf::from("splash_ps.bin"),
                 out_path: Some(PathBuf::from("out/splash.wgsl")),
                 stage: Rdna2StageOverride::Pixel,
-                wave_mode: WaveEmulMode::WorkgroupLds,
+                wave_mode: WaveEmulMode::WorkgroupLds, bisect: ShaderBisectOptions::default(),
                 json: true,
             }
         );
@@ -2363,7 +2368,7 @@ mod tests {
                 file_path: PathBuf::from("vs.bin"),
                 out_path: None,
                 stage: Rdna2StageOverride::Auto,
-                wave_mode: WaveEmulMode::WorkgroupLds,
+                wave_mode: WaveEmulMode::WorkgroupLds, bisect: ShaderBisectOptions::default(),
                 json: false,
             }
         );
@@ -2381,7 +2386,7 @@ mod tests {
                 file_path: PathBuf::from("cs.bin"),
                 out_path: None,
                 stage: Rdna2StageOverride::Auto,
-                wave_mode: WaveEmulMode::Subgroups,
+                wave_mode: WaveEmulMode::Subgroups, bisect: ShaderBisectOptions::default(),
                 json: false,
             }
         );
@@ -2451,6 +2456,7 @@ mod tests {
             Some(&out_wgsl),
             Rdna2StageOverride::Auto,
             WaveEmulMode::WorkgroupLds,
+            ShaderBisectOptions::default(),
             false,
         )
         .expect("translate-rdna2 --out should write validated WGSL");
@@ -2495,7 +2501,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2526,7 +2532,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2573,7 +2579,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: true,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: Some(262_144),
                 max_pack_bytes: Some(536_870_912),
                 budget_order: BudgetOrder::SmallestFirst,
@@ -2608,7 +2614,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::ManifestOrder,
@@ -2641,7 +2647,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2675,7 +2681,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2708,7 +2714,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2742,7 +2748,7 @@ mod tests {
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false,
+                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -3745,7 +3751,7 @@ mod tests {
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            tint_robust_indexing: _,
+            tint_robust_indexing: _, bisect: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -3877,7 +3883,7 @@ mod tests {
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            tint_robust_indexing: _,
+            tint_robust_indexing: _, bisect: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -3965,7 +3971,7 @@ mod tests {
                 file_path: PathBuf::from("mesh.ms.bin"),
                 out_path: None,
                 stage: Rdna2StageOverride::Mesh,
-                wave_mode: WaveEmulMode::WorkgroupLds,
+                wave_mode: WaveEmulMode::WorkgroupLds, bisect: ShaderBisectOptions::default(),
                 json: true,
             }
         );
@@ -4036,7 +4042,7 @@ mod tests {
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            tint_robust_indexing: _,
+            tint_robust_indexing: _, bisect: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -4155,7 +4161,7 @@ mod tests {
                 wave_mode: _,
                 best_effort,
                 strict_barriers: _,
-                tint_robust_indexing: _,
+                tint_robust_indexing: _, bisect: _,
                 max_wgsl_bytes,
                 max_pack_bytes,
                 budget_order,

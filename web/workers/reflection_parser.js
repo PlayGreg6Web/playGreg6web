@@ -56,6 +56,8 @@
   const RO_PACK_BIND_GROUP = 3;
   const RO_PACK_BINDING = 5;
   const RO_PACK_MAX_ENTRIES = 256;
+  const RO_PACK_DIRECT_BINDING_BASE = 40;
+  const RO_PACK_MAX_DIRECT = 15;
 
   /** Runtime-owned over-limit storage-texture spill arena (@group(3) @binding(6), #2419 / #663). */
   const ST_SPILL_BIND_GROUP = 3;
@@ -3009,10 +3011,44 @@
         source,
       });
     }
+    // #3378: Preserve optional contiguous direct-alternate bindings (`40..`, <= 15, <= entries.length)
+    // matching `shaders/src/reflect/sidecar.rs` (`RO_PACK_DIRECT_BINDING_BASE` / `RO_PACK_MAX_DIRECT`).
+    let direct = EMPTY_ARRAY;
+    if (rawRoPack.direct !== undefined) {
+      if (!Array.isArray(rawRoPack.direct)) {
+        throw new ManifestValidationError(
+          'ro_pack.direct must be an array of uint32 binding numbers',
+          resolveErrPath(path, '.direct')
+        );
+      }
+      const dLen = rawRoPack.direct.length;
+      if (dLen > RO_PACK_MAX_DIRECT || dLen > len) {
+        throw new ManifestValidationError(
+          `ro_pack.direct length ${dLen} exceeds max ${Math.min(RO_PACK_MAX_DIRECT, len)}`,
+          resolveErrPath(path, '.direct')
+        );
+      }
+      if (dLen > 0) {
+        const parsedDirect = new Array(dLen);
+        for (let j = 0; j < dLen; j += 1) {
+          const b = rawRoPack.direct[j];
+          const expected = RO_PACK_DIRECT_BINDING_BASE + j;
+          if (!isNonNegativeInt(b) || b !== expected) {
+            throw new ManifestValidationError(
+              `ro_pack.direct[${j}] must be contiguous ${expected}, got ${JSON.stringify(b)}`,
+              resolveErrPath(path, `.direct[${j}]`)
+            );
+          }
+          parsedDirect[j] = b;
+        }
+        direct = Object.freeze(parsedDirect);
+      }
+    }
     return Object.freeze({
       group: RO_PACK_BIND_GROUP,
       binding: RO_PACK_BINDING,
       entries: Object.freeze(entries),
+      direct,
     });
   }
 

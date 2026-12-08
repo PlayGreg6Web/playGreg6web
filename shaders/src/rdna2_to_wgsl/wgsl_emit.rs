@@ -14,8 +14,9 @@ use crate::binding_pack::{
 };
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::{
-    flatten_module_deep_expressions, lower_module_logical_ops_to_bitwise, optimize_module,
-    sanitize_module_float_literals_and_const_bitcasts, validate_module_expression_scopes,
+    flatten_module_deep_expressions, lower_module_logical_ops_to_bitwise,
+    optimize_module_with_config, sanitize_module_float_literals_and_const_bitcasts,
+    validate_module_expression_scopes,
 };
 use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, structure_cfg};
@@ -944,7 +945,7 @@ pub fn translate_rdna2_to_wgsl(
     // bitcasts, fold pure constants/identities/dead branches, forward intra-block local loads,
     // CSE pure expressions and read-only global loads, and trim dead temps/emits prior to
     // post-opt binding compaction, Naga validation, and WGSL emission.
-    let ir_opt = optimize_module(&mut module);
+    let ir_opt = optimize_module_with_config(&mut module, &options.bisect.ir_opt);
 
     // Post-ir_opt binding compaction (#2110, #2340, #2382): prune every `@group/@binding` global
     // unreferenced after lowering OR after `ir_opt` dead-branch/dead-local/constant folding,
@@ -960,7 +961,12 @@ pub fn translate_rdna2_to_wgsl(
         &atomic_only_slots,
         limits,
     );
-    if ro_pack.is_some() {
+    // #3378: `ro_pack.direct` encodes `RO_DIRECT_FLAG` in the MSB of `hdr[2*s+1]` and routes
+    // direct slots through `pg6_ro_direct_*`; `ro_hoist`/`ro_opt` assume flat `pg6_ro_pack`
+    // directory entries and would clobber direct reads, so skip them whenever `direct` is non-empty.
+    if ro_pack.as_ref().is_some_and(|rp| rp.direct.is_empty())
+        && !options.bisect.ir_opt.disable_all
+    {
         let _ro_hoist =
             crate::binding_pack_ro_hoist::hoist_ro_pack_directory_and_dedup_const_reads(
                 &mut module,
@@ -1019,7 +1025,7 @@ pub fn translate_rdna2_to_wgsl(
     };
 
     // Browser packs: Tint already bounds every runtime-sized array index (#2419).
-    if options.tint_robust_indexing {
+    if options.tint_robust_indexing && !options.bisect.ir_opt.disable_all {
         crate::ir_opt::drop_tint_redundant_index_clamps(&mut module);
     }
 
@@ -1084,15 +1090,20 @@ pub fn translate_rdna2_to_wgsl(
     raw_wgsl.push_str(&wgsl_body);
 
     // Compact post-Naga indentation/blank lines, normalize line endings to LF, compact Naga's
-    // anonymous `_e<digits>` temp names into shorter collision-free WGSL identifiers, and enforce
-    // unconditional post-emit WGSL structural checks.
-    let wgsl = compact_wgsl_temp_names(&compact_wgsl_whitespace(&raw_wgsl));
+    // anonymous `_e<digits>` temp names into shorter collision-free WGSL identifiers, optionally
+    // minify browser-pack WGSL BEFORE validation (#3378), and enforce unconditional structural +
+    // Naga WGSL round-trip validation in both debug and release builds.
+    let compacted = compact_wgsl_temp_names(&compact_wgsl_whitespace(&raw_wgsl));
+    let wgsl = if options.tint_robust_indexing && !options.bisect.no_wgsl_minify {
+        super::wgsl_minify::minify_wgsl_for_pack(&compacted)
+    } else {
+        compacted
+    };
     validate_emitted_wgsl_structure_with_options(&wgsl, &entry_point, uses_subgroups)?;
 
-    // When `naga/wgsl-in` is active (unit tests), additionally round-trip parse & validate the
-    // final WGSL text (including comments) via `naga::front::wgsl::parse_str`. For `rt_arena`
+    // Unconditionally round-trip parse & validate the final WGSL text (including comments and
+    // minification) via `naga::front::wgsl::parse_str` in all builds (#3378). For `rt_arena`
     // shaders, prepend the runtime-owned v1 RT prelude before parsing, matching runtime behavior.
-    #[cfg(test)]
     {
         const TEST_RT_PRELUDE_V1: &str = r#"// pg6 runtime prelude, version 1 (rt_bvh.h kPreludeVersion). Group 3, bindings 16-21: contract C3.
 @group(3) @binding(16) var<storage, read_write> pg6_arena0: array<u32>;
