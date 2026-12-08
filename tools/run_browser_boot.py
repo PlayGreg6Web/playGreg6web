@@ -125,6 +125,7 @@ import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
 import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
+import luma_sampler  # noqa: E402
 import shader_pack_guard  # noqa: E402
 import artifact_stamps  # noqa: E402
 import shader_pack_freshness  # noqa: E402
@@ -6722,6 +6723,7 @@ def run_browser_session(
     log_prefix: str = "",
     web_dir: Path | None = None,
     bcpack_tables_path: Path | None = None,
+    luma: luma_sampler.LumaSampler | None = None,
     runner: CommandRunner = run_command,
     popen_fn: Callable[..., Any] = subprocess.Popen,
     cdp_factory: Callable[[str], CdpClient] = CdpClient,
@@ -7258,6 +7260,8 @@ def run_browser_session(
                 break
             now = time.monotonic()
             elapsed_now_s = max(0.0, now - nav_start)
+            if luma is not None:
+                luma.tick(elapsed_now_s, cdp, result.final_probe)
             # Non-overlapping windows: the later trace starts once the earlier one is collected.
             if cpu_profiler is not None and not (chrome_tracer is not None and chrome_tracer.busy()):
                 cpu_profiler.tick(elapsed_now_s)
@@ -9526,6 +9530,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="opt-in: build still-compiling compute pipelines synchronously at SetComputePipeline "
         "instead of skipping their dispatches (?computeNoSkip=1, #2419)",
     )
+    p.add_argument("--luma-sample-s", type=float, default=None, metavar="N", help="sample canvas luma every N s (tiny in-page downscale, no images): luma.csv + `luma` report summary")
+    p.add_argument("--luma-black-threshold", type=float, default=luma_sampler.DEFAULT_BLACK_THRESHOLD, metavar="L", help="mean luma (0-255) below which a luma sample counts as black (default %(default)s)")
     p.add_argument(
         "--quiet-server",
         action="store_true",
@@ -9644,6 +9650,7 @@ def _run(
     warm_duration_override = validate_warm_duration_s(args.warm_duration_s)
     if args.jobs is not None and args.jobs < 1:
         raise RunnerError("--jobs must be >= 1")
+    luma = luma_sampler.from_args(args, RunnerError)
     if args.pthread_pool_size is not None and args.pthread_pool_size < 1:
         raise RunnerError("--pthread-pool-size must be >= 1")
 
@@ -10159,6 +10166,8 @@ def _run(
             cold_kwargs["visual_probe"] = True
         if args.compute_no_skip:
             cold_kwargs["compute_no_skip"] = True
+        if luma is not None:
+            cold_kwargs["luma"] = luma
         if bcpack_cfg.active_path is not None:
             cold_kwargs["bcpack_tables_path"] = bcpack_cfg.active_path
         if expected_pack is not None:
@@ -10461,6 +10470,8 @@ def _run(
             cold_report["warm_boot"] = sanitize_value(dict(warm_boot_summary))
             if isinstance(cold_report.get("summary"), dict):
                 cold_report["summary"]["warm_boot"] = sanitize_value(dict(warm_boot_summary))
+        if luma is not None:
+            cold_report["luma"] = luma.finalize(run_dir)
         write_sample_type_hints_from_report(run_dir, cold_report)
         report_path.write_text(json.dumps(cold_report, indent=2) + "\n", encoding="utf-8")
 
