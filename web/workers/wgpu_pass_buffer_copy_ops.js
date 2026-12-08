@@ -60,8 +60,8 @@
 
   /**
    * True when the command after a copyBuffer run is guaranteed to end or bypass any open compute
-   * pass (BeginRenderPass, EndRenderPass, Present / end-of-flush, Readback, or render-only draw
-   * commands), so reopening an empty 0-dispatch compute pass would be pure waste.
+   * pass (BeginRenderPass, EndRenderPass, Present / end-of-flush, Readback, texture/query ops,
+   * or render-only draw commands), so reopening an empty 0-dispatch compute pass would be pure waste.
    */
   function shouldSkipComputePassReopen(nextCmd, endSkipsReopen) {
     if (!nextCmd) return endSkipsReopen === true;
@@ -71,6 +71,11 @@
       t === 'endRenderPass' ||
       t === 'present' ||
       t === 'readback' ||
+      t === 'copyTexture' ||
+      t === 'clearTexture' ||
+      t === 'copyBufferToTexture' ||
+      t === 'copyTextureToBuffer' ||
+      t === 'resolveQuerySet' ||
       t === 'setPipeline' ||
       t === 'setVertexBuffer' ||
       t === 'setIndexBuffer' ||
@@ -85,13 +90,26 @@
     ) {
       return true;
     }
-    if (t === 'renderState') {
-      const kind =
-        (nextCmd._wgpuMeta && nextCmd._wgpuMeta.kind) ||
-        nextCmd._rsPassOp ||
-        nextCmd.kind ||
-        null;
-      if (kind === 'beginRenderPass' || kind === 'endRenderPass') return true;
+    const kind =
+      (nextCmd._wgpuMeta && nextCmd._wgpuMeta.kind) ||
+      nextCmd._rsPassOp ||
+      nextCmd.kind ||
+      null;
+    if (
+      kind === 'beginRenderPass' ||
+      kind === 'endRenderPass' ||
+      kind === 'copyTexture' ||
+      kind === 'CopyTexture' ||
+      kind === 'CopyTextureTranscode' ||
+      kind === 'clearTexture' ||
+      kind === 'ClearTexture' ||
+      kind === 'copyBufferToTexture' ||
+      kind === 'OrderedWriteTexture' ||
+      kind === 'copyTextureToBuffer' ||
+      kind === 'resolveQuerySet' ||
+      kind === 'ResolveQuerySet'
+    ) {
+      return true;
     }
     return false;
   }

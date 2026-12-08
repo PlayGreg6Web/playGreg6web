@@ -1,8 +1,9 @@
 'use strict';
 
-// Pre-replay copyBuffer hoisting + same-target render-pass coalescing (#2419).
-// Matches: BeginPass1 ... [Body1] ... EndPass1 -> [0..K copyBuffer] -> BeginPass2(same targets, load).
-// Hoists hazard-free copies in exact order before BeginPass1 and joins Pass 1 + Pass 2 into one pass.
+// Pre-replay copyBuffer hoisting + same-target render-pass & compute-pass coalescing (#2419).
+// Render: BeginPass1 ... [Body1] ... EndPass1 -> [0..K copyBuffer] -> BeginPass2(same targets, load).
+// Compute: [Compute C1 (>=1 dispatch)] -> [1..K copyBuffer] -> [Compute C2 (... >=1 dispatch)].
+// Hoists hazard-free copies in exact order before pass/segment start to eliminate pass splits.
 // Zero external dependencies; zero per-frame allocations (reusable scratch arrays/sets).
 // Dual classic Web Worker (importScripts -> globalThis.PlayGta6WgpuPassCopyHoist) and Node CommonJS.
 (function initPlayGta6WgpuPassCopyHoist(root) {
@@ -13,6 +14,7 @@
 
   const INDIRECT_DRAW_BYTES = 16;
   const INDIRECT_DRAW_INDEXED_BYTES = 20;
+  const INDIRECT_DISPATCH_BYTES = 12;
 
   function createFootprint() {
     return {
@@ -20,6 +22,27 @@
       readBufKeys: [], readBufStarts: [], readBufEnds: [], readBufCount: 0, readBufKeySet: new Set(),
       writableBufs: new Set(), writableTexs: new Set(), sampledTexs: new Set(),
     };
+  }
+
+  function createActiveSlots() {
+    return [
+      { active: false, known: false, recorded: false, desc: null, dynOffsets: null },
+      { active: false, known: false, recorded: false, desc: null, dynOffsets: null },
+      { active: false, known: false, recorded: false, desc: null, dynOffsets: null },
+      { active: false, known: false, recorded: false, desc: null, dynOffsets: null },
+    ];
+  }
+
+  function clearActiveSlots(slots) {
+    for (let g = 0; g < 4; g += 1) {
+      const s = slots[g];
+      s.active = s.known = s.recorded = false;
+      s.desc = s.dynOffsets = null;
+    }
+  }
+
+  function markActiveSlotsUnrecorded(slots) {
+    for (let g = 0; g < 4; g += 1) slots[g].recorded = false;
   }
 
   function resetFootprint(fp) {
@@ -34,7 +57,7 @@
 
   let fallbackScratch = null;
   function getScratch(processor) {
-    const create = () => ({ out: [], hoistedCopies: [], passBody: [], p1: createFootprint(), p2: createFootprint() });
+    const create = () => ({ out: [], hoistedCopies: [], passBody: [], p1: createFootprint(), p2: createFootprint(), activeSlots: createActiveSlots() });
     if (processor && typeof processor === 'object') {
       return processor._passCopyHoistScratch || (processor._passCopyHoistScratch = create());
     }
@@ -177,15 +200,14 @@
     return (cmd && cmd.bindGroup && cmd.bindGroup._aliasDesc) || null;
   }
 
-  function inspectBindGroupCmd(cmd, bgId, dynOffsets, processor, rsExt, fp) {
-    const bgDesc = resolveBindGroupDesc(processor, rsExt, cmd, bgId);
+  function inspectBindGroupDesc(bgDesc, dynOffsets, fp) {
     const list = bgDesc && (Array.isArray(bgDesc.resources) ? bgDesc.resources : Array.isArray(bgDesc.entries) ? bgDesc.entries : null);
     if (!list) { fp.hasUnknown = true; return; }
     const dynSlotMeta = Array.isArray(bgDesc.dynamicSlotMeta) ? bgDesc.dynamicSlotMeta : null;
     for (let i = 0, len = list.length; i < len; i += 1) {
       const e = list[i];
       if (!e || e.entryUsedDummy === true || e.isDummy === true) continue;
-      const rawType = e.type || e.kind || e.bufferType || null;
+      const rawType = e.bufferType || (e.type !== 'buffer' ? e.type : null) || e.kind || null;
       const br = e.boundResource || e.resource || null;
       const isBuf = Boolean(
         typeof e.isWritableBuffer === 'boolean' || e.isReadOnlyBuffer === true || e.isUniformBuffer === true ||
@@ -200,26 +222,25 @@
         else { fp.hasUnknown = true; return; }
         const key = Number.isInteger(e.bufferId) && e.bufferId > 0 ? e.bufferId : (e.buffer || e.bufferObj || (br && br.buffer) || null);
         if (!key) { fp.hasUnknown = true; return; }
+        const baseOff = typeof e.offset === 'number' && Number.isFinite(e.offset) && e.offset >= 0 ? e.offset
+          : br && typeof br.offset === 'number' && Number.isFinite(br.offset) && br.offset >= 0 ? br.offset : 0;
+        const rawSize = typeof e.size === 'number' && Number.isFinite(e.size) && e.size > 0 ? e.size
+          : br && typeof br.size === 'number' && Number.isFinite(br.size) && br.size > 0 ? br.size : 0;
+        let rStart = baseOff, rEnd = rawSize > 0 ? baseOff + rawSize : Infinity;
+        if (e.hasDynamicOffset === true) {
+          const dynIdx = e.dynamicOffsetIndex;
+          const dOff = Number.isInteger(dynIdx) && dynIdx >= 0 && dynOffsets && dynIdx < dynOffsets.length ? dynOffsets[dynIdx] : -1;
+          const slotMeta = dynSlotMeta && dynIdx >= 0 ? dynSlotMeta[dynIdx] : null;
+          const validDyn = typeof dOff === 'number' && Number.isFinite(dOff) && Number.isInteger(dOff) && dOff >= 0 &&
+            rawSize > 0 && (!slotMeta || slotMeta.bufferSize == null || baseOff + dOff + rawSize <= slotMeta.bufferSize);
+          if (validDyn) { rStart = baseOff + dOff; rEnd = rStart + rawSize; }
+          else { rStart = 0; rEnd = Infinity; }
+        }
         if (writable) {
           fp.writableBufs.add(key);
           if (typeof key !== 'number') fp.hasObjKeys = true;
-        } else {
-          const baseOff = typeof e.offset === 'number' && Number.isFinite(e.offset) && e.offset >= 0 ? e.offset
-            : br && typeof br.offset === 'number' && Number.isFinite(br.offset) && br.offset >= 0 ? br.offset : 0;
-          const rawSize = typeof e.size === 'number' && Number.isFinite(e.size) && e.size > 0 ? e.size
-            : br && typeof br.size === 'number' && Number.isFinite(br.size) && br.size > 0 ? br.size : 0;
-          let rStart = baseOff, rEnd = rawSize > 0 ? baseOff + rawSize : Infinity;
-          if (e.hasDynamicOffset === true) {
-            const dynIdx = e.dynamicOffsetIndex;
-            const dOff = Number.isInteger(dynIdx) && dynIdx >= 0 && dynOffsets && dynIdx < dynOffsets.length ? dynOffsets[dynIdx] : -1;
-            const slotMeta = dynSlotMeta && dynIdx >= 0 ? dynSlotMeta[dynIdx] : null;
-            const validDyn = typeof dOff === 'number' && Number.isFinite(dOff) && Number.isInteger(dOff) && dOff >= 0 &&
-              rawSize > 0 && (!slotMeta || slotMeta.bufferSize == null || baseOff + dOff + rawSize <= slotMeta.bufferSize);
-            if (validDyn) { rStart = baseOff + dOff; rEnd = rStart + rawSize; }
-            else { rStart = 0; rEnd = Infinity; }
-          }
-          addReadBufRange(fp, key, rStart, rEnd);
         }
+        addReadBufRange(fp, key, rStart, rEnd);
         continue;
       }
       const isWritableTex = Boolean(
@@ -242,6 +263,10 @@
         if (bgDesc.writableStorageTexIds[i] > 0) fp.writableTexs.add(bgDesc.writableStorageTexIds[i]);
       }
     }
+  }
+
+  function inspectBindGroupCmd(cmd, bgId, dynOffsets, processor, rsExt, fp) {
+    inspectBindGroupDesc(resolveBindGroupDesc(processor, rsExt, cmd, bgId), dynOffsets, fp);
   }
 
   function recordRenderPassCommand(cmd, processor, rsExt, fp) {
@@ -353,6 +378,217 @@
     clearCmdArray(passBody);
   }
 
+  function initActiveSlotsFromProcessor(activeSlots, processor, rsExt) {
+    let overflow = false;
+    const ps = processor && processor._presentState ? processor._presentState : null;
+    const ids = ps && ps.activeGroupIds ? ps.activeGroupIds : null;
+    const descs = ps && ps.activeGroupDescs ? ps.activeGroupDescs : null;
+    const bgs = ps && ps.activeGroupBindGroups ? ps.activeGroupBindGroups : null;
+    const dyns = ps && ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets : null;
+    for (let g = 0; g < 4; g += 1) {
+      const slot = activeSlots[g];
+      const bgId = ids && ids[g] > 0 ? ids[g] : 0;
+      const bg = bgs && bgs[g] ? bgs[g] : null;
+      const desc = (descs && descs[g]) || (bg && bg._aliasDesc) || (bgId > 0 ? resolveBindGroupDesc(processor, rsExt, null, bgId) : null);
+      if (bgId > 0 || bg || desc) {
+        slot.active = true;
+        slot.desc = desc || null;
+        slot.dynOffsets = dyns && dyns[g] ? dyns[g] : null;
+        slot.known = Boolean(desc && (Array.isArray(desc.resources) || Array.isArray(desc.entries)));
+        slot.recorded = false;
+      } else {
+        slot.active = slot.known = slot.recorded = false;
+        slot.desc = slot.dynOffsets = null;
+      }
+    }
+    if (ids && ids.length > 4) for (let g = 4; g < ids.length; g += 1) if (ids[g] > 0) overflow = true;
+    if (descs && descs.length > 4) for (let g = 4; g < descs.length; g += 1) if (descs[g]) overflow = true;
+    if (bgs && bgs.length > 4) for (let g = 4; g < bgs.length; g += 1) if (bgs[g]) overflow = true;
+    return overflow;
+  }
+
+  function updateActiveSlot(activeSlots, groupIndex, desc, dynOffsets) {
+    if (!Number.isInteger(groupIndex) || groupIndex < 0 || groupIndex >= 4) return true;
+    const slot = activeSlots[groupIndex];
+    slot.active = true;
+    slot.desc = desc || null;
+    slot.dynOffsets = dynOffsets || null;
+    slot.known = Boolean(desc && (Array.isArray(desc.resources) || Array.isArray(desc.entries)));
+    slot.recorded = false;
+    return false;
+  }
+
+  function recordActiveSlotsForComputeDispatch(activeSlots, slotsOverflow, fp) {
+    fp.hasDraw = true;
+    if (slotsOverflow) { fp.hasUnknown = true; return; }
+    let anyActive = false;
+    for (let g = 0; g < 4; g += 1) {
+      const slot = activeSlots[g];
+      if (!slot.active) continue;
+      anyActive = true;
+      if (!slot.known) { fp.hasUnknown = true; continue; }
+      if (!slot.recorded) {
+        inspectBindGroupDesc(slot.desc, slot.dynOffsets, fp);
+        slot.recorded = true;
+      }
+    }
+    if (!anyActive) fp.hasUnknown = true;
+  }
+
+  function hasFollowingComputeDispatch(cmds, startIdx, len) {
+    for (let j = startIdx; j < len; j += 1) {
+      const c = cmds[j];
+      if (!c || typeof c !== 'object') return false;
+      const t = c.type;
+      if (t === 'dispatchCompute' || t === 'dispatchIndirect' || t === 'dispatchWorkgroupsIndirect') return true;
+      if (t === 'setComputePipeline' || t === 'setBindGroup' || t === 'copyBuffer' || t === 'visualProbePendingSkip') continue;
+      if (t === 'renderState') {
+        const meta = c._wgpuMeta || null;
+        const kind = (meta && meta.kind) || c._rsPassOp || c.kind || null;
+        if (kind === 'setBindGroup2' || c._rsInvalidBindGroup) continue;
+        return false;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  function hoistComputeCopyBuffers(processor, rsExt, cmds, sc) {
+    const out = sc.out, hoistedCopies = sc.hoistedCopies, compBody = sc.passBody, fp = sc.p1, activeSlots = sc.activeSlots;
+    clearCmdArray(out);
+    clearCmdArray(hoistedCopies);
+    clearCmdArray(compBody);
+    resetFootprint(fp);
+    let slotsOverflow = initActiveSlotsFromProcessor(activeSlots, processor, rsExt);
+    let inRenderPass = false, inCompute = false, splitsEliminated = 0, hoistedCopyCount = 0;
+
+    const flushCompute = () => {
+      if (!inCompute) return;
+      flushActivePass(out, hoistedCopies, compBody, null);
+      inCompute = false;
+      resetFootprint(fp);
+      markActiveSlotsUnrecorded(activeSlots);
+    };
+
+    const resetComputeBarrier = () => {
+      flushCompute();
+      clearActiveSlots(activeSlots);
+      slotsOverflow = false;
+    };
+
+    for (let i = 0, len = cmds.length; i < len; i += 1) {
+      const cmd = cmds[i];
+      if (!cmd || typeof cmd !== 'object') {
+        resetComputeBarrier();
+        out.push(cmd);
+        continue;
+      }
+      if (inRenderPass) {
+        out.push(cmd);
+        if (isEndRenderPass(cmd)) {
+          inRenderPass = false;
+          clearActiveSlots(activeSlots);
+          slotsOverflow = false;
+        }
+        continue;
+      }
+      if (isBeginRenderPass(cmd)) {
+        resetComputeBarrier();
+        inRenderPass = true;
+        out.push(cmd);
+        continue;
+      }
+      const t = cmd.type;
+      if (t === 'copyBuffer') {
+        let copyEnd = i + 1;
+        while (copyEnd < len && cmds[copyEnd] && cmds[copyEnd].type === 'copyBuffer') copyEnd += 1;
+        const copyCount = copyEnd - i;
+        let canHoist = inCompute && fp.hasDraw && !fp.hasUnknown && hasFollowingComputeDispatch(cmds, copyEnd, len);
+        for (let k = i; canHoist && k < copyEnd; k += 1) {
+          if (copyHasHazardWithFootprint(cmds[k], fp, processor)) canHoist = false;
+        }
+        if (canHoist) {
+          for (let k = i; k < copyEnd; k += 1) hoistedCopies.push(cmds[k]);
+          hoistedCopyCount += copyCount;
+          splitsEliminated += 1;
+          i = copyEnd - 1;
+          continue;
+        }
+        flushCompute();
+        for (let k = i; k < copyEnd; k += 1) out.push(cmds[k]);
+        i = copyEnd - 1;
+        continue;
+      }
+      if (t === 'setComputePipeline' || t === 'visualProbePendingSkip') {
+        if (!inCompute) { inCompute = true; resetFootprint(fp); markActiveSlotsUnrecorded(activeSlots); }
+        compBody.push(cmd);
+        continue;
+      }
+      if (t === 'dispatchCompute' || t === 'dispatchIndirect' || t === 'dispatchWorkgroupsIndirect') {
+        if (!inCompute) { inCompute = true; resetFootprint(fp); markActiveSlotsUnrecorded(activeSlots); }
+        recordActiveSlotsForComputeDispatch(activeSlots, slotsOverflow, fp);
+        if (t !== 'dispatchCompute') {
+          const bufId = cmd.bufferId !== undefined ? cmd.bufferId : cmd.indirectBufferId;
+          const off = cmd.offset !== undefined ? cmd.offset : cmd.indirectOffset;
+          const key = bufId > 0 ? bufId : (cmd.buffer || null);
+          if (!key) { fp.hasUnknown = true; }
+          else {
+            const ok = typeof off === 'number' && Number.isFinite(off) && off >= 0;
+            addReadBufRange(fp, key, ok ? off : 0, ok ? off + INDIRECT_DISPATCH_BYTES : Infinity);
+          }
+        }
+        compBody.push(cmd);
+        continue;
+      }
+      if (t === 'setBindGroup') {
+        if (!inCompute) { inCompute = true; resetFootprint(fp); markActiveSlotsUnrecorded(activeSlots); }
+        const desc = resolveBindGroupDesc(processor, rsExt, cmd, cmd.bindGroupId || 0);
+        if (updateActiveSlot(activeSlots, cmd.groupIndex, desc, cmd.dynamicOffsets || null)) slotsOverflow = true;
+        compBody.push(cmd);
+        continue;
+      }
+      if (t === 'renderState') {
+        const meta = cmd._wgpuMeta || null;
+        const kind = (meta && meta.kind) || cmd._rsPassOp || cmd.kind || null;
+        if (kind === 'setBindGroup2') {
+          if (!inCompute) { inCompute = true; resetFootprint(fp); markActiveSlotsUnrecorded(activeSlots); }
+          if (cmd._isNoopBindGroup !== true) {
+            const gi = meta && meta.groupIndex !== undefined ? meta.groupIndex : cmd.groupIndex;
+            const bgId = (meta && meta.bindGroupId) || cmd.bindGroupId || 0;
+            const desc = resolveBindGroupDesc(processor, rsExt, cmd, bgId);
+            if (updateActiveSlot(activeSlots, gi, desc, cmd.offsets || cmd.dynamicOffsets || null)) slotsOverflow = true;
+          }
+          compBody.push(cmd);
+          continue;
+        }
+        if (cmd._rsInvalidBindGroup) {
+          if (!inCompute) { inCompute = true; resetFootprint(fp); markActiveSlotsUnrecorded(activeSlots); }
+          if (updateActiveSlot(activeSlots, cmd._rsInvalidBindGroup.groupIndex, null, null)) slotsOverflow = true;
+          compBody.push(cmd);
+          continue;
+        }
+      }
+      resetComputeBarrier();
+      out.push(cmd);
+    }
+
+    flushCompute();
+    if (splitsEliminated > 0) {
+      for (let i = 0, outLen = out.length; i < outLen; i += 1) cmds[i] = out[i];
+      cmds.length = out.length;
+      if (processor && typeof processor === 'object') {
+        processor._computeCopyHoists = (processor._computeCopyHoists || 0) + hoistedCopyCount;
+        processor._computePassSplitsEliminated = (processor._computePassSplitsEliminated || 0) + splitsEliminated;
+      }
+    }
+    clearCmdArray(out);
+    clearCmdArray(hoistedCopies);
+    clearCmdArray(compBody);
+    resetFootprint(fp);
+    clearActiveSlots(activeSlots);
+    return splitsEliminated;
+  }
+
   function hoistCopyBuffersAndCoalescePasses(processor, cmds) {
     if (!Array.isArray(cmds) || cmds.length < 3 || (processor && processor._disablePassCopyHoist === true)) return 0;
 
@@ -366,9 +602,15 @@
     clearCmdArray(passBody);
 
     let inPass = false, activeBeginCmd = null, coalescedCount = 0, hoistedCount = 0;
+    let sawComputeDispatch = false, sawCopyBuffer = false;
 
     for (let i = 0, len = cmds.length; i < len; i += 1) {
       const cmd = cmds[i];
+      if (cmd) {
+        const ct = cmd.type;
+        if (ct === 'copyBuffer') sawCopyBuffer = true;
+        else if (ct === 'dispatchCompute' || ct === 'dispatchIndirect' || ct === 'dispatchWorkgroupsIndirect') sawComputeDispatch = true;
+      }
       if (!inPass) {
         if (isBeginRenderPass(cmd)) { inPass = true; activeBeginCmd = cmd; resetFootprint(fp1); passBody.push(cmd); }
         else out.push(cmd);
@@ -424,7 +666,12 @@
     clearCmdArray(passBody);
     resetFootprint(fp1);
     resetFootprint(fp2);
-    return coalescedCount;
+
+    let computeSplits = 0;
+    if (sawComputeDispatch && sawCopyBuffer) {
+      computeSplits = hoistComputeCopyBuffers(processor, rsExt, cmds, sc);
+    }
+    return coalescedCount + computeSplits;
   }
 
   const api = Object.freeze({ hoistCopyBuffersAndCoalescePasses, canCoalesceRenderPasses, intervalsOverlap });
