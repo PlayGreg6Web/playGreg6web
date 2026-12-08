@@ -97,6 +97,41 @@ def bytes_to_mb(num_bytes: int | float | None, *, digits: int = 2) -> float:
     return round(val / BYTES_PER_MIB, digits)
 
 
+# One real-game browser boot commits ~45 GiB (renderer: the 16 GiB Wasm memory + ~5-9 GiB; GPU process: 17-21 GiB once
+# in-game). Chrome terminates a process whose commit fails (0xE0000008), which shows up as a renderer crash (#2419).
+BROWSER_BOOT_COMMIT_NEED_GIB = 48.0
+
+
+def commit_headroom_warning(avail_bytes: int | None, limit_bytes: int | None,
+                            need_gib: float = BROWSER_BOOT_COMMIT_NEED_GIB) -> str | None:
+    """A warning when the system's free commit (commit limit minus commit charge) is below one boot's need, else None."""
+    if not avail_bytes or not limit_bytes or avail_bytes >= need_gib * 1024 ** 3:
+        return None
+    return (f"only {avail_bytes / 1024 ** 3:.1f} GiB of system commit free (limit {limit_bytes / 1024 ** 3:.1f} GiB); a "
+            f"browser boot needs ~{need_gib:.0f} GiB, so the renderer or GPU process may die out of memory: stop other "
+            "boots/builds or enlarge the page file")
+
+
+def read_system_commit_bytes() -> tuple[int, int] | None:
+    """(free commit, commit limit) in bytes from GlobalMemoryStatusEx (ullAvailPageFile / ullTotalPageFile); Windows only."""
+    if sys.platform != "win32":
+        return None
+
+    class _MemStatus(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [
+            (n, ctypes.c_ulonglong) for n in ("total_phys", "avail_phys", "total_page", "avail_page", "total_virt",
+                                              "avail_virt", "avail_ext")]
+
+    st = _MemStatus()
+    st.dwLength = ctypes.sizeof(st)
+    try:
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    return int(st.avail_page), int(st.total_page)
+
+
 def normalize_chrome_role(raw: str | None) -> str:
     """Normalize a Chrome process role name to one of `CHROME_ROLES`."""
     if not isinstance(raw, str):

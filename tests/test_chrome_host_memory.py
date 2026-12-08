@@ -19,6 +19,24 @@ import chrome_host_memory as chm  # noqa: E402
 MIB = 1024 * 1024
 
 
+class TestCommitHeadroom(unittest.TestCase):
+    GIB = 1024 ** 3
+
+    def test_warns_below_one_boot(self) -> None:
+        msg = chm.commit_headroom_warning(10 * self.GIB, 78 * self.GIB)
+        self.assertIn("10.0 GiB", msg)
+        self.assertIn("78.0 GiB", msg)
+
+    def test_silent_with_room_or_unknown(self) -> None:
+        self.assertIsNone(chm.commit_headroom_warning(60 * self.GIB, 110 * self.GIB))
+        self.assertIsNone(chm.commit_headroom_warning(None, None))
+        self.assertIsNone(chm.commit_headroom_warning(10 * self.GIB, 78 * self.GIB, need_gib=8))
+
+    def test_read_is_none_off_windows(self) -> None:
+        with mock.patch.object(chm.sys, "platform", "linux"):
+            self.assertIsNone(chm.read_system_commit_bytes())
+
+
 class TestChromeHostMemoryHelpers(unittest.TestCase):
     def test_bytes_to_mb_handles_valid_and_invalid_inputs(self) -> None:
         self.assertEqual(chm.bytes_to_mb(0), 0.0)

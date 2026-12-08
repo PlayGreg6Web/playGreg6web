@@ -9652,6 +9652,10 @@ def _run(
         smoke=bool(args.smoke),
         ram_detector=ram_detector,
     )
+    host_commit = None if args.smoke else chrome_host_memory.read_system_commit_bytes()
+    commit_warning = chrome_host_memory.commit_headroom_warning(*(host_commit or (None, None)))
+    if commit_warning:
+        print(f"[run] WARNING: {commit_warning}", file=sys.stderr)
     wasm_memory_saver_enabled = bool(args.wasm_memory_saver)
     wasm_no_tier_up_enabled = bool(args.wasm_no_tier_up)
     wasm_max_committed_code_mb = args.wasm_max_committed_code_mb
@@ -10404,6 +10408,7 @@ def _run(
             "low_ram": low_ram_enabled,
             "low_ram_reason": low_ram_reason,
             "host_ram_gb": host_ram_gb,
+            "host_commit_free_limit_gb": [round(v / 1024 ** 3, 1) for v in host_commit] if host_commit else None,
             "jobs": effective_jobs,
             "link_jobs": effective_link_jobs,
             "pthread_pool_size": effective_pthread_pool_size,
