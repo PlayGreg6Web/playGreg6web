@@ -286,16 +286,23 @@
     uint: 'rgba8uint',
   });
 
+  // Ids live on an own non-enumerable symbol (spreads do not copy it): a property load per dedup
+  // hash instead of a WeakMap probe. Non-extensible objects fall back to the WeakMap.
   const _gpuObjectIds = new WeakMap();
+  const _gpuObjectIdSym = Symbol('gpuObjectId');
+  const _hasOwn = Object.prototype.hasOwnProperty;
   let _nextGpuObjectId = 1;
 
   function gpuObjectId(obj) {
     if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return 0;
-    let id = _gpuObjectIds.get(obj);
+    let id = obj[_gpuObjectIdSym];
+    if (id !== undefined && _hasOwn.call(obj, _gpuObjectIdSym)) return id;
+    id = _gpuObjectIds.get(obj);
     if (id === undefined) {
       id = _nextGpuObjectId;
       _nextGpuObjectId += 1;
-      _gpuObjectIds.set(obj, id);
+      if (Object.isExtensible(obj)) Object.defineProperty(obj, _gpuObjectIdSym, { value: id });
+      else _gpuObjectIds.set(obj, id);
     }
     return id;
   }

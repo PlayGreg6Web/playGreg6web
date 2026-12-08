@@ -610,13 +610,16 @@
   const DEDUP_POOL_MAX_PER_BUCKET = 64;
   const DEDUP_REC_POOL_MAX = 128;
 
+  const newKeyIndex = () => (_rawDedupMod && _rawDedupMod.ObjectKeyIndex ? new _rawDedupMod.ObjectKeyIndex() : new WeakMap());
+
   class BindGroupV2DedupCache {
     constructor(maxEntries = DEFAULT_V2_BG_DEDUP_LIMIT) {
       this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_V2_BG_DEDUP_LIMIT;
       this._entries = new Map(); // key -> rec
+      this._order = _rawDedupMod && _rawDedupMod.InsertionOrderQueue ? new _rawDedupMod.InsertionOrderQueue() : null;
       this._hashBuckets = new Map(); // int32 hash -> Array<rec> (O(1) zero-alloc lookup)
       this._byResourceId = new Map(); // resourceId -> key | Set<key>
-      this._keyByBindGroup = new WeakMap(); // GPUBindGroup -> key (O(1) budget eviction)
+      this._keyByBindGroup = newKeyIndex(); // GPUBindGroup -> key (O(1) budget eviction)
       this._localObjIds = new WeakMap();
       this._nextLocalObjId = 1;
       this._nextAutoKey = 1;
@@ -1127,21 +1130,23 @@
       bindings, resources, bufOffs, bufSizes, resourceIds, extraResources
     ) {
       if (this._entries.size >= this.maxEntries) {
+        // Insertion-order queue, not a Map front scan (deleted Map slots make that O(deleted)).
+        const order = this._order;
         let requeues = 0;
         const maxRequeues = this._entries.size;
-        for (const [oldestKey, oldestRec] of this._entries) {
-          if (this._entries.size < this.maxEntries) break;
+        while (this._entries.size >= this.maxEntries) {
+          const oldestRec = order ? order.takeOldest(this._entries) : this._entries.values().next().value || null;
+          if (oldestRec === null) break;
           if (oldestRec.ref === true && requeues < maxRequeues) {
             oldestRec.ref = false;
-            this._entries.delete(oldestKey);
-            this._entries.set(oldestKey, oldestRec);
+            if (order) order.push(oldestRec, this._entries);
+            else { this._entries.delete(oldestRec.key); this._entries.set(oldestRec.key, oldestRec); }
             requeues += 1;
             continue;
           }
           if (oldestRec.hash !== null) this._recordGhost(oldestRec.hash);
-          this._deleteEntry(oldestKey, oldestRec, -1);
+          this._deleteEntry(oldestRec.key, oldestRec, -1);
           this.evictions += 1;
-          if (this._entries.size < this.maxEntries) break;
         }
       }
       let trackedIds = null;
@@ -1178,10 +1183,11 @@
         rec = {
           key, hash, bindGroup, device, deviceGen, layout, entryCount,
           bindings, resources, bufOffs, bufSizes,
-          extraResources: trackedExtras, resourceIds: trackedIds, ref: false,
+          extraResources: trackedExtras, resourceIds: trackedIds, ref: false, fifoSeq: 0,
         };
       }
       this._entries.set(key, rec);
+      if (this._order) this._order.push(rec, this._entries);
       if (hash !== null) {
         let bucket = this._hashBuckets.get(hash);
         if (!bucket) {
@@ -1300,7 +1306,8 @@
       this._entries.clear();
       this._hashBuckets.clear();
       this._byResourceId.clear();
-      this._keyByBindGroup = new WeakMap();
+      this._keyByBindGroup = newKeyIndex();
+      if (this._order) this._order.clear();
       this._recPool.length = 0;
       this._idArrPool.length = 0;
       this._resIdSetPool.length = 0;

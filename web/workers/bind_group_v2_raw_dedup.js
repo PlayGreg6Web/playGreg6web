@@ -18,6 +18,7 @@
   const LIVENESS_KIND_TEX = 1;
   const LIVENESS_KIND_BUF = 2;
   const LIVENESS_KIND_SMP = 3;
+  const WORD_POOL_MAX = 64;
 
   function mixTag32(h) {
     let x = h | 0;
@@ -70,6 +71,98 @@
     clear() {
       this._slots.fill(0);
       this._toggle.fill(0);
+    }
+  }
+
+  // Insertion-order queue for second-chance eviction. Replaces `map.keys().next()` / `for..of map`
+  // scans: V8 leaves deleted Map slots as holes that every scan from the front walks again until
+  // the table rehashes, so evicting the oldest entry cost O(deleted) per create. A slot is live
+  // while `rec.fifoSeq` still matches it and `entries.get(rec.key) === rec`.
+  class InsertionOrderQueue {
+    constructor() {
+      this._recs = [];
+      this._seqs = [];
+      this._head = 0;
+      this._seq = 0;
+    }
+
+    push(rec, entries) {
+      const seq = ++this._seq;
+      rec.fifoSeq = seq;
+      this._recs.push(rec);
+      this._seqs.push(seq);
+      if (this._recs.length - this._head > 2 * entries.size + 64) this._compact(entries);
+    }
+
+    // Removes and returns the oldest live rec (null when none).
+    takeOldest(entries) {
+      const recs = this._recs, seqs = this._seqs;
+      while (this._head < recs.length) {
+        const i = this._head++;
+        const rec = recs[i];
+        const live = rec.fifoSeq === seqs[i] && entries.get(rec.key) === rec;
+        recs[i] = null;
+        if (this._head > 1024 && this._head * 2 > recs.length) this._compact(entries);
+        if (live) return rec;
+      }
+      return null;
+    }
+
+    _compact(entries) {
+      const recs = this._recs, seqs = this._seqs;
+      let n = 0;
+      for (let i = this._head; i < recs.length; i += 1) {
+        const rec = recs[i];
+        if (rec !== null && rec.fifoSeq === seqs[i] && entries.get(rec.key) === rec) {
+          recs[n] = rec;
+          seqs[n] = seqs[i];
+          n += 1;
+        }
+      }
+      recs.length = n;
+      seqs.length = n;
+      this._head = 0;
+    }
+
+    clear() {
+      this._recs.length = 0;
+      this._seqs.length = 0;
+      this._head = 0;
+    }
+  }
+
+  // Object -> key without WeakMap.set's ephemeron-table cost on every create: a per-instance symbol
+  // expando on extensible objects (GPUBindGroups already carry expandos; an inherited one is
+  // ignored), a WeakMap for the rest.
+  const hasOwn = Object.prototype.hasOwnProperty;
+
+  class ObjectKeyIndex {
+    constructor() {
+      this._sym = Symbol('objKey');
+      this._weak = null;
+    }
+
+    get(obj) {
+      const v = obj[this._sym];
+      if (v !== undefined && hasOwn.call(obj, this._sym)) return v;
+      return this._weak !== null ? this._weak.get(obj) : undefined;
+    }
+
+    has(obj) { return this.get(obj) !== undefined; }
+
+    set(obj, value) {
+      if (Object.isExtensible(obj) || hasOwn.call(obj, this._sym)) obj[this._sym] = value;
+      else (this._weak || (this._weak = new WeakMap())).set(obj, value);
+      return this;
+    }
+
+    delete(obj) {
+      if (hasOwn.call(obj, this._sym)) {
+        if (obj[this._sym] === undefined) return false;
+        obj[this._sym] = undefined;
+        return true;
+      }
+      return this._weak !== null && this._weak.delete(obj);
     }
   }
 
@@ -127,7 +220,16 @@
     constructor(maxEntries = DEFAULT_RAW_DEDUP_LIMIT) {
       this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_RAW_DEDUP_LIMIT;
       this._entries = new Map();
+      this._order = new InsertionOrderQueue();
       this._hashBuckets = new Map();
+      // lookup() -> store() of the same packet reuse the raw hash.
+      this._lastHashView = null;
+      this._lastHashOffset = -1;
+      this._lastHashCount = -1;
+      this._lastHash = 0;
+      // Recycled `words` arrays by word count: a fresh Uint32Array(3 + 12n) is an off-heap
+      // allocation per stored create.
+      this._wordPools = new Map();
       this._nextKey = 1;
       this._destroyed = false;
       this.hits = 0;
@@ -165,9 +267,15 @@
     }
 
     lookup(handler, record, view, offset, count, liveDeviceGen, dedupCache) {
+      this._lastHashView = null;
       if (this._destroyed || this._entries.size === 0 || count <= 0 || !dedupCache || typeof dedupCache.touchRawHit !== 'function') return null;
       const wordCount = CREATE_BG2_WORDS_HEADER + count * CREATE_BG2_WORDS_PER_ENTRY;
-      const bucket = this._hashBuckets.get(hashCreateBindGroup2Raw(view, offset, count));
+      const hash = hashCreateBindGroup2Raw(view, offset, count);
+      this._lastHashView = view;
+      this._lastHashOffset = offset;
+      this._lastHashCount = count;
+      this._lastHash = hash;
+      const bucket = this._hashBuckets.get(hash);
       if (!bucket) return null;
       const device = handler.device || null, layout = record.layout;
       for (let i = 0; i < bucket.length; i += 1) {
@@ -186,6 +294,8 @@
     }
 
     store(handler, record, view, offset, count, liveDeviceGen, payload) {
+      const cachedHash = this._lastHashView === view && this._lastHashOffset === offset && this._lastHashCount === count;
+      this._lastHashView = null;
       if (this._destroyed || count <= 0 || !payload || !payload.bindGroup || !record || !record.layout) return false;
       const resources = payload.descriptorResources;
       if (!Array.isArray(resources) || resources.length !== count) return false;
@@ -211,7 +321,7 @@
       }
 
       const wordCount = CREATE_BG2_WORDS_HEADER + count * CREATE_BG2_WORDS_PER_ENTRY;
-      const hash = hashCreateBindGroup2Raw(view, offset, count);
+      const hash = cachedHash ? this._lastHash : hashCreateBindGroup2Raw(view, offset, count);
       const device = handler.device || null;
       const layout = record.layout;
       const existing = this._hashBuckets.get(hash);
@@ -225,7 +335,8 @@
         }
       }
 
-      const words = new Uint32Array(wordCount);
+      const wordPool = this._wordPools.get(wordCount);
+      const words = wordPool !== undefined && wordPool.length > 0 ? wordPool.pop() : new Uint32Array(wordCount);
       for (let i = 0, p = offset + 4; i < wordCount; i += 1, p += 4) words[i] = view.getUint32(p, true);
 
       const key = this._nextKey++;
@@ -241,9 +352,10 @@
         hasRtArenaBindings: Boolean(payload.hasRtArenaBindings),
         hasWritableBuffer: Boolean(payload.hasWritableBuffer), hasWritableTexture: Boolean(payload.hasWritableTexture),
         hasReadOnlyBuffer: Boolean(payload.hasReadOnlyBuffer), hasSampledTexture: Boolean(payload.hasSampledTexture),
-        ref: false,
+        ref: false, fifoSeq: 0,
       };
       this._entries.set(key, rec);
+      this._order.push(rec, this._entries);
       let bucket = this._hashBuckets.get(hash);
       if (!bucket) this._hashBuckets.set(hash, [rec]);
       else bucket.push(rec);
@@ -251,25 +363,30 @@
 
       let requeues = 0;
       while (this._entries.size > this.maxEntries) {
-        const oldestKey = this._entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        const oldestRec = this._entries.get(oldestKey);
+        const oldestRec = this._order.takeOldest(this._entries);
+        if (oldestRec === null) break;
         if (oldestRec.ref === true && requeues < this._entries.size) {
           oldestRec.ref = false;
-          this._entries.delete(oldestKey);
-          this._entries.set(oldestKey, oldestRec);
+          this._order.push(oldestRec, this._entries);
           requeues += 1;
           continue;
         }
-        this._deleteEntry(oldestKey, oldestRec);
+        this._deleteEntry(oldestRec.key, oldestRec);
         this.evictions += 1;
       }
       return true;
     }
 
     _deleteEntry(key, rec) {
+      const wasLive = rec !== undefined && rec !== null && this._entries.get(key) === rec;
       this._entries.delete(key);
       if (!rec) return;
+      if (wasLive) {
+        let pool = this._wordPools.get(rec.wordCount);
+        if (pool === undefined) this._wordPools.set(rec.wordCount, (pool = []));
+        if (pool.length < WORD_POOL_MAX) pool.push(rec.words);
+        rec.words = null;
+      }
       const bucket = this._hashBuckets.get(rec.hash);
       if (!bucket) return;
       const idx = bucket.indexOf(rec);
@@ -281,12 +398,12 @@
       }
     }
 
-    clear() { this._entries.clear(); this._hashBuckets.clear(); }
+    clear() { this._entries.clear(); this._order.clear(); this._hashBuckets.clear(); this._lastHashView = null; }
     onDeviceLost() { this.clear(); }
     destroy() { this._destroyed = true; this.clear(); }
   }
 
-  const api = Object.freeze({ DEFAULT_GHOST_SETS, DEFAULT_RAW_DEDUP_LIMIT, TwoHitGhostFilter, BindGroupV2RawDedupCache, hashCreateBindGroup2Raw, buildImmutableLivenessPlan });
+  const api = Object.freeze({ DEFAULT_GHOST_SETS, DEFAULT_RAW_DEDUP_LIMIT, TwoHitGhostFilter, BindGroupV2RawDedupCache, InsertionOrderQueue, ObjectKeyIndex, hashCreateBindGroup2Raw, buildImmutableLivenessPlan });
 
   if (typeof globalThis !== 'undefined') globalThis.PlayGta6BindGroupV2RawDedup = api;
   else if (globalScope) globalScope.PlayGta6BindGroupV2RawDedup = api;

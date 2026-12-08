@@ -11,6 +11,12 @@
 //   node tools/bench_worker_packet_decode.mjs [--presents N] [--warmup N] [--scale F] [--auto-layout]
 //     [--remap-cache N]   (layout:'auto' remap cache size, as `?remapCache=N`; default 4096)
 //   node --cpu-prof --cpu-prof-dir <dir> tools/bench_worker_packet_decode.mjs
+//
+// `--bg-churn` replaces the frame with the in-game bind-group churn instead: ~4.2k CreateBindGroup2
+// and ~5.4k DestroyResource per present (each frame's bind groups replace the previous frame's, plus
+// 1.2k transient uniform buffers created and destroyed), over 4 layouts mixing uniform / dynamic /
+// storage buffers, sampled textures and samplers. Reports µs per create (create + destroy time over
+// the creates; `minUsPerCreate` from the fastest present is steadier on a loaded machine).
 import { createRequire } from 'node:module';
 import { performance } from 'node:perf_hooks';
 
@@ -35,6 +41,7 @@ const WARMUP = argValue('--warmup', 3);
 const SCALE = argValue('--scale', 1);
 const AUTO_LAYOUT = process.argv.includes('--auto-layout');
 const REMAP_CACHE = argValue('--remap-cache', 0);
+const BG_CHURN = process.argv.includes('--bg-churn');
 
 // --- packet writer -----------------------------------------------------------------------------
 class PacketWriter {
@@ -298,6 +305,100 @@ function framePackets() {
   return { bytes: w.finish().slice(), packets: w.packets, counts };
 }
 
+// --- bind-group churn (--bg-churn) --------------------------------------------------------------
+const CHURN_TEX = 3000; // 32 rgba8unorm 2D textures 3000..3031
+const CHURN_SAMPLER = 3100; // 4 samplers 3100..3103
+const CHURN_BGL = 3200; // 4 layouts 3200..3203
+const CHURN_TRANSIENT_BUF = 4000; // per-frame transient uniform buffers, 2 id banks of 4096
+const CHURN_BG = 20000; // per-frame bind groups, 2 id banks of 8192
+const CHURN_CREATES = Math.max(1, Math.round(4200 * SCALE));
+const CHURN_TRANSIENTS = Math.max(1, Math.round(1200 * SCALE));
+// [type, binding_type, flags] per binding: 0 buffer (0 uniform, 1 storage), 1 sampler, 2 texture.
+const CHURN_LAYOUTS = [
+  [[0, 0, 0], [2, 0, 0], [1, 0, 0]],
+  [[0, 1, 0], [0, 1, 0], [2, 0, 0]],
+  [[0, 0, 0], [2, 0, 0], [2, 0, 0], [1, 0, 0], [1, 0, 0]],
+  [[0, 0, 1], [0, 1, 0]],
+];
+
+function churnSetupPackets(w) {
+  for (let i = 0; i < 32; i += 1) {
+    const o = w.begin(V2_OPCODES.CREATE_TEXTURE2, 40);
+    w.u32(o, CHURN_TEX + i); w.u32(o + 4, 256 >> (i & 3)); w.u32(o + 8, 256 >> (i & 3)); w.u32(o + 12, 1);
+    w.u32(o + 16, 1); w.u32(o + 20, 1); w.u32(o + 24, 0x04 | 0x02); // TEXTURE_BINDING | COPY_DST
+    w.bytes[o + 28] = 1; w.bytes[o + 29] = 22; // 2d, rgba8unorm
+  }
+  for (let i = 0; i < 4; i += 1) {
+    const o = w.begin(V2_OPCODES.CREATE_SAMPLER2, 24);
+    w.u32(o, CHURN_SAMPLER + i); w.bytes[o + 4] = i & 1; w.bytes[o + 7] = 1; w.bytes[o + 8] = 1;
+    w.view.setFloat32(o + 16, 0, true); w.view.setFloat32(o + 20, 32, true);
+  }
+  CHURN_LAYOUTS.forEach((entries, l) => {
+    const o = w.begin(V2_OPCODES.CREATE_BIND_GROUP_LAYOUT, 24 + entries.length * 24);
+    w.u32(o, CHURN_BGL + l); w.u32(o + 4, entries.length);
+    entries.forEach(([type, bindingType, flags], b) => {
+      const e = o + 24 + b * 24;
+      w.u32(e, b); w.u32(e + 4, 0x2 | 0x4); w.bytes[e + 8] = type; w.bytes[e + 9] = bindingType; w.bytes[e + 11] = flags;
+    });
+  });
+}
+
+// High LCG bits: `rnd`'s low bits repeat with a short period, which would make churn creates dedup.
+let churnSeed = 0x6a09e667;
+function crnd(n) {
+  churnSeed = (Math.imul(churnSeed, 1664525) + 1013904223) >>> 0;
+  return (churnSeed >>> 8) % n;
+}
+
+let churnFrameIndex = 0;
+function churnFramePackets() {
+  const bank = churnFrameIndex & 1;
+  churnFrameIndex += 1;
+  const w = new PacketWriter(16 << 20);
+  w.begin(OPCODES.BEGIN_FRAME, 0);
+  const counts = { createBuffer: 0, createBindGroup: 0, destroy: 0 };
+  const transientBase = CHURN_TRANSIENT_BUF + bank * 4096;
+  const prevTransientBase = CHURN_TRANSIENT_BUF + (bank ^ 1) * 4096;
+  const bgBase = CHURN_BG + bank * 8192;
+  const prevBgBase = CHURN_BG + (bank ^ 1) * 8192;
+  const destroy = (id) => {
+    const o = w.begin(OPCODES.DESTROY_RESOURCE, 4);
+    w.u32(o, id);
+    counts.destroy += 1;
+  };
+  for (let i = 0; i < CHURN_TRANSIENTS; i += 1) {
+    const o = w.begin(OPCODES.CREATE_BUFFER, 16);
+    w.u32(o, transientBase + i); w.u32(o + 4, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST); w.u64(o + 8, 4096);
+    counts.createBuffer += 1;
+  }
+  for (let i = 0; i < CHURN_CREATES; i += 1) {
+    const layout = crnd(CHURN_LAYOUTS.length);
+    const entries = CHURN_LAYOUTS[layout];
+    const o = w.begin(V2_OPCODES.CREATE_BIND_GROUP2, 16 + entries.length * 48);
+    w.u32(o, bgBase + i); w.u32(o + 4, CHURN_BGL + layout); w.u32(o + 8, entries.length);
+    entries.forEach(([type, bindingType], b) => {
+      const e = o + 16 + b * 48;
+      w.u32(e, b);
+      if (type === 0) {
+        // Uniforms bind this frame's transient buffers, so (like in game) almost no create repeats.
+        w.u32(e + 4, 0);
+        w.u32(e + 8, bindingType === 0 ? transientBase + crnd(CHURN_TRANSIENTS) : BUF_STORAGE + crnd(16));
+        w.u64(e + 16, crnd(16) * 256); w.u64(e + 24, 256);
+      } else if (type === 2) {
+        w.u32(e + 4, 1); w.u32(e + 8, CHURN_TEX + crnd(32));
+      } else {
+        w.u32(e + 4, 2); w.u32(e + 8, CHURN_SAMPLER + crnd(4));
+      }
+    });
+    counts.createBindGroup += 1;
+    // Interleave the previous frame's bind-group destroys with this frame's creates.
+    if (churnFrameIndex > 1) destroy(prevBgBase + i);
+  }
+  if (churnFrameIndex > 1) for (let i = 0; i < CHURN_TRANSIENTS; i += 1) destroy(prevTransientBase + i);
+  w.begin(OPCODES.PRESENT, 0);
+  return { bytes: w.finish().slice(), packets: w.packets, counts };
+}
+
 // --- run ---------------------------------------------------------------------------------------
 const { device, ctx } = createStubGpu();
 const proc = new WgpuCommandProcessor(device, ctx, {
@@ -309,8 +410,16 @@ const proc = new WgpuCommandProcessor(device, ctx, {
 installRenderStatePackets(proc, REMAP_CACHE > 0 ? { remappedBindGroupCacheLimit: REMAP_CACHE } : {});
 const setup = setupPackets();
 proc.executeCommandBuffer(setup);
+if (BG_CHURN) {
+  const w = new PacketWriter(1 << 20);
+  churnSetupPackets(w);
+  proc.executeCommandBuffer(w.finish().slice());
+}
 
-const frame = framePackets();
+// Churn frames alternate id banks so each frame destroys the previous frame's bind groups.
+const churnFrames = BG_CHURN ? [churnFramePackets(), churnFramePackets(), churnFramePackets()] : null;
+let frame = BG_CHURN ? churnFrames[0] : framePackets();
+let presentIndex = 0;
 const ringBytes = 1 << 25;
 const ring = new GpuRingBuffer(new SharedArrayBuffer(ringBytes + 64), { initialize: true });
 proc.attachRing(ring);
@@ -336,6 +445,8 @@ function takeRemapMisses(record) {
 
 const DRAIN_OPTS = { reuseResult: true };
 function runPresent() {
+  if (BG_CHURN) frame = churnFrames[presentIndex === 0 ? 0 : 1 + ((presentIndex - 1) & 1)];
+  presentIndex += 1;
   if (!ring.writeBytes(frame.bytes)) throw new Error('ring full');
   const t0 = performance.now();
   // drainRing stops after a bounded number of batches; the worker calls it again while bytes remain.
@@ -363,6 +474,12 @@ const report = {
   medianMsPerPresent: Number(median.toFixed(2)),
   minMsPerPresent: Number(samples[0].toFixed(2)),
   usPerPacket: Number(((median * 1000) / frame.packets).toFixed(3)),
+  ...(BG_CHURN
+    ? {
+      usPerCreate: Number(((median * 1000) / frame.counts.createBindGroup).toFixed(2)),
+      minUsPerCreate: Number(((samples[0] * 1000) / frame.counts.createBindGroup).toFixed(2)),
+    }
+    : {}),
   v2Errors: ext && ext.stats ? ext.stats.errors : null,
   lastV2Error: ext ? ext.lastError || null : null,
   gpuCallsPerPresent: Object.fromEntries(Object.entries(gpuCalls).map(([k, v]) => [k, Math.round(v / (WARMUP + PRESENTS))])),
