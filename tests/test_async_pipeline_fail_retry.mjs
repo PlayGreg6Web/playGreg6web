@@ -150,3 +150,21 @@ test('per-compile failRetry: false skips retrying temporary fallback PSOs', asyn
   assert.equal(cache.getStats().failRetriesScheduled, 0);
   await cache.whenIdle();
 });
+
+test('compileNowSync leaves a job held by the fail retry to the async retry', async () => {
+  const { cache, device, t } = makeCache();
+  let syncCreates = 0;
+  device.createRenderPipeline = () => { syncCreates += 1; return { label: 'invalid' }; };
+  const p = cache.compileRenderPipeline(5, { label: 'unsupported' });
+  device.calls[0].reject(new Error('GPUValidationError: exceeds the maximum limit'));
+  await flush();
+  assert.equal(cache.isPending(5), true);
+  assert.equal(cache.compileNowSync(5, 'render').status, 'unavailable');
+  assert.equal(syncCreates, 0, 'no synchronous create of a descriptor that already failed');
+  assert.equal(cache.getNowCompileStats().unavailable, 1);
+  t.fireAll();
+  await flush();
+  assert.equal(device.calls.length, 2, 'the async retry still runs');
+  device.calls[1].resolve({ label: 'ok' });
+  assert.equal((await p).status, 'ready');
+});

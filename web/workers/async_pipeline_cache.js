@@ -2680,7 +2680,7 @@ class AsyncPipelineCache {
    * (or draws) that need it be skipped. A queued job leaves the queue and compiles with the
    * synchronous device method (its waiters settle as usual); a job already in flight is duplicated
    * synchronously from its descriptor. A job whose onStart hook must first await a shader starts
-   * asynchronously ahead of the queue instead ('started').
+   * asynchronously ahead of the queue instead ('started'). A fail-retry job stays 'unavailable' (sync = invalid PSO).
    * `validation` is the popErrorScope() promise of the synchronous create (sync creation reports an
    * explicit-layout mismatch there instead of throwing); `fallbackDescriptor` is the layout:'auto'
    * retry the async path would have used.
@@ -2692,7 +2692,7 @@ class AsyncPipelineCache {
     const device = this.device;
     const job = entry && entry.state === PIPELINE_STATUS.PENDING ? entry.job : null;
     const methods = job ? DEVICE_METHODS[job.kind] : null;
-    if (!job || (kind !== null && entry.kind !== kind) || !device || typeof device[methods.sync] !== 'function') {
+    if (!job || job._failRetried === true || (kind !== null && entry.kind !== kind) || !device || typeof device[methods.sync] !== 'function') {
       this._nowStats.unavailable += 1;
       return NOW_UNAVAILABLE;
     }
