@@ -22,10 +22,10 @@
 //!   the only store to `x` anywhere in that arm, with no `return`/`discard`/`break`/`continue`
 //!   that could leave the arm before it;
 //! - `x` is not read anywhere inside either arm;
-//! - the stored value has `x`'s type and is either already computed before the `If`, or a chain
-//!   of at most `MAX_CLONED_EXPRS` cheap, total, pure expressions emitted in the arm (the
-//!   `if_convert` whitelist; local loads only of locals the arm never writes), re-evaluated before
-//!   the `If`.
+//! - the stored value has `x`'s type and is either already computed before the `If` (never a
+//!   `Call`/subgroup/atomic statement result), or a chain of at most `MAX_CLONED_EXPRS` cheap,
+//!   total, pure expressions emitted in the arm (the `if_convert` whitelist; local loads only of
+//!   locals the arm never writes), re-evaluated before the `If`.
 
 use std::collections::HashSet;
 
@@ -39,7 +39,7 @@ use super::if_convert::{
 };
 use super::ir_helpers::{
     compute_escaped_locals, compute_local_ptr_origins, exprs_same_or_bit_equal_literal,
-    remap_expr_children, visit_expr_children,
+    is_emittable_expr, remap_expr_children, visit_expr_children,
 };
 use super::type_infer::infer_all_expr_types;
 
@@ -257,7 +257,9 @@ fn can_hoist(
     budget: &mut usize,
 ) -> bool {
     if !scan.emitted.contains(&value) {
-        return true;
+        // Statement results (`Call`, subgroup, atomic, ...) are never in an `Emit` range, so the
+        // scan cannot tell whether the arm produced them; never lift them.
+        return !is_statement_result(&func.expressions[value]);
     }
     if *budget == 0 || !is_safe_arm_emitted_expr(func, value, &scan.written, st) {
         return false;
@@ -268,6 +270,20 @@ fn can_hoist(
         ok = ok && can_hoist(c, func, st, scan, budget);
     });
     ok
+}
+
+fn is_statement_result(expr: &Expression) -> bool {
+    !is_emittable_expr(expr)
+        && !matches!(
+            expr,
+            Expression::Literal(_)
+                | Expression::Constant(_)
+                | Expression::Override(_)
+                | Expression::ZeroValue(_)
+                | Expression::FunctionArgument(_)
+                | Expression::GlobalVariable(_)
+                | Expression::LocalVariable(_)
+        )
 }
 
 /// Re-evaluate `value` before the `If` (see [`can_hoist`]), appending clones in post-order.

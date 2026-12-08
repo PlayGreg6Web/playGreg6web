@@ -29,6 +29,7 @@ fn validate_and_emit(module: &Module) -> String {
 fn run(body: &str) -> (Vec<String>, String) {
     let src = format!(
         "@group(0) @binding(0) var<storage, read_write> buf: array<u32, 8>;\n\
+         fn helper(v: u32) -> u32 {{ buf[7] = v; return v * 5u; }}\n\
          @compute @workgroup_size(1)\n\
          fn main(@builtin(local_invocation_index) i: u32) {{\n{body}}}\n"
     );
@@ -278,4 +279,20 @@ fn sequential_ifs_chain_into_selects() {
     // earlier store in its block and is lifted as `select(x, x + 1u, c)`.
     assert!(!has_x(&locals), "{locals:?}\n{wgsl}");
     assert!(wgsl.contains("buf[4] = select(_e18, (_e18 + 1u), _e21);"), "{wgsl}");
+}
+
+#[test]
+fn call_result_inside_the_arm_is_not_lifted() {
+    // The call's result comes from a statement in the arm, not from an `Emit`.
+    let (locals, wgsl) = run("    var x: u32;
+    if (i > 1u) {
+        buf[2] = 5u;
+        x = helper(i);
+    } else {
+        buf[3] = 6u;
+        x = 2u;
+    }
+    buf[4] = x;
+");
+    assert!(has_x(&locals), "{locals:?}\n{wgsl}");
 }
