@@ -47,7 +47,7 @@ Start by reading [docs/ROADMAP.md](./docs/ROADMAP.md) for the current milestone,
   - `node --check` on modified JS files and `node --test tests/*.mjs`
   - `ctest` on `runtime/` if CMake is installed
   - `git status` confirming zero game files, dumps, or `.env` are staged
-- **Coordination:** Post sanitized findings (counts, hashes, file/line root causes, visual checkpoint results — never game data or local paths) on the active GitHub issue (`#2419` or the specific Phase issue).
+- **Coordination:** Post sanitized findings (counts, hashes, file/line root causes, visual checkpoint results — never game data or local paths) on the active Phase issue for that work.
 
 ---
 
