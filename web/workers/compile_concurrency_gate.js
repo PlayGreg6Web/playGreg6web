@@ -1314,13 +1314,13 @@
    * Build the default browser `shouldDeferStart` predicate for `AsyncPipelineCache` (#2419).
    * Speculative/background compiles defer while blocking GPU readbacks are in flight so Chrome's
    * GPU process can drain `mapAsync` promptly, while non-blocking speculative readbacks never
-   * throttle compilation and demand-priority jobs retain at least 1 compile slot.
+   * throttle compilation and demand-priority jobs retain up to 2 compile slots by default.
    */
-  function createReadbackDeferPredicate(host, maxDemandInFlight = 1) {
+  function createReadbackDeferPredicate(host, maxDemandInFlight = 2) {
     const demandCap =
       typeof maxDemandInFlight === 'number' && Number.isFinite(maxDemandInFlight) && maxDemandInFlight >= 0
         ? Math.floor(maxDemandInFlight)
-        : 1;
+        : 2;
     return () => {
       if (!host || typeof host !== 'object') {
         return false;

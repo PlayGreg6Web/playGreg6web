@@ -37,8 +37,9 @@ test('AsyncPipelineCache skips slowCompileYieldMs backoff when DEMAND jobs are q
   });
   try {
     assert.equal(cache._computeInterCompileDelayMs(250), 96, 'speculative-only uses slowCompileYieldMs');
+    assert.equal(cache._computeInterCompileDelayMs(20), 4, 'fast speculative uses interCompileYieldMs');
     cache._queuedDemandCount = 1;
-    assert.equal(cache._computeInterCompileDelayMs(250), 4, 'queued DEMAND caps delay to interCompileYieldMs');
+    assert.equal(cache._computeInterCompileDelayMs(250), 0, 'queued DEMAND with free slot skips interCompileYieldMs stall');
   } finally {
     cache.destroy();
   }

@@ -51,7 +51,7 @@ const DEFAULT_COMPILE_STALL_THRESHOLD_MS = 16;
 const DEFAULT_COMPILE_LATENCY_RING_SIZE = 128;
 const DEFAULT_MAX_QUARANTINED_PIPELINES = 512;
 const DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES = 4096;
-const DEFAULT_MAX_CACHED_PIPELINES = 2048;
+const DEFAULT_MAX_CACHED_PIPELINES = 4096;
 const DEFAULT_MAX_CONSECUTIVE_RENDERS_BEFORE_COMPUTE = 4;
 const DEFAULT_COMPUTE_STARVATION_MS = 500;
 const DEFAULT_MEGA_SHADER_WGSL_BYTES = 512 * 1024;
@@ -2354,23 +2354,28 @@ class AsyncPipelineCache {
   }
 
   _pickBestDemandJob(heap, nonMegaOnly = false, deferMegaCompute = false, freshOnly = false) {
-    const preferNonMega = nonMegaOnly || this._queuedDemandNonMegaCount > 0;
+    const forceCritMega = !nonMegaOnly && this._queuedCriticalMegaCount > 0 && this._criticalMegaBypassBoundReached();
+    const preferNonMega = nonMegaOnly || (!forceCritMega && this._queuedDemandNonMegaCount > 0);
     const budget = freshOnly ? this._pipelineBudget : null;
-    let bestDemand = null;
+    let bestDemand = null, bestCritMega = null;
     for (let i = 0; i < heap.length; i += 1) {
       const cand = heap[i];
-      if (!isDemandJob(cand)) continue;
-      if (budget !== null && !budget.isFreshDemand(cand)) continue;
-      if (deferMegaCompute && isMegaComputeJob(cand)) continue;
+      if (!isDemandJob(cand) || (budget !== null && !budget.isFreshDemand(cand)) || (deferMegaCompute && isMegaComputeJob(cand))) continue;
+      if (forceCritMega && isCriticalMegaJob(cand) && (bestCritMega === null || jobHasHigherPriority(cand, bestCritMega))) bestCritMega = cand;
       if (cand.isMegaShader && (preferNonMega || this._megaBlocked())) continue;
       if (bestDemand === null || jobHasHigherPriority(cand, bestDemand)) bestDemand = cand;
     }
+    if (bestCritMega !== null && (!bestDemand || !bestDemand.isSwapchainTarget)) {
+      if (this._megaBlocked()) return null;
+      bestDemand = bestCritMega;
+    }
     if (bestDemand === null) return null;
-    const fair = budget === null ? this._maybePickSymmetricFairCounterpart(heap, bestDemand) : null;
-    if (fair !== null) return fair;
-    this._removeQueuedJob(bestDemand);
-    this._updateFairRenderCounter(bestDemand);
-    return bestDemand;
+    const fair = !bestDemand.isMegaShader && budget === null ? this._maybePickSymmetricFairCounterpart(heap, bestDemand) : null;
+    const picked = fair !== null ? fair : bestDemand;
+    if (fair === null) { this._removeQueuedJob(picked); this._updateFairRenderCounter(picked); }
+    if (picked.isMegaShader) this._criticalMegaBypasses = 0;
+    else if (!nonMegaOnly && this._queuedCriticalMegaCount > 0 && !picked.isSwapchainTarget) this._criticalMegaBypasses += 1;
+    return picked;
   }
 
   _pickNextJob() {
@@ -2384,9 +2389,7 @@ class AsyncPipelineCache {
     if (lazyHold || this._speculativeInFlight >= this._maxSpeculativeConcurrent) {
       if (this._queuedDemandCount <= 0) return null;
       const top = heap[0];
-      if (this._megaBlocked() && top && isCriticalMegaJob(top) && !deferMegaCompute && this._queuedDemandNonMegaCount <= 0) {
-        return null;
-      }
+      if (this._megaBlocked() && top && isCriticalMegaJob(top) && !deferMegaCompute && this._queuedDemandNonMegaCount <= 0) return null;
       return this._pickBestDemandJob(heap, false, deferMegaCompute);
     }
 
@@ -2876,10 +2879,9 @@ class AsyncPipelineCache {
     const base = this._interCompileYieldMs;
     const slow = this._slowCompileYieldMs;
     if (base <= 0 && slow <= 0) return 0;
-    // Never freeze DEMAND / active-frame pipelines behind the 96 ms speculative slow-compile backoff.
-    if (slow > base && elapsedMs >= this._slowCompileThresholdMs && this._queuedDemandCount <= 0) {
-      return slow;
-    }
+    // Never stall active DEMAND backlog behind inter-compile or slow-compile speculative pacing.
+    if (this._queuedDemandCount > 0 && this._inFlight < this._concurrencyLimit) return 0;
+    if (slow > base && elapsedMs >= this._slowCompileThresholdMs && this._queuedDemandCount <= 0) return slow;
     return base;
   }
 

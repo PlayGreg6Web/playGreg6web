@@ -380,7 +380,7 @@ test('wgpu_present_surface: sequential readbacks reuse pooled staging buffers an
 // 3. Readback <-> compile starvation deadlock break tests
 // ---------------------------------------------------------------------------
 
-test('compile_concurrency_gate.createReadbackDeferPredicate: defers speculative compiles during readbacks while allowing 1 demand compile slot through', async () => {
+test('compile_concurrency_gate.createReadbackDeferPredicate: defers speculative compiles during readbacks while allowing 2 demand compile slots through', async () => {
   let fakeNow = 5000;
   let nextTimerId = 1;
   const scheduled = [];
@@ -417,44 +417,47 @@ test('compile_concurrency_gate.createReadbackDeferPredicate: defers speculative 
   assert.equal(dev.calls.length, 0, 'speculative pipelines defer while readbacks are in flight');
   assert.equal(scheduled.length, 1);
 
-  // 2. Enqueue 2 demand-priority pipelines while readbacks remain continuously in flight.
+  // 2. Enqueue 3 demand-priority pipelines while readbacks remain continuously in flight.
   const pDem1 = cache.compileRenderPipeline('dem_1', { label: 'dem_1' }, { priority: PIPELINE_PRIORITY_LANE.DEMAND });
   const pDem2 = cache.compileRenderPipeline('dem_2', { label: 'dem_2' }, { priority: PIPELINE_PRIORITY_LANE.DEMAND });
+  const pDem3 = cache.compileRenderPipeline('dem_3', { label: 'dem_3' }, { priority: PIPELINE_PRIORITY_LANE.DEMAND });
 
   // Fire the scheduled retry timer (simulating next 16 ms tick with readbacks STILL active).
   fakeNow += 16;
   scheduled.shift().fn();
 
-  // Exactly 1 demand compile slot proceeds immediately without waiting for maxDeferStartMs!
-  assert.equal(dev.calls.length, 1, '1 demand compile slot launches immediately despite continuous readbacks');
+  // Exactly 2 demand compile slots proceed immediately without waiting for maxDeferStartMs!
+  assert.equal(dev.calls.length, 2, '2 demand compile slots launch immediately despite continuous readbacks');
   assert.equal(dev.calls[0].descriptor.label, 'dem_1');
-  assert.equal(cache._inFlight, 1);
+  assert.equal(dev.calls[1].descriptor.label, 'dem_2');
+  assert.equal(cache._inFlight, 2);
 
-  // Resolve dem_1 while readbacks are STILL continuously active -> dem_2 starts immediately!
+  // Resolve dem_1 while readbacks are STILL continuously active -> dem_3 starts immediately!
   dev.calls[0].resolve();
   assert.equal((await pDem1).status, PIPELINE_STATUS.READY);
   await tick();
 
-  // If a retry timer was armed after slot 1 filled, fire it (still well below maxDeferStartMs).
-  while (scheduled.length > 0 && dev.calls.length < 2) {
+  while (scheduled.length > 0 && dev.calls.length < 3) {
     fakeNow += 16;
     scheduled.shift().fn();
   }
-  assert.equal(dev.calls.length, 2, '2nd demand compile proceeds as soon as 1st finishes, never starved');
-  assert.equal(dev.calls[1].descriptor.label, 'dem_2');
+  assert.equal(dev.calls.length, 3, '3rd demand compile proceeds as soon as a slot finishes, never starved');
+  assert.equal(dev.calls[2].descriptor.label, 'dem_3');
 
-  // Resolve dem_2 while readbacks are STILL active -> remaining speculative pipelines STILL defer!
+  // Resolve dem_2 and dem_3 while readbacks are STILL active -> remaining speculative pipelines STILL defer!
   dev.calls[1].resolve();
+  dev.calls[2].resolve();
   assert.equal((await pDem2).status, PIPELINE_STATUS.READY);
+  assert.equal((await pDem3).status, PIPELINE_STATUS.READY);
   await tick();
-  assert.equal(dev.calls.length, 2, 'speculative pipelines still defer once demand queue drains');
+  assert.equal(dev.calls.length, 3, 'speculative pipelines still defer once demand queue drains');
 
   // Clear readbacks and notify -> speculative pipelines immediately wake and compile!
   host._inFlightReadbackMaps = 0;
   cache.notifyExternalReady();
-  assert.equal(dev.calls.length, 4);
-  dev.calls[2].resolve();
+  assert.equal(dev.calls.length, 5);
   dev.calls[3].resolve();
+  dev.calls[4].resolve();
   assert.equal((await pSpec1).status, PIPELINE_STATUS.READY);
   assert.equal((await pSpec2).status, PIPELINE_STATUS.READY);
   await cache.whenIdle();

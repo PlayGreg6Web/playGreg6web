@@ -39,9 +39,9 @@
     maxModuleBytes: 96 * 1024 * 1024,
     maxInFlight: 4,
     maxAge: 3,
-    startDelayMs: 5000,
+    startDelayMs: 1500,
     pollMs: 50,
-    quietMs: 250,
+    quietMs: 100,
     saveIntervalMs: 60000,
     maxSaveDeferMs: 15000,
     logIntervalMs: 15000,
@@ -361,6 +361,7 @@
       const o = options && typeof options === 'object' ? options : {};
       const num = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
       this.enabled = o.enabled !== false;
+      this._recordAutoLayout = o.recordAutoLayout !== false;
       this._maxPipelines = Math.max(1, Math.floor(num(o.maxPipelines, DEFAULTS.maxPipelines)));
       this._maxModuleBytes = num(o.maxModuleBytes, DEFAULTS.maxModuleBytes);
       this._maxInFlight = Math.max(1, Math.min(HARD_MAX_IN_FLIGHT, Math.floor(num(o.maxInFlight, DEFAULTS.maxInFlight))));
@@ -431,7 +432,9 @@
       this._moduleInfo = new WeakMap(); // GPUShaderModule -> {code, hash, pack}
       this._bglInfo = new WeakMap(); // GPUBindGroupLayout -> {key, json, snapshot}
       this._layoutInfo = new WeakMap(); // GPUPipelineLayout -> {key, json, snapshot, bgls}
-      this._built = new Map(); // key -> prewarmed pipeline (kept alive until the title creates it)
+      this._built = new Map(); // key -> prewarmed pipeline (kept cached for sync handoff; cleared on device loss/destroy)
+      this._builtModules = new Set(); // module content keys referenced by pipelines in _built
+      this._builtPackKeys = new Set(); // normalized 16-hex pack keys referenced by pipelines in _built
       this._session = null; // objects prewarm created on this device, by content key
 
       // Bound hot-path ref callbacks (allocated once per instance, zero per-call closures).
@@ -496,7 +499,7 @@
         recorded: 0, unrecordedAuto: 0, unrecordedOther: 0, unrecordedReason: null, overBudget: 0,
         loaded: 0, loadedFrom: null, packLoaded: 0, loadError: null,
         prewarmStarted: 0, prewarmed: 0, prewarmFailed: 0,
-        hits: 0, titleFirst: 0, raced: 0, titleCreates: 0, titleCreatesDuringPrewarm: 0, pausedMs: 0,
+        hits: 0, titleHits: 0, titleSyncHits: 0, titleFirst: 0, raced: 0, titleCreates: 0, titleCreatesDuringPrewarm: 0, pausedMs: 0,
         firstPrewarmMs: null, lastPrewarmMs: null,
         saves: 0, savedEntries: 0, savedBytes: 0, saveError: null, deviceAttaches: 0,
         packMatch: null, packSkipped: 0, modulesCreated: 0, modulesRecreated: 0, modulesPeakLive: 0,
@@ -525,6 +528,7 @@
         this._orig = orig;
         this._session = { modules: new warmModules.WarmModulePool({ maxLive: this._maxLiveModules }), bgls: new Map(), layouts: new Map() };
         this._installWrappers(device, orig);
+        try { device.__playgta6WarmList = this; } catch (_) {}
         this.stats.deviceAttaches += 1;
         if (this.stats.deviceAttaches === 1) {
           this._attachMs = this._now();
@@ -618,11 +622,13 @@
         const fn = orig[name];
         if (!fn) continue;
         device[name] = function wrappedCreatePipeline(desc) {
+          let built = null;
           try {
-            self._noteTitlePipeline(kind, desc);
+            built = self._noteTitlePipeline(kind, desc);
           } catch (_) {
             // Recording must never disturb the executor.
           }
+          if (built) return isAsync ? Promise.resolve(built) : built;
           const target = this === undefined ? device : this;
           if (!isAsync) return fn.call(target, desc);
           const p = fn.call(target, desc);
@@ -650,9 +656,14 @@
           }
         }
       }
+      if (device && device.__playgta6WarmList === this) {
+        try { delete device.__playgta6WarmList; } catch (_) { device.__playgta6WarmList = null; }
+      }
       this._device = null;
       this._orig = null;
       this._built.clear();
+      this._builtModules.clear();
+      this._builtPackKeys.clear();
       this._releaseModules();
       this._session = null;
       this._titlePending = 0;
@@ -667,9 +678,9 @@
       this._lastTitleCreateMs = this._now();
       this.stats.titleCreates += 1;
       if (this._prewarmActive()) this.stats.titleCreatesDuringPrewarm += 1;
-      if (!desc || typeof desc !== 'object' || !desc.layout || desc.layout === 'auto') {
+      if (!desc || typeof desc !== 'object' || !desc.layout || (desc.layout === 'auto' && !this._recordAutoLayout)) {
         this.stats.unrecordedAuto += 1;
-        return;
+        return null;
       }
       const kindCode = kind === 'compute' ? KIND_COMPUTE : KIND_RENDER;
       SCRATCH_DEPS.length = 0;
@@ -683,17 +694,18 @@
           this.stats.unrecordedReason = String(err && err.message ? err.message : err).slice(0, 120);
           this._log(`first unrecorded pipeline (${this.stats.unrecordedReason})`);
         }
-        return;
+        return null;
       }
       const existing = this._pipelines.get(key);
       if (existing) {
         SCRATCH_DEPS.length = 0;
+        const built = this._built.get(key) || null;
+        if (built) this.stats.titleHits += 1;
         if (!existing.titleSeen) {
           existing.titleSeen = true;
           this._titleOrder.push(key);
           if (existing.state === 'built') {
             this.stats.hits += 1;
-            this._built.delete(key); // the title holds it now
           } else if (existing.state === 'inflight') {
             this.stats.raced += 1;
           } else if (existing.state === 'queued') {
@@ -701,7 +713,7 @@
           }
           this._markDirty();
         }
-        return;
+        return built;
       }
       if (this.stats.recorded >= this._maxPipelines) {
         SCRATCH_DEPS.length = 0;
@@ -740,6 +752,54 @@
       this._titleOrder.push(key);
       this.stats.recorded += 1;
       this._markDirty();
+      return null;
+    }
+
+    _hashModuleCode(code) {
+      return hashPrefixedString(0x6d, code);
+    }
+
+    _indexBuiltModules(json) {
+      if (typeof json !== 'string') return;
+      warmModules.moduleRefs(json, SCRATCH_MODULE_KEYS);
+      for (let i = 0; i < SCRATCH_MODULE_KEYS.length; i += 1) {
+        const mk = SCRATCH_MODULE_KEYS[i];
+        this._builtModules.add(mk);
+        const pk = this._modulePack.get(mk);
+        if (pk) this._builtPackKeys.add(pk);
+      }
+      SCRATCH_MODULE_KEYS.length = 0;
+    }
+
+    tryAcquireBuiltPipeline(kind, desc, device = this._device) {
+      if (!this.enabled || this._destroyed || !this._device || device !== this._device) return null;
+      if (this._built.size === 0 || !desc || typeof desc !== 'object') return null;
+      if (!desc.layout || (desc.layout === 'auto' && !this._recordAutoLayout)) return null;
+      const kindCode = kind === 'compute' ? KIND_COMPUTE : KIND_RENDER;
+      SCRATCH_DEPS.length = 0;
+      let key;
+      try {
+        key = hashDescriptor(kindCode === KIND_COMPUTE ? '1' : '0', desc, this._pipelineRefHash);
+      } catch (_) {
+        SCRATCH_DEPS.length = 0;
+        return null;
+      }
+      SCRATCH_DEPS.length = 0;
+      const pipeline = this._built.get(key);
+      if (!pipeline) return null;
+      this._lastTitleCreateMs = this._now();
+      this.stats.titleCreates += 1;
+      if (this._prewarmActive()) this.stats.titleCreatesDuringPrewarm += 1;
+      this.stats.titleHits += 1;
+      this.stats.titleSyncHits += 1;
+      const existing = this._pipelines.get(key);
+      if (existing && !existing.titleSeen) {
+        existing.titleSeen = true;
+        this._titleOrder.push(key);
+        this.stats.hits += 1;
+        this._markDirty();
+      }
+      return pipeline;
     }
 
     // ---- hook 2: prewarm on idle --------------------------------------------------------------------
@@ -1012,8 +1072,11 @@
           entry.state = 'built';
           this.stats.prewarmed += 1;
           this.stats.lastPrewarmMs = this._now();
-          // Keep it alive until the title creates the same descriptor (not across a device change).
-          if (!entry.titleSeen && this._device === dev) this._built.set(key, pipeline);
+          // Keep cached on this device for 0ms sync handoff & duplicate PSO IDs (cleared on device change/destroy).
+          if (this._device === dev && (this._built.has(key) || this._built.size < this._maxPipelines)) {
+            this._built.set(key, pipeline);
+            this._indexBuiltModules(entry.json);
+          }
         } else {
           entry.state = 'failed';
           this.stats.prewarmFailed += 1;
@@ -1084,14 +1147,15 @@
         let bytes = this._store ? await this._store.load(this._storeKey) : null;
         if (bytes) this.stats.loadedFrom = 'store';
         else if (this._url && (bytes = await this._fetchList(this._url))) this.stats.loadedFrom = 'url';
-        const n = bytes && bytes.byteLength > 0 ? this.loadWarmList(await maybeGunzip(bytes), 'list') : 0;
-        // Pack-shipped list: queued after the profile's (known keys skipped), same throttle and title-busy gate.
+        if (bytes && bytes.byteLength > 0) this.loadWarmList(await maybeGunzip(bytes), 'list');
+        // Pack-shipped list: always merge any missing entries (up to maxPipelines) after the profile's.
         const pack = this._packUrl ? await this._fetchList(this._packUrl).catch(() => null) : null;
         const parsed = pack && pack.byteLength > 0 ? decodeWarmList(await maybeGunzip(pack)) : null;
         if (parsed && !parsed.ok) this.stats.loadError = `pack: ${parsed.error}`;
-        else if (parsed && parsed.entries.filter((e) => e.kind <= KIND_COMPUTE).length > n) {
-          this.stats.packLoaded = this._queueEntries(parsed.entries, 'pack');
-          this.stats.loadedFrom = this.stats.loadedFrom ? `${this.stats.loadedFrom}+pack` : 'pack';
+        else if (parsed) {
+          const added = this._queueEntries(parsed.entries, 'pack');
+          this.stats.packLoaded = added;
+          if (added > 0) this.stats.loadedFrom = this.stats.loadedFrom ? `${this.stats.loadedFrom}+pack` : 'pack';
         }
         if (this.stats.loadedFrom) this._log(`loaded ${this.stats.loaded} pipelines from ${this.stats.loadedFrom}`);
       } catch (err) {
@@ -1357,6 +1421,8 @@
       attach(device, initPayload = {}) {
         if (warm) {
           warm.instrumentDevice(device);
+          const proc = typeof getProcessor === 'function' ? getProcessor() : null;
+          if (proc && typeof proc === 'object') proc._pipelineWarmList = warm;
           return;
         }
         if ((options && options.pipelineWarm === false) || initPayload.pipelineWarm === false) return;
@@ -1385,9 +1451,13 @@
           logger: (options && options.logger) || (typeof console !== 'undefined' ? console : null),
         });
         warm.instrumentDevice(device);
+        const proc = typeof getProcessor === 'function' ? getProcessor() : null;
+        if (proc && typeof proc === 'object') proc._pipelineWarmList = warm;
       },
       instrument(device) {
         if (warm) warm.instrumentDevice(device);
+        const proc = typeof getProcessor === 'function' ? getProcessor() : null;
+        if (warm && proc && typeof proc === 'object') proc._pipelineWarmList = warm;
       },
       get list() {
         return warm;

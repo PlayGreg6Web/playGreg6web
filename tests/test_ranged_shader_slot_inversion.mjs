@@ -74,7 +74,8 @@ test('baseline: an unmarked shader behind a backlog waits for the whole backlog 
   const { order, awaited } = enqueueBacklog(proc, 3, 77);
   assert.equal(await awaited, 77);
   assert.deepEqual(order.slice(-1), [77], 'without the mark the shader compiles last');
-  assert.ok(proc._rangedShaderCompileYields >= 3, 'the pump yielded to pipeline capacity per shader');
+  assert.ok(proc._rangedPumpStats.capacityYields >= 1, 'unmarked shader yielded to pipeline capacity');
+  assert.ok(proc._rangedShaderCompileYields >= 2, 'pump yielded across slice and pipeline capacity');
   proc.destroy();
 });
 
