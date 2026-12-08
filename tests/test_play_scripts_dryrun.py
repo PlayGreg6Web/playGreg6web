@@ -116,9 +116,9 @@ class PlayScriptsDryRunTests(unittest.TestCase):
                               PLAYGTA6_PREBUILT_DIR=str(self.tmp), LOCALAPPDATA=str(la))
         self.assertIn(f"[dry-run] run dir: {la / 'playgta6' / 'runs' / self.tmp.name / 'dry3'}", out)
         self.assertIn("--preset menu-to-ingame --name dry3 --play", out)
-        self.assertIn("-- --skip-shader 0x1d5ef96dc60f41ea", out)
-        self.assertEqual(out.count("--skip-shader"), 1)
-        self.assertIn("--overlay", out)
+        # The built-in -SafeSkips list is empty, so only --overlay follows `--`.
+        self.assertEqual(out.count("--skip-shader"), 0)
+        self.assertIn("-- --overlay", out)
 
     def _prewarm_fixture(self) -> Path:
         (self.tmp / "pg6_native_exec.exe").write_bytes(b"x")  # dry run only locates it

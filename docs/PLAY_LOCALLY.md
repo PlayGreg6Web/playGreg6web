@@ -52,8 +52,9 @@ Then
 `.\tools\play_native.ps1 -Prebuilt` starts it with `-TrustBuild` semantics (never builds) and prints the build's commit and
 how many commits it is behind `origin/main`. If commits since then touched `runtime/`, `recomp/`, `shaders/` or the boot harness, it also prints one "Prebuilt is N runtime commits behind" line plus the 3 newest subjects (`tools/prebuilt_stale.py`; informational only, never blocks or rebuilds). To use another folder: `$env:PLAYGTA6_PREBUILT_DIR = "D:\pg6-play"`.
 
-**Skipping shaders that hang the GPU.** `-SafeSkips` skips the known hang shader `0x1d5ef96dc60f41ea` (until the translator fix #2435
-lands); `-SkipShader h1,h2` adds your own (each becomes a `--skip-shader`), and `-ExtraArgs` passes any other
+**Skipping shaders that hang the GPU.** `-SafeSkips` skips the built-in list of known hang shaders in `play_native.ps1`
+(empty at present: the compute shader that hung before #2651 now runs in the 3D phase without a device loss);
+`-SkipShader h1,h2` adds your own (each becomes a `--skip-shader`), and `-ExtraArgs` passes any other
 `playgta6_boot` option through:
 
 ```powershell

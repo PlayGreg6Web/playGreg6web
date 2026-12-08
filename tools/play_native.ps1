@@ -17,7 +17,7 @@
   screenshots, dawn-cache, ...) under <dir> with the same subfolder names; individual overrides still win. tools\move_data_root.ps1 moves existing data.
   -BcpackTables <file>: your own BCPack table file (default $env:PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. The layout is checked first (tools/check_bcpack_tables.py), the harness logs "BCPack tables: ..." at startup. The repo never ships or creates the file: docs/BCPACK.md "How to enable".
   -BrowserProfile: playgta6_boot --browser-profile (env PG6_BROWSER_PROFILE=1 does the same): every knob that serves a Chrome Wasm64 ceiling at its browser-fitting value in one switch (table: runtime/guest/browser_profile.h); knobs you set yourself (-ExtraArgs, env) win; the boot report's browser_profile block lists the effective values. Off by default.
-  -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
+  -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script; empty at present). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
 .EXAMPLE
   .\tools\play_native.ps1 -Prebuilt -ShaderPack work\x.wgsl.pack -SafeSkips
 #>
@@ -60,13 +60,11 @@ param(
 # when the output is redirected (*>, 2>&1) or the script runs as a job. Native calls here are checked via $LASTEXITCODE, so do not
 # stop on stderr; cmdlets that must fail loudly carry -ErrorAction Stop and checks use throw.
 $ErrorActionPreference = "Continue"
-# Shaders whose draws hang the GPU; -SafeSkips skips them. Temporary: delete this list once the translator fix
-# (#2435) lands. Kept in one place so the hashes are not copied into docs or shell history.
-# Minimal set (two 1200 s boots, same build and pack): skipping only 0x1d5ef96dc60f41ea ran the full 1200 s without a
-# device loss; with no skips the title hit DXGI_ERROR_DEVICE_HUNG and the in-flight record's oldest incomplete submit
-# held 0x1d5ef96dc60f41ea (and none of the other 3 formerly skipped hashes; they only sat in newer submits).
-# 0x694fe11e60e62233 launches 0 workgroups (clamped x=0), so skipping it did nothing.
-$SafeSkipShaders = @("0x1d5ef96dc60f41ea")
+# Shaders whose draws hang the GPU; -SafeSkips skips them. Empty: the one compute shader that hung (DXGI_ERROR_DEVICE_HUNG,
+# #2531) loops on data-driven `!=` counts, and #2651 gave all its loops one shared per-invocation step budget. Three native
+# boots without skips (ROADMAP N3) ran it 235 times in the 3D phase, longest dispatch 43 ms, no device loss. Add a hash here
+# only with a boot that shows the hang.
+$SafeSkipShaders = @()
 if ($Help) {
     @"
 play_native.ps1: build (if stale) and play natively.
@@ -85,7 +83,7 @@ play_native.ps1: build (if stale) and play natively.
   -DataRoot DIR  keep all per-user data (caches, saves, prebuilt, ...) under DIR (env PLAYGTA6_DATA_ROOT; tools\move_data_root.ps1)
   -Prewarm       before playing: compile the pack's recorded pipelines into the play run's Dawn cache (pg6_native_exec --prewarm-only --title <exe name>; fails unless an earlier run recorded them). Docs: docs/PLAY_LOCALLY.md "Pipeline prewarm"
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
-  -SafeSkips     skip the known GPU-hang shader (until the translator fix #2435 lands)
+  -SafeSkips     skip the known GPU-hang shaders (none listed at present)
   -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay'); with -File a lone "--opt,v1,v2" or "--opt v1" string is split into args
   -NoBuild / -TrustBuild / -DryRun / -Name <run>
   -NoBootLock    do not take the machine-wide boot lock (one boot at a time per PC; docs/PLAY_LOCALLY.md)
