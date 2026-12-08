@@ -1214,6 +1214,7 @@
         stallTextureChurnInterval: initPayload.stallTextureChurnInterval ?? options.stallTextureChurnInterval,
         lazyPso: initPayload.lazyPso ?? options.lazyPso,
         pipelineBudget: initPayload.pipelineBudget ?? options.pipelineBudget, // #2419 ?pipelineBudget=N (0 = off)
+        compilePriority: initPayload.compilePriority ?? options.compilePriority, // #2419 ?compilePriority=demand
         prioritizeGraphics:
           initPayload.prioritizeGraphics !== undefined
             ? initPayload.prioritizeGraphics

@@ -384,7 +384,7 @@ export function bootstrapPlayGta6App(options = {}) {
       // #2419: opt-in synchronous build of pending compute pipelines instead of skipping dispatches.
       let computeNoSkip = null;
       // #2419: opt-in WebGPU call timing (web/workers/gpu_call_timing.js).
-      let gpuCallTiming = null, gpuObjLog = null, pipelineBudget = null; // #2419 gpu_call_timing / gpu_object_census / pipeline_memory_budget
+      let gpuCallTiming = null, gpuObjLog = null, pipelineBudget = null, compilePriority = null; // #2419 gpu_call_timing / gpu_object_census / pipeline_memory_budget / compile_demand_priority
       // #2419: opt-in submit-size cap (web/workers/gpu_submit_cap.js): dispatches per submit, 1..64.
       let submitCap = null;
       let submitBatch = null; // gpu_submit_batch.js: chunk command buffers per submit, 2..64 (default 8, 0 = off)
@@ -429,6 +429,8 @@ export function bootstrapPlayGta6App(options = {}) {
           gpuCallTiming = parseBooleanQueryFlag(v);
         } else if (lower === 'gpuobjlog') {
           gpuObjLog = parseBooleanQueryFlag(v);
+        } else if (lower === 'compilepriority') {
+          compilePriority = String(v).trim().toLowerCase() === 'demand' ? 'demand' : null;
         } else if (lower === 'pipelinebudget') {
           pipelineBudget = /^\d{1,6}$/.test(v) ? Number(v) : (parseBooleanQueryFlag(v) === false ? 0 : null);
         } else if (lower === 'submitcap' && /^\d{1,2}$/.test(v)) {
@@ -452,9 +454,9 @@ export function bootstrapPlayGta6App(options = {}) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmPack, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, bgFastPath, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming, gpuObjLog, pipelineBudget, submitCap, submitBatch, gpuPassTime, frameGraphTrace, shaderChurn, shaderModuleMb, wgslPackMeta, remapCache, twinLazy };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmPack, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, bgFastPath, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming, gpuObjLog, pipelineBudget, compilePriority, submitCap, submitBatch, gpuPassTime, frameGraphTrace, shaderChurn, shaderModuleMb, wgslPackMeta, remapCache, twinLazy };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmPack: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, bgFastPath: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null, gpuObjLog: null, pipelineBudget: null, submitCap: null, submitBatch: null, gpuPassTime: null, frameGraphTrace: null, shaderChurn: null, shaderModuleMb: null, wgslPackMeta: null, remapCache: null, twinLazy: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmPack: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, bgFastPath: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null, gpuObjLog: null, pipelineBudget: null, compilePriority: null, submitCap: null, submitBatch: null, gpuPassTime: null, frameGraphTrace: null, shaderChurn: null, shaderModuleMb: null, wgslPackMeta: null, remapCache: null, twinLazy: null };
     }
   })();
   const splashOverlayOptions =
@@ -964,6 +966,7 @@ export function bootstrapPlayGta6App(options = {}) {
     if (typeof skipShaderQuery.remapCache === 'number') fields.remapCache = skipShaderQuery.remapCache;
     if (skipShaderQuery.gpuCallTiming === true) fields.gpuCallTiming = true;
     if (skipShaderQuery.gpuObjLog === true) fields.gpuObjLog = true; if (typeof skipShaderQuery.pipelineBudget === 'number') fields.pipelineBudget = skipShaderQuery.pipelineBudget;
+    if (skipShaderQuery.compilePriority === 'demand') fields.compilePriority = 'demand'; // #2419 ?compilePriority=demand
     // #2419 ?presentPolicy=always|lastGood|lastGoodAny, ?presentHoldMs=N, ?presentHoldFrames=N, ?pipelineWaitMs=X, ?pipelineWaitAll=1.
     try {
       const qs = String(rawUrlSearch || '');

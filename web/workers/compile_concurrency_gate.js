@@ -77,6 +77,21 @@
     return null;
   }
 
+  // Demand-scored compile order (#2419, compile_demand_priority.js, ?compilePriority=demand); null when unavailable.
+  function resolveDemandPriorityModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6CompileDemandPriority) return globalThis.PlayGta6CompileDemandPriority;
+    try {
+      if (typeof importScripts === 'function') {
+        importScripts('./compile_demand_priority.js');
+        return (typeof globalThis !== 'undefined' && globalThis.PlayGta6CompileDemandPriority) || null;
+      }
+      if (typeof require === 'function') return require('./compile_demand_priority.js');
+    } catch (_) {
+      // Optional sibling module.
+    }
+    return null;
+  }
+
   const GATE_PRIORITY = Object.freeze({
     BACKGROUND: -10,
     PREWARM: -10,
@@ -1285,6 +1300,9 @@
       asyncCacheOpts.pipelineBudget = budget;
       host._pipelineBudget = budget;
     }
+    const demandMod = opts && opts.compilePriority ? resolveDemandPriorityModule() : null;
+    const demandPriority = demandMod ? demandMod.create(opts) : null;
+    if (demandPriority) asyncCacheOpts.demandPriority = demandPriority;
     return asyncCacheOpts;
   }
 

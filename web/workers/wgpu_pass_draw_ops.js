@@ -10,6 +10,7 @@
 (function (root) {
   const PREINTERNED_RENDER_PASS_LABELS = Object.freeze(Array.from({ length: 32 }, (_, i) => `render_${i}`));
   const PREINTERNED_COMPUTE_PASS_LABELS = Object.freeze(Array.from({ length: 32 }, (_, i) => `compute_${i}`));
+  const SWAPCHAIN_DEMAND_OPTS = Object.freeze({ isSwapchainPass: true });
   function canWritePassTimestamp(pt) {
     return Boolean(pt && typeof pt.getPassTimestampWrites === 'function' && (typeof pt.hasSlot !== 'function' || pt.hasSlot()));
   }
@@ -495,7 +496,9 @@
       // tonemapping) to the same DEMAND/CRITICAL priority as actively-drawn render pipelines
       // so 3D compute passes never starve behind hundreds of DEMAND material render pipelines.
       if (typeof asyncCache.promoteOnDraw === 'function') {
-        asyncCache.promoteOnDraw(pipelineId, targetKind);
+        // compile_demand_priority.js (?compilePriority=demand): draws in the swapchain pass feed the final image.
+        const ps = asyncCache.demandPriority && targetKind === 'render' ? processor._presentState : null;
+        asyncCache.promoteOnDraw(pipelineId, targetKind, ps && ps.activeRenderPassIsSwapchain === true ? SWAPCHAIN_DEMAND_OPTS : null);
       } else if (typeof asyncCache.promote === 'function') {
         asyncCache.promote(pipelineId, 'critical', targetKind);
       }

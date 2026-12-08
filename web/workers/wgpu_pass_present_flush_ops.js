@@ -942,6 +942,7 @@
         processor.frameCount += 1;
         processor._presentCount += 1;
         if (processor._pipelineBudget) processor._pipelineBudget.onFrame();
+        const dpc = processor.asyncPipelineCache; if (dpc && dpc.demandPriority) { if (processor._presentState) processor._presentState.compileDemand = dpc.demandPriority; dpc.demandPriority.onFrame(dpc); } // compile_demand_priority.js
         if (processor._bgTrace) processor._bgTrace.noteFrame(processor);
         const curWidth =
           (swapchainTexture &&

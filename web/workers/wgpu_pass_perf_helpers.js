@@ -402,6 +402,7 @@
     const nextId = ((ps.activePassId | 0) + 1) | 0;
     ps.activePassId = nextId;
     invalidateDrawWatermarks(ps);
+    if (ps.compileDemand) ps.compileDemand.noteRenderPass(); // compile_demand_priority.js: earlier compute feeds this pass
     return nextId;
   }
 

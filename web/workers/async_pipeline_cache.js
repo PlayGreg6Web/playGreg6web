@@ -598,10 +598,7 @@ function makeDedupeMapKey(kind, dedupeKey) {
 }
 
 function defaultNow() {
-  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-    return performance.now();
-  }
-  return Date.now();
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
 }
 
 /**
@@ -653,16 +650,13 @@ function toError(err) {
   return new Error(String(err));
 }
 
-function createEmptyLaneCounts() {
-  return { urgent: 0, high: 0, normal: 0, low: 0, background: 0 };
-}
-
-function createEmptyTierCounts() {
-  return { critical: 0, high: 0, normal: 0, background: 0 };
-}
+function createEmptyLaneCounts() { return { urgent: 0, high: 0, normal: 0, low: 0, background: 0 }; }
+function createEmptyTierCounts() { return { critical: 0, high: 0, normal: 0, background: 0 }; }
 
 const _demandProbe = { kind: 'render', wgslBytes: null, isSwapchainTarget: false, priority: null };
 function jobHasHigherPriority(a, b) {
+  // compile_demand_priority.js (#2419, ?compilePriority=demand): per-frame demand ranks order DEMAND jobs.
+  if (a.demandRank !== b.demandRank && a.demandRank !== undefined && b.demandRank !== undefined) return a.demandRank > b.demandRank;
   return swapchainPriority ? swapchainPriority.jobHasHigherPriority(a, b) : (a.priority > b.priority || (a.priority === b.priority && a.seq < b.seq));
 }
 
@@ -846,6 +840,7 @@ class AsyncPipelineCache {
     shouldDeferStart = null,
     lazyPsoPolicy = null,
     pipelineBudget = null,
+    demandPriority = null,
     slotPolicy = null,
     deferStartRetryMs,
     maxDeferStartMs,
@@ -909,6 +904,7 @@ class AsyncPipelineCache {
     this._lazyPso = lazyPsoPolicy && typeof lazyPsoPolicy.holdSpeculative === 'function' ? lazyPsoPolicy : null;
     // pipeline_memory_budget.js (#2419): over budget or with a deep demand queue only fresh-demand compiles start.
     this._pipelineBudget = pipelineBudget && typeof pipelineBudget.shouldHold === 'function' ? pipelineBudget : null;
+    this.demandPriority = demandPriority && typeof demandPriority.onFrame === 'function' ? demandPriority : null; // compile_demand_priority.js
     this._deferStartRetryMs = Math.max(1, normalizePacingMs(deferStartRetryMs, 16));
     this._maxDeferStartMs = normalizePacingMs(maxDeferStartMs, 250);
     this._setTimeoutFn = typeof setTimeoutFn === 'function' ? setTimeoutFn : (typeof setTimeout === 'function' ? setTimeout : null);
@@ -1131,6 +1127,7 @@ class AsyncPipelineCache {
     const wasSwap = job.isSwapchainTarget;
     if (opts && (opts.swapchainTarget || opts.isSwapchainPass)) job.isSwapchainTarget = true;
     if (this._pipelineBudget !== null) this._pipelineBudget.stampDemand(job);
+    if (this.demandPriority !== null) this.demandPriority.noteDemand(job, opts);
     this._markQueuedJobDrawn(job);
     if (job.started) return false;
     if (this._promoteQueuedJob(job, this._resolveDemandPriority(job, opts))) { this._drawPreemptions += 1; return true; }
@@ -1696,6 +1693,7 @@ class AsyncPipelineCache {
       interCompileYields: this._interCompileYields,
       externalDeferYields: this._externalDeferYields,
       lazyPso: this._lazyPso !== null ? this._lazyPso.getStats() : null,
+      compileDemand: this.demandPriority !== null ? this.demandPriority.getStats() : null,
       dedupedCount: this._dedupedCount,
       coalescedCompiles: this._coalescedCompiles,
       inFlightDedupedCount: this._inFlightDedupedCount,
