@@ -1967,17 +1967,15 @@ public:
                      std::chrono::milliseconds cap, uint64_t* by_present, uint64_t* by_cap, uint64_t* lag_frames);
     // Publishes `value` (if executed) because a blocking wait needs it; true when it was pending.
     bool publish_for_wait(uint64_t value);
+    void note_readback_seq(uint64_t value, uint64_t seq);
+    uint64_t readback_seq_for(uint64_t value);
 
 private:
     void fire_events_locked(std::vector<uint64_t>* to_set);
     void publish_value_locked();
     void publish_locked(uint64_t value);
 
-    struct PendingSignal {
-        uint64_t value;
-        uint64_t epoch;
-        std::chrono::steady_clock::time_point at;
-    };
+    struct PendingSignal { uint64_t value; uint64_t epoch; std::chrono::steady_clock::time_point at; };
     std::atomic<uint64_t> value_;      // executed
     std::atomic<uint64_t> published_;  // what the title sees (word, GetCompletedValue)
     std::deque<PendingSignal> pending_;
@@ -1988,6 +1986,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::multimap<uint64_t, uint64_t> waits_;  // value -> event handle
+    FenceReadbackWatermarks rb_watermarks_;
 };
 
 class DescriptorHeap final : public ChildBase<IDescriptorHeapHost> {
@@ -2116,12 +2115,14 @@ public:
     void execute(const std::vector<uint64_t>& lists);
     // Holds an ExecuteCommandLists behind this queue's unmet Wait (d3d12_queue_wait.h); true when held.
     bool hold_execute(std::span<const uint64_t> lists);
+    void note_blocking_readback_seq(uint64_t seq);
     const GuestCommandQueueDesc& desc() const { return desc_; }
 
 private:
     void signal_now(Fence* fence, uint64_t value);  // Signal once this queue's waits are met
     GuestCommandQueueDesc desc_;
     std::atomic<bool> suspended_{false};
+    std::atomic<uint64_t> last_blocking_readback_seq_{0};
 };
 
 // ---------------------------------------------------------------------------------------------

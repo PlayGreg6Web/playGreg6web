@@ -2,22 +2,27 @@
 // CommandList::issue_readbacks() wired to non-blocking ReadbackGate + ComputeReadbackDedup.
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
 #include "gpu/compute_texture_readback.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_guest_resources.h"
+#include "gpu/d3d12_readback.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/gfx10_detile.h"
+#include "gpu/indirect_dispatch_split.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/stage_reflection.h"
+#include "gpu/state_bridge.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "os/vmem.h"
@@ -397,10 +402,243 @@ void test_wire_nonblocking_compute_readbacks_and_dedup() {
     CHECK(object_of<dg::CommandList>(cl_coal)->readback_count() == 1u);
     CHECK(dev->readbacks().reset() == 0u);
 }
+
+void test_fence_readback_watermarks_overflow() {
+    dg::FenceReadbackWatermarks wm;
+    CHECK(wm.max_seq() == 0u && wm.seq_for_locked(10u) == 0u);
+    wm.note_locked(1u, 0u);  // zero seq is ignored
+    CHECK(wm.max_seq() == 0u && wm.seq_for_locked(1u) == 0u);
+
+    // Distinct fence values track exact per-value watermarks (lower values do not over-wait).
+    wm.note_locked(1u, 10u);
+    wm.note_locked(1u, 12u);  // duplicate fence value coalesces to max seq
+    wm.note_locked(2u, 25u);
+    CHECK(wm.max_seq() == 25u);
+    CHECK(wm.seq_for_locked(0u) == 0u);
+    CHECK(wm.seq_for_locked(1u) == 12u);
+    CHECK(wm.seq_for_locked(2u) == 25u);
+    CHECK(wm.seq_for_locked(99u) == 25u);
+
+    // Overflow past kCapacity (64) preserves evicted max watermark cleanly.
+    dg::FenceReadbackWatermarks big;
+    for (uint64_t i = 1u; i <= dg::FenceReadbackWatermarks::kCapacity + 16u; ++i) {
+        big.note_locked(i, i * 10u);
+    }
+    CHECK(big.max_seq() == (dg::FenceReadbackWatermarks::kCapacity + 16u) * 10u);
+    // Evicted entries 1..16 had max seq 160; querying value 16 or 1 preserves at least 160.
+    CHECK(big.seq_for_locked(16u) == 160u);
+    CHECK(big.seq_for_locked(17u) == 170u);
+    CHECK(big.seq_for_locked(dg::FenceReadbackWatermarks::kCapacity + 16u) ==
+          (dg::FenceReadbackWatermarks::kCapacity + 16u) * 10u);
+}
+
+void test_per_queue_readback_dependency_and_cross_queue_wait() {
+    GuestHarness h;
+    dg::DeviceOptions opts{};
+    opts.defer_gpu_objects = false;
+    opts.fence_publish_lag = false;
+    opts.gpu_readback_hold = true;
+    opts.gpu_readback_timeout_ms = 60000;
+    opts.sink = [&h](const uint8_t* bytes, size_t size) { h.captured.insert(h.captured.end(), bytes, bytes + size); };
+    dx::set_device_options(std::move(opts));
+
+    uint8_t params[0x50] = {};
+    const uint32_t ver = 4;
+    std::memcpy(params, &ver, sizeof(ver));
+    const uint64_t dev_out = h.put<uint64_t>(0);
+    CHECK(static_cast<int32_t>(h.dcall(dx::export_address("D3D12XboxCreateDevice"),
+                                       {0, h.put_bytes(params, sizeof(params)), h.put(dg::IID_ID3D12Device11), dev_out})) == 0);
+    uint64_t dev_va = 0;
+    CHECK(com::read_guest(dev_out, dev_va) && dev_va != 0);
+    auto* dev = object_of<dg::Device>(dev_va);
+    CHECK(dev != nullptr);
+
+    const uint64_t queue_a = h.create_obj(dev_va, 8, {h.put(dg::GuestCommandQueueDesc{0, 0, 0, 0}), h.put(dg::IID_ID3D12CommandQueue)});
+    const uint64_t queue_b = h.create_obj(dev_va, 8, {h.put(dg::GuestCommandQueueDesc{0, 0, 0, 0}), h.put(dg::IID_ID3D12CommandQueue)});
+    const uint64_t fence_a = h.create_obj(dev_va, 36, {0, 0, h.put(dg::IID_ID3D12Fence)});
+    const uint64_t fence_b = h.create_obj(dev_va, 36, {0, 0, h.put(dg::IID_ID3D12Fence)});
+    const uint64_t alloc_va = h.create_obj(dev_va, 9, {0, h.put(dg::IID_ID3D12CommandAllocator)});
+
+    auto create_buf = [&](uint32_t heap_type, uint64_t width) -> uint64_t {
+        dg::GuestHeapProperties hp{};
+        hp.Type = heap_type;
+        dg::GuestResourceDesc bd{};
+        bd.Dimension = dg::ResourceDimension::Buffer;
+        bd.Width = width;
+        bd.Height = 1u;
+        bd.DepthOrArraySize = 1u;
+        bd.MipLevels = 1u;
+        bd.SampleCount = 1u;
+        bd.Layout = 1u;
+        const uint64_t out = h.put<uint64_t>(0);
+        CHECK(static_cast<int32_t>(h.vcall(dev_va, 27 /* CreateCommittedResource */,
+                                           {h.put(hp), 0, h.put(bd), 0x400, 0,
+                                            h.put(dg::IID_ID3D12Resource), out})) == 0);
+        uint64_t obj = 0;
+        CHECK(com::read_guest(out, obj) && obj != 0);
+        return obj;
+    };
+    const uint64_t gpu_buf = create_buf(dg::HeapType::Default, 256u);
+    const uint64_t rb_buf = create_buf(dg::HeapType::Readback, 256u);
+
+    auto make_rb_cl = [&](uint64_t dst_off, uint64_t src_off) -> uint64_t {
+        const uint64_t cl = h.create_obj(dev_va, 12, {0, 0, alloc_va, 0, h.put(dg::IID_ID3D12GraphicsCommandList)});
+        h.vcall(cl, 15 /* CopyBufferRegion */, {rb_buf, dst_off, gpu_buf, src_off, 32u});
+        CHECK(static_cast<int32_t>(h.vcall(cl, 9 /* Close */)) == 0);
+        return cl;
+    };
+
+    // 1. Queue A submits blocking readback #1 (seq=1) and signals fence_a=1 -> parked!
+    const size_t cap1 = h.captured.size();
+    const uint64_t cl_a1 = make_rb_cl(0u, 0u);
+    const uint64_t arr_a1[1] = {cl_a1};
+    h.vcall(queue_a, 35, {1, h.put_bytes(arr_a1, sizeof(arr_a1)), 0, 3});
+    CHECK(static_cast<int32_t>(h.vcall(queue_a, 16 /* Signal */, {fence_a, 1u})) == 0);
+    CHECK(h.vcall(fence_a, 8 /* GetCompletedValue */) == 0u);
+    CHECK(dev->readbacks().stats().signals_pending == 1u);
+
+    uint64_t rb_done_addr = 0u;
+    for (const Packet& p : decode_bytes(h.captured.data(), h.captured.size(), cap1)) {
+        if (p.opcode == GpuOpcode::ReadbackBuffer) {
+            const auto rb = pod<GpuReadbackBufferPayload>(p);
+            CHECK(p.flags == 0u && rb.seq == 1u);
+            rb_done_addr = rb.done_addr;
+        }
+    }
+    CHECK(rb_done_addr == dev->readbacks().done_address());
+
+    // 2. Queue B has NO readbacks -> Signal(fence_b, 1) completes IMMEDIATELY without parking!
+    CHECK(static_cast<int32_t>(h.vcall(queue_b, 16 /* Signal */, {fence_b, 1u})) == 0);
+    CHECK(h.vcall(fence_b, 8 /* GetCompletedValue */) == 1u);
+    CHECK(dev->readbacks().stats().signals_pending == 1u);
+
+    // 3. Queue A submits blocking readback #2 (seq=2) and signals fence_a=2 -> parked behind seq=2.
+    const uint64_t cl_a2 = make_rb_cl(64u, 64u);
+    const uint64_t arr_a2[1] = {cl_a2};
+    h.vcall(queue_a, 35, {1, h.put_bytes(arr_a2, sizeof(arr_a2)), 0, 3});
+    CHECK(static_cast<int32_t>(h.vcall(queue_a, 16 /* Signal */, {fence_a, 2u})) == 0);
+    CHECK(h.vcall(fence_a, 8 /* GetCompletedValue */) == 0u);
+    CHECK(dev->readbacks().stats().signals_pending == 2u);
+
+    // 4. Queue B calls Wait(fence_a, 1) then Signal(fence_b, 2). Even if QueueWaitGate drains early
+    //    (e.g. Present / timeout), Queue B MUST park fence_b=2 behind Queue A's seq=1 (NOT seq=2!).
+    CHECK(static_cast<int32_t>(h.vcall(queue_b, 17 /* Wait */, {fence_a, 1u})) == 0);
+    CHECK(static_cast<int32_t>(h.vcall(queue_b, 16 /* Signal */, {fence_b, 2u})) == 0);
+    CHECK(h.vcall(fence_b, 8 /* GetCompletedValue */) == 1u);
+    if (auto* qw = dev->queue_waits()) {
+        qw->drain();
+    }
+    CHECK(h.vcall(fence_b, 8 /* GetCompletedValue */) == 1u);
+    CHECK(dev->readbacks().stats().signals_pending == 3u);
+
+    // 5. Complete ONLY seq=1: fence_a reaches 1 AND fence_b reaches 2 (independent of seq=2 still pending!).
+    report_done_seq(rb_done_addr, 1u);
+    for (int i = 0; i < 200 && (h.vcall(fence_a, 8) < 1u || h.vcall(fence_b, 8) < 2u); ++i) {
+        dev->readbacks().poll();
+        if (h.vcall(fence_a, 8) < 1u || h.vcall(fence_b, 8) < 2u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    CHECK(h.vcall(fence_a, 8 /* GetCompletedValue */) == 1u);
+    CHECK(h.vcall(fence_b, 8 /* GetCompletedValue */) == 2u);
+    CHECK(dev->readbacks().stats().signals_pending == 1u);
+
+    // 6. Complete seq=2: fence_a advances to 2 and all parked signals drain cleanly.
+    report_done_seq(rb_done_addr, 2u);
+    for (int i = 0; i < 200 && h.vcall(fence_a, 8) < 2u; ++i) {
+        dev->readbacks().poll();
+        if (h.vcall(fence_a, 8) < 2u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    CHECK(h.vcall(fence_a, 8 /* GetCompletedValue */) == 2u);
+    CHECK(dev->readbacks().stats().signals_pending == 0u);
+    CHECK(dev->readbacks().reset() == 0u);
+}
+
+void test_indirect_split_oversize_readback_nonblocking_flag() {
+    gpu::indirect_split::reset_for_testing();
+    gpu::indirect_split::readback().set_interval(1u);
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    auto next_id = std::make_shared<uint32_t>(7000u);
+    gpu::bridge::BridgeOptions bopts{};
+    bopts.id_allocator = [next_id]() mutable { return (*next_id)++; };
+    gpu::bridge::StateBridgeDevice device(heaps, bopts, &states);
+
+    constexpr uint32_t kArgsBuf = 410u;
+    constexpr uint32_t kUavOut = 420u;
+    device.register_buffer(kArgsBuf, 0x400000u, 4096u);
+    device.register_buffer(kUavOut, 0x450000u, 4096u);
+
+    constexpr uint64_t kCs = 0xC555ull;
+    device.register_shader_module(kCs, 31u);
+
+    d3d::RootSignatureDesc rs;
+    d3d::RootParameterDesc uav_param;
+    uav_param.parameter_type = d3d::RootParameterType::Uav;
+    uav_param.shader_register = 0u;
+    rs.parameters.push_back(uav_param);
+    d3d::RootSignature root;
+    CHECK(d3d::RootSignature::build(rs, &root).ok());
+
+    gpu::bridge::PipelineLayoutDesc layout;
+    gpu::bridge::GroupLayoutDesc group;
+    GpuBindGroupLayoutEntry le{};
+    le.binding = 0u;
+    le.visibility = GpuShaderStageBits::Compute;
+    le.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+    le.binding_type = static_cast<uint8_t>(GpuBufferBindingType::Storage);
+    d3d::ShaderBinding j;
+    j.binding = 0u;
+    j.register_class = d3d::DescriptorRangeType::Uav;
+    j.shader_register = 0u;
+    group.bindings.push_back({le, j});
+    layout.groups.push_back(group);
+    device.register_pipeline_layout(kCs, 0u, layout);
+
+    pso::D3D12ComputePsoDesc cdesc{};
+    cdesc.cs = kCs;
+    cdesc.root_signature_id = 19u;
+    auto cpso = device.create_compute_pipeline_state(cdesc, &root);
+    CHECK(cpso != nullptr);
+
+    gpu::CommandEncoder enc;
+    gpu::bridge::CommandListBridge list(device, enc);
+    CHECK(list.SetComputeRootSignature(&root) == d3d::Status::Ok);
+    list.SetComputePipelineState(cpso.get());
+    CHECK(list.SetComputeRootUnorderedAccessView(0u, 0x450000u) == d3d::Status::Ok);
+
+    gpu::bridge::IndirectExecution exec{};
+    exec.kind = gpu::bridge::IndirectKind::Dispatch;
+    exec.max_count = 1u;
+    exec.stride = 12u;
+    exec.args_buffer = kArgsBuf;
+    CHECK(list.ExecuteIndirect(exec));
+    list.Close();
+
+    uint32_t oversize_rb_count = 0u;
+    for (const Packet& p : decode_bytes(enc.data(), enc.size(), 0u)) {
+        if (p.opcode == GpuOpcode::ReadbackBuffer) {
+            const auto rb = pod<GpuReadbackBufferPayload>(p);
+            if (rb.size == gpu::indirect_split::kStatsWords * 4u) {
+                ++oversize_rb_count;
+                CHECK((p.flags & kGpuPacketFlagNonBlockingReadback) != 0u);
+                CHECK(rb.dst_addr != 0u && rb.done_addr != 0u && rb.seq != 0u);
+            }
+        }
+    }
+    CHECK(oversize_rb_count == 1u);
+    gpu::indirect_split::readback().set_interval(gpu::indirect_split::kDefaultReadbackInterval);
+}
 }  // namespace
 
 int main() {
     test_wire_nonblocking_compute_readbacks_and_dedup();
+    test_fence_readback_watermarks_overflow();
+    test_per_queue_readback_dependency_and_cross_queue_wait();
+    test_indirect_split_oversize_readback_nonblocking_flag();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_wire_nonblocking_compute_readbacks: %d failure(s)\n", g_failures);
         return 1;

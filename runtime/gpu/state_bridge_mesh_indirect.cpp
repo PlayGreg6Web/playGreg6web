@@ -690,7 +690,7 @@ void CommandListBridge::mesh_compute_epilogue(ComputePipelineState* stage,
         GpuReadbackBufferPayload rb{};
         uint32_t stats_buffer = 0;
         if (device_.rt_fault_readback_begin(&rb, &stats_buffer)) {
-            Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), stats_buffer);
+            Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), stats_buffer, kGpuPacketFlagNonBlockingReadback);
         }
     }
     emit_compute_redirects_out(

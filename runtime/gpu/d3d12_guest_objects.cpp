@@ -3034,6 +3034,22 @@ bool Fence::publish_for_wait(uint64_t value) {
     return was_pending;
 }
 
+void Fence::note_readback_seq(uint64_t value, uint64_t seq) {
+    if (seq == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    rb_watermarks_.note_locked(value, seq);
+}
+
+uint64_t Fence::readback_seq_for(uint64_t value) {
+    if (rb_watermarks_.max_seq() == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return rb_watermarks_.seq_for_locked(value);
+}
+
 void Fence::publish_due(uint64_t present_epoch, uint32_t min_lag_frames, std::chrono::steady_clock::time_point now,
                         std::chrono::milliseconds cap, uint64_t* by_present, uint64_t* by_cap, uint64_t* lag_frames) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -3098,6 +3114,16 @@ CommandQueue::~CommandQueue() {
     device_->queues.fetch_sub(1);
 }
 
+void CommandQueue::note_blocking_readback_seq(uint64_t seq) {
+    if (seq == 0) {
+        return;
+    }
+    uint64_t prev = last_blocking_readback_seq_.load(std::memory_order_acquire);
+    while (seq > prev && !last_blocking_readback_seq_.compare_exchange_weak(
+                             prev, seq, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+}
+
 HResult CommandQueue::Signal(InterfaceArg<IFenceHost> fence, uint64_t value) {
     if (!fence) {
         device_->note_bad_argument("ID3D12CommandQueue::Signal: invalid fence " + hex(fence.va()));
@@ -3106,12 +3132,14 @@ HResult CommandQueue::Signal(InterfaceArg<IFenceHost> fence, uint64_t value) {
     // Work is handed to the GPU process at ExecuteCommandLists time and executes in submission
     // order; the runtime has no GPU completion feedback, so a queue signal completes when it is
     // issued (everything submitted before it has been handed off). The exception is read-back
-    // (G66): a signal behind an outstanding read-back is held until its bytes are in guest memory.
+    // (G66): a signal behind an outstanding blocking read-back on this queue (or propagated via
+    // cross-queue Wait) is held until its bytes are in guest memory.
     auto* f = static_cast<Fence*>(fence.get());
     if (QueueWaitGate* gate = device_->queue_waits(); gate != nullptr && gate->any_held()) {
         QueueWaitGate::Op op = [keep_q = com::Ref<CommandQueue>::share(this), keep_f = com::Ref<Fence>::share(f),
                                 value] { keep_q->signal_now(keep_f.get(), value); };
         if (gate->defer(this, op)) {
+            f->note_readback_seq(value, last_blocking_readback_seq_.load(std::memory_order_acquire));
             return kSOk;  // ordered behind this queue's unmet Wait
         }
     }
@@ -3121,9 +3149,15 @@ HResult CommandQueue::Signal(InterfaceArg<IFenceHost> fence, uint64_t value) {
 
 void CommandQueue::signal_now(Fence* f, uint64_t value) {
     Device* device = device_.get();
-    if (device->readbacks().park([keep = com::Ref<Fence>::share(f), device, value] {
-            keep->signal_from_queue(value, device->present_epoch());
-        })) {
+    const uint64_t required_seq = last_blocking_readback_seq_.load(std::memory_order_acquire);
+    if (required_seq != 0) {
+        f->note_readback_seq(value, required_seq);
+    }
+    if (device->readbacks().park_for_seq(
+            [keep = com::Ref<Fence>::share(f), device, value] {
+                keep->signal_from_queue(value, device->present_epoch());
+            },
+            required_seq)) {
         return;
     }
     f->signal_from_queue(value, device->present_epoch());
@@ -3137,13 +3171,22 @@ HResult CommandQueue::Wait(InterfaceArg<IFenceHost> fence, uint64_t value) {
     // Submissions are executed in order on one GPU timeline; a GPU wait for a value not signalled
     // yet cannot be expressed in the packet stream, so this queue's later work is held until it is
     // (d3d12_queue_wait.h). A queue wait for an executed value is satisfied (and publishes it, as a
-    // blocking wait).
+    // blocking wait). Propagate any blocking readback watermark attached to the fence value so
+    // cross-queue Signal dependencies stay 100% ordered even if the queue wait releases early.
     auto* f = static_cast<Fence*>(fence.get());
+    note_blocking_readback_seq(f->readback_seq_for(value));
     if (f->executed_value() >= value && f->publish_for_wait(value)) {
         device_->count(xbox::Counter::FencePublishesByWait);
     }
     if (QueueWaitGate* gate = device_->queue_waits()) {
-        gate->wait(this, [keep = com::Ref<Fence>::share(f), value] { return keep->executed_value() >= value; },
+        gate->wait(this,
+                   [keep_q = com::Ref<CommandQueue>::share(this), keep_f = com::Ref<Fence>::share(f), value] {
+                       if (keep_f->executed_value() < value) {
+                           return false;
+                       }
+                       keep_q->note_blocking_readback_seq(keep_f->readback_seq_for(value));
+                       return true;
+                   },
                    "fence " + hex(fence.va()) + " value " + std::to_string(value));
     } else if (f->executed_value() < value) {
         device_->note_bad_argument("ID3D12CommandQueue::Wait: fence value " + std::to_string(value) +

@@ -156,6 +156,71 @@ struct ReadbackBufferCoalesceState {
     }
 };
 
+// Bounded per-Fence mapping from signaled fence values to blocking readback sequence watermarks
+// so CommandQueue::Wait(fence, val) propagates exact cross-queue readback dependencies into the
+// waiting queue's last_blocking_readback_seq_ without over-parking unrelated queues (#2419).
+class FenceReadbackWatermarks {
+public:
+    static constexpr size_t kCapacity = 64;
+
+    uint64_t max_seq() const noexcept { return max_seq_.load(std::memory_order_acquire); }
+
+    // Caller holds Fence::mutex_.
+    void note_locked(uint64_t fence_value, uint64_t readback_seq) noexcept {
+        if (readback_seq == 0) {
+            return;
+        }
+        if (count_ > 0) {
+            const size_t prev_idx = (write_idx_ + kCapacity - 1u) % kCapacity;
+            if (entries_[prev_idx].fence_value == fence_value) {
+                if (readback_seq > entries_[prev_idx].readback_seq) {
+                    entries_[prev_idx].readback_seq = readback_seq;
+                    if (readback_seq > max_seq_.load(std::memory_order_relaxed)) {
+                        max_seq_.store(readback_seq, std::memory_order_release);
+                    }
+                }
+                return;
+            }
+        }
+        if (count_ == kCapacity) {
+            const uint64_t evicted = entries_[write_idx_].readback_seq;
+            if (evicted > evicted_max_seq_) {
+                evicted_max_seq_ = evicted;
+            }
+        } else {
+            ++count_;
+        }
+        entries_[write_idx_] = Entry{fence_value, readback_seq};
+        write_idx_ = (write_idx_ + 1u) % kCapacity;
+        if (readback_seq > max_seq_.load(std::memory_order_relaxed)) {
+            max_seq_.store(readback_seq, std::memory_order_release);
+        }
+    }
+
+    // Caller holds Fence::mutex_. Returns the max readback seq associated with any signaled fence
+    // value <= `fence_value` (preserving the max evicted watermark on ring overflow).
+    uint64_t seq_for_locked(uint64_t fence_value) const noexcept {
+        uint64_t best = evicted_max_seq_;
+        for (size_t i = 0; i < count_; ++i) {
+            if (entries_[i].fence_value <= fence_value && entries_[i].readback_seq > best) {
+                best = entries_[i].readback_seq;
+            }
+        }
+        return best;
+    }
+
+private:
+    struct Entry {
+        uint64_t fence_value = 0;
+        uint64_t readback_seq = 0;
+    };
+    std::array<Entry, kCapacity> entries_{};
+    size_t count_ = 0;
+    size_t write_idx_ = 0;
+    uint64_t evicted_max_seq_ = 0;
+    std::atomic<uint64_t> max_seq_{0};
+};
+
 // Categorises GPU -> CPU readbacks tracked in the non-blocking readback ring.
 enum class ReadbackKind : uint8_t {
     Buffer = 0,

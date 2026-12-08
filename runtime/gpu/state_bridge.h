@@ -1918,7 +1918,7 @@ public:
     }
 
     // G66 read-back: ends the open render pass (pending clears first) and emits ReadbackBuffer / ReadbackTexture.
-    size_t Readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id);
+    size_t Readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id, uint16_t packet_flags = 0);
     // Query packets (kGpuOpcodeQuery / kGpuOpcodeResolveQuery); `ends_pass` ends any open render pass first.
     void QueryPacket(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id, bool ends_pass);
     // GPU-ordered compute copy & UAV buffer clear passes (#2419).

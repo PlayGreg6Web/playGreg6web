@@ -471,9 +471,10 @@ public:
     // Its packets are in the submission stream (bridge::CommandListBridge::mark_submitted).
     void mark_submitted() { bridge_.mark_submitted(); }
     size_t immediate_write_count() const { return immediate_writes_.size(); }
-    // G66: numbers this list's read-back packets for one execution (ReadbackGate::issue) and patches
-    // the numbers into the recorded payloads. Runs before the list's packets are submitted.
-    void issue_readbacks();
+    // G66: numbers this list's read-back packets for one execution (ReadbackGate::issue64) and
+    // patches the numbers into the recorded payloads. Returns the max blocking readback seq issued
+    // (0 if this list had no fence-blocking readbacks). Runs before the list's packets are submitted.
+    uint64_t issue_readbacks();
     size_t readback_count() const { return readbacks_.size(); }
 
     // ---- Runtime side ----

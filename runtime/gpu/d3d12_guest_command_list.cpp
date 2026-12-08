@@ -1889,7 +1889,7 @@ HResult Device::CreateCommandListX(const GuestCommandListDescX* desc, InterfaceA
 
 namespace {
 
-void execute_command_list_span(Device& device, std::span<const uint64_t> lists) {
+void execute_command_list_span(Device& device, CommandQueue& queue, std::span<const uint64_t> lists) {
     // Reuse thread-local submission encoders and scratch vectors across ExecuteCommandLists calls.
     // Nested executes on the same thread fall back to stack-local containers.
     thread_local std::vector<CommandEncoder> t_parts;
@@ -1974,7 +1974,7 @@ void execute_command_list_span(Device& device, std::span<const uint64_t> lists) 
     device.begin_submission();
     device.readbacks().poll_nonblocking();
     for (CommandList* list : resolved) {
-        list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
+        queue.note_blocking_readback_seq(list->issue_readbacks());  // G66: numbered before any signal
     }
     // #663: the flush's collect of the OS write bits stays in force for the append below (ends with
     // the submission), so the bound-texture takes there read stamps instead of calling the OS each.
@@ -2062,11 +2062,11 @@ void CommandQueue::ExecuteCommandListsX(com::CallContext& ctx) {
     if (hold_execute(std::span<const uint64_t>(ptr_buf, count))) {
         return;  // ordered behind this queue's unmet Wait
     }
-    execute_command_list_span(*device_, std::span<const uint64_t>(ptr_buf, count));
+    execute_command_list_span(*device_, *this, std::span<const uint64_t>(ptr_buf, count));
 }
 
 void CommandQueue::execute(const std::vector<uint64_t>& lists) {
-    execute_command_list_span(*device_, lists);
+    execute_command_list_span(*device_, *this, lists);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3528,13 +3528,16 @@ void CommandList::record_readback(GpuOpcode opcode, const void* payload, uint32_
     readbacks_.push_back(ReadbackRecord{at, va, bytes, false, {}, 0, 0});
 }
 
-void CommandList::issue_readbacks() {
+uint64_t CommandList::issue_readbacks() {
+    uint64_t max_blocking_seq = 0;
     CommandListAux* aux = nullptr;
     size_t lease_idx = 0;
     for (const ReadbackRecord& r : readbacks_) {
         if (!r.retile) {
-            const uint32_t seq = device_->readbacks().issue(r.guest_va, r.bytes);
+            const uint64_t seq64 = device_->readbacks().issue64(r.guest_va, r.bytes);
+            const uint32_t seq = static_cast<uint32_t>(seq64);
             encoder_.patch(r.seq_offset, &seq, sizeof(seq));
+            if (seq64 > max_blocking_seq) max_blocking_seq = seq64;
             continue;
         }
         // Backlog 8 / #2419: speculative compute-texture read-backs run on the non-blocking
@@ -3587,6 +3590,7 @@ void CommandList::issue_readbacks() {
     }
     if (aux != nullptr) aux->compute_readback_leases.clear();
     if (!readbacks_.empty()) readback_guard::global().sweep();
+    return max_blocking_seq;
 }
 
 // Backlog 8: a compute pass wrote a float texture the title reads on the CPU (ocean height /
@@ -3649,12 +3653,10 @@ void CommandList::emit_compute_texture_readbacks() {
         p.rows_per_image = plan.mip_height;
         p.dst_size = plan.linear_bytes;
         p.done_addr = device_->readbacks().nonblocking_done_address();
-        const size_t at = bridge_.Readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tt.resource_id);
+        const size_t at = bridge_.Readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tt.resource_id, kGpuPacketFlagNonBlockingReadback);
         if (at == SIZE_MAX) {
             continue;
         }
-        const uint16_t nb_flag = kGpuPacketFlagNonBlockingReadback;
-        encoder_.patch(at - sizeof(GpuPacketHeader) + offsetof(GpuPacketHeader, flags), &nb_flag, sizeof(nb_flag));
         readbacks_.push_back(ReadbackRecord{at, 0, 0, true, plan, cpu_va, tt.resource_id});
         aux_of(this).compute_readback_leases.push_back(std::move(lease));
         device_->note_texture_readback_pending(tt.resource_id);

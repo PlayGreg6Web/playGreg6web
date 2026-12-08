@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -9290,7 +9291,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
         GpuReadbackBufferPayload rb{};
         uint32_t stats_buffer = 0;
         if (device_.rt_fault_readback_begin(&rb, &stats_buffer)) {
-            Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), stats_buffer);
+            Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), stats_buffer, kGpuPacketFlagNonBlockingReadback);
         }
     }
     emit_compute_redirects_out(
@@ -9483,7 +9484,7 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
         rb.buffer_id = clamp.stats;
         rb.size = indirect_split::kStatsWords * 4u;
         rb.seq = indirect_split::readback().issue(&rb.dst_addr, &rb.done_addr);
-        Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), clamp.stats);
+        Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), clamp.stats, kGpuPacketFlagNonBlockingReadback);
     }
     // The clamp pass ran inside the open compute pass and bound only group 0: preserve groups 1..3
     // when the compute pass stays open (no split readback ended it).
@@ -9698,7 +9699,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             GpuReadbackBufferPayload rb{};
             uint32_t stats_buffer = 0;
             if (device_.rt_fault_readback_begin(&rb, &stats_buffer)) {
-                Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), stats_buffer);
+                Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), stats_buffer, kGpuPacketFlagNonBlockingReadback);
             }
         }
         emit_compute_redirects_out(
@@ -9894,7 +9895,7 @@ void CommandListBridge::ResourceBarrier(uint32_t num_barriers, const d3d::Resour
 }
 
 size_t CommandListBridge::Readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes,
-                                  uint32_t resource_id) {
+                                   uint32_t resource_id, uint16_t packet_flags) {
     if (!writable()) {
         return SIZE_MAX;
     }
@@ -9905,8 +9906,12 @@ size_t CommandListBridge::Readback(GpuOpcode opcode, const void* payload, uint32
     flush_depth_twin(resource_id);  // the read sees what a compute stage wrote into a depth twin
     flush_stencil_twin(resource_id);
     note_recorded_resource(resource_id);
-    const size_t at = encoder_.size() + sizeof(GpuPacketHeader);
+    const size_t header_at = encoder_.size();
+    const size_t at = header_at + sizeof(GpuPacketHeader);
     encoder_.emit_packet(opcode, payload, payload_bytes);
+    if (packet_flags != 0) {
+        encoder_.patch(header_at + offsetof(GpuPacketHeader, flags), &packet_flags, sizeof(packet_flags));
+    }
     compute_pipeline_bound_ = 0; compute_groups_.clear(); compute_pass_valid_ = false;
     return at;
 }
