@@ -118,10 +118,10 @@ test('installIfEnabled is off by default and getStats has no churn field', () =>
   assert.equal(lru.getStats().churn, undefined);
 });
 
-test('worker budget: 16 MiB / 1024 modules by default on every device', () => {
-  assert.equal(resolveWorkerWgslBudgetBytes(undefined), 16 * MIB);
-  assert.equal(resolveWorkerWgslBudgetBytes(null), 16 * MIB);
-  assert.equal(resolveWorkerWgslBudgetBytes(''), 16 * MIB);
+test('worker budget: 64 MiB / 1024 modules by default on every device', () => {
+  assert.equal(resolveWorkerWgslBudgetBytes(undefined), 64 * MIB);
+  assert.equal(resolveWorkerWgslBudgetBytes(null), 64 * MIB);
+  assert.equal(resolveWorkerWgslBudgetBytes(''), 64 * MIB);
   assert.equal(resolveWorkerMaxLiveModules(undefined), 1024);
   assert.equal(resolveWorkerMaxLiveModules(16), 1024); // never below 1024
   assert.equal(resolveWorkerMaxLiveModules(96), 1536);

@@ -9505,7 +9505,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="worker shader-module LRU WGSL budget in MiB (?shaderModuleMb=N, 8..1024; default 16 MiB; "
+        help="worker shader-module LRU WGSL budget in MiB (?shaderModuleMb=N, 8..1024; default 64 MiB; "
         "web/workers/shader_module_lru.js) (#2419)",
     )
     p.add_argument(
