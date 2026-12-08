@@ -1319,7 +1319,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     const uint32_t blocks_y = (h + l.block_height - 1u) / l.block_height;
     const uint64_t tight_row_bytes = uint64_t{blocks_x} * l.block_bytes;
     const uint64_t tight_mip0_bytes = tight_row_bytes * blocks_y * d;
-    if (va_watch::active()) {  // (the detail string is built on every bind otherwise)
+    if (va_watch::active()) [[unlikely]] {  // (the detail string is built on every bind otherwise)
         va_watch::touch("upload (bound texture memory)", tt.gpu_va, tight_mip0_bytes * layers,
                         "texture id " + std::to_string(resource_id) + ", DXGI format " + std::to_string(tt.dxgi_format));
     }
@@ -3573,8 +3573,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     for (const upload_diff::DirtySpan& sp : uniform_spans) {
                         std::memcpy(r.shadow.data() + sp.offset, live_bytes + sp.offset,
                                     static_cast<size_t>(sp.length));
-                        encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset + sp.offset),
-                                             r.shadow.data() + sp.offset, static_cast<uint32_t>(sp.length));
+                        encoder.write_buffer_merging(r.buffer_id, static_cast<uint32_t>(r.offset + sp.offset),
+                                                     r.shadow.data() + sp.offset, static_cast<uint32_t>(sp.length));
                         uploaded += sp.length;
                     }
                     if (uploaded != 0) {
@@ -3610,8 +3610,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 }
             }
             if (changed && !emitted_diff) {
-                encoder.write_buffer(r.buffer_id, static_cast<uint32_t>(r.offset), r.shadow.data(),
-                                     static_cast<uint32_t>(r.size));
+                encoder.write_buffer_merging(r.buffer_id, static_cast<uint32_t>(r.offset), r.shadow.data(),
+                                             static_cast<uint32_t>(r.size));
                 note_upload(r.size);
             }
             if (window_indexed) {
@@ -3644,6 +3644,13 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 uniform_unprimed_.insert(&r);
             }
         };
+        // Deterministic home order (buffer_id, offset) so contiguous uniform slots coalesce via
+        // write_buffer_merging; each entry owns a disjoint home so upload order does not affect results.
+        const auto by_home = [](const RelocatedUniform* a, const RelocatedUniform* b) {
+            if (a->buffer_id != b->buffer_id) return a->buffer_id < b->buffer_id;
+            if (a->offset != b->offset) return a->offset < b->offset;
+            return a->va != b->va ? a->va < b->va : a < b;
+        };
         if (indexed && !crosscheck) {
             // Only the entries a take reported (visit_seq == seq) and the unprimed ones can need a
             // comparison: a primed entry is indexed, so its range lies in a take range that either
@@ -3656,34 +3663,27 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 flush_uniform_candidates_.push_back(const_cast<RelocatedUniform*>(static_cast<const RelocatedUniform*>(key)));
             }
             flush_uniform_candidates_.insert(flush_uniform_candidates_.end(), uniform_unprimed_.begin(), uniform_unprimed_.end());
-            // Deterministic order (guest VA, then size); each entry has its own home, so the uploads'
-            // order does not matter for the result.
-            std::sort(flush_uniform_candidates_.begin(), flush_uniform_candidates_.end(),
-                      [](const RelocatedUniform* a, const RelocatedUniform* b) {
-                          return a->va != b->va ? a->va < b->va : (a->size != b->size ? a->size < b->size : a < b);
-                      });
+            std::sort(flush_uniform_candidates_.begin(), flush_uniform_candidates_.end(), by_home);
             flush_uniform_candidates_.erase(
                 std::unique(flush_uniform_candidates_.begin(), flush_uniform_candidates_.end()),
                 flush_uniform_candidates_.end());
-            for (RelocatedUniform* r : flush_uniform_candidates_) {
-                visit_uniform(*r);
-            }
             skipped += static_cast<uint64_t>(relocations_.size() - flush_uniform_candidates_.size());
         } else if (window_indexed) {
-            uniform_slot_tracker_.collect_candidates(
-                flush_dirty_slots_, &flush_visit_keys_, &flush_uniform_candidates_,
-                [](const RelocatedUniform* a, const RelocatedUniform* b) {
-                    return a->va != b->va ? a->va < b->va : (a->size != b->size ? a->size < b->size : a < b);
-                });
-            for (RelocatedUniform* r : flush_uniform_candidates_) {
-                visit_uniform(*r);
-            }
+            uniform_slot_tracker_.collect_candidates(flush_dirty_slots_, &flush_visit_keys_,
+                                                     &flush_uniform_candidates_, by_home);
             skipped += static_cast<uint64_t>(relocations_.size() - flush_uniform_candidates_.size());
         } else {
+            flush_uniform_candidates_.clear();
+            flush_uniform_candidates_.reserve(relocations_.size());
             for (auto& [key, r] : relocations_) {
-                visit_uniform(r);
+                flush_uniform_candidates_.push_back(&r);
             }
+            std::sort(flush_uniform_candidates_.begin(), flush_uniform_candidates_.end(), by_home);
         }
+        for (RelocatedUniform* r : flush_uniform_candidates_) {
+            visit_uniform(*r);
+        }
+        encoder.break_merge();
         if (indexed || window_indexed) {
             count_work(Work::FlushUniformsCompared, compared);
             count_work(Work::FlushUniformsSkipped, skipped);
@@ -5613,8 +5613,10 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
                     return;
                 }
                 const uint64_t len = run_end - run_start;
-                va_watch::touch("upload (CPU-visible buffer flush)", gpu_va_ + run_start, len,
-                                "buffer id " + std::to_string(id_));
+                if (va_watch::active()) [[unlikely]] {
+                    va_watch::touch("upload (CPU-visible buffer flush)", gpu_va_ + run_start, len,
+                                    "buffer id " + std::to_string(id_));
+                }
                 for (uint64_t off = 0; off < len; off += kMaxWriteChunk) {
                     const uint64_t n = std::min(kMaxWriteChunk, len - off);
                     count_work(Work::BufferUploads);
@@ -5726,8 +5728,10 @@ uint64_t Resource::flush_shadow(CommandEncoder& encoder, os::guest_window::MarkP
     const bool verify = window_candidates && verify_marks;
     uint64_t uploaded = 0;
     auto emit = [&](uint64_t begin, uint64_t end) {
-        va_watch::touch("upload (CPU-visible buffer flush)", gpu_va_ + begin, end - begin,
-                        "buffer id " + std::to_string(id_));
+        if (va_watch::active()) [[unlikely]] {
+            va_watch::touch("upload (CPU-visible buffer flush)", gpu_va_ + begin, end - begin,
+                            "buffer id " + std::to_string(id_));
+        }
         for (uint64_t off = begin; off < end; off += kMaxWriteChunk) {
             const uint64_t n = std::min(kMaxWriteChunk, end - off);
             count_work(Work::BufferUploads);
@@ -5877,7 +5881,9 @@ HResult Resource::WriteToSubresource(com::CallContext& ctx) {
                                        " needs CPU conversion for its WebGPU format (not implemented); skipped");
         return kSOk;
     }
-    va_watch_resource("upload (WriteToSubresource)", this, "subresource " + std::to_string(sub));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch_resource("upload (WriteToSubresource)", this, "subresource " + std::to_string(sub));
+    }
     const DxgiFormatLayout l = dxgi_format_layout(desc_.Format);
     const uint32_t raw_bw = std::max<uint32_t>(1, box.right - box.left);
     const uint32_t raw_bh = std::max<uint32_t>(1, box.bottom - box.top);

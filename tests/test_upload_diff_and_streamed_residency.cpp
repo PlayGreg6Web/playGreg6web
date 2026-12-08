@@ -669,6 +669,148 @@ void test_native_arena_partial_best_effort_read() {
     com::set_guest_memory(nullptr);
 }
 
+// ---------------------------------------------------------------------------------------------
+// 5. RelocatedUniform home-order sorting + contiguous WriteBuffer coalescing (#2419)
+// ---------------------------------------------------------------------------------------------
+void test_relocated_uniform_contiguous_coalescing() {
+    for (const bool tracked : {true, false}) {
+        os::set_write_tracking(tracked);
+        gw::reset_for_testing();
+        os::VirtualMemoryArena arena;
+        com::reset_com_bridge();
+        com::set_guest_memory(&arena);
+        {
+            dg::DeviceOptions opts;
+            opts.sink = [](const uint8_t*, size_t) {};
+            auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+            dev->initialize_guest_payload();
+
+            // Allocate a backing region and place 3 x 256 B uniform ranges at intentionally
+            // out-of-order guest VAs so (buffer_id, offset) order differs from VA order.
+            const uint64_t base_va = com::guest_alloc(16384);
+            CHECK(base_va != 0);
+            const uint64_t va0 = base_va + 8192;  // highest VA -> home offset 0
+            const uint64_t va1 = base_va + 0;     // lowest VA  -> home offset 256
+            const uint64_t va2 = base_va + 4096;  // middle VA  -> home offset 512
+
+            std::vector<uint8_t> d0(256, 0x11u);
+            std::vector<uint8_t> d1(256, 0x22u);
+            std::vector<uint8_t> d2(256, 0x33u);
+            CHECK(com::write_guest(va0, d0.data(), d0.size()));
+            CHECK(com::write_guest(va1, d1.data(), d1.size()));
+            CHECK(com::write_guest(va2, d2.data(), d2.size()));
+
+            uint32_t id0 = 0, id1 = 0, id2 = 0;
+            uint64_t off0 = 0, off1 = 0, off2 = 0;
+            CHECK(dev->relocate_uniform(va0, 256, 256, &id0, &off0));
+            CHECK(dev->relocate_uniform(va1, 256, 256, &id1, &off1));
+            CHECK(dev->relocate_uniform(va2, 256, 256, &id2, &off2));
+            CHECK(id0 == id1 && id1 == id2);
+            CHECK(off0 == 0 && off1 == 256 && off2 == 512);
+
+            // Initial flush: all 3 out-of-VA-order contiguous slots coalesce into 1 x 768 B WriteBuffer.
+            {
+                gpu::CommandEncoder enc;
+                dev->begin_submission();
+                dev->flush_cpu_buffers(enc);
+                dev->end_submission();
+                const auto ws = decode_write_buffers(enc.data(), enc.size(), id0);
+                CHECK(ws.size() == 1);
+                if (ws.size() == 1) {
+                    CHECK(ws[0].offset == 0 && ws[0].bytes.size() == 768);
+                    CHECK(std::memcmp(ws[0].bytes.data() + 0, d0.data(), 256) == 0);
+                    CHECK(std::memcmp(ws[0].bytes.data() + 256, d1.data(), 256) == 0);
+                    CHECK(std::memcmp(ws[0].bytes.data() + 512, d2.data(), 256) == 0);
+                }
+            }
+
+            // Steady-state update to all 3 slots: still coalesces into 1 x 768 B WriteBuffer.
+            std::fill(d0.begin(), d0.end(), uint8_t{0x44u});
+            std::fill(d1.begin(), d1.end(), uint8_t{0x55u});
+            std::fill(d2.begin(), d2.end(), uint8_t{0x66u});
+            CHECK(com::write_guest(va0, d0.data(), d0.size()));
+            CHECK(com::write_guest(va1, d1.data(), d1.size()));
+            CHECK(com::write_guest(va2, d2.data(), d2.size()));
+            {
+                gpu::CommandEncoder enc;
+                dev->begin_submission();
+                dev->flush_cpu_buffers(enc);
+                dev->end_submission();
+                const auto ws = decode_write_buffers(enc.data(), enc.size(), id0);
+                CHECK(ws.size() == 1);
+                if (ws.size() == 1) {
+                    CHECK(ws[0].offset == 0 && ws[0].bytes.size() == 768);
+                    CHECK(std::memcmp(ws[0].bytes.data() + 0, d0.data(), 256) == 0);
+                    CHECK(std::memcmp(ws[0].bytes.data() + 256, d1.data(), 256) == 0);
+                    CHECK(std::memcmp(ws[0].bytes.data() + 512, d2.data(), 256) == 0);
+                }
+            }
+
+            // Disjoint update (slot 0 and slot 2 only, slot 1 clean): 2 x 256 B packets (zero extra bytes).
+            d0[12] = 0xAAu;
+            d2[200] = 0xBBu;
+            CHECK(com::write_guest(va0, d0.data(), d0.size()));
+            CHECK(com::write_guest(va2, d2.data(), d2.size()));
+            {
+                gpu::CommandEncoder enc;
+                dev->begin_submission();
+                dev->flush_cpu_buffers(enc);
+                dev->end_submission();
+                const auto ws = decode_write_buffers(enc.data(), enc.size(), id0);
+                CHECK(ws.size() == 2);
+                if (ws.size() == 2) {
+                    CHECK(ws[0].offset == 0 && ws[0].bytes.size() == 256);
+                    CHECK(ws[1].offset == 512 && ws[1].bytes.size() == 256);
+                    CHECK(std::memcmp(ws[0].bytes.data(), d0.data(), 256) == 0);
+                    CHECK(std::memcmp(ws[1].bytes.data(), d2.data(), 256) == 0);
+                }
+            }
+
+            // Large (>256 B) uniform tail diff + immediately following 256 B uniform coalesce into 1 packet.
+            const uint64_t va3 = base_va + 12288;  // 512 B -> home offset 768
+            const uint64_t va4 = base_va + 1024;   // 256 B -> home offset 1280
+            std::vector<uint8_t> d3(512, 0x77u);
+            std::vector<uint8_t> d4(256, 0x88u);
+            CHECK(com::write_guest(va3, d3.data(), d3.size()));
+            CHECK(com::write_guest(va4, d4.data(), d4.size()));
+            uint32_t id3 = 0, id4 = 0;
+            uint64_t off3 = 0, off4 = 0;
+            CHECK(dev->relocate_uniform(va3, 512, 512, &id3, &off3));
+            CHECK(dev->relocate_uniform(va4, 256, 256, &id4, &off4));
+            CHECK(id3 == id0 && id4 == id0 && off3 == 768 && off4 == 1280);
+            {
+                gpu::CommandEncoder prime;
+                dev->begin_submission();
+                dev->flush_cpu_buffers(prime);
+                dev->end_submission();
+            }
+            const uint32_t tail_word = 0xDEADC0DEu;
+            std::memcpy(d3.data() + 508, &tail_word, sizeof(tail_word));
+            std::fill(d4.begin(), d4.end(), uint8_t{0x99u});
+            CHECK(com::write_guest(va3 + 508, tail_word));
+            CHECK(com::write_guest(va4, d4.data(), d4.size()));
+            {
+                gpu::CommandEncoder enc;
+                dev->begin_submission();
+                dev->flush_cpu_buffers(enc);
+                dev->end_submission();
+                const auto ws = decode_write_buffers(enc.data(), enc.size(), id0);
+                CHECK(ws.size() == 1);
+                if (ws.size() == 1) {
+                    CHECK(ws[0].offset == 1276 && ws[0].bytes.size() == 260);
+                    CHECK(std::memcmp(ws[0].bytes.data(), &tail_word, 4) == 0);
+                    CHECK(std::memcmp(ws[0].bytes.data() + 4, d4.data(), 256) == 0);
+                }
+            }
+
+            com::guest_free(base_va);
+        }
+        com::reset_com_bridge();
+        com::set_guest_memory(nullptr);
+    }
+    os::set_write_tracking(true);
+}
+
 }  // namespace
 
 int main() {
@@ -677,6 +819,7 @@ int main() {
     test_storage_home_dedup_and_uniform_subrange_diff();
     test_streamed_texture_residency_fixes();
     test_native_arena_partial_best_effort_read();
+    test_relocated_uniform_contiguous_coalescing();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_upload_diff_and_streamed_residency: %d failure(s)\n", g_failures);
         return 1;

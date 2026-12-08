@@ -337,6 +337,66 @@ void test_small_unaligned_and_unchanged_fast_path() {
     }
 }
 
+void test_unaligned_tail_coalesces_with_final_body_chunk() {
+    // 102-byte range: body (100 B) + padded 4 B tail coalesce into 1 single 104 B WriteBuffer packet.
+    {
+        std::vector<uint8_t> guest(102);
+        for (size_t i = 0; i < guest.size(); ++i) {
+            guest[i] = static_cast<uint8_t>(0x30u + i);
+        }
+        std::vector<uint8_t> home(kHomeOffset + guest.size() + 8, 0xEE);
+        std::vector<uint64_t> cur;
+        sbd::hash_blocks(guest.data(), guest.size(), &cur);
+        CommandEncoder enc;
+        const uint64_t w = sbd::encode_changed(enc, kHomeId, kHomeOffset, guest.data(), guest.size(), {}, cur, 1u << 20);
+        const Replay r = replay_into(enc, home);
+        CHECK(home_holds(home, guest));
+        CHECK(w == 104);
+        CHECK(r.packets == 1);
+        CHECK(r.max_packet_data == 104);
+        CHECK(r.aligned);
+        CHECK(home[kHomeOffset + 102] == 0 && home[kHomeOffset + 103] == 0);
+        CHECK(home[kHomeOffset + 104] == 0xEE);
+    }
+
+    // Exact packet-cap boundary (512 + 2 = 514 B with max_packet_bytes = 512): must split into 512 B + 4 B.
+    {
+        std::vector<uint8_t> guest(514, 0x5Au);
+        guest[513] = 0xA5u;
+        std::vector<uint8_t> home(kHomeOffset + guest.size() + 8, 0xCC);
+        std::vector<uint64_t> cur;
+        sbd::hash_blocks(guest.data(), guest.size(), &cur);
+        CommandEncoder enc;
+        const uint64_t w = sbd::encode_changed(enc, kHomeId, kHomeOffset, guest.data(), guest.size(), {}, cur, 512);
+        const Replay r = replay_into(enc, home);
+        CHECK(home_holds(home, guest));
+        CHECK(w == 516);
+        CHECK(r.packets == 2);
+        CHECK(r.max_packet_data == 512);
+        CHECK(r.aligned);
+    }
+
+    // Separate encode_changed calls on adjacent home offsets must keep independent packet boundaries
+    // (so deferred StorageHashJob Nop-patching can drop one job without corrupting the previous packet).
+    {
+        std::vector<uint8_t> a(102, 0x11u);
+        std::vector<uint8_t> b(104, 0x22u);
+        std::vector<uint64_t> ha, hb;
+        sbd::hash_blocks(a.data(), a.size(), &ha);
+        sbd::hash_blocks(b.data(), b.size(), &hb);
+        CommandEncoder enc;
+        sbd::encode_changed(enc, kHomeId, kHomeOffset, a.data(), a.size(), {}, ha, 1u << 20);
+        const size_t split_at = enc.size();
+        sbd::encode_changed(enc, kHomeId, kHomeOffset + 104, b.data(), b.size(), {}, hb, 1u << 20);
+        std::vector<uint8_t> home(kHomeOffset + 256, 0xEE);
+        const Replay r = replay_into(enc, home);
+        CHECK(r.packets == 2);
+        CHECK(split_at > 0 && split_at < enc.size());
+        CHECK(std::memcmp(home.data() + kHomeOffset, a.data(), a.size()) == 0);
+        CHECK(std::memcmp(home.data() + kHomeOffset + 104, b.data(), b.size()) == 0);
+    }
+}
+
 void test_upload_diff_default_256b_gap_merge() {
     static_assert(ud::kDefaultGapMergeBytes == 256);
     constexpr size_t kPage = 4096;
@@ -378,6 +438,7 @@ int main() {
     test_contiguous_4k_and_cross_page_coalescing();
     test_two_disjoint_edits_in_4k_emit_two_256b_spans();
     test_small_unaligned_and_unchanged_fast_path();
+    test_unaligned_tail_coalesces_with_final_body_chunk();
     test_upload_diff_default_256b_gap_merge();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

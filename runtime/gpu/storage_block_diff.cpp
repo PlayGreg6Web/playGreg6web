@@ -10,17 +10,36 @@ namespace playgta6::gpu::storage_block_diff {
 namespace {
 
 // Writes [begin, end) of `src`; `end == size` with size % 4 != 0 pads the tail to 4.
+// When the final body chunk plus 4-byte padded tail fits within both `max_packet_bytes` and
+// `kMaxMergedWriteBytes`, coalesces them into a single WriteBuffer packet without crossing
+// caller packet boundaries.
 uint64_t write_run(CommandEncoder& encoder, uint32_t buffer_id, uint64_t home_offset, const uint8_t* src,
                    uint64_t size, uint64_t begin, uint64_t end, uint64_t max_packet_bytes) {
     const uint64_t body_end = end == size ? end & ~uint64_t{3} : end;
+    const bool has_tail = body_end < end;
+    const uint64_t merge_cap = std::min<uint64_t>(max_packet_bytes, CommandEncoder::kMaxMergedWriteBytes);
+    bool merge_tail = false;
     for (uint64_t off = begin; off < body_end; off += max_packet_bytes) {
         const uint64_t n = std::min(max_packet_bytes, body_end - off);
-        encoder.write_buffer(buffer_id, static_cast<uint32_t>(home_offset + off), src + off, static_cast<uint32_t>(n));
+        if (has_tail && off + n == body_end && n + 4u <= merge_cap) {
+            encoder.break_merge();
+            encoder.write_buffer_merging(buffer_id, static_cast<uint32_t>(home_offset + off), src + off,
+                                         static_cast<uint32_t>(n));
+            merge_tail = true;
+        } else {
+            encoder.write_buffer(buffer_id, static_cast<uint32_t>(home_offset + off), src + off,
+                                 static_cast<uint32_t>(n));
+        }
     }
-    if (body_end < end) {
+    if (has_tail) {
         uint8_t tail[4] = {0, 0, 0, 0};
         std::memcpy(tail, src + body_end, static_cast<size_t>(end - body_end));
-        encoder.write_buffer(buffer_id, static_cast<uint32_t>(home_offset + body_end), tail, sizeof(tail));
+        if (merge_tail) {
+            encoder.write_buffer_merging(buffer_id, static_cast<uint32_t>(home_offset + body_end), tail, sizeof(tail));
+            encoder.break_merge();
+        } else {
+            encoder.write_buffer(buffer_id, static_cast<uint32_t>(home_offset + body_end), tail, sizeof(tail));
+        }
         return body_end - begin + sizeof(tail);
     }
     return end - begin;
@@ -87,8 +106,9 @@ uint64_t encode_changed(CommandEncoder& encoder, uint32_t buffer_id, uint64_t ho
             b = page_end;
             continue;
         }
-        // Level 2 (256 B sub-block diff): coalesce adjacent dirty sub-blocks (including across
-        // 4 KiB coarse page boundaries) into contiguous WriteBuffer runs.
+        // Level 2 (256 B sub-block diff): coalesce strictly contiguous dirty sub-blocks (including
+        // across 4 KiB coarse page boundaries) into WriteBuffer runs. Clean sub-blocks are never
+        // bridged because relocated storage homes can also receive GPU UAV writes.
         for (size_t i = b; i < page_end; ++i) {
             if (prev[i] != cur[i]) {
                 if (!run_open) {
