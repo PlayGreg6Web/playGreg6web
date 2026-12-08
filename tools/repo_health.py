@@ -50,7 +50,7 @@ SMOKE_SCENE_JS_REL = "web/demo/smoke_scene.js"
 INPUT_BRIDGE_JS_REL = "web/input/input_bridge.js"
 HTTPFS_HEADER_REL = "runtime/os/httpfs_mailbox.h"
 HTTPFS_JS_REL = "web/workers/httpfs_mailbox.js"
-WORKSTREAMS_MD_REL = "docs/WORKSTREAMS.md"
+WORKSTREAMS_MD_REL = "docs/ROADMAP.md"
 GITIGNORE_REL = ".gitignore"
 CARGO_TOML_REL = "Cargo.toml"
 TESTS_DIR_REL = "tests"
@@ -112,7 +112,7 @@ _POSIX_PATH_RE = re.compile(
 
 _C_INT_SUFFIX_RE = re.compile(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b")
 _CPP_STATIC_CAST_RE = re.compile(r"static_cast\s*<[^>]+>\s*\(([^()]+)\)")
-_TRACK_HEADING_RE = re.compile(r"^##\s+Track\s+(\d+)\s*:\s*(.+?)\s*$")
+_TRACK_HEADING_RE = re.compile(r"^##\s+(?:Track|Phase)\s+(\d+)\s*:\s*(.+?)\s*$")
 _CHECKBOX_ITEM_RE = re.compile(r"^- \[([ xX])\]\s+(.+?)\s*$")
 _TASK_ID_RE = re.compile(r"\*\*([A-Z]\d+)\b")
 
