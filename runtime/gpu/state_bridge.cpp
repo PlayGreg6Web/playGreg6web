@@ -1413,23 +1413,16 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
     }
     std::vector<GroupLayoutRecord*> groups;
     groups.reserve(desc.groups.size() + ((desc.rt_arena || desc.ro_pack || desc.st_spill || desc.dyn_heap) ? 4u : 0u));
-    for (GroupLayoutDesc& g : desc.groups) {
-        std::stable_sort(g.bindings.begin(), g.bindings.end(), [](const LayoutBinding& a, const LayoutBinding& b) {
-            return a.entry.binding < b.entry.binding;
-        });
+    std::vector<uint8_t> group_modified;
+    dynamic_cbv::promote_layout_dynamic_uniforms(desc.groups, options_.dynamic_uniform_offsets, &group_modified);
+    for (size_t gi = 0; gi < desc.groups.size(); ++gi) {
+        GroupLayoutDesc& g = desc.groups[gi];
         auto record = std::make_unique<GroupLayoutRecord>();
         record->layout_entries.reserve(g.bindings.size());
         record->entries.reserve(g.bindings.size());
         record->joins.reserve(g.bindings.size());
-        bool modified = false;
         for (LayoutBinding b : g.bindings) {
             b.join.binding = b.entry.binding;
-            // Root constants are uploaded to the shared ring and bound with a dynamic offset.
-            if (b.join.root_constants && b.entry.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) &&
-                (b.entry.flags & GpuBindGroupLayoutEntryFlags::HasDynamicOffset) == 0) {
-                b.entry.flags |= GpuBindGroupLayoutEntryFlags::HasDynamicOffset;
-                modified = true;
-            }
             record->layout_entries.push_back(b.entry);
             if (b.entry.binding_array_size == 0) {
                 b.join.array_size = 0;
@@ -1448,7 +1441,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             }
         }
         // A layout that differs from the manifest's no longer carries the manifest id.
-        record->header.content_id = modified ? 0 : g.content_id;
+        record->header.content_id = group_modified[gi] != 0 ? 0 : g.content_id;
+        record->from_manifest = g.content_id != 0;
         record->header.entry_count = static_cast<uint32_t>(record->layout_entries.size());
 
         uint64_t ghash = hash_combine64(splitmix64(record->header.content_id), record->header.flags);
@@ -1490,6 +1484,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             found = record.get();
             group_layouts_by_hash_[ghash].push_back(found);
             group_layouts_.push_back(std::move(record));
+        } else if (g.content_id != 0) {
+            found->from_manifest = true;
         }
         groups.push_back(found);
     }
@@ -5925,6 +5921,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
     std::vector<GpuBindGroupEntry2>& entries = scratch_gpu_entries_;
     const uint64_t sh_hash = shader_hash_for_visibility(bind_point, 0u);
     gpu_entries(group, *cached, encoder_, &entries, sh_hash, static_cast<uint32_t>(plan_index));
+    cached->dynamic_offsets = pending_dyn_.offsets;
     cached->relocations = pending_relocations_;
     cached->relocation_epoch =
         (device_.options().relocation_epoch ? device_.options().relocation_epoch() : 0ull) ^
@@ -5948,7 +5945,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint bind_point,
             // #2419: device_shared_by_content_ keys on exact (layout_id, flags, GpuBindGroupEntry2)
             // and invalidates warm entries on buffer retire, so relocation-home bind groups are safe
             // to warm-pool once resolved (keep allow_warm false only while pending_relocations_ exist).
-            const bool allow_warm = pending_relocations_.empty();
+            const bool allow_warm = !pending_dyn_.has_static_relocation;
             bool was_shared = false;
             const uint32_t id = device_.create_or_acquire_shared_bind_group(
                 content, group.id, flags, entries, allow_warm, &was_shared, encoder_);
@@ -6264,6 +6261,10 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
                 m.recorded_redirects.clear();
             }
         }
+        if (entries != nullptr) {
+            m.dyn.static_entries = *entries;
+            m.dyn.root_const_dyn_mask = pending_dyn_.root_const_mask;
+        }
         return last_memory_group_ = it->second;
     }
     note_memory_group_ids(cached);
@@ -6271,6 +6272,12 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
     m.binds_home = binds_relocation_home(cached, &m.homes);
     m.relocation_epoch = cached.relocation_epoch;
     m.key_hash = cached.key_hash;
+    if (entries != nullptr) {
+        m.dyn.static_entries = *entries;
+        m.dyn.root_const_dyn_mask = pending_dyn_.root_const_mask;
+    } else if (const auto sit = shared_groups_.find(cached.gpu_id); sit != shared_groups_.end()) {
+        m.dyn.static_entries = sit->second.entries;
+    }
     if (log_entries) {
         m.logged_entries = *entries;
     }
@@ -6649,10 +6656,12 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
         }
         m.relocation_epoch = relocation_epoch;
         if (changed) {
+            const bool was_invalidated = m.invalidated;
             m.invalidated = false;
             m.binds_home = binds_relocation_home(m.built, &m.homes);
             std::vector<GpuBindGroupEntry2>& entries = scratch_gpu_entries_;
             gpu_entries(*m.group, m.built, prelude, &entries, m.shader_hash, static_cast<uint32_t>(m.plan_index));
+            m.built.dynamic_offsets = pending_dyn_.offsets;
             m.built.view_ids = pending_view_ids_;
             m.built.null_write_entries = pending_null_writes_;
             m.built.retire_epoch = cur_retire_epoch;
@@ -6702,7 +6711,11 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             const uint32_t flags = (m.group->header.flags & GpuLayoutFlags::BindingArrays) != 0
                                        ? GpuBindGroupFlags::BindingArrays
                                        : 0u;
-            if (device_.is_device_shared_mode() && !has_recorded_redirects && !entries.empty()) {
+            dynamic_cbv::patch_set_bind_group_offsets(encoder_, m.set_offsets, pending_dyn_.offsets,
+                                                      pending_dyn_.root_const_mask);
+            if (!was_invalidated && !m.dyn.static_entries.empty() && m.dyn.static_entries_equal(entries)) {
+                ++stats_.bind_groups_refresh_dyn_patched;
+            } else if (device_.is_device_shared_mode() && !has_recorded_redirects && !entries.empty()) {
                 // Device-shared bind groups are strictly immutable across command lists: acquire an
                 // existing live/warm group with the refreshed content, or create a new immutable one
                 // via defer_device_object, and repoint this entry's SetBindGroup2 packets.
@@ -6777,6 +6790,8 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                     }
                 }
             }
+            m.dyn.static_entries = entries;
+            m.dyn.root_const_dyn_mask = pending_dyn_.root_const_mask;
             if (log_refresh) {
                 bind_group_create_log::note_refresh(refresh_class, refresh_created);
                 m.logged_entries = entries;
@@ -6884,11 +6899,12 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
     // instead of per entry), preserving the concurrent Resource::~Resource handoff ordering.
     gpu_entry_pin_scratch_.clear();
     const size_t entry_count = std::min(entries.size(), group.entries.size());
+    const uint64_t layout_manifest_id = group.from_manifest ? 1ull : group.header.content_id;
     for (size_t i = 0; i < entry_count; ++i) {
         const d3d::BindGroupEntry& e = cached.entries[i];
         if ((e.kind == d3d::BindResourceKind::Buffer || e.kind == d3d::BindResourceKind::TextureView) &&
             e.resource_id != 0 &&
-            !bind_entry_kind_mismatches_layout(e, group.entries[i], group.header.content_id)) {
+            !bind_entry_kind_mismatches_layout(e, group.entries[i], layout_manifest_id)) {
             gpu_entry_pin_scratch_.push_back(e.resource_id);
         }
     }
@@ -6908,7 +6924,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
         if (i < group.joins.size()) {
             out.array_index = static_cast<uint16_t>(group.joins[i].array_index);  // 0 outside binding arrays
         }
-        if (bind_entry_kind_mismatches_layout(e, layout, group.header.content_id)) {
+        if (bind_entry_kind_mismatches_layout(e, layout, layout_manifest_id)) {
             out.resource_type = resource_type_for_layout(layout.type);
             diagnostics_ |= BridgeDiag::NullBinding;
             continue;
@@ -7312,7 +7328,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
     // Only for translator-manifest layouts (content_id != 0), which list the bindings the shader
     // uses: a conventional root-signature layout declares every slot, so a null there says nothing.
     pending_null_writes_ = 0;
-    for (size_t i = 0; group.header.content_id != 0 && i < entries.size() && i < group.entries.size(); ++i) {
+    for (size_t i = 0; layout_manifest_id != 0 && i < entries.size() && i < group.entries.size(); ++i) {
         if (entries[i].resource_id != 0) {
             continue;
         }
@@ -7325,6 +7341,9 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             ++pending_null_writes_;
         }
     }
+    dynamic_cbv::lift_dynamic_buffer_offsets(
+        group.entries, cached.entries, entries, pending_relocations_,
+        [this](uint32_t id) { return device_.buffer_allocated_size(id); }, &pending_dyn_);
 }
 
 bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id,
@@ -7895,7 +7914,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
             }
             note_bind_group_used_locked(*cached, bind_group_id);
             pin_budget_bind_group_locked(bind_group_id);
-            for (size_t i = 0; i < group.entries.size(); ++i) {
+            for (size_t i = 0, dyn_slot = 0; i < group.entries.size(); ++i) {
                 if ((group.entries[i].flags & GpuBindGroupLayoutEntryFlags::HasDynamicOffset) == 0) {
                     continue;
                 }
@@ -7904,7 +7923,8 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     e.kind == d3d::BindResourceKind::RootConstants
                         ? upload_root_constants(bind_point, e.root_parameter_index, e.root_constants_dword_offset,
                                                 /*defer_flush=*/true)
-                        : 0u;
+                        : (dyn_slot < cached->dynamic_offsets.size() ? cached->dynamic_offsets[dyn_slot] : 0u);
+                ++dyn_slot;
                 if (heap_offsets.empty() && offset_count < stack_offsets.size()) {
                     stack_offsets[offset_count++] = dyn_off;
                 } else {

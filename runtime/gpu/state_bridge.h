@@ -58,6 +58,7 @@
 #include "gpu/depth_twin.h"
 #include "gpu/eager_pso.h"
 #include "gpu/descriptor_heap.h"
+#include "gpu/dynamic_cbv_offsets.h"
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/indirect_dispatch_clamp_batch.h"
 #include "gpu/ring_write_coalescer.h"
@@ -322,7 +323,7 @@ struct BridgeOptions {
     bool drop_null_storage_dispatch = true;
     // #663: cache entries whose bind group would have the same GPU content as a live one of the same
     // list bind that group instead of creating another (CommandListBridge::emit_bind_group).
-    bool share_bind_groups = true;
+    bool share_bind_groups = true, dynamic_uniform_offsets = true;
     uint32_t features = 0;  // pso::WgpuFeature bits enabled on the WebGPU device
     // Ray tracing (docs/RAYTRACING_DESIGN.md section 5): RT-class dispatches (layouts with the arena
     // group) run only when rt_enabled (off by default); otherwise they are skipped and counted
@@ -808,10 +809,7 @@ private:
         std::vector<d3d::ShaderBinding> joins;  // same order as entries
         // The emitted GpuBindGroupLayoutEntry list: one per binding (arrays not expanded).
         std::vector<GpuBindGroupLayoutEntry> layout_entries;
-        bool emitted = false;
-        bool emitted_by_prewarm = false;  // its packets went out with a prewarm submit, not in a title list
-        // G66 mesh pipelines: a group the caller binds itself (the mesh output buffer).
-        bool runtime_owned = false;
+        bool emitted = false, emitted_by_prewarm = false, runtime_owned = false, from_manifest = false;
     };
     struct PipelineLayoutRecord {
         uint32_t id = 0;
@@ -1718,7 +1716,7 @@ struct BridgeStats {
     uint64_t bind_groups_shared = 0;
     // ... of them over descriptor memory whose words changed for one entry by execution: re-created
     // for that entry under a new id (also counted in bind_groups_refresh_created).
-    uint64_t bind_groups_refresh_split = 0;
+    uint64_t bind_groups_refresh_split = 0, bind_groups_refresh_dyn_patched = 0;
     uint64_t root_constant_uploads = 0;
     uint64_t clear_fallbacks_dropped = 0;
     uint64_t usage_conflicts = 0;
@@ -2091,6 +2089,7 @@ private:
     bool residency_changed(d3d::CachedBindGroup* cached) const;
     // Relocations and interned views the last gpu_entries call made.
     std::vector<d3d::CachedBindGroup::Relocation> pending_relocations_;
+    dynamic_cbv::PendingState pending_dyn_;
     std::vector<uint32_t> pending_view_ids_;
     std::vector<GpuBindGroupEntry2> scratch_gpu_entries_;
     std::vector<uint32_t> gpu_entry_pin_scratch_;
@@ -2280,6 +2279,7 @@ private:
         std::vector<size_t> set_offsets;
         std::vector<StorageRedirect> recorded_redirects;
         std::vector<GpuBindGroupEntry2> logged_entries;  // bind_group_create_log: entries before the next refresh
+        dynamic_cbv::MemoryDynamicState dyn;
     };
     std::vector<MemoryBindGroup> memory_groups_;
     std::unordered_map<uint64_t, size_t> memory_group_index_;  // (key hash, gpu id) -> memory_groups_ index

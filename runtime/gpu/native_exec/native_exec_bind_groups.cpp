@@ -513,7 +513,17 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                           !t.bc3d_fallback && !(view_fmt && format_is_depth(view_fmt));
         };
         pe.resource_id = e.resource_id;
+        auto mark_zero_dyn = [&](const LayoutEntry& l) {
+            if (l.kind == 0 && l.dynamic) {
+                const auto rank = std::lower_bound(dyn_bindings.begin(), dyn_bindings.end(), l.binding);
+                if (rank != dyn_bindings.end() && *rank == l.binding) {
+                    const size_t r = static_cast<size_t>(rank - dyn_bindings.begin());
+                    if (r < 32) desc->zero_dyn_mask |= (uint32_t{1} << r);
+                }
+            }
+        };
         auto use_dummy = [&](const LayoutEntry& l) {
+            mark_zero_dyn(l);
             const Dummy d = dummy_resource(l, h.layout_id);
             pe.dummy = true;
             pe.buffer = d.buffer;
@@ -593,12 +603,14 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                                 if (min_binding) ++stats.explicit_min_size_dummies;
                                 if (le) use_dummy(*le);
                                 else if (fe) {
+                                    mark_zero_dyn(*fe);
                                     pe.buffer = dummy_resource(*fe, h.layout_id).buffer;
                                     pe.offset = 0;
                                     pe.size = wgpu::kWholeSize;
                                     have = true;
                                 }
                             } else if (twin) {
+                                if (le) mark_zero_dyn(*le);
                                 pe.buffer = twin;
                                 pe.offset = 0;
                                 pe.size = fit.size;
@@ -980,7 +992,11 @@ bool NativeExecutor::Impl::set_bind_group2(const Packet& p) {
             c.sample_type_dummies = sit->second;
     if (auto dit = bg_descs.find(h.bind_group_id); dit != bg_descs.end()) c.desc = dit->second;
     if (auto uit = bg_usage.find(h.bind_group_id); uit != bg_usage.end()) c.usage = uit->second;
-    for (uint32_t i = 0; i < h.dynamic_offset_count; ++i) c.offsets.push_back(read_payload<uint32_t>(p, 16 + size_t{i} * 4));
+    const uint32_t zero_mask = c.desc ? c.desc->zero_dyn_mask : 0u;
+    for (uint32_t i = 0; i < h.dynamic_offset_count; ++i) {
+        const uint32_t off = read_payload<uint32_t>(p, 16 + size_t{i} * 4);
+        c.offsets.push_back((i < 32 && (zero_mask & (uint32_t{1} << i)) != 0) ? 0u : off);
+    }
     pass_cmds.emplace_back(std::move(c));
     return true;
 }

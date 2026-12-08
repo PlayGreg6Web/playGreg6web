@@ -3198,6 +3198,7 @@ void BindGroupCache::recycle_entry(std::unique_ptr<CachedBindGroup> entry) {
         entry->residency_epoch = 0;
         entry->residency_key = 0;
         entry->view_ids.clear();
+        entry->dynamic_offsets.clear();
         entry->key_hash = 0;
         entry->key.clear();
         entry->built_generation.clear();
@@ -3353,6 +3354,7 @@ void BindGroupCache::build_entries(
     out->residency_epoch = 0;
     out->residency_key = 0;
     out->view_ids.clear();
+    out->dynamic_offsets.clear();
     out->built_generation.swap(scratch_build_.built_generation);
     out->built_words.swap(scratch_build_.built_words);
     out->table_bases.swap(scratch_build_.table_bases);
@@ -3701,6 +3703,7 @@ BindGroupLookup BindGroupCache::get_or_build(
             cached.residency_epoch = 0;
             cached.residency_key = 0;
             cached.view_ids.clear();
+            cached.dynamic_offsets.clear();
             cached.built_generation.swap(scratch_build_.built_generation);
             cached.built_words.swap(scratch_build_.built_words);
             cached.table_bases.swap(scratch_build_.table_bases);
