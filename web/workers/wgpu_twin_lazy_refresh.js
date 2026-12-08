@@ -85,6 +85,7 @@
       this._pending = [];
       this._checkedBgGen = -1;
       this._checkedSerial = -1;
+      this._checkedGroups = 0;
       this._volumePipelines = new Map(); // `${kind}|${twinFormat}` -> { pipeline, bgl } (null: unusable)
       this._volumeBaseBuffers = new Map(); // first slice -> 16-byte uniform buffer
       this.betweenFn = (encoder) => {
@@ -362,8 +363,15 @@
       pend.length = 0;
       if (this.twins._dirtyCount === 0 || !descs) return false;
       const bgGen = ps && typeof ps.bindGroupStateGen === 'number' ? ps.bindGroupStateGen : -1;
-      if (bgGen >= 0 && bgGen === this._checkedBgGen && this.serial === this._checkedSerial) return false;
       const limit = Math.min(groupCount, descs.length);
+      if (
+        bgGen >= 0 &&
+        bgGen === this._checkedBgGen &&
+        this.serial === this._checkedSerial &&
+        limit <= this._checkedGroups
+      ) {
+        return false;
+      }
       for (let g = 0; g < limit; g += 1) {
         const d = descs[g];
         const list = d ? (Array.isArray(d.entries) ? d.entries : Array.isArray(d.resources) ? d.resources : null) : null;
@@ -385,9 +393,11 @@
       if (pend.length === 0) {
         this._checkedBgGen = bgGen;
         this._checkedSerial = this.serial;
+        this._checkedGroups = limit;
         return false;
       }
       this._checkedBgGen = -1;
+      this._checkedGroups = 0;
       return true;
     }
 

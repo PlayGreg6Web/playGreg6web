@@ -384,12 +384,19 @@
     if (!st || !st.pending.active) return ps ? ps.activePass : null;
     const pending = st.pending, desc = pending.descScratch.desc; ps.pendingRenderPass = ps.activePass = null;
     if (!ps.encoder) { resetPendingPass(pending); ps.activePassKind = null; return null; }
-    const twins = processor._textureTwins || null, aliasDescs = deps.populateActiveAliasGroupDescs(ps);
+    const twins = processor._textureTwins || null;
+    const twinLazy = processor._twinLazyRefresh || null;
+    const groupCount = typeof passDispatch._activeRenderLayoutGroupCount === 'function' ? passDispatch._activeRenderLayoutGroupCount(processor, ps) : 4;
+    const allAliasDescs = deps.populateActiveAliasGroupDescs(ps);
     const activeAtts = ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0 ? ps.activeRenderPassAttachments : null;
     if (twins && typeof twins.refreshPendingTwins === 'function') {
       const rm = resolveTwinRefreshMod();
-      const excludeIds = rm && twins.dirtyCount > 0 ? rm.collectExcludedWritableAttachmentIds(twins, pending.descScratch, activeAtts, aliasDescs, st.twinExcludeIdsScratch) : null;
+      const excludeIds = !twinLazy && rm && twins.dirtyCount > 0 ? rm.collectExcludedWritableAttachmentIds(twins, pending.descScratch, activeAtts, allAliasDescs, st.twinExcludeIdsScratch) : null;
       twins.refreshPendingTwins(ps.encoder, excludeIds);
+    }
+    const aliasDescs = groupCount < 4 ? deps.populateActiveAliasGroupDescs(ps, groupCount) : allAliasDescs;
+    if (twinLazy && twinLazy.needsReadRefresh(ps, aliasDescs, groupCount)) {
+      twinLazy.refreshPending(ps.encoder);
     }
     const clearedAttConflict = hasClearedAttachmentConflict(pending, activeAtts, aliasDescs, deps.hasRenderAttachmentTextureConflictSafe, st.clearedAttsScratch);
     let aliasRes = null;
@@ -405,7 +412,11 @@
         }
       }
       ps.aliasResolvedGen = ps.bindGroupStateGen;
-    } else ps.aliasResolvedGen = -1;
+      ps.aliasResolvedGroups = groupCount;
+    } else {
+      ps.aliasResolvedGen = -1;
+      ps.aliasResolvedGroups = 0;
+    }
     const realPass = openRawRenderPass(passDispatch, processor, desc, pending.origDescriptor);
     if (!realPass) {
       resetPendingPass(pending); ps.activePass = ps.activePassKind = null; if (fastPathMod) fastPathMod.markBeginExtensionRenderPassPopulated(ps, null);
@@ -419,9 +430,10 @@
     processor._resetActivePassState();
     if (rsExt) { if (rsExt._activePass === pending.recorderPass) rsExt._activePass = realPass; if (rsExt._passState && rsExt._passState.pass === pending.recorderPass) rsExt._passState.pass = realPass; }
     const rem = aliasRes && aliasRes.remappedBindGroups ? aliasRes.remappedBindGroups : null, remDyn = aliasRes && aliasRes.remappedDynamicOffsets ? aliasRes.remappedDynamicOffsets : null;
-    const defMask = ps.deferredRenderBindGroupsMask || 0, canReuse = passDispatch._canReusePassDescScratch(ps.encoder);
+    const defMask = ps.deferredRenderBindGroupsMask || 0, prevFromV2Mask = ps.deferredRenderBindGroupFromV2Mask || 0, prevRemappedMask = ps.deferredRenderBindGroupIsRemappedMask || 0;
+    const canReuse = passDispatch._canReusePassDescScratch(ps.encoder);
     if (!clearedAttConflict) deps.clearDeferredRenderBindGroups(ps);
-    let emittedBgMask = 0;
+    let emittedBgMask = 0, deferredPastLayoutMask = 0;
     for (let i = 0, n = pending.opLog.count; i < n; i += 1) {
       const e = pending.opLog.slots[i];
       try {
@@ -429,13 +441,31 @@
         else if (e.op === OP_BG) {
           if (clearedAttConflict) continue;
           const dyn = e.hasDyn ? (canReuse ? e.dynArr : e.dynArr.slice()) : null;
-          if (e.a >= 0 && e.a < 4) { if (bindResolvedSlot(passDispatch, processor, realPass, e.a, rem, remDyn, defMask, e.obj, dyn, rsExt, twins, deps)) emittedBgMask |= (1 << e.a); }
-          else if (e.obj) processor._passSetBindGroup(realPass, e.a, e.obj, dyn || undefined);
+          if (e.a >= 0 && e.a < 4) {
+            if (e.a >= groupCount) {
+              const curBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[e.a] : null;
+              if (curBg && curBg !== deps.SENTINEL_BOUND_BIND_GROUP) deferredPastLayoutMask = (deferredPastLayoutMask | (1 << e.a)) >>> 0;
+            } else if (bindResolvedSlot(passDispatch, processor, realPass, e.a, rem, remDyn, defMask, e.obj, dyn, rsExt, twins, deps)) {
+              emittedBgMask |= (1 << e.a);
+            }
+          } else if (e.obj) processor._passSetBindGroup(realPass, e.a, e.obj, dyn || undefined);
         } else replayCommonStateOp(processor, realPass, e, false, st.blendScratch, canReuse);
       } catch (err) { processor._recordOpValidationError('LazyPassReplay', err); }
     }
     if (!clearedAttConflict) {
-      for (let g = 0; g < 4; g += 1) { if ((emittedBgMask & (1 << g)) === 0) bindResolvedSlot(passDispatch, processor, realPass, g, rem, remDyn, defMask, null, ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null, rsExt, twins, deps); }
+      for (let g = 0; g < 4; g += 1) {
+        if (g >= groupCount) {
+          const curBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
+          if (curBg && curBg !== deps.SENTINEL_BOUND_BIND_GROUP) deferredPastLayoutMask = (deferredPastLayoutMask | (1 << g)) >>> 0;
+          continue;
+        }
+        if ((emittedBgMask & (1 << g)) === 0) bindResolvedSlot(passDispatch, processor, realPass, g, rem, remDyn, defMask, null, ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[g] : null, rsExt, twins, deps);
+      }
+      if (deferredPastLayoutMask !== 0) {
+        ps.deferredRenderBindGroupsMask = deferredPastLayoutMask;
+        ps.deferredRenderBindGroupFromV2Mask = (prevFromV2Mask & deferredPastLayoutMask) >>> 0;
+        ps.deferredRenderBindGroupIsRemappedMask = (prevRemappedMask & deferredPastLayoutMask) >>> 0;
+      }
       if (aliasRes) passDispatch._lazyPreOpenAliasAvoidedReopens = (passDispatch._lazyPreOpenAliasAvoidedReopens || 0) + 1;
     }
     resetPendingPass(pending); return realPass;

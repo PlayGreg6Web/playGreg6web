@@ -133,9 +133,15 @@
       const ps = processor._presentState;
       if (!ps || !pass || !ps.deferredRenderBindGroupsMask) return;
       const mask = ps.deferredRenderBindGroupsMask;
+      const groupCount = this._activeRenderLayoutGroupCount(processor, ps);
+      const flushMask = groupCount < 4 ? (mask & ((1 << groupCount) - 1)) >>> 0 : mask;
+      if (flushMask === 0) return;
+      const keepMask = (mask & ~flushMask) >>> 0;
       const fromV2Mask = ps.deferredRenderBindGroupFromV2Mask || 0;
       const remappedMask = ps.deferredRenderBindGroupIsRemappedMask || 0;
-      clearDeferredRenderBindGroups(ps);
+      ps.deferredRenderBindGroupsMask = keepMask;
+      ps.deferredRenderBindGroupFromV2Mask = (fromV2Mask & keepMask) >>> 0;
+      ps.deferredRenderBindGroupIsRemappedMask = (remappedMask & keepMask) >>> 0;
       const pendingRemapped = ps.pendingAliasRemappedBindGroups || null;
       const pendingRemappedDyn = ps.pendingAliasRemappedDynamicOffsets || null;
       if (pendingRemapped) {
@@ -144,9 +150,9 @@
       }
       const twins = (rsExt && rsExt._textureTwins) || processor._textureTwins || null;
       const trackTwins = Boolean(twins && typeof twins.markTextureWritten === 'function');
-      for (let g = 0; g < 4; g += 1) {
+      for (let g = 0; g < groupCount; g += 1) {
         const bit = 1 << g;
-        if ((mask & bit) === 0) continue;
+        if ((flushMask & bit) === 0) continue;
         const origBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
         const aliasBg = pendingRemapped ? getRemappedBgForSlot(pendingRemapped, g) : null;
         const bg = aliasBg || origBg;
@@ -1226,12 +1232,23 @@
         }
       }
 
+      const effectiveGroupCount =
+        typeof aliasGroupCount === 'number' && aliasGroupCount >= 0 && aliasGroupCount < 4
+          ? aliasGroupCount
+          : 4;
+      const prevFromV2Mask = ps.deferredRenderBindGroupFromV2Mask || 0;
+      const prevRemappedMask = ps.deferredRenderBindGroupIsRemappedMask || 0;
+      let deferredPastLayoutMask = 0;
       const remapped = aliasRes && aliasRes.remappedBindGroups ? aliasRes.remappedBindGroups : null;
       const remappedDyn = aliasRes && aliasRes.remappedDynamicOffsets ? aliasRes.remappedDynamicOffsets : null;
       const twins = (rsExt && rsExt._textureTwins) || processor._textureTwins || null;
       const trackTwins = Boolean(twins && typeof twins.markTextureWritten === 'function');
       for (let g = 0; g < 4; g += 1) {
         const origBg = ps.activeGroupBindGroups ? ps.activeGroupBindGroups[g] : null;
+        if (g >= effectiveGroupCount) {
+          if (origBg) deferredPastLayoutMask = (deferredPastLayoutMask | (1 << g)) >>> 0;
+          continue;
+        }
         const remappedBg = getRemappedBgForSlot(remapped, g);
         const bg = remappedBg || origBg;
         if (!bg) continue;
@@ -1270,7 +1287,12 @@
         }
       }
       clearDeferredRenderBindGroups(ps);
-      const recordGroups = this._activeRenderLayoutGroupCount(processor, ps);
+      if (deferredPastLayoutMask !== 0) {
+        ps.deferredRenderBindGroupsMask = deferredPastLayoutMask;
+        ps.deferredRenderBindGroupFromV2Mask = (prevFromV2Mask & deferredPastLayoutMask) >>> 0;
+        ps.deferredRenderBindGroupIsRemappedMask = (prevRemappedMask & deferredPastLayoutMask) >>> 0;
+      }
+      const recordGroups = Math.min(effectiveGroupCount, this._activeRenderLayoutGroupCount(processor, ps));
       this._recordDrawPassResourceUsages(
         processor,
         populateActiveAliasGroupDescs(ps, recordGroups),
@@ -1292,13 +1314,7 @@
       const groupCount = pf ? pf.activeRenderLayoutGroupCount(processor, ps) : 4;
       const descs = populateActiveAliasGroupDescs(ps, groupCount);
       const twinLazy = processor._twinLazyRefresh;
-      if (twinLazy && twinLazy.needsReadRefresh(ps, descs, groupCount)) {
-        // A bound twin is stale since before this pass: copy it outside the pass, then continue.
-        const canReopen = Boolean(ps.activeRenderPassDesc || (ps.activeRenderPassIsSwapchain === true && ps.swapchainView));
-        if (canReopen && this._reopenActiveRenderPass(processor, false, null, groupCount, twinLazy.betweenFn).pass) twinLazy.stats.readSplits += 1;
-        else twinLazy.noteUnserved();
-        if (!ps.activePass) return null;
-      }
+      const needsTwinRefresh = Boolean(twinLazy && twinLazy.needsReadRefresh(ps, descs, groupCount));
       const needsCrossDrawSplit = this._hasCrossDrawRenderPassConflict(processor, descs, groupCount);
       const resolver = processor._passAliasResolver;
       const hasResolver = Boolean(resolver && typeof resolver.resolvePassAliases === 'function');
@@ -1306,7 +1322,7 @@
         ps.aliasResolvedGen === ps.bindGroupStateGen &&
         (typeof ps.aliasResolvedGroups !== 'number' || ps.aliasResolvedGroups >= groupCount);
       let needsWithinDrawAlias = false;
-      if (hasResolver && (needsCrossDrawSplit || !alreadyResolved)) {
+      if (hasResolver && (needsCrossDrawSplit || needsTwinRefresh || !alreadyResolved)) {
         const aliasMask = detectPotentialPassAliasMask(descs);
         const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
           descs,
@@ -1322,40 +1338,48 @@
             pf &&
             !pf.hasActualRenderAliasConflict(descs, ps.activeGroupDynamicOffsets, null, groupCount)
           ) {
-            if (!needsCrossDrawSplit) {
+            if (!needsCrossDrawSplit && !needsTwinRefresh) {
               ps.aliasResolvedGen = ps.bindGroupStateGen;
               ps.aliasResolvedGroups = groupCount;
             }
           } else {
             needsWithinDrawAlias = true;
           }
-        } else if (!needsCrossDrawSplit) {
+        } else if (!needsCrossDrawSplit && !needsTwinRefresh) {
           ps.aliasResolvedGen = ps.bindGroupStateGen;
           ps.aliasResolvedGroups = groupCount;
         }
       }
 
+      const canReopen = Boolean(
+        ps.activeRenderPassDesc || (ps.activeRenderPassIsSwapchain === true && ps.swapchainView)
+      );
       if (needsWithinDrawAlias) {
-        const reopen = this._reopenActiveRenderPass(processor, true, descs, groupCount);
-        if (reopen.aliasRes) {
-          this._lastRenderDrawAliasApplied = true;
+        const reopen = this._reopenActiveRenderPass(
+          processor, true, descs, groupCount, needsTwinRefresh ? twinLazy.betweenFn : null
+        );
+        if (needsTwinRefresh) {
+          if (canReopen && reopen.pass) twinLazy.stats.readSplits += 1;
+          else twinLazy.noteUnserved();
         }
+        this._lastRenderDrawAliasApplied = Boolean(reopen.aliasRes || ps.passHasAppliedAliasRemap === true);
         return reopen.pass || ps.activePass;
       }
-      if (needsCrossDrawSplit) {
-        const canReopen = Boolean(
-          ps.activeRenderPassDesc || (ps.activeRenderPassIsSwapchain === true && ps.swapchainView)
-        );
+      if (needsTwinRefresh || needsCrossDrawSplit) {
         if (canReopen) {
-          const reopen = this._reopenActiveRenderPass(processor, false, null, groupCount);
+          const reopen = this._reopenActiveRenderPass(
+            processor, false, null, groupCount, needsTwinRefresh ? twinLazy.betweenFn : null
+          );
           if (reopen.pass) {
-            this._crossDrawPassSplits += 1;
+            if (needsTwinRefresh) twinLazy.stats.readSplits += 1;
+            if (needsCrossDrawSplit) this._crossDrawPassSplits += 1;
             ps.aliasResolvedGen = ps.bindGroupStateGen;
             ps.aliasResolvedGroups = groupCount;
             this._lastRenderDrawAliasApplied = false;
             return reopen.pass;
           }
         }
+        if (needsTwinRefresh) twinLazy.noteUnserved();
       }
       return ps.activePass;
     };
