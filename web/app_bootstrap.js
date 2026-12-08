@@ -395,7 +395,7 @@ export function bootstrapPlayGta6App(options = {}) {
       let shaderChurn = null;
       let shaderModuleMb = null;
       let wgslPackMeta = null;
-      let remapCache = null, twinLazy = null; // #2419 ?twinLazy=1: lazy texture-twin refresh (web/workers/wgpu_twin_lazy_refresh.js)
+      let remapCache = null, twinLazy = null; // #2419 ?twinLazy=0: eager texture-twin refresh instead of the default lazy one (web/workers/wgpu_twin_lazy_refresh.js)
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -967,7 +967,7 @@ export function bootstrapPlayGta6App(options = {}) {
     if (skipShaderQuery.computeNoSkip === true) fields.computeNoSkip = true;
     if (typeof skipShaderQuery.submitCap === 'number') fields.submitCap = skipShaderQuery.submitCap;
     if (typeof skipShaderQuery.submitBatch === 'number') fields.submitBatch = skipShaderQuery.submitBatch;
-    if (skipShaderQuery.shaderChurn === true) fields.shaderChurn = true; if (skipShaderQuery.twinLazy === true) fields.twinLazy = true;
+    if (skipShaderQuery.shaderChurn === true) fields.shaderChurn = true; if (skipShaderQuery.twinLazy === false) fields.twinLazy = false;
     if (typeof skipShaderQuery.gpuPassTime === 'number') fields.gpuPassTime = skipShaderQuery.gpuPassTime;
     if (typeof skipShaderQuery.frameGraphTrace === 'number' || skipShaderQuery.frameGraphTrace === true) fields.frameGraphTrace = skipShaderQuery.frameGraphTrace;
     if (typeof skipShaderQuery.shaderModuleMb === 'number') fields.shaderModuleMb = skipShaderQuery.shaderModuleMb;

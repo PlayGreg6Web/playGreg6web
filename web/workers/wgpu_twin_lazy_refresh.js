@@ -1,6 +1,7 @@
 'use strict';
 
-// Lazy texture-twin refresh (#2419). Opt-in: `?twinLazy=1`, worker option `twinLazy`.
+// Lazy texture-twin refresh (#2419). On by default; `?twinLazy=0` (worker option `twinLazy: false`)
+// keeps the eager refresh.
 //
 // A twin (wgpu_texture_twins.js) is a sampleable copy of a texture WebGPU cannot bind as the shader
 // expects (depth / stencil / r32uint / norm16 sources). Writes mark the twin dirty; the eager mode
@@ -27,9 +28,9 @@
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6WgpuTwinLazyRefresh) and Node CommonJS.
 (function initPlayGta6WgpuTwinLazyRefresh(root) {
-  /** `twinLazy` option / query value -> on (true) or off. */
+  /** `twinLazy` option / query value -> on (true) or off. Unset is on; only an explicit 0 / false / off turns it off. */
   function resolveTwinLazy(value) {
-    return value === true || value === 1 || value === '1' || value === 'true' || value === 'on';
+    return !(value === false || value === 0 || value === '0' || value === 'false' || value === 'off');
   }
 
   function isDepthMapKind(kind) {

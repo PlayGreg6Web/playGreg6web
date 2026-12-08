@@ -131,13 +131,13 @@ function makeWorld(lazyOn) {
 const WRITE_PASS = ['beginW', 'end'];
 const READ_PASS = ['begin', 'read', 'end'];
 
-test('resolveTwinLazy: on only for an explicit 1 / true / on', () => {
-  for (const v of [true, 1, '1', 'true', 'on']) assert.equal(resolveTwinLazy(v), true, String(v));
-  for (const v of [undefined, null, false, 0, '0', '', 'yes']) assert.equal(resolveTwinLazy(v), false, String(v));
+test('resolveTwinLazy: on by default, off only for an explicit 0 / false / off', () => {
+  for (const v of [undefined, null, true, 1, '1', 'true', 'on']) assert.equal(resolveTwinLazy(v), true, String(v));
+  for (const v of [false, 0, '0', 'false', 'off']) assert.equal(resolveTwinLazy(v), false, String(v));
   const processor = { _textureTwins: new TextureTwinManager(makeDevice()) };
-  assert.equal(installIfEnabled(processor, undefined), null);
+  assert.equal(installIfEnabled(processor, '0'), null);
   assert.equal(processor._twinLazyRefresh, undefined);
-  assert.ok(installIfEnabled(processor, '1'));
+  assert.ok(installIfEnabled(processor, undefined));
   assert.equal(installIfEnabled(processor, '1'), null, 'installs once');
   assert.ok(processor._textureTwins.getStats().lazy, 'stats carry the lazy counters');
 });
