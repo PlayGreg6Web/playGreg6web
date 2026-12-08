@@ -926,8 +926,9 @@ void test_compute_dispatch_packets() {
     CHECK(p[4].opcode == O::CreateBindGroup2);
     const auto bg = pod<GpuCreateBindGroup2Payload>(p[4]);
     const auto entry = pod<GpuBindGroupEntry2>(p[4], sizeof(bg));
-    CHECK(entry.resource_id == kParams && entry.offset == 0x100 && entry.size == 1024 - 0x100);
-    CHECK(p[5].opcode == O::SetBindGroup2 && pod<GpuSetBindGroup2Payload>(p[5]).dynamic_offset_count == 0);
+    CHECK(entry.resource_id == kParams && entry.offset == 0 && entry.size == 1024 - 0x100);
+    CHECK(p[5].opcode == O::SetBindGroup2 && pod<GpuSetBindGroup2Payload>(p[5]).dynamic_offset_count == 1 &&
+          pod<uint32_t>(p[5], sizeof(GpuSetBindGroup2Payload)) == 0x100);
     CHECK(p[6].opcode == O::DispatchCompute && pod<GpuDispatchComputePayload>(p[6]).workgroup_x == 4);
     CHECK(p[7].opcode == O::DispatchCompute);  // same pipeline and bind group: just the dispatch
 
@@ -2525,7 +2526,9 @@ void test_unaligned_uniform_relocation() {
         if (bind_group != nullptr) {
             const auto entry = pod<GpuBindGroupEntry2>(*bind_group, sizeof(GpuCreateBindGroup2Payload));
             if (with_hook) {
-                CHECK(entry.resource_id == 777 && entry.offset == 512 && entry.size == 256);  // whole relocated slot
+                const size_t si = find_op(p, GpuOpcode::SetBindGroup2);
+                CHECK(entry.resource_id == 777 && entry.offset == 0 && entry.size == 256 && si < p.size() &&
+                      pod<GpuSetBindGroup2Payload>(p[si]).dynamic_offset_count == 1 && pod<uint32_t>(p[si], sizeof(GpuSetBindGroup2Payload)) == 512);
                 // A zero-size view is relocated at the stage's reflected block (16 bytes).
                 CHECK(calls.size() == 1 && calls[0].first == kCbVa + 0x40 &&
                       calls[0].second == (zero_size ? 16u : 96u));
@@ -2807,7 +2810,9 @@ void test_root_srv_read_as_uniform_and_storage() {
         const auto e0 = pod<GpuBindGroupEntry2>(*bind_group, sizeof(GpuCreateBindGroup2Payload));
         const auto e3 =
             pod<GpuBindGroupEntry2>(*bind_group, sizeof(GpuCreateBindGroup2Payload) + sizeof(GpuBindGroupEntry2));
-        CHECK(e0.binding == 0 && e0.resource_id == 777 && e0.offset == 512);
+        const size_t si = find_op(packets, GpuOpcode::SetBindGroup2);
+        CHECK(e0.binding == 0 && e0.resource_id == 777 && e0.offset == 0 && si < packets.size() &&
+              pod<GpuSetBindGroup2Payload>(packets[si]).dynamic_offset_count == 1 && pod<uint32_t>(packets[si], sizeof(GpuSetBindGroup2Payload)) == 512);
         CHECK(e3.binding == 3 && e3.resource_id == 888 && e3.offset == 1024 && e3.size == 4096 - kViewOffset);
         CHECK(uniform_calls.size() == 1 && uniform_calls[0].first == kBufVa + kViewOffset);
         CHECK(storage_calls.size() == 1 && storage_calls[0].first == kBufVa + kViewOffset &&
@@ -2982,6 +2987,9 @@ GpuBindGroupEntry2 bind_uniform_view(uint64_t view_offset, uint32_t view_size, u
     for (const Packet& packet : decode(enc)) {
         if (packet.opcode == GpuOpcode::CreateBindGroup2 && packet.payload.size() > sizeof(GpuCreateBindGroup2Payload)) {
             out = pod<GpuBindGroupEntry2>(packet, sizeof(GpuCreateBindGroup2Payload));
+        } else if (packet.opcode == GpuOpcode::SetBindGroup2 && pod<GpuSetBindGroup2Payload>(packet).dynamic_offset_count == 1) {
+            CHECK(out.offset == 0);
+            out.offset = pod<uint32_t>(packet, sizeof(GpuSetBindGroup2Payload));
         }
     }
     return out;
@@ -3075,9 +3083,9 @@ GpuBindGroupEntry2 last_bind_group_entry(const gpu::CommandEncoder& enc, uint32_
     for (const Packet& packet : decode(enc)) {
         if (packet.opcode == GpuOpcode::CreateBindGroup2 && packet.payload.size() > sizeof(GpuCreateBindGroup2Payload)) {
             entry = pod<GpuBindGroupEntry2>(packet, sizeof(GpuCreateBindGroup2Payload));
-            if (id != nullptr) {
-                *id = pod<GpuCreateBindGroup2Payload>(packet).id;
-            }
+            if (id != nullptr) *id = pod<GpuCreateBindGroup2Payload>(packet).id;
+        } else if (packet.opcode == GpuOpcode::SetBindGroup2 && pod<GpuSetBindGroup2Payload>(packet).dynamic_offset_count == 1) {
+            entry.offset = pod<uint32_t>(packet, sizeof(GpuSetBindGroup2Payload));
         }
     }
     return entry;
@@ -3336,18 +3344,18 @@ void test_memory_backed_tables() {
     list3.Close();
     CHECK(list3.stats().bind_groups_created == 1 && list3.stats().bind_groups_shared == 1);
     CHECK(list3.stats().memory_bind_groups == 2);
-    const auto set_ids = [](const gpu::CommandEncoder& encoder) {
-        std::vector<uint32_t> ids;
-        for (const Packet& pk : decode(encoder)) {
+    const auto set_binds = [](const gpu::CommandEncoder& encoder) {
+        std::vector<std::pair<uint32_t, uint32_t>> out;
+        for (const Packet& pk : decode(encoder))
             if (pk.opcode == GpuOpcode::SetBindGroup2) {
-                ids.push_back(pod<GpuSetBindGroup2Payload>(pk).bind_group_id);
+                const auto s = pod<GpuSetBindGroup2Payload>(pk);
+                out.emplace_back(s.bind_group_id, s.dynamic_offset_count == 1 ? pod<uint32_t>(pk, sizeof(s)) : 0u);
             }
-        }
-        return ids;
+        return out;
     };
     uint32_t shared_id = 0;
     last_bind_group_entry(enc3, &shared_id);
-    CHECK(set_ids(enc3) == (std::vector<uint32_t>{shared_id, shared_id}));  // slot 5, slot 6 (third draw: bound)
+    CHECK(set_binds(enc3) == (std::vector<std::pair<uint32_t, uint32_t>>{{shared_id, 0x500}, {shared_id, 0x500}}));
     gpu::CommandEncoder prelude3;
     CHECK(list3.refresh_memory_bind_groups(prelude3) == 0);
     list3.mark_submitted();
@@ -3358,12 +3366,8 @@ void test_memory_backed_tables() {
     CHECK(list3.stats().bind_groups_refresh_split == 1);
     uint32_t own_id = 0;
     e = last_bind_group_entry(prelude3, &own_id);
-    CHECK(own_id != 0 && own_id != shared_id && e.offset == 0x600);
-    CHECK(set_ids(enc3) == (std::vector<uint32_t>{shared_id, own_id}));
-    e = last_bind_group_entry(enc3);
-    CHECK(e.offset == 0x500);  // the shared group is left as it was
-    // Executed again with slot 6 changed once more: its own group is now unshared, rewritten in place
-    // (created again under its id in the prelude).
+    CHECK(own_id != 0 && own_id != shared_id && e.offset == 0 && e.size == 4096 - 0x600);
+    CHECK(set_binds(enc3) == (std::vector<std::pair<uint32_t, uint32_t>>{{shared_id, 0x500}, {own_id, 0x600}}));
     bridge::constant_buffer_words(kCbVa + 0x700, 16, cb);
     memory.write(6, cb, sizeof(cb));
     gpu::CommandEncoder prelude4;
@@ -3371,7 +3375,8 @@ void test_memory_backed_tables() {
     list3.mark_submitted();
     uint32_t again_id = 0;
     e = last_bind_group_entry(prelude4, &again_id);
-    CHECK(again_id == own_id && e.offset == 0x700);
+    CHECK(again_id == own_id && e.offset == 0 && e.size == 4096 - 0x700);
+    CHECK(set_binds(enc3) == (std::vector<std::pair<uint32_t, uint32_t>>{{shared_id, 0x500}, {own_id, 0x700}}));
     CHECK(list3.stats().bind_groups_refresh_split == 1);
     // Reset destroys the entry's own group (deferred past the frame that used it).
     const size_t deferred = device.deferred_destroy_count();

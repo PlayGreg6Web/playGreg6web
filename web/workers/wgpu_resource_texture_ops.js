@@ -199,11 +199,12 @@
             typeof liveEncoder.copyBufferToTexture === 'function'
           ) {
             liveEncoder.copyBufferToTexture(copySrc, copyDst, copySize);
-            if (
-              processor._textureTwins &&
-              typeof processor._textureTwins.markTextureObjectWritten === 'function'
-            ) {
-              processor._textureTwins.markTextureObjectWritten(texture);
+            if (processor._textureTwins) {
+              if (typeof processor._textureTwins.markTextureObjectSubresourceWritten === 'function' && copyDst && Number.isInteger(copyDst.mipLevel)) {
+                processor._textureTwins.markTextureObjectSubresourceWritten(texture, copyDst.mipLevel, copyDst.origin && Number.isInteger(copyDst.origin.z) ? copyDst.origin.z : 0, copySize && Number.isInteger(copySize.depthOrArrayLayers) ? copySize.depthOrArrayLayers : 1);
+              } else if (typeof processor._textureTwins.markTextureObjectWritten === 'function') {
+                processor._textureTwins.markTextureObjectWritten(texture);
+              }
             }
           }
         },
@@ -1405,11 +1406,12 @@
       params.bytesPerRow = bytesPerRow;
       params.rowsPerImage = rowsPerImage;
       processor._stagingHelper.writeTexture(processor, texture, textureId, data, params);
-      if (
-        processor._textureTwins &&
-        typeof processor._textureTwins.markTextureWritten === 'function'
-      ) {
-        processor._textureTwins.markTextureWritten(textureId);
+      if (processor._textureTwins) {
+        if (typeof processor._textureTwins.markTextureSubresourceWritten === 'function') {
+          processor._textureTwins.markTextureSubresourceWritten(textureId, mipLevel, originZ, depthOrArrayLayers);
+        } else if (typeof processor._textureTwins.markTextureWritten === 'function') {
+          processor._textureTwins.markTextureWritten(textureId);
+        }
       }
     };
 

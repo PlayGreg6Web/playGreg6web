@@ -482,6 +482,48 @@ function presentPacket() {
   return makePacket(OPCODES.PRESENT, 0, () => {});
 }
 
+function createShaderModulePacket(id, code, stage) {
+  const bytes = new TextEncoder().encode(code);
+  return makePacket(OPCODES.CREATE_SHADER_MODULE, 16 + bytes.byteLength, (dv, o) => {
+    dv.setUint32(o + 0, id, true);
+    dv.setUint32(o + 4, stage, true);
+    dv.setUint32(o + 8, bytes.byteLength, true);
+    dv.setUint32(o + 12, 0, true);
+    new Uint8Array(dv.buffer, o + 16, bytes.byteLength).set(bytes);
+  });
+}
+
+function createRenderPipeline2Packet(id, vsId, fsId, targetFormatCode) {
+  return makePacket(V2_OPCODES.CREATE_RENDER_PIPELINE2, 16 + 376, (dv, o) => {
+    dv.setUint32(o + 0, id, true);
+    dv.setUint32(o + 4, vsId, true);
+    dv.setUint32(o + 8, fsId, true);
+    dv.setUint32(o + 12, 0, true);
+    const k = o + 16;
+    dv.setUint32(k + 20, 1, true);
+    dv.setUint8(k + 24, targetFormatCode);
+    dv.setUint8(k + 25, 0);
+    dv.setUint8(k + 26, 0xf);
+    dv.setUint8(k + 122, 2);
+    dv.setUint8(k + 152, 3);
+    dv.setUint32(k + 160, 1, true);
+    dv.setUint32(k + 164, 0xffffffff, true);
+  });
+}
+
+function setPipelinePacket(id) {
+  return makePacket(OPCODES.SET_PIPELINE, 4, (dv, o) => { dv.setUint32(o, id, true); });
+}
+
+function drawPacket(vertexCount = 3) {
+  return makePacket(OPCODES.DRAW, 16, (dv, o) => {
+    dv.setUint32(o + 0, vertexCount, true);
+    dv.setUint32(o + 4, 1, true);
+    dv.setUint32(o + 8, 0, true);
+    dv.setUint32(o + 12, 0, true);
+  });
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -868,6 +910,9 @@ test('End-to-end worker pipeline: r32uint (2D+3D), r16unorm->depth, and stencil8
   installTexturePackets(processor);
 
   const stream = concat(
+    createShaderModulePacket(921, '@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }', 0),
+    createShaderModulePacket(922, '@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }', 1),
+    createRenderPipeline2Packet(923, 921, 922, formatCodeOf('rgba8unorm')),
     // 200: 2D r32uint, 201: 3D r32uint, 202: r16unorm shadow, 203: depth24plus-stencil8, 204: stencil8, 205: color RT
     createTexture2Packet({ id: 200, width: 16, height: 16, format: formatCodeOf('r32uint'), usage: 0x04 | 0x10 }),
     createTexture2Packet({
@@ -909,12 +954,22 @@ test('End-to-end worker pipeline: r32uint (2D+3D), r16unorm->depth, and stencil8
       { binding: 3, type: 1, id: 203, aspect: 2 }, // 2 = stencil-only
       { binding: 4, type: 1, id: 204 },
     ]),
-    // Pass 1 writes r16unorm (202) as color target so its depth32float twin refreshes a second time
+    // Pass 1 writes r16unorm (202) as color target (clear-only skips wasted pre-clear copy)
     beginRenderPassPacket({ colors: [{ textureId: 202, loadOp: 2, storeOp: 1 }] }),
     endRenderPassPacket(),
-    // Pass 2 binds group 400
+    // Pass 2 binds group 400 and draws -> refreshes all 5 twins
     beginRenderPassPacket({ colors: [{ textureId: 205, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(923),
     setBindGroup2Packet(0, 400),
+    drawPacket(),
+    endRenderPassPacket(),
+    // Pass 3 writes r16unorm (202) again -> Pass 4 draws -> refreshes floatDepth twin a second time
+    beginRenderPassPacket({ colors: [{ textureId: 202, loadOp: 2, storeOp: 1 }] }),
+    endRenderPassPacket(),
+    beginRenderPassPacket({ colors: [{ textureId: 205, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(923),
+    setBindGroup2Packet(0, 400),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );

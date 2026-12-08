@@ -1287,6 +1287,7 @@ struct CachedBindGroup {
     // G70 (#691): bridge-interned view ids backing TextureView entries in this bind group, so
     // retiring a texture's interned views immediately invalidates cached bind groups referencing them.
     std::vector<uint32_t> view_ids;
+    std::vector<uint32_t> dynamic_offsets;  // lifted CBV dynamic offsets in layout order (0 for root constants)
     uint64_t key_hash = 0;
 
     // Internal validity data.

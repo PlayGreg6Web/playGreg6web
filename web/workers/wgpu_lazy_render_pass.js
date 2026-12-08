@@ -14,6 +14,29 @@
   const OP_PIPE = 1, OP_VB = 2, OP_IB = 3, OP_VP = 4, OP_SC = 5, OP_BC = 6, OP_STENCIL = 7, OP_BG = 8, OP_RUN = 9;
   const DS_FIELDS = ['depthReadOnly', 'depthLoadOp', 'depthStoreOp', 'depthClearValue', 'stencilReadOnly', 'stencilLoadOp', 'stencilStoreOp', 'stencilClearValue', 'textureId'];
   const PREINTERNED_LABELS = Object.freeze(Array.from({ length: 32 }, (_, i) => `render_${i}`));
+  let cachedTwinRefreshMod = null;
+  function resolveTwinRefreshMod() {
+    if (cachedTwinRefreshMod) return cachedTwinRefreshMod;
+    const live = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuTextureTwinsRefresh) || (root && root.PlayGta6WgpuTextureTwinsRefresh) || null;
+    if (live) return (cachedTwinRefreshMod = live);
+    if (typeof importScripts === 'function') {
+      try { importScripts('./wgpu_texture_twins_refresh.js'); } catch (_) {}
+      const loaded = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuTextureTwinsRefresh) || (root && root.PlayGta6WgpuTextureTwinsRefresh) || null;
+      if (loaded) return (cachedTwinRefreshMod = loaded);
+    }
+    if (typeof require === 'function') {
+      try { const mod = require('./wgpu_texture_twins_refresh.js'); if (mod) return (cachedTwinRefreshMod = mod); } catch (_) {}
+    }
+    return null;
+  }
+  const createAttMetaSlot = () => ({ textureId: 0, mipLevel: 0, baseLayer: 0, layerCount: 1, writable: false });
+  const pickNonNegInt = (a, b, c, d, fallback) => {
+    if (typeof a === 'number' && Number.isFinite(a) && a >= 0) return Math.floor(a);
+    if (typeof b === 'number' && Number.isFinite(b) && b >= 0) return Math.floor(b);
+    if (typeof c === 'number' && Number.isFinite(c) && c >= 0) return Math.floor(c);
+    if (typeof d === 'number' && Number.isFinite(d) && d >= 0) return Math.floor(d);
+    return fallback;
+  };
   const canWritePassTimestamp = (pt) => Boolean(pt && typeof pt.getPassTimestampWrites === 'function' && (typeof pt.hasSlot !== 'function' || pt.hasSlot()));
   const resolvePassLabel = (pt, desc, idx) => (desc && typeof desc.label === 'string' && desc.label.length > 0) ? desc.label : (pt && typeof pt.getPassLabel === 'function') ? pt.getPassLabel('render', idx) : (idx >= 0 && idx < PREINTERNED_LABELS.length ? PREINTERNED_LABELS[idx] : `render_${idx}`);
   const getSlot = (col, g) => (!col ? null : typeof col.get === 'function' ? col.get(g) || null : typeof col === 'object' ? col[g] || null : null);
@@ -40,13 +63,17 @@
   }
   function createPassDescScratch() {
     const colorAttachments = [], colorSlots = Array.from({ length: 8 }, createColorSlot);
+    const colorMeta = Array.from({ length: 8 }, createAttMetaSlot);
     const depthSlot = { view: null, depthReadOnly: undefined, depthLoadOp: undefined, depthStoreOp: undefined, depthClearValue: undefined, stencilReadOnly: undefined, stencilLoadOp: undefined, stencilStoreOp: undefined, stencilClearValue: undefined, textureId: undefined };
-    return { desc: { colorAttachments, depthStencilAttachment: undefined, label: undefined, occlusionQuerySet: undefined, maxDrawCount: undefined, timestampWrites: undefined, _isScratchPassDescriptor: true }, colorAttachments, colorSlots, depthSlot };
+    const depthMeta = createAttMetaSlot();
+    return { desc: { colorAttachments, depthStencilAttachment: undefined, label: undefined, occlusionQuerySet: undefined, maxDrawCount: undefined, timestampWrites: undefined, _isScratchPassDescriptor: true }, colorAttachments, colorSlots, colorMeta, depthSlot, depthMeta };
   }
   function clearPassDescScratch(s) {
     for (let i = 0; i < s.colorSlots.length; i += 1) { const c = s.colorSlots[i]; c.view = null; c.resolveTarget = c.clearValue = c.depthSlice = c.textureId = undefined; c.loadOp = 'load'; c.storeOp = 'store'; }
+    for (let i = 0; i < s.colorMeta.length; i += 1) { const m = s.colorMeta[i]; m.textureId = 0; m.mipLevel = 0; m.baseLayer = 0; m.layerCount = 1; m.writable = false; }
     s.colorAttachments.length = 0; s.depthSlot.view = null;
     for (let i = 0; i < DS_FIELDS.length; i += 1) s.depthSlot[DS_FIELDS[i]] = undefined;
+    s.depthMeta.textureId = 0; s.depthMeta.mipLevel = 0; s.depthMeta.baseLayer = 0; s.depthMeta.layerCount = 1; s.depthMeta.writable = false;
     s.desc.depthStencilAttachment = s.desc.label = s.desc.occlusionQuerySet = s.desc.maxDrawCount = s.desc.timestampWrites = undefined;
   }
   function copyClearValueInto(dst, src) {
@@ -95,7 +122,7 @@
   function createLazyState() {
     const opLog = createOpLog();
     const pending = { active: false, hasClearOrDiscard: false, hasDiscard: false, hasResolveTarget: false, hasTimestampOrOcclusion: false, mustMaterialize: false, canClearFuse: false, decoded: null, origDescriptor: null, descScratch: createPassDescScratch(), opLog, recorderPass: createPendingPassRecorder(opLog) };
-    return { pending, fusionClear: { active: false, descScratch: createPassDescScratch(), decoded: null }, prePass: { hasPipeline: false, hasVb: false, bgMask: 0, opLog: createOpLog() }, clearedAttsScratch: [], blendScratch: { r: 0, g: 0, b: 0, a: 0 } };
+    return { pending, fusionClear: { active: false, descScratch: createPassDescScratch(), decoded: null }, prePass: { hasPipeline: false, hasVb: false, bgMask: 0, opLog: createOpLog() }, clearedAttsScratch: [], twinExcludeIdsScratch: new Set(), blendScratch: { r: 0, g: 0, b: 0, a: 0 } };
   }
   const getLazyState = (ps) => (!ps ? null : ps._lazyRenderPassState || (ps._lazyRenderPassState = createLazyState()));
   function resetPendingPass(pending) {
@@ -124,20 +151,32 @@
   function resetLazyStateOnFrameEnd(ps) {
     const st = ps && ps._lazyRenderPassState; if (!st) return;
     resetPendingPass(st.pending); st.fusionClear.active = false; st.fusionClear.decoded = null; clearPassDescScratch(st.fusionClear.descScratch);
-    clearPrePassState(ps, false, null); st.clearedAttsScratch.length = 0; if (ps) ps.pendingRenderPass = null;
+    clearPrePassState(ps, false, null); st.clearedAttsScratch.length = 0; st.twinExcludeIdsScratch.clear(); if (ps) ps.pendingRenderPass = null;
   }
   const isFrameGraphTracerCapturing = (pd) => Boolean(pd && Object.prototype.hasOwnProperty.call(pd, 'beginExtensionRenderPass') && Object.prototype.hasOwnProperty.call(pd, 'executePresentRenderDraw') && Object.prototype.hasOwnProperty.call(pd, 'endPresentActivePass'));
-  function markDescriptorTwinsWritten(twins, desc) {
-    if (!twins || !desc || typeof twins.hasAnyTwins !== 'function' || !twins.hasAnyTwins()) return;
-    const mark = (a) => { if (Number.isInteger(a.textureId) && a.textureId > 0) twins.markTextureWritten(a.textureId); else if (a.view.texture && typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(a.view.texture); };
-    const colors = desc.colorAttachments;
-    for (let i = 0; Array.isArray(colors) && i < colors.length; i += 1) { if (colors[i] && colors[i].view) mark(colors[i]); }
-    const ds = desc.depthStencilAttachment;
-    if (ds && ds.view && !ds.depthReadOnly && ds.depthLoadOp !== undefined) mark(ds);
+  function markDescriptorTwinsWritten(twins, descScratch) {
+    if (!twins || !descScratch || !descScratch.desc || typeof twins.hasAnyTwins !== 'function' || !twins.hasAnyTwins()) return;
+    const rm = resolveTwinRefreshMod();
+    const mark = (texId, texObj, mipLevel, baseLayer, layerCount) => {
+      if (rm) { rm.markAttachmentSubresourceWritten(twins, texId, texObj, mipLevel, baseLayer, layerCount); return; }
+      if (Number.isInteger(texId) && texId > 0) twins.markTextureWritten(texId);
+      else if (texObj && typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(texObj);
+    };
+    const colors = descScratch.desc.colorAttachments, colorMeta = descScratch.colorMeta;
+    for (let i = 0; Array.isArray(colors) && i < colors.length; i += 1) {
+      const a = colors[i]; if (!a || !a.view) continue;
+      const m = colorMeta && i < colorMeta.length ? colorMeta[i] : null;
+      mark(m ? m.textureId : a.textureId, a.view.texture, m ? m.mipLevel : 0, m ? m.baseLayer : 0, m ? m.layerCount : 1);
+    }
+    const ds = descScratch.desc.depthStencilAttachment, dm = descScratch.depthMeta;
+    if (ds && ds.view && (dm ? dm.writable : (!ds.depthReadOnly && ds.depthLoadOp !== undefined))) {
+      mark(dm ? dm.textureId : ds.textureId, ds.view.texture, dm ? dm.mipLevel : 0, dm ? dm.baseLayer : 0, dm ? dm.layerCount : 1);
+    }
   }
-  function snapshotDescriptorIntoPending(pending, descriptor, timerActive) {
+  function snapshotDescriptorIntoPending(pending, descriptor, timerActive, decoded) {
     const s = pending.descScratch; clearPassDescScratch(s);
     const srcColors = Array.isArray(descriptor.colorAttachments) ? descriptor.colorAttachments : [];
+    const decColors = decoded && Array.isArray(decoded.colors) ? decoded.colors : null;
     s.colorAttachments.length = srcColors.length;
     let hasClear = false, hasDiscard = false, hasResolve = false, hasAnyAtt = false;
     for (let i = 0; i < srcColors.length; i += 1) {
@@ -145,11 +184,26 @@
       hasAnyAtt = true;
       let slot = i < s.colorSlots.length ? s.colorSlots[i] : null;
       if (!slot) { slot = createColorSlot(); s.colorSlots.push(slot); }
+      let meta = i < s.colorMeta.length ? s.colorMeta[i] : null;
+      if (!meta) { meta = createAttMetaSlot(); s.colorMeta.push(meta); }
       slot.view = a.view; slot.resolveTarget = a.resolveTarget; slot.depthSlice = a.depthSlice; slot.textureId = a.textureId;
       slot.loadOp = a.loadOp === 'clear' ? 'clear' : 'load'; slot.storeOp = a.storeOp === 'discard' ? 'discard' : 'store';
       if (slot.loadOp === 'clear') { hasClear = true; copyClearValueInto(slot._clearColor, a.clearValue); slot.clearValue = slot._clearColor; } else slot.clearValue = undefined;
       if (slot.storeOp === 'discard') hasDiscard = true;
       if (a.resolveTarget != null) hasResolve = true;
+      const dc = decColors && i < decColors.length ? decColors[i] : null;
+      const dcv = dc && dc.view ? dc.view : null;
+      const avd = a.view && (a.view.viewDesc || a.view.desc) ? (a.view.viewDesc || a.view.desc) : null;
+      meta.textureId = pickNonNegInt(dc && dc.textureId, a.textureId, a.view && a.view.textureId, 0, 0);
+      meta.mipLevel = pickNonNegInt(dcv && dcv.baseMipLevel, avd && avd.baseMipLevel, a.view && a.view.baseMipLevel, 0, 0);
+      if (a.depthSlice !== undefined && Number.isFinite(a.depthSlice) && a.depthSlice >= 0) {
+        meta.baseLayer = Math.floor(a.depthSlice); meta.layerCount = 1;
+      } else {
+        meta.baseLayer = pickNonNegInt(dcv && dcv.baseArrayLayer, avd && avd.baseArrayLayer, a.view && a.view.baseArrayLayer, 0, 0);
+        const lc = pickNonNegInt(dcv && dcv.arrayLayerCount, avd && avd.arrayLayerCount, a.view && a.view.arrayLayerCount, 1, 1);
+        meta.layerCount = lc > 0 ? lc : 1;
+      }
+      meta.writable = true;
       s.colorAttachments[i] = slot;
     }
     const srcDs = descriptor.depthStencilAttachment;
@@ -158,6 +212,16 @@
       for (let i = 0; i < DS_FIELDS.length; i += 1) { const k = DS_FIELDS[i]; ds[k] = srcDs[k]; }
       if (ds.depthLoadOp === 'clear' || ds.stencilLoadOp === 'clear') hasClear = true;
       if (ds.depthStoreOp === 'discard' || ds.stencilStoreOp === 'discard') hasDiscard = true;
+      const dds = decoded && decoded.depthStencil ? decoded.depthStencil : null;
+      const ddsv = dds && dds.view ? dds.view : null;
+      const dvd = srcDs.view && (srcDs.view.viewDesc || srcDs.view.desc) ? (srcDs.view.viewDesc || srcDs.view.desc) : null;
+      const dm = s.depthMeta;
+      dm.textureId = pickNonNegInt(dds && dds.textureId, srcDs.textureId, srcDs.view && srcDs.view.textureId, 0, 0);
+      dm.mipLevel = pickNonNegInt(ddsv && ddsv.baseMipLevel, dvd && dvd.baseMipLevel, srcDs.view && srcDs.view.baseMipLevel, 0, 0);
+      dm.baseLayer = pickNonNegInt(ddsv && ddsv.baseArrayLayer, dvd && dvd.baseArrayLayer, srcDs.view && srcDs.view.baseArrayLayer, 0, 0);
+      const dlc = pickNonNegInt(ddsv && ddsv.arrayLayerCount, dvd && dvd.arrayLayerCount, srcDs.view && srcDs.view.arrayLayerCount, 1, 1);
+      dm.layerCount = dlc > 0 ? dlc : 1;
+      dm.writable = Boolean((!ds.depthReadOnly && ds.depthLoadOp !== undefined) || (!ds.stencilReadOnly && ds.stencilLoadOp !== undefined));
       s.desc.depthStencilAttachment = ds;
     }
     s.desc.label = typeof descriptor.label === 'string' ? descriptor.label : undefined;
@@ -192,7 +256,7 @@
     const pd = prev.depthStencilAttachment, nd = next.depthStencilAttachment;
     if ((!pd || !pd.view) !== (!nd || !nd.view) || (pd && pd.view && (pd.view !== nd.view || (pd.depthLoadOp === 'clear' && (nd.depthReadOnly || nd.depthLoadOp !== 'load')) || (pd.stencilLoadOp === 'clear' && (nd.stencilReadOnly || nd.stencilLoadOp !== 'load'))))) return false;
     for (let i = 0; i < pc.length; i += 1) { const a = pc[i], b = nc[i]; if (a && a.view && a.loadOp === 'clear') { b.loadOp = 'clear'; copyClearValueInto(b._clearColor, a.clearValue); b.clearValue = b._clearColor; } }
-    if (pd && pd.view) { if (pd.depthLoadOp === 'clear') { nd.depthLoadOp = 'clear'; nd.depthClearValue = pd.depthClearValue; } if (pd.stencilLoadOp === 'clear') { nd.stencilLoadOp = 'clear'; nd.stencilClearValue = pd.stencilClearValue; } }
+    if (pd && pd.view) { if (pd.depthLoadOp === 'clear') { nd.depthLoadOp = 'clear'; nd.depthClearValue = pd.depthClearValue; pending.descScratch.depthMeta.writable = true; } if (pd.stencilLoadOp === 'clear') { nd.stencilLoadOp = 'clear'; nd.stencilClearValue = pd.stencilClearValue; pending.descScratch.depthMeta.writable = true; } }
     pending.hasClearOrDiscard = pending.mustMaterialize = true; pending.canClearFuse = !pending.hasDiscard && !pending.hasResolveTarget && !pending.hasTimestampOrOcclusion;
     return true;
   }
@@ -227,12 +291,13 @@
     else if (e.op === OP_BC) processor._passSetBlendConstant(pass, e.a, e.b, e.c, e.d);
     else if (e.op === OP_STENCIL) processor._passSetStencilReference(pass, e.a);
   }
-  function materializeClearOnlyDescriptor(passDispatch, processor, desc, origDesc, opLog, blendScratch, skipTwinMark) {
+  function materializeClearOnlyDescriptor(passDispatch, processor, descScratch, origDesc, opLog, blendScratch) {
     const ps = processor._presentState; if (!ps || !ps.encoder) return false;
+    const desc = descScratch.desc;
     const canReuse = passDispatch._canReusePassDescScratch(ps.encoder), pass = openRawRenderPass(passDispatch, processor, desc, origDesc);
     if (!pass) return false;
     ps.renderPassOpened = true;
-    if (!skipTwinMark) markDescriptorTwinsWritten(processor._textureTwins || null, desc);
+    markDescriptorTwinsWritten(processor._textureTwins || null, descScratch);
     if (opLog && opLog.count > 0) for (let i = 0, n = opLog.count; i < n; i += 1) { try { replayCommonStateOp(processor, pass, opLog.slots[i], true, blendScratch, canReuse); } catch (_) {} }
     try { pass.end(); } catch (err) { processor._recordOpValidationError('EndRenderPass', err); }
     passDispatch._lazyPassesClearOnlyMaterialized = (passDispatch._lazyPassesClearOnlyMaterialized || 0) + 1;
@@ -241,8 +306,8 @@
   function flushDeferredClearForFusion(passDispatch, processor) {
     const ps = processor && processor._presentState, st = ps && ps._lazyRenderPassState;
     if (!st || !st.fusionClear.active) return false;
-    const fc = st.fusionClear; fc.active = false; const hadDec = Boolean(fc.decoded); fc.decoded = null;
-    const didOpen = materializeClearOnlyDescriptor(passDispatch, processor, fc.descScratch.desc, null, null, st.blendScratch, hadDec);
+    const fc = st.fusionClear; fc.active = false; fc.decoded = null;
+    const didOpen = materializeClearOnlyDescriptor(passDispatch, processor, fc.descScratch, null, null, st.blendScratch);
     clearPassDescScratch(fc.descScratch);
     if (didOpen) { ps.chunkPassCount = (ps.chunkPassCount || 0) + 1; passDispatch._maybeFlushSubmitChunkAtPassBoundary(processor); }
     return didOpen;
@@ -275,11 +340,9 @@
     if (!ps.encoder) return null;
     const st = getLazyState(ps);
     if (clearPrePassState(ps, true, processor)) passDispatch._prePassSwapchainPassesAvoided = (passDispatch._prePassSwapchainPassesAvoided || 0) + 1;
-    const twins = processor._textureTwins || null;
-    if (twins && typeof twins.refreshPendingTwins === 'function') twins.refreshPendingTwins(ps.encoder);
     const pending = st.pending; resetPendingPass(pending);
     const pendingDecoded = ps._pendingDecodedBeginRenderPass || null, timerActive = Boolean(ps.timerSupported && canWritePassTimestamp(processor.passTimer));
-    if (!descriptor || typeof descriptor !== 'object' || !snapshotDescriptorIntoPending(pending, descriptor, timerActive)) { flushDeferredClearForFusion(passDispatch, processor); return null; }
+    if (!descriptor || typeof descriptor !== 'object' || !snapshotDescriptorIntoPending(pending, descriptor, timerActive, pendingDecoded)) { flushDeferredClearForFusion(passDispatch, processor); return null; }
     pending.decoded = pendingDecoded;
     if (st.fusionClear.active) {
       if (tryFuseClearIntoPending(st.fusionClear, pending)) {
@@ -323,6 +386,11 @@
     if (!ps.encoder) { resetPendingPass(pending); ps.activePassKind = null; return null; }
     const twins = processor._textureTwins || null, aliasDescs = deps.populateActiveAliasGroupDescs(ps);
     const activeAtts = ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0 ? ps.activeRenderPassAttachments : null;
+    if (twins && typeof twins.refreshPendingTwins === 'function') {
+      const rm = resolveTwinRefreshMod();
+      const excludeIds = rm && twins.dirtyCount > 0 ? rm.collectExcludedWritableAttachmentIds(twins, pending.descScratch, activeAtts, aliasDescs, st.twinExcludeIdsScratch) : null;
+      twins.refreshPendingTwins(ps.encoder, excludeIds);
+    }
     const clearedAttConflict = hasClearedAttachmentConflict(pending, activeAtts, aliasDescs, deps.hasRenderAttachmentTextureConflictSafe, st.clearedAttsScratch);
     let aliasRes = null;
     if (!clearedAttConflict) {
@@ -345,7 +413,7 @@
     }
     ps.activePass = realPass; ps.activePassKind = 'render'; ps.renderPassOpened = true; ps.activeRenderPassIsSwapchain = ps.passHasAppliedAliasRemap = false;
     if (fastPathMod) fastPathMod.markBeginExtensionRenderPassPopulated(ps, realPass);
-    if (!pending.decoded) markDescriptorTwinsWritten(twins, desc);
+    markDescriptorTwinsWritten(twins, pending.descScratch);
     if (deps.notePassOpened) deps.notePassOpened(ps);
     if (deps.clearCachedPassTargetSize) deps.clearCachedPassTargetSize(ps);
     processor._resetActivePassState();
@@ -379,7 +447,7 @@
     const pending = st.pending, mustMat = pending.mustMaterialize, recorderRef = pending.recorderPass;
     ps.pendingRenderPass = ps.activePass = ps.activePassKind = null;
     let materialized = false;
-    if (mustMat && ps.encoder) materialized = materializeClearOnlyDescriptor(passDispatch, processor, pending.descScratch.desc, pending.origDescriptor, pending.opLog, st.blendScratch, Boolean(pending.decoded));
+    if (mustMat && ps.encoder) materialized = materializeClearOnlyDescriptor(passDispatch, processor, pending.descScratch, pending.origDescriptor, pending.opLog, st.blendScratch);
     else passDispatch._lazyPassesElided = (passDispatch._lazyPassesElided || 0) + 1;
     if (isVisualProbeOn(passDispatch, processor)) passDispatch._flushVisualProbeActivePass(processor);
     resetPendingPass(pending); ps.activeRenderPassDesc = null; ps.activeRenderPassIsSwapchain = ps.passHasAppliedAliasRemap = false;

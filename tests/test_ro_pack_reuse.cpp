@@ -5,9 +5,12 @@
 // unknown opcode) to a source range sends it again.
 // Per copy: a new key with a known layout takes over that entry, and only the copies whose source
 // moved or was written, or whose slice range was written, go out (and the header if its range was).
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -805,6 +808,280 @@ void test_key() {
     CHECK(k1 == k2);
 }
 
+// WriteTracker fast paths: flat-ID + high-ID (>= 65536) tables, ID reuse generation check,
+// >4 writable entries overflow, >8 dynamic offsets overflow, and same-group dynamic-offset rebind.
+void test_tracker_fast_paths() {
+    WriteTracker t;
+    CommandEncoder init = prelude();
+    constexpr uint32_t kHighBuf = 0x100000u;      // >= kFlatIdLimit (overflow map)
+    constexpr uint32_t kBoundaryBuf = 65536u;     // exact kFlatIdLimit boundary
+    constexpr uint32_t kHighLayout = 0x100010u;
+    constexpr uint32_t kHighGroup = 0x100011u;
+    constexpr uint32_t kHighPipeLayout = 0x100012u;
+    constexpr uint32_t kHighPipe = 0x100013u;
+    constexpr uint32_t kReuseGroup = 50u;
+    constexpr uint32_t kOverflowLayout = 51u;
+    constexpr uint32_t kOverflowGroup = 52u;
+    constexpr uint32_t kDyn10Layout = 53u;
+    constexpr uint32_t kDyn10Group = 54u;
+
+    init.create_buffer(kHighBuf, GpuBufferUsage::Storage, 1u << 16);
+    init.create_buffer(kBoundaryBuf, GpuBufferUsage::Storage, 1u << 16);
+    create_rw_layout(init, kHighLayout);
+    create_group(init, kHighGroup, kHighLayout, {buffer_entry(0, kHighBuf, 8192, 4096)});
+    {
+        GpuCreatePipelineLayoutPayload pl{};
+        pl.id = kHighPipeLayout;
+        pl.bind_group_layout_count = 1;
+        init.emit_packet(GpuOpcode::CreatePipelineLayout, &pl, sizeof(pl), &kHighLayout, sizeof(uint32_t));
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = kHighPipe;
+        cp.pipeline_layout_id = kHighPipeLayout;
+        init.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+    }
+    create_group(init, kReuseGroup, kRwLayout, {buffer_entry(0, kSrc, 0, 4096)});
+    // Layout with 6 writable storage bindings (>4 inline capacity).
+    {
+        GpuBindGroupLayoutEntry entries[6] = {};
+        for (uint32_t i = 0; i < 6; ++i) {
+            entries[i].binding = i;
+            entries[i].type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+            entries[i].binding_type = static_cast<uint8_t>(GpuBufferBindingType::Storage);
+        }
+        GpuCreateBindGroupLayoutPayload l{};
+        l.id = kOverflowLayout;
+        l.entry_count = 6;
+        init.emit_packet(GpuOpcode::CreateBindGroupLayout, &l, sizeof(l), entries, sizeof(entries));
+        std::vector<GpuBindGroupEntry2> bg;
+        for (uint32_t i = 0; i < 6; ++i) {
+            bg.push_back(buffer_entry(i, kSrc, uint64_t{i} * 4096u, 256));
+        }
+        create_group(init, kOverflowGroup, kOverflowLayout, std::move(bg));
+    }
+    // Layout with 10 dynamic writable storage bindings (>8 inline offset capacity).
+    {
+        GpuBindGroupLayoutEntry entries[10] = {};
+        for (uint32_t i = 0; i < 10; ++i) {
+            entries[i].binding = i;
+            entries[i].type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+            entries[i].binding_type = static_cast<uint8_t>(GpuBufferBindingType::Storage);
+            entries[i].flags = GpuBindGroupLayoutEntryFlags::HasDynamicOffset;
+        }
+        GpuCreateBindGroupLayoutPayload l{};
+        l.id = kDyn10Layout;
+        l.entry_count = 10;
+        init.emit_packet(GpuOpcode::CreateBindGroupLayout, &l, sizeof(l), entries, sizeof(entries));
+        std::vector<GpuBindGroupEntry2> bg;
+        for (uint32_t i = 0; i < 10; ++i) {
+            bg.push_back(buffer_entry(i, kSrc, 0, 256));
+        }
+        create_group(init, kDyn10Group, kDyn10Layout, std::move(bg));
+    }
+    feed(t, init);
+
+    // High-ID (>= 65536) buffer, layout, bind group, pipeline layout, and managed-buffer checks.
+    const uint64_t s0 = t.seq();
+    CommandEncoder hi;
+    write(hi, kBoundaryBuf, 4096, 32);
+    hi.set_compute_pipeline(kHighPipe);
+    set_group(hi, 0, kHighGroup);
+    set_group(hi, 1, kRwGroup);  // ignored by 1-group kHighPipe
+    hi.dispatch_compute(1);
+    feed(t, hi);
+    CHECK(!t.unchanged_since(kBoundaryBuf, 4096, 32, s0));
+    CHECK(t.unchanged_since(kBoundaryBuf, 0, 4096, s0));
+    CHECK(!t.unchanged_since(kHighBuf, 8192, 4096, s0));
+    CHECK(t.unchanged_since(kHighBuf, 0, 4096, s0));
+    CHECK(t.unchanged_since(kSrc, 64u << 10, 4096, s0));
+
+    // Managed high-ID buffer skipped inside segment, written outside segment.
+    t.note_managed(kHighBuf);
+    const uint64_t s_seg = t.seq();
+    t.set_in_segment(true);
+    CommandEncoder seg_disp;
+    set_group(seg_disp, 0, kHighGroup);
+    seg_disp.dispatch_compute(1);
+    feed(t, seg_disp);
+    t.set_in_segment(false);
+    CHECK(t.unchanged_since(kHighBuf, 8192, 4096, s_seg));
+    CommandEncoder nonseg_disp;
+    set_group(nonseg_disp, 0, kHighGroup);
+    nonseg_disp.dispatch_compute(1);
+    feed(t, nonseg_disp);
+    CHECK(!t.unchanged_since(kHighBuf, 8192, 4096, s_seg));
+
+    // ID reuse after DestroyResource: same group ID recreated with different writable buffer
+    // must bypass the same-group fast path via generation check.
+    const uint64_t s1 = t.seq();
+    CommandEncoder r1;
+    set_group(r1, 0, kReuseGroup);
+    r1.dispatch_compute(1);
+    feed(t, r1);
+    CHECK(!t.unchanged_since(kSrc, 0, 4096, s1));
+    CHECK(t.unchanged_since(kOther, 0, 4096, s1));
+
+    const uint64_t s2 = t.seq();
+    CommandEncoder r2;
+    r2.destroy_resource(kReuseGroup);
+    create_group(r2, kReuseGroup, kRwLayout, {buffer_entry(0, kOther, 0, 4096)});
+    set_group(r2, 0, kReuseGroup);
+    r2.dispatch_compute(1);
+    feed(t, r2);
+    CHECK(t.unchanged_since(kSrc, 0, 4096, s2));
+    CHECK(!t.unchanged_since(kOther, 0, 4096, s2));
+
+    // >4 writable entries overflow (inline 4 + overflow 2), then rebind smaller group.
+    const uint64_t s3 = t.seq();
+    CommandEncoder ov;
+    set_group(ov, 0, kOverflowGroup);
+    ov.dispatch_compute(1);
+    feed(t, ov);
+    for (uint32_t i = 0; i < 6; ++i) {
+        CHECK(!t.unchanged_since(kSrc, uint64_t{i} * 4096u, 256, s3));
+    }
+    CHECK(t.unchanged_since(kSrc, 6u * 4096u, 256, s3));
+
+    const uint64_t s4 = t.seq();
+    CommandEncoder shrink;
+    set_group(shrink, 0, kReuseGroup);  // only writes kOther; overflow entries must be cleared
+    shrink.dispatch_compute(1);
+    feed(t, shrink);
+    CHECK(!t.unchanged_since(kOther, 0, 4096, s4));
+    CHECK(t.unchanged_since(kSrc, 4u * 4096u, 256, s4));
+    CHECK(t.unchanged_since(kSrc, 5u * 4096u, 256, s4));
+
+    // >8 dynamic offsets overflow + repeated SetBindGroup2 with same bind_group_id and new offsets.
+    const uint64_t s5 = t.seq();
+    CommandEncoder d1;
+    std::vector<uint32_t> off1;
+    for (uint32_t i = 0; i < 10; ++i) {
+        off1.push_back((10u + i) * 4096u);
+    }
+    set_group(d1, 0, kDyn10Group, off1);
+    d1.dispatch_compute(1);
+    feed(t, d1);
+    for (uint32_t i = 0; i < 10; ++i) {
+        CHECK(!t.unchanged_since(kSrc, uint64_t{10u + i} * 4096u, 256, s5));
+    }
+    CHECK(t.unchanged_since(kSrc, 20u * 4096u, 256, s5));
+
+    const uint64_t s6 = t.seq();
+    CommandEncoder d2;
+    std::vector<uint32_t> off2;
+    for (uint32_t i = 0; i < 10; ++i) {
+        off2.push_back((25u + i) * 4096u);
+    }
+    set_group(d2, 0, kDyn10Group, off2);  // exact same group ID, updated dynamic offsets
+    d2.dispatch_compute(1);
+    feed(t, d2);
+    for (uint32_t i = 0; i < 10; ++i) {
+        CHECK(t.unchanged_since(kSrc, uint64_t{10u + i} * 4096u, 256, s6));
+        CHECK(!t.unchanged_since(kSrc, uint64_t{25u + i} * 4096u, 256, s6));
+    }
+
+    // Binding a destroyed (now unknown) group ID on the same slot must invalidate all on dispatch.
+    const uint64_t s7 = t.seq();
+    CommandEncoder destroyed;
+    destroyed.destroy_resource(kDyn10Group);
+    set_group(destroyed, 0, kDyn10Group);
+    destroyed.dispatch_compute(1);
+    feed(t, destroyed);
+    CHECK(!t.unchanged_since(kBoundaryBuf, 0, 4, s7));
+}
+
+// Layout stats with >8 copies (exercises LayoutRecord::overflow_src in Store::note_layout).
+void test_layout_stats_overflow() {
+    Store store(64u << 10, 1, 64);
+    auto new_slab = []() { return kSlab; };
+    ro_pack::PackPlan p;
+    p.total_bytes = 2048;
+    p.header_words = {10, 0, 0, 0};
+    for (uint32_t i = 0; i < 10; ++i) {
+        ro_pack::CopyOp op{};
+        op.src_buffer_id = kSrc;
+        op.src_byte_offset = 256u * i;
+        op.word_offset = 16u + 16u * i;
+        op.word_len = 16;
+        p.copies.push_back(op);
+    }
+    std::vector<uint32_t> k;
+    Placement pl{};
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 1, new_slab, &pl));
+    CHECK(store.stats().layout_matches == 0);
+
+    // Mutate copy 9 (in overflow_src): offset change only.
+    p.copies[9].src_byte_offset += 4096;
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 2, new_slab, &pl) && !pl.hit);
+    CHECK(store.stats().layout_matches == 1 && store.stats().layout_copies == 10 &&
+          store.stats().layout_copies_offset == 1 && store.stats().layout_one_copy == 1 &&
+          store.stats().layout_changed_bytes == 64);
+
+    // Mutate copy 8 (in overflow_src): buffer change.
+    p.copies[8].src_buffer_id = kOther;
+    ro_pack_reuse::build_key(p, &k);
+    CHECK(store.place(k, p.total_bytes, 3, new_slab, &pl));
+    CHECK(store.stats().layout_matches == 2 && store.stats().layout_copies_buffer == 1 &&
+          store.stats().layout_one_copy == 2);
+}
+
+// Concurrent Store placement & stats reads serialized via Store::mutex().
+void test_store_concurrent_mutex() {
+    constexpr uint64_t kTestSlabBytes = 64u << 10;
+    Store store(kTestSlabBytes, 4, 256);
+    std::atomic<uint32_t> next_slab{kSlab};
+    std::atomic<uint64_t> placed_ok{0};
+    std::atomic<uint64_t> stats_reads{0};
+
+    constexpr uint32_t kThreads = 4;
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (uint32_t tid = 0; tid < kThreads; ++tid) {
+        workers.emplace_back([&, tid]() {
+            ro_pack::PackPlan p;
+            p.total_bytes = 1024;
+            p.header_words = {4, 16};
+            ro_pack::CopyOp op{};
+            op.src_buffer_id = kSrc;
+            op.word_offset = 4;
+            op.word_len = 16;
+            p.copies.push_back(op);
+            std::vector<uint32_t> key;
+            for (uint32_t iter = 0; iter < 64; ++iter) {
+                const uint64_t present = 1u + (iter / 16u);
+                // Half shared keys across threads, half thread-local keys.
+                p.copies[0].src_byte_offset = (iter % 2u == 0u ? (iter % 8u) : (100u + tid * 8u + (iter % 8u))) * 256u;
+                ro_pack_reuse::build_key(p, &key);
+                Placement pl{};
+                {
+                    std::lock_guard<std::mutex> lock(store.mutex());
+                    if (store.place(key, p.total_bytes, present,
+                                    [&]() { return next_slab.fetch_add(1u, std::memory_order_relaxed); }, &pl)) {
+                        placed_ok.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+                if (iter % 4u == 0u) {
+                    std::lock_guard<std::mutex> lock(store.mutex());
+                    const ro_pack_reuse::StoreStats st = store.stats();
+                    if (st.slabs > 0) {
+                        stats_reads.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (std::thread& th : workers) {
+        th.join();
+    }
+    CHECK(placed_ok.load() == kThreads * 64u);
+    CHECK(stats_reads.load() > 0);
+    std::lock_guard<std::mutex> lock(store.mutex());
+    const ro_pack_reuse::StoreStats st = store.stats();
+    CHECK(st.hits > 0 && st.inserts > 0);
+    CHECK(st.live_bytes + store.free_bytes() == st.slabs * kTestSlabBytes);
+}
+
 }  // namespace
 
 int main() {
@@ -813,10 +1090,13 @@ int main() {
     test_store_presents();
     test_tracker_ranges();
     test_tracker_bindings();
+    test_tracker_fast_paths();
     test_segments();
     test_cross_present();
     test_key();
     test_layout_stats();
+    test_layout_stats_overflow();
+    test_store_concurrent_mutex();
     test_per_copy();
     test_device_generation();
     if (g_failures != 0) {

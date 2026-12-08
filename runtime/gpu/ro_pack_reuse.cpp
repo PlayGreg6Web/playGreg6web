@@ -44,17 +44,22 @@ size_t first_copy_word(std::span<const uint32_t> key) {
     return 3u + key[2];
 }
 
-bool source_word(size_t i, size_t first) { return i >= first && (i - first) % 5u < 3u; }
-
 // The key's layout: every word but the copies' sources (0: not a build_key).
-uint64_t layout_hash(std::span<const uint32_t> key) {
-    const size_t first = first_copy_word(key);
+uint64_t layout_hash(std::span<const uint32_t> key, size_t first) {
     if (first == 0) {
         return 0;
     }
     uint64_t h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < key.size(); ++i) {
-        h = (h ^ (source_word(i, first) ? 0u : key[i])) * 0x100000001b3ull;
+    for (size_t i = 0; i < first; ++i) {
+        h = (h ^ key[i]) * 0x100000001b3ull;
+    }
+    for (size_t c = first; c < key.size(); c += 5u) {
+        // Source words (c, c+1, c+2) are hashed as 0u, bit-exact with per-word masking.
+        h *= 0x100000001b3ull;
+        h *= 0x100000001b3ull;
+        h *= 0x100000001b3ull;
+        h = (h ^ key[c + 3u]) * 0x100000001b3ull;
+        h = (h ^ key[c + 4u]) * 0x100000001b3ull;
     }
     return (h ^ (h >> 31)) | 1u;
 }
@@ -124,37 +129,72 @@ void Store::note_use(Entry& e, uint64_t present, bool fresh) {
     e.last_present = present;
 }
 
-void Store::note_layout(std::span<const uint32_t> key) {
-    const size_t first = first_copy_word(key);
-    const uint64_t h = layout_hash(key);
-    if (h == 0) {
+void Store::store_layout_sources(LayoutRecord& rec, std::span<const uint32_t> key, size_t first, uint32_t copies) {
+    rec.key_size = key.size();
+    rec.copy_count = copies;
+    const uint32_t inline_n = std::min(copies, LayoutRecord::kInlineCopies);
+    for (uint32_t i = 0; i < inline_n; ++i) {
+        const size_t c = first + size_t{i} * 5u;
+        rec.inline_src[i] = LayoutSource{key[c], key[c + 1u], key[c + 2u]};
+    }
+    if (copies > LayoutRecord::kInlineCopies) {
+        const uint32_t extra = copies - LayoutRecord::kInlineCopies;
+        rec.overflow_src.resize(extra);
+        for (uint32_t i = 0; i < extra; ++i) {
+            const size_t c = first + size_t{i + LayoutRecord::kInlineCopies} * 5u;
+            rec.overflow_src[i] = LayoutSource{key[c], key[c + 1u], key[c + 2u]};
+        }
+    } else if (!rec.overflow_src.empty()) {
+        rec.overflow_src.clear();
+    }
+}
+
+void Store::note_layout(std::span<const uint32_t> key, uint64_t layout, size_t first) {
+    if (layout == 0) {
         return;
     }
-    auto [it, fresh] = layouts_.try_emplace(h);
-    if (!fresh && it->second.size() == key.size()) {
-        uint64_t changed = 0;
-        for (size_t c = first; c < key.size(); c += 5) {
-            const uint64_t bytes = uint64_t{key[c + 3]} * 4u;
-            stats_.layout_bytes += bytes;
-            ++stats_.layout_copies;
-            if (key[c] != it->second[c]) {
-                ++stats_.layout_copies_buffer;
-            } else if (key[c + 1] != it->second[c + 1] || key[c + 2] != it->second[c + 2]) {
-                ++stats_.layout_copies_offset;
-            } else {
-                continue;
+    const uint32_t copies = static_cast<uint32_t>((key.size() - first) / 5u);
+    if (const auto it = layouts_.find(layout); it != layouts_.end()) {
+        LayoutRecord& rec = it->second;
+        if (rec.key_size == key.size() && rec.copy_count == copies) {
+            uint64_t changed = 0;
+            for (uint32_t i = 0; i < copies; ++i) {
+                const size_t c = first + size_t{i} * 5u;
+                const uint32_t buf = key[c];
+                const uint32_t lo = key[c + 1u];
+                const uint32_t hi = key[c + 2u];
+                const uint64_t bytes = uint64_t{key[c + 3u]} * 4u;
+                LayoutSource& prev = i < LayoutRecord::kInlineCopies
+                                         ? rec.inline_src[i]
+                                         : rec.overflow_src[i - LayoutRecord::kInlineCopies];
+                stats_.layout_bytes += bytes;
+                ++stats_.layout_copies;
+                if (buf != prev.buffer) {
+                    ++stats_.layout_copies_buffer;
+                    ++changed;
+                    stats_.layout_changed_bytes += bytes;
+                } else if (lo != prev.off_lo || hi != prev.off_hi) {
+                    ++stats_.layout_copies_offset;
+                    ++changed;
+                    stats_.layout_changed_bytes += bytes;
+                }
+                prev.buffer = buf;
+                prev.off_lo = lo;
+                prev.off_hi = hi;
             }
-            ++changed;
-            stats_.layout_changed_bytes += bytes;
+            ++stats_.layout_matches;
+            stats_.layout_one_copy += changed == 1 ? 1u : 0u;
+            return;
         }
-        ++stats_.layout_matches;
-        stats_.layout_one_copy += changed == 1 ? 1u : 0u;
-    } else if (fresh && layouts_.size() > 4u * max_entries_) {
-        layouts_.clear();
-        layouts_.try_emplace(h);
-        it = layouts_.find(h);
+        store_layout_sources(rec, key, first, copies);
+        return;
     }
-    it->second.assign(key.begin(), key.end());
+    const size_t cap = std::min<size_t>(4u * static_cast<size_t>(max_entries_), 65536u);
+    if (layouts_.size() >= cap) {
+        layouts_.clear();
+    }
+    LayoutRecord& rec = layouts_[layout];
+    store_layout_sources(rec, key, first, copies);
 }
 
 bool Store::alloc_range(uint64_t bytes, uint32_t* slab, uint64_t* offset) {
@@ -212,9 +252,9 @@ void Store::erase_index(std::unordered_multimap<uint64_t, uint32_t>& map, uint64
     }
 }
 
-int64_t Store::adoptable(std::span<const uint32_t> key, uint64_t layout, uint64_t bytes, uint64_t present) const {
+int64_t Store::adoptable(std::span<const uint32_t> key, uint64_t layout, size_t first, uint64_t bytes,
+                         uint64_t present) const {
     constexpr uint32_t kMaxScan = 64;
-    const size_t first = first_copy_word(key);
     int64_t best = -1;
     uint64_t best_same = 0, best_present = 0;
     uint32_t scanned = 0;
@@ -225,12 +265,20 @@ int64_t Store::adoptable(std::span<const uint32_t> key, uint64_t layout, uint64_
             continue;
         }
         bool same_layout = true;
+        for (size_t i = 0; i < first; ++i) {
+            if (e.key[i] != key[i]) {
+                same_layout = false;
+                break;
+            }
+        }
         uint64_t same = 0;
-        for (size_t i = 0; i < key.size() && same_layout; ++i) {
-            if (!source_word(i, first)) {
-                same_layout = e.key[i] == key[i];
-            } else if ((i - first) % 5u == 0) {
-                same += e.key[i] == key[i] && e.key[i + 1] == key[i + 1] && e.key[i + 2] == key[i + 2] ? 1u : 0u;
+        for (size_t c = first; c < key.size() && same_layout; c += 5u) {
+            if (e.key[c + 3u] != key[c + 3u] || e.key[c + 4u] != key[c + 4u]) {
+                same_layout = false;
+                break;
+            }
+            if (e.key[c] == key[c] && e.key[c + 1u] == key[c + 1u] && e.key[c + 2u] == key[c + 2u]) {
+                ++same;
             }
         }
         if (same_layout && (best < 0 || same > best_same || (same == best_same && e.last_present > best_present))) {
@@ -293,13 +341,13 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, uint64_t presen
             return true;
         }
     }
-    const uint64_t layout = layout_hash(key);
-    if (const int64_t a = layout != 0 ? adoptable(key, layout, bytes, present) : -1; a >= 0) {
+    const size_t first = first_copy_word(key);
+    const uint64_t layout = first != 0 ? layout_hash(key, first) : 0u;
+    if (const int64_t a = layout != 0 ? adoptable(key, layout, first, bytes, present) : -1; a >= 0) {
         // Same layout, not used in this present: the new key takes the entry over (slice and
         // generation); the submit side re-sends only the copies that differ.
         const uint32_t idx = static_cast<uint32_t>(a);
         Entry& e = entries_[idx];
-        const size_t first = first_copy_word(key);
         for (size_t c = first; c < key.size(); c += 5) {
             ++stats_.adopted_copies;
             stats_.adopted_same += e.key[c] == key[c] && e.key[c + 1] == key[c + 1] && e.key[c + 2] == key[c + 2] ? 1u : 0u;
@@ -310,7 +358,7 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, uint64_t presen
         by_hash_.emplace(h, idx);
         lru_.splice(lru_.begin(), lru_, e.lru);
         note_use(e, present);
-        note_layout(key);
+        note_layout(key, layout, first);
         evicted_.erase(h);
         ++stats_.adopted;
         *out = Placement{slabs_[e.slab].buffer_id, e.offset, e.size, e.gen, false};
@@ -367,7 +415,7 @@ bool Store::place(std::span<const uint32_t> key, uint64_t bytes, uint64_t presen
     if (layout != 0) {
         by_layout_.emplace(layout, idx);
     }
-    note_layout(key);
+    note_layout(key, layout, first);
     if (evicted_.erase(h) != 0) {
         ++stats_.reinserts;
     }
@@ -435,7 +483,7 @@ void WriteTracker::set_in_segment(bool in_segment) noexcept {
     in_segment_ = in_segment;
     if (!in_segment) {
         // The segment's copies bound group 0 last; the stream sets it again before any use.
-        bound_[0][0] = Bound{};
+        bound_[0][0].reset();
     }
 }
 
@@ -444,7 +492,7 @@ void WriteTracker::write(uint32_t buffer, uint64_t offset, uint64_t bytes) {
         return;
     }
     const uint64_t s = ++seq_;
-    Buffer& b = buffers_[buffer];
+    Buffer& b = buffers_.get_or_create(buffer);
     if (b.size == 0 || (offset == 0 && bytes >= b.size)) {
         b.whole = s;
         return;
@@ -482,11 +530,11 @@ bool WriteTracker::unchanged_since(uint32_t buffer, uint64_t offset, uint64_t by
     if (global_seq_ > seq) {
         return false;
     }
-    const auto it = buffers_.find(buffer);
-    if (it == buffers_.end()) {
+    const Buffer* bp = buffers_.find(buffer);
+    if (bp == nullptr) {
         return true;  // nothing ever wrote it (not even its CreateBuffer: never expected for a source)
     }
-    const Buffer& b = it->second;
+    const Buffer& b = *bp;
     if (b.whole > seq) {
         return false;
     }
@@ -526,8 +574,10 @@ void WriteTracker::write_bound(bool render) {
             invalidate_all();
             return;
         }
-        for (const WritableEntry& w : bd.writes) {
-            if (in_segment_ && managed_.count(w.buffer) != 0) {
+        const uint32_t write_count = bd.writes.size();
+        for (uint32_t wi = 0; wi < write_count; ++wi) {
+            const WritableEntry& w = bd.writes[wi];
+            if (in_segment_ && managed_.contains(w.buffer)) {
                 continue;
             }
             uint64_t offset = w.offset;
@@ -536,11 +586,11 @@ void WriteTracker::write_bound(bool render) {
                 continue;
             }
             if (w.dyn_index >= 0) {
-                if (static_cast<size_t>(w.dyn_index) >= bd.offsets.size()) {
+                if (static_cast<uint32_t>(w.dyn_index) >= bd.offsets.size()) {
                     write(w.buffer, 0, 0);  // offset unknown: all of it
                     continue;
                 }
-                offset += bd.offsets[w.dyn_index];
+                offset += bd.offsets[static_cast<size_t>(w.dyn_index)];
             }
             write(w.buffer, offset, w.size);
         }
@@ -572,7 +622,7 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
             return;
         }
         const uint32_t id = rd32(p);
-        Buffer& b = buffers_[id];
+        Buffer& b = buffers_.get_or_create(id);
         b = Buffer{};
         b.size = rd64(p + offsetof(GpuCreateBufferPayload, byte_size));
         b.whole = ++seq_;  // new contents (zeros)
@@ -584,13 +634,15 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
             return;
         }
         const uint32_t id = rd32(p);
-        if (const auto it = buffers_.find(id); it != buffers_.end()) {
-            it->second = Buffer{};
-            it->second.whole = ++seq_;
+        if (Buffer* b = buffers_.find(id); b != nullptr) {
+            *b = Buffer{};
+            b->whole = ++seq_;
         }
         groups_.erase(id);
         layouts_.erase(id);
         managed_.erase(id);
+        layout_groups_.erase(id);
+        pipeline_groups_.erase(id);
         return;
     }
     case GpuOpcode::WriteBuffer:
@@ -613,7 +665,7 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
             layouts_.erase(id);  // no entries (manifest reference): unknown, every buffer counts as written
             return;
         }
-        Layout& l = layouts_[id];
+        Layout& l = layouts_.get_or_create(id);
         l = Layout{};
         std::vector<std::pair<uint32_t, uint32_t>> dyn;  // (binding, entry) of dynamic-offset entries
         for (uint32_t i = 0; i < count; ++i) {
@@ -641,9 +693,9 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
         const uint32_t id = rd32(p);
         const uint32_t layout_id = rd32(p + offsetof(GpuCreateBindGroup2Payload, layout_id));
         const uint32_t count = rd32(p + offsetof(GpuCreateBindGroup2Payload, entry_count));
-        const auto lit = layouts_.find(layout_id);
-        const Layout* l = lit != layouts_.end() ? &lit->second : nullptr;
-        Group& g = groups_[id];
+        const Layout* l = layouts_.find(layout_id);
+        Group& g = groups_.get_or_create(id);
+        g.gen = ++group_gen_;
         g.writes.clear();
         for (uint32_t i = 0; i < count; ++i) {
             const size_t at = sizeof(GpuCreateBindGroup2Payload) + size_t{i} * sizeof(GpuBindGroupEntry2);
@@ -672,7 +724,12 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
                 }
             }
             if (writable) {
-                g.writes.push_back({e.resource_id, e.offset, e.size, dyn});
+                WritableEntry we{};
+                we.offset = e.offset;
+                we.size = e.size;
+                we.buffer = e.resource_id;
+                we.dyn_index = dyn;
+                g.writes.push_back(we);
             }
         }
         return;
@@ -687,18 +744,36 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
             invalidate_all();
             return;
         }
+        const uint32_t new_group = rd32(p + offsetof(GpuSetBindGroup2Payload, bind_group_id));
         Bound& b = bound_[in_render_pass_ ? 1 : 0][index];
-        b.group = rd32(p + offsetof(GpuSetBindGroup2Payload, bind_group_id));
-        b.writes.clear();
-        b.known = b.group == 0;
-        if (const auto it = groups_.find(b.group); it != groups_.end()) {
+        if (new_group == 0) {
+            b.group = 0;
+            b.group_gen = 0;
             b.known = true;
-            b.writes = it->second.writes;
+            b.writes.clear();
+        } else if (const Group* g = groups_.find(new_group); g != nullptr) {
+            // Fast path: rebinding the same live group (e.g. dynamic-offset update) skips copying writes.
+            if (b.group != new_group || !b.known || b.group_gen != g->gen) {
+                b.group = new_group;
+                b.group_gen = g->gen;
+                b.known = true;
+                b.writes.copy_from(g->writes);
+            }
+        } else {
+            b.group = new_group;
+            b.group_gen = 0;
+            b.known = false;
+            b.writes.clear();
         }
         const uint32_t count = rd32(p + offsetof(GpuSetBindGroup2Payload, dynamic_offset_count));
         b.offsets.clear();
-        for (uint32_t i = 0; i < count && sizeof(GpuSetBindGroup2Payload) + (i + 1) * 4u <= len; ++i) {
-            b.offsets.push_back(rd32(p + sizeof(GpuSetBindGroup2Payload) + i * 4u));
+        const uint32_t max_in_payload =
+            len > sizeof(GpuSetBindGroup2Payload)
+                ? static_cast<uint32_t>((len - sizeof(GpuSetBindGroup2Payload)) / 4u)
+                : 0u;
+        const uint32_t n = std::min(count, max_in_payload);
+        for (uint32_t i = 0; i < n; ++i) {
+            b.offsets.push_back(rd32(p + sizeof(GpuSetBindGroup2Payload) + size_t{i} * 4u));
         }
         return;
     }
@@ -711,13 +786,16 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
         }
         Bound& b = bound_[in_render_pass_ ? 1 : 0][index];
         b.group = 1;
+        b.group_gen = 0;
         b.known = false;
         b.writes.clear();
+        b.offsets.clear();
         return;
     }
     case GpuOpcode::CreatePipelineLayout:
         if (len >= sizeof(GpuCreatePipelineLayoutPayload)) {
-            layout_groups_[rd32(p)] = rd32(p + offsetof(GpuCreatePipelineLayoutPayload, bind_group_layout_count));
+            layout_groups_.get_or_create(rd32(p)) =
+                rd32(p + offsetof(GpuCreatePipelineLayoutPayload, bind_group_layout_count));
         }
         return;
     case GpuOpcode::CreateRenderPipeline2:
@@ -726,11 +804,11 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
                               ? offsetof(GpuCreateRenderPipeline2Payload, pipeline_layout_id)
                               : offsetof(GpuCreateComputePipeline2Payload, pipeline_layout_id);
         if (len >= lo + 4) {
-            const auto it = layout_groups_.find(rd32(p + lo));
-            if (it != layout_groups_.end()) {
-                pipeline_groups_[rd32(p)] = it->second;
+            const uint32_t pipe_id = rd32(p);
+            if (const uint32_t* cnt = layout_groups_.find(rd32(p + lo)); cnt != nullptr) {
+                pipeline_groups_.get_or_create(pipe_id) = *cnt;
             } else {
-                pipeline_groups_.erase(rd32(p));
+                pipeline_groups_.erase(pipe_id);
             }
         }
         return;
@@ -740,8 +818,8 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
         const bool render = static_cast<GpuOpcode>(op) == GpuOpcode::SetPipeline;
         uint32_t used = 8;
         if (len >= 4) {
-            if (const auto it = pipeline_groups_.find(rd32(p)); it != pipeline_groups_.end()) {
-                used = it->second;
+            if (const uint32_t* cnt = pipeline_groups_.find(rd32(p)); cnt != nullptr) {
+                used = *cnt;
             }
         }
         used_groups_[render ? 1 : 0] = used;

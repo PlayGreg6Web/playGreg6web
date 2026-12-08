@@ -13,6 +13,12 @@ namespace playgta6::gpu::ring_packets {
 namespace {
 
 constexpr size_t kMaxContents = size_t{1} << 16;
+constexpr size_t kInitialCreatedSlots = 1024u;
+constexpr size_t kMaxCreatedSlots = size_t{1} << 18;
+constexpr size_t kInitialContentSlots = 1024u;
+constexpr size_t kMaxContentSlots = kMaxContents * 2u;
+constexpr uint32_t kMaxGen = (uint32_t{1} << 30) - 1u;
+constexpr uint32_t kCreatedTombstone = 3u;
 
 constexpr uint16_t op_u16(GpuOpcode op) noexcept { return static_cast<uint16_t>(op); }
 
@@ -22,13 +28,39 @@ uint32_t read_u32(const uint8_t* p) noexcept {
     return v;
 }
 
+uint32_t hash_u32(uint32_t x) noexcept {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint64_t mix64(uint64_t x) noexcept {
+    x ^= x >> 33;
+    x *= 0xFF51AFD7ED558CCDull;
+    x ^= x >> 33;
+    x *= 0xC4CEB9FE1A85EC53ull;
+    x ^= x >> 33;
+    return x;
+}
+
 uint64_t hash_bytes(const uint8_t* p, size_t n) noexcept {
-    uint64_t h = 0xCBF29CE484222325ull ^ n;
-    for (size_t i = 0; i < n; ++i) {
-        h = (h ^ p[i]) * 0x100000001B3ull;
+    uint64_t h = 0xCBF29CE484222325ull ^ (static_cast<uint64_t>(n) * 0x9E3779B97F4A7C15ull);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, p + i, sizeof(w));
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 31;
     }
-    h ^= h >> 31;
-    return h * 0x9E3779B97F4A7C15ull;
+    if (i < n) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + i, n - i);
+        h = (h ^ tail) * 0x9E3779B97F4A7C15ull;
+    }
+    return mix64(h);
 }
 
 // Packets a compute pass can hold, or device-level creates that need no pass boundary.
@@ -56,23 +88,27 @@ bool is_draw(uint16_t op) noexcept {
 
 }  // namespace
 
-StreamStats::StreamStats() {
-    created_.reserve(8192);
-    contents_.reserve(8192);
-}
+StreamStats::StreamStats() = default;
 
 bool StreamStats::repeat(Slot& s, const uint8_t* payload, uint32_t len) noexcept {
     if (len > sizeof(s.bytes)) {
         s.len = 0xFF;
         return false;
     }
-    const bool same = s.len == len && std::memcmp(s.bytes, payload, len) == 0;
+    if (s.len == len && std::memcmp(s.bytes, payload, len) == 0) {
+        return true;
+    }
     s.len = static_cast<uint8_t>(len);
     std::memcpy(s.bytes, payload, len);
-    return same;
+    scope_dirty_ = true;
+    return false;
 }
 
 void StreamStats::reset_scope() noexcept {
+    if (!scope_dirty_) {
+        return;
+    }
+    scope_dirty_ = false;
     for (Slot* s : {&pipeline_, &compute_pipeline_, &viewport_, &scissor_, &blend_, &stencil_, &index_buffer_}) {
         s->len = 0xFF;
     }
@@ -94,9 +130,171 @@ void StreamStats::end_compute_run(uint16_t op) noexcept {
 
 void StreamStats::end_present() noexcept {
     ++t_.presents;
-    created_.clear();
-    contents_.clear();
+    created_live_ = 0u;
+    created_used_ = 0u;
+    contents_count_ = 0u;
+    if (gen_ >= kMaxGen) {
+        std::fill(created_table_.begin(), created_table_.end(), CreatedSlot{});
+        std::fill(contents_table_.begin(), contents_table_.end(), ContentSlot{});
+        gen_ = 1u;
+    } else {
+        ++gen_;
+    }
     pending_split_op_ = 0xFFFF;
+}
+
+void StreamStats::rehash_created(size_t new_cap) noexcept {
+    std::vector<CreatedSlot> next(new_cap);
+    const size_t mask = new_cap - 1u;
+    const uint32_t cur_gen = gen_;
+    size_t live = 0;
+    for (const CreatedSlot& s : created_table_) {
+        if ((s.gen_sets >> 2) != cur_gen || (s.gen_sets & 3u) == kCreatedTombstone) {
+            continue;
+        }
+        size_t idx = static_cast<size_t>(hash_u32(s.id)) & mask;
+        while ((next[idx].gen_sets >> 2) == cur_gen) {
+            idx = (idx + 1u) & mask;
+        }
+        next[idx] = s;
+        ++live;
+    }
+    created_table_.swap(next);
+    created_live_ = live;
+    created_used_ = live;
+}
+
+void StreamStats::record_created(uint32_t id) noexcept {
+    if (created_table_.empty()) {
+        created_table_.resize(kInitialCreatedSlots);
+    } else if (created_used_ * 2u >= created_table_.size()) {
+        const size_t cap = created_table_.size();
+        if (created_live_ * 4u < cap) {
+            rehash_created(cap);
+        } else if (cap < kMaxCreatedSlots) {
+            rehash_created(cap * 2u);
+        } else if (created_live_ < created_used_) {
+            rehash_created(cap);
+        }
+    }
+    const size_t cap = created_table_.size();
+    const size_t mask = cap - 1u;
+    const uint32_t cur_gen = gen_;
+    const uint32_t fresh = cur_gen << 2;
+    size_t idx = static_cast<size_t>(hash_u32(id)) & mask;
+    size_t first_tomb = cap;
+    for (size_t probed = 0; probed < cap; ++probed) {
+        CreatedSlot& s = created_table_[idx];
+        if ((s.gen_sets >> 2) != cur_gen) {
+            if (first_tomb != cap) {
+                created_table_[first_tomb] = CreatedSlot{fresh, id};
+            } else {
+                if (created_used_ + 1u >= cap) {
+                    return;
+                }
+                s = CreatedSlot{fresh, id};
+                ++created_used_;
+            }
+            ++created_live_;
+            return;
+        }
+        if (s.id == id) {
+            if ((s.gen_sets & 3u) == kCreatedTombstone) {
+                ++created_live_;
+            }
+            s.gen_sets = fresh;
+            return;
+        }
+        if (first_tomb == cap && (s.gen_sets & 3u) == kCreatedTombstone) {
+            first_tomb = idx;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+void StreamStats::note_created_set(uint32_t id) noexcept {
+    if (created_live_ == 0u) {
+        return;
+    }
+    const size_t mask = created_table_.size() - 1u;
+    const uint32_t cur_gen = gen_;
+    size_t idx = static_cast<size_t>(hash_u32(id)) & mask;
+    while ((created_table_[idx].gen_sets >> 2) == cur_gen) {
+        CreatedSlot& s = created_table_[idx];
+        if (s.id == id) {
+            const uint32_t sets = s.gen_sets & 3u;
+            if (sets < 2u) {
+                s.gen_sets = (cur_gen << 2) | (sets + 1u);
+            }
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+void StreamStats::note_created_destroy(uint32_t id) noexcept {
+    if (created_live_ == 0u) {
+        return;
+    }
+    const size_t mask = created_table_.size() - 1u;
+    const uint32_t cur_gen = gen_;
+    size_t idx = static_cast<size_t>(hash_u32(id)) & mask;
+    while ((created_table_[idx].gen_sets >> 2) == cur_gen) {
+        CreatedSlot& s = created_table_[idx];
+        if (s.id == id) {
+            const uint32_t sets = s.gen_sets & 3u;
+            if (sets != kCreatedTombstone) {
+                ++t_.bind_group_create_destroy;
+                if (sets == 1u) {
+                    ++t_.bind_group_set_once;
+                }
+                s.gen_sets = (cur_gen << 2) | kCreatedTombstone;
+                --created_live_;
+            }
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+void StreamStats::rehash_contents(size_t new_cap) noexcept {
+    std::vector<ContentSlot> next(new_cap);
+    const size_t mask = new_cap - 1u;
+    const uint32_t cur_gen = gen_;
+    for (const ContentSlot& s : contents_table_) {
+        if (s.gen != cur_gen) {
+            continue;
+        }
+        size_t idx = static_cast<size_t>(s.hash) & mask;
+        while (next[idx].gen == cur_gen) {
+            idx = (idx + 1u) & mask;
+        }
+        next[idx] = s;
+    }
+    contents_table_.swap(next);
+}
+
+void StreamStats::note_content_hash(uint64_t hash) noexcept {
+    if (contents_table_.empty()) {
+        contents_table_.resize(kInitialContentSlots);
+    } else if (contents_count_ < kMaxContents && contents_count_ * 2u >= contents_table_.size()) {
+        rehash_contents(std::min(contents_table_.size() * 2u, kMaxContentSlots));
+    }
+    const size_t mask = contents_table_.size() - 1u;
+    const uint32_t cur_gen = gen_;
+    size_t idx = static_cast<size_t>(hash) & mask;
+    while (contents_table_[idx].gen == cur_gen) {
+        if (contents_table_[idx].hash == hash) {
+            ++t_.bind_group_dup_content;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    if (contents_count_ < kMaxContents) {
+        contents_table_[idx].hash = hash;
+        contents_table_[idx].gen = cur_gen;
+        ++contents_count_;
+    }
 }
 
 void StreamStats::note_packet(uint16_t op, const uint8_t* p, uint32_t len) noexcept {
@@ -134,6 +332,7 @@ void StreamStats::note_packet(uint16_t op, const uint8_t* p, uint32_t len) noexc
         repeated = repeat(op == op_u16(GpuOpcode::SetPipeline) ? pipeline_ : compute_pipeline_, p, len);
         if (!repeated) {
             std::fill(std::begin(pipeline_changed_), std::end(pipeline_changed_), true);
+            scope_dirty_ = true;
         }
         break;
     case GpuOpcode::SetViewport:
@@ -168,32 +367,19 @@ void StreamStats::note_packet(uint16_t op, const uint8_t* p, uint32_t len) noexc
                 }
                 pipeline_changed_[g] = false;
             }
-            if (auto it = created_.find(id); it != created_.end()) {
-                ++it->second.sets;
-            }
+            note_created_set(id);
         }
         break;
     case GpuOpcode::CreateBindGroup2:
         if (len >= sizeof(GpuCreateBindGroup2Payload)) {
             ++t_.bind_group_creates;
-            created_[read_u32(p)] = Created{};
-            const uint64_t h = hash_bytes(p + sizeof(uint32_t), len - sizeof(uint32_t));
-            if (contents_.count(h) != 0) {
-                ++t_.bind_group_dup_content;
-            } else if (contents_.size() < kMaxContents) {
-                contents_.insert(h);
-            }
+            record_created(read_u32(p));
+            note_content_hash(hash_bytes(p + sizeof(uint32_t), len - sizeof(uint32_t)));
         }
         break;
     case GpuOpcode::DestroyResource:
         if (len >= sizeof(GpuDestroyResourcePayload)) {
-            if (auto it = created_.find(read_u32(p)); it != created_.end()) {
-                ++t_.bind_group_create_destroy;
-                if (it->second.sets == 1) {
-                    ++t_.bind_group_set_once;
-                }
-                created_.erase(it);
-            }
+            note_created_destroy(read_u32(p));
         }
         break;
     case GpuOpcode::WriteBuffer:

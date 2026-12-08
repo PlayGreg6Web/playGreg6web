@@ -312,3 +312,154 @@ for (const kind of ['render', 'compute']) {
     assert.equal(log.length, 3);
   });
 }
+
+// ---- 3D twins: dirty slices, coalesced, copied in one compute pass where the format allows ----
+
+const VOL = 9;
+const DEPTH = 16;
+
+function makeVolumeWorld({ lazyOn = true, float32Filterable = true } = {}) {
+  const device = makeDevice();
+  if (!float32Filterable) device.features = new Set();
+  const buffers = [];
+  device.createComputePipeline = () => ({ compute: true });
+  device.createBuffer = (d) => {
+    const bytes = new ArrayBuffer(d.size);
+    const buf = { desc: d, words: new Uint32Array(bytes), getMappedRange: () => bytes, unmap() {} };
+    buffers.push(buf);
+    return buf;
+  };
+  const twins = new TextureTwinManager(device);
+  const processor = { _textureTwins: twins };
+  const lazy = lazyOn ? installIfEnabled(processor, '1') : null;
+  const log = [];
+  const enc = makeEncoder(log);
+  const beginCompute = enc.beginComputePass;
+  enc.beginComputePass = (desc) => {
+    const p = beginCompute(desc);
+    p.dispatches = [];
+    p.bgs = [];
+    p.setPipeline = () => { p.copy = true; };
+    p.setBindGroup = (_i, bg) => p.bgs.push(bg);
+    p.dispatchWorkgroups = (x, y, z) => p.dispatches.push([x, y, z]);
+    return p;
+  };
+  const src = device.createTexture({ format: 'r32uint', dimension: '3d', size: { width: 16, height: 8, depthOrArrayLayers: DEPTH }, usage: 0x04 | 0x10 });
+  const view = twins.getOrCreateTwinView(VOL, src, null, { dimension: '3d' }, 'float');
+  assert.ok(view, '3d twin view');
+  const entry = twins._normTwinSources.get(VOL);
+  const ps = { bindGroupStateGen: 0 };
+  let pass = null;
+  const begin = () => {
+    twins.refreshPendingTwins(enc);
+    pass = enc.beginRenderPass({ guest: true });
+  };
+  const read = () => {
+    ps.bindGroupStateGen += 1;
+    const descs = [{ entries: [{ isTwinView: true, boundResource: view }] }];
+    if (lazy && lazy.needsReadRefresh(ps, descs, 1)) {
+      pass.end();
+      lazy.betweenFn(enc);
+      pass = enc.beginRenderPass({ guest: true, reopen: true });
+    }
+    pass.draw();
+  };
+  const end = () => { pass.end(); pass = null; };
+  const writeSlices = (base, count) => twins.markTextureSubresourceWritten(VOL, 0, base, count);
+  const computeCopies = () => log.filter((p) => p.kind === 'compute' && p.copy);
+  const slicePasses = () => log.filter((p) => p.kind === 'render' && p.copy);
+  return { twins, lazy, entry, log, buffers, begin, read, end, writeSlices, computeCopies, slicePasses };
+}
+
+test('3d: storage-capable twin gets STORAGE_BINDING only under twinLazy', () => {
+  assert.equal(makeVolumeWorld().entry.twinTexture.usage & 0x08, 0x08);
+  assert.equal(makeVolumeWorld({ lazyOn: false }).entry.twinTexture.usage & 0x08, 0);
+  assert.equal(makeVolumeWorld({ float32Filterable: false }).entry.twinFormat, 'r16float');
+  assert.equal(makeVolumeWorld({ float32Filterable: false }).entry.twinTexture.usage & 0x08, 0, 'r16float is not a core storage format');
+});
+
+test('3d: the first read copies the whole volume in one compute pass instead of 16 slice passes', () => {
+  const w = makeVolumeWorld();
+  w.begin();
+  w.read();
+  w.end();
+  assert.equal(w.slicePasses().length, 0);
+  const copies = w.computeCopies();
+  assert.equal(copies.length, 1);
+  assert.deepEqual(copies[0].dispatches, [[2, 1, DEPTH]], '16x8 texels, all 16 slices');
+  assert.equal(w.buffers[0].words[0], 0, 'first slice 0');
+  const s = w.lazy.getStats();
+  assert.equal(s.volumeCopies, 1);
+  assert.equal(s.volumeSlicesRefreshed, DEPTH);
+  assert.equal(s.volumeSlicesSkipped, 0);
+  assert.equal(w.twins.dirtyCount, 0);
+  assert.equal(w.entry.twinGen, w.entry.writeGen);
+});
+
+test('3d: only dirty slices are copied, writes coalesce, and nothing is copied without a read', () => {
+  const w = makeVolumeWorld();
+  w.begin(); w.read(); w.end();
+  // Three passes write slices 3, 5 and 3 again; nobody reads in between.
+  for (const slice of [3, 5, 3]) {
+    w.begin();
+    w.writeSlices(slice, 1);
+    w.end();
+  }
+  assert.equal(w.computeCopies().length, 1, 'no copy at the writing pass begins');
+  w.begin(); w.read(); w.read(); w.end();
+  const copies = w.computeCopies();
+  assert.equal(copies.length, 2, 'one copy for the reader, reused by its second draw');
+  assert.deepEqual(copies[1].dispatches, [[2, 1, 1], [2, 1, 1]], 'slices 3 and 5, one dispatch each, one pass');
+  assert.deepEqual(copies[1].bgs.map((bg) => bg.desc.entries[2].resource.buffer.words[0]), [3, 5]);
+  const s = w.lazy.getStats();
+  assert.equal(s.volumeSlicesWritten, 3);
+  assert.equal(s.volumeSlicesRefreshed, DEPTH + 2);
+  assert.equal(s.volumeSlicesSkipped, DEPTH - 2);
+  assert.equal(s.coalescedWrites, 2, 'three writes, one copy');
+  assert.equal(w.slicePasses().length, 0);
+});
+
+test('3d: without a storage-capable format the dirty slices still get one pass each, clean ones none', () => {
+  const w = makeVolumeWorld({ float32Filterable: false });
+  w.begin(); w.read(); w.end();
+  assert.equal(w.slicePasses().length, DEPTH, 'creation: every slice');
+  w.begin(); w.writeSlices(3, 1); w.writeSlices(10, 2); w.end();
+  w.begin(); w.read(); w.end();
+  assert.equal(w.computeCopies().length, 0);
+  assert.equal(w.slicePasses().length, DEPTH + 3, 'slices 3, 10, 11');
+  const s = w.lazy.getStats();
+  assert.equal(s.volumeSlicePasses, DEPTH + 3);
+  assert.equal(s.volumeSlicesRefreshed, DEPTH + 3);
+  assert.equal(s.volumeSlicesSkipped, DEPTH - 3);
+});
+
+test('3d: eager mode copies dirty slices at every pass begin; lazy copies once before the read', () => {
+  const run = (w) => {
+    w.begin(); w.read(); w.end();
+    for (let i = 0; i < 4; i += 1) { w.begin(); w.writeSlices(i, 1); w.end(); }
+    w.begin(); w.read(); w.end();
+  };
+  const eager = makeVolumeWorld({ lazyOn: false });
+  run(eager);
+  const lazy = makeVolumeWorld();
+  run(lazy);
+  assert.equal(eager.slicePasses().length, DEPTH + 4, 'eager: one pass per written slice, at the next begin');
+  assert.equal(lazy.slicePasses().length + lazy.computeCopies().length, 2, 'lazy: creation + one read copy');
+  assert.deepEqual(lazy.computeCopies()[1].dispatches, [[2, 1, 4]], 'slices 0..3: one run, one dispatch');
+});
+
+test('3d: same-pass hazard on a stale volume is learned like 2D and later copied at pass begins', () => {
+  const w = makeVolumeWorld();
+  w.begin(); w.read(); w.end();
+  w.begin(); w.writeSlices(2, 1); w.end();
+  // Writes slice 7 and samples the volume in the same pass while it is stale (slice 2).
+  w.begin(); w.writeSlices(7, 1); w.read(); w.end();
+  const s = w.lazy.getStats();
+  assert.equal(s.hazardsLearned, 1);
+  assert.equal(w.entry.lazyEager, true);
+  assert.equal(w.computeCopies().length, 2);
+  w.begin(); w.end();
+  assert.equal(w.computeCopies().length, 3, 'learned twin: copied at the next pass begin');
+  assert.equal(w.lazy.getStats().eagerRefreshes, 1);
+  assert.equal(w.twins.dirtyCount, 0);
+});

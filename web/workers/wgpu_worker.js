@@ -95,6 +95,7 @@ const textureCopyTranscodeMod = resolveWgpuSiblingModule('PlayGta6TextureCopyTra
 const wgpuTextureTwinsMod = resolveWgpuSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
 resolveWgpuSiblingModule('PlayGta6WgpuBindGroupAliasSummary', './wgpu_bindgroup_alias_summary.js');
 resolveWgpuSiblingModule('PlayGta6WgpuPassBindGroupFastPath', './wgpu_pass_bindgroup_fastpath.js');
+resolveWgpuSiblingModule('PlayGta6WgpuPassCopyHoist', './wgpu_pass_copy_hoist.js');
 const wgpuPassAliasResolverMod = resolveWgpuSiblingModule('PlayGta6WgpuPassAliasResolver', './wgpu_pass_alias_resolver.js') || {};
 const wgpuPassDispatchMod = resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
 const pipelineWarmListMod = resolveWgpuSiblingModule('PlayGta6PipelineWarmList', './pipeline_warm_list.js') || null;
@@ -3010,7 +3011,7 @@ class WgpuCommandProcessor {
   getTextureClearStats() { return this._textureClearTracker ? this._textureClearTracker.getStats() : null; }
   getTextureTwinStats() { return this._textureTwins && typeof this._textureTwins.getStats === 'function' ? this._textureTwins.getStats() : null; }
   trimReplayBindGroupsToBytes(targetBytes = 0) { return this._deviceRecovery.trimReplayBindGroupsToBytes(this, targetBytes); }
-  _noteTextureWrite(textureId, mipLevel, originX, originY, originZ, width, height, depthOrArrayLayers) { if (typeof noteTextureWriteForProcessor === 'function') noteTextureWriteForProcessor(this, textureId, mipLevel, originX, originY, originZ, width, height, depthOrArrayLayers); if (this._textureTwins) this._textureTwins.markTextureWritten(textureId); }
+  _noteTextureWrite(textureId, mipLevel, originX, originY, originZ, width, height, depthOrArrayLayers) { if (typeof noteTextureWriteForProcessor === 'function') noteTextureWriteForProcessor(this, textureId, mipLevel, originX, originY, originZ, width, height, depthOrArrayLayers); if (this._textureTwins) { if (typeof this._textureTwins.markTextureSubresourceWritten === 'function' && Number.isInteger(mipLevel) && mipLevel >= 0) this._textureTwins.markTextureSubresourceWritten(textureId, mipLevel, Number.isInteger(originZ) && originZ >= 0 ? originZ : 0, Number.isInteger(depthOrArrayLayers) && depthOrArrayLayers > 0 ? depthOrArrayLayers : 1); else this._textureTwins.markTextureWritten(textureId); } }
   _flushPendingTextureClearsForIds(idA, idB = undefined, submitImmediately = false) { return typeof flushPendingTextureClearsForProcessor === 'function' ? flushPendingTextureClearsForProcessor(this, idA, idB, submitImmediately) : 0; }
 
   _touchReplayBindGroup(id) {
@@ -3928,7 +3929,7 @@ class WgpuCommandProcessor {
     }
     if (opcode === OPCODES.WRITE_TEXTURE && payloadBytes >= 48) {
       if (this._textureClearTracker && typeof noteTextureWritePacketForProcessor === 'function') noteTextureWritePacketForProcessor(this, view, payloadOffset);
-      if (this._textureTwins) this._textureTwins.markTextureWritten(view.getUint32(payloadOffset, true));
+      if (this._textureTwins) { if (typeof this._textureTwins.markTextureSubresourceWritten === 'function') this._textureTwins.markTextureSubresourceWritten(view.getUint32(payloadOffset, true), view.getUint32(payloadOffset + 4, true), view.getUint32(payloadOffset + 16, true), Math.max(1, view.getUint32(payloadOffset + 28, true))); else this._textureTwins.markTextureWritten(view.getUint32(payloadOffset, true)); }
     }
     const wantTime =
       dt && typeof dt.needsPacketTiming === 'function' && dt.needsPacketTiming(opcode);

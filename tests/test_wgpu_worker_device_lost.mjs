@@ -648,13 +648,16 @@ test('W100 failed recovery retries on a backoff timer without another loss signa
 
   await withMockNavigatorGpu(gpu, async () => {
     await handler.handleMessage({ init: true, canvas, width: 64, height: 64 });
-    handler.processor._deviceRecoveryRetryBaseMs = 5;
+    // Large enough that a slow runner cannot fire the retry before the first-attempt asserts.
+    handler.processor._deviceRecoveryRetryBaseMs = 250;
     first.device.lose({ reason: 'unknown', message: 'DXGI_ERROR_DEVICE_HUNG' });
     await settle(2);
     assert.equal(recoverCalls, 1);
     assert.equal(handler.processor.getDeviceLossStats().deviceRecoveryFailedCount, 1);
     // No frames and no further device.lost: only the retry timer can start attempt 2.
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    for (let i = 0; i < 200 && recoverCalls < 2; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
     await settle(2);
   });
 

@@ -8,7 +8,7 @@ bool StateBridgeDevice::ro_pack_reuse_place(const ro_pack::PackPlan& plan, Comma
                                             ro_pack_reuse::Placement* out) {
     thread_local std::vector<uint32_t> key;
     ro_pack_reuse::build_key(plan, &key);
-    std::lock_guard lock(objects_mutex_);
+    std::lock_guard lock(ro_reuse_store_.mutex());
     return ro_reuse_store_.place(
         key, plan.total_bytes, ro_reuse_present_.load(std::memory_order_relaxed),
         [this, &encoder]() {
@@ -22,7 +22,7 @@ bool StateBridgeDevice::ro_pack_reuse_place(const ro_pack::PackPlan& plan, Comma
 }
 
 ro_pack_reuse::StoreStats StateBridgeDevice::ro_pack_reuse_stats() const {
-    std::lock_guard lock(objects_mutex_);
+    std::lock_guard lock(ro_reuse_store_.mutex());
     return ro_reuse_store_.stats();
 }
 

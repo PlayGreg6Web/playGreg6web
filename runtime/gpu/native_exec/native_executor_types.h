@@ -345,6 +345,7 @@ struct BgDesc {
     std::vector<BgHandles> handles;  // parallel to `model`
     std::vector<uint32_t> twin_texs;  // textures whose depth twin the group binds (refresh_depth_twins' look-ahead)
     std::vector<uint32_t> read_texs;  // textures the group reads through another view (norm16 twin, stencil plane): no model entry
+    uint32_t zero_dyn_mask = 0;  // dynamic-offset ranks whose entry fell back to a dummy or static_min_twin
 };
 
 // What a created bind group binds, kept to resolve buffer aliasing at dispatch (a writable storage binding

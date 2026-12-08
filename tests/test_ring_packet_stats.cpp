@@ -5,6 +5,7 @@
 #include <string>
 
 #include "gpu/cmd_encoder.h"
+#include "gpu/deferred_id_bitset.h"
 #include "gpu/ring_packet_stats.h"
 
 namespace {
@@ -160,6 +161,168 @@ void test_window_line() {
     CHECK(line.find("DispatchCompute 2") != std::string::npos);
 }
 
+void test_bind_group_table_growth_tombstones_and_high_ids() {
+    ring_packets::StreamStats s;
+    CommandEncoder enc;
+
+    // Frame 1: exceed initial 1024-slot capacity to exercise growth/rehash for both tables,
+    // including high IDs (>= 65536) and varying payload sizes for 8-byte chunk + tail hashing.
+    constexpr uint32_t kCount = 1500;
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const uint32_t id = 70000u + i;
+        // Every 3rd bind group repeats content of group 0; others have distinct resources.
+        const uint32_t res = (i > 0 && i % 3 == 0) ? 1000u : (1000u + i);
+        create_bind(enc, id, 1u, res);
+    }
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const uint32_t id = 70000u + i;
+        if (i % 4 == 1) {
+            set_bind(enc, 0, id);  // set once
+        } else if (i % 4 == 2) {
+            set_bind(enc, 0, id);
+            set_bind(enc, 0, id);  // set twice
+        }
+    }
+    for (uint32_t i = 0; i < kCount; ++i) {
+        enc.destroy_resource(70000u + i);
+    }
+    // Duplicate destroy of an already-tombstoned id must be a no-op.
+    enc.destroy_resource(70001u);
+
+    // Same-ID recreate after tombstone in the same present: first set once, then set twice.
+    create_bind(enc, 500u, 2u, 9001u);
+    set_bind(enc, 0, 500u);
+    enc.destroy_resource(500u);  // create+destroy, set once
+    create_bind(enc, 500u, 2u, 9002u);
+    set_bind(enc, 0, 500u);
+    set_bind(enc, 0, 500u);
+    enc.destroy_resource(500u);  // create+destroy, set twice (not set_once)
+    enc.present();
+
+    // Frame 2: generation increment clears prior frame state in O(1); old IDs / contents do not match.
+    create_bind(enc, 70000u, 1u, 1000u);  // same content as frame 1, not a duplicate in frame 2
+    enc.destroy_resource(70001u);         // from frame 1, not created in frame 2
+    enc.present();
+
+    s.note_stream(enc.data(), enc.size());
+    const ring_packets::Totals& t = s.totals();
+    // kCount = 1500: indices 3, 6, ..., 1497 -> 499 duplicates of index 0.
+    // i % 4 == 1 -> 375 set_once from loop + 1 from id 500 = 376.
+    CHECK(t.bind_group_creates == kCount + 3u);
+    CHECK(t.bind_group_dup_content == 499u);
+    CHECK(t.bind_group_create_destroy == kCount + 2u);
+    CHECK(t.bind_group_set_once == 376u);
+    CHECK(t.presents == 2u);
+}
+
+void test_deferred_id_bitset() {
+    DeferredIdBitset bits;
+    CHECK(bits.empty());
+    CHECK(bits.size() == 0);
+    CHECK(bits.overflow_count() == 0);
+    CHECK(!bits.maybe_contains(0));
+    CHECK(!bits.maybe_contains(1));
+    CHECK(!bits.maybe_contains(DeferredIdBitset::kDirectLimit - 1u));
+    CHECK(!bits.maybe_contains(DeferredIdBitset::kDirectLimit));
+    CHECK(!bits.maybe_contains(0xFFFFFFFFu));
+
+    // Direct IDs across word boundaries and at the upper direct limit (65535).
+    const uint32_t direct_ids[] = {0u, 1u, 63u, 64u, 65u, 66u, 127u, 128u, 1000u, 65535u};
+    for (uint32_t id : direct_ids) {
+        bits.insert(id);
+    }
+    CHECK(!bits.empty());
+    CHECK(bits.size() == 10);
+    CHECK(bits.overflow_count() == 0);
+    for (uint32_t id : direct_ids) {
+        CHECK(bits.maybe_contains(id));
+    }
+    CHECK(!bits.maybe_contains(2u));
+    CHECK(!bits.maybe_contains(62u));
+    CHECK(!bits.maybe_contains(67u));
+    CHECK(!bits.maybe_contains(126u));
+    CHECK(!bits.maybe_contains(129u));
+    CHECK(!bits.maybe_contains(999u));
+    CHECK(!bits.maybe_contains(65534u));
+    CHECK(!bits.maybe_contains(65536u));
+
+    // Multi-ID bit preservation within the same 64-bit word (word 1: IDs 64..127).
+    bits.erase(65u);
+    CHECK(!bits.maybe_contains(65u));
+    CHECK(bits.maybe_contains(64u));
+    CHECK(bits.maybe_contains(66u));
+    CHECK(bits.maybe_contains(127u));
+    CHECK(bits.size() == 9);
+
+    // Duplicate insert and duplicate/missing erase on direct IDs.
+    bits.insert(64u);
+    CHECK(bits.size() == 9);
+    bits.erase(64u);
+    CHECK(!bits.maybe_contains(64u));
+    CHECK(bits.size() == 8);
+    bits.erase(64u);
+    bits.erase(54321u);
+    CHECK(bits.size() == 8);
+
+    // Boundary 65535 vs 65536 + high overflow IDs.
+    const uint32_t high_ids[] = {65536u, 70000u, 1000000u, 0xFFFF0000u, 0xFFFFFFFFu};
+    for (uint32_t id : high_ids) {
+        bits.insert(id);
+    }
+    CHECK(bits.overflow_count() == 5);
+    CHECK(bits.size() == 13);
+    CHECK(bits.maybe_contains(65535u));
+    for (uint32_t id : high_ids) {
+        CHECK(bits.maybe_contains(id));
+    }
+
+    // Overflow filter rejects nearly all absent high IDs even while overflow entries are live.
+    uint32_t rejected = 0;
+    for (uint32_t probe = 200000u; probe < 201000u; ++probe) {
+        if (!bits.maybe_contains(probe)) {
+            ++rejected;
+        }
+    }
+    CHECK(rejected > 950u);
+
+    // Duplicate insert and duplicate/missing erase on overflow IDs.
+    bits.insert(65536u);
+    CHECK(bits.overflow_count() == 5);
+    CHECK(bits.size() == 13);
+    bits.erase(65536u);
+    CHECK(bits.overflow_count() == 4);
+    CHECK(bits.size() == 12);
+    bits.erase(65536u);
+    bits.erase(999999u);
+    CHECK(bits.overflow_count() == 4);
+    CHECK(bits.size() == 12);
+
+    // Erasing all remaining overflow IDs drops overflow_count to 0 and rejects all high IDs.
+    bits.erase(70000u);
+    bits.erase(1000000u);
+    bits.erase(0xFFFF0000u);
+    bits.erase(0xFFFFFFFFu);
+    CHECK(bits.overflow_count() == 0);
+    for (uint32_t id : high_ids) {
+        CHECK(!bits.maybe_contains(id));
+    }
+    CHECK(bits.maybe_contains(65535u));
+
+    // Clear resets both direct and overflow state and allows clean reuse.
+    bits.insert(77777u);
+    bits.clear();
+    CHECK(bits.empty());
+    CHECK(bits.size() == 0);
+    CHECK(bits.overflow_count() == 0);
+    CHECK(!bits.maybe_contains(65535u));
+    CHECK(!bits.maybe_contains(77777u));
+    bits.insert(42u);
+    bits.insert(88888u);
+    CHECK(bits.size() == 2);
+    CHECK(bits.maybe_contains(42u));
+    CHECK(bits.maybe_contains(88888u));
+}
+
 }  // namespace
 
 int main() {
@@ -168,6 +331,8 @@ int main() {
     test_bind_group_churn();
     test_write_buffer_adjacency();
     test_window_line();
+    test_bind_group_table_growth_tombstones_and_high_ids();
+    test_deferred_id_bitset();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
