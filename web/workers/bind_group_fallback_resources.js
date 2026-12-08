@@ -860,7 +860,78 @@
 
   const MAX_PADDED_BUFFER_CACHE_ENTRIES = 256;
   const MAX_PADDED_BUFFER_BYTES = 1024 * 1024;
+  const DEFAULT_PADDED_BUFFER_SOFT_BUDGET_BYTES = 32 * 1024 * 1024;
+  const LOW_RAM_PADDED_BUFFER_SOFT_BUDGET_BYTES = 16 * 1024 * 1024;
+  const DEFAULT_PADDED_BUFFER_IDLE_FRAMES = 30;
   const GPU_BUFFER_USAGE_COPY_SRC = 0x0004;
+
+  function getHandlerCurrentFrame(handler) {
+    const proc = handler && handler.processor;
+    if (proc && typeof proc.frameCount === 'number' && Number.isFinite(proc.frameCount) && proc.frameCount >= 0) {
+      return Math.floor(proc.frameCount);
+    }
+    if (handler && typeof handler._currentFrame === 'number' && Number.isFinite(handler._currentFrame) && handler._currentFrame >= 0) {
+      return Math.floor(handler._currentFrame);
+    }
+    return 0;
+  }
+
+  function resolvePaddedBufferSoftBudgetBytes(handler) {
+    if (
+      handler &&
+      typeof handler._paddedBufferSoftBudgetBytes === 'number' &&
+      Number.isFinite(handler._paddedBufferSoftBudgetBytes) &&
+      handler._paddedBufferSoftBudgetBytes >= 0
+    ) {
+      return Math.floor(handler._paddedBufferSoftBudgetBytes);
+    }
+    const proc = handler && handler.processor;
+    const profile =
+      (handler && typeof handler._memoryProfile === 'string' && handler._memoryProfile) ||
+      (proc && typeof proc._memoryProfile === 'string' && proc._memoryProfile) ||
+      (proc && typeof proc._perfProfileName === 'string' && proc._perfProfileName) ||
+      '';
+    if (profile) {
+      const lower = profile.trim().toLowerCase();
+      if (lower === 'low' || lower === 'low-ram' || lower === 'lowram' || lower === '16gb') {
+        return LOW_RAM_PADDED_BUFFER_SOFT_BUDGET_BYTES;
+      }
+    }
+    return DEFAULT_PADDED_BUFFER_SOFT_BUDGET_BYTES;
+  }
+
+  function getRecordBytes(rec) {
+    if (!rec) return 0;
+    if (typeof rec.bytes === 'number' && rec.bytes > 0) return rec.bytes;
+    if (typeof rec.paddedSize === 'number' && rec.paddedSize > 0) return rec.paddedSize;
+    if (rec.buffer && typeof rec.buffer.size === 'number' && rec.buffer.size > 0) return rec.buffer.size;
+    return 0;
+  }
+
+  function getPaddedBufferCacheBytes(handler) {
+    if (!handler || typeof handler !== 'object') return 0;
+    if (typeof handler._totalPaddedBytes === 'number' && Number.isFinite(handler._totalPaddedBytes)) {
+      return Math.max(0, Math.floor(handler._totalPaddedBytes));
+    }
+    const cache = handler._paddedBufferCache;
+    if (!(cache instanceof Map) || cache.size === 0) return 0;
+    let total = 0;
+    for (const rec of cache.values()) {
+      total += getRecordBytes(rec);
+    }
+    handler._totalPaddedBytes = total;
+    return total;
+  }
+
+  function adjustTotalPaddedBytes(handler, delta) {
+    if (!handler || typeof handler !== 'object') return;
+    const prev =
+      typeof handler._totalPaddedBytes === 'number' && Number.isFinite(handler._totalPaddedBytes)
+        ? handler._totalPaddedBytes
+        : 0;
+    const next = prev + delta;
+    handler._totalPaddedBytes = next > 0 ? next : 0;
+  }
 
   function retireOrDestroyPaddedBuffer(handler, paddedBuf, paddedSize) {
     if (!paddedBuf) return;
@@ -904,13 +975,79 @@
     const cache = handler._paddedBufferCache;
     let evicted = 0;
     for (const rec of set) {
-      if (cache && rec.cacheKey !== undefined) {
-        cache.delete(rec.cacheKey);
+      const recBytes = getRecordBytes(rec);
+      const removedFromCache = Boolean(cache && rec.cacheKey !== undefined && cache.delete(rec.cacheKey));
+      if (removedFromCache && recBytes > 0) {
+        adjustTotalPaddedBytes(handler, -recBytes);
       }
-      retireOrDestroyPaddedBuffer(handler, rec.buffer, rec.paddedSize);
+      retireOrDestroyPaddedBuffer(handler, rec.buffer, recBytes);
       evicted += 1;
     }
+    if (cache && cache.size === 0) {
+      handler._totalPaddedBytes = 0;
+    }
     return evicted;
+  }
+
+  /**
+   * Losslessly evict idle cached zero-padded buffers not used in `currentFrame`.
+   * Entries used in `currentFrame` (`rec.lastUsedFrame >= currentFrame`) are NEVER evicted.
+   * Evicted buffers go through `retireOrDestroyPaddedBuffer` so in-flight GPU passes are safe.
+   */
+  function trimIdlePaddedBuffers(
+    handler,
+    currentFrame,
+    maxIdleFrames = DEFAULT_PADDED_BUFFER_IDLE_FRAMES,
+    targetBytes = 0
+  ) {
+    const cache = handler && handler._paddedBufferCache;
+    if (!(cache instanceof Map) || cache.size === 0) {
+      if (handler && typeof handler === 'object') handler._totalPaddedBytes = 0;
+      return { reclaimedCount: 0, reclaimedBytes: 0, remainingBytes: 0 };
+    }
+    const frame =
+      typeof currentFrame === 'number' && Number.isFinite(currentFrame)
+        ? Math.floor(currentFrame)
+        : getHandlerCurrentFrame(handler);
+    const idleThreshold =
+      typeof maxIdleFrames === 'number' && Number.isFinite(maxIdleFrames) && maxIdleFrames >= 0
+        ? Math.floor(maxIdleFrames)
+        : DEFAULT_PADDED_BUFFER_IDLE_FRAMES;
+    const target =
+      typeof targetBytes === 'number' && Number.isFinite(targetBytes) && targetBytes >= 0
+        ? Math.floor(targetBytes)
+        : 0;
+    let totalBytes = getPaddedBufferCacheBytes(handler);
+    let reclaimedCount = 0;
+    let reclaimedBytes = 0;
+
+    for (const [key, rec] of cache) {
+      const recBytes = getRecordBytes(rec);
+      const buf = rec && rec.buffer ? rec.buffer : rec;
+      if (!buf || buf.destroyed === true) {
+        cache.delete(key);
+        if (rec && rec.resourceId !== undefined) removePaddedBufferFromSourceIndex(handler, rec);
+        totalBytes = Math.max(0, totalBytes - recBytes);
+        handler._totalPaddedBytes = totalBytes;
+        continue;
+      }
+      if (totalBytes <= target) break;
+      const lastUsed = rec && typeof rec.lastUsedFrame === 'number' ? rec.lastUsedFrame : 0;
+      const age = frame - lastUsed;
+      if (age <= 0 || age < idleThreshold) continue;
+      cache.delete(key);
+      if (rec && rec.resourceId !== undefined) removePaddedBufferFromSourceIndex(handler, rec);
+      totalBytes = Math.max(0, totalBytes - recBytes);
+      handler._totalPaddedBytes = totalBytes;
+      retireOrDestroyPaddedBuffer(handler, buf, recBytes);
+      reclaimedCount += 1;
+      reclaimedBytes += recBytes;
+    }
+    if (cache.size === 0) {
+      handler._totalPaddedBytes = 0;
+      totalBytes = 0;
+    }
+    return { reclaimedCount, reclaimedBytes, remainingBytes: totalBytes };
   }
 
   function syncPaddedBuffersForWrite(handler, processor, resourceId, dstOffset, data) {
@@ -999,9 +1136,13 @@
     const keyResourceId =
       resourceId > 0 ? resourceId : `anon:${(srcBuffer && srcBuffer.size) || 0}`;
     const cacheKey = `${keyResourceId}:${bufOffset}:${paddedSize}`;
+    const currentFrame = getHandlerCurrentFrame(handler);
     let existing = cache ? cache.get(cacheKey) : undefined;
     let paddedBuf = existing && existing.buffer ? existing.buffer : existing;
     if (paddedBuf && paddedBuf.destroyed !== true) {
+      if (existing && typeof existing === 'object') {
+        existing.lastUsedFrame = currentFrame;
+      }
       if (cache && cache.size > 1) {
         cache.delete(cacheKey);
         cache.set(cacheKey, existing);
@@ -1009,6 +1150,7 @@
     } else {
       if (existing && cache) {
         cache.delete(cacheKey);
+        adjustTotalPaddedBytes(handler, -getRecordBytes(existing));
         if (existing.resourceId !== undefined) {
           removePaddedBufferFromSourceIndex(handler, existing);
         }
@@ -1027,10 +1169,13 @@
         resourceId,
         srcOffset: bufOffset,
         paddedSize,
+        bytes: paddedSize,
         cacheKey,
+        lastUsedFrame: currentFrame,
       };
       if (cache) {
         cache.set(cacheKey, record);
+        adjustTotalPaddedBytes(handler, paddedSize);
         if (bySource && resourceId > 0) {
           let srcSet = bySource.get(resourceId);
           if (!srcSet) {
@@ -1044,15 +1189,30 @@
           if (oldestKey === undefined) break;
           const oldestRec = cache.get(oldestKey);
           cache.delete(oldestKey);
+          const oldestBytes = getRecordBytes(oldestRec);
+          if (oldestBytes > 0) adjustTotalPaddedBytes(handler, -oldestBytes);
           if (oldestRec && oldestRec.resourceId !== undefined) {
             removePaddedBufferFromSourceIndex(handler, oldestRec);
           }
           const oldestBuf = oldestRec && oldestRec.buffer ? oldestRec.buffer : oldestRec;
-          retireOrDestroyPaddedBuffer(
-            handler,
-            oldestBuf,
-            oldestRec && oldestRec.paddedSize ? oldestRec.paddedSize : 0
-          );
+          retireOrDestroyPaddedBuffer(handler, oldestBuf, oldestBytes);
+        }
+        const softBudget = resolvePaddedBufferSoftBudgetBytes(handler);
+        if (getPaddedBufferCacheBytes(handler) > softBudget) {
+          for (const [k, rec] of cache) {
+            if (getPaddedBufferCacheBytes(handler) <= softBudget) break;
+            if (rec === record) continue;
+            const recFrame = rec && typeof rec.lastUsedFrame === 'number' ? rec.lastUsedFrame : -1;
+            if (recFrame >= currentFrame) continue;
+            cache.delete(k);
+            const recBytes = getRecordBytes(rec);
+            if (recBytes > 0) adjustTotalPaddedBytes(handler, -recBytes);
+            if (rec && rec.resourceId !== undefined) {
+              removePaddedBufferFromSourceIndex(handler, rec);
+            }
+            const recBuf = rec && rec.buffer ? rec.buffer : rec;
+            retireOrDestroyPaddedBuffer(handler, recBuf, recBytes);
+          }
         }
       }
     }
@@ -1111,7 +1271,12 @@
     DEFAULT_MAX_DUMMIES,
     MAX_PADDED_BUFFER_CACHE_ENTRIES,
     MAX_PADDED_BUFFER_BYTES,
+    DEFAULT_PADDED_BUFFER_SOFT_BUDGET_BYTES,
+    LOW_RAM_PADDED_BUFFER_SOFT_BUDGET_BYTES,
+    DEFAULT_PADDED_BUFFER_IDLE_FRAMES,
     GPU_BUFFER_USAGE_COPY_SRC,
+    resolvePaddedBufferSoftBudgetBytes,
+    getPaddedBufferCacheBytes,
     classifyIntegerTextureSampleType,
     getLayoutGuards,
     readU64Offset,
@@ -1146,6 +1311,7 @@
     retireOrDestroyPaddedBuffer,
     removePaddedBufferFromSourceIndex,
     evictPaddedBuffersForSource,
+    trimIdlePaddedBuffers,
     syncPaddedBuffersForWrite,
     acquireZeroPaddedBufferCopy,
   });

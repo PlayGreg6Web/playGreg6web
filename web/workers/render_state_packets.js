@@ -1359,6 +1359,17 @@ class RenderStatePackets {
     this._interstageCompatCache = new Map();
     this._paddedBufferCache = new Map();
     this._paddedBuffersBySourceId = new Map();
+    this._totalPaddedBytes = 0;
+    if (
+      typeof options.paddedBufferSoftBudgetBytes === 'number' &&
+      Number.isFinite(options.paddedBufferSoftBudgetBytes) &&
+      options.paddedBufferSoftBudgetBytes >= 0
+    ) {
+      this._paddedBufferSoftBudgetBytes = Math.floor(options.paddedBufferSoftBudgetBytes);
+      this._hasExplicitPaddedBufferBudget = true;
+    } else {
+      this._hasExplicitPaddedBufferBudget = false;
+    }
     this._attachmentProxyPlanner =
       attachmentProxyMod && typeof attachmentProxyMod.AttachmentProxyPlanner === 'function'
         ? new attachmentProxyMod.AttachmentProxyPlanner({
@@ -2505,6 +2516,7 @@ class RenderStatePackets {
     if (this._paddedBuffersBySourceId) {
       this._paddedBuffersBySourceId.clear();
     }
+    this._totalPaddedBytes = 0;
     if (!this._paddedBufferCache || this._paddedBufferCache.size === 0) return;
     for (const rec of this._paddedBufferCache.values()) {
       const buf = rec && rec.buffer ? rec.buffer : rec;
@@ -2517,6 +2529,30 @@ class RenderStatePackets {
       }
     }
     this._paddedBufferCache.clear();
+  }
+
+  get totalPaddedBytes() {
+    return typeof this._totalPaddedBytes === 'number' && this._totalPaddedBytes > 0
+      ? this._totalPaddedBytes
+      : 0;
+  }
+
+  trimIdlePaddedBuffers(currentFrame, maxIdleFrames = 30, targetBytes = 0) {
+    const fb =
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupFallbackResources) ||
+      (typeof require === 'function'
+        ? (() => {
+            try {
+              return require('./bind_group_fallback_resources.js');
+            } catch (_) {
+              return null;
+            }
+          })()
+        : null);
+    if (fb && typeof fb.trimIdlePaddedBuffers === 'function') {
+      return fb.trimIdlePaddedBuffers(this, currentFrame, maxIdleFrames, targetBytes);
+    }
+    return { reclaimedCount: 0, reclaimedBytes: 0, remainingBytes: this.totalPaddedBytes };
   }
 
   invalidatePaddedBuffersForSource(resourceId) {

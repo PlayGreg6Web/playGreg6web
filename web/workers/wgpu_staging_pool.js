@@ -1507,7 +1507,7 @@
       const trimRes = this.trimIdleSlabs(targetMaxBytes, {
         level: normalized,
         backingPool: opts ? opts.backingPool : undefined,
-        reclaimAuxBuffers: normalized === 'critical',
+        reclaimAuxBuffers: true,
         hasPendingGpuDetile: Boolean(opts && opts.hasPendingGpuDetile === true),
       });
 
@@ -1670,7 +1670,7 @@
      *
      * @param {number} [frameIndex]
      */
-    beginFrame(frameIndex) {
+    beginFrame(frameIndex, options = null) {
       if (this._destroyed) {
         throw new Error('WgpuStagingPool has been destroyed');
       }
@@ -1682,21 +1682,18 @@
         }
         this._currentFrame = frameIndex;
       }
+      let auxReclaimed = 0;
+      if (this._gpuDetileSrcBuffer && !(options && options.hasPendingGpuDetile === true) && this._lastGpuDetileSrcBufferUseFrame >= 0 && this._currentFrame - this._lastGpuDetileSrcBufferUseFrame >= 30) {
+        auxReclaimed = this._gpuDetileSrcBufferBytes;
+        defaultSafeDestroy(this._gpuDetileSrcBuffer);
+        this._gpuDetileSrcBuffer = null; this._gpuDetileSrcBufferBytes = 0; this._lastGpuDetileSrcBufferUseFrame = -1;
+        this._trimCount += 1; this._bytesReclaimed += auxReclaimed; this._reclaimedBytesTotal += auxReclaimed;
+      }
       if (this._idleShrinkFrames > 0) {
         const res = this.reclaimIdleSlabs(this._idleShrinkFrames);
-        return {
-          frameIndex: this._currentFrame,
-          reclaimedSlabs: res.reclaimedSlabs,
-          reclaimedBytes: res.reclaimedBytes,
-          remainingIdleBytes: res.remainingIdleBytes,
-        };
+        return { frameIndex: this._currentFrame, reclaimedSlabs: res.reclaimedSlabs, reclaimedBytes: res.reclaimedBytes + auxReclaimed, remainingIdleBytes: res.remainingIdleBytes };
       }
-      return {
-        frameIndex: this._currentFrame,
-        reclaimedSlabs: 0,
-        reclaimedBytes: 0,
-        remainingIdleBytes: this.getTrimmableBytes(),
-      };
+      return { frameIndex: this._currentFrame, reclaimedSlabs: 0, reclaimedBytes: auxReclaimed, remainingIdleBytes: this.getTrimmableBytes() };
     }
 
     endFrame() {
@@ -1860,19 +1857,14 @@
         this._lastGpuDetileSrcBufferUseFrame = this._currentFrame;
         return this._gpuDetileSrcBuffer;
       }
-      const alignedReq = Math.max(
-        GPU_DETILE_SRC_BUFFER_GRANULARITY,
-        Math.ceil(requiredBytes / GPU_DETILE_SRC_BUFFER_GRANULARITY) *
-          GPU_DETILE_SRC_BUFFER_GRANULARITY
-      );
       const prev = this._gpuDetileSrcBuffer;
       const prevBytes = this._gpuDetileSrcBufferBytes;
-      let nextSize = prev ? Math.max(alignedReq, prevBytes * 2) : alignedReq;
+      const align = requiredBytes > 16777216 ? 1048576 : GPU_DETILE_SRC_BUFFER_GRANULARITY;
+      const alignedReq = Math.max(align, Math.ceil(requiredBytes / align) * align);
+      let nextSize = requiredBytes > 16777216 ? alignedReq : prev ? Math.max(alignedReq, Math.min(16777216, prevBytes * 2)) : alignedReq;
       if (effectiveMaxSize > 0 && nextSize > effectiveMaxSize) {
         nextSize = Math.floor(effectiveMaxSize / 4) * 4;
-        if (nextSize < requiredBytes) {
-          return null;
-        }
+        if (nextSize < requiredBytes) return null;
       }
       const usage =
         typeof GPUBufferUsage !== 'undefined' &&

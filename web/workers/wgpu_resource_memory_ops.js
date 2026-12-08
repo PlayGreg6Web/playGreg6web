@@ -16,6 +16,7 @@
       HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES,
       STALL_TEXTURE_CHURN_INTERVAL,
       STALL_VRAM_PRESSURE_BYTES,
+      auxPoolTrimmer,
       toNonNegativeInt,
     } = deps;
 
@@ -185,7 +186,9 @@
             }
           } else if (
             typeof processor._stagingHelper.trimIdleSlabs === 'function' &&
-            processor._stagingHelper.idleBytes > 0
+            (processor._stagingHelper.idleBytes > 0 ||
+              (processor._stagingHelper._gpuDetileSrcBufferBytes > 0 && !processor._hasPendingGpuDetile) ||
+              processor._stagingHelper._clearZeroBufferBytes > 0)
           ) {
             const targetBytes =
               typeof opts.stagingTargetBytes === 'number' && Number.isFinite(opts.stagingTargetBytes)
@@ -193,6 +196,8 @@
                 : 0;
             const hRes = processor._stagingHelper.trimIdleSlabs(targetBytes, {
               backingPool: null,
+              reclaimAuxBuffers: true,
+              hasPendingGpuDetile: Boolean(processor._hasPendingGpuDetile),
             });
             const hSlabs = toNonNegativeInt(hRes && hRes.slabsTrimmed, 0);
             const hBytes = toNonNegativeInt(hRes && hRes.bytesReclaimed, 0);
@@ -310,6 +315,19 @@
         processor.replayShadows.trimToBytes(shadowTrimTargetBytes);
       }
 
+      // #2419: Trim untracked auxiliary GPU pools (detileSrc, paddedBuffers, passAliasScratch).
+      let auxReclaimedBytes = 0;
+      let auxReclaimedCount = 0;
+      if (auxPoolTrimmer && typeof auxPoolTrimmer.trimAuxGpuPools === 'function') {
+        try {
+          const auxRes = auxPoolTrimmer.trimAuxGpuPools(processor, opts);
+          auxReclaimedBytes = toNonNegativeInt(auxRes && auxRes.reclaimedBytes, 0);
+          auxReclaimedCount = toNonNegativeInt(auxRes && auxRes.reclaimedCount, 0);
+        } catch (_) {
+          // Aux pool trimming must never disrupt scene transitions.
+        }
+      }
+
       let deferredDestroysFlushed = 0;
       if (!processor._isFrameOrBatchActive()) {
         deferredDestroysFlushed += processor._drainDeferredGpuDestroys(null, this._drainDeferredOptsImmediate);
@@ -344,14 +362,19 @@
         }
       }
 
-      return {
-        reclaimedCount: rtReclaimedCount + stagingReclaimedSlabs,
-        reclaimedBytes: rtReclaimedBytes + stagingReclaimedBytes,
+      const trimSummary = {
+        reclaimedCount: rtReclaimedCount + stagingReclaimedSlabs + auxReclaimedCount,
+        reclaimedBytes: rtReclaimedBytes + stagingReclaimedBytes + auxReclaimedBytes,
         stagingReclaimedSlabs,
         stagingReclaimedBytes,
         rtReclaimedCount,
         rtReclaimedBytes,
       };
+      if (auxReclaimedBytes > 0 || auxReclaimedCount > 0) {
+        trimSummary.auxReclaimedBytes = auxReclaimedBytes;
+        trimSummary.auxReclaimedCount = auxReclaimedCount;
+      }
+      return trimSummary;
     };
 
     /**
@@ -505,6 +528,19 @@
                 : Math.floor(maxTotal * 0.5);
           const sRes = processor.replayShadows.trimToBytes(shadowTarget);
           bytesReclaimed += toNonNegativeInt(sRes && sRes.reclaimedBytes, 0);
+        }
+      }
+
+      if (
+        auxPoolTrimmer &&
+        typeof auxPoolTrimmer.trimAuxGpuPools === 'function' &&
+        (normalized === 'moderate' || normalized === 'high' || normalized === 'critical')
+      ) {
+        try {
+          const auxRes = auxPoolTrimmer.trimAuxGpuPools(processor, { level: normalized });
+          bytesReclaimed += toNonNegativeInt(auxRes && auxRes.reclaimedBytes, 0);
+        } catch (_) {
+          // Ignore aux pool pressure errors.
         }
       }
 

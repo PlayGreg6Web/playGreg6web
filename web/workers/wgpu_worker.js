@@ -82,6 +82,7 @@ function resolveWgpuSiblingModule(globalKey, scriptRelPath) {
 }
 
 resolveWgpuSiblingModule('PlayGta6StagingShadowBatcher', './staging_shadow_batcher.js');
+resolveWgpuSiblingModule('PlayGta6WgpuAuxPoolTrimmer', './wgpu_aux_pool_trimmer.js');
 resolveWgpuSiblingModule('PlayGta6ResourceKindIndex', './resource_kind_index.js');
 resolveWgpuSiblingModule('PlayGta6RetireBatchQueue', './retire_batch_queue.js');
 const wgpuStagingPoolMod = resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', './wgpu_staging_pool.js') || {};

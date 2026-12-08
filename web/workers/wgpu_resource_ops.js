@@ -1625,6 +1625,7 @@
       const pendingDeferredDestroyBytes =
         processor._pendingDeferredDestroyBytes + resourceTablePendingBytes;
       const totalLiveGpuBytes = liveBufferBytes + liveTextureBytes + stagingPoolBytes;
+      const aux = _auxPoolTrimmerMod && typeof _auxPoolTrimmerMod.getAuxPoolStats === 'function' ? _auxPoolTrimmerMod.getAuxPoolStats(processor) : null;
 
       return {
         liveBufferBytes,
@@ -1643,6 +1644,8 @@
         deferredHighWaterFlushes: processor._deferredHighWaterFlushes,
         stallVramReclaimPasses: toNonNegativeInt(processor._stallVramReclaimPasses, 0),
         totalLiveGpuBytes,
+        auxPoolBytes: aux ? aux.auxPoolBytes : 0,
+        auxPoolBreakdown: aux ? aux.breakdown : { detileSrcBytes: 0, paddedBufferBytes: 0, passAliasBufferBytes: 0, passAliasTextureBytes: 0 },
       };
     }
   }
@@ -1671,6 +1674,7 @@
     'PlayGta6SrgbStorageViewPolicy',
     './srgb_storage_view_policy.js'
   );
+  const _auxPoolTrimmerMod = resolveSiblingModule('PlayGta6WgpuAuxPoolTrimmer', './wgpu_aux_pool_trimmer.js');
   function resolveKindIndexMod() {
     if (root && root.PlayGta6ResourceKindIndex) return root.PlayGta6ResourceKindIndex;
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6ResourceKindIndex) return globalThis.PlayGta6ResourceKindIndex;
@@ -1739,6 +1743,7 @@
     resolveTextureCopyTranscodeApi,
     roundUpToBlock,
     srgbStorageViewPolicy: _srgbStorageViewPolicyMod,
+    auxPoolTrimmer: _auxPoolTrimmerMod,
     toNonNegativeInt,
     toUint8ArrayView,
   });

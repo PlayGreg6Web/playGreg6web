@@ -597,6 +597,9 @@
 
     TargetProto.beginSubsystemsForFrame = function beginSubsystemsForFrame(processor, frameIndex) {
       processor._frameStartMs = processor._getNowMs();
+      if (processor._stagingHelper && !processor._stagingHelper._destroyed) {
+        processor._stagingHelper._currentFrame = frameIndex;
+      }
       if (ensureSubmitLifetimeGuard !== null) ensureSubmitLifetimeGuard(processor);
       if (
         processor.stagingPool &&
@@ -740,7 +743,22 @@
           // PassAliasResolver endFrame errors must not break presentation.
         }
       }
+      const completedFrame =
+        processor._frameBegunForIndex >= 0
+          ? processor._frameBegunForIndex
+          : Math.max(0, (processor.frameCount || 0) - 1);
       processor._frameBegunForIndex = -1;
+      const auxTrimmer =
+        (root && root.PlayGta6WgpuAuxPoolTrimmer) ||
+        (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuAuxPoolTrimmer) ||
+        null;
+      if (auxTrimmer && typeof auxTrimmer.trimIdleAuxPoolsOnEndFrame === 'function') {
+        try {
+          auxTrimmer.trimIdleAuxPoolsOnEndFrame(processor, completedFrame);
+        } catch (_) {
+          // Aux pool endFrame idle trim errors must not break presentation.
+        }
+      }
     };
 
     /**

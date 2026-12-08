@@ -48,6 +48,7 @@
   const textureTwinsMod = resolveSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
   const shaderPackBridgeMod = resolveSiblingModule('PlayGta6WgpuShaderPackBridge', './wgpu_shader_pack_bridge.js') || {};
   const telemetrySnapshotMod = resolveSiblingModule('PlayGta6WgpuTelemetrySnapshot', './wgpu_telemetry_snapshot.js') || {};
+  const auxPoolTrimmerMod = resolveSiblingModule('PlayGta6WgpuAuxPoolTrimmer', './wgpu_aux_pool_trimmer.js') || {};
 
   const { coerceWgpuPerfProfile } = resolversMod;
   const { sanitizeSwapchainFormatToken } = presentSurfaceMod;
@@ -136,6 +137,9 @@
 
     proc._deviceRecovery.applyReplayLogPerfProfile(proc);
     if (typeof applyPerfProfileBindGroupBudget === 'function') applyPerfProfileBindGroupBudget(proc);
+    if (typeof auxPoolTrimmerMod.applyAuxPoolProfile === 'function') {
+      auxPoolTrimmerMod.applyAuxPoolProfile(proc, proc._perfProfileName || proc._memoryProfile);
+    }
 
     if (
       proc._displayBounds === null &&
@@ -180,12 +184,25 @@
     if (typeof registerShaderModuleMemoryPressurePool === 'function') {
       registerShaderModuleMemoryPressurePool(proc, mp);
     }
+    if (typeof auxPoolTrimmerMod.applyAuxPoolProfile === 'function') {
+      auxPoolTrimmerMod.applyAuxPoolProfile(proc, proc._memoryProfile || proc._perfProfileName);
+    }
+    if (typeof auxPoolTrimmerMod.registerAuxMemoryPressurePools === 'function') {
+      auxPoolTrimmerMod.registerAuxMemoryPressurePools(proc, mp);
+    }
     mp.registerPool({
       name: 'staging-pool-idle',
       priority: 50,
       getBytes: () => proc._getTrimmableStagingBytes(),
       trimToBytes: (targetBytes, level) => proc._trimIdleStagingToBytes(targetBytes, level),
     });
+  }
+
+  function endFrameAuxPoolTrimForProcessor(proc, completedFrame) {
+    if (typeof auxPoolTrimmerMod.trimIdleAuxPoolsOnEndFrame === 'function') {
+      return auxPoolTrimmerMod.trimIdleAuxPoolsOnEndFrame(proc, completedFrame);
+    }
+    return 0;
   }
 
   function getMemoryPressureStatsForProcessor(proc) {
@@ -662,6 +679,9 @@
           proc.memoryPressure.unregisterPool('presentx-bind-groups');
           proc.memoryPressure.unregisterPool('replay-bind-groups');
           proc.memoryPressure.unregisterPool('staging-pool-idle');
+          if (typeof auxPoolTrimmerMod.unregisterAuxMemoryPressurePools === 'function') {
+            auxPoolTrimmerMod.unregisterAuxMemoryPressurePools(proc.memoryPressure);
+          }
         } else if (typeof proc.memoryPressure.clear === 'function') {
           proc.memoryPressure.clear();
         }
@@ -886,6 +906,7 @@
   const exportedApi = Object.freeze({
     applyPerfProfileToProcessor,
     registerMemoryPressurePoolsForProcessor,
+    endFrameAuxPoolTrimForProcessor,
     getMemoryPressureStatsForProcessor,
     applyMemoryPressureForProcessor,
     collectProcessorStats,
