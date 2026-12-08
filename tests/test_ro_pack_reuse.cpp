@@ -16,7 +16,9 @@
 
 #include "gpu/cmd_encoder.h"
 #include "gpu/copy_params_cache.h"
+#include "gpu/empty_pass_elision.h"
 #include "gpu/ro_pack_reuse.h"
+#include "gpu/state_bridge.h"
 
 namespace {
 
@@ -1082,6 +1084,525 @@ void test_store_concurrent_mutex() {
     CHECK(st.live_bytes + store.free_bytes() == st.slabs * kTestSlabBytes);
 }
 
+GpuBeginRenderPassPayload make_rp_payload(uint32_t color_tex, GpuLoadOp load_op, uint32_t ds_tex = 0,
+                                          GpuLoadOp ds_load_op = GpuLoadOp::Load, bool ds_ro = false) {
+    GpuBeginRenderPassPayload p{};
+    p.color_count = 1;
+    p.color[0].texture_id = color_tex;
+    p.color[0].load_op = static_cast<uint8_t>(load_op);
+    p.color[0].store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+    p.color[0].view.format = 1;
+    p.color[0].view.dimension = 2;
+    p.color[0].view.mip_level_count = 1;
+    p.color[0].view.array_layer_count = 1;
+    if (ds_tex != 0) {
+        p.depth_stencil.texture_id = ds_tex;
+        p.depth_stencil.depth_load_op = static_cast<uint8_t>(ds_ro ? GpuLoadOp::Undefined : ds_load_op);
+        p.depth_stencil.depth_store_op = static_cast<uint8_t>(ds_ro ? GpuStoreOp::Undefined : GpuStoreOp::Store);
+        p.depth_stencil.stencil_load_op = static_cast<uint8_t>(GpuLoadOp::Undefined);
+        p.depth_stencil.stencil_store_op = static_cast<uint8_t>(GpuStoreOp::Undefined);
+        p.depth_stencil.depth_read_only = ds_ro ? 1u : 0u;
+        p.depth_stencil.view.format = 2;
+        p.depth_stencil.view.dimension = 2;
+        p.depth_stencil.view.mip_level_count = 1;
+        p.depth_stencil.view.array_layer_count = 1;
+    }
+    return p;
+}
+
+struct StreamOpcodeSummary {
+    uint32_t begin_rp = 0;
+    uint32_t end_rp = 0;
+    uint32_t draws = 0;
+    uint32_t dispatches = 0;
+    uint32_t create_bg2 = 0;
+    uint32_t dispatches_in_rp = 0;
+    uint32_t balanced_errors = 0;
+    bool open_at_end = false;
+};
+
+StreamOpcodeSummary summarize_stream(const std::vector<uint8_t>& bytes) {
+    StreamOpcodeSummary s{};
+    bool in_rp = false;
+    size_t at = 0;
+    while (bytes.size() - at >= sizeof(GpuPacketHeader)) {
+        GpuPacketHeader h{};
+        std::memcpy(&h, bytes.data() + at, sizeof(h));
+        if (h.payload_bytes > bytes.size() - at - sizeof(h)) {
+            ++s.balanced_errors;
+            break;
+        }
+        switch (static_cast<GpuOpcode>(h.opcode)) {
+        case GpuOpcode::BeginRenderPass:
+            if (in_rp) {
+                ++s.balanced_errors;
+            }
+            in_rp = true;
+            ++s.begin_rp;
+            break;
+        case GpuOpcode::EndRenderPass:
+            if (!in_rp) {
+                ++s.balanced_errors;
+            }
+            in_rp = false;
+            ++s.end_rp;
+            break;
+        case GpuOpcode::Draw:
+        case GpuOpcode::DrawIndexed:
+        case GpuOpcode::DrawIndirect:
+        case GpuOpcode::DrawIndexedIndirect:
+            if (!in_rp) {
+                ++s.balanced_errors;
+            }
+            ++s.draws;
+            break;
+        case GpuOpcode::DispatchCompute:
+        case GpuOpcode::DispatchIndirect:
+            ++s.dispatches;
+            if (in_rp) {
+                ++s.dispatches_in_rp;
+            }
+            break;
+        case GpuOpcode::CreateBindGroup2:
+            ++s.create_bg2;
+            break;
+        default:
+            break;
+        }
+        at += sizeof(h) + h.payload_bytes;
+    }
+    s.open_at_end = in_rp;
+    return s;
+}
+
+// Same-target render-pass split elision on Send::None vs Send::All / Send::Part and chained splits.
+void test_split_elision_hit_and_miss() {
+    SubmitState st;
+    setup(st);
+
+    const Placement place{kSlab, 0, 16384, 1, false};
+    const ro_pack::PackPlan plan = three_copies(kSrc, 128u << 10);
+    auto build_split_list = [&](bool include_mid_create_bg, uint32_t extra_chained_draws) {
+        ListStream l;
+        const size_t rp1_begin = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Clear, 101, GpuLoadOp::Clear));
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+
+        size_t prev_begin = rp1_begin;
+        for (uint32_t step = 0; step < 1u + extra_chained_draws; ++step) {
+            const size_t split_end_begin = l.enc.size();
+            l.enc.emit_empty(GpuOpcode::EndRenderPass);
+            const size_t split_end_end = l.enc.size();
+
+            const size_t seg_begin = l.enc.size();
+            write(l.enc, kRing, 0, 32);
+            l.enc.set_compute_pipeline(kPipe1);
+            set_group(l.enc, 0, kCopyGroup, {0});
+            l.enc.dispatch_compute(1);
+            const size_t header_end = l.enc.size();
+            ro_pack::PackPlan p = plan;
+            for (ro_pack::CopyOp& op : p.copies) {
+                op.dst_byte_offset = place.offset + uint64_t{op.word_offset} * 4u;
+            }
+            CopyParamsCache cache;
+            std::vector<std::pair<size_t, size_t>> ranges;
+            uint32_t next = 256;
+            cache.emit_batch(
+                l.enc,
+                [&](uint32_t) {
+                    next += 256;
+                    return next;
+                },
+                kPipe1, kRing, 256, p.copies, [](const ro_pack::CopyOp&) { return kCopyGroup; }, &ranges);
+            const size_t seg_idx = l.segs.segs.size();
+            l.segs.add(seg_begin, header_end, l.enc.size(), place, p, ranges);
+
+            if (include_mid_create_bg) {
+                create_group(l.enc, 200u + step, kRwLayout, {buffer_entry(1, kOther, 0, 64)});
+            }
+
+            const size_t reopen_begin = l.enc.size();
+            l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load, 101, GpuLoadOp::Load));
+            const size_t reopen_end = l.enc.size();
+            CHECK(l.segs.attach_render_pass_split(seg_idx, l.enc.data(), l.enc.size(), prev_begin, split_end_begin,
+                                                  split_end_end, reopen_begin, reopen_end));
+            if (include_mid_create_bg) {
+                set_group(l.enc, 0, 200u + step);
+            }
+            l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+            prev_begin = reopen_begin;
+        }
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        return l;
+    };
+
+    const ListStream list = build_split_list(/*include_mid_create_bg=*/true, /*extra_chained_draws=*/0);
+    // Submit 1 (Send::All miss): EndRenderPass, segment copies, CreateBindGroup2, and BeginRenderPass all go out.
+    const StreamOpcodeSummary s_miss = summarize_stream(submit(st, list));
+    CHECK(s_miss.begin_rp == 2 && s_miss.end_rp == 2 && s_miss.draws == 2 && s_miss.dispatches == 4 &&
+          s_miss.create_bg2 == 1 && s_miss.dispatches_in_rp == 0 && s_miss.balanced_errors == 0 &&
+          !s_miss.open_at_end);
+    CHECK(st.stats().splits_elided == 0);
+
+    // Submit 2 (Send::None hit): EndRenderPass, segment copies, AND BeginRenderPass are elided;
+    // the intervening CreateBindGroup2 between seg.end and reopen_begin is STILL emitted.
+    const StreamOpcodeSummary s_hit = summarize_stream(submit(st, list));
+    CHECK(s_hit.begin_rp == 1 && s_hit.end_rp == 1 && s_hit.draws == 2 && s_hit.dispatches == 0 &&
+          s_hit.create_bg2 == 1 && s_hit.dispatches_in_rp == 0 && s_hit.balanced_errors == 0 &&
+          !s_hit.open_at_end);
+    CHECK(st.stats().splits_elided == 1);
+
+    // Mutate one source range -> Send::Part partial send: MUST keep EndRenderPass + partial copies + BeginRenderPass.
+    CommandEncoder w;
+    write(w, kSrc, (128u << 10) + 16u, 4u);
+    st.note_stream(w.data(), w.size());
+    const StreamOpcodeSummary s_part = summarize_stream(submit(st, list));
+    CHECK(s_part.begin_rp == 2 && s_part.end_rp == 2 && s_part.draws == 2 && s_part.dispatches == 1 &&
+          s_part.dispatches_in_rp == 0 && s_part.balanced_errors == 0 && !s_part.open_at_end);
+    CHECK(st.stats().partial == 1 && st.stats().splits_elided == 1);
+
+    // Chained splits: 3 draws separated by 2 cached ro_pack segments -> collapses into 1 render pass!
+    const ListStream chained = build_split_list(/*include_mid_create_bg=*/true, /*extra_chained_draws=*/1);
+    const StreamOpcodeSummary s_chain = summarize_stream(submit(st, chained));
+    CHECK(s_chain.begin_rp == 1 && s_chain.end_rp == 1 && s_chain.draws == 3 && s_chain.dispatches == 0 &&
+          s_chain.create_bg2 == 2 && s_chain.dispatches_in_rp == 0 && s_chain.balanced_errors == 0 &&
+          !s_chain.open_at_end);
+    CHECK(st.stats().splits_elided == 3);
+}
+
+// Safety bailouts: Nop'd reopen (empty_pass_elision), Clear loadOp, forbidden intervening packet,
+// WriteBuffer between split_end and seg.begin, and mismatched targets must NEVER elide the split.
+void test_split_elision_safety_bailouts() {
+    SubmitState st;
+    setup(st);
+    const Placement place{kSlab, 0, 4096, 1, false};
+    ro_pack::PackPlan plan;
+    plan.total_bytes = place.size;
+    ro_pack::CopyOp op{};
+    op.src_buffer_id = kSrc;
+    op.src_byte_offset = 128u << 10;
+    op.word_len = 64;
+    plan.copies.push_back(op);
+
+    // Warm the slice so subsequent submits decide Send::None.
+    CHECK(submit(st, list_stream(place, 128u << 10)).size() > 0);
+
+    // 1) Reopen Nop'd by empty_pass_elision after attach -> EndRenderPass MUST stay so pass 1 closes!
+    {
+        ListStream l;
+        const size_t rp1 = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load));
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+        const size_t end_b = l.enc.size();
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        const size_t end_e = l.enc.size();
+        const size_t seg_b = l.enc.size();
+        l.enc.set_compute_pipeline(kPipe1);
+        set_group(l.enc, 0, kCopyGroup);
+        l.enc.dispatch_compute(1);
+        l.segs.add(seg_b, l.enc.size(), place, plan);
+        const size_t reopen_b = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load));
+        const size_t reopen_e = l.enc.size();
+        CHECK(l.segs.attach_render_pass_split(0, l.enc.data(), l.enc.size(), rp1, end_b, end_e, reopen_b, reopen_e));
+        // Simulate empty_pass_elision eliding the drawless reopened pass (no EndRenderPass emitted for pass 2).
+        CHECK(empty_pass_elision::try_elide(l.enc, reopen_b));
+
+        const StreamOpcodeSummary s = summarize_stream(submit(st, l));
+        CHECK(s.begin_rp == 1 && s.end_rp == 1 && s.draws == 1 && s.dispatches == 0 && s.balanced_errors == 0 &&
+              !s.open_at_end);
+        CHECK(st.stats().splits_elided == 0);
+    }
+
+    // 2) Reopen with loadOp == Clear (color or depth) -> rejected at attach AND submit time.
+    for (const bool clear_depth : {false, true}) {
+        ListStream l;
+        const size_t rp1 = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load, 101, GpuLoadOp::Load));
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+        const size_t end_b = l.enc.size();
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        const size_t end_e = l.enc.size();
+        const size_t seg_b = l.enc.size();
+        l.enc.dispatch_compute(1);
+        l.segs.add(seg_b, l.enc.size(), place, plan);
+        const size_t reopen_b = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass,
+                       make_rp_payload(100, clear_depth ? GpuLoadOp::Load : GpuLoadOp::Clear, 101,
+                                       clear_depth ? GpuLoadOp::Clear : GpuLoadOp::Load));
+        const size_t reopen_e = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        CHECK(!l.segs.attach_render_pass_split(0, l.enc.data(), l.enc.size(), rp1, end_b, end_e, reopen_b, reopen_e));
+        // Even if forced on Segment, submit-time check rejects Clear loadOp.
+        l.segs.segs[0].split_end_begin = end_b;
+        l.segs.segs[0].split_end_end = end_e;
+        l.segs.segs[0].reopen_begin = reopen_b;
+        l.segs.segs[0].reopen_end = reopen_e;
+        const StreamOpcodeSummary s = summarize_stream(submit(st, l));
+        CHECK(s.begin_rp == 2 && s.end_rp == 2 && s.balanced_errors == 0 && !s.open_at_end);
+        CHECK(st.stats().splits_elided == 0);
+    }
+
+    // 3) Intervening pass-forbidden packet (CopyBuffer or DispatchCompute) between seg.end and reopen_begin.
+    for (const bool use_copy : {true, false}) {
+        ListStream l;
+        const size_t rp1 = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load));
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+        const size_t end_b = l.enc.size();
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        const size_t end_e = l.enc.size();
+        const size_t seg_b = l.enc.size();
+        l.enc.dispatch_compute(1);
+        l.segs.add(seg_b, l.enc.size(), place, plan);
+        if (use_copy) {
+            const GpuCopyBufferPayload cp{kOther, kSrc, 0, 0, 64};
+            l.enc.emit_packet(kGpuOpcodeCopyBuffer, &cp, sizeof(cp));
+        } else {
+            l.enc.dispatch_compute(1);
+        }
+        const size_t reopen_b = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load));
+        const size_t reopen_e = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        CHECK(!l.segs.attach_render_pass_split(0, l.enc.data(), l.enc.size(), rp1, end_b, end_e, reopen_b, reopen_e));
+        l.segs.segs[0].split_end_begin = end_b;
+        l.segs.segs[0].split_end_end = end_e;
+        l.segs.segs[0].reopen_begin = reopen_b;
+        l.segs.segs[0].reopen_end = reopen_e;
+        const StreamOpcodeSummary s = summarize_stream(submit(st, l));
+        CHECK(s.begin_rp == 2 && s.end_rp == 2 && s.dispatches_in_rp == 0 && s.balanced_errors == 0);
+        CHECK(st.stats().splits_elided == 0);
+    }
+
+    // 4) WriteBuffer between split_end_end and seg.begin must NOT elide (WriteTracker must see it before decide).
+    {
+        ListStream l;
+        const size_t rp1 = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load));
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+        const size_t end_b = l.enc.size();
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        const size_t end_e = l.enc.size();
+        write(l.enc, kSrc, 128u << 10, 16u);  // writes the segment's source!
+        const size_t seg_b = l.enc.size();
+        l.enc.set_compute_pipeline(kPipe1);
+        set_group(l.enc, 0, kCopyGroup);
+        l.enc.dispatch_compute(1);
+        l.segs.add(seg_b, l.enc.size(), place, plan);
+        const size_t reopen_b = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load));
+        const size_t reopen_e = l.enc.size();
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{3, 1, 0, 0});
+        l.enc.emit_empty(GpuOpcode::EndRenderPass);
+        CHECK(!l.segs.attach_render_pass_split(0, l.enc.data(), l.enc.size(), rp1, end_b, end_e, reopen_b, reopen_e));
+        l.segs.segs[0].split_end_begin = end_b;
+        l.segs.segs[0].split_end_end = end_e;
+        l.segs.segs[0].reopen_begin = reopen_b;
+        l.segs.segs[0].reopen_end = reopen_e;
+        const StreamOpcodeSummary s = summarize_stream(submit(st, l));
+        // Because the WriteBuffer went out before decide(), the segment was invalidated and re-sent!
+        CHECK(s.begin_rp == 2 && s.end_rp == 2 && s.dispatches == 1 && s.dispatches_in_rp == 0);
+        CHECK(st.stats().splits_elided == 0);
+    }
+
+    // 5) Different targets (color texture ID or depth read-only mismatch) -> attach rejected.
+    {
+        CommandEncoder enc;
+        const size_t rp1 = enc.size();
+        enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load, 101, GpuLoadOp::Load, false));
+        const size_t rp2 = enc.size();
+        enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(102, GpuLoadOp::Load, 101, GpuLoadOp::Load, false));
+        const size_t rp3 = enc.size();
+        enc.emit_pod(GpuOpcode::BeginRenderPass, make_rp_payload(100, GpuLoadOp::Load, 101, GpuLoadOp::Load, true));
+        CHECK(!ro_pack_reuse::same_render_pass_targets_and_loads_only(enc.data(), enc.size(), rp1, rp2));
+        CHECK(!ro_pack_reuse::same_render_pass_targets_and_loads_only(enc.data(), enc.size(), rp1, rp3));
+    }
+}
+
+// End-to-end CommandListBridge graphics test:
+// - 2 draws in the same render pass with identical ro_pack -> 2nd draw hits Send::None and elides the split (1 RP total).
+// - OMSetRenderTargets target switch between Draw 1 and Draw 2 -> 2 render passes ARE emitted.
+void test_split_elision_command_list_bridge_e2e() {
+    namespace d3d = playgta6::gpu::d3d12_state;
+    struct ReuseGuard {
+        bool prev;
+        ReuseGuard() : prev(ro_pack_reuse::enabled()) { ro_pack_reuse::set_enabled(true); }
+        ~ReuseGuard() { ro_pack_reuse::set_enabled(prev); }
+    } guard;
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    bridge::BridgeOptions opts{};
+    auto next_id = std::make_shared<std::atomic<uint32_t>>(5000u);
+    opts.id_allocator = [next_id]() { return next_id->fetch_add(1u); };
+    opts.ro_pack_pool.initial_slab_bytes = 4096;
+    opts.ro_pack_pool.max_slab_bytes = 8192;
+    opts.ro_pack_pool.max_slabs = 2;
+    opts.ro_pack_pool.max_total_bytes = 16384;
+    bridge::StateBridgeDevice device(heaps, opts, &states);
+
+    d3d::DescriptorHeap* rtv_heap = nullptr;
+    {
+        d3d::DescriptorHeapDesc hd{};
+        hd.type = d3d::DescriptorHeapType::Rtv;
+        hd.num_descriptors = 4;
+        CHECK(heaps.create_heap(hd, &rtv_heap) == d3d::Status::Ok);
+    }
+
+    constexpr uint32_t kRt0 = 1001;
+    constexpr uint32_t kRt1 = 1002;
+    constexpr uint32_t kSrvBuf = 1003;
+    constexpr uint64_t kSrvVa = 0x500000ull;
+    device.register_texture(
+        kRt0, {pso::DxgiFormat::B8G8R8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+    device.register_texture(
+        kRt1, {pso::DxgiFormat::B8G8R8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+    device.register_buffer(kSrvBuf, kSrvVa, 256u);
+
+    d3d::ViewDesc rtv_desc{};
+    rtv_desc.format = 87;  // B8G8R8A8_UNORM
+    rtv_desc.dimension = d3d::ViewDimension::Texture2D;
+    CHECK(heaps.create_render_target_view(kRt0, &rtv_desc, rtv_heap->cpu_handle(0)) == d3d::Status::Ok);
+    CHECK(heaps.create_render_target_view(kRt1, &rtv_desc, rtv_heap->cpu_handle(1)) == d3d::Status::Ok);
+
+    constexpr uint64_t kVs = 0xAA10ull;
+    constexpr uint64_t kPs = 0xBB20ull;
+    device.register_shader_module(kVs, 2001);
+    device.register_shader_module(kPs, 2002);
+
+    d3d::RootParameterDesc rp{};
+    rp.parameter_type = d3d::RootParameterType::Cbv;
+    rp.shader_register = 0;
+    rp.register_space = 0;
+    d3d::RootSignatureDesc rs_desc{};
+    rs_desc.parameters.push_back(rp);
+    d3d::RootSignature root_sig;
+    CHECK(d3d::RootSignature::build(rs_desc, &root_sig).ok());
+
+    bridge::PipelineLayoutDesc pl{};
+    pl.groups.resize(1);
+    pl.ro_pack = true;
+    pl.ro_pack_visibility = GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment;
+    bridge::LayoutBinding lb{};
+    lb.entry.binding = 0;
+    lb.entry.visibility = pl.ro_pack_visibility;
+    lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+    lb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::Uniform);
+    lb.join.binding = 0;
+    lb.join.register_class = d3d::DescriptorRangeType::Cbv;
+    lb.join.shader_register = 0;
+    lb.join.register_space = 0;
+    pl.ro_pack_entries.push_back(lb);
+    device.register_pipeline_layout(kVs, kPs, pl);
+
+    pso::D3D12GraphicsPsoDesc gdesc{};
+    gdesc.vs = kVs;
+    gdesc.ps = kPs;
+    gdesc.NumRenderTargets = 1;
+    gdesc.RTVFormats[0] = pso::DxgiFormat::B8G8R8A8_UNORM;
+    auto pso_state = device.create_graphics_pipeline_state(gdesc, &root_sig);
+    CHECK(pso_state != nullptr && pso_state->diagnostics() == 0);
+
+    SubmitState submit_state;
+    {
+        CommandEncoder init;
+        init.create_buffer(kSrvBuf, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 256u);
+        submit_state.note_stream(init.data(), init.size());
+    }
+    auto submit_list = [&](const CommandEncoder& enc, const Segments& segs) {
+        std::vector<uint8_t> out;
+        ro_pack_reuse::emit_with_segments(submit_state, enc.data(), enc.size(), segs, [&](const uint8_t* p, size_t n) {
+            submit_state.note_stream(p, n);
+            out.insert(out.end(), p, p + n);
+        });
+        return out;
+    };
+
+    // Case A: 2 draws in the same render pass with identical ro_pack -> 2nd draw hits Send::None and elides the split!
+    {
+        CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        const d3d::CpuDescriptorHandle rtv0 = rtv_heap->cpu_handle(0);
+        list.SetGraphicsRootSignature(&root_sig);
+        list.SetGraphicsRootConstantBufferView(0, kSrvVa);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        list.SetPipelineState(pso_state.get());
+        list.DrawInstanced(3, 1, 0, 0);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.Close();
+
+        CHECK(list.ro_pack_segments().segs.size() == 2u);
+        CHECK(list.ro_pack_segments().segs[1].reopen_end > list.ro_pack_segments().segs[1].reopen_begin);
+
+        const StreamOpcodeSummary s = summarize_stream(submit_list(enc, list.ro_pack_segments()));
+        CHECK(s.begin_rp == 1 && s.end_rp == 1 && s.draws == 2 && s.dispatches_in_rp == 0 && s.balanced_errors == 0 &&
+              !s.open_at_end);
+        CHECK(submit_state.stats().splits_elided == 1);
+    }
+
+    // Case B: OMSetRenderTargets changes target from RT0 to RT1 between Draw 1 and Draw 2 -> MUST emit 2 render passes!
+    {
+        CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        const d3d::CpuDescriptorHandle rtv0 = rtv_heap->cpu_handle(0);
+        const d3d::CpuDescriptorHandle rtv1 = rtv_heap->cpu_handle(1);
+        list.SetGraphicsRootSignature(&root_sig);
+        list.SetGraphicsRootConstantBufferView(0, kSrvVa);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        list.SetPipelineState(pso_state.get());
+        list.DrawInstanced(3, 1, 0, 0);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.Close();
+
+        CHECK(list.ro_pack_segments().segs.size() == 2u);
+        CHECK(list.ro_pack_segments().segs[1].reopen_end == 0u);  // targets changed: split NOT attached
+
+        const uint64_t elided_before = submit_state.stats().splits_elided;
+        const StreamOpcodeSummary s = summarize_stream(submit_list(enc, list.ro_pack_segments()));
+        CHECK(s.begin_rp == 2 && s.end_rp == 2 && s.draws == 2 && s.dispatches == 0 && s.dispatches_in_rp == 0 &&
+              s.balanced_errors == 0 && !s.open_at_end);
+        CHECK(submit_state.stats().splits_elided == elided_before);
+    }
+
+    // Case C: ClearRenderTargetView + 2 draws with identical ro_pack + ResourceBarrier on kSrvBuf
+    // (bound in Draw 1) -> Draw 1 & Draw 2 merge into the Clear pass (1 RP), then the barrier closes
+    // it because pass_resources_ was preserved across the elided split, and Draw 3 opens RP 2!
+    {
+        CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        const d3d::CpuDescriptorHandle rtv0 = rtv_heap->cpu_handle(0);
+        const float clear_rgba[4] = {0.1f, 0.2f, 0.3f, 1.0f};
+        list.SetGraphicsRootSignature(&root_sig);
+        list.SetGraphicsRootConstantBufferView(0, kSrvVa);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        list.ClearRenderTargetView(rtv0, clear_rgba, 0, nullptr);
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        list.SetPipelineState(pso_state.get());
+        list.DrawInstanced(3, 1, 0, 0);
+        list.DrawInstanced(3, 1, 0, 0);
+        d3d::ResourceBarrier bar{};
+        bar.type = d3d::ResourceBarrierType::Transition;
+        bar.resource_id = kRt0;
+        bar.state_before = d3d::ResourceStates::RenderTarget;
+        bar.state_after = d3d::ResourceStates::PixelShaderResource;
+        list.ResourceBarrier(1, &bar);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.Close();
+
+        const uint64_t elided_before = submit_state.stats().splits_elided;
+        const StreamOpcodeSummary s = summarize_stream(submit_list(enc, list.ro_pack_segments()));
+        CHECK(s.begin_rp == 2 && s.end_rp == 2 && s.draws == 3 && s.dispatches == 0 && s.dispatches_in_rp == 0 &&
+              s.balanced_errors == 0 && !s.open_at_end);
+        CHECK(submit_state.stats().splits_elided == elided_before + 1u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1099,6 +1620,9 @@ int main() {
     test_store_concurrent_mutex();
     test_per_copy();
     test_device_generation();
+    test_split_elision_hit_and_miss();
+    test_split_elision_safety_bailouts();
+    test_split_elision_command_list_bridge_e2e();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -64,6 +64,69 @@ uint64_t layout_hash(std::span<const uint32_t> key, size_t first) {
     return (h ^ (h >> 31)) | 1u;
 }
 
+bool same_view_desc(const GpuTextureViewDesc& a, const GpuTextureViewDesc& b) noexcept {
+    return a.format == b.format && a.dimension == b.dimension && a.aspect == b.aspect &&
+           a.base_mip_level == b.base_mip_level && a.mip_level_count == b.mip_level_count &&
+           a.base_array_layer == b.base_array_layer && a.array_layer_count == b.array_layer_count;
+}
+
+bool render_pass_loads_only(const GpuBeginRenderPassPayload& p) noexcept {
+    if (p.color_count > kGpuMaxColorAttachments) {
+        return false;
+    }
+    for (uint32_t i = 0; i < p.color_count; ++i) {
+        if (p.color[i].texture_id != 0 && p.color[i].load_op != static_cast<uint8_t>(GpuLoadOp::Load)) {
+            return false;
+        }
+    }
+    const GpuRenderPassDepthStencilAttachment& d = p.depth_stencil;
+    return d.texture_id == 0 || (d.depth_load_op != static_cast<uint8_t>(GpuLoadOp::Clear) &&
+                                 d.stencil_load_op != static_cast<uint8_t>(GpuLoadOp::Clear));
+}
+
+bool is_mid_pass_allowed_opcode(uint16_t opcode, bool allow_buffer_writes) noexcept {
+    switch (static_cast<GpuOpcode>(opcode)) {
+    case GpuOpcode::Nop:
+    case GpuOpcode::CreateShaderModule:
+    case GpuOpcode::CreateRenderPipeline:
+    case GpuOpcode::CreateRenderPipeline2:
+    case GpuOpcode::CreateComputePipeline:
+    case GpuOpcode::CreateComputePipeline2:
+    case GpuOpcode::CreateBindGroupLayout:
+    case GpuOpcode::CreatePipelineLayout:
+    case GpuOpcode::CreateBindGroup:
+    case GpuOpcode::CreateBindGroup2:
+    case GpuOpcode::CreateTexture:
+    case GpuOpcode::CreateTexture2:
+    case GpuOpcode::CreateSampler:
+    case GpuOpcode::CreateSampler2:
+        return true;
+    case GpuOpcode::CreateBuffer:
+    case GpuOpcode::WriteBuffer:
+    case GpuOpcode::DestroyResource:
+        return allow_buffer_writes;
+    default:
+        return false;
+    }
+}
+
+bool all_packets_allowed_mid_pass(const uint8_t* bytes, size_t begin, size_t end,
+                                  bool allow_buffer_writes) noexcept {
+    size_t at = begin;
+    while (at < end) {
+        if (end - at < sizeof(GpuPacketHeader)) {
+            return false;
+        }
+        GpuPacketHeader h{};
+        std::memcpy(&h, bytes + at, sizeof(h));
+        if (h.payload_bytes > end - at - sizeof(h) || !is_mid_pass_allowed_opcode(h.opcode, allow_buffer_writes)) {
+            return false;
+        }
+        at += sizeof(h) + h.payload_bytes;
+    }
+    return at == end;
+}
+
 }  // namespace
 
 void set_enabled(bool enabled) noexcept { g_enabled.store(enabled, std::memory_order_relaxed); }
@@ -475,6 +538,115 @@ void Segments::add(size_t begin, size_t header_end, size_t end, const Placement&
     }
     s.header_end = header_end;
     s.copies_at = at;
+}
+
+bool same_render_pass_targets_and_loads_only(const uint8_t* bytes, size_t n, size_t prev_begin,
+                                             size_t reopen_begin) noexcept {
+    constexpr size_t kBeginSize = sizeof(GpuPacketHeader) + sizeof(GpuBeginRenderPassPayload);
+    if (bytes == nullptr || prev_begin > n || n - prev_begin < kBeginSize || reopen_begin > n ||
+        n - reopen_begin < kBeginSize) {
+        return false;
+    }
+    GpuPacketHeader h1{}, h2{};
+    std::memcpy(&h1, bytes + prev_begin, sizeof(h1));
+    std::memcpy(&h2, bytes + reopen_begin, sizeof(h2));
+    if (h1.opcode != static_cast<uint16_t>(GpuOpcode::BeginRenderPass) ||
+        h1.payload_bytes != sizeof(GpuBeginRenderPassPayload) ||
+        h2.opcode != static_cast<uint16_t>(GpuOpcode::BeginRenderPass) ||
+        h2.payload_bytes != sizeof(GpuBeginRenderPassPayload)) {
+        return false;
+    }
+    GpuBeginRenderPassPayload p1{}, p2{};
+    std::memcpy(&p1, bytes + prev_begin + sizeof(h1), sizeof(p1));
+    std::memcpy(&p2, bytes + reopen_begin + sizeof(h2), sizeof(p2));
+    if (p1.color_count != p2.color_count || !render_pass_loads_only(p2)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < p1.color_count; ++i) {
+        const GpuRenderPassColorAttachment& c1 = p1.color[i];
+        const GpuRenderPassColorAttachment& c2 = p2.color[i];
+        if (c1.texture_id != c2.texture_id) {
+            return false;
+        }
+        if (c1.texture_id != 0 &&
+            (c1.store_op != c2.store_op || c1.store_op == static_cast<uint8_t>(GpuStoreOp::Discard) ||
+             !same_view_desc(c1.view, c2.view))) {
+            return false;
+        }
+    }
+    const GpuRenderPassDepthStencilAttachment& d1 = p1.depth_stencil;
+    const GpuRenderPassDepthStencilAttachment& d2 = p2.depth_stencil;
+    if (d1.texture_id != d2.texture_id) {
+        return false;
+    }
+    if (d1.texture_id != 0 &&
+        (d1.depth_store_op != d2.depth_store_op || d1.stencil_store_op != d2.stencil_store_op ||
+         d1.depth_store_op == static_cast<uint8_t>(GpuStoreOp::Discard) ||
+         d1.stencil_store_op == static_cast<uint8_t>(GpuStoreOp::Discard) ||
+         d1.depth_read_only != d2.depth_read_only || d1.stencil_read_only != d2.stencil_read_only ||
+         !same_view_desc(d1.view, d2.view))) {
+        return false;
+    }
+    return true;
+}
+
+bool can_elide_render_pass_split(const uint8_t* bytes, size_t n, const Segment& s) noexcept {
+    constexpr size_t kBeginSize = sizeof(GpuPacketHeader) + sizeof(GpuBeginRenderPassPayload);
+    if (bytes == nullptr || s.split_end_end <= s.split_end_begin || s.reopen_end <= s.reopen_begin) {
+        return false;
+    }
+    if (s.split_end_end > s.begin || s.end < s.begin || s.reopen_begin < s.end || s.reopen_end > n) {
+        return false;
+    }
+    if (s.split_end_end - s.split_end_begin != sizeof(GpuPacketHeader) ||
+        s.reopen_end - s.reopen_begin != kBeginSize) {
+        return false;
+    }
+    GpuPacketHeader end_h{};
+    std::memcpy(&end_h, bytes + s.split_end_begin, sizeof(end_h));
+    if (end_h.opcode != static_cast<uint16_t>(GpuOpcode::EndRenderPass) || end_h.payload_bytes != 0) {
+        return false;
+    }
+    GpuPacketHeader begin_h{};
+    std::memcpy(&begin_h, bytes + s.reopen_begin, sizeof(begin_h));
+    if (begin_h.opcode != static_cast<uint16_t>(GpuOpcode::BeginRenderPass) ||
+        begin_h.payload_bytes != sizeof(GpuBeginRenderPassPayload)) {
+        return false;
+    }
+    GpuBeginRenderPassPayload reopen{};
+    std::memcpy(&reopen, bytes + s.reopen_begin + sizeof(begin_h), sizeof(reopen));
+    if (!render_pass_loads_only(reopen)) {
+        return false;
+    }
+    return all_packets_allowed_mid_pass(bytes, s.split_end_end, s.begin, /*allow_buffer_writes=*/false) &&
+           all_packets_allowed_mid_pass(bytes, s.end, s.reopen_begin, /*allow_buffer_writes=*/true);
+}
+
+bool Segments::attach_render_pass_split(size_t seg_index, const uint8_t* bytes, size_t n, size_t prev_begin,
+                                        size_t split_end_begin, size_t split_end_end, size_t reopen_begin,
+                                        size_t reopen_end) noexcept {
+    if (seg_index >= segs.size()) {
+        return false;
+    }
+    Segment& s = segs[seg_index];
+    Segment probe = s;
+    probe.split_end_begin = split_end_begin;
+    probe.split_end_end = split_end_end;
+    probe.reopen_begin = reopen_begin;
+    probe.reopen_end = reopen_end;
+    if (prev_begin >= split_end_begin || !can_elide_render_pass_split(bytes, n, probe) ||
+        !same_render_pass_targets_and_loads_only(bytes, n, prev_begin, reopen_begin)) {
+        s.split_end_begin = 0;
+        s.split_end_end = 0;
+        s.reopen_begin = 0;
+        s.reopen_end = 0;
+        return false;
+    }
+    s.split_end_begin = split_end_begin;
+    s.split_end_end = split_end_end;
+    s.reopen_begin = reopen_begin;
+    s.reopen_end = reopen_end;
+    return true;
 }
 
 // ---- WriteTracker ----
@@ -1059,7 +1231,7 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
         "evictions=%.0f refused=%.0f distinct=%.0f distinct_mb=%.1f distinct_pow2_mb=%.1f slabs=%llu store_mb=%llu "
         "live_mb=%.1f entries=%llu new_layout_match=%.0f (copies=%.0f buffer=%.0f offset=%.0f one_copy=%.0f "
         "mb=%.1f changed_mb=%.1f) copies_sent=%.0f partial=%.0f header_skipped=%.0f copy_moved=%.0f "
-        "copy_written=%.0f copy_dest=%.0f adopted=%.0f (copies=%.0f same=%.0f)",
+        "copy_written=%.0f copy_dest=%.0f adopted=%.0f (copies=%.0f same=%.0f) splits_elided=%.0f",
         static_cast<unsigned long long>(presents - prev_presents_), per(s.segments, p.segments), per(s.copies, p.copies),
         per(s.skipped, p.skipped), per(s.skipped_same_present, p.skipped_same_present),
         per(s.skipped_prev_present, p.skipped_prev_present),
@@ -1079,7 +1251,8 @@ std::string SubmitState::report_window(uint64_t presents, const StoreStats& stor
         per(store.layout_changed_bytes, q.layout_changed_bytes) / kMb, per(s.copies_sent, p.copies_sent),
         per(s.partial, p.partial), per(s.header_skipped, p.header_skipped), per(s.copy_moved, p.copy_moved),
         per(s.copy_written, p.copy_written), per(s.copy_dest, p.copy_dest), per(store.adopted, q.adopted),
-        per(store.adopted_copies, q.adopted_copies), per(store.adopted_same, q.adopted_same));
+        per(store.adopted_copies, q.adopted_copies), per(store.adopted_same, q.adopted_same),
+        per(s.splits_elided, p.splits_elided));
     prev_presents_ = presents;
     prev_ = stats_;
     prev_store_ = store;

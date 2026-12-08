@@ -228,7 +228,26 @@ struct Segment {
     uint32_t src_count = 0;
     uint32_t copies = 0;
     uint64_t copy_bytes = 0;
+    // Optional same-target render-pass split around this segment (#2419): when Send::None skips
+    // [begin, end), elide the EndRenderPass at [split_end_begin, split_end_end) and the matching
+    // load-only BeginRenderPass at [reopen_begin, reopen_end) so the render pass stays open.
+    size_t split_end_begin = 0;
+    size_t split_end_end = 0;
+    size_t reopen_begin = 0;
+    size_t reopen_end = 0;
 };
+
+// True when the encoded BeginRenderPass packets at `prev_begin` and `reopen_begin` target the exact
+// same attachments (texture, view, non-discard storeOp, read_only) and `reopen_begin` loads every
+// attachment (no Clear loadOp).
+bool same_render_pass_targets_and_loads_only(const uint8_t* bytes, size_t n, size_t prev_begin,
+                                             size_t reopen_begin) noexcept;
+
+// True when `bytes` still holds a live sole EndRenderPass at [s.split_end_begin, s.split_end_end),
+// a live load-only BeginRenderPass at [s.reopen_begin, s.reopen_end), only non-writing device-level
+// packets in [s.split_end_end, s.begin), and only legal mid-pass device-level packets in
+// [s.end, s.reopen_begin).
+bool can_elide_render_pass_split(const uint8_t* bytes, size_t n, const Segment& s) noexcept;
 
 struct SourceRange {
     uint32_t buffer_id = 0;
@@ -253,6 +272,12 @@ struct Segments {
     // A split segment; `copy_ranges` per plan copy (CopyParamsCache::emit_batch with ranges).
     void add(size_t begin, size_t header_end, size_t end, const Placement& place, const ro_pack::PackPlan& plan,
              std::span<const std::pair<size_t, size_t>> copy_ranges);
+    // Attaches a candidate same-target render-pass split to `segs[seg_index]` if `bytes` holds a
+    // sole EndRenderPass at [split_end_begin, split_end_end) and a matching load-only
+    // BeginRenderPass at [reopen_begin, reopen_end) targeting the same attachments as `prev_begin`.
+    bool attach_render_pass_split(size_t seg_index, const uint8_t* bytes, size_t n, size_t prev_begin,
+                                  size_t split_end_begin, size_t split_end_end, size_t reopen_begin,
+                                  size_t reopen_end) noexcept;
 };
 
 // ---- Submit side ----
@@ -512,6 +537,7 @@ struct SubmitStats {
     uint64_t copy_written = 0;   // copies whose source range was written since
     uint64_t copy_dest = 0;      // copies whose slice range was written since
     uint64_t device_resets = 0;  // device generation bumps (every build forgotten)
+    uint64_t splits_elided = 0;  // same-target EndRenderPass + BeginRenderPass splits elided on Send::None
 };
 
 enum class Send : uint8_t { None, All, Part };
@@ -532,6 +558,10 @@ public:
     bool send_copy(uint32_t i) const noexcept { return i < send_copy_.size() && send_copy_[i] != 0; }
     // `seg` went out as decided: its slice now holds the builds of what was sent.
     void note_sent(const Segment& seg, const Segments& all, Send send);
+    void note_split_elided(size_t elided_bytes) noexcept {
+        ++stats_.splits_elided;
+        stats_.skipped_stream_bytes += elided_bytes;
+    }
     WriteTracker& tracker() noexcept { return tracker_; }
     const SubmitStats& stats() const noexcept { return stats_; }
     // The worker's device generation: when it grows, nothing is known built any more.
@@ -578,14 +608,32 @@ void emit_with_segments(SubmitState& state, const uint8_t* bytes, size_t n, cons
         if (s.begin < at || s.end > n || s.end < s.begin) {
             continue;  // not this stream's layout (never expected): its bytes go out unchanged
         }
-        if (s.begin > at) {
-            emit(bytes + at, s.begin - at);
+        const bool split_candidate =
+            s.reopen_end > s.reopen_begin && s.split_end_begin >= at && can_elide_render_pass_split(bytes, n, s);
+        const size_t prefix_end = split_candidate ? s.split_end_begin : s.begin;
+        if (prefix_end > at) {
+            emit(bytes + at, prefix_end - at);
         }
-        at = s.end;
         const Send send = state.decide(s, segs);
         if (send == Send::None) {
+            if (split_candidate) {
+                if (s.begin > s.split_end_end) {
+                    emit(bytes + s.split_end_end, s.begin - s.split_end_end);
+                }
+                if (s.reopen_begin > s.end) {
+                    emit(bytes + s.end, s.reopen_begin - s.end);
+                }
+                state.note_split_elided((s.split_end_end - s.split_end_begin) + (s.reopen_end - s.reopen_begin));
+                at = s.reopen_end;
+            } else {
+                at = s.end;
+            }
             continue;
         }
+        if (split_candidate && s.begin > prefix_end) {
+            emit(bytes + prefix_end, s.begin - prefix_end);
+        }
+        at = s.end;
         state.tracker().set_in_segment(true);
         state.tracker().note_managed(s.place.buffer_id);
         if (send == Send::All) {

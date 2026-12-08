@@ -8191,14 +8191,6 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     ro_pack::populate_slice_offsets(&ro_pack_plan_scratch_, slice);
     ro_pack_direct::fill_unused(out_direct, direct_n, slice);
 
-    // WebGPU pass rule: header and entry copy compute passes MUST run strictly outside any open render pass.
-    if (end_open_render_pass && render_pass_open_) {
-        clamp_batch_.close();
-        tracker_.flush_pending_clears();
-        tracker_.end_render_pass();
-        drain_events();
-    }
-
     const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
     const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
     const uint32_t hdr_copy_bg =
@@ -8215,6 +8207,20 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     if (cached) {
         copy_params_.clear();  // params slots written in a segment are not reused outside it, nor before
         ring_coalescer_.flush(encoder_);  // never flush an earlier root-constant write inside a skippable segment
+    }
+
+    // WebGPU pass rule: header and entry copy compute passes MUST run strictly outside any open render pass.
+    // Close right before `segment_begin` so creates and ring flushes stay before EndRenderPass for split elision.
+    size_t split_end_begin = 0, split_end_end = 0;
+    if (end_open_render_pass && render_pass_open_) {
+        split_end_begin = encoder_.size();
+        clamp_batch_.close();
+        tracker_.flush_pending_clears();
+        tracker_.end_render_pass();
+        drain_events();
+        split_end_end = encoder_.size();
+    }
+    if (cached) {
         encoder_.break_merge();
     }
     const size_t segment_begin = encoder_.size();
@@ -8248,6 +8254,10 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
     if (cached) {
         copy_params_.clear();
         ro_pack_segments_.add(segment_begin, header_end, encoder_.size(), reuse, ro_pack_plan_scratch_, copy_ranges);
+        if (split_end_end > split_end_begin && split_end_end - split_end_begin == sizeof(GpuPacketHeader)) {
+            ro_pack_segments_.segs.back().split_end_begin = split_end_begin;
+            ro_pack_segments_.segs.back().split_end_end = split_end_end;
+        }
     }
     for (uint32_t j = 0; out_direct != nullptr && j < out_direct->count; ++j) {
         ro_pack_pin_scratch_.push_back(out_direct->b[j].buffer_id);
@@ -8631,6 +8641,12 @@ bool CommandListBridge::prepare_render_draw() {
                                graphics_pso_->layout_->groups.size() > ro_pack::kBindGroup;
     const bool has_ro_pack = has_layout_g3 && graphics_pso_->layout_->ro_pack;
     const bool has_mesh_output = has_layout_g3 && graphics_pso_->layout_->mesh_base != nullptr;
+    const size_t prev_pass_begin = (has_ro_pack && render_pass_open_) ? render_pass_begin_at_ : kNoPacket;
+    const size_t segs_before = ro_pack_segments_.segs.size();
+    barrier_filter::ActivePassResources saved_pass_resources;
+    if (prev_pass_begin != kNoPacket) {
+        saved_pass_resources = pass_resources_;
+    }
     if (has_ro_pack) {
         if (!prepare_ro_pack(d3d::BindPoint::Graphics, graphics_pso_->layout_, graphics_pso_->ro_pack_plan_.get(),
                              /*end_open_render_pass=*/true, &ro_pack_slice, &ro_direct)) {
@@ -8653,12 +8669,22 @@ bool CommandListBridge::prepare_render_draw() {
         note_recorded_resource(ro_pack_bg);
     }
 
+    const bool has_split_seg = prev_pass_begin != kNoPacket && ro_pack_segments_.segs.size() == segs_before + 1u;
     bool ok = false;
     // Attempt 1 may find fragment storage bindings redirected to intermediates that the pass has not
     // copied in yet: the pass ends, the conversions run, and attempt 2 reopens it (loadOp load).
     for (int attempt = 0; attempt < 2; ++attempt) {
         ok = tracker_.prepare_draw(&device_.pipeline_cache());
         drain_events();
+        if (attempt == 0 && ok && has_split_seg && render_pass_open_ && render_pass_begin_at_ != kNoPacket) {
+            constexpr size_t kBeginSize = sizeof(GpuPacketHeader) + sizeof(GpuBeginRenderPassPayload);
+            const auto& seg = ro_pack_segments_.segs[segs_before];
+            if (ro_pack_segments_.attach_render_pass_split(
+                    segs_before, encoder_.data(), encoder_.size(), prev_pass_begin, seg.split_end_begin,
+                    seg.split_end_end, render_pass_begin_at_, render_pass_begin_at_ + kBeginSize)) {
+                pass_resources_ = std::move(saved_pass_resources);
+            }
+        }
         if (ok && graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && graphics_pso_->layout_->dyn_heap) {
             pass_resources_.note_dyn_heap();
         }
