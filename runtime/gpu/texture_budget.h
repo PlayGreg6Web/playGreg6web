@@ -66,6 +66,18 @@ inline constexpr uint64_t kTextureReclaimRetryBytes = 64ull << 20;
 inline constexpr uint32_t kTextureLatchCeilingPercent = 250;
 inline constexpr uint64_t kTextureLatchCeilingRetryBytes = 16ull << 20;
 
+// Host allocation granularity (#2419): Dawn places textures at 64 KiB alignment (sub-allocated from
+// 4 MiB heaps up to that size, committed above it), so a texture commits its texel bytes rounded up to
+// 64 KiB in the GPU process. The budget counts that size: a run of many small textures otherwise
+// commits more than the budget says. Per-texture sizes are not reported back, so this is an upper
+// bound per texture (small read-only textures may get 4 KiB placement); heap slack is not modelled.
+inline constexpr uint64_t kHostTextureAllocAlignment = 64ull << 10;
+constexpr uint64_t host_alloc_bytes(uint64_t texel_bytes) noexcept {
+    return texel_bytes > UINT64_MAX - (kHostTextureAllocAlignment - 1u)
+               ? UINT64_MAX
+               : (texel_bytes + kHostTextureAllocAlignment - 1u) & ~(kHostTextureAllocAlignment - 1u);
+}
+
 enum class BudgetPressureTier : uint8_t {
     Normal = 0,    // < 70%: base cap only, no forced reclamation
     Medium = 1,    // [70%, 80%): 512 px cap, no forced reclamation
@@ -135,6 +147,8 @@ struct TextureBudgetStats {
     uint64_t lru_tracked_bytes = 0;     // total bytes of currently tracked LRU textures
     uint64_t lru_evictions = 0;         // textures evicted via LRU reclamation
     uint64_t lru_bytes_reclaimed = 0;   // total bytes reclaimed via LRU eviction
+    uint64_t lru_rematerialized = 0;        // evicted-to-pending textures created on the host again
+    uint64_t lru_rematerialized_bytes = 0;  // their bytes (re-uploaded from guest memory)
     uint64_t lru_pinned_textures = 0;   // currently pinned (protected) textures (resident or pending)
     // Resident host-VRAM breakdown (mutually exclusive buckets summing to resident tracked bytes/count):
     uint64_t evictable_bytes = 0;                // resident, unpinned, evictable textures
@@ -192,7 +206,8 @@ public:
     // stay out of the host use until set_texture_resident(). Register before note_created().
     void register_texture(uint32_t resource_id, uint64_t bytes, uint64_t frame = 0, bool pinned = false,
                           bool evictable = true, bool resident = true);
-    // The host texture of `resource_id` now exists (its held create packet was written).
+    // The host texture of `resource_id` now exists (its held create packet was written). One that
+    // note_lru_evicted_to_pending() took off the host counts as re-materialized (lru_rematerialized).
     void set_texture_resident(uint32_t resource_id);
     // Moves `resource_id` to MRU front and records its latest access frame.
     void touch_texture(uint32_t resource_id, uint64_t frame = 0);
@@ -290,6 +305,7 @@ private:
         bool pinned = false;
         bool evictable = true;
         bool resident = true;
+        bool evicted = false;  // non-resident because note_lru_evicted_to_pending() destroyed it
     };
 
     void update_hysteresis_after_free_locked() noexcept;
@@ -346,6 +362,8 @@ private:
     uint64_t lru_non_evictable_unpinned_count_ = 0;
     uint64_t lru_evictions_ = 0;
     uint64_t lru_bytes_reclaimed_ = 0;
+    uint64_t lru_rematerialized_ = 0;
+    uint64_t lru_rematerialized_bytes_ = 0;
     std::atomic<bool> reclaim_active_{false};
     std::atomic<uint64_t> exhausted_frame_{UINT64_MAX};  // UINT64_MAX = no exhausted reclaim latched
     std::atomic<uint64_t> exhausted_used_{0};

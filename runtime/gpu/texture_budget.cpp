@@ -192,6 +192,8 @@ void TextureBudget::reset() noexcept {
     lru_non_evictable_unpinned_count_ = 0;
     lru_evictions_ = 0;
     lru_bytes_reclaimed_ = 0;
+    lru_rematerialized_ = 0;
+    lru_rematerialized_bytes_ = 0;
 }
 
 uint64_t TextureBudget::host_used() const noexcept {
@@ -498,6 +500,10 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
         if (!resident) {
             pending_.fetch_add(bytes, std::memory_order_relaxed);
             ++lru_pending_count_;
+        } else if (e.evicted) {
+            e.evicted = false;
+            ++lru_rematerialized_;
+            lru_rematerialized_bytes_ += bytes;
         }
         e.resident = resident;
         if (e.pinned != pinned) {
@@ -525,6 +531,7 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
     e.pinned = pinned;
     e.evictable = evictable;
     e.resident = resident;
+    e.evicted = false;
     e.prev = kInvalidLru;
     e.next = lru_head_;
     if (lru_head_ != kInvalidLru) {
@@ -558,6 +565,11 @@ void TextureBudget::set_texture_resident(uint32_t resource_id) {
             return;
         }
         drop_pending_locked(lru_nodes_[idx]);
+        if (lru_nodes_[idx].evicted) {
+            lru_nodes_[idx].evicted = false;
+            ++lru_rematerialized_;
+            lru_rematerialized_bytes_ += lru_nodes_[idx].bytes;
+        }
         lru_nodes_[idx].resident = true;
         add_resident_bucket_locked(lru_nodes_[idx]);
     }
@@ -812,6 +824,7 @@ bool TextureBudget::note_lru_evicted_to_pending(uint32_t resource_id, uint64_t b
     const uint64_t reclaimed = bytes_reclaimed != 0 ? bytes_reclaimed : e.bytes;
     sub_resident_bucket_locked(e);
     e.resident = false;
+    e.evicted = true;
     pending_.fetch_add(e.bytes, std::memory_order_relaxed);
     ++lru_pending_count_;
     ++lru_evictions_;
@@ -847,6 +860,8 @@ TextureBudgetStats TextureBudget::stats() const noexcept {
         s.lru_tracked_bytes = lru_tracked_bytes_;
         s.lru_evictions = lru_evictions_;
         s.lru_bytes_reclaimed = lru_bytes_reclaimed_;
+        s.lru_rematerialized = lru_rematerialized_;
+        s.lru_rematerialized_bytes = lru_rematerialized_bytes_;
         s.lru_pinned_textures = lru_pinned_count_;
         s.evictable_bytes = lru_evictable_bytes_;
         s.pinned_bytes = lru_pinned_bytes_;

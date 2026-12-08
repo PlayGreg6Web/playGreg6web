@@ -2074,7 +2074,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             // Not while another submission in flight holds writes made for the current allocation.
             bool change = cur.inflight_writers == 0;
             const auto chain = [&](uint32_t floor) {
-                return texture_chain_bytes(w, h, 1u, mips, l.block_width, l.block_height, l.block_bytes, floor, layers);
+                return host_alloc_bytes(
+                    texture_chain_bytes(w, h, 1u, mips, l.block_width, l.block_height, l.block_bytes, floor, layers));
             };
             if (change && cap_floor < cur.host_floor) {
                 // Hysteresis: grow back only while the larger texture still fits the tier its cap came from.
@@ -2668,6 +2669,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
                                   effective_layout.block_width, effective_layout.block_height,
                                   effective_layout.block_bytes, 0u, is3d_tex ? 1u : safe_depth)
             : 0u;
+    const uint64_t budget_bytes = host_alloc_bytes(chain_bytes);  // what the host allocation commits
     const uint64_t cur_frame = present_epoch();
 
     // Declared before the lock: tears the reclaim's address victims down after the unlock (#2419).
@@ -2694,7 +2696,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     // parked pool textures or trigger VRAM-pressure eviction of live resident textures.
     if (!defer_this) {
         std::vector<EvictedTextureCreate> evicted_placed;
-        reclaim_texture_budget_locked(chain_bytes, cur_frame, drop, evicted_placed, {}, &deferred_teardown.ids);
+        reclaim_texture_budget_locked(budget_bytes, cur_frame, drop, evicted_placed, {}, &deferred_teardown.ids);
         if (!evicted_placed.empty()) {
             commit_evicted_textures_locked(drop, evicted_placed);
             drop = CommandEncoder{};
@@ -2852,7 +2854,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     shape.dim = static_cast<uint8_t>(dim);
     shape.storage = can_store;
     const uint32_t reused_id =
-        (defer_this || can_render_uav) ? 0u : texture_pool_for(chain_bytes).acquire(shape, chain_bytes);
+        (defer_this || can_render_uav) ? 0u : texture_pool_for(budget_bytes).acquire(shape, budget_bytes);
     const uint32_t id = reused_id != 0 ? reused_id : allocate_id();
     GpuCreateTexture2Payload payload{};
     payload.id = id;
@@ -2924,11 +2926,11 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     // - Deferred textures add to pending_ first so host_used() and peak_ never count them.
     // - A concurrent submit that materializes `id` via emit_locked() is guaranteed to find `id`
     //   already in texture_budget() when calling set_texture_resident(id).
-    texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/can_render_uav,
+    texture_budget().register_texture(id, budget_bytes, cur_frame, /*pinned=*/can_render_uav,
                                       /*evictable=*/!can_render_uav && !can_store,
                                       /*resident=*/!defer_this);
-    if (reused_id == 0 && chain_bytes != 0) {
-        texture_budget().note_created(chain_bytes);
+    if (reused_id == 0 && budget_bytes != 0) {
+        texture_budget().note_created(budget_bytes);
     }
 
     bridge::TextureInfo info{};
@@ -2986,7 +2988,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         }
     }
 
-    address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, chain_bytes, shape});
+    address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, budget_bytes, shape});
     address_texture_keys_[id] = key;
     return id;
 }
@@ -5343,10 +5345,11 @@ bool Resource::initialize() {
             if (budget_bl.known && budget_bl.block_bytes != 0) {
                 const bool is3d = desc_.Dimension == ResourceDimension::Texture3D;
                 const uint64_t samples = std::max<uint64_t>(p.sample_count, 1u);
-                budget_bytes_ = texture_chain_bytes(p.width, p.height, is3d ? p.depth_or_layers : 1u, mips_,
-                                                    budget_bl.block_width, budget_bl.block_height,
-                                                    budget_bl.block_bytes, 0u, is3d ? 1u : p.depth_or_layers) *
-                                samples;
+                budget_bytes_ = host_alloc_bytes(
+                    texture_chain_bytes(p.width, p.height, is3d ? p.depth_or_layers : 1u, mips_, budget_bl.block_width,
+                                        budget_bl.block_height, budget_bl.block_bytes, 0u,
+                                        is3d ? 1u : p.depth_or_layers) *
+                    samples);
                 // Cold read-only guest-VA-backed textures (> 64 KiB) can be losslessly evicted from
                 // host VRAM under budget pressure and transparently re-materialized at 100% full
                 // resolution from guest virtual memory on their next bind (#2419, #663).

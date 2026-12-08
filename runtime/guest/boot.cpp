@@ -3656,6 +3656,8 @@ std::string build_report() {
              ", \"pending_textures\": " + std::to_string(tb.pending_textures) +
              ", \"lru_evictions\": " + std::to_string(tb.lru_evictions) +
              ", \"lru_bytes_reclaimed_mb\": " + std::to_string(tb.lru_bytes_reclaimed >> 20) +
+             ", \"lru_rematerialized\": " + std::to_string(tb.lru_rematerialized) +
+             ", \"lru_rematerialized_mb\": " + std::to_string(tb.lru_rematerialized_bytes >> 20) +
              ", \"sync_copied_mb\": " + std::to_string(tb.sync_copied_bytes >> 20) +
              ", \"sync_unchanged_mb\": " + std::to_string(tb.sync_unchanged_bytes >> 20) +
              ", \"sync_unchanged_in_window_mb\": " + std::to_string(tb.sync_unchanged_in_window_bytes >> 20) +
@@ -4327,6 +4329,7 @@ private:
         row.dawn_used = probe.dawn_used.load(std::memory_order_relaxed);
         row.gpu_local = mem.have_gpu ? mem.gpu_local_usage : 0ULL;
         row.lru_evictions = tb.lru_evictions;
+        row.lru_rematerialized = tb.lru_rematerialized;
         g_budget_series.observe(row);
     }
 

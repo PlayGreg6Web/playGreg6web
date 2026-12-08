@@ -23,6 +23,7 @@ struct BudgetSeriesSample {
     uint64_t dawn_allocated = 0, dawn_used = 0;
     uint64_t gpu_local = 0;
     uint64_t lru_evictions = 0;  // running total; the series reports the change since the previous row
+    uint64_t lru_rematerialized = 0;  // running total, reported the same way
 };
 
 // Rows past this many are dropped (a 10 minute boot is 600).
@@ -34,6 +35,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         rows_.clear();
         prev_evictions_ = 0;
+        prev_rematerialized_ = 0;
         dropped_ = 0;
     }
     void observe(const BudgetSeriesSample& s) {
@@ -46,6 +48,9 @@ public:
         r.s = s;
         r.evictions = s.lru_evictions >= prev_evictions_ ? s.lru_evictions - prev_evictions_ : 0;
         prev_evictions_ = s.lru_evictions;
+        r.rematerialized =
+            s.lru_rematerialized >= prev_rematerialized_ ? s.lru_rematerialized - prev_rematerialized_ : 0;
+        prev_rematerialized_ = s.lru_rematerialized;
         rows_.push_back(r);
     }
     // `{"columns": [...], "rows": [[...], ...], "dropped": N}`; `null` when nothing was sampled.
@@ -56,13 +61,14 @@ public:
         }
         std::string o =
             "{\"columns\": [\"t_ms\", \"tex_used\", \"tex_budget\", \"tex_pending\", \"pinned\", \"non_evictable\", "
-            "\"evictable\", \"buffers\", \"dawn_allocated\", \"dawn_used\", \"gpu_local\", \"evictions\"], \"rows\": [";
+            "\"evictable\", \"buffers\", \"dawn_allocated\", \"dawn_used\", \"gpu_local\", \"evictions\", "
+            "\"rematerialized\"], \"rows\": [";
         bool first = true;
         for (const Row& r : rows_) {
             const BudgetSeriesSample& s = r.s;
             const uint64_t v[] = {s.t_ms,         s.tex_used,       s.tex_budget, s.tex_pending,
                                   s.pinned,       s.non_evictable,  s.evictable,  s.buffers,
-                                  s.dawn_allocated, s.dawn_used,    s.gpu_local,  r.evictions};
+                                  s.dawn_allocated, s.dawn_used,    s.gpu_local,  r.evictions, r.rematerialized};
             o += first ? "[" : ", [";
             first = false;
             for (size_t i = 0; i < sizeof(v) / sizeof(v[0]); ++i) {
@@ -81,10 +87,12 @@ private:
     struct Row {
         BudgetSeriesSample s;
         uint64_t evictions = 0;
+        uint64_t rematerialized = 0;
     };
     mutable std::mutex mutex_;
     std::vector<Row> rows_;
     uint64_t prev_evictions_ = 0;
+    uint64_t prev_rematerialized_ = 0;
     uint64_t dropped_ = 0;
 };
 

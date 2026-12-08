@@ -39,23 +39,26 @@ int main() {
     s.dawn_used = 450;
     s.gpu_local = 600;
     s.lru_evictions = 5;
+    s.lru_rematerialized = 3;
     series.observe(s);
     s.t_ms = 2000;
     s.lru_evictions = 9;
+    s.lru_rematerialized = 4;
     series.observe(s);
     s.t_ms = 3000;
     s.lru_evictions = 9;  // no eviction in this interval
     series.observe(s);
     s.t_ms = 4000;
     s.lru_evictions = 2;  // counter reset (a new run): never a huge wrapped delta
+    s.lru_rematerialized = 1;
     series.observe(s);
 
     const std::string j = series.json();
     CHECK(j.find("\"columns\": [\"t_ms\", \"tex_used\"") != std::string::npos);
-    CHECK(j.find("[1000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 5]") != std::string::npos);
-    CHECK(j.find("[2000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 4]") != std::string::npos);
-    CHECK(j.find("[3000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 0]") != std::string::npos);
-    CHECK(j.find("[4000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 0]") != std::string::npos);
+    CHECK(j.find("[1000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 5, 3]") != std::string::npos);
+    CHECK(j.find("[2000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 4, 1]") != std::string::npos);
+    CHECK(j.find("[3000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 0, 0]") != std::string::npos);
+    CHECK(j.find("[4000, 100, 800, 7, 10, 20, 30, 40, 500, 450, 600, 0, 0]") != std::string::npos);
     CHECK(j.find("\"dropped\": 0") != std::string::npos);
 
     series.reset();

@@ -253,6 +253,8 @@ void test_populated_pure_snapshot() {
     snap.texture_budget.pending_textures = 42;
     snap.texture_budget.lru_evictions = 19;
     snap.texture_budget.lru_bytes_reclaimed = 384ull * kMiB;
+    snap.texture_budget.lru_rematerialized = 17;
+    snap.texture_budget.lru_rematerialized_bytes = 320ull * kMiB;
     snap.texture_budget.evictable_bytes = 900ull * kMiB;
     snap.texture_budget.pinned_bytes = 400ull * kMiB;
     snap.texture_budget.non_evictable_unpinned_bytes = 236ull * kMiB;
@@ -314,6 +316,8 @@ void test_populated_pure_snapshot() {
     CHECK(has(json, "\"pending_textures\":42"));
     CHECK(has(json, "\"lru_evictions\":19"));
     CHECK(has(json, "\"lru_bytes_reclaimed_mb\":384"));
+    CHECK(has(json, "\"lru_rematerialized\":17"));
+    CHECK(has(json, "\"lru_rematerialized_mb\":320"));
     CHECK(has(json, "\"evictable_mb\":900"));
     CHECK(has(json, "\"pinned_mb\":400"));
     CHECK(has(json, "\"non_evictable_unpinned_mb\":236"));
