@@ -24,6 +24,7 @@
 #include "gpu/descriptor_words.h"
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/indirect_writer_trace.h"
+#include "gpu/ring_packet_stats.h"
 
 namespace playgta6::gpu::bridge {
 
@@ -2560,6 +2561,7 @@ StateBridgeDevice::StorageConversionPipeline StateBridgeDevice::storage_conversi
             p.cs_module_id = module;
             p.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &p, sizeof(p));
+            ring_packets::register_pipeline_source(p.id, ring_packets::DispatchSource::StorageConversion);
         });
     }
     return c;
@@ -2763,6 +2765,7 @@ StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(ui
             p.cs_module_id = module;
             p.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &p, sizeof(p));
+            ring_packets::register_pipeline_source(p.id, ring_packets::DispatchSource::DepthStencilTwin);
         });
     }
     // twin -> depth: a fullscreen triangle whose fragment writes frag_depth from the twin.
@@ -2918,6 +2921,7 @@ StateBridgeDevice::StencilTwinPipelines StateBridgeDevice::stencil_twin_pipeline
             p.cs_module_id = module;
             p.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &p, sizeof(p));
+            ring_packets::register_pipeline_source(p.id, ring_packets::DispatchSource::DepthStencilTwin);
         });
     }
     {
@@ -3250,6 +3254,9 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
                                                          d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
             }
         }
+        if (stage != nullptr) {
+            ring_packets::register_pipeline_source(stage->pipeline_id_, ring_packets::DispatchSource::MeshStage);
+        }
         state->stage_ = std::move(stage);
         state->draw_ = std::move(draw);
         state->materialized_.store(true, std::memory_order_release);
@@ -3313,6 +3320,7 @@ StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncode
             cp.cs_module_id = module;
             cp.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+            ring_packets::register_pipeline_source(cp.id, ring_packets::DispatchSource::IndirectClamp);
         });
     }
     c.pipeline = indirect_clamp_pipelines_[k];
@@ -3405,6 +3413,7 @@ StateBridgeDevice::IndirectConstants StateBridgeDevice::indirect_constants(Comma
             cp.cs_module_id = module;
             cp.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+            ring_packets::register_pipeline_source(cp.id, ring_packets::DispatchSource::IndirectConstants);
         });
     }
     return c;
@@ -3505,6 +3514,7 @@ StateBridgeDevice::RoPackCopyPipeline StateBridgeDevice::ro_pack_copy_pipeline(C
             cp.cs_module_id = module;
             cp.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+            ring_packets::register_pipeline_source(cp.id, ring_packets::DispatchSource::BufferCopy);
         });
     }
     return c;
@@ -3726,6 +3736,7 @@ StateBridgeDevice::StSpillPipeline StateBridgeDevice::st_spill_clear_pipeline(Co
             cp.cs_module_id = module;
             cp.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+            ring_packets::register_pipeline_source(cp.id, ring_packets::DispatchSource::StSpill);
         });
     }
     return c;
@@ -3812,6 +3823,7 @@ StateBridgeDevice::StSpillPipeline StateBridgeDevice::st_spill_scatter_pipeline(
             cp.cs_module_id = module;
             cp.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+            ring_packets::register_pipeline_source(cp.id, ring_packets::DispatchSource::StSpill);
         });
     }
     return c;

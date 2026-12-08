@@ -11,7 +11,9 @@
 //   - CreateBindGroup2 with the same layout and entries as another create in the same present, and
 //     bind groups created and destroyed inside one present;
 //   - WriteBuffer packets that are small, or that directly follow a WriteBuffer to the same buffer
-//     (contiguous or not).
+//     (contiguous or not);
+//   - dispatches by source: the runtime registers the compute pipelines it creates for its own work
+//     (indirect clamps, copies, twins, mesh stages, ...), any other pipeline is the title's.
 // Device::present() logs one `[ring_packets]` line per `[ring_bytes]` window.
 
 #include <array>
@@ -24,6 +26,28 @@ namespace playgta6::gpu::ring_packets {
 
 inline constexpr size_t kOpcodeSlots = 64;
 inline constexpr uint32_t kSmallWriteBytes = 256;
+
+// Who a DispatchCompute / DispatchIndirect works for, by the compute pipeline bound at the sink.
+enum class DispatchSource : uint8_t {
+    Guest = 0,          // the title's compute shaders (any pipeline not registered below)
+    MeshStage,          // DispatchMesh emulation: the mesh shader's compute half
+    IndirectClamp,      // ExecuteIndirect argument clamp passes
+    IndirectConstants,  // ExecuteIndirect root-constant expansion passes
+    BufferCopy,         // ro_pack / dyn-heap / home copies that stayed compute (same-buffer copies)
+    StSpill,            // storage-texture spill clear / scatter
+    UavClear,           // ClearUnorderedAccessView* on buffers
+    DepthStencilTwin,   // depth / stencil twin copy in / out
+    StorageConversion,  // storage redirect format conversion in / out
+    TextureCopy,        // CopyTextureRegion through compute (retile / format)
+    Count
+};
+inline constexpr size_t kDispatchSources = static_cast<size_t>(DispatchSource::Count);
+
+const char* dispatch_source_name(DispatchSource s) noexcept;
+// Thread-safe. A pipeline registered more than once keeps the last source.
+void register_pipeline_source(uint32_t pipeline_id, DispatchSource s);
+DispatchSource pipeline_source(uint32_t pipeline_id) noexcept;
+void clear_pipeline_sources() noexcept;  // tests
 
 struct Totals {
     uint64_t presents = 0;
@@ -45,6 +69,7 @@ struct Totals {
     uint64_t write_buffer_small = 0;          // data <= kSmallWriteBytes
     uint64_t write_buffer_same_dst_adjacent = 0;  // previous packet was a WriteBuffer to the same buffer
     uint64_t write_buffer_contiguous = 0;     // ... ending where this one starts
+    std::array<uint64_t, kDispatchSources> dispatches_by_source{};
 };
 
 // Not thread-safe: fed and read under the device's submit lock.
@@ -101,6 +126,8 @@ private:
     bool last_was_write_ = false;
     uint32_t last_write_id_ = 0;
     uint64_t last_write_end_ = 0;
+    uint32_t compute_pipeline_id_ = 0;  // last SetComputePipeline (kept across passes and copies)
+    DispatchSource compute_source_ = DispatchSource::Guest;
     uint32_t gen_ = 1u;
     size_t created_live_ = 0;
     size_t created_used_ = 0;

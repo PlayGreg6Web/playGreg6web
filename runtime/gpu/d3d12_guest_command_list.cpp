@@ -22,6 +22,7 @@
 #include "gpu/gpu_va_watch.h"
 #include "gpu/promoted_copy_convert.h"
 #include "gpu/readback_scratch_guard.h"
+#include "gpu/ring_packet_stats.h"
 #include "gpu/state_bridge_prune.h"
 #include "os/guest_window.h"
 #include "os/os_shim.h"
@@ -1597,6 +1598,7 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
             pipe.cs_module_id = mod_id;
             pipe.pipeline_layout_id = pl_id;
             setup.emit_packet(GpuOpcode::CreateComputePipeline2, &pipe, sizeof(pipe));
+            ring_packets::register_pipeline_source(pipe.id, ring_packets::DispatchSource::TextureCopy);
         }
         group_layout_id = cp.bgl;
         pipeline_id = cp.pipeline;

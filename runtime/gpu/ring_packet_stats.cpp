@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -21,6 +23,12 @@ constexpr uint32_t kMaxGen = (uint32_t{1} << 30) - 1u;
 constexpr uint32_t kCreatedTombstone = 3u;
 
 constexpr uint16_t op_u16(GpuOpcode op) noexcept { return static_cast<uint16_t>(op); }
+
+std::mutex g_sources_mutex;
+std::unordered_map<uint32_t, DispatchSource>& pipeline_sources() {
+    static std::unordered_map<uint32_t, DispatchSource> m;
+    return m;
+}
 
 uint32_t read_u32(const uint8_t* p) noexcept {
     uint32_t v = 0;
@@ -87,6 +95,43 @@ bool is_draw(uint16_t op) noexcept {
 }
 
 }  // namespace
+
+const char* dispatch_source_name(DispatchSource s) noexcept {
+    switch (s) {
+    case DispatchSource::Guest: return "guest";
+    case DispatchSource::MeshStage: return "mesh";
+    case DispatchSource::IndirectClamp: return "clamp";
+    case DispatchSource::IndirectConstants: return "indirect-constants";
+    case DispatchSource::BufferCopy: return "copy";
+    case DispatchSource::StSpill: return "st-spill";
+    case DispatchSource::UavClear: return "uav-clear";
+    case DispatchSource::DepthStencilTwin: return "twin";
+    case DispatchSource::StorageConversion: return "conversion";
+    case DispatchSource::TextureCopy: return "texture-copy";
+    case DispatchSource::Count: break;
+    }
+    return "?";
+}
+
+void register_pipeline_source(uint32_t pipeline_id, DispatchSource s) {
+    if (pipeline_id == 0 || s >= DispatchSource::Count) {
+        return;
+    }
+    std::lock_guard lock(g_sources_mutex);
+    pipeline_sources()[pipeline_id] = s;
+}
+
+DispatchSource pipeline_source(uint32_t pipeline_id) noexcept {
+    std::lock_guard lock(g_sources_mutex);
+    const auto& m = pipeline_sources();
+    const auto it = m.find(pipeline_id);
+    return it != m.end() ? it->second : DispatchSource::Guest;
+}
+
+void clear_pipeline_sources() noexcept {
+    std::lock_guard lock(g_sources_mutex);
+    pipeline_sources().clear();
+}
 
 StreamStats::StreamStats() = default;
 
@@ -329,6 +374,13 @@ void StreamStats::note_packet(uint16_t op, const uint8_t* p, uint32_t len) noexc
         break;
     case GpuOpcode::SetPipeline:
     case GpuOpcode::SetComputePipeline:
+        if (op == op_u16(GpuOpcode::SetComputePipeline) && len >= sizeof(uint32_t)) {
+            const uint32_t id = read_u32(p);
+            if (id != compute_pipeline_id_) {
+                compute_pipeline_id_ = id;
+                compute_source_ = pipeline_source(id);
+            }
+        }
         repeated = repeat(op == op_u16(GpuOpcode::SetPipeline) ? pipeline_ : compute_pipeline_, p, len);
         if (!repeated) {
             std::fill(std::begin(pipeline_changed_), std::end(pipeline_changed_), true);
@@ -403,6 +455,7 @@ void StreamStats::note_packet(uint16_t op, const uint8_t* p, uint32_t len) noexc
         break;
     case GpuOpcode::DispatchCompute:
     case GpuOpcode::DispatchIndirect:
+        ++t_.dispatches_by_source[static_cast<size_t>(compute_source_)];
         if (!in_render_pass_ && !in_compute_run_) {
             in_compute_run_ = true;
             ++t_.compute_runs;
@@ -510,6 +563,24 @@ std::string WindowReporter::report(uint64_t presents, const Totals& t) {
                   per(t.write_buffer_same_dst_adjacent, prev_.write_buffer_same_dst_adjacent),
                   per(t.write_buffer_contiguous, prev_.write_buffer_contiguous));
     line += buf;
+    order.clear();
+    for (size_t i = 0; i < kDispatchSources; ++i) {
+        if (t.dispatches_by_source[i] != prev_.dispatches_by_source[i]) {
+            order.push_back(i);
+        }
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return t.dispatches_by_source[a] - prev_.dispatches_by_source[a] >
+               t.dispatches_by_source[b] - prev_.dispatches_by_source[b];
+    });
+    if (!order.empty()) {
+        line += "; dispatches by source:";
+    }
+    for (const size_t i : order) {
+        std::snprintf(buf, sizeof(buf), " %s %.0f", dispatch_source_name(static_cast<DispatchSource>(i)),
+                      per(t.dispatches_by_source[i], prev_.dispatches_by_source[i]));
+        line += buf;
+    }
     prev_presents_ = presents;
     prev_ = t;
     return line;

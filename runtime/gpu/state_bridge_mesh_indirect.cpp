@@ -4,6 +4,7 @@
 
 #include "gpu/state_bridge.h"
 #include "gpu/state_bridge_mesh_indirect.h"
+#include "gpu/ring_packet_stats.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -623,6 +624,9 @@ void StateBridgeDevice::ensure_mesh_pipeline_materialized(MeshPipelineState* sta
         }
     }
 
+    if (stage != nullptr) {
+        ring_packets::register_pipeline_source(stage->pipeline_id_, ring_packets::DispatchSource::MeshStage);
+    }
     state->stage_ = std::move(stage);
     state->draw_ = std::move(draw);
     state->draw_state_.reset();

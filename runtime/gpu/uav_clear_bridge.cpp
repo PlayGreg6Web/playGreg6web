@@ -1,6 +1,7 @@
 // GPU-ordered ClearUnorderedAccessView buffer clear pass (#2419), kept out of state_bridge.cpp.
 #include "gpu/state_bridge.h"
 #include "gpu/uav_clear_bridge.h"
+#include "gpu/ring_packet_stats.h"
 
 #include <algorithm>
 #include <span>
@@ -47,6 +48,7 @@ StateBridgeDevice::RoPackCopyPipeline StateBridgeDevice::uav_clear_pipeline(Comm
             cp.cs_module_id = module;
             cp.pipeline_layout_id = pl.id;
             dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+            ring_packets::register_pipeline_source(cp.id, ring_packets::DispatchSource::UavClear);
         });
     }
     return RoPackCopyPipeline{st.group_layout, st.pipeline};

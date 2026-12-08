@@ -161,6 +161,46 @@ void test_window_line() {
     CHECK(line.find("DispatchCompute 2") != std::string::npos);
 }
 
+void test_dispatches_by_source() {
+    ring_packets::clear_pipeline_sources();
+    ring_packets::register_pipeline_source(7u, ring_packets::DispatchSource::IndirectClamp);
+    ring_packets::register_pipeline_source(8u, ring_packets::DispatchSource::MeshStage);
+    ring_packets::register_pipeline_source(0u, ring_packets::DispatchSource::BufferCopy);  // ignored
+    CHECK(ring_packets::pipeline_source(7u) == ring_packets::DispatchSource::IndirectClamp);
+    CHECK(ring_packets::pipeline_source(99u) == ring_packets::DispatchSource::Guest);
+
+    ring_packets::StreamStats s;
+    ring_packets::WindowReporter r;
+    CHECK(r.report(0, s.totals()).empty());
+    CommandEncoder enc;
+    enc.dispatch_compute(1);  // no pipeline seen yet: the title's
+    enc.set_compute_pipeline(7u);
+    enc.dispatch_compute(1);
+    enc.set_compute_pipeline(42u);
+    enc.dispatch_compute(1);
+    enc.indirect(GpuOpcode::DispatchIndirect, 5u, 0u);
+    enc.set_compute_pipeline(8u);
+    enc.indirect(GpuOpcode::DispatchIndirect, 5u, 12u);
+    begin_pass(enc);  // the source is the pipeline, kept across passes
+    enc.emit_empty(GpuOpcode::EndRenderPass);
+    enc.dispatch_compute(1);
+    enc.present();
+    s.note_stream(enc.data(), enc.size());
+    const auto& by = s.totals().dispatches_by_source;
+    CHECK(by[static_cast<size_t>(ring_packets::DispatchSource::Guest)] == 3);
+    CHECK(by[static_cast<size_t>(ring_packets::DispatchSource::IndirectClamp)] == 1);
+    CHECK(by[static_cast<size_t>(ring_packets::DispatchSource::MeshStage)] == 2);
+    const std::string line = r.report(1, s.totals());
+    CHECK(line.find("; dispatches by source: guest 3 mesh 2 clamp 1") != std::string::npos);
+
+    // A window without dispatches prints no source list.
+    CommandEncoder idle;
+    idle.present();
+    s.note_stream(idle.data(), idle.size());
+    CHECK(r.report(2, s.totals()).find("dispatches by source") == std::string::npos);
+    ring_packets::clear_pipeline_sources();
+}
+
 void test_bind_group_table_growth_tombstones_and_high_ids() {
     ring_packets::StreamStats s;
     CommandEncoder enc;
@@ -331,6 +371,7 @@ int main() {
     test_bind_group_churn();
     test_write_buffer_adjacency();
     test_window_line();
+    test_dispatches_by_source();
     test_bind_group_table_growth_tombstones_and_high_ids();
     test_deferred_id_bitset();
     if (g_failures != 0) {
