@@ -77,12 +77,12 @@ pub(super) fn convert_small_pure_ifs_to_select(
     state.converted
 }
 
-struct IfConvertState<'a> {
-    ctx: &'a ModuleContext<'a>,
-    resolved: &'a mut Vec<Option<TypeInner>>,
-    is_const: &'a mut Vec<bool>,
-    escaped_locals: &'a HashSet<Handle<LocalVariable>>,
-    converted: usize,
+pub(super) struct IfConvertState<'a> {
+    pub(super) ctx: &'a ModuleContext<'a>,
+    pub(super) resolved: &'a mut Vec<Option<TypeInner>>,
+    pub(super) is_const: &'a mut Vec<bool>,
+    pub(super) escaped_locals: &'a HashSet<Handle<LocalVariable>>,
+    pub(super) converted: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +106,7 @@ struct TargetLocal {
 }
 
 /// Compute WGSL const-expression status for every existing handle in `func.expressions`.
-fn compute_wgsl_const_exprs(func: &Function) -> Vec<bool> {
+pub(super) fn compute_wgsl_const_exprs(func: &Function) -> Vec<bool> {
     let mut is_const = vec![false; func.expressions.len()];
     for (h, expr) in func.expressions.iter() {
         is_const[h.index()] = match expr {
@@ -138,7 +138,7 @@ fn compute_wgsl_const_exprs(func: &Function) -> Vec<bool> {
 /// Returns `true` iff `ty` is an eligible WGSL `select(reject, accept, cond)` scalar or vector
 /// value type: `u32`, `i32`, `f32`, `bool`, or `vec2/3/4<f32|u32|i32|bool>`.
 #[inline]
-fn is_select_local_type(ty: &TypeInner) -> bool {
+pub(super) fn is_select_local_type(ty: &TypeInner) -> bool {
     matches!(
         ty,
         TypeInner::Scalar(Scalar::U32 | Scalar::I32 | Scalar::F32 | Scalar::BOOL)
@@ -223,7 +223,7 @@ fn is_safe_total_math_fn(fun: MathFunction, is_expr_const: bool) -> bool {
 
 /// Returns `true` iff emitted expression `h` is strictly pure, total, non-memory (except pre-`If`
 /// loads of non-escaped locals not yet written in this arm), and free of Tint const-eval traps.
-fn is_safe_arm_emitted_expr(
+pub(super) fn is_safe_arm_emitted_expr(
     func: &Function,
     h: Handle<Expression>,
     written_in_arm: &[Handle<LocalVariable>],

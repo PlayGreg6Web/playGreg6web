@@ -68,6 +68,7 @@
 mod algebraic;
 mod bool_bitwise;
 mod bounds_guard_opt;
+mod branch_select;
 mod cfg_coalesce;
 mod coalesce_locals;
 mod compact;
@@ -102,6 +103,8 @@ mod wgsl_safety;
 
 #[cfg(test)]
 mod tests_bool_bitwise;
+#[cfg(test)]
+mod tests_branch_select;
 #[cfg(test)]
 mod tests_compute_perf;
 #[cfg(test)]
@@ -779,6 +782,10 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         // 10b. Generalized branchless if-conversion for f32/vecN, 1-sided predicated `If`s, and
         //      small pure-ALU diamonds (after `retype_*` so bitcast-free u32 locals stay u32).
         pass.dead_branches_folded += if_convert::convert_small_pure_ifs_to_select(ctx, func);
+
+        // 10c. Lift branch assignments of otherwise single-def locals out of `If`s whose arms do
+        //      other work: `x = select(b, a, c)` before the `If` (#2419).
+        pass.dead_branches_folded += branch_select::lift_branch_assignments_to_select(ctx, func);
 
         // 11. Dead pure-expression & dead local-load Emit trimming and order-preserving
         //     expression arena compaction.
