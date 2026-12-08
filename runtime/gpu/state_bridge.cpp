@@ -15,6 +15,7 @@
 #include "gpu/bind_group_create_log.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/dyn_index_join.h"
+#include "gpu/empty_pass_elision.h"
 #include "gpu/int_storage_redirect.h"
 #include "gpu/root_descriptor_reloc.h"
 #include "gpu/stage_reflection.h"
@@ -5076,6 +5077,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     index_buffer_ = {};
     pass_index_buffer_ = {};
     render_pass_open_ = false;
+    render_pass_begin_at_ = kNoPacket;
     compute_pass_valid_ = false;
     compute_pipeline_bound_ = 0;
     for (auto& point : root_uploads_) {
@@ -5427,7 +5429,12 @@ void CommandListBridge::drain_events() {
             emit_begin_render_pass(tracker_.passes()[e.index]);
             break;
         case pso::StateEventType::EndRenderPass:
-            encoder_.emit_empty(GpuOpcode::EndRenderPass);
+            if (render_pass_begin_at_ != kNoPacket && empty_pass_elision::try_elide(encoder_, render_pass_begin_at_)) {
+                ++stats_.empty_passes_elided;
+            } else {
+                encoder_.emit_empty(GpuOpcode::EndRenderPass);
+            }
+            render_pass_begin_at_ = kNoPacket;
             end_usage_scope();
             render_pass_open_ = false;
             // Fragment storage bindings redirected to intermediates: what the pass wrote goes back.
@@ -5643,6 +5650,7 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
             }
         }
     }
+    render_pass_begin_at_ = encoder_.size();
     encoder_.emit_pod(GpuOpcode::BeginRenderPass, p);
     render_pass_open_ = true;
     ++stats_.render_passes;

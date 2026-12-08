@@ -1680,8 +1680,7 @@ struct BridgeStats {
     uint64_t draws_skipped = 0;
     uint64_t null_bound_unresolved = 0;  // draws/dispatches with a plan-unresolved binding bound null
     uint64_t null_bound_empty = 0;       // draws/dispatches with an empty-slot (null descriptor) binding bound null
-    uint64_t dispatches = 0;
-    uint64_t render_passes = 0;
+    uint64_t dispatches = 0, render_passes = 0, empty_passes_elided = 0; // empty passes turned into Nops
     uint64_t pipelines_created = 0;
     uint64_t bind_groups_created = 0;
     uint64_t bind_groups_retired = 0;
@@ -2394,6 +2393,7 @@ private:
 
     // State applied in the open WebGPU pass.
     bool render_pass_open_ = false, compute_pass_valid_ = false;
+    size_t render_pass_begin_at_ = kNoPacket;  // encoder offset of the open pass's BeginRenderPass
     uint32_t compute_pipeline_bound_ = 0;
     std::vector<BoundGroup> render_groups_, compute_groups_;
     std::unordered_set<uint32_t> scoped_bind_groups_;  // bind groups already added to the usage scope

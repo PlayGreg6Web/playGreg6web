@@ -864,8 +864,9 @@ void test_partial_clear_is_reported() {
     list.Close();
     CHECK((list.diagnostics() & bridge::BridgeDiag::ClearFallbackDropped) != 0);
     CHECK(list.stats().clear_fallbacks_dropped == 1);
-    // The fallback still opened (and closed) a pass on the view.
-    CHECK((opcodes(decode(enc)) == std::vector<GpuOpcode>{GpuOpcode::BeginRenderPass, GpuOpcode::EndRenderPass}));
+    // The fallback opened a pass on the view that loads and draws nothing: elided to a Nop.
+    CHECK((opcodes(decode(enc)) == std::vector<GpuOpcode>{GpuOpcode::Nop}));
+    CHECK(list.stats().empty_passes_elided == 1);
 }
 
 void test_compute_dispatch_packets() {
