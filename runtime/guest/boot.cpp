@@ -5514,8 +5514,7 @@ BootResult run_boot(const BootConfig& config) {
         const gpu::TextureBudgetChoice tb = gpu::resolve_texture_budget(
             config.gpu_memory_budget_mb, config.gpu_memory_budget_source,
             config.gpu_memory_budget_mb != 0 ? 0 : os::dedicated_video_memory_bytes());
-        std::fprintf(stderr, "[texture_budget] effective=%llu MiB source=%s
-",
+        std::fprintf(stderr, "[texture_budget] effective=%llu MiB source=%s\n",
                      static_cast<unsigned long long>(tb.bytes >> 20), tb.source);
         gpu::texture_budget().set_budget_bytes(tb.bytes);
     }
