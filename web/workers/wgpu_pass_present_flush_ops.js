@@ -655,14 +655,12 @@
             break;
           }
           case 'copyBuffer':
+            if (lazyPassMod) lazyPassMod.flushDeferredClearForFusion(this, processor);
             i = this.encodeCopyBufferRun(processor, cmds, i, rsExt, true);
             break;
           case 'readback':
-            try {
-              cmd.run(passControl);
-            } catch (err) {
-              processor._recordOpValidationError('Readback', err);
-            }
+            if (lazyPassMod) lazyPassMod.flushDeferredClearForFusion(this, processor);
+            try { cmd.run(passControl); } catch (err) { processor._recordOpValidationError('Readback', err); }
             // #2419: the title waits on a blocking read-back; submit up to its copy now so the map
             // resolves when the GPU reaches it, not after the rest of the frame.
             this._cutSubmitAfterBlockingReadback(processor, cmd, cmds[i + 1]);

@@ -7346,7 +7346,12 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             }
             if (out.resource_id != 0) {
                 if (layout.type == static_cast<uint8_t>(GpuBindingLayoutType::Texture) && e.view.kind == d3d::DescriptorKind::Srv) {
-                    out.swizzle = d3d::gpu_view_swizzle(e.view.component_mapping);  // #2419 channel order
+                    const bool a8_as_r8 = known && info.format == pso::DxgiFormat::A8_UNORM &&
+                                          (e.view.format == static_cast<uint32_t>(pso::DxgiFormat::R8_UNORM) ||
+                                           e.view.format == static_cast<uint32_t>(pso::DxgiFormat::R8_TYPELESS));
+                    const uint32_t cm = a8_as_r8 ? d3d::remap_a8_as_r8_component_mapping(e.view.component_mapping)
+                                                 : e.view.component_mapping;
+                    out.swizzle = d3d::gpu_view_swizzle(cm);  // #2419/#3379 channel order
                 }
                 ViewRecord vr{};
                 vr.texture_id = out.resource_id;

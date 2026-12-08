@@ -166,6 +166,20 @@ inline constexpr uint16_t gpu_view_swizzle(uint32_t shader_4_component_mapping) 
     return static_cast<uint16_t>(0x8000u | m);
 }
 
+// A8_UNORM resources are widened to host Rgba8Unorm as (0, 0, 0, a). When an SRV reinterprets
+// the raw bytes as R8_UNORM / R8_TYPELESS (whose channels are (a, 0, 0, 1)), remap selector R->A,
+// G/B->0, A->1 so the shader reads the widened alpha channel instead of the zeroed R channel.
+inline constexpr uint32_t remap_a8_as_r8_component_mapping(uint32_t shader_4_component_mapping) noexcept {
+    const uint32_t src = shader_4_component_mapping == 0u ? kDefaultShader4ComponentMapping : shader_4_component_mapping;
+    uint32_t out = 0x1000u;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t s = (src >> (3u * c)) & 7u;
+        const uint32_t mapped = (s == 0u) ? 3u : (s == 1u || s == 2u) ? 4u : (s == 3u) ? 5u : s;
+        out |= (mapped << (3u * c));
+    }
+    return out;
+}
+
 namespace ResourceStates {
 inline constexpr uint32_t Common = 0x0u;
 inline constexpr uint32_t VertexAndConstantBuffer = 0x1u;

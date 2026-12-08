@@ -620,7 +620,8 @@
     const effBaseLayer = viewDescriptor.baseArrayLayer ?? '';
     const effLayerCount = viewDescriptor.arrayLayerCount ?? '';
     const effUsage = viewDescriptor.usage ?? '';
-    return `${fmt}|${dim}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
+    const effSwizzle = typeof viewDescriptor.swizzle === 'string' && viewDescriptor.swizzle.length > 0 ? `|${viewDescriptor.swizzle}` : '';
+    return `${fmt}|${dim}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}${effSwizzle}`;
   }
 
   const COMBINED_DEPTH_STENCIL_ASPECT_FORMATS = Object.freeze({

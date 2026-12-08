@@ -45,6 +45,18 @@ void test_gpu_view_swizzle_encoding() {
     CHECK((d3d::gpu_view_swizzle(zzza) & 7u) == GpuViewSwizzle::Zero);
     CHECK(d3d::gpu_view_swizzle(mapping(6, 1, 2, 3)) == 0u);  // invalid selector: identity
     CHECK(d3d::gpu_view_swizzle(mapping(0, 1, 2, 7)) == 0u);
+
+    // #3379: A8_UNORM is widened to RGBA8 (0,0,0,a) on WebGPU; when viewed as R8_UNORM (a,0,0,1),
+    // remap selector R(0)->A(3), G(1)/B(2)->Zero(4), A(3)->One(5).
+    const uint32_t a8_def = d3d::remap_a8_as_r8_component_mapping(d3d::kDefaultShader4ComponentMapping);
+    CHECK(a8_def == mapping(3, GpuViewSwizzle::Zero, GpuViewSwizzle::Zero, GpuViewSwizzle::One));
+    const uint32_t a8_zero = d3d::remap_a8_as_r8_component_mapping(0u);
+    CHECK(a8_zero == mapping(3, GpuViewSwizzle::Zero, GpuViewSwizzle::Zero, GpuViewSwizzle::One));
+    const uint32_t a8_rrrr = d3d::remap_a8_as_r8_component_mapping(mapping(0, 0, 0, 0));
+    CHECK(a8_rrrr == mapping(3, 3, 3, 3));
+    const uint32_t a8_111r = d3d::remap_a8_as_r8_component_mapping(
+        mapping(GpuViewSwizzle::One, GpuViewSwizzle::One, GpuViewSwizzle::One, 0));
+    CHECK(a8_111r == mapping(GpuViewSwizzle::One, GpuViewSwizzle::One, GpuViewSwizzle::One, 3));
 }
 
 bridge::BridgeOptions make_options(uint32_t start_id) {

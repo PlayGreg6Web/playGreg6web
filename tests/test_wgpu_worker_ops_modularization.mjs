@@ -594,6 +594,10 @@ test('#2336 wgpu_resource_ops.js: packet payload decoders, descriptor normalizat
     buildTextureViewCacheKey({ format: 'rgba8unorm', dimension: '2d', baseMipLevel: 1, mipLevelCount: 2 }),
     'rgba8unorm|2d||1|2|||'
   );
+  assert.equal(
+    buildTextureViewCacheKey({ format: 'rgba8unorm', dimension: '2d', swizzle: '111r' }),
+    'rgba8unorm|2d|||||||111r'
+  );
 
   // CopyTexture decoder + validator
   const copyPkt = new ArrayBuffer(COPY_TEXTURE_PAYLOAD_BYTES);

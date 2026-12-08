@@ -382,7 +382,7 @@
           if (!e || e.isDummy === true || e.entryUsedDummy === true) continue;
           const entry = this._entryForResource(e.boundResource) || this._entryForResource(e.resource);
           if (!entry || !entry.dirty || entry.twinGen === entry.writeGen || pend.includes(entry)) continue;
-          if (entry.lazyBeginSerial !== this.serial) {
+          if (entry.lazyBeginSerial !== this.serial && !(entry.lazyBeginSerial === undefined && entry.twinGen === 0)) {
             // Clean at this pass begin; only this pass wrote the source since. The twin holds the
             // pass-begin contents, exactly what the eager mode gives this draw.
             this.stats.hazardsKept += 1;

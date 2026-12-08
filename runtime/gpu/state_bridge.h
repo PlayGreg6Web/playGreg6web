@@ -325,7 +325,9 @@ struct BridgeOptions {
     bool drop_null_storage_dispatch = true;
     // #663: cache entries whose bind group would have the same GPU content as a live one of the same
     // list bind that group instead of creating another (CommandListBridge::emit_bind_group).
-    bool share_bind_groups = true, dynamic_uniform_offsets = true, dynamic_storage_offsets = true;
+    // #3379: keep ReadOnlyStorage dynamic offsets opt-in (off by default); promoting ReadOnlyStorage
+    // to HasDynamicOffset corrupts UI text & button shaders on Chrome/Dawn D3D12 while Uniform CBVs stay fast.
+    bool share_bind_groups = true, dynamic_uniform_offsets = true, dynamic_storage_offsets = false;
     uint32_t features = 0;  // pso::WgpuFeature bits enabled on the WebGPU device
     // Ray tracing (docs/RAYTRACING_DESIGN.md section 5): RT-class dispatches (layouts with the arena
     // group) run only when rt_enabled (off by default); otherwise they are skipped and counted

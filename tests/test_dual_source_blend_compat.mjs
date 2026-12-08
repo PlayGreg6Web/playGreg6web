@@ -141,3 +141,24 @@ test('targets without src1 factors pass through untouched', () => {
   assert.equal(res.targets, targets);
   assert.equal(handler.created.length, 0);
 });
+
+test('#3379 device without dual-source-blending feature downgrades src1 -> src without emitting invalid enable directive', () => {
+  const handler = fakeHandler();
+  handler.device.features = new Set();
+  const base = { label: 'base' };
+  const targets = [dualTarget()];
+  const res = dsb.resolveDualSourceBlendStage(handler, 'fsNoFeat', base, TWO_SOURCE_FS, 'fs_main', targets, parseFragmentOutputs);
+  assert.equal(res.patched, false);
+  assert.equal(res.downgraded, true);
+  assert.equal(res.fragmentModule, base);
+  assert.equal(res.targets[0].blend.color.dstFactor, 'one-minus-src-alpha');
+  assert.equal(handler.created.length, 0);
+  assert.equal(handler.warnings.length, 1);
+
+  const supportedHandler = fakeHandler();
+  supportedHandler.device.features = new Set(['dual-source-blending']);
+  const resOk = dsb.resolveDualSourceBlendStage(supportedHandler, 'fsWithFeat', base, TWO_SOURCE_FS, 'fs_main', targets, parseFragmentOutputs);
+  assert.equal(resOk.patched, true);
+  assert.equal(resOk.downgraded, false);
+  assert.equal(supportedHandler.created.length, 1);
+});

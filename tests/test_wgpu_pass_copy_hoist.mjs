@@ -632,3 +632,42 @@ test('end-to-end WgpuCommandProcessor integration: 3-pass ro_pack slab splits co
   handler.destroy();
   proc.destroy();
 });
+
+test('#3379 dynamic render-state leak guard: refuses coalescing if Pass 1 mutates scissor/viewport/blend/stencil that Pass 2 omits before drawing', () => {
+  const proc = makeMockProc();
+  // Pass 1 sets a sub-rect scissor; Pass 2 draws without resetting scissor -> MUST NOT coalesce
+  const cmdsScissorLeak = [
+    makeBeginPass(), { type: 'setScissorRect', x: 0, y: 0, width: 100, height: 40 }, { type: 'draw' }, makeEndPass(),
+    makeBeginPass(), { type: 'draw' }, makeEndPass(),
+  ];
+  assert.equal(hoistCopyBuffersAndCoalescePasses(proc, cmdsScissorLeak), 0);
+
+  // Same via renderState dynamic command shape (scissor x/y/width/height without minDepth)
+  const cmdsRsScissorLeak = [
+    makeBeginPass(), { type: 'renderState', x: 10, y: 10, width: 200, height: 50 }, { type: 'draw' }, makeEndPass(),
+    makeBeginPass(), { type: 'draw' }, makeEndPass(),
+  ];
+  assert.equal(hoistCopyBuffersAndCoalescePasses(proc, cmdsRsScissorLeak), 0);
+
+  // Pass 1 sets viewport + scissor, Pass 2 explicitly resets BOTH before its first draw -> coalesces safely!
+  const cmdsResetBoth = [
+    makeBeginPass(),
+    { type: 'setViewport', x: 0, y: 0, width: 640, height: 360, minDepth: 0, maxDepth: 1 },
+    { type: 'setScissorRect', x: 0, y: 0, width: 100, height: 40 },
+    { type: 'draw' },
+    makeEndPass(),
+    makeBeginPass(),
+    { type: 'setViewport', x: 0, y: 0, width: 1280, height: 720, minDepth: 0, maxDepth: 1 },
+    { type: 'setScissorRect', x: 0, y: 0, width: 1280, height: 720 },
+    { type: 'draw' },
+    makeEndPass(),
+  ];
+  assert.equal(hoistCopyBuffersAndCoalescePasses(proc, cmdsResetBoth), 1);
+
+  // Pass 1 sets stencilRef; Pass 2 only sets scissor -> stencilRef would still leak -> MUST NOT coalesce
+  const cmdsPartialReset = [
+    makeBeginPass(), { type: 'setStencilReference', reference: 7 }, { type: 'draw' }, makeEndPass(),
+    makeBeginPass(), { type: 'setScissorRect', x: 0, y: 0, width: 1280, height: 720 }, { type: 'draw' }, makeEndPass(),
+  ];
+  assert.equal(hoistCopyBuffersAndCoalescePasses(proc, cmdsPartialReset), 0);
+});

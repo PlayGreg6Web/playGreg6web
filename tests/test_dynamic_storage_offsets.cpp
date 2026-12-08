@@ -606,8 +606,10 @@ void test_lock_free_compute_claim_fast_path_and_recovery() {
     ep::configure({false, nullptr, ep::kDefaultMaxOutstanding}); ep::reset_stats();
 }
 
-// 8. BridgeOptions::dynamic_storage_offsets = false disables storage promotion while keeping CBVs dynamic.
+// 8. BridgeOptions::dynamic_storage_offsets defaults to false (#3379) and disables storage promotion while keeping CBVs dynamic.
 void test_disable_dynamic_storage_offsets_keeps_cbv_dynamic() {
+    CHECK(!bridge::BridgeOptions{}.dynamic_storage_offsets);
+    CHECK(bridge::BridgeOptions{}.dynamic_uniform_offsets);
     d3d::DescriptorHeapRegistry heaps; d3d::ResourceStateRegistry states;
     bridge::StateBridgeDevice dev(heaps, make_options(8000, /*dyn_uniform=*/true, /*dyn_storage=*/false), &states);
     constexpr uint32_t kCb = 301, kSrv = 302;

@@ -910,7 +910,8 @@
           ? rewrittenLayerCount
           : (viewDescriptor.arrayLayerCount ?? '');
       const effUsage = rewrittenUsage !== undefined ? rewrittenUsage : (viewDescriptor.usage ?? '');
-      let cacheKey = `${effFormat}|${effDimension}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
+      const effSwizzle = typeof viewDescriptor.swizzle === 'string' && viewDescriptor.swizzle.length > 0 ? `|${viewDescriptor.swizzle}` : '';
+      let cacheKey = `${effFormat}|${effDimension}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}${effSwizzle}`;
 
       let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
       if (perTex) {

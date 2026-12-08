@@ -136,6 +136,16 @@
   function resolveDualSourceBlendStage(handler, fsKey, fragmentModule, fsCode, entryPoint, targets, parseFragmentOutputs) {
     const passthrough = { fragmentModule, targets, patched: false, downgraded: false };
     if (!handler || !handler.device || !targetsUseDualSource(targets)) return passthrough;
+    const features = handler.device.features;
+    if (features && typeof features.has === 'function' && !features.has('dual-source-blending')) {
+      if (typeof handler._recordTelemetryWarningOnce === 'function') {
+        handler._recordTelemetryWarningOnce(
+          `dual-source-blend-unsupported:${fsKey}|${entryPoint || ''}`,
+          `fragment shader ${fsKey}: device lacks dual-source-blending; blending with src instead of src1`
+        );
+      }
+      return { fragmentModule, targets: downgradeDualSourceTargets(targets), patched: false, downgraded: true };
+    }
     let cache = handler._dualSourceBlendCache;
     if (!(cache instanceof Map) || cache._device !== handler.device) {
       cache = new Map();

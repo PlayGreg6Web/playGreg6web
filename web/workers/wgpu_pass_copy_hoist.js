@@ -15,10 +15,15 @@
   const INDIRECT_DRAW_BYTES = 16;
   const INDIRECT_DRAW_INDEXED_BYTES = 20;
   const INDIRECT_DISPATCH_BYTES = 12;
+  const DYN_VIEWPORT = 1;
+  const DYN_SCISSOR = 2;
+  const DYN_BLEND_CONST = 4;
+  const DYN_STENCIL_REF = 8;
 
   function createFootprint() {
     return {
       hasDraw: false, hasUnknown: false, hasUnknownWritableTex: false, hasObjKeys: false,
+      mutatedDynMask: 0, preDrawDynMask: 0,
       readBufKeys: [], readBufStarts: [], readBufEnds: [], readBufCount: 0, readBufKeySet: new Set(),
       writableBufs: new Set(), writableTexs: new Set(), sampledTexs: new Set(),
     };
@@ -47,6 +52,8 @@
 
   function resetFootprint(fp) {
     fp.hasDraw = fp.hasUnknown = fp.hasUnknownWritableTex = fp.hasObjKeys = false;
+    fp.mutatedDynMask = 0;
+    fp.preDrawDynMask = 0;
     for (let i = 0, n = fp.readBufCount; i < n; i += 1) fp.readBufKeys[i] = null;
     fp.readBufCount = 0;
     fp.readBufKeySet.clear();
@@ -95,12 +102,17 @@
   const normalizeLoadOp = (v) => (v === 'load' || v === 1 ? 'load' : v === 'clear' || v === 2 ? 'clear' : (v === 'undefined' || v === 0 || v === undefined ? 'undefined' : 'unknown'));
   const normalizeStoreOp = (v, colorDefaultStore) => (v === 'store' || v === 1 ? 'store' : v === 'discard' || v === 2 ? 'discard' : (v === 'undefined' || v === 0 || v === undefined ? (colorDefaultStore ? 'store' : 'undefined') : 'unknown'));
 
-  function isDynamicRenderStateCmd(cmd) {
-    if (!cmd || cmd._wgpuMeta || cmd._rsPassOp || cmd.kind !== undefined) return false;
-    if (typeof cmd.minDepth === 'number' && typeof cmd.maxDepth === 'number' && typeof cmd.width === 'number') return true;
-    if (typeof cmd.x === 'number' && typeof cmd.y === 'number' && typeof cmd.width === 'number' && typeof cmd.height === 'number' && cmd.minDepth === undefined) return true;
-    if (typeof cmd.r === 'number' && typeof cmd.g === 'number' && typeof cmd.b === 'number' && typeof cmd.a === 'number') return true;
-    return typeof cmd.reference === 'number';
+  function classifyDynamicRenderStateMask(cmd) {
+    if (!cmd || cmd._wgpuMeta || cmd._rsPassOp || cmd.kind !== undefined) return 0;
+    if (typeof cmd.minDepth === 'number' && typeof cmd.maxDepth === 'number' && typeof cmd.width === 'number') return DYN_VIEWPORT;
+    if (typeof cmd.x === 'number' && typeof cmd.y === 'number' && typeof cmd.width === 'number' && typeof cmd.height === 'number' && cmd.minDepth === undefined) return DYN_SCISSOR;
+    if (typeof cmd.r === 'number' && typeof cmd.g === 'number' && typeof cmd.b === 'number' && typeof cmd.a === 'number') return DYN_BLEND_CONST;
+    return typeof cmd.reference === 'number' ? DYN_STENCIL_REF : 0;
+  }
+
+  function recordDynamicStateMask(fp, mask) {
+    fp.mutatedDynMask |= mask;
+    if (!fp.hasDraw) fp.preDrawDynMask |= mask;
   }
 
   function hasPassSpecialFlags(cmd) {
@@ -293,11 +305,19 @@
         return true;
       }
       case 'setPipeline':
-      case 'setViewport':
-      case 'setScissorRect':
-      case 'setBlendConstant':
-      case 'setStencilReference':
       case 'visualProbePendingSkip':
+        return true;
+      case 'setViewport':
+        recordDynamicStateMask(fp, DYN_VIEWPORT);
+        return true;
+      case 'setScissorRect':
+        recordDynamicStateMask(fp, DYN_SCISSOR);
+        return true;
+      case 'setBlendConstant':
+        recordDynamicStateMask(fp, DYN_BLEND_CONST);
+        return true;
+      case 'setStencilReference':
+        recordDynamicStateMask(fp, DYN_STENCIL_REF);
         return true;
       case 'setBindGroup':
         inspectBindGroupCmd(cmd, cmd.bindGroupId, cmd.dynamicOffsets || null, processor, rsExt, fp);
@@ -310,7 +330,13 @@
           inspectBindGroupCmd(cmd, (meta && meta.bindGroupId) || cmd.bindGroupId || 0, cmd.offsets || cmd.dynamicOffsets || null, processor, rsExt, fp);
           return true;
         }
-        return cmd._rsInvalidBindGroup ? true : isDynamicRenderStateCmd(cmd);
+        if (cmd._rsInvalidBindGroup) return true;
+        const dynMask = classifyDynamicRenderStateMask(cmd);
+        if (dynMask !== 0) {
+          recordDynamicStateMask(fp, dynMask);
+          return true;
+        }
+        return false;
       }
       default:
         return false;
@@ -347,6 +373,9 @@
 
   function pass2HasConflictWithPass1(p1Cmd, fp1, fp2, processor) {
     if (fp2.hasUnknown || fp1.hasUnknownWritableTex || fp2.hasUnknownWritableTex) return true;
+    // WebGPU beginRenderPass() resets viewport/scissor/blendConstant/stencilReference to defaults.
+    // Coalescing would leak Pass 1's mutated dynamic state into Pass 2 unless Pass 2 resets it before drawing.
+    if (fp2.hasDraw && (fp1.mutatedDynMask & ~fp2.preDrawDynMask) !== 0) return true;
     const needObjMap = fp1.hasObjKeys || fp2.hasObjKeys;
     const texMap = needObjMap && processor && processor.textures && typeof processor.textures.get === 'function' ? processor.textures : null;
     const bufMap = needObjMap && processor && processor.buffers && typeof processor.buffers.get === 'function' ? processor.buffers : null;
