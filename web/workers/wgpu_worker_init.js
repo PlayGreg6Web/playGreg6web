@@ -1427,6 +1427,7 @@
       if (initPayload.rbTrace ?? options.rbTrace) resolveSiblingModule('PlayGta6ReadbackStallTrace', './readback_stall_trace.js')?.installIfEnabled(state.processor, true); // #2419 opt-in read-back / drain stall trace
       if (initPayload.gpuObjLog ?? options.gpuObjLog) resolveSiblingModule('PlayGta6GpuObjectCensus', './gpu_object_census.js')?.installIfEnabled(state.processor, true); // #2419 opt-in WebGPU object census
       if (initPayload.gpuCallTiming ?? options.gpuCallTiming) resolveSiblingModule('PlayGta6GpuCallTiming', './gpu_call_timing.js')?.installIfEnabled(state.processor, true); resolveSiblingModule('PlayGta6PresentPipelineWait', './present_pipeline_wait.js')?.installForWorker(state.processor, initPayload.pipelineWaitMs ?? options.pipelineWaitMs, initPayload.pipelineWaitAll ?? options.pipelineWaitAll); // #2419 opt-in WebGPU call timing; triple-bounded TDR-safe default pipeline wait (?pipelineWaitMs=0 disables, ?pipelineWaitMs=X overrides)
+      resolveSiblingModule('PlayGta6WgpuTwinLazyRefresh', './wgpu_twin_lazy_refresh.js')?.installIfEnabled(state.processor, initPayload.twinLazy ?? options.twinLazy); // #2419 opt-in lazy texture-twin refresh (?twinLazy=1)
       resolveSiblingModule('PlayGta6RingDrainSlicer', './ring_drain_slicer.js')?.install(state.processor, initPayload.drainSliceMs ?? options.drainSliceMs); // #2419 time-sliced ring drain (?drainSliceMs=, 0 = off)
       if (state.attachedRing) {
         state.processor.attachRing(state.attachedRing);

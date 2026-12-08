@@ -395,7 +395,7 @@ export function bootstrapPlayGta6App(options = {}) {
       let shaderChurn = null;
       let shaderModuleMb = null;
       let wgslPackMeta = null;
-      let remapCache = null;
+      let remapCache = null, twinLazy = null; // #2419 ?twinLazy=1: lazy texture-twin refresh (web/workers/wgpu_twin_lazy_refresh.js)
       for (const [k, v] of params.entries()) {
         const lower = k.toLowerCase();
         if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
@@ -438,6 +438,7 @@ export function bootstrapPlayGta6App(options = {}) {
           gpuPassTime = Number(v);
         } else if (lower === 'framegraphtrace' || lower === 'frame_graph_trace') {
           frameGraphTrace = /^\d{1,8}$/.test(v) && Number(v) > 0 ? Number(v) : parseBooleanQueryFlag(v);
+        } else if (lower === 'twinlazy') { twinLazy = parseBooleanQueryFlag(v);
         } else if (lower === 'shaderchurn') {
           shaderChurn = parseBooleanQueryFlag(v);
         } else if (lower === 'shadermodulemb' && /^\d{1,4}$/.test(v) && Number(v) > 0) {
@@ -450,9 +451,9 @@ export function bootstrapPlayGta6App(options = {}) {
           pipelineWarmUrl = v;
         }
       }
-      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmPack, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, bgFastPath, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming, gpuObjLog, pipelineBudget, submitCap, submitBatch, gpuPassTime, frameGraphTrace, shaderChurn, shaderModuleMb, wgslPackMeta, remapCache };
+      return { skipShaders: hashes.join(','), safeSkips, pipelineWarm, pipelineWarmExport, pipelineWarmPack, pipelineWarmUrl, lazyPso, gpuBreadcrumbs, bgTrace, rbTrace, bgFastPath, drainSliceMs, visualProbe, computeNoSkip, gpuCallTiming, gpuObjLog, pipelineBudget, submitCap, submitBatch, gpuPassTime, frameGraphTrace, shaderChurn, shaderModuleMb, wgslPackMeta, remapCache, twinLazy };
     } catch {
-      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmPack: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, bgFastPath: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null, gpuObjLog: null, pipelineBudget: null, submitCap: null, submitBatch: null, gpuPassTime: null, frameGraphTrace: null, shaderChurn: null, shaderModuleMb: null, wgslPackMeta: null, remapCache: null };
+      return { skipShaders: '', safeSkips: null, pipelineWarm: null, pipelineWarmExport: null, pipelineWarmPack: null, pipelineWarmUrl: null, lazyPso: null, gpuBreadcrumbs: null, bgTrace: null, rbTrace: null, bgFastPath: null, drainSliceMs: null, visualProbe: null, computeNoSkip: null, gpuCallTiming: null, gpuObjLog: null, pipelineBudget: null, submitCap: null, submitBatch: null, gpuPassTime: null, frameGraphTrace: null, shaderChurn: null, shaderModuleMb: null, wgslPackMeta: null, remapCache: null, twinLazy: null };
     }
   })();
   const splashOverlayOptions =
@@ -966,7 +967,7 @@ export function bootstrapPlayGta6App(options = {}) {
     if (skipShaderQuery.computeNoSkip === true) fields.computeNoSkip = true;
     if (typeof skipShaderQuery.submitCap === 'number') fields.submitCap = skipShaderQuery.submitCap;
     if (typeof skipShaderQuery.submitBatch === 'number') fields.submitBatch = skipShaderQuery.submitBatch;
-    if (skipShaderQuery.shaderChurn === true) fields.shaderChurn = true;
+    if (skipShaderQuery.shaderChurn === true) fields.shaderChurn = true; if (skipShaderQuery.twinLazy === true) fields.twinLazy = true;
     if (typeof skipShaderQuery.gpuPassTime === 'number') fields.gpuPassTime = skipShaderQuery.gpuPassTime;
     if (typeof skipShaderQuery.frameGraphTrace === 'number' || skipShaderQuery.frameGraphTrace === true) fields.frameGraphTrace = skipShaderQuery.frameGraphTrace;
     if (typeof skipShaderQuery.shaderModuleMb === 'number') fields.shaderModuleMb = skipShaderQuery.shaderModuleMb;

@@ -233,6 +233,15 @@
 
     TargetProto._resolveAliasesBeforeComputeDispatch = function _resolveAliasesBeforeComputeDispatch(processor) {
       const ps = processor._presentState;
+      const twinLazy = processor._twinLazyRefresh;
+      if (twinLazy && ps && ps.encoder && ps.activePass && ps.activePassKind === 'compute') {
+        const lazyGroups = this._activeComputeLayoutGroupCount(processor, ps);
+        if (twinLazy.needsReadRefresh(ps, populateActiveAliasGroupDescs(ps), lazyGroups)) {
+          const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : null;
+          if (this._reopenComputePassAround(processor, rsExt, twinLazy.betweenFn)) twinLazy.stats.readSplits += 1;
+          else twinLazy.noteUnserved();
+        }
+      }
       const resolver = processor._passAliasResolver;
       if (!ps || !ps.encoder || !resolver || typeof resolver.resolvePassAliases !== 'function') {
         return ps ? ps.activePass : null;
@@ -838,7 +847,7 @@
       }
     };
 
-    TargetProto._reopenActiveRenderPass = function _reopenActiveRenderPass(processor, resolveAliases = false, aliasDescs = null, aliasGroupCount = 4) {
+    TargetProto._reopenActiveRenderPass = function _reopenActiveRenderPass(processor, resolveAliases = false, aliasDescs = null, aliasGroupCount = 4, between = null) {
       const ps = processor._presentState;
       const out = this._scratchReopenResult;
       out.pass = null;
@@ -1001,6 +1010,7 @@
         processor._resetActivePassState();
         return out;
       }
+      if (between) between(ps.encoder); // e.g. lazy twin copies (wgpu_twin_lazy_refresh.js)
 
       let aliasRes = null;
       if (resolveAliases && processor._passAliasResolver && typeof processor._passAliasResolver.resolvePassAliases === 'function') {
@@ -1247,6 +1257,14 @@
       const pf = resolvePassAliasPreflight();
       const groupCount = pf ? pf.activeRenderLayoutGroupCount(processor, ps) : 4;
       const descs = populateActiveAliasGroupDescs(ps, groupCount);
+      const twinLazy = processor._twinLazyRefresh;
+      if (twinLazy && twinLazy.needsReadRefresh(ps, descs, groupCount)) {
+        // A bound twin is stale since before this pass: copy it outside the pass, then continue.
+        const canReopen = Boolean(ps.activeRenderPassDesc || (ps.activeRenderPassIsSwapchain === true && ps.swapchainView));
+        if (canReopen && this._reopenActiveRenderPass(processor, false, null, groupCount, twinLazy.betweenFn).pass) twinLazy.stats.readSplits += 1;
+        else twinLazy.noteUnserved();
+        if (!ps.activePass) return null;
+      }
       const needsCrossDrawSplit = this._hasCrossDrawRenderPassConflict(processor, descs, groupCount);
       const resolver = processor._passAliasResolver;
       const hasResolver = Boolean(resolver && typeof resolver.resolvePassAliases === 'function');
