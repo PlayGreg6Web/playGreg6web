@@ -606,37 +606,39 @@
     return dedupHashMixInt32(dedupHashMixInt32(h, lo), hi);
   }
 
+  const DEDUP_POOL_MAX_COUNT = 32;
+  const DEDUP_POOL_MAX_PER_BUCKET = 64;
+  const DEDUP_REC_POOL_MAX = 128;
+
   class BindGroupV2DedupCache {
     constructor(maxEntries = DEFAULT_V2_BG_DEDUP_LIMIT) {
-      this.maxEntries =
-        Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_V2_BG_DEDUP_LIMIT;
+      this.maxEntries = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_V2_BG_DEDUP_LIMIT;
       this._entries = new Map(); // key -> rec
       this._hashBuckets = new Map(); // int32 hash -> Array<rec> (O(1) zero-alloc lookup)
-      this._byResourceId = new Map(); // resourceId -> Set<key>
-      this._byGpuObject = new WeakMap(); // GPUObject -> Set<key> (O(k) object-level invalidation)
+      this._byResourceId = new Map(); // resourceId -> key | Set<key>
       this._keyByBindGroup = new WeakMap(); // GPUBindGroup -> key (O(1) budget eviction)
       this._localObjIds = new WeakMap();
       this._nextLocalObjId = 1;
       this._nextAutoKey = 1;
       this._destroyed = false;
-      this.hits = 0;
-      this.misses = 0;
-      this.evictions = 0;
-      this.lookups = 0;
-      this.admitSkips = 0;
-      this.ghostHits = 0;
+      this.hits = 0; this.misses = 0; this.evictions = 0;
+      this.lookups = 0; this.admitSkips = 0; this.ghostHits = 0;
       this._baseMaxEntries = this.maxEntries;
       this._admitShift = 0;
-      this._ghostFilter =
-        _rawDedupMod && typeof _rawDedupMod.TwoHitGhostFilter === 'function'
-          ? new _rawDedupMod.TwoHitGhostFilter(1 << (DEDUP_GHOST_BITS - 1))
-          : null;
+      this._ghostFilter = _rawDedupMod && typeof _rawDedupMod.TwoHitGhostFilter === 'function'
+        ? new _rawDedupMod.TwoHitGhostFilter(1 << (DEDUP_GHOST_BITS - 1)) : null;
       this._ghost = this._ghostFilter ? null : new Int32Array(1 << DEDUP_GHOST_BITS);
       this._rawIndex = null;
-      this._wLookups = 0;
-      this._wHits = 0;
-      this._wStores = 0;
-      this._wGhost = 0;
+      this._wLookups = 0; this._wHits = 0; this._wStores = 0; this._wGhost = 0;
+      // Reusable single-use miss-hash cache for lookupParallel -> storeParallel (#2419).
+      this._lm = { hash: null, layout: null, b: null, r: null, n: 0, dev: null, gen: -1, fn: null, b0: 0, r0: null, rL: null };
+      // Bounded object/array recycle pools for steady-state zero-alloc storeParallel (#2419).
+      this._recPool = [];
+      this._bArrPools = new Array(DEDUP_POOL_MAX_COUNT + 1);
+      this._resArrPools = new Array(DEDUP_POOL_MAX_COUNT + 1);
+      this._f64Pools = new Array(DEDUP_POOL_MAX_COUNT + 1);
+      this._idArrPool = [];
+      this._resIdSetPool = [];
     }
 
     getStats() {
@@ -687,7 +689,7 @@
       if (key === undefined) return false;
       const rec = this._entries.get(key);
       if (!rec || rec.bindGroup !== bg || rec.device !== device || rec.deviceGen !== deviceGen || rec.layout !== layout || !this._isRecResourcesLive(rec)) {
-        if (rec) this._deleteEntry(key, rec, -1, null);
+        if (rec) this._deleteEntry(key, rec, -1);
         return false;
       }
       this.lookups += 1;
@@ -819,7 +821,8 @@
         return false;
       }
       const resList = rec.resources;
-      for (let i = 0; i < resList.length; i += 1) {
+      const cnt = rec.entryCount;
+      for (let i = 0; i < cnt; i += 1) {
         const obj = resList[i];
         if (!obj || obj.destroyed === true || (obj.texture && obj.texture.destroyed === true)) {
           return false;
@@ -883,41 +886,65 @@
       return true;
     }
 
+    _clearLastMiss() {
+      const m = this._lm;
+      m.hash = null; m.layout = null; m.b = null; m.r = null;
+      m.n = 0; m.dev = null; m.gen = -1; m.fn = null; m.r0 = null; m.rL = null;
+    }
+
+    _popPool(pools, count) {
+      if (count <= DEDUP_POOL_MAX_COUNT) {
+        const pool = pools[count];
+        if (pool && pool.length > 0) return pool.pop();
+      }
+      return null;
+    }
+
+    _pushPool(pools, count, arr, cap) {
+      let p = pools[count];
+      if (!p) pools[count] = p = [];
+      if (p.length < cap) p.push(arr);
+    }
+
     // Zero-alloc O(1) lookup from parallel (bindings, entryResources, count) arrays.
     lookupParallel(layout, bindings, entryResources, count, device, deviceGen, gpuObjectIdFn) {
+      const lm = this._lm;
+      lm.layout = null;
       if (this._destroyed || this._entries.size === 0 || count <= 0) return null;
       const hash = this._computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn);
       if (hash === null) return null;
       this.lookups += 1;
       if (++this._wLookups >= DEDUP_WINDOW_STORES) this._adaptAdmission();
       const bucket = this._hashBuckets.get(hash);
-      if (!bucket) return null;
-      for (let i = 0; i < bucket.length; i += 1) {
-        const rec = bucket[i];
-        if (
-          rec.device === device &&
-          rec.deviceGen === deviceGen &&
-          this._matchesParallel(rec, layout, bindings, entryResources, count)
-        ) {
-          if (!this._isRecResourcesLive(rec)) {
-            this._deleteEntry(rec.key, rec, -1, null);
-            return null;
+      if (bucket) {
+        for (let i = 0; i < bucket.length; i += 1) {
+          const rec = bucket[i];
+          if (
+            rec.device === device &&
+            rec.deviceGen === deviceGen &&
+            this._matchesParallel(rec, layout, bindings, entryResources, count)
+          ) {
+            if (!this._isRecResourcesLive(rec)) {
+              this._deleteEntry(rec.key, rec, -1);
+              return null;
+            }
+            rec.ref = true;
+            this.hits += 1;
+            this._wHits += 1;
+            return rec.bindGroup;
           }
-          // Second-chance LRU: mark referenced; eviction requeues it instead of a reorder per hit.
-          rec.ref = true;
-          this.hits += 1;
-          this._wHits += 1;
-          return rec.bindGroup;
         }
       }
+      lm.hash = hash; lm.layout = layout; lm.b = bindings; lm.r = entryResources;
+      lm.n = count; lm.dev = device; lm.gen = deviceGen; lm.fn = gpuObjectIdFn || null;
+      lm.b0 = bindings[0] | 0; lm.r0 = entryResources[0]; lm.rL = entryResources[count - 1];
       return null;
     }
 
     // Zero-alloc O(1) lookup from an entries array `[{ binding, resource }, ...]`.
     lookup(layout, entries, device, deviceGen, gpuObjectIdFn) {
-      if (this._destroyed || this._entries.size === 0 || !Array.isArray(entries) || entries.length === 0) {
-        return null;
-      }
+      this._lm.layout = null;
+      if (this._destroyed || this._entries.size === 0 || !Array.isArray(entries) || entries.length === 0) return null;
       const hash = this._computeHashEntries(layout, entries, gpuObjectIdFn);
       if (hash === null) return null;
       this.lookups += 1;
@@ -926,16 +953,11 @@
       if (!bucket) return null;
       for (let i = 0; i < bucket.length; i += 1) {
         const rec = bucket[i];
-        if (
-          rec.device === device &&
-          rec.deviceGen === deviceGen &&
-          this._matchesEntries(rec, layout, entries)
-        ) {
+        if (rec.device === device && rec.deviceGen === deviceGen && this._matchesEntries(rec, layout, entries)) {
           if (!this._isRecResourcesLive(rec)) {
-            this._deleteEntry(rec.key, rec, -1, null);
+            this._deleteEntry(rec.key, rec, -1);
             return null;
           }
-          // Second-chance LRU: mark referenced; eviction requeues it instead of a reorder per hit.
           rec.ref = true;
           this.hits += 1;
           this._wHits += 1;
@@ -947,89 +969,71 @@
 
     // Store bindGroup using parallel (bindings, entryResources, count) with zero string key allocation.
     storeParallel(
-      layout,
-      bindings,
-      entryResources,
-      count,
-      bindGroup,
-      device,
-      deviceGen,
-      resourceIds,
-      extraResources = null,
-      gpuObjectIdFn = null
+      layout, bindings, entryResources, count, bindGroup, device, deviceGen,
+      resourceIds, extraResources = null, gpuObjectIdFn = null, precomputedHash = null
     ) {
+      const lm = this._lm;
+      const savedMissHash =
+        precomputedHash === null &&
+        lm.layout === layout && lm.b === bindings && lm.r === entryResources &&
+        lm.n === count && lm.dev === device && lm.gen === deviceGen &&
+        lm.fn === (gpuObjectIdFn || null) && count > 0 &&
+        (bindings[0] | 0) === lm.b0 && entryResources[0] === lm.r0 &&
+        entryResources[count - 1] === lm.rL
+          ? lm.hash
+          : null;
+      this._clearLastMiss();
       if (
-        this._destroyed ||
-        !bindGroup ||
-        typeof bindGroup !== 'object' ||
-        !layout ||
-        typeof layout !== 'object' ||
-        layout.destroyed === true ||
-        count <= 0
+        this._destroyed || !bindGroup || typeof bindGroup !== 'object' ||
+        !layout || typeof layout !== 'object' || layout.destroyed === true || count <= 0
       ) {
         return;
       }
-      const hash = this._computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn);
+      const hash = precomputedHash !== null
+        ? precomputedHash
+        : savedMissHash !== null
+          ? savedMissHash
+          : this._computeHashParallel(layout, bindings, entryResources, count, gpuObjectIdFn);
       if (hash === null || !this._admit(hash)) return;
       const existingBucket = this._hashBuckets.get(hash);
       if (existingBucket) {
         for (let i = 0; i < existingBucket.length; i += 1) {
           const prev = existingBucket[i];
           if (
-            prev.device === device &&
-            prev.deviceGen === deviceGen &&
+            prev.device === device && prev.deviceGen === deviceGen &&
             this._matchesParallel(prev, layout, bindings, entryResources, count)
           ) {
-            this._deleteEntry(prev.key, prev, -1, null);
+            this._deleteEntry(prev.key, prev, -1);
             break;
           }
         }
       }
       const key = this._nextAutoKey;
       this._nextAutoKey += 1;
-      const bArr = new Int32Array(count);
-      const resources = new Array(count);
-      let hasBuffer = false;
+      const bArr = this._popPool(this._bArrPools, count) || new Int32Array(count);
+      const resources = this._popPool(this._resArrPools, count) || new Array(count);
+      let bufOffs = null;
+      let bufSizes = null;
       for (let i = 0; i < count; i += 1) {
         bArr[i] = bindings[i] | 0;
         const r = entryResources[i];
         if (r && r.buffer) {
+          if (bufOffs === null) {
+            bufOffs = this._popPool(this._f64Pools, count) || new Float64Array(count);
+            bufSizes = this._popPool(this._f64Pools, count) || new Float64Array(count);
+            for (let j = 0; j < i; j += 1) { bufOffs[j] = -1; bufSizes[j] = -1; }
+          }
           resources[i] = r.buffer;
-          hasBuffer = true;
+          bufOffs[i] = r.offset === undefined ? 0 : r.offset;
+          bufSizes[i] = r.size === undefined ? -1 : r.size;
         } else {
           resources[i] = r;
-        }
-      }
-      let bufOffs = null;
-      let bufSizes = null;
-      if (hasBuffer) {
-        bufOffs = new Float64Array(count);
-        bufSizes = new Float64Array(count);
-        for (let i = 0; i < count; i += 1) {
-          const r = entryResources[i];
-          if (r && r.buffer) {
-            bufOffs[i] = r.offset === undefined ? 0 : r.offset;
-            bufSizes[i] = r.size === undefined ? -1 : r.size;
-          } else {
-            bufOffs[i] = -1;
-            bufSizes[i] = -1;
-          }
+          if (bufOffs !== null) { bufOffs[i] = -1; bufSizes[i] = -1; }
         }
       }
       this._insertRecord(
-        key,
-        hash,
-        bindGroup,
-        device,
-        deviceGen,
-        layout,
-        count,
-        bArr,
-        resources,
-        bufOffs,
-        bufSizes,
-        resourceIds,
-        extraResources
+        key, hash, bindGroup, device, deviceGen, layout, count,
+        bArr, resources, bufOffs, bufSizes, resourceIds, extraResources
       );
     }
 
@@ -1075,7 +1079,7 @@
         rec.layout !== layout ||
         !this._isRecResourcesLive(rec)
       ) {
-        this._deleteEntry(key, rec, -1, null);
+        this._deleteEntry(key, rec, -1);
         return null;
       }
       rec.ref = true;
@@ -1085,117 +1089,103 @@
     }
 
     set(key, bindGroup, device, deviceGen, layout, entries, resourceIds, extraResources = null) {
+      this._lm.layout = null;
       if (this._destroyed || !key || !bindGroup || typeof bindGroup !== 'object') return;
       const prev = this._entries.get(key);
-      if (prev) {
-        this._deleteEntry(key, prev, -1, null);
-      }
+      if (prev) this._deleteEntry(key, prev, -1);
       const count = Array.isArray(entries) ? entries.length : 0;
-      const bArr = new Int32Array(count);
-      const resources = new Array(count);
-      let hasBuffer = false;
+      const bArr = this._popPool(this._bArrPools, count) || new Int32Array(count);
+      const resources = this._popPool(this._resArrPools, count) || new Array(count);
+      let bufOffs = null;
+      let bufSizes = null;
       for (let i = 0; i < count; i += 1) {
         bArr[i] = entries[i].binding | 0;
         const r = entries[i].resource;
         if (r && r.buffer) {
+          if (bufOffs === null) {
+            bufOffs = this._popPool(this._f64Pools, count) || new Float64Array(count);
+            bufSizes = this._popPool(this._f64Pools, count) || new Float64Array(count);
+            for (let j = 0; j < i; j += 1) { bufOffs[j] = -1; bufSizes[j] = -1; }
+          }
           resources[i] = r.buffer;
-          hasBuffer = true;
+          bufOffs[i] = r.offset === undefined ? 0 : r.offset;
+          bufSizes[i] = r.size === undefined ? -1 : r.size;
         } else {
           resources[i] = r;
-        }
-      }
-      let bufOffs = null;
-      let bufSizes = null;
-      if (hasBuffer) {
-        bufOffs = new Float64Array(count);
-        bufSizes = new Float64Array(count);
-        for (let i = 0; i < count; i += 1) {
-          const r = entries[i].resource;
-          if (r && r.buffer) {
-            bufOffs[i] = r.offset === undefined ? 0 : r.offset;
-            bufSizes[i] = r.size === undefined ? -1 : r.size;
-          } else {
-            bufOffs[i] = -1;
-            bufSizes[i] = -1;
-          }
+          if (bufOffs !== null) { bufOffs[i] = -1; bufSizes[i] = -1; }
         }
       }
       const hash = this._computeHashEntries(layout, entries, null);
       this._insertRecord(
-        key,
-        hash,
-        bindGroup,
-        device,
-        deviceGen,
-        layout,
-        count,
-        bArr,
-        resources,
-        bufOffs,
-        bufSizes,
-        resourceIds,
-        extraResources
+        key, hash, bindGroup, device, deviceGen, layout, count,
+        bArr, resources, bufOffs, bufSizes, resourceIds, extraResources
       );
     }
 
     _insertRecord(
-      key,
-      hash,
-      bindGroup,
-      device,
-      deviceGen,
-      layout,
-      entryCount,
-      bindings,
-      resources,
-      bufOffs,
-      bufSizes,
-      resourceIds,
-      extraResources
+      key, hash, bindGroup, device, deviceGen, layout, entryCount,
+      bindings, resources, bufOffs, bufSizes, resourceIds, extraResources
     ) {
+      if (this._entries.size >= this.maxEntries) {
+        let requeues = 0;
+        const maxRequeues = this._entries.size;
+        for (const [oldestKey, oldestRec] of this._entries) {
+          if (this._entries.size < this.maxEntries) break;
+          if (oldestRec.ref === true && requeues < maxRequeues) {
+            oldestRec.ref = false;
+            this._entries.delete(oldestKey);
+            this._entries.set(oldestKey, oldestRec);
+            requeues += 1;
+            continue;
+          }
+          if (oldestRec.hash !== null) this._recordGhost(oldestRec.hash);
+          this._deleteEntry(oldestKey, oldestRec, -1);
+          this.evictions += 1;
+          if (this._entries.size < this.maxEntries) break;
+        }
+      }
       let trackedIds = null;
       if (Array.isArray(resourceIds) && resourceIds.length > 0) {
-        trackedIds = [];
+        trackedIds = this._idArrPool.length > 0 ? this._idArrPool.pop() : [];
         for (let i = 0; i < resourceIds.length; i += 1) {
           const rid = resourceIds[i];
-          if (trackedIds.indexOf(rid) === -1) {
-            trackedIds.push(rid);
-          }
+          if (trackedIds.indexOf(rid) === -1) trackedIds.push(rid);
         }
       }
       let trackedExtras = null;
       if (Array.isArray(extraResources) && extraResources.length > 0) {
-        trackedExtras = [];
+        trackedExtras = this._idArrPool.length > 0 ? this._idArrPool.pop() : [];
         for (let i = 0; i < extraResources.length; i += 1) {
           const obj = extraResources[i];
           if (obj && typeof obj === 'object' && trackedExtras.indexOf(obj) === -1) {
             trackedExtras.push(obj);
           }
         }
-        if (trackedExtras.length === 0) trackedExtras = null;
+        if (trackedExtras.length === 0) {
+          if (this._idArrPool.length < DEDUP_REC_POOL_MAX) this._idArrPool.push(trackedExtras);
+          trackedExtras = null;
+        }
       }
-      const rec = {
-        key,
-        hash,
-        bindGroup,
-        device,
-        deviceGen,
-        layout,
-        entryCount,
-        bindings,
-        resources,
-        bufOffs,
-        bufSizes,
-        extraResources: trackedExtras,
-        resourceIds: trackedIds,
-        ref: false,
-      };
+      let rec;
+      if (this._recPool.length > 0) {
+        rec = this._recPool.pop();
+        rec.key = key; rec.hash = hash; rec.bindGroup = bindGroup;
+        rec.device = device; rec.deviceGen = deviceGen; rec.layout = layout;
+        rec.entryCount = entryCount; rec.bindings = bindings; rec.resources = resources;
+        rec.bufOffs = bufOffs; rec.bufSizes = bufSizes;
+        rec.extraResources = trackedExtras; rec.resourceIds = trackedIds; rec.ref = false;
+      } else {
+        rec = {
+          key, hash, bindGroup, device, deviceGen, layout, entryCount,
+          bindings, resources, bufOffs, bufSizes,
+          extraResources: trackedExtras, resourceIds: trackedIds, ref: false,
+        };
+      }
       this._entries.set(key, rec);
       if (hash !== null) {
         let bucket = this._hashBuckets.get(hash);
         if (!bucket) {
-          bucket = [rec];
-          this._hashBuckets.set(hash, bucket);
+          this._hashBuckets.set(hash, [rec]);
         } else {
           bucket.push(rec);
         }
@@ -1204,66 +1194,75 @@
       if (trackedIds) {
         for (let i = 0; i < trackedIds.length; i += 1) {
           const rid = trackedIds[i];
-          let set = this._byResourceId.get(rid);
-          if (!set) {
-            set = new Set();
-            this._byResourceId.set(rid, set);
+          const existing = this._byResourceId.get(rid);
+          if (existing === undefined) {
+            this._byResourceId.set(rid, key);
+          } else if (typeof existing !== 'object') {
+            if (existing !== key) {
+              const set = this._resIdSetPool.length > 0 ? this._resIdSetPool.pop() : new Set();
+              set.add(existing);
+              set.add(key);
+              this._byResourceId.set(rid, set);
+            }
+          } else {
+            existing.add(key);
           }
-          set.add(key);
         }
-      }
-      this._linkSingleGpuObject(key, layout);
-      this._linkGpuObjects(key, resources);
-      if (trackedExtras) {
-        this._linkGpuObjects(key, trackedExtras);
       }
       this.misses += 1;
-      let requeues = 0;
-      while (this._entries.size > this.maxEntries) {
-        const oldestKey = this._entries.keys().next().value;
-        if (oldestKey === undefined) break;
-        const oldestRec = this._entries.get(oldestKey);
-        if (oldestRec.ref === true && requeues < this._entries.size) {
-          oldestRec.ref = false;
-          this._entries.delete(oldestKey);
-          this._entries.set(oldestKey, oldestRec);
-          requeues += 1;
-          continue;
-        }
-        if (oldestRec.hash !== null) {
-          this._recordGhost(oldestRec.hash);
-        }
-        this._deleteEntry(oldestKey, oldestRec, -1, null);
-        this.evictions += 1;
-      }
     }
 
     invalidateResource(resourceId) {
+      this._lm.layout = null;
       if (this._byResourceId.size === 0) return 0;
-      const keys = this._byResourceId.get(resourceId);
-      if (!keys || keys.size === 0) return 0;
+      const entry = this._byResourceId.get(resourceId);
+      if (entry === undefined) return 0;
       this._byResourceId.delete(resourceId);
+      if (typeof entry !== 'object') {
+        const rec = this._entries.get(entry);
+        if (rec) {
+          this._deleteEntry(entry, rec, resourceId);
+          return 1;
+        }
+        return 0;
+      }
       let removed = 0;
-      for (const key of keys) {
+      for (const key of entry) {
         const rec = this._entries.get(key);
         if (rec) {
-          this._deleteEntry(key, rec, resourceId, null);
+          this._deleteEntry(key, rec, resourceId);
           removed += 1;
         }
       }
+      entry.clear();
+      if (this._resIdSetPool.length < DEDUP_REC_POOL_MAX) this._resIdSetPool.push(entry);
       return removed;
     }
 
     invalidateObject(gpuObj) {
+      this._lm.layout = null;
       if (!gpuObj || (typeof gpuObj !== 'object' && typeof gpuObj !== 'function')) return 0;
-      const keys = this._byGpuObject.get(gpuObj);
-      if (!keys || keys.size === 0) return 0;
-      this._byGpuObject.delete(gpuObj);
+      if (this._entries.size === 0) return 0;
       let removed = 0;
-      for (const key of keys) {
-        const rec = this._entries.get(key);
-        if (rec) {
-          this._deleteEntry(key, rec, -1, gpuObj);
+      for (const [key, rec] of this._entries) {
+        let match = rec.layout === gpuObj;
+        if (!match) {
+          const resList = rec.resources;
+          const cnt = rec.entryCount;
+          for (let i = 0; i < cnt; i += 1) {
+            const obj = resList[i];
+            if (obj === gpuObj || (obj && obj.texture === gpuObj)) { match = true; break; }
+          }
+        }
+        if (!match && rec.extraResources !== null) {
+          const extraList = rec.extraResources;
+          for (let i = 0; i < extraList.length; i += 1) {
+            const obj = extraList[i];
+            if (obj === gpuObj || (obj && obj.texture === gpuObj)) { match = true; break; }
+          }
+        }
+        if (match) {
+          this._deleteEntry(key, rec, -1);
           removed += 1;
         }
       }
@@ -1271,22 +1270,24 @@
     }
 
     deleteByBindGroup(bindGroup) {
+      this._lm.layout = null;
       if (!bindGroup || typeof bindGroup !== 'object') return false;
       const key = this._keyByBindGroup.get(bindGroup);
       if (key === undefined) return false;
       this._keyByBindGroup.delete(bindGroup);
       const rec = this._entries.get(key);
       if (!rec || rec.bindGroup !== bindGroup) return false;
-      this._deleteEntry(key, rec, -1, null);
+      this._deleteEntry(key, rec, -1);
       return true;
     }
 
     pruneDestroyed() {
+      this._lm.layout = null;
       if (this._entries.size === 0) return 0;
       let removed = 0;
       for (const [key, rec] of this._entries) {
         if (!this._isRecResourcesLive(rec)) {
-          this._deleteEntry(key, rec, -1, null);
+          this._deleteEntry(key, rec, -1);
           this.evictions += 1;
           removed += 1;
         }
@@ -1295,11 +1296,19 @@
     }
 
     clear() {
+      this._clearLastMiss();
       this._entries.clear();
       this._hashBuckets.clear();
       this._byResourceId.clear();
-      this._byGpuObject = new WeakMap();
       this._keyByBindGroup = new WeakMap();
+      this._recPool.length = 0;
+      this._idArrPool.length = 0;
+      this._resIdSetPool.length = 0;
+      for (let i = 0; i <= DEDUP_POOL_MAX_COUNT; i += 1) {
+        if (this._bArrPools[i]) this._bArrPools[i].length = 0;
+        if (this._resArrPools[i]) this._resArrPools[i].length = 0;
+        if (this._f64Pools[i]) this._f64Pools[i].length = 0;
+      }
       if (this._ghostFilter) this._ghostFilter.clear();
       else if (this._ghost) this._ghost.fill(0);
       if (this._rawIndex) this._rawIndex.clear();
@@ -1312,53 +1321,6 @@
     destroy() {
       this._destroyed = true;
       this.clear();
-    }
-
-    _linkSingleGpuObject(key, obj) {
-      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
-      let set = this._byGpuObject.get(obj);
-      if (!set) {
-        set = new Set();
-        this._byGpuObject.set(obj, set);
-      }
-      set.add(key);
-    }
-
-    _unlinkSingleGpuObject(key, obj, skipObj) {
-      if (!obj || (typeof obj !== 'object' && typeof obj !== 'function') || obj === skipObj) {
-        return;
-      }
-      const set = this._byGpuObject.get(obj);
-      if (set) {
-        set.delete(key);
-        if (set.size === 0) {
-          this._byGpuObject.delete(obj);
-        }
-      }
-    }
-
-    _linkGpuObjects(key, list) {
-      for (let i = 0; i < list.length; i += 1) {
-        const obj = list[i];
-        if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
-        this._linkSingleGpuObject(key, obj);
-        if (obj.texture && typeof obj.texture === 'object' && obj.texture !== obj) {
-          this._linkSingleGpuObject(key, obj.texture);
-        }
-      }
-    }
-
-    _unlinkGpuObjects(key, list, skipObj) {
-      if (!list) return;
-      for (let i = 0; i < list.length; i += 1) {
-        const obj = list[i];
-        if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
-        this._unlinkSingleGpuObject(key, obj, skipObj);
-        const parentTex = obj.texture;
-        if (parentTex && typeof parentTex === 'object' && parentTex !== obj) {
-          this._unlinkSingleGpuObject(key, parentTex, skipObj);
-        }
-      }
     }
 
     _unlinkFromHashBucket(rec) {
@@ -1378,18 +1340,43 @@
       }
     }
 
-    _deleteEntry(key, rec, skipResourceId = -1, skipGpuObj = null) {
+    _deleteEntry(key, rec, skipResourceId = -1) {
       this._entries.delete(key);
-      if (rec) {
-        this._unlinkFromHashBucket(rec);
-        if (rec.bindGroup && typeof rec.bindGroup === 'object') {
-          this._keyByBindGroup.delete(rec.bindGroup);
-        }
-        this._unlinkResourceIds(key, rec, skipResourceId);
-        this._unlinkSingleGpuObject(key, rec.layout, skipGpuObj);
-        this._unlinkGpuObjects(key, rec.resources, skipGpuObj);
-        this._unlinkGpuObjects(key, rec.extraResources, skipGpuObj);
+      if (!rec) return;
+      this._unlinkFromHashBucket(rec);
+      if (rec.bindGroup && typeof rec.bindGroup === 'object') {
+        this._keyByBindGroup.delete(rec.bindGroup);
       }
+      this._unlinkResourceIds(key, rec, skipResourceId);
+      const cnt = rec.entryCount;
+      if (cnt > 0 && cnt <= DEDUP_POOL_MAX_COUNT) {
+        if (rec.bindings && rec.bindings.length === cnt) {
+          this._pushPool(this._bArrPools, cnt, rec.bindings, DEDUP_POOL_MAX_PER_BUCKET);
+        }
+        if (rec.resources && rec.resources.length === cnt) {
+          for (let i = 0; i < cnt; i += 1) rec.resources[i] = null;
+          this._pushPool(this._resArrPools, cnt, rec.resources, DEDUP_POOL_MAX_PER_BUCKET);
+        }
+        if (rec.bufOffs && rec.bufOffs.length === cnt) {
+          this._pushPool(this._f64Pools, cnt, rec.bufOffs, DEDUP_POOL_MAX_PER_BUCKET * 2);
+          if (rec.bufSizes && rec.bufSizes.length === cnt) {
+            this._pushPool(this._f64Pools, cnt, rec.bufSizes, DEDUP_POOL_MAX_PER_BUCKET * 2);
+          }
+        }
+      }
+      if (rec.resourceIds) {
+        rec.resourceIds.length = 0;
+        if (this._idArrPool.length < DEDUP_REC_POOL_MAX) this._idArrPool.push(rec.resourceIds);
+      }
+      if (rec.extraResources) {
+        for (let i = 0; i < rec.extraResources.length; i += 1) rec.extraResources[i] = null;
+        rec.extraResources.length = 0;
+        if (this._idArrPool.length < DEDUP_REC_POOL_MAX) this._idArrPool.push(rec.extraResources);
+      }
+      rec.bindGroup = null; rec.device = null; rec.layout = null;
+      rec.bindings = null; rec.resources = null; rec.bufOffs = null; rec.bufSizes = null;
+      rec.extraResources = null; rec.resourceIds = null;
+      if (this._recPool.length < DEDUP_REC_POOL_MAX) this._recPool.push(rec);
     }
 
     _unlinkResourceIds(key, rec, skipId) {
@@ -1398,11 +1385,16 @@
       for (let i = 0; i < ids.length; i += 1) {
         const rid = ids[i];
         if (rid === skipId) continue;
-        const set = this._byResourceId.get(rid);
-        if (set) {
-          set.delete(key);
-          if (set.size === 0) {
-            this._byResourceId.delete(rid);
+        const existing = this._byResourceId.get(rid);
+        if (existing !== undefined) {
+          if (typeof existing !== 'object') {
+            if (existing === key) this._byResourceId.delete(rid);
+          } else {
+            existing.delete(key);
+            if (existing.size === 0) {
+              this._byResourceId.delete(rid);
+              if (this._resIdSetPool.length < DEDUP_REC_POOL_MAX) this._resIdSetPool.push(existing);
+            }
           }
         }
       }
@@ -1424,6 +1416,7 @@
 
   function destroyDummyEntry(entry) {
     if (!entry || typeof entry !== 'object') return false;
+    entry._destroyed = true;
     let destroyed = false;
     if (entry.texture && typeof entry.texture.destroy === 'function') {
       try {

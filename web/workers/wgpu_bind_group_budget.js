@@ -104,15 +104,19 @@
   /**
    * Bounded live GPUBindGroup LRU budget & per-layout top-leaker census tracker.
    */
-  // Reused per call (single-threaded worker): no closure or temporary list per CreateBindGroup2.
-  const bgDepScratch = [];
+  // Reused per call (single-threaded worker): pure Smi scratch arrays, zero HeapNumber boxing.
+  const BG_DEP_SMI_ID_MAX = 0x07ffffff;
+  const BG_DEP_POOL_MAX_SETS = 256;
+  const BG_DEP_POOL_MAX_LISTS = 512;
+  const bgDepKindScratch = [];
+  const bgDepIdScratch = [];
 
-  function pushBgDep(n, depKind, resId) {
-    const dk = makeBgDepKey(depKind, resId);
+  function pushBgDepPair(n, depKind, resKey) {
     for (let k = 0; k < n; k += 1) {
-      if (bgDepScratch[k] === dk) return n;
+      if (bgDepIdScratch[k] === resKey && bgDepKindScratch[k] === depKind) return n;
     }
-    bgDepScratch[n] = dk;
+    bgDepKindScratch[n] = depKind;
+    bgDepIdScratch[n] = resKey;
     return n + 1;
   }
 
@@ -161,11 +165,14 @@
       // Per-layout census: layoutId -> { layoutId, live, peakLive, evicted, recreated }.
       this._layoutStats = new Map();
 
-      // Zero-alloc numeric reverse dependency index for immediate dead bind-group pruning:
-      // _bgToDeps: bgId -> depKey | number[]
-      // _depToBgs: depKey -> bgId | Set<number>
+      // Zero-alloc Smi reverse dependency index for immediate dead bind-group pruning (#2419):
+      // _bgToDeps: bgId -> packed Smi `(kind << 27) | id` | pooled flat [k0, id0, k1, id1, ...]
+      // _depToBgsByKind[1..6]: Smi resKey -> bgId | Set<bgId> (avoids HeapNumber depKey boxing)
       this._bgToDeps = new Map();
-      this._depToBgs = new Map();
+      this._depToBgsByKind = [null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
+      this._depCount = 0;
+      this._depSetPool = [];
+      this._depListPool = [];
 
       // Bounded LRU of GPU-object-free rebuild templates for resource-pruned or replay-less
       // evicted bind groups so placed-texture re-materialization transparently rebuilds without
@@ -226,7 +233,7 @@
     }
 
     get trackedDependencyCount() {
-      return this._depToBgs.size;
+      return this._depCount;
     }
 
     get prunedRebuildDescriptorCount() {
@@ -552,45 +559,71 @@
       return this._prunedRebuildDescriptors.has(id);
     }
 
-    _addDepEdge(depKey, bgId) {
-      const existing = this._depToBgs.get(depKey);
+    _addDepEdge(depKind, resKey, bgId) {
+      const map = this._depToBgsByKind[depKind];
+      if (!map) return;
+      const existing = map.get(resKey);
       if (existing === undefined) {
-        this._depToBgs.set(depKey, bgId);
+        map.set(resKey, bgId);
+        this._depCount += 1;
         return;
       }
       if (typeof existing === 'number') {
-        if (existing === bgId) {
-          return;
-        }
-        const set = new Set();
+        if (existing === bgId) return;
+        const set = this._depSetPool.length > 0 ? this._depSetPool.pop() : new Set();
         set.add(existing);
         set.add(bgId);
-        this._depToBgs.set(depKey, set);
+        map.set(resKey, set);
         return;
       }
       existing.add(bgId);
     }
 
-    _removeDepEdge(depKey, bgId) {
-      if (this._depToBgs.size === 0) {
-        return;
-      }
-      const existing = this._depToBgs.get(depKey);
-      if (existing === undefined) {
-        return;
-      }
+    _removeDepEdge(depKind, resKey, bgId) {
+      if (this._depCount === 0) return;
+      const map = this._depToBgsByKind[depKind];
+      if (!map || map.size === 0) return;
+      const existing = map.get(resKey);
+      if (existing === undefined) return;
       if (typeof existing === 'number') {
         if (existing === bgId) {
-          this._depToBgs.delete(depKey);
+          map.delete(resKey);
+          this._depCount -= 1;
         }
         return;
       }
       existing.delete(bgId);
       if (existing.size === 0) {
-        this._depToBgs.delete(depKey);
-      } else if (existing.size === 1) {
-        this._depToBgs.set(depKey, existing.values().next().value);
+        map.delete(resKey);
+        this._depCount -= 1;
+        if (this._depSetPool.length < BG_DEP_POOL_MAX_SETS) {
+          this._depSetPool.push(existing);
+        }
       }
+    }
+
+    _commitScratchDeps(bgId, n) {
+      if (n === 0) return 0;
+      if (n === 1) {
+        const k = bgDepKindScratch[0];
+        const id = bgDepIdScratch[0];
+        if (id >= 0 && id <= BG_DEP_SMI_ID_MAX) {
+          this._bgToDeps.set(bgId, (k << 27) | id);
+          this._addDepEdge(k, id, bgId);
+          return 1;
+        }
+      }
+      const list = this._depListPool.length > 0 ? this._depListPool.pop() : [];
+      list.length = n * 2;
+      for (let i = 0; i < n; i += 1) {
+        const k = bgDepKindScratch[i];
+        const id = bgDepIdScratch[i];
+        list[i * 2] = k;
+        list[i * 2 + 1] = id;
+        this._addDepEdge(k, id, bgId);
+      }
+      this._bgToDeps.set(bgId, list);
+      return n;
     }
 
     /**
@@ -599,20 +632,20 @@
      * @param {number} bgId
      */
     unlinkDependencies(bgId) {
-      if (this._bgToDeps.size === 0) {
-        return;
-      }
+      if (this._bgToDeps.size === 0) return;
       const deps = this._bgToDeps.get(bgId);
-      if (deps === undefined) {
-        return;
-      }
+      if (deps === undefined) return;
       this._bgToDeps.delete(bgId);
       if (typeof deps === 'number') {
-        this._removeDepEdge(deps, bgId);
+        this._removeDepEdge(deps >>> 27, deps & BG_DEP_SMI_ID_MAX, bgId);
         return;
       }
-      for (let i = 0; i < deps.length; i += 1) {
-        this._removeDepEdge(deps[i], bgId);
+      for (let i = 0; i < deps.length; i += 2) {
+        this._removeDepEdge(deps[i], deps[i + 1], bgId);
+      }
+      deps.length = 0;
+      if (this._depListPool.length < BG_DEP_POOL_MAX_LISTS) {
+        this._depListPool.push(deps);
       }
     }
 
@@ -624,28 +657,28 @@
      * @returns {number}
      */
     recordDependencies(bgId, depKeys) {
-      if (this._destroyed) {
-        return 0;
-      }
+      if (this._destroyed) return 0;
       this.unlinkDependencies(bgId);
       if (typeof depKeys === 'number') {
         if (Number.isFinite(depKeys) && depKeys >= BG_DEP_KEY_STRIDE) {
-          this._bgToDeps.set(bgId, depKeys);
-          this._addDepEdge(depKeys, bgId);
-          return 1;
+          const k = Math.floor(depKeys / BG_DEP_KEY_STRIDE);
+          if (k >= 1 && k <= 6) {
+            const rid = (depKeys - k * BG_DEP_KEY_STRIDE) >>> 0;
+            return this._commitScratchDeps(bgId, pushBgDepPair(0, k, rid | 0));
+          }
         }
         return 0;
       }
-      if (!Array.isArray(depKeys) || depKeys.length === 0) {
-        return 0;
-      }
-      let firstDep = -1;
-      let depList = null;
+      if (!Array.isArray(depKeys) || depKeys.length === 0) return 0;
+      let n = 0;
       for (let i = 0; i < depKeys.length; i += 1) {
         const raw = depKeys[i];
-        let dk = -1;
         if (typeof raw === 'number' && Number.isFinite(raw) && raw >= BG_DEP_KEY_STRIDE) {
-          dk = raw;
+          const k = Math.floor(raw / BG_DEP_KEY_STRIDE);
+          if (k >= 1 && k <= 6) {
+            const rid = (raw - k * BG_DEP_KEY_STRIDE) >>> 0;
+            n = pushBgDepPair(n, k, rid | 0);
+          }
         } else if (raw && typeof raw === 'object') {
           const rid =
             raw.resourceId !== undefined
@@ -660,60 +693,24 @@
                 : typeof raw.kind === 'string' && REGISTRY_KIND_TO_DEP_KIND[raw.kind] !== undefined
                   ? REGISTRY_KIND_TO_DEP_KIND[raw.kind]
                   : 0;
-            if (k > 0) {
-              dk = makeBgDepKey(k, rid);
+            if (k >= 1 && k <= 6) {
+              n = pushBgDepPair(n, k, rid | 0);
             }
           }
         }
-        if (dk < 0) continue;
-        if (firstDep === -1) {
-          firstDep = dk;
-          continue;
-        }
-        if (depList === null) {
-          if (dk === firstDep) continue;
-          depList = [firstDep, dk];
-          continue;
-        }
-        let dup = false;
-        for (let j = 0; j < depList.length; j += 1) {
-          if (depList[j] === dk) {
-            dup = true;
-            break;
-          }
-        }
-        if (!dup) {
-          depList.push(dk);
-        }
       }
-      if (firstDep === -1) {
-        return 0;
-      }
-      if (depList === null) {
-        this._bgToDeps.set(bgId, firstDep);
-        this._addDepEdge(firstDep, bgId);
-        return 1;
-      }
-      this._bgToDeps.set(bgId, depList);
-      for (let i = 0; i < depList.length; i += 1) {
-        this._addDepEdge(depList[i], bgId);
-      }
-      return depList.length;
+      return this._commitScratchDeps(bgId, n);
     }
 
     /**
      * Zero-alloc dependency indexing directly from a binary `CREATE_BIND_GROUP2` packet payload.
      */
     recordDependenciesFromCreateBindGroup2(bgId, layoutId, view, payloadOffset, payloadBytes) {
-      if (this._destroyed) {
-        return 0;
-      }
+      if (this._destroyed) return 0;
       this.unlinkDependencies(bgId);
-      if (!view || payloadBytes < 16) {
-        return 0;
-      }
+      if (!view || payloadBytes < 16) return 0;
       const lid = (layoutId !== undefined ? layoutId : view.getUint32(payloadOffset + 4, true)) >>> 0;
-      let n = lid > 0 ? pushBgDep(0, BG_DEP_KIND_LAYOUT, lid) : 0;
+      let n = lid > 0 ? pushBgDepPair(0, BG_DEP_KIND_LAYOUT, lid | 0) : 0;
       const count = view.getUint32(payloadOffset + 8, true);
       if (count <= MAX_CREATE_BIND_GROUP2_ENTRIES && 16 + count * 48 <= payloadBytes) {
         for (let i = 0; i < count; i += 1) {
@@ -722,81 +719,47 @@
           const resId = view.getUint32(eo + 8, true) >>> 0;
           if (resId === 0) continue;
           if (entryType === BIND_RESOURCE_TYPE_BUFFER) {
-            n = pushBgDep(n, BG_DEP_KIND_BUFFER, resId);
+            n = pushBgDepPair(n, BG_DEP_KIND_BUFFER, resId | 0);
           } else if (entryType === BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
-            n = pushBgDep(n, BG_DEP_KIND_TEXTURE, resId);
+            n = pushBgDepPair(n, BG_DEP_KIND_TEXTURE, resId | 0);
           } else if (entryType === BIND_RESOURCE_TYPE_SAMPLER) {
-            n = pushBgDep(n, BG_DEP_KIND_SAMPLER, resId);
+            n = pushBgDepPair(n, BG_DEP_KIND_SAMPLER, resId | 0);
           }
         }
       }
-      if (n === 0) {
-        return 0;
-      }
-      const deps = n === 1 ? bgDepScratch[0] : bgDepScratch.slice(0, n);
-      this._bgToDeps.set(bgId, deps);
-      for (let i = 0; i < n; i += 1) {
-        this._addDepEdge(bgDepScratch[i], bgId);
-      }
-      return n;
+      return this._commitScratchDeps(bgId, n);
     }
 
     /**
      * Index numeric dependencies from a bind-group descriptor or stripped rebuild template.
      */
     recordDependenciesFromDescriptor(bgId, layoutId, resources) {
-      if (this._destroyed) {
-        return 0;
-      }
+      if (this._destroyed) return 0;
       this.unlinkDependencies(bgId);
-      let firstDep = -1;
-      let depList = null;
-
-      const addKey = (depKind, resId) => {
-        const rid = resId >>> 0;
-        if (rid === 0) return;
-        const dk = makeBgDepKey(depKind, rid);
-        if (firstDep === -1) {
-          firstDep = dk;
-          return;
-        }
-        if (depList === null) {
-          if (dk === firstDep) return;
-          depList = [firstDep, dk];
-          return;
-        }
-        for (let j = 0; j < depList.length; j += 1) {
-          if (depList[j] === dk) return;
-        }
-        depList.push(dk);
-      };
-
+      let n = 0;
       if (layoutId > 0) {
-        addKey(BG_DEP_KIND_LAYOUT, layoutId);
+        const lid = layoutId >>> 0;
+        if (lid !== 0) n = pushBgDepPair(n, BG_DEP_KIND_LAYOUT, lid | 0);
       }
       if (Array.isArray(resources)) {
         for (let i = 0; i < resources.length; i += 1) {
           const r = resources[i];
           if (!r) continue;
-          if (r.planeTextureId > 0) addKey(BG_DEP_KIND_TEXTURE, r.planeTextureId);
-          if (r.bufferId > 0) addKey(BG_DEP_KIND_BUFFER, r.bufferId);
-          if (r.samplerId > 0) addKey(BG_DEP_KIND_SAMPLER, r.samplerId);
+          if (r.planeTextureId > 0) {
+            const id = r.planeTextureId >>> 0;
+            if (id !== 0) n = pushBgDepPair(n, BG_DEP_KIND_TEXTURE, id | 0);
+          }
+          if (r.bufferId > 0) {
+            const id = r.bufferId >>> 0;
+            if (id !== 0) n = pushBgDepPair(n, BG_DEP_KIND_BUFFER, id | 0);
+          }
+          if (r.samplerId > 0) {
+            const id = r.samplerId >>> 0;
+            if (id !== 0) n = pushBgDepPair(n, BG_DEP_KIND_SAMPLER, id | 0);
+          }
         }
       }
-
-      if (firstDep === -1) {
-        return 0;
-      }
-      if (depList === null) {
-        this._bgToDeps.set(bgId, firstDep);
-        this._addDepEdge(firstDep, bgId);
-        return 1;
-      }
-      this._bgToDeps.set(bgId, depList);
-      for (let i = 0; i < depList.length; i += 1) {
-        this._addDepEdge(depList[i], bgId);
-      }
-      return depList.length;
+      return this._commitScratchDeps(bgId, n);
     }
 
     _pruneLiveBindGroupById(bgId, resId, depKind, callback) {
@@ -823,18 +786,24 @@
       return 1;
     }
 
-    _pruneByExactDepKey(depKey, resId, depKind, callback) {
-      const stored = this._depToBgs.get(depKey);
-      if (stored === undefined) {
-        return 0;
-      }
-      this._depToBgs.delete(depKey);
+    _pruneByKindAndId(depKind, resId, callback) {
+      const map = this._depToBgsByKind[depKind];
+      if (!map || map.size === 0) return 0;
+      const resKey = resId | 0;
+      const stored = map.get(resKey);
+      if (stored === undefined) return 0;
+      map.delete(resKey);
+      this._depCount -= 1;
       if (typeof stored === 'number') {
         return this._pruneLiveBindGroupById(stored, resId, depKind, callback);
       }
       let pruned = 0;
       for (const bgId of stored) {
         pruned += this._pruneLiveBindGroupById(bgId, resId, depKind, callback);
+      }
+      stored.clear();
+      if (this._depSetPool.length < BG_DEP_POOL_MAX_SETS) {
+        this._depSetPool.push(stored);
       }
       return pruned;
     }
@@ -849,45 +818,26 @@
      * @returns {number} Number of live bind groups pruned
      */
     pruneByResource(resourceId, depKind = BG_DEP_KIND_ALL, onPruneOverride = null) {
-      if (this._destroyed || this._depToBgs.size === 0) {
-        return 0;
-      }
+      if (this._destroyed || this._depCount === 0) return 0;
       const id = resourceId >>> 0;
-      if (id === 0) {
-        return 0;
-      }
+      if (id === 0) return 0;
       const cb = typeof onPruneOverride === 'function' ? onPruneOverride : this._onPrune;
       if (depKind !== BG_DEP_KIND_ALL) {
-        let total = this._pruneByExactDepKey(makeBgDepKey(depKind, id), id, depKind, cb);
+        let total = this._pruneByKindAndId(depKind, id, cb);
         if (depKind === BG_DEP_KIND_TEXTURE_VIEW) {
-          total += this._pruneByExactDepKey(
-            makeBgDepKey(BG_DEP_KIND_TEXTURE, id),
-            id,
-            BG_DEP_KIND_TEXTURE,
-            cb
-          );
+          total += this._pruneByKindAndId(BG_DEP_KIND_TEXTURE, id, cb);
         } else if (depKind === BG_DEP_KIND_TEXTURE) {
-          total += this._pruneByExactDepKey(
-            makeBgDepKey(BG_DEP_KIND_TEXTURE_VIEW, id),
-            id,
-            BG_DEP_KIND_TEXTURE_VIEW,
-            cb
-          );
+          total += this._pruneByKindAndId(BG_DEP_KIND_TEXTURE_VIEW, id, cb);
         }
         return total;
       }
       return (
-        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_BUFFER, id), id, BG_DEP_KIND_BUFFER, cb) +
-        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_TEXTURE, id), id, BG_DEP_KIND_TEXTURE, cb) +
-        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_SAMPLER, id), id, BG_DEP_KIND_SAMPLER, cb) +
-        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_LAYOUT, id), id, BG_DEP_KIND_LAYOUT, cb) +
-        this._pruneByExactDepKey(makeBgDepKey(BG_DEP_KIND_PIPELINE, id), id, BG_DEP_KIND_PIPELINE, cb) +
-        this._pruneByExactDepKey(
-          makeBgDepKey(BG_DEP_KIND_TEXTURE_VIEW, id),
-          id,
-          BG_DEP_KIND_TEXTURE_VIEW,
-          cb
-        )
+        this._pruneByKindAndId(BG_DEP_KIND_BUFFER, id, cb) +
+        this._pruneByKindAndId(BG_DEP_KIND_TEXTURE, id, cb) +
+        this._pruneByKindAndId(BG_DEP_KIND_SAMPLER, id, cb) +
+        this._pruneByKindAndId(BG_DEP_KIND_LAYOUT, id, cb) +
+        this._pruneByKindAndId(BG_DEP_KIND_PIPELINE, id, cb) +
+        this._pruneByKindAndId(BG_DEP_KIND_TEXTURE_VIEW, id, cb)
       );
     }
 
@@ -915,7 +865,7 @@
           stat.live -= 1;
         }
       }
-      if (this._depToBgs.size > 0) {
+      if (this._depCount > 0) {
         this.pruneByResource(id, BG_DEP_KIND_ALL);
       }
       return hadEntry || hadEvicted;
@@ -1086,7 +1036,7 @@
         pruned: this._pruned,
         recreated: this._recreated,
         evictedPendingCount: this._evictedIds.size,
-        trackedDependencies: this._depToBgs.size,
+        trackedDependencies: this._depCount,
         prunedRebuildDescriptors: this._prunedRebuildDescriptors.size,
         evictionPasses: this._evictionPasses,
         skippedNoReplay: this._skippedNoReplay,
@@ -1104,7 +1054,10 @@
       this._entries.clear();
       this._evictedIds.clear();
       this._bgToDeps.clear();
-      this._depToBgs.clear();
+      for (let k = 1; k <= 6; k += 1) this._depToBgsByKind[k].clear();
+      this._depCount = 0;
+      this._depSetPool.length = 0;
+      this._depListPool.length = 0;
       this._prunedRebuildDescriptors.clear();
       this._tailId = undefined;
       this._maxSeenFrame = -Infinity;
@@ -1132,7 +1085,10 @@
       this._entries.clear();
       this._evictedIds.clear();
       this._bgToDeps.clear();
-      this._depToBgs.clear();
+      for (let k = 1; k <= 6; k += 1) this._depToBgsByKind[k].clear();
+      this._depCount = 0;
+      this._depSetPool.length = 0;
+      this._depListPool.length = 0;
       this._prunedRebuildDescriptors.clear();
       this._layoutStats.clear();
       this._onPrune = null;

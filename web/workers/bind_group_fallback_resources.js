@@ -661,12 +661,40 @@
       const oldestEntry = handler.dummies.get(oldestKey);
       handler.dummies.delete(oldestKey);
       if (oldestEntry && typeof oldestEntry === 'object') {
+        oldestEntry._destroyed = true;
         if (oldestEntry.texture) markDestroyedDummyObject(handler, oldestEntry.texture);
         if (oldestEntry.view) markDestroyedDummyObject(handler, oldestEntry.view);
         if (oldestEntry.buffer) markDestroyedDummyObject(handler, oldestEntry.buffer);
         if (oldestEntry.sampler) markDestroyedDummyObject(handler, oldestEntry.sampler);
       }
       destroyDummyEntry(oldestEntry);
+    }
+  }
+
+  function cacheLayoutDummy(handler, layoutEntry, dummies, entry, res, kind) {
+    let cache = handler._layoutDummyCache;
+    if (!cache) {
+      cache = new WeakMap();
+      handler._layoutDummyCache = cache;
+    }
+    const epoch = handler._dummyMutationEpoch | 0;
+    const prev = cache.get(layoutEntry);
+    if (prev !== undefined) {
+      prev.device = handler.device;
+      prev.dummies = dummies;
+      prev.epoch = epoch;
+      prev.entry = entry;
+      prev.res = res;
+      prev.kind = kind;
+    } else {
+      cache.set(layoutEntry, {
+        device: handler.device,
+        dummies,
+        epoch,
+        entry,
+        res,
+        kind,
+      });
     }
   }
 
@@ -679,6 +707,43 @@
   }
 
   function dummyResource(handler, layoutEntry, ownerKey = '') {
+    const maxDummies =
+      Number.isInteger(handler._maxDummies) && handler._maxDummies > 0
+        ? handler._maxDummies
+        : DEFAULT_MAX_DUMMIES;
+    const isWritableStorageBuf = Boolean(layoutEntry.buffer && layoutEntry.buffer.type === 'storage');
+    const isStorageTex = Boolean(layoutEntry.storageTexture);
+    const canUseLayoutCache =
+      !(
+        isWritableStorageBuf &&
+        ownerKey !== '' &&
+        ownerKey !== undefined &&
+        ownerKey !== null &&
+        ownerKey !== layoutEntry.binding
+      ) && !(isStorageTex && ownerKey !== layoutEntry.binding);
+    const dummies = handler.dummies;
+    const layoutCache = canUseLayoutCache ? handler._layoutDummyCache : null;
+    if (layoutCache && dummies.size > 0 && dummies.size < maxDummies) {
+      const cached = layoutCache.get(layoutEntry);
+      if (
+        cached !== undefined &&
+        cached.device === handler.device &&
+        cached.dummies === dummies &&
+        cached.epoch === (handler._dummyMutationEpoch | 0)
+      ) {
+        const e = cached.entry;
+        if (
+          e._destroyed !== true &&
+          (cached.kind === 0
+            ? e.buffer && e.buffer.destroyed !== true
+            : cached.kind === 1
+              ? e.sampler && e.sampler.destroyed !== true
+              : e.view && e.view.destroyed !== true && (!e.texture || e.texture.destroyed !== true))
+        ) {
+          return cached.res;
+        }
+      }
+    }
     if (layoutEntry.buffer) {
       const rawMin = extractBindingMinSize(layoutEntry);
       const bufType = layoutEntry.buffer.type || 'uniform';
@@ -703,14 +768,14 @@
           : layoutEntry.binding;
       const accessTag = isWritableStorage ? `rw:${rwSlot}` : 'ro';
       const key = `buffer:${accessTag}:${size}`;
-      let entry = handler.dummies.get(key);
+      let entry = dummies.get(key);
       if (
         entry &&
         (!entry.buffer ||
           entry.buffer.destroyed === true ||
           (typeof entry.buffer.size === 'number' && entry.buffer.size < size))
       ) {
-        handler.dummies.delete(key);
+        dummies.delete(key);
         entry = undefined;
       }
       if (!entry) {
@@ -719,28 +784,31 @@
           size,
           usage: GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST,
         });
-        entry = { buffer };
-        handler.dummies.set(key, entry);
-      } else if (handler.dummies.size > 1) {
-        handler.dummies.delete(key);
-        handler.dummies.set(key, entry);
+        entry = { buffer, binding: { buffer } };
+        dummies.set(key, entry);
+      } else if (dummies.size >= maxDummies && dummies.size > 1) {
+        dummies.delete(key);
+        dummies.set(key, entry);
       }
-      return { buffer: entry.buffer };
+      const res = entry.binding || (entry.binding = { buffer: entry.buffer });
+      if (canUseLayoutCache) cacheLayoutDummy(handler, layoutEntry, dummies, entry, res, 0);
+      return res;
     }
     if (layoutEntry.sampler) {
       const samplerType = layoutEntry.sampler.type || 'filtering';
       const key = `sampler:${samplerType}`;
-      let entry = handler.dummies.get(key);
+      let entry = dummies.get(key);
       if (entry && (!entry.sampler || entry.sampler.destroyed === true)) {
-        handler.dummies.delete(key);
+        dummies.delete(key);
         entry = undefined;
       }
       if (!entry) {
         evictOldestDummyIfFull(handler);
         const desc = samplerType === 'comparison' ? { compare: 'always' } : {};
         entry = { sampler: handler.device.createSampler(desc) };
-        handler.dummies.set(key, entry);
+        dummies.set(key, entry);
       }
+      if (canUseLayoutCache) cacheLayoutDummy(handler, layoutEntry, dummies, entry, entry.sampler, 1);
       return entry.sampler;
     }
     const tex = layoutEntry.texture || layoutEntry.storageTexture;
@@ -773,14 +841,14 @@
     const key = isStorage
       ? `texture:${format}:${viewDimension}:${multisampled}:true:${extractStorageDummySlotOrdinal(ownerKey)}`
       : `texture:${format}:${viewDimension}:${multisampled}:false`;
-    let entry = handler.dummies.get(key);
+    let entry = dummies.get(key);
     if (
       entry &&
       (!entry.view ||
         entry.view.destroyed === true ||
         (entry.texture && entry.texture.destroyed === true))
     ) {
-      handler.dummies.delete(key);
+      dummies.delete(key);
       entry = undefined;
     }
     if (!entry) {
@@ -810,8 +878,9 @@
             : viewDimension;
       const view = texture.createView({ dimension: effectiveViewDim });
       entry = { view, texture };
-      handler.dummies.set(key, entry);
+      dummies.set(key, entry);
     }
+    if (canUseLayoutCache) cacheLayoutDummy(handler, layoutEntry, dummies, entry, entry.view, 2);
     return entry.view;
   }
 
