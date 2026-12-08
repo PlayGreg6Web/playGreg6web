@@ -9125,7 +9125,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
         compute_groups_.resize(rt_arena::kBindGroup + 1u);
     }
     BoundGroup& g3 = compute_groups_[rt_arena::kBindGroup];
-    if (g3.bind_group_id != group || g3.offsets_size() != 0) {
+    if (!compute_pass_valid_ || g3.bind_group_id != group || g3.offsets_size() != 0) {
         const GpuSetBindGroup2Payload set{rt_arena::kBindGroup, group, 0u, 0u};
         encoder_.emit_pod(GpuOpcode::SetBindGroup2, set);
         g3.bind_group_id = group;
@@ -9907,6 +9907,7 @@ size_t CommandListBridge::Readback(GpuOpcode opcode, const void* payload, uint32
     note_recorded_resource(resource_id);
     const size_t at = encoder_.size() + sizeof(GpuPacketHeader);
     encoder_.emit_packet(opcode, payload, payload_bytes);
+    compute_pipeline_bound_ = 0; compute_groups_.clear(); compute_pass_valid_ = false;
     return at;
 }
 

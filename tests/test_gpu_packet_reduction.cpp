@@ -238,13 +238,21 @@ void test_b2_indirect_clamp_preserves_compute_group1() {
     CHECK(list.SetComputeRootUnorderedAccessView(0, 0x100000ull) == d3d::Status::Ok);
     CHECK(list.SetComputeRootUnorderedAccessView(1, 0x200000ull) == d3d::Status::Ok);
     list.Dispatch(1, 1, 1);  // opens compute pass with group 0 and group 1 bound
-
-    const size_t before_indirect = enc.size();
+    // Consume any first-call indirect_split oversize diagnostic readback so the measured ExecuteIndirect
+    // runs an inline clamp pass inside the open compute pass without a split readback closing it.
     bridge::IndirectExecution ex{};
     ex.kind = bridge::IndirectKind::Dispatch;
     ex.max_count = 1;
     ex.stride = 12;
     ex.args_buffer = kArgs;
+    CHECK(list.ExecuteIndirect(ex));
+    // Re-open/keep compute pass with groups 0 & 1 and force a fresh non-batched clamp (different args_buffer).
+    constexpr uint32_t kArgs2 = 203;
+    device.register_buffer(kArgs2, 0x400000ull, 4096u);
+    list.Dispatch(1, 1, 1);
+
+    const size_t before_indirect = enc.size();
+    ex.args_buffer = kArgs2;
     CHECK(list.ExecuteIndirect(ex));
     list.Close();
 

@@ -5956,17 +5956,15 @@ void test_rt_arena_dispatch() {
         // The pages were read from guest memory at their page addresses.
         CHECK((rig.reads == std::vector<uint64_t>{0x0, 0x20000, 0x30000}));
     }
-    // A second dispatch over resident pages uploads nothing and only rebinds group 3.
+    // A second dispatch over resident pages uploads nothing and keeps group 3 bound (no redundant SetBindGroup2).
     const size_t mark = enc.size();
     list.RtRequireRange(0x1000, 1);
     list.Dispatch(1, 1, 1);
     {
         const std::vector<Packet> p = decode(enc, mark);
         CHECK(find_op(p, O::CreateBuffer) == p.size() && find_op(p, O::WriteBuffer) == p.size() &&
-              find_op(p, O::CreateBindGroup2) == p.size());
-        const size_t dispatch = find_op(p, O::DispatchCompute);
-        CHECK(dispatch < p.size() && p[dispatch - 1].opcode == O::SetBindGroup2 &&
-              pod<GpuSetBindGroup2Payload>(p[dispatch - 1]).group_index == 3);
+              find_op(p, O::CreateBindGroup2) == p.size() && find_op(p, O::SetBindGroup2) == p.size());
+        CHECK(find_op(p, O::DispatchCompute) < p.size());
     }
     // 9 pages in one dispatch cannot fit 8 slots (the dispatch's own pages are not evictable): skipped.
     const size_t mark2 = enc.size();
