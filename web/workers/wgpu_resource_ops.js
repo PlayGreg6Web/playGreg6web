@@ -1489,14 +1489,15 @@
     }
 
     handleDestroyResource(processor, id) {
-      // Notify extensions BEFORE deleting processor.textures/buffers (#2764/#2767).
-      if (processor.extension && typeof processor.extension.destroyResource === 'function') processor.extension.destroyResource(id);
       const opsIdx = processor._resourceKindIndex || null;
       const regIdx = (processor.resourceRegistry && processor.resourceRegistry._kindIndex) || null;
       const rawMask = (opsIdx ? opsIdx.take(id) : 0) | (regIdx ? regIdx.get(id) : 0);
       const mask = rawMask !== 0 ? rawMask : _KIND_ALL;
       const fallback = rawMask === 0;
+      // Notify extensions BEFORE deleting processor.textures/buffers (#2764/#2767).
+      if (processor.extension && typeof processor.extension.destroyResource === 'function') processor.extension.destroyResource(id, mask);
       const hasBgDeps = Boolean(processor._bindGroupDeps && processor._bindGroupDeps.size > 0);
+      const bgBudget = processor._bindGroupBudget && !processor._bindGroupBudget.destroyed && processor._bindGroupBudget.trackedDependencyCount > 0 ? processor._bindGroupBudget : null;
       let destroyedBuffer = false; let destroyedTexture = false;
       if ((mask & _KIND_BUFFER) !== 0) {
         destroyedBuffer = Boolean(processor._destroyBufferIfPresent(id));
@@ -1511,6 +1512,7 @@
         const smp = processor.samplers.get(id) || null;
         if (smp) { this._pruneBindGroupMetaForResource(processor, `smp:${id}`, smp); processor.samplers.delete(id); }
         if (hasBgDeps && (smp || fallback)) processor._invalidateBindGroupReuseFor(`smp:${id}`, smp);
+        if (bgBudget && typeof bgBudget.pruneByResource === 'function') bgBudget.pruneByResource(id, 3);
       }
       if ((mask & _KIND_BIND_GROUP) !== 0) {
         const bg = processor.bindGroups.get(id) || null;
@@ -1522,6 +1524,7 @@
       if ((mask & _KIND_BGL) !== 0) {
         const hadBgl = processor._v2BindGroupLayouts.delete(id);
         if (hasBgDeps && (hadBgl || fallback)) processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
+        if (bgBudget && typeof bgBudget.pruneByResource === 'function') bgBudget.pruneByResource(id, 4);
       }
       if ((mask & _KIND_PL) !== 0) processor._v2PipelineLayouts.delete(id);
       if ((mask & _KIND_SHADER) !== 0) {
@@ -1554,9 +1557,10 @@
         if (processor._releasedPipelines && processor._releasedPipelines.size > 0) processor._releasedPipelines.delete(id);
         if (processor._pipelineBudget) processor._pipelineBudget.noteRemoved(id);
         if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') processor.asyncPipelineCache.delete(id);
+        if (bgBudget && typeof bgBudget.pruneByResource === 'function') bgBudget.pruneByResource(id, 5);
       }
       if (destroyedBuffer || destroyedTexture) this._maybeTrimStagingHelperAfterDestroy(processor);
-      else _bumpResourceEpochTracked(processor);
+      else if (fallback || (mask & _KIND_BG_ENTRY_RES) !== 0) _bumpResourceEpochTracked(processor);
     }
 
     /**
@@ -1681,7 +1685,7 @@
     _KIND_COMPUTE = 2048, _KIND_PL = 4096, _KIND_PENDING_PIPE = 8192,
     _KIND_ANY_TEX = _KIND_TEXTURE | _KIND_VIEW,
     _KIND_ANY_PIPE = _KIND_PIPELINE | _KIND_COMPUTE | _KIND_PENDING_PIPE,
-    _KIND_ALL = 0xffff;
+    _KIND_BG_ENTRY_RES = _KIND_BUFFER | _KIND_ANY_TEX | _KIND_SAMPLER | _KIND_BGL, _KIND_ALL = 0xffff;
 
   const SHARED_RESOURCE_OPS_DEPS = Object.freeze({
     ADDRESS_MODE_NAMES,

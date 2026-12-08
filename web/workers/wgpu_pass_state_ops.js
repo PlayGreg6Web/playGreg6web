@@ -31,6 +31,32 @@
       (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuBindGroupAliasSummary) ||
       (root && root.PlayGta6WgpuBindGroupAliasSummary) ||
       (typeof require === 'function' ? (() => { try { return require('./wgpu_bindgroup_alias_summary.js'); } catch (_) { return null; } })() : null);
+    const kindIdxMod =
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6ResourceKindIndex) ||
+      (root && root.PlayGta6ResourceKindIndex) ||
+      (typeof require === 'function' ? (() => { try { return require('./resource_kind_index.js'); } catch (_) { return null; } })() : null);
+    const _KIND_SAMPLER = 4;
+    const _KIND_BIND_GROUP = 8;
+    const _KIND_BGL = 16;
+    const _KIND_RENDER_PIPELINE = 32;
+    const _KIND_ANY_TEXTURE = 2 | 512;
+    const _KIND_COMPUTE_PIPELINE = 2048;
+    const _KIND_PIPELINE_LAYOUT = 4096;
+
+    function markV2Kind(processor, id, mask) {
+      if (!processor || typeof id !== 'number' || id < 0) return;
+      let idx = processor._resourceKindIndex;
+      if (!idx) {
+        const mod =
+          kindIdxMod ||
+          (typeof globalThis !== 'undefined' && globalThis.PlayGta6ResourceKindIndex) ||
+          null;
+        if (mod && typeof mod.getOrCreateProcessorKindIndex === 'function') {
+          idx = mod.getOrCreateProcessorKindIndex(processor);
+        }
+      }
+      if (idx) idx.mark(id, mask);
+    }
 
     TargetProto.dispatchExtensionPacket = function dispatchExtensionPacket(processor, opcode, view, payloadOffset, payloadBytes) {
       if (!processor.extension || typeof processor.extension.handlePacket !== 'function') {
@@ -145,6 +171,7 @@
           if (payloadBytes >= 32) {
             const id = view.getUint32(payloadOffset, true);
             processor._reconcileTrackedTextureAfterExternalCreate(id, view, payloadOffset, true);
+            markV2Kind(processor, id, _KIND_ANY_TEXTURE);
           }
           break;
         }
@@ -168,6 +195,7 @@
               overLimits: Boolean(extBgl && extBgl.overLimits === true),
               overLimitsReason: extBgl && extBgl.overLimitsReason ? extBgl.overLimitsReason : null,
             });
+            markV2Kind(processor, id, _KIND_BGL);
           }
           break;
         }
@@ -196,6 +224,7 @@
               overLimitsReason:
                 extPlMeta && extPlMeta.overLimitsReason ? extPlMeta.overLimitsReason : null,
             });
+            markV2Kind(processor, id, _KIND_PIPELINE_LAYOUT);
           }
           break;
         }
@@ -311,6 +340,7 @@
             processor._pipelineMeta.set(id, nextMeta);
             processor._invalidateBindGroupReuseFor(`pipe:${id}`, null);
             processor._invalidateSpecializedPipelinesFor(id);
+            markV2Kind(processor, id, _KIND_RENDER_PIPELINE);
           }
           break;
         }
@@ -342,6 +372,7 @@
               }
             }
             processor._invalidateBindGroupReuseFor(`pipe:${id}`, null);
+            markV2Kind(processor, id, _KIND_COMPUTE_PIPELINE);
           }
           break;
         }
@@ -349,6 +380,7 @@
           if (payloadBytes >= 4) {
             const id = view.getUint32(payloadOffset, true);
             processor._invalidateBindGroupReuseFor(`smp:${id}`, null);
+            markV2Kind(processor, id, _KIND_SAMPLER);
           }
           break;
         }
@@ -418,6 +450,7 @@
               });
             }
             processor._invalidateSpecializedBindGroupsFor(id);
+            markV2Kind(processor, id, _KIND_BIND_GROUP);
           }
           break;
         }
