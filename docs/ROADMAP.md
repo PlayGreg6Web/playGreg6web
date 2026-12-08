@@ -40,7 +40,7 @@ Fix the concrete regressions already root-caused in code before doing anything e
 
 Native Dawn (`play_native.ps1`) shares 100% of `shaders/`, `runtime/os/`, `runtime/guest/`, `runtime/gpu/`, and Dawn/Tint, and boots to the 3D phase in **45 s** with 60 FPS Bink2. Get real 3D pixels working here first.
 
-- [ ] **N1** Demote `#2633` (`runtime/guest/browser_parity_limit.h`) on native boots from an unconditional hard-kill at 52 s to a report metric / `--browser-profile` opt-in so native can reach and inspect the 3D phase
+- [x] **N1** Demote `#2633` (`runtime/guest/browser_parity_limit.h`) on native boots from an unconditional hard-kill at 52 s to a report metric / `--browser-profile` opt-in so native can reach and inspect the 3D phase `DONE`
 - [ ] **N2** Fix Visibility Pass `NO COVERAGE` / pure-black 3D frames: wire `@builtin(instance_index)` and scalar user-SGPR `root_constants` into Visibility VS (`0x96ad4e188e3b83cd`) and verify non-zero depth + visible 3D pixels on Native
 - [ ] **N3** Fix or cleanly resolve GPU-hang compute shader (`0x1d5ef96dc60f41ea`) and diagnose the bottom blue-bar artifact (`--dump-targets-at` / `--show-target`)
 - [ ] **N4** Address the top `dynamic_offset_unbounded` bindless read blockers affecting visible 3D world materials/lighting (architectural runtime indirection rather than growing `origin_lattice.rs`)
