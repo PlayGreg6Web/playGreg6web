@@ -8,6 +8,8 @@
 // (importScripts + globalThis.PlayGta6WgpuPassAliasReopenOps) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  const DEFAULT_SUBMIT_CHUNK_CLOCK_STRIDE = 8;
+
   function installWgpuPassAliasReopenOps(TargetProto, deps) {
     const {
       BUFFER_USAGE_COPY_DST,
@@ -539,8 +541,19 @@
       ) {
         return false;
       }
+      const clockStride =
+        typeof processor._submitChunkClockCheckStride === 'number' &&
+        processor._submitChunkClockCheckStride >= 1
+          ? processor._submitChunkClockCheckStride | 0
+          : DEFAULT_SUBMIT_CHUNK_CLOCK_STRIDE;
       const shouldFlush = shouldFlushSubmitChunkAtPassBoundary
-        ? shouldFlushSubmitChunkAtPassBoundary(processor, ps, this._scratchSubmitChunkLimits, force)
+        ? shouldFlushSubmitChunkAtPassBoundary(
+            processor,
+            ps,
+            this._scratchSubmitChunkLimits,
+            force,
+            clockStride
+          )
         : force ||
           ((typeof processor._submitChunkMaxPasses === 'number' ? processor._submitChunkMaxPasses : DEFAULT_SUBMIT_CHUNK_MAX_PASSES) > 0 &&
             (ps.chunkPassCount || 0) >= (typeof processor._submitChunkMaxPasses === 'number' ? processor._submitChunkMaxPasses : DEFAULT_SUBMIT_CHUNK_MAX_PASSES)) ||

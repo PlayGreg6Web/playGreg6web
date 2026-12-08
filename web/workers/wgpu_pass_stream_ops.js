@@ -869,6 +869,7 @@
     };
 
     TargetProto.dispatchPacket = function dispatchPacket(processor, opcode, view, payloadOffset, payloadBytes) {
+      const pfMod = processor._framePreflightMod || null;
       switch (opcode) {
         case OPCODES.NOP:
           break;
@@ -878,6 +879,9 @@
             processor._flushPendingUploads(true);
           }
           processor._resetFrameState();
+          if (pfMod && processor._passCommands.length === 0) {
+            pfMod.resetFramePreflight(processor);
+          }
           if (processor._frameBegunForIndex === processor.frameCount) {
             if (processor.drawExecutor && typeof processor.drawExecutor.beginFrame === 'function') {
               processor.drawExecutor.beginFrame();
@@ -943,6 +947,9 @@
         case OPCODES.CREATE_RENDER_PIPELINE:
           if (payloadBytes >= 24) {
             processor._handleCreateRenderPipeline(view, payloadOffset);
+            if (pfMod && processor._passCommands.length > 0) {
+              pfMod.markFramePreflightDirty(processor, pfMod.PREFLIGHT_FLAG_RESOURCE_MUTATED);
+            }
           } else {
             processor._recordOpValidationError(
               'CreateRenderPipeline',
@@ -959,7 +966,12 @@
             if (!cmd.pipeline && processor.isAsyncPipelinePending(pipelineId)) {
               this._promotePendingAsyncPipeline(processor, pipelineId, 'render');
             }
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) {
+              const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : processor.extension;
+              pfMod.noteSetPipeline(processor, rsExt, pipelineId, cmd.pipeline, prevLen);
+            }
           } else {
             processor._recordOpValidationError('SetPipeline', `truncated payload (${payloadBytes}B < 4B)`);
           }
@@ -970,7 +982,9 @@
             cmd.slot = view.getUint32(payloadOffset, true);
             cmd.bufferId = view.getUint32(payloadOffset + 4, true);
             cmd.offset = readUint64AsNumber(view, payloadOffset + 8);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) pfMod.noteBenignCommands(processor, prevLen);
           } else {
             processor._recordOpValidationError('SetVertexBuffer', `truncated payload (${payloadBytes}B < 16B)`);
           }
@@ -983,7 +997,12 @@
             cmd.instanceCount = view.getUint32(payloadOffset + 4, true);
             cmd.firstVertex = view.getUint32(payloadOffset + 8, true);
             cmd.firstInstance = view.getUint32(payloadOffset + 12, true);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) {
+              const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : processor.extension;
+              pfMod.noteRenderDraw(processor, rsExt, false, prevLen);
+            }
           } else {
             processor._recordOpValidationError('Draw', `truncated payload (${payloadBytes}B < 16B)`);
           }
@@ -999,6 +1018,9 @@
             const destroyId = view.getUint32(payloadOffset, true);
             if (invalidateBglCompatMemoForId && typeof processor._getRenderStateExtension === 'function') {
               invalidateBglCompatMemoForId(processor._getRenderStateExtension(), destroyId);
+            }
+            if (pfMod && processor._passCommands.length > 0) {
+              pfMod.markFramePreflightDirty(processor, pfMod.PREFLIGHT_FLAG_RESOURCE_MUTATED);
             }
             processor._handleDestroyResource(destroyId);
           }
@@ -1026,7 +1048,11 @@
         case OPCODES.WRITE_TEXTURE:
           flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 48) {
+            const prevLen = processor._passCommands.length;
             processor._handleWriteTexture(view, payloadOffset, payloadBytes);
+            if (pfMod && processor._passCommands.length > prevLen) {
+              pfMod.noteBenignCommands(processor, prevLen);
+            }
           } else {
             processor._recordOpValidationError('WriteTexture', `truncated payload (${payloadBytes}B < 48B)`);
           }
@@ -1035,12 +1061,20 @@
           flushCoalescedBufferWrites(processor);
           if (payloadBytes >= COPY_TEXTURE_PAYLOAD_BYTES) {
             if (processor.extension) {
+              const prevLen = processor._passCommands.length;
               const handled = processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
               if (!handled) {
                 processor._handleCopyTexture(view, payloadOffset);
+                if (pfMod && processor._passCommands.length > prevLen) {
+                  pfMod.noteBenignCommands(processor, prevLen);
+                }
               }
             } else {
+              const prevLen = processor._passCommands.length;
               processor._handleCopyTexture(view, payloadOffset);
+              if (pfMod && processor._passCommands.length > prevLen) {
+                pfMod.noteBenignCommands(processor, prevLen);
+              }
             }
           } else {
             processor._recordOpValidationError(
@@ -1053,12 +1087,20 @@
           flushCoalescedBufferWrites(processor);
           if (payloadBytes >= CLEAR_TEXTURE_PAYLOAD_BYTES) {
             if (processor.extension) {
+              const prevLen = processor._passCommands.length;
               const handled = processor._dispatchExtensionPacket(opcode, view, payloadOffset, payloadBytes);
               if (!handled) {
                 processor._handleClearTexture(view, payloadOffset);
+                if (pfMod && processor._passCommands.length > prevLen) {
+                  pfMod.noteBenignCommands(processor, prevLen);
+                }
               }
             } else {
+              const prevLen = processor._passCommands.length;
               processor._handleClearTexture(view, payloadOffset);
+              if (pfMod && processor._passCommands.length > prevLen) {
+                pfMod.noteBenignCommands(processor, prevLen);
+              }
             }
           } else {
             processor._recordOpValidationError(
@@ -1094,6 +1136,7 @@
             cmd.bindGroupId = bindGroupId;
             cmd.bindGroup = processor.bindGroups.get(bindGroupId) || null;
             processor._passCommands.push(cmd);
+            if (pfMod) pfMod.noteSetBindGroupV1(processor);
           } else {
             processor._recordOpValidationError('SetBindGroup', `truncated payload (${payloadBytes}B < 8B)`);
           }
@@ -1105,7 +1148,12 @@
             cmd.bufferId = view.getUint32(payloadOffset, true);
             cmd.indexFormat = INDEX_FORMAT_NAMES[formatCode] || 'uint16';
             cmd.offset = readUint64AsNumber(view, payloadOffset + 8);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) {
+              const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : processor.extension;
+              pfMod.noteSetIndexBuffer(processor, rsExt, cmd.bufferId, prevLen);
+            }
           } else {
             processor._recordOpValidationError('SetIndexBuffer', `truncated payload (${payloadBytes}B < 16B)`);
           }
@@ -1119,7 +1167,12 @@
             cmd.firstIndex = view.getUint32(payloadOffset + 8, true);
             cmd.baseVertex = view.getInt32(payloadOffset + 12, true);
             cmd.firstInstance = view.getUint32(payloadOffset + 16, true);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) {
+              const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : processor.extension;
+              pfMod.noteRenderDraw(processor, rsExt, true, prevLen);
+            }
           } else {
             processor._recordOpValidationError('DrawIndexed', `truncated payload (${payloadBytes}B < 20B)`);
           }
@@ -1140,6 +1193,9 @@
             if (!pendingRanged.deferredOnly) {
               processor._handleCreateComputePipeline(view, payloadOffset);
             }
+            if (pfMod && processor._passCommands.length > 0) {
+              pfMod.markFramePreflightDirty(processor, pfMod.PREFLIGHT_FLAG_RESOURCE_MUTATED);
+            }
           } else {
             processor._recordOpValidationError(
               'CreateComputePipeline',
@@ -1159,14 +1215,24 @@
             ) {
               this._promotePendingAsyncPipeline(processor, pipelineId, 'compute');
             }
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) {
+              const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : processor.extension;
+              pfMod.noteSetComputePipeline(processor, rsExt, pipelineId, prevLen);
+            }
           }
           break;
         case OPCODES.READBACK_BUFFER:
-        case OPCODES.READBACK_TEXTURE:
+        case OPCODES.READBACK_TEXTURE: {
           flushCoalescedBufferWrites(processor);
+          const prevLen = processor._passCommands.length;
           processor._handleReadback(opcode, view, payloadOffset, payloadBytes);
+          if (pfMod && processor._passCommands.length > prevLen) {
+            pfMod.noteBenignCommands(processor, prevLen);
+          }
           break;
+        }
         case OPCODES.DISPATCH_COMPUTE:
           flushCoalescedBufferWrites(processor);
           if (payloadBytes >= 12) {
@@ -1174,7 +1240,12 @@
             cmd.workgroupX = view.getUint32(payloadOffset, true);
             cmd.workgroupY = view.getUint32(payloadOffset + 4, true);
             cmd.workgroupZ = view.getUint32(payloadOffset + 8, true);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) {
+              const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : processor.extension;
+              pfMod.noteComputeDispatch(processor, rsExt, cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ, prevLen);
+            }
           }
           break;
         case OPCODES.DRAW_INDIRECT:
@@ -1192,7 +1263,9 @@
             );
             cmd.bufferId = view.getUint32(payloadOffset, true);
             cmd.offset = readUint64AsNumber(view, payloadOffset + 8);
+            cmd._preflightCheckedGen = 0;
             processor._passCommands.push(cmd);
+            if (pfMod) pfMod.noteIndirectCommand(processor);
           } else {
             processor._recordOpValidationError(OPCODE_NAMES[opcode], `truncated payload (${payloadBytes}B < 16B)`);
           }
@@ -1208,7 +1281,9 @@
             cmd.height = view.getFloat32(payloadOffset + 12, true);
             cmd.minDepth = view.getFloat32(payloadOffset + 16, true);
             cmd.maxDepth = view.getFloat32(payloadOffset + 20, true);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) pfMod.noteBenignCommands(processor, prevLen);
           } else {
             processor._recordOpValidationError('SetViewport', `truncated payload (${payloadBytes}B < 24B)`);
           }
@@ -1222,7 +1297,9 @@
             cmd.y = view.getUint32(payloadOffset + 4, true);
             cmd.width = view.getUint32(payloadOffset + 8, true);
             cmd.height = view.getUint32(payloadOffset + 12, true);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) pfMod.noteBenignCommands(processor, prevLen);
           } else {
             processor._recordOpValidationError('SetScissorRect', `truncated payload (${payloadBytes}B < 16B)`);
           }
@@ -1240,7 +1317,9 @@
             cmd.g = Number.isFinite(rawG) ? rawG || 0 : 0;
             cmd.b = Number.isFinite(rawB) ? rawB || 0 : 0;
             cmd.a = Number.isFinite(rawA) ? rawA || 0 : 0;
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) pfMod.noteBenignCommands(processor, prevLen);
           } else {
             processor._recordOpValidationError('SetBlendConstant', `truncated payload (${payloadBytes}B < 16B)`);
           }
@@ -1251,7 +1330,9 @@
           } else if (payloadBytes >= 4) {
             const cmd = processor._acquirePassCommand('setStencilReference');
             cmd.reference = view.getUint32(payloadOffset, true);
+            const prevLen = processor._passCommands.length;
             processor._passCommands.push(cmd);
+            if (pfMod) pfMod.noteBenignCommands(processor, prevLen);
           } else {
             processor._recordOpValidationError('SetStencilReference', `truncated payload (${payloadBytes}B < 4B)`);
           }
@@ -1264,9 +1345,14 @@
         case OPCODE_SUBMIT_SPLIT:
           this.submitSplit(processor);
           break;
-        case OPCODE_COPY_BUFFER:
+        case OPCODE_COPY_BUFFER: {
+          const prevLen = processor._passCommands.length;
           this.queueCopyBuffer(processor, view, payloadOffset, payloadBytes);
+          if (pfMod && processor._passCommands.length > prevLen) {
+            pfMod.noteBenignCommands(processor, prevLen);
+          }
           break;
+        }
         default:
           flushCoalescedBufferWrites(processor);
           if (processor.extension) {

@@ -26,6 +26,11 @@
   // TDR safety elapsed encode-time cap per submit chunk (well below Windows 2000 ms WDDM TDR).
   const DEFAULT_SUBMIT_CHUNK_MAX_ENCODE_MS = 250;
 
+  // Power-of-two pass-count stride for wall-clock (performance.now()) checks at pass boundaries
+  // (#2419, Track A3): cuts 2.5k-8k+ performance.now() calls/present by 8x while preserving
+  // TDR protection (immediately checked when maxEncodeMs <= 4 or GPU breadcrumbs are active).
+  const DEFAULT_SUBMIT_CHUNK_CLOCK_STRIDE = 8;
+
   // BGL compatibility memo bounds & safe-integer packing threshold (2^26 * 2^26 = 2^52 < MAX_SAFE_INTEGER).
   const DEFAULT_BGL_COMPAT_MEMO_MAX_ENTRIES = 2048;
   const BGL_KEY_STRIDE = 0x4000000; // 67,108,864
@@ -40,8 +45,10 @@
   }
 
   /**
-   * True while the processor has cold shader/pipeline compiles in flight or queued, is recovering
-   * from device loss, or has GPU submit breadcrumbs attached. Zero heap allocations.
+   * True while the processor has active cold shader/pipeline compiles in flight or queued, is
+   * recovering from device loss, or has GPU submit breadcrumbs attached. Zero heap allocations.
+   * Deliberately ignores parked entries in `_pendingRangedPipelines` so unused/parked pipelines
+   * never pin steady-state frames to COLD submit chunking.
    */
   function isProcessorColdCompileActive(processor) {
     if (!processor || typeof processor !== 'object') return true;
@@ -49,19 +56,17 @@
     if (processor._deviceRecovering === true) return true;
     if (processor._gpuBreadcrumbs) return true;
     if ((processor._activeRangedShaderCompiles | 0) > 0) return true;
+    if ((processor._rangedShaderCompilesInFlight | 0) > 0) return true;
     if (Array.isArray(processor._rangedShaderCompileQueue) && processor._rangedShaderCompileQueue.length > 0) {
-      return true;
-    }
-    if (processor._pendingRangedPipelines && processor._pendingRangedPipelines.size > 0) {
-      return true;
-    }
-    if (processor._inFlightRangedShaders && processor._inFlightRangedShaders.size > 0) {
       return true;
     }
     const aPipe = processor.asyncPipelineCache;
     if (aPipe) {
       if ((aPipe._inFlight | 0) > 0) return true;
       if (Array.isArray(aPipe._queue) && aPipe._queue.length > 0) return true;
+      if (typeof aPipe.getPendingCount === 'function' && (aPipe.getPendingCount() | 0) > 0) {
+        return true;
+      }
     }
     return false;
   }
@@ -125,9 +130,10 @@
   /**
    * Decides whether the open command encoder should flush a mid-frame submit chunk at a clean
    * pass boundary. Honors explicit overrides, adaptive warm/cold count caps, and a TDR-safe
-   * elapsed encode-time cap.
+   * elapsed encode-time cap (optionally strided by `clockStride` passes to avoid calling
+   * `performance.now()` on every pass boundary when count thresholds are not hit).
    */
-  function shouldFlushSubmitChunkAtPassBoundary(processor, ps, limitsScratch, force) {
+  function shouldFlushSubmitChunkAtPassBoundary(processor, ps, limitsScratch, force, clockStride) {
     if (force === true) return true;
     if (!ps) return false;
     const limits = resolveAdaptiveSubmitChunkLimits(processor, limitsScratch);
@@ -143,8 +149,26 @@
       ps.chunkStartMs > 0 &&
       (passes > 0 || dispatches > 0 || draws > 0)
     ) {
-      const elapsedMs = getNowMs(processor) - ps.chunkStartMs;
-      if (elapsedMs >= limits.maxEncodeMs) return true;
+      const effectiveStride =
+        typeof clockStride === 'number' && clockStride >= 1
+          ? clockStride | 0
+          : processor &&
+              typeof processor._submitChunkClockCheckStride === 'number' &&
+              processor._submitChunkClockCheckStride >= 1
+            ? processor._submitChunkClockCheckStride | 0
+            : 1;
+      const mustCheckClock =
+        effectiveStride <= 1 ||
+        limits.maxEncodeMs <= 4 ||
+        Boolean(processor && processor._gpuBreadcrumbs) ||
+        passes === 0 ||
+        ((effectiveStride & (effectiveStride - 1)) === 0
+          ? (passes & (effectiveStride - 1)) === 0
+          : passes % effectiveStride === 0);
+      if (mustCheckClock) {
+        const elapsedMs = getNowMs(processor) - ps.chunkStartMs;
+        if (elapsedMs >= limits.maxEncodeMs) return true;
+      }
     }
     return false;
   }
@@ -600,6 +624,7 @@
     WARM_SUBMIT_CHUNK_MAX_DRAWS,
     WARM_MAX_DISPATCHES_PER_COMPUTE_PASS,
     DEFAULT_SUBMIT_CHUNK_MAX_ENCODE_MS,
+    DEFAULT_SUBMIT_CHUNK_CLOCK_STRIDE,
     DEFAULT_BGL_COMPAT_MEMO_MAX_ENTRIES,
     isProcessorColdCompileActive,
     resolveAdaptiveSubmitChunkLimits,
