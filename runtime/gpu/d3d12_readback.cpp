@@ -3,10 +3,16 @@
 #include "os/thread_name.h"
 #include "os/thread_state_table.h"
 
+#include <climits>
 #include <limits>
 #include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__EMSCRIPTEN_PTHREADS__)
+#include <cerrno>
+#include <emscripten/threading.h>
+#endif
 
 #include "gpu/d3d12_guest_objects.h"
 #include "os/guest_window.h"
@@ -65,6 +71,15 @@ static_assert(sizeof(ReadbackGate::DoneBlock) == 16 + 4 * ReadbackGate::kDoneSeq
               "ReadbackGate::DoneBlock is shared with the consumer: count, magic, slot_count, flag, slots");
 static_assert((ReadbackGate::kDoneSeqSlots & (ReadbackGate::kDoneSeqSlots - 1)) == 0,
               "kDoneSeqSlots must be a power of two (u32 seq wrap)");
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+              "DoneBlock::count must be a plain 32-bit futex word");
+
+void ReadbackGate::wake_poller(State& st) noexcept {
+    st.cv_.notify_all();
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    emscripten_futex_wake(reinterpret_cast<volatile void*>(&st.done_.count), INT_MAX);
+#endif
+}
 
 ReadbackGate::ReadbackGate(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity)
     : hold_(hold),
@@ -101,7 +116,7 @@ ReadbackGate::~ReadbackGate() {
             poller_to_finish = std::move(poller_);
         }
     }
-    state_->cv_.notify_all();
+    wake_poller(*state_);
     if (poller_to_finish.joinable()) {
         if (poller_to_finish.get_id() == std::this_thread::get_id()) {
             poller_to_finish.detach();
@@ -300,6 +315,26 @@ ReadbackSlot ReadbackGate::issue_timestamp_query(uint64_t guest_va, uint64_t byt
 
 ReadbackSlot ReadbackGate::issue_compute_readback(uint64_t guest_va, uint64_t bytes, uint32_t tag) {
     return issue_slot_impl(guest_va, bytes, ReadbackKind::ComputeReadback, tag);
+}
+
+bool ReadbackGate::is_seq_reported_locked(const State& st, uint64_t seq) {
+    if (seq == 0) {
+        return true;
+    }
+    if (seq > st.issued_) {
+        return false;
+    }
+    if (seq <= st.reported_seen_) {
+        return true;
+    }
+    const uint32_t v = st.done_.count.load(std::memory_order_acquire);
+    if (st.per_seq_ || st.done_.consumer_reports_seq.load(std::memory_order_acquire) != 0) {
+        return st.done_.slots[seq & (kDoneSeqSlots - 1)].load(std::memory_order_acquire) ==
+               static_cast<uint32_t>(seq);
+    }
+    const uint64_t wraps = st.done_wraps_ + (v < st.done_last_ ? 1ull : 0ull);
+    const uint64_t raw = std::max((wraps << 32) | static_cast<uint64_t>(v), st.reported_seen_);
+    return raw >= seq;
 }
 
 uint64_t ReadbackGate::seq_prefix_locked(const State& st, uint64_t from) {
@@ -664,9 +699,25 @@ bool ReadbackGate::wait_for_slot(uint64_t seq, std::chrono::milliseconds max_wai
         const uint64_t gen = st.wake_gen_;
         const uint64_t rgen = st.reset_gen_;
         if (slice.count() > 0) {
+#if defined(__EMSCRIPTEN_PTHREADS__)
+            const uint32_t expected_count = st.done_.count.load(std::memory_order_acquire);
+            if (expected_count == st.done_last_) {
+                const double wait_ms = static_cast<double>(slice.count()) / 1000.0;
+                lock.unlock();
+                const int rc = emscripten_futex_wait(
+                    reinterpret_cast<volatile void*>(&st.done_.count), expected_count, wait_ms);
+                lock.lock();
+                if (rc == -EPERM) {
+                    st.cv_.wait_for(lock, slice, [&st, gen, rgen] {
+                        return st.stop_ || st.wake_gen_ != gen || st.reset_gen_ != rgen;
+                    });
+                }
+            }
+#else
             st.cv_.wait_for(lock, slice, [&st, gen, rgen] {
                 return st.stop_ || st.wake_gen_ != gen || st.reset_gen_ != rgen;
             });
+#endif
         }
     }
 }
@@ -679,7 +730,7 @@ void ReadbackGate::set_release_on_timeout(bool enabled, std::chrono::millisecond
         st.release_after_ = after.count() > 0 ? after : std::chrono::milliseconds(0);
         ++st.wake_gen_;
     }
-    st.cv_.notify_all();
+    wake_poller(st);
 }
 
 bool ReadbackGate::release_on_timeout() const {
@@ -747,7 +798,7 @@ size_t ReadbackGate::reset(bool release_parked) {
         ++st.wake_gen_;
         sync_parked_atomic_locked(st);
     }
-    st.cv_.notify_all();
+    wake_poller(st);
     const size_t cleared_count = cleared_parked.size();
     if (release_parked) {
         for (auto& p : cleared_parked) {
@@ -802,13 +853,44 @@ uint64_t ReadbackGate::completed_count() const {
     return peek_completed_locked(st);
 }
 
+bool ReadbackGate::has_pending_up_to(uint64_t seq) const {
+    if (seq == 0) {
+        return false;
+    }
+    const State& st = *state_;
+    const uint64_t reconciled = st.fast_reconciled_.load(std::memory_order_acquire);
+    if (reconciled >= seq && st.fast_issued_.load(std::memory_order_acquire) >= seq) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    const uint64_t target = std::min(seq, st.issued_);
+    if (target == 0) {
+        return false;
+    }
+    const uint64_t done = std::max(peek_completed_locked(st), st.abandoned_to_);
+    return done < target;
+}
+
+bool ReadbackGate::is_seq_reported(uint64_t seq) const {
+    if (seq == 0) {
+        return true;
+    }
+    const State& st = *state_;
+    if (seq <= st.fast_reconciled_.load(std::memory_order_acquire) &&
+        seq <= st.fast_issued_.load(std::memory_order_acquire)) {
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(st.mutex_);
+    return is_seq_reported_locked(st, seq);
+}
+
 void ReadbackGate::notify() {
     State& st = *state_;
     {
         std::lock_guard<std::mutex> lock(st.mutex_);
         ++st.wake_gen_;
     }
-    st.cv_.notify_all();
+    wake_poller(st);
 }
 
 bool ReadbackGate::park(std::function<void()> release) {
@@ -865,14 +947,97 @@ bool ReadbackGate::park(std::function<void()> release) {
             st.parked_.pop_front();
             ++st.parked_overflows_;
         }
-        st.parked_.push_back({st.issued_, std::chrono::steady_clock::now(), std::move(release)});
+        st.parked_.push_back(
+            Parked{st.issued_, std::chrono::steady_clock::now(), std::move(release), false, false});
         sync_parked_atomic_locked(st);
         ++st.signals_held_;
         ++st.wake_gen_;
         count_work(Work::ReadbackSignalsHeld);
         retired_poller = start_poller_locked();
-        st.cv_.notify_all();
     }
+    wake_poller(st);
+    if (overflow_release) {
+        overflow_release();
+    }
+    if (retired_poller.joinable()) {
+        if (retired_poller.get_id() == std::this_thread::get_id()) {
+            retired_poller.detach();
+        } else {
+            retired_poller.join();
+        }
+    }
+    return true;
+}
+
+bool ReadbackGate::park_for_seq(std::function<void()> release, uint64_t required_seq) {
+    State& st = *state_;
+    if (st.fast_nb_in_flight_.load(std::memory_order_acquire) != 0 &&
+        st.nb_done_.count.load(std::memory_order_acquire) !=
+            st.fast_nb_done_last_.load(std::memory_order_acquire)) {
+        poll_nonblocking_state(st);
+    }
+    if (!hold_ || required_seq == 0) {
+        return false;
+    }
+    if (st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0) {
+        const uint64_t issued = st.fast_issued_.load(std::memory_order_acquire);
+        const uint64_t target = std::min(required_seq, issued);
+        const uint64_t reconciled = st.fast_reconciled_.load(std::memory_order_acquire);
+        if ((target == 0 || reconciled >= target) &&
+            st.fast_parked_or_releasing_.load(std::memory_order_acquire) == 0 &&
+            st.fast_issued_.load(std::memory_order_acquire) == issued) {
+            return false;
+        }
+    }
+    std::function<void()> overflow_release;
+    std::thread retired_poller;
+    {
+        std::unique_lock<std::mutex> lock(st.mutex_);
+        if (st.stop_) {
+            return false;
+        }
+        auto has_earlier_for_target = [&st](uint64_t target) {
+            for (const Parked& p : st.parked_) {
+                if (p.needed <= target) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const uint64_t initial_target = std::min(required_seq, st.issued_);
+        if (initial_target == 0) {
+            return false;
+        }
+        if (!st.releasing_ && has_earlier_for_target(initial_target)) {
+            lock.unlock();
+            poll_state(st);
+            lock.lock();
+            if (st.stop_) {
+                return false;
+            }
+        }
+        const uint64_t target = std::min(required_seq, st.issued_);
+        if (target == 0) {
+            return false;
+        }
+        if (!st.releasing_ && effective_done_locked(st, completed_locked(st)) >= target &&
+            !has_earlier_for_target(target)) {
+            return false;
+        }
+        if (st.parked_.size() >= st.max_parked_signals_ && !st.parked_.empty()) {
+            overflow_release = std::move(st.parked_.front().release);
+            st.parked_.pop_front();
+            ++st.parked_overflows_;
+        }
+        st.parked_.push_back(
+            Parked{target, std::chrono::steady_clock::now(), std::move(release), false, true});
+        sync_parked_atomic_locked(st);
+        ++st.signals_held_;
+        ++st.wake_gen_;
+        count_work(Work::ReadbackSignalsHeld);
+        retired_poller = start_poller_locked();
+    }
+    wake_poller(st);
     if (overflow_release) {
         overflow_release();
     }
@@ -916,8 +1081,17 @@ size_t ReadbackGate::poll_state(State& st) {
         const auto release_after = st.release_after_.count() > 0 ? st.release_after_ : st.timeout_;
         if (!st.parked_.empty()) {
             const auto now = std::chrono::steady_clock::now();
-            while (!st.parked_.empty()) {
-                Parked& p = st.parked_.front();
+            bool untargeted_blocked = false;
+            size_t write_idx = 0;
+            for (size_t i = 0; i < st.parked_.size(); ++i) {
+                Parked& p = st.parked_[i];
+                if (!p.targeted && untargeted_blocked) {
+                    if (write_idx != i) {
+                        st.parked_[write_idx] = std::move(p);
+                    }
+                    ++write_idx;
+                    continue;
+                }
                 if (done < p.needed) {
                     const bool timed_out = timeout_elapsed(now, p.at, st.timeout_);
                     if (!p.warned && timed_out) {
@@ -934,17 +1108,23 @@ size_t ReadbackGate::poll_state(State& st) {
                         st.abandoned_ += p.needed - done;
                         done = p.needed;
                         ready.push_back(std::move(p.release));
-                        st.parked_.pop_front();
                         ++st.timed_out_releases_;
                         count_work(Work::ReadbackTimeoutsReleased);
                         released_on_timeout = true;
                         continue;
                     }
-                    break;
+                    if (!p.targeted) {
+                        untargeted_blocked = true;
+                    }
+                    if (write_idx != i) {
+                        st.parked_[write_idx] = std::move(p);
+                    }
+                    ++write_idx;
+                    continue;
                 }
                 ready.push_back(std::move(p.release));
-                st.parked_.pop_front();
             }
+            st.parked_.resize(write_idx);
             if (!ready.empty()) {
                 sync_parked_atomic_locked(st);
             }
@@ -1068,25 +1248,75 @@ std::thread ReadbackGate::start_poller_locked() {
             // If notify() or park() bumped wake_gen_, poll immediately before sleeping so consumer
             // hints wake with minimum latency instead of eating a forced 250 us delay.
             if (st->wake_gen_ == last_gen) {
+#if defined(__EMSCRIPTEN_PTHREADS__)
+                constexpr int64_t kMaxEmscriptenFutexSliceUs = 2000;
+                auto wait_dur = std::chrono::microseconds(kMaxEmscriptenFutexSliceUs);
+#else
                 auto wait_dur = std::chrono::microseconds(poll_us);
-                const Parked& front = st->parked_.front();
-                if (!front.warned && st->timeout_.count() <= kMaxTimeoutMsForUs) {
-                    const auto now = std::chrono::steady_clock::now();
+#endif
+                const auto release_after = st->release_after_.count() > 0 ? st->release_after_ : st->timeout_;
+                bool saw_untargeted = false;
+                bool have_now = false;
+                std::chrono::steady_clock::time_point now{};
+                auto clamp_deadline = [&](std::chrono::steady_clock::time_point at,
+                                          std::chrono::milliseconds limit_ms) {
+                    if (limit_ms.count() > kMaxTimeoutMsForUs) {
+                        return;
+                    }
+                    if (!have_now) {
+                        now = std::chrono::steady_clock::now();
+                        have_now = true;
+                    }
                     const auto elapsed_us =
-                        now >= front.at ? std::chrono::duration_cast<std::chrono::microseconds>(now - front.at)
-                                        : std::chrono::microseconds(0);
-                    const auto timeout_us = std::chrono::microseconds(st->timeout_.count() * 1000);
-                    if (elapsed_us >= timeout_us) {
+                        now >= at ? std::chrono::duration_cast<std::chrono::microseconds>(now - at)
+                                  : std::chrono::microseconds(0);
+                    const auto limit_us = std::chrono::microseconds(limit_ms.count() * 1000);
+                    if (elapsed_us >= limit_us) {
                         wait_dur = std::chrono::microseconds(0);
                     } else {
-                        const auto rem = std::max(timeout_us - elapsed_us, std::chrono::microseconds(1));
+                        const auto rem = std::max(limit_us - elapsed_us, std::chrono::microseconds(1));
                         if (rem < wait_dur) {
                             wait_dur = rem;
                         }
                     }
+                };
+                for (const Parked& entry : st->parked_) {
+                    if (!entry.targeted) {
+                        if (saw_untargeted) {
+                            continue;
+                        }
+                        saw_untargeted = true;
+                    }
+                    if (!entry.warned) {
+                        clamp_deadline(entry.at, st->timeout_);
+                    }
+                    if (st->release_on_timeout_) {
+                        clamp_deadline(entry.at, release_after);
+                    }
+                    if (wait_dur.count() == 0) {
+                        break;
+                    }
                 }
                 if (wait_dur.count() > 0) {
+#if defined(__EMSCRIPTEN_PTHREADS__)
+                    // Load done_.count BEFORE unlocking so any Atomics.add + Atomics.notify from JS
+                    // deliverReadback either mismatches immediately or wakes emscripten_futex_wait
+                    // instantaneously instead of sleeping out a polling backoff interval (#2419).
+                    const uint32_t expected_count = st->done_.count.load(std::memory_order_acquire);
+                    if (expected_count == st->done_last_) {
+                        const double wait_ms = static_cast<double>(wait_dur.count()) / 1000.0;
+                        lock.unlock();
+                        const int rc = emscripten_futex_wait(
+                            reinterpret_cast<volatile void*>(&st->done_.count), expected_count, wait_ms);
+                        lock.lock();
+                        if (rc == -EPERM && !st->stop_ && st->wake_gen_ == last_gen) {
+                            st->cv_.wait_for(lock, wait_dur,
+                                             [&st, last_gen] { return st->stop_ || st->wake_gen_ != last_gen; });
+                        }
+                    }
+#else
                     st->cv_.wait_for(lock, wait_dur, [&st, last_gen] { return st->stop_ || st->wake_gen_ != last_gen; });
+#endif
                 }
                 if (st->stop_) {
                     break;
@@ -1242,7 +1472,7 @@ void ReadbackGate::set_poller_idle_retire_timeout_for_tests(std::chrono::millise
             timeout.count() > 0 ? timeout : kDefaultPollerIdleRetireTimeout;
         ++state_->poller_timeout_gen_;
     }
-    state_->cv_.notify_all();
+    wake_poller(*state_);
 }
 
 }  // namespace playgta6::gpu::d3d12_guest

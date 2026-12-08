@@ -41,7 +41,7 @@ namespace dx = playgta6::gpu::d3d12_xs_exports;
 namespace os = playgta6::os;
 namespace pso = playgta6::gpu::pso;
 
-struct Packet { GpuOpcode opcode{}; std::vector<uint8_t> payload; };
+struct Packet { GpuOpcode opcode{}; uint16_t flags = 0; std::vector<uint8_t> payload; };
 
 std::vector<Packet> decode_bytes(const uint8_t* data, size_t size, size_t from) {
     std::vector<Packet> out;
@@ -51,7 +51,8 @@ std::vector<Packet> decode_bytes(const uint8_t* data, size_t size, size_t from) 
         std::memcpy(&h, data + off, sizeof(h));
         off += sizeof(h);
         if (off + h.payload_bytes > size) break;
-        out.push_back(Packet{static_cast<GpuOpcode>(h.opcode), {data + off, data + off + h.payload_bytes}});
+        out.push_back(Packet{static_cast<GpuOpcode>(h.opcode), h.flags,
+                             {data + off, data + off + h.payload_bytes}});
         off += h.payload_bytes;
     }
     CHECK(off == size);
@@ -270,10 +271,15 @@ void test_wire_nonblocking_compute_readbacks_and_dedup() {
 
     // 4: Inspect ReadbackTexture packet and simulate GPU completion -> 100% lossless retile.
     std::vector<GpuReadbackTexturePayload> rbt_pkts;
+    std::vector<uint16_t> rbt_flags;
     for (const Packet& p : decode_bytes(h.captured.data(), h.captured.size(), cap_mark)) {
-        if (p.opcode == GpuOpcode::ReadbackTexture) rbt_pkts.push_back(pod<GpuReadbackTexturePayload>(p));
+        if (p.opcode == GpuOpcode::ReadbackTexture) {
+            rbt_pkts.push_back(pod<GpuReadbackTexturePayload>(p));
+            rbt_flags.push_back(p.flags);
+        }
     }
     CHECK(rbt_pkts.size() == 1u);
+    CHECK(rbt_flags.size() == 1u && (rbt_flags[0] & kGpuPacketFlagNonBlockingReadback) != 0u);
     if (rbt_pkts.size() == 1u) {
         const auto& rbt = rbt_pkts[0];
         CHECK(rbt.seq == 1u && rbt.texture_id == tex_id && rbt.mip_level == 0u);
@@ -311,6 +317,85 @@ void test_wire_nonblocking_compute_readbacks_and_dedup() {
     // 7: ReadbackGate::reset() clears ComputeReadbackDedup entries cleanly.
     CHECK(dev->readbacks().reset() == 0u);
     CHECK(dev->readbacks().compute_dedup().stats().active_entries == 0u && dev->readbacks().compute_dedup().stats().in_flight_entries == 0u);
+
+    // 8: Adjacent CopyBufferRegion readbacks coalesce into a single ReadbackBuffer packet while
+    // non-adjacent offsets, different source buffers, intervening GPU commands, and Reset() split.
+    auto create_buf = [&](uint32_t heap_type, uint64_t width) -> uint64_t {
+        dg::GuestHeapProperties hp{};
+        hp.Type = heap_type;
+        dg::GuestResourceDesc bd{};
+        bd.Dimension = dg::ResourceDimension::Buffer;
+        bd.Width = width;
+        bd.Height = 1u;
+        bd.DepthOrArraySize = 1u;
+        bd.MipLevels = 1u;
+        bd.SampleCount = 1u;
+        bd.Layout = 1u;
+        const uint64_t out = h.put<uint64_t>(0);
+        CHECK(static_cast<int32_t>(h.vcall(dev_va, 27 /* CreateCommittedResource */,
+                                           {h.put(hp), 0, h.put(bd), 0x400, 0,
+                                            h.put(dg::IID_ID3D12Resource), out})) == 0);
+        uint64_t obj = 0;
+        CHECK(com::read_guest(out, obj) && obj != 0);
+        return obj;
+    };
+    const uint64_t gpu_buf1 = create_buf(dg::HeapType::Default, 512u);
+    const uint64_t gpu_buf2 = create_buf(dg::HeapType::Default, 512u);
+    const uint64_t rb_buf = create_buf(dg::HeapType::Readback, 512u);
+    auto* gpu_res1 = object_of<dg::Resource>(gpu_buf1);
+    auto* gpu_res2 = object_of<dg::Resource>(gpu_buf2);
+    auto* rb_res = object_of<dg::Resource>(rb_buf);
+    CHECK(gpu_res1 != nullptr && gpu_res1->cpu_address() == 0u);
+    CHECK(gpu_res2 != nullptr && gpu_res2->cpu_address() == 0u);
+    CHECK(rb_res != nullptr && rb_res->cpu_address() != 0u);
+
+    const uint64_t cl_coal = h.create_obj(dev_va, 12, {0, 0, alloc_va, 0, h.put(dg::IID_ID3D12GraphicsCommandList)});
+    // Three adjacent CopyBufferRegion calls -> coalesced into 1 ReadbackBuffer (offset 64, size 96).
+    h.vcall(cl_coal, 15 /* CopyBufferRegion */, {rb_buf, 0, gpu_buf1, 64, 32});
+    h.vcall(cl_coal, 15 /* CopyBufferRegion */, {rb_buf, 32, gpu_buf1, 96, 48});
+    h.vcall(cl_coal, 15 /* CopyBufferRegion */, {rb_buf, 80, gpu_buf1, 144, 16});
+    CHECK(object_of<dg::CommandList>(cl_coal)->readback_count() == 1u);
+    // Gap in offset -> separate ReadbackBuffer #2 (offset 200, size 32).
+    h.vcall(cl_coal, 15 /* CopyBufferRegion */, {rb_buf, 128, gpu_buf1, 200, 32});
+    CHECK(object_of<dg::CommandList>(cl_coal)->readback_count() == 2u);
+    // Different source buffer -> separate ReadbackBuffer #3 (gpu_buf2, offset 0, size 16).
+    h.vcall(cl_coal, 15 /* CopyBufferRegion */, {rb_buf, 160, gpu_buf2, 0, 16});
+    CHECK(object_of<dg::CommandList>(cl_coal)->readback_count() == 3u);
+    // Intervening Dispatch packet breaks coalescing even when next copy is contiguous!
+    h.vcall(cl_coal, 32, {1, heaps_arr});
+    h.vcall(cl_coal, 33, {rs->identity()});
+    h.vcall(cl_coal, 25, {cpso_va});
+    h.vcall(cl_coal, 35, {0, host_heap->gpu_handle(0).ptr});
+    h.vcall(cl_coal, 14, {1, 1, 1});
+    h.vcall(cl_coal, 15 /* CopyBufferRegion */, {rb_buf, 176, gpu_buf2, 16, 16});
+    CHECK(object_of<dg::CommandList>(cl_coal)->readback_count() == 4u);
+    CHECK(static_cast<int32_t>(h.vcall(cl_coal, 9 /* Close */)) == 0);
+
+    const size_t coal_mark = h.captured.size();
+    const uint64_t coal_arr[1] = {cl_coal};
+    h.vcall(queue_va, 35, {1, h.put_bytes(coal_arr, sizeof(coal_arr)), 0, 3});
+    std::vector<GpuReadbackBufferPayload> rbb_pkts;
+    std::vector<uint16_t> rbb_flags;
+    for (const Packet& p : decode_bytes(h.captured.data(), h.captured.size(), coal_mark)) {
+        if (p.opcode == GpuOpcode::ReadbackBuffer) {
+            rbb_pkts.push_back(pod<GpuReadbackBufferPayload>(p));
+            rbb_flags.push_back(p.flags);
+        }
+    }
+    CHECK(rbb_pkts.size() == 4u);
+    if (rbb_pkts.size() == 4u) {
+        CHECK(rbb_flags[0] == 0u && rbb_flags[1] == 0u && rbb_flags[2] == 0u && rbb_flags[3] == 0u);
+        CHECK(rbb_pkts[0].buffer_id == gpu_res1->id() && rbb_pkts[0].src_offset == 64u && rbb_pkts[0].size == 96u);
+        CHECK(rbb_pkts[1].buffer_id == gpu_res1->id() && rbb_pkts[1].src_offset == 200u && rbb_pkts[1].size == 32u);
+        CHECK(rbb_pkts[2].buffer_id == gpu_res2->id() && rbb_pkts[2].src_offset == 0u && rbb_pkts[2].size == 16u);
+        CHECK(rbb_pkts[3].buffer_id == gpu_res2->id() && rbb_pkts[3].src_offset == 16u && rbb_pkts[3].size == 16u);
+        CHECK(rbb_pkts[0].seq == 1u && rbb_pkts[1].seq == 2u && rbb_pkts[2].seq == 3u && rbb_pkts[3].seq == 4u);
+    }
+    // Reset() clears coalescing state so a subsequent recording starts fresh.
+    CHECK(static_cast<int32_t>(h.vcall(cl_coal, 10 /* Reset */, {alloc_va, 0})) == 0);
+    h.vcall(cl_coal, 15 /* CopyBufferRegion */, {rb_buf, 192, gpu_buf2, 32, 16});
+    CHECK(object_of<dg::CommandList>(cl_coal)->readback_count() == 1u);
+    CHECK(dev->readbacks().reset() == 0u);
 }
 }  // namespace
 

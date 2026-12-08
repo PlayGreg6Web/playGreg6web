@@ -188,6 +188,13 @@ struct GpuPacketHeader {
 };
 static_assert(sizeof(GpuPacketHeader) == 8, "GpuPacketHeader layout must stay 8 bytes");
 
+// GpuPacketHeader::flags bitmask values (0 for all existing packets; consumers that do not
+// inspect a flag bit ignore it, preserving full wire compatibility).
+// Set on ReadbackBuffer / ReadbackTexture packets whose completion does not park any guest fence
+// (e.g. speculative compute-texture or diagnostic counter readbacks), allowing the consumer to
+// batch or defer mapAsync without delaying fence-blocking readbacks (#2419).
+inline constexpr uint16_t kGpuPacketFlagNonBlockingReadback = 1u << 0;
+
 struct GpuClearColorPayload {
     float r;
     float g;

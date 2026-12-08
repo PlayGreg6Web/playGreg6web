@@ -39,6 +39,10 @@ inline constexpr uint32_t kClampKind = 5;
 //   3: dispatch commands split into more than one slot
 inline constexpr uint32_t kStatsWords = 4;
 inline constexpr uint32_t kStatsBufferBytes = 256;
+// Diagnostic counter readback cadence (dispatch executions between readbacks). A readback ends the
+// open compute pass and breaks dispatch_clamp_batch_, so keep it low-overhead (~1/frame at 5.5k
+// dispatches/frame, #2419).
+inline constexpr uint32_t kDefaultReadbackInterval = 4096;
 
 // PG6_INDIRECT_SPLIT=1 (read once; tests override).
 bool enabled();
@@ -70,11 +74,14 @@ Plan plan(uint32_t x, uint32_t y, uint32_t z, uint32_t slots, Slot* out /* [slot
 // Host side of the counters: the readback target and its bookkeeping (one in flight at a time).
 class OversizeReadback {
 public:
-    OversizeReadback() : words_(std::make_unique<uint32_t[]>(kStatsWords)) {}
+    explicit OversizeReadback(uint32_t interval = kDefaultReadbackInterval)
+        : words_(std::make_unique<uint32_t[]>(kStatsWords)), interval_(interval > 0 ? interval : 1u) {}
     // Publishes a landed readback; true when a new one may be issued (none in flight, rate limit met).
     bool poll_and_ready();
     // Fills the readback target for a new readback; returns the sequence number.
     uint32_t issue(uint64_t* dst_addr, uint64_t* done_addr);
+    uint32_t interval() const noexcept { return interval_; }
+    void set_interval(uint32_t interval) noexcept { interval_ = interval > 0 ? interval : 1u; }
 
 private:
     std::unique_ptr<uint32_t[]> words_;
@@ -82,6 +89,7 @@ private:
     uint32_t issued_ = 0;
     uint32_t consumed_ = 0;
     uint32_t since_ = 0;
+    uint32_t interval_ = kDefaultReadbackInterval;
 };
 // The process's readback state (the bridge thread polls and issues it).
 OversizeReadback& readback();

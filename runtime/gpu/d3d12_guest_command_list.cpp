@@ -703,6 +703,7 @@ struct CommandListAux {
     uint64_t resolves_emitted = 0;
     uint64_t resolves_fallback = 0;
     std::vector<ComputeReadbackDedup::ScopedRelease> compute_readback_leases;
+    ReadbackBufferCoalesceState last_buffer_readback{};
 
     static void trim_scratch(std::vector<uint8_t>& buf) noexcept {
         buf.clear();
@@ -756,6 +757,7 @@ struct CommandListAux {
         resolves_emitted = 0;
         resolves_fallback = 0;
         compute_readback_leases.clear();
+        last_buffer_readback.reset();
     }
 };
 
@@ -3512,15 +3514,17 @@ bool CommandList::readback_target(uint64_t va, uint64_t bytes, uint64_t* dst_add
 
 void CommandList::record_readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id,
                                   uint64_t va, uint64_t bytes) {
-    const size_t at = bridge_.Readback(opcode, payload, payload_bytes, resource_id);
-    if (at == SIZE_MAX) {
+    CommandListAux& aux = aux_of(this);
+    if (opcode == GpuOpcode::ReadbackBuffer && !readbacks_.empty() &&
+        aux.last_buffer_readback.try_coalesce(encoder_, readbacks_.back().seq_offset, readbacks_.back().retile,
+                                              readbacks_.back().bytes, payload, payload_bytes, va,
+                                              [](uint64_t gva, size_t len) { return com::guest_to_host(gva, len); })) {
         return;
     }
-    ReadbackRecord r;
-    r.seq_offset = at;  // seq is the payload's first field
-    r.guest_va = va;
-    r.bytes = bytes;
-    readbacks_.push_back(r);
+    const size_t at = bridge_.Readback(opcode, payload, payload_bytes, resource_id);
+    if (at == SIZE_MAX) return;
+    aux.last_buffer_readback.note_emitted(opcode, at, encoder_.size(), payload, payload_bytes, va);
+    readbacks_.push_back(ReadbackRecord{at, va, bytes, false, {}, 0, 0});
 }
 
 void CommandList::issue_readbacks() {
@@ -3648,13 +3652,9 @@ void CommandList::emit_compute_texture_readbacks() {
         if (at == SIZE_MAX) {
             continue;
         }
-        ReadbackRecord r;
-        r.seq_offset = at;
-        r.retile = true;
-        r.retile_plan = plan;
-        r.retile_cpu_va = cpu_va;
-        r.retile_texture_id = tt.resource_id;
-        readbacks_.push_back(r);
+        const uint16_t nb_flag = kGpuPacketFlagNonBlockingReadback;
+        encoder_.patch(at - sizeof(GpuPacketHeader) + offsetof(GpuPacketHeader, flags), &nb_flag, sizeof(nb_flag));
+        readbacks_.push_back(ReadbackRecord{at, 0, 0, true, plan, cpu_va, tt.resource_id});
         aux_of(this).compute_readback_leases.push_back(std::move(lease));
         device_->note_texture_readback_pending(tt.resource_id);
         count_work(Work::ComputeTextureReadbacks);

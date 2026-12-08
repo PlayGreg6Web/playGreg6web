@@ -255,6 +255,54 @@ void test_clamp_wgsl() {
           std::string::npos);
 }
 
+void test_oversize_readback_throttling() {
+    split::reset_for_testing();
+    CHECK(split::kDefaultReadbackInterval == 4096u);
+    split::OversizeReadback rb;
+    CHECK(rb.interval() == split::kDefaultReadbackInterval);
+
+    // First call is immediately ready (issued_ == 0).
+    CHECK(rb.poll_and_ready());
+    uint64_t dst_addr = 0;
+    uint64_t done_addr = 0;
+    CHECK(rb.issue(&dst_addr, &done_addr) == 1u);
+    CHECK(dst_addr != 0u && done_addr != 0u);
+
+    // While in flight, never becomes ready regardless of dispatch count.
+    for (uint32_t i = 0; i < split::kDefaultReadbackInterval + 64u; ++i) {
+        CHECK(!rb.poll_and_ready());
+    }
+
+    // Complete readback #1: consumes and publishes counters, then throttles for 4096 calls.
+    auto* words = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dst_addr));
+    words[0] = 3u;
+    words[1] = 131072u;
+    words[2] = 1u;
+    words[3] = 2u;
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(done_addr));
+    done->store(1u, std::memory_order_release);
+
+    for (uint32_t i = 1; i < split::kDefaultReadbackInterval; ++i) {
+        CHECK(!rb.poll_and_ready());
+    }
+    CHECK(rb.poll_and_ready());
+    const std::string js = split::report_json();
+    CHECK(js.find("\"oversize_commands\":3,") != std::string::npos);
+    CHECK(js.find("\"readbacks\":1,") != std::string::npos);
+
+    // Custom interval works and 0 clamps safely to 1.
+    rb.set_interval(0u);
+    CHECK(rb.interval() == 1u);
+    rb.set_interval(4u);
+    CHECK(rb.interval() == 4u);
+    CHECK(rb.issue(&dst_addr, &done_addr) == 2u);
+    done->store(2u, std::memory_order_release);
+    CHECK(!rb.poll_and_ready());
+    CHECK(!rb.poll_and_ready());
+    CHECK(!rb.poll_and_ready());
+    CHECK(rb.poll_and_ready());
+}
+
 }  // namespace
 
 int main() {
@@ -262,6 +310,7 @@ int main() {
     test_slots_for();
     test_clamp_wgsl();
     test_bridge_split_packets();
+    test_oversize_readback_throttling();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

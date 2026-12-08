@@ -40,18 +40,121 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "abi/playgta6_abi.h"
+#include "gpu/cmd_encoder.h"
 #include "gpu/compute_readback_dedup.h"
 
 namespace playgta6::gpu::d3d12_guest {
+
+// Tracks the most recently encoded ReadbackBuffer packet on a CommandList so immediately adjacent
+// contiguous buffer readbacks (same source buffer, same done_addr, contiguous src_offset, guest VA,
+// and host dst_addr, with no intervening packets encoded) can be coalesced in place by patching the
+// prior packet's `size` field without disturbing encoder framing or ro_pack_segments (#2419).
+struct ReadbackBufferCoalesceState {
+    // Cap coalesced readbacks at the browser staging pool's max pooled buffer (4 MiB) so coalescing
+    // stays on the pooled staging path instead of forcing unpooled allocations.
+    static constexpr uint64_t kMaxCoalescedBytes = 4ull * 1024ull * 1024ull;
+
+    bool valid = false;
+    size_t seq_offset = 0;   // byte offset of GpuReadbackBufferPayload inside CommandEncoder
+    size_t encoder_end = 0;  // encoder.size() immediately after that packet
+    uint32_t buffer_id = 0;
+    uint64_t src_offset = 0;
+    uint64_t size = 0;
+    uint64_t guest_va = 0;
+    uint64_t dst_addr = 0;
+    uint64_t done_addr = 0;
+
+    void reset() noexcept { valid = false; }
+
+    void note_emitted(GpuOpcode opcode, size_t payload_offset, size_t enc_end, const void* payload,
+                      uint32_t payload_bytes, uint64_t va) noexcept {
+        if (opcode != GpuOpcode::ReadbackBuffer || payload == nullptr ||
+            payload_bytes != sizeof(GpuReadbackBufferPayload)) {
+            valid = false;
+            return;
+        }
+        GpuReadbackBufferPayload p{};
+        std::memcpy(&p, payload, sizeof(p));
+        valid = true;
+        seq_offset = payload_offset;
+        encoder_end = enc_end;
+        buffer_id = p.buffer_id;
+        src_offset = p.src_offset;
+        size = p.size;
+        guest_va = va;
+        dst_addr = p.dst_addr;
+        done_addr = p.done_addr;
+    }
+
+    bool can_coalesce(size_t cur_encoder_size, size_t last_seq_offset, bool last_retile,
+                      const GpuReadbackBufferPayload& next, uint64_t next_va,
+                      uint64_t* merged_size_out) const noexcept {
+        if (!valid || last_retile || cur_encoder_size != encoder_end || last_seq_offset != seq_offset) {
+            return false;
+        }
+        if (next.buffer_id != buffer_id || next.done_addr != done_addr || next.size == 0) {
+            return false;
+        }
+        constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
+        if (next.size > kU64Max - size) {
+            return false;
+        }
+        const uint64_t merged = size + next.size;
+        if (merged > kMaxCoalescedBytes ||
+            merged > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return false;
+        }
+        if (src_offset > kU64Max - size || guest_va > kU64Max - size || dst_addr > kU64Max - size) {
+            return false;
+        }
+        if (next.src_offset != src_offset + size || next_va != guest_va + size ||
+            next.dst_addr != dst_addr + size) {
+            return false;
+        }
+        if (merged_size_out != nullptr) {
+            *merged_size_out = merged;
+        }
+        return true;
+    }
+
+    template <typename VerifyHostSpan>
+    bool try_coalesce(CommandEncoder& encoder, size_t last_seq_offset, bool last_retile, uint64_t& last_bytes,
+                      const void* payload, uint32_t payload_bytes, uint64_t next_va,
+                      VerifyHostSpan&& verify_host_span) {
+        if (payload == nullptr || payload_bytes != sizeof(GpuReadbackBufferPayload)) {
+            return false;
+        }
+        GpuReadbackBufferPayload next{};
+        std::memcpy(&next, payload, sizeof(next));
+        uint64_t merged = 0;
+        if (!can_coalesce(encoder.size(), last_seq_offset, last_retile, next, next_va, &merged)) {
+            return false;
+        }
+        if (verify_host_span(guest_va, static_cast<size_t>(merged)) !=
+            reinterpret_cast<void*>(static_cast<uintptr_t>(dst_addr))) {
+            return false;
+        }
+        if (!encoder.patch(seq_offset + offsetof(GpuReadbackBufferPayload, size), &merged, sizeof(merged))) {
+            return false;
+        }
+        last_bytes = merged;
+        size = merged;
+        return true;
+    }
+};
 
 // Categorises GPU -> CPU readbacks tracked in the non-blocking readback ring.
 enum class ReadbackKind : uint8_t {
@@ -242,6 +345,15 @@ public:
     uint64_t completed_count() const;
     size_t ring_capacity() const { return state_->ring_capacity_; }
 
+    // Non-blocking per-seq completion queries for targeted per-queue fence parking (#2419).
+    // `has_pending_up_to(seq)` returns true if any issued read-back <= `seq` has not yet been
+    // completed (or written off by timeout release). Returns false for seq == 0.
+    bool has_pending_up_to(uint64_t seq) const;
+    // Returns true if the specific sequence number `seq` has been reported in DoneBlock::slots
+    // (per-seq mode) or covered by the completion counter (count-only mode), even when an earlier
+    // seq is still in flight. Returns true for seq == 0 and false for unissued seq > issued.
+    bool is_seq_reported(uint64_t seq) const;
+
     // Optional consumer hint: wakes the background poller immediately with minimum latency.
     void notify();
 
@@ -249,6 +361,14 @@ public:
     // parked (run later by poll / the poller thread, in order) and true is returned; otherwise false
     // and the caller signals now.
     bool park(std::function<void()> release);
+
+    // Targeted per-queue signal parking (#2419): parks `release` only if read-backs up to
+    // `required_seq` are still pending (independent of higher-seq read-backs or other queues'
+    // parked signals). Returns false (caller signals immediately) if `required_seq == 0`, `!hold_`,
+    // or all read-backs <= `required_seq` are already complete. When parked, `poll()` / the poller
+    // releases this entry as soon as all seqs <= `required_seq` are completed (or written off),
+    // without head-of-line blocking behind entries that require a higher sequence number.
+    bool park_for_seq(std::function<void()> release, uint64_t required_seq);
 
     // Releases the parked signals whose read-backs completed (or logs diagnostic timeouts); returns
     // how many signals were released. Never blocks.
@@ -266,10 +386,11 @@ public:
 
 private:
     struct Parked {
-        uint64_t needed;  // completion count that releases it
+        uint64_t needed = 0;  // completion count / seq watermark that releases it
         std::chrono::steady_clock::time_point at;
         std::function<void()> release;
         bool warned = false;
+        bool targeted = false;  // true for park_for_seq: releases independently of higher-seq parked signals
     };
     struct PendingRange {
         uint64_t seq = 0;
@@ -377,9 +498,13 @@ private:
             std::memory_order_release);
     }
     static uint64_t peek_completed_locked(const State& st);
+    // True when `seq` (1-based) has been reported by the consumer in DoneBlock::slots (per-seq
+    // mode) or covered by the completion counter (count-only mode).
+    static bool is_seq_reported_locked(const State& st, uint64_t seq);
     // Highest seq such that it and every seq before it were reported in the per-seq slots.
     static uint64_t seq_prefix_locked(const State& st, uint64_t from);
     static void reset_seq_slots_locked(DoneBlock& block, uint64_t base_seq);
+    static void wake_poller(State& st) noexcept;
     static uint64_t completed_locked(State& st);
     static void collect_completed_nonblocking_locked(State& st,
                                                      std::vector<ReadyNonBlocking>& ready,

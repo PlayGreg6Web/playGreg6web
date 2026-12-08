@@ -3,10 +3,15 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "abi/playgta6_abi.h"
+#include "gpu/cmd_encoder.h"
 #include "gpu/compute_readback_dedup.h"
 #include "gpu/d3d12_readback.h"
 
@@ -278,6 +283,257 @@ void test_dedup_destroy_scoped_release_and_bounded_capacity() {
     CHECK(dedup.try_acquire(77, 0, 6));   // allowed on next present epoch 6
 }
 
+void test_nonblocking_abi_flag_and_coalesce_state() {
+    static_assert(playgta6::kGpuPacketFlagNonBlockingReadback == (1u << 0));
+    static_assert(sizeof(playgta6::GpuPacketHeader) == 8);
+
+    playgta6::gpu::CommandEncoder enc;
+    uint8_t host_buf[256] = {};
+    const uint64_t host_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_buf));
+    constexpr uint64_t kGuestBase = 0x400000ull;
+    constexpr uint64_t kDoneAddr = 0x10000ull;
+
+    playgta6::GpuReadbackBufferPayload p1{};
+    p1.buffer_id = 7u;
+    p1.src_offset = 16u;
+    p1.size = 32u;
+    p1.dst_addr = host_base;
+    p1.done_addr = kDoneAddr;
+
+    const size_t seq_offset = enc.size() + sizeof(playgta6::GpuPacketHeader);
+    enc.emit_packet(playgta6::GpuOpcode::ReadbackBuffer, &p1, sizeof(p1));
+    const size_t single_pkt_size = enc.size();
+
+    dg::ReadbackBufferCoalesceState coal;
+    coal.note_emitted(playgta6::GpuOpcode::ReadbackBuffer, seq_offset, enc.size(), &p1, sizeof(p1), kGuestBase);
+    uint64_t last_bytes = 32u;
+
+    auto verify_ok = [&](uint64_t gva, size_t len) -> void* {
+        if (gva < kGuestBase || gva - kGuestBase + len > sizeof(host_buf)) {
+            return nullptr;
+        }
+        return host_buf + (gva - kGuestBase);
+    };
+
+    // Contiguous second and third readbacks coalesce in place without growing the encoder.
+    playgta6::GpuReadbackBufferPayload p2 = p1;
+    p2.src_offset = 48u;
+    p2.size = 64u;
+    p2.dst_addr = host_base + 32u;
+    CHECK(coal.try_coalesce(enc, seq_offset, /*last_retile=*/false, last_bytes, &p2, sizeof(p2),
+                            kGuestBase + 32u, verify_ok));
+    CHECK(last_bytes == 96u);
+    CHECK(enc.size() == single_pkt_size);
+
+    playgta6::GpuReadbackBufferPayload p3 = p1;
+    p3.src_offset = 112u;
+    p3.size = 16u;
+    p3.dst_addr = host_base + 96u;
+    CHECK(coal.try_coalesce(enc, seq_offset, /*last_retile=*/false, last_bytes, &p3, sizeof(p3),
+                            kGuestBase + 96u, verify_ok));
+    CHECK(last_bytes == 112u);
+    CHECK(enc.size() == single_pkt_size);
+
+    playgta6::GpuReadbackBufferPayload decoded{};
+    std::memcpy(&decoded, enc.data() + seq_offset, sizeof(decoded));
+    CHECK(decoded.buffer_id == 7u && decoded.src_offset == 16u && decoded.size == 112u &&
+          decoded.dst_addr == host_base && decoded.done_addr == kDoneAddr);
+
+    // Non-contiguous src_offset, guest VA, host dst_addr, different buffer/done_addr, retile,
+    // host-span failure, and > kMaxCoalescedBytes must all refuse coalescing.
+    playgta6::GpuReadbackBufferPayload bad = p1;
+    bad.src_offset = 128u + 4u;
+    bad.size = 16u;
+    bad.dst_addr = host_base + 112u;
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 112u, verify_ok));
+
+    bad.src_offset = 128u;
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 116u, verify_ok));
+
+    bad.dst_addr = host_base + 116u;
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 112u, verify_ok));
+
+    bad.dst_addr = host_base + 112u;
+    bad.buffer_id = 8u;
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 112u, verify_ok));
+
+    bad.buffer_id = 7u;
+    bad.done_addr = kDoneAddr + 16u;
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 112u, verify_ok));
+
+    bad.done_addr = kDoneAddr;
+    CHECK(!coal.try_coalesce(enc, seq_offset, /*last_retile=*/true, last_bytes, &bad, sizeof(bad),
+                             kGuestBase + 112u, verify_ok));
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 112u,
+                             [](uint64_t, size_t) -> void* { return nullptr; }));
+
+    bad.size = dg::ReadbackBufferCoalesceState::kMaxCoalescedBytes;
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 112u,
+                             [&](uint64_t, size_t) -> void* { return host_buf; }));
+
+    // Any intervening packet in CommandEncoder breaks coalescing.
+    bad.size = 16u;
+    enc.nop();
+    CHECK(!coal.try_coalesce(enc, seq_offset, false, last_bytes, &bad, sizeof(bad), kGuestBase + 112u, verify_ok));
+    CHECK(last_bytes == 112u);
+
+    coal.reset();
+    CHECK(!coal.valid);
+}
+
+void test_park_for_seq_per_queue_and_out_of_order() {
+    dg::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+
+    CHECK(!gate.has_pending_up_to(0));
+    CHECK(!gate.has_pending_up_to(1));
+    CHECK(gate.is_seq_reported(0));
+    CHECK(!gate.is_seq_reported(1));
+
+    const uint64_t s1 = gate.issue64(0, 16, dg::ReadbackKind::Buffer, 1);
+    const uint64_t s2 = gate.issue64(0, 16, dg::ReadbackKind::Buffer, 2);
+    const uint64_t s3 = gate.issue64(0, 16, dg::ReadbackKind::Buffer, 3);
+    const uint64_t s4 = gate.issue64(0, 16, dg::ReadbackKind::Buffer, 4);
+    CHECK(s1 == 1 && s2 == 2 && s3 == 3 && s4 == 4);
+    CHECK(gate.has_pending_up_to(1) && gate.has_pending_up_to(2) && gate.has_pending_up_to(4));
+    CHECK(gate.has_pending_up_to(99));  // clamped to issued_ = 4
+
+    // required_seq == 0 never parks even while other queues have pending readbacks.
+    bool q0_ran = false;
+    CHECK(!gate.park_for_seq([&] { q0_ran = true; }, 0));
+    CHECK(!q0_ran && gate.stats().signals_pending == 0);
+
+    // Queue A parks behind seq 4; Queue B parks behind seq 2 (placed behind A in parked_).
+    std::mutex order_mu;
+    std::vector<int> released_order;
+    auto push_order = [&](int tag) {
+        std::lock_guard<std::mutex> lk(order_mu);
+        released_order.push_back(tag);
+    };
+    auto wait_order_size = [&](size_t want) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lk(order_mu);
+                if (released_order.size() >= want) {
+                    return true;
+                }
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            gate.poll();
+            std::this_thread::yield();
+        }
+    };
+    CHECK(gate.park_for_seq([&] { push_order(40); }, s4));
+    CHECK(gate.park_for_seq([&] { push_order(20); }, s2));
+    CHECK(gate.stats().signals_pending == 2);
+
+    // Out-of-order per-seq completion: seq 2 finishes before seq 1 -> neither fence releases yet,
+    // because seq 1 <= 2 has not landed yet.
+    report_done_seq(gate.done_address(), s2);
+    CHECK(gate.is_seq_reported(s2));
+    CHECK(!gate.is_seq_reported(s1));
+    CHECK(gate.has_pending_up_to(s2));
+    CHECK(gate.poll() == 0);
+    {
+        std::lock_guard<std::mutex> lk(order_mu);
+        CHECK(released_order.empty());
+    }
+
+    // Now seq 1 lands -> all seqs <= 2 are reported! Queue B releases immediately without waiting
+    // behind Queue A (which still waits for seq 3 & 4).
+    report_done_seq(gate.done_address(), s1);
+    gate.notify();
+    CHECK(gate.is_seq_reported(s1));
+    CHECK(!gate.has_pending_up_to(s2));
+    CHECK(gate.has_pending_up_to(s3));
+    CHECK(wait_order_size(1));
+    {
+        std::lock_guard<std::mutex> lk(order_mu);
+        CHECK(released_order.size() == 1 && released_order[0] == 20);
+    }
+    CHECK(gate.stats().signals_pending == 1);
+
+    // Queue C with required_seq <= 2 does NOT park even while Queue A (required_seq = 4) is parked!
+    bool qc_ran = false;
+    CHECK(!gate.park_for_seq([&] { qc_ran = true; }, s2));
+    CHECK(!qc_ran && gate.stats().signals_pending == 1);
+
+    // Untargeted park() entries stay strictly FIFO behind earlier untargeted entries.
+    CHECK(gate.park([&] { push_order(41); }));
+    CHECK(gate.park([&] { push_order(42); }));
+    CHECK(gate.stats().signals_pending == 3);
+
+    // Report seq 4 before seq 3: still held until seq 3 completes.
+    report_done_seq(gate.done_address(), s4);
+    CHECK(gate.is_seq_reported(s4) && !gate.is_seq_reported(s3));
+    CHECK(gate.has_pending_up_to(s4));
+    CHECK(gate.poll() == 0);
+
+    report_done_seq(gate.done_address(), s3);
+    gate.notify();
+    CHECK(!gate.has_pending_up_to(s4));
+    CHECK(wait_order_size(4));
+    {
+        std::lock_guard<std::mutex> lk(order_mu);
+        CHECK(released_order.size() == 4 && released_order[1] == 40 && released_order[2] == 41 &&
+              released_order[3] == 42);
+    }
+    CHECK(gate.stats().signals_pending == 0);
+
+    // Same-target ordering: an incoming park_for_seq(s5) drains earlier ready signals for <= s5
+    // before returning false so signal ordering on the same queue is preserved.
+    const uint64_t s5 = gate.issue64(0, 16, dg::ReadbackKind::Buffer, 5);
+    std::mutex same_mu;
+    std::vector<int> q_same;
+    auto push_same = [&](int v) {
+        std::lock_guard<std::mutex> lk(same_mu);
+        q_same.push_back(v);
+    };
+    CHECK(gate.park_for_seq([&] { push_same(1); }, s5));
+    CHECK(gate.park_for_seq([&] { push_same(2); }, s5));
+    report_done_seq(gate.done_address(), s5);
+    if (!gate.park_for_seq([&] { push_same(3); }, s5)) {
+        push_same(3);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lk(same_mu);
+            if (q_same.size() >= 3) {
+                break;
+            }
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        gate.poll();
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard<std::mutex> lk(same_mu);
+        CHECK(q_same.size() == 3 && q_same[0] == 1 && q_same[1] == 2 && q_same[2] == 3);
+    }
+
+    // Timeout release works cleanly with park_for_seq as well.
+    {
+        dg::ReadbackGate tg(/*hold=*/true, std::chrono::milliseconds(10));
+        tg.set_release_on_timeout(true, std::chrono::milliseconds(20));
+        const uint64_t ts = tg.issue64(0, 8, dg::ReadbackKind::Buffer, 9);
+        std::atomic<int> released{0};
+        CHECK(tg.park_for_seq([&] { released.fetch_add(1, std::memory_order_acq_rel); }, ts));
+        const auto t_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (released.load(std::memory_order_acquire) == 0 &&
+               std::chrono::steady_clock::now() < t_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(released.load(std::memory_order_acquire) == 1);
+        CHECK(tg.stats().timed_out_releases >= 1);
+        CHECK(!tg.has_pending_up_to(ts));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -286,6 +542,8 @@ int main() {
     test_nonblocking_reset_and_destructor_no_leaks_or_deadlock();
     test_dedup_epoch_and_in_flight_rules();
     test_dedup_destroy_scoped_release_and_bounded_capacity();
+    test_nonblocking_abi_flag_and_coalesce_state();
+    test_park_for_seq_per_queue_and_out_of_order();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_compute_readback_dedup: %d failure(s)\n", g_failures);
         return 1;

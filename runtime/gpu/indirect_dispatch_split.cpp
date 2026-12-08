@@ -15,8 +15,6 @@ std::atomic<uint32_t> g_published[kStatsWords] = {};
 std::atomic<uint64_t> g_readbacks{0};
 std::atomic<uint64_t> g_split_executions{0};
 std::atomic<uint64_t> g_split_dispatches{0};
-// A readback ends the open pass on the browser path: issue one per this many dispatch executions.
-constexpr uint32_t kReadbackInterval = 256;
 
 bool env_enabled() {
     static const bool on = [] {
@@ -76,7 +74,7 @@ bool OversizeReadback::poll_and_ready() {
         }
         g_readbacks.fetch_add(1, std::memory_order_relaxed);
     }
-    return ++since_ >= kReadbackInterval || issued_ == 0;
+    return ++since_ >= interval_ || issued_ == 0;
 }
 
 uint32_t OversizeReadback::issue(uint64_t* dst_addr, uint64_t* done_addr) {
