@@ -13,6 +13,10 @@
   const MAX_POOLED_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB
   const DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024; // 16 MiB
   const DEFAULT_MAX_BUFFERS_PER_BUCKET = 8;
+  const DEFAULT_SLAB_MIN_BYTES = 256 * 1024; // 256 KiB
+  const DEFAULT_SLAB_MAX_BYTES = 4 * 1024 * 1024; // 4 MiB
+  const DEFAULT_SLAB_MAX_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB
+  const DEFAULT_SLAB_MAX_BUFFERS_PER_BUCKET = 16;
 
   const BUFFER_USAGE_FALLBACK = Object.freeze({
     MAP_READ: 0x0001,
@@ -355,6 +359,15 @@
     }
 
     /**
+     * Current device-invalidation generation counter.
+     *
+     * @returns {number}
+     */
+    getGeneration() {
+      return this._generation;
+    }
+
+    /**
      * Return pool telemetry counters.
      */
     getStats() {
@@ -376,14 +389,35 @@
     return new ReadbackStagingPool(options);
   }
 
+  function createReadbackSlabPool(options = null) {
+    const opts = options && typeof options === 'object' ? options : null;
+    return new ReadbackStagingPool({
+      minBucketBytes:
+        opts && opts.minBucketBytes !== undefined ? opts.minBucketBytes : DEFAULT_SLAB_MIN_BYTES,
+      maxBufferBytes:
+        opts && opts.maxBufferBytes !== undefined ? opts.maxBufferBytes : DEFAULT_SLAB_MAX_BYTES,
+      maxTotalBytes:
+        opts && opts.maxTotalBytes !== undefined ? opts.maxTotalBytes : DEFAULT_SLAB_MAX_TOTAL_BYTES,
+      maxBuffersPerBucket:
+        opts && opts.maxBuffersPerBucket !== undefined
+          ? opts.maxBuffersPerBucket
+          : DEFAULT_SLAB_MAX_BUFFERS_PER_BUCKET,
+    });
+  }
+
   const exportedApi = Object.freeze({
     ReadbackStagingPool,
     createReadbackStagingPool,
+    createReadbackSlabPool,
     computeReadbackBucketSize,
     MIN_BUCKET_BYTES,
     MAX_POOLED_BUFFER_BYTES,
     DEFAULT_MAX_TOTAL_BYTES,
     DEFAULT_MAX_BUFFERS_PER_BUCKET,
+    DEFAULT_SLAB_MIN_BYTES,
+    DEFAULT_SLAB_MAX_BYTES,
+    DEFAULT_SLAB_MAX_TOTAL_BYTES,
+    DEFAULT_SLAB_MAX_BUFFERS_PER_BUCKET,
   });
 
   if (root && typeof root === 'object') {

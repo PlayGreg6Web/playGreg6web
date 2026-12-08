@@ -74,7 +74,7 @@ function mockDevice() {
         const from = (src.origin.y + y) * t.rowBytes + src.origin.x * t.texelBytes;
         dst.buffer.contents.set(
           t.contents.subarray(from, from + size.width * t.texelBytes),
-          y * dst.bytesPerRow
+          (dst.offset || 0) + y * dst.bytesPerRow
         );
       }
     },
@@ -163,9 +163,10 @@ test('out-of-order map completions each report their own seq; a recorded copy ev
   for (const seq of [1, 2, 3]) {
     processor._handleReadback(OPCODES.READBACK_BUFFER,
       bufferPayload({ seq, bufferId: 5, srcOffset: 0, size: 4, dstAddr: 1000 + seq * 16, doneAddr: 64 }), 0, 40);
+    const cmds = processor._passCommands.splice(0).filter((c) => c.type === 'readback');
+    for (const c of cmds) c.run({ encoder, endPass: () => {} });
+    processor._startRecordedReadbacks(true);
   }
-  for (const c of processor._passCommands.filter((c) => c.type === 'readback')) c.run({ encoder, endPass: () => {} });
-  processor._startRecordedReadbacks(true);
   resolvers[2].resolve();  // seq 3 maps first
   resolvers[1].reject(new Error('lost'));  // seq 2 fails
   await new Promise((r) => setTimeout(r, 0));

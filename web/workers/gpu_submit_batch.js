@@ -50,6 +50,7 @@
       this._log = typeof opts.log === 'function' ? opts.log : null;
       this._now = typeof opts.now === 'function' ? opts.now : nowMs;
       this._getFrame = typeof opts.getFrame === 'function' ? opts.getFrame : () => 0;
+      this._processor = opts.processor && typeof opts.processor === 'object' ? opts.processor : null;
       this._windowStart = -1;
       this._windowFrame = 0;
       this.stats = this._zeroStats();
@@ -111,7 +112,35 @@
     flush(reason) {
       if (this.pending.length === 0) return false;
       this._submit(this._take(reason));
+      this._startPendingReadbacks(reason);
       return true;
+    }
+
+    /**
+     * Immediately start mapAsync for readbacks whose copy command buffers were just submitted,
+     * skipping only if an unsubmitted open encoder currently owns a recorded readback.
+     */
+    _startPendingReadbacks(reason) {
+      const processor = this._processor;
+      if (
+        !processor ||
+        !Array.isArray(processor._recordedReadbacks) ||
+        processor._recordedReadbacks.length === 0 ||
+        typeof processor._startRecordedReadbacks !== 'function'
+      ) {
+        return;
+      }
+      if (reason !== 'full' && reason !== 'end' && reason !== 'destroy') {
+        const ps = processor._presentState;
+        const openEnc = ps && ps.encoder && ps.encoder !== ps.lastFinishedEncoder ? ps.encoder : null;
+        if (openEnc) {
+          const list = processor._recordedReadbacks;
+          for (let i = 0; i < list.length; i += 1) {
+            if (list[i] && list[i].encoder === openEnc) return;
+          }
+        }
+      }
+      processor._startRecordedReadbacks(true);
     }
 
     _take(reason) {
@@ -192,6 +221,7 @@
       log: opts.log || (typeof console !== 'undefined' ? (line) => console.warn(line) : null),
       now: opts.now,
       getFrame: () => (typeof processor.frameCount === 'number' ? processor.frameCount : 0),
+      processor,
     });
     batcher.wrapQueue();
     wrapProcessor(processor, batcher);

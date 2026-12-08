@@ -21,22 +21,24 @@
     COPY_DST: 0x0008,
   });
 
-  function resolveReadbackStagingPoolModule() {
-    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6ReadbackStagingPool) {
-      return globalThis.PlayGta6ReadbackStagingPool;
-    }
+  function resolveOptionalReadbackSibling(globalName, relPath) {
+    if (typeof globalThis !== 'undefined' && globalThis[globalName]) return globalThis[globalName];
     try {
       if (typeof importScripts === 'function') {
-        importScripts('./readback_staging_pool.js');
-        return (typeof globalThis !== 'undefined' && globalThis.PlayGta6ReadbackStagingPool) || null;
+        importScripts(relPath);
+        return (typeof globalThis !== 'undefined' && globalThis[globalName]) || null;
       }
-      if (typeof require === 'function') {
-        return require('./readback_staging_pool.js');
-      }
-    } catch (_) {
-      // Optional sibling module; falls back to direct createBuffer/destroy.
-    }
+      if (typeof require === 'function') return require(relPath);
+    } catch (_) {}
     return null;
+  }
+
+  function resolveReadbackStagingPoolModule() {
+    return resolveOptionalReadbackSibling('PlayGta6ReadbackStagingPool', './readback_staging_pool.js');
+  }
+
+  function resolveReadbackSlabBatcherModule() {
+    return resolveOptionalReadbackSibling('PlayGta6ReadbackSlabBatcher', './readback_slab_batcher.js');
   }
 
   const TEXTURE_USAGE_FALLBACK = Object.freeze({
@@ -2726,183 +2728,177 @@
 
     _getReadbackStagingPool(host) {
       const target = host || this;
-      if (target._readbackStagingPool) {
-        return target._readbackStagingPool;
-      }
+      if (target._readbackStagingPool) return target._readbackStagingPool;
       const mod = resolveReadbackStagingPoolModule();
-      if (!mod || typeof mod.createReadbackStagingPool !== 'function') {
-        return null;
-      }
+      if (!mod || typeof mod.createReadbackStagingPool !== 'function') return null;
       target._readbackStagingPool = mod.createReadbackStagingPool();
       return target._readbackStagingPool;
     }
 
-    recordReadbackCopy(host, pc, req) {
-      pc.endPass();
-      if (host._recordedReadbacks.length >= MAX_PENDING_READBACKS) {
-        // #2419: the runtime counts every read-back; one dropped without its completion would park
-        // the fence behind it until the runtime's release timeout. Complete it as failed instead.
-        const evicted = host._recordedReadbacks.shift();
-        if (evicted) {
-          if (evicted.staging) {
-            defaultSafeDestroy(evicted.staging);
-            evicted.staging = null;
-            evicted.stagingBucketSize = 0;
-            evicted.layout = null;
-          }
-          this.failReadback(host, evicted.req);
-          if (host.readbackStats) {
-            host.readbackStats.evicted = (host.readbackStats.evicted || 0) + 1;
-          }
-        }
-      }
-      const entry = { req, staging: null, stagingBucketSize: 0, layout: null };
-      host._recordedReadbacks.push(entry);
-      const encoder = pc.encoder;
+    _getReadbackSlabBatcher(host) {
+      const target = host || this;
+      if (target._readbackSlabBatcher) return target._readbackSlabBatcher;
+      const mod = resolveReadbackSlabBatcherModule();
+      if (!mod || typeof mod.createReadbackSlabBatcher !== 'function') return null;
+      target._readbackSlabBatcher = mod.createReadbackSlabBatcher();
+      return target._readbackSlabBatcher;
+    }
+
+    _acquireFallbackReadbackStaging(host, byteLength) {
       const pool = this._getReadbackStagingPool(host);
+      if (pool) return pool.acquire(host.device, byteLength);
       const usage =
         (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.MAP_READ : BUFFER_USAGE_FALLBACK.MAP_READ) |
         (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : BUFFER_USAGE_FALLBACK.COPY_DST);
+      return host.device.createBuffer({ size: byteLength, usage });
+    }
+
+    recordReadbackCopy(host, pc, req) {
+      pc.endPass();
+      const batcher = this._getReadbackSlabBatcher(host);
+      if (host._recordedReadbacks.length >= MAX_PENDING_READBACKS) {
+        // #2419: the runtime counts every read-back; complete evicted entries as failed so fences never hang.
+        const evicted = host._recordedReadbacks.shift();
+        if (evicted) {
+          if (evicted.slab && batcher) {
+            batcher.evictEntry(evicted.slab, evicted.slabEntry, defaultSafeDestroy);
+            evicted.slab = null;
+            evicted.slabEntry = null;
+          } else if (evicted.staging) {
+            defaultSafeDestroy(evicted.staging);
+            evicted.staging = null;
+            evicted.stagingBucketSize = 0;
+          }
+          evicted.layout = null;
+          evicted.encoder = null;
+          this.failReadback(host, evicted.req);
+          if (host.readbackStats) host.readbackStats.evicted = (host.readbackStats.evicted || 0) + 1;
+        }
+      }
+      const entry = { req, staging: null, stagingBucketSize: 0, layout: null, slab: null, slabEntry: null, encoder: null };
+      host._recordedReadbacks.push(entry);
+      const encoder = pc.encoder;
+      if (!encoder) return;
       if (req.kind === 'buffer') {
         const src = host.buffers.get(req.bufferId);
-        if (!src || src.destroyed === true || !encoder) return;
+        if (!src || src.destroyed === true) return;
         const layout = readbackStagingLayout(req);
         if (typeof src.size === 'number' && layout.copyOffset + layout.stagingSize > src.size) {
           layout.stagingSize = Math.max(0, src.size - layout.copyOffset) & ~3;
         }
         if (layout.stagingSize <= 0 || layout.skip + req.size > layout.stagingSize) return;
-        const staging = pool
-          ? pool.acquire(host.device, layout.stagingSize)
-          : host.device.createBuffer({ size: layout.stagingSize, usage });
+        if (batcher && batcher.shouldUseSlab(host, encoder, layout.stagingSize)) {
+          const alloc = batcher.allocate(host.device, encoder, req, layout, 4);
+          if (alloc) {
+            encoder.copyBufferToBuffer(src, layout.copyOffset, alloc.buffer, alloc.offset, layout.stagingSize);
+            entry.slab = alloc.slab;
+            entry.slabEntry = alloc.slabEntry;
+            entry.encoder = encoder;
+            return;
+          }
+        }
+        const staging = this._acquireFallbackReadbackStaging(host, layout.stagingSize);
         if (!staging) return;
         encoder.copyBufferToBuffer(src, layout.copyOffset, staging, 0, layout.stagingSize);
         entry.staging = staging;
         entry.stagingBucketSize = typeof staging.size === 'number' ? staging.size : layout.stagingSize;
         entry.layout = layout;
+        entry.encoder = encoder;
         return;
       }
       const tex = host.textures.get(req.textureId);
-      if (!tex || tex.destroyed === true || !encoder) return;
+      if (!tex || tex.destroyed === true) return;
       const layout = readbackStagingLayout(req, textureFormatBlockHeight(tex.format));
       if (!(layout.rowBytes > 0) || layout.rowBytes > req.bytesPerRow) return;
-      const staging = pool
-        ? pool.acquire(host.device, layout.stagingSize)
-        : host.device.createBuffer({ size: layout.stagingSize, usage });
+      const texSrc = { texture: tex, mipLevel: req.mipLevel, origin: { x: req.originX, y: req.originY, z: req.originZ } };
+      const copySize = { width: req.width, height: req.height, depthOrArrayLayers: Math.max(1, req.depthOrLayers) };
+      if (batcher && batcher.shouldUseSlab(host, encoder, layout.stagingSize)) {
+        const alloc = batcher.allocate(host.device, encoder, req, layout, 256);
+        if (alloc) {
+          encoder.copyTextureToBuffer(
+            texSrc,
+            { buffer: alloc.buffer, offset: alloc.offset, bytesPerRow: layout.stagingRow, rowsPerImage: layout.stagingRowsPerImage },
+            copySize
+          );
+          entry.slab = alloc.slab;
+          entry.slabEntry = alloc.slabEntry;
+          entry.encoder = encoder;
+          return;
+        }
+      }
+      const staging = this._acquireFallbackReadbackStaging(host, layout.stagingSize);
       if (!staging) return;
       encoder.copyTextureToBuffer(
-        { texture: tex, mipLevel: req.mipLevel, origin: { x: req.originX, y: req.originY, z: req.originZ } },
+        texSrc,
         { buffer: staging, bytesPerRow: layout.stagingRow, rowsPerImage: layout.stagingRowsPerImage },
-        { width: req.width, height: req.height, depthOrArrayLayers: Math.max(1, req.depthOrLayers) }
+        copySize
       );
       entry.staging = staging;
       entry.stagingBucketSize = typeof staging.size === 'number' ? staging.size : layout.stagingSize;
       entry.layout = layout;
+      entry.encoder = encoder;
     }
 
     startRecordedReadbacks(host, submitted) {
       const entries = host._recordedReadbacks;
-      if (!Array.isArray(entries) || entries.length === 0) {
-        return;
-      }
+      if (!Array.isArray(entries) || entries.length === 0) return;
       host._recordedReadbacks = [];
       const stagingPool = host._readbackStagingPool || null;
+      const batcher = this._getReadbackSlabBatcher(host);
+      if (batcher) {
+        batcher.startBatch(host, entries, submitted, stagingPool, defaultSafeDestroy);
+        return;
+      }
       const mapRead = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
         let finished = false;
-        let countedInFlight = false;
+        let counted = false;
         const finish = (pieces) => {
           if (finished) return;
           finished = true;
-          if (countedInFlight) {
-            countedInFlight = false;
-            host._inFlightReadbackMaps = Math.max(0, (host._inFlightReadbackMaps || 0) - 1);
-          }
+          if (counted) { counted = false; host._inFlightReadbackMaps = Math.max(0, (host._inFlightReadbackMaps || 0) - 1); }
           let ok = false;
-          try {
-            ok = deliverReadback(host._guestMemory, entry.req, pieces);
-          } catch (_) {
-            // A bad destination must still advance the completion counter.
-            deliverReadback(host._guestMemory, entry.req, null);
-          }
-          if (ok) {
-            host.readbackStats.delivered += 1;
-            host.readbackStats.bytes += entry.req.size;
-          } else {
-            host.readbackStats.failed += 1;
-          }
+          try { ok = deliverReadback(host._guestMemory, entry.req, pieces); }
+          catch (_) { deliverReadback(host._guestMemory, entry.req, null); }
+          if (ok) { host.readbackStats.delivered += 1; host.readbackStats.bytes += entry.req.size; }
+          else { host.readbackStats.failed += 1; }
           if (host._rbTrace) host._rbTrace.noteDelivered();
-          if (
-            !(host._inFlightReadbackMaps > 0) &&
-            host.asyncPipelineCache &&
-            typeof host.asyncPipelineCache.notifyExternalReady === 'function'
-          ) {
-            host.asyncPipelineCache.notifyExternalReady();
-          }
-          if (
-            !(host._inFlightReadbackMaps > 0) &&
-            host._rangedShaderWaitingForReadbacks === true &&
-            typeof host._scheduleRangedShaderCompilePump === 'function'
-          ) {
-            host._rangedShaderWaitingForReadbacks = false;
-            host._rangedShaderReadbackYieldStartMs = 0;
-            host._scheduleRangedShaderCompilePump(true, 0);
+          if (!(host._inFlightReadbackMaps > 0)) {
+            if (host.asyncPipelineCache && typeof host.asyncPipelineCache.notifyExternalReady === 'function') host.asyncPipelineCache.notifyExternalReady();
+            if (host._rangedShaderWaitingForReadbacks === true && typeof host._scheduleRangedShaderCompilePump === 'function') {
+              host._rangedShaderWaitingForReadbacks = false;
+              host._rangedShaderReadbackYieldStartMs = 0;
+              host._scheduleRangedShaderCompilePump(true, 0);
+            }
           }
         };
         const staging = entry.staging;
-        const stagingBucketSize = entry.stagingBucketSize || 0;
-        entry.staging = null;
-        entry.stagingBucketSize = 0;
-        if (!submitted || !staging || typeof staging.mapAsync !== 'function') {
-          entry.layout = null;
-          finish(null);
-          if (staging && typeof staging.destroy === 'function') {
-            defaultSafeDestroy(staging);
-          }
-          continue;
-        }
+        const bucketSize = entry.stagingBucketSize || 0;
         const layout = entry.layout;
-        entry.layout = null;
-        host._inFlightReadbackMaps = (host._inFlightReadbackMaps || 0) + 1;
-        countedInFlight = true;
-        let mapPromise;
-        try {
-          mapPromise = staging.mapAsync(mapRead);
-        } catch (_) {
-          defaultSafeDestroy(staging);
+        entry.staging = null; entry.stagingBucketSize = 0; entry.layout = null; entry.encoder = null;
+        if (!submitted || !staging || typeof staging.mapAsync !== 'function') {
           finish(null);
+          if (staging) defaultSafeDestroy(staging);
           continue;
         }
-        Promise.resolve(mapPromise).then(
+        host._inFlightReadbackMaps = (host._inFlightReadbackMaps || 0) + 1;
+        counted = true;
+        let p;
+        try { p = staging.mapAsync(mapRead); } catch (_) { defaultSafeDestroy(staging); finish(null); continue; }
+        Promise.resolve(p).then(
           () => {
-            let pieces = null;
-            try {
-              const mapped = new Uint8Array(staging.getMappedRange());
-              pieces = readbackPieces(entry.req, layout, mapped);
-              finish(pieces);
-            } catch (err) {
-              if (typeof host._recordOpValidationError === 'function') {
-                host._recordOpValidationError('Readback', err);
-              }
+            try { finish(readbackPieces(entry.req, layout, new Uint8Array(staging.getMappedRange()))); }
+            catch (err) {
+              if (typeof host._recordOpValidationError === 'function') host._recordOpValidationError('Readback', err);
               finish(null);
             }
             let unmapped = false;
-            try {
-              staging.unmap();
-              unmapped = true;
-            } catch (_) {
-              // Ignore teardown errors.
-            }
-            if (unmapped && stagingPool) {
-              stagingPool.release(staging, stagingBucketSize);
-            } else {
-              defaultSafeDestroy(staging);
-            }
+            try { staging.unmap(); unmapped = true; } catch (_) {}
+            if (unmapped && stagingPool) stagingPool.release(staging, bucketSize);
+            else defaultSafeDestroy(staging);
           },
-          () => {
-            defaultSafeDestroy(staging);
-            finish(null);
-          }
+          () => { defaultSafeDestroy(staging); finish(null); }
         );
       }
     }
@@ -2910,14 +2906,8 @@
     /** #2419: completes a read-back that will never be copied (no bytes) so its count advances. */
     failReadback(host, req) {
       if (!req) return;
-      try {
-        deliverReadback(host && host._guestMemory, req, null);
-      } catch (_) {
-        // Memory gone (teardown): nothing waits any more.
-      }
-      if (host && host.readbackStats) {
-        host.readbackStats.failed += 1;
-      }
+      try { deliverReadback(host && host._guestMemory, req, null); } catch (_) {}
+      if (host && host.readbackStats) host.readbackStats.failed += 1;
     }
 
     destroyPendingReadbacks(host, safeDestroy = defaultSafeDestroy) {
@@ -2927,10 +2917,18 @@
       if (Array.isArray(target._recordedReadbacks) && target._recordedReadbacks.length > 0) {
         for (let i = 0; i < target._recordedReadbacks.length; i += 1) {
           const entry = target._recordedReadbacks[i];
-          destroyFn(entry && entry.staging);
-          if (entry) this.failReadback(target, entry.req);
+          if (entry && entry.slab) {
+            if (entry.slab.buffer) { destroyFn(entry.slab.buffer); entry.slab.buffer = null; }
+            entry.slab.encoder = null; entry.slab = null; entry.slabEntry = null;
+          } else if (entry && entry.staging) {
+            destroyFn(entry.staging); entry.staging = null;
+          }
+          if (entry) { entry.encoder = null; this.failReadback(target, entry.req); }
         }
         target._recordedReadbacks = [];
+      }
+      if (target._readbackSlabBatcher && typeof target._readbackSlabBatcher.destroyAll === 'function') {
+        target._readbackSlabBatcher.destroyAll(destroyFn);
       }
       if (target._readbackStagingPool && typeof target._readbackStagingPool.destroyAll === 'function') {
         target._readbackStagingPool.destroyAll(destroyFn);

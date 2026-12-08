@@ -99,9 +99,33 @@
       const cmd = cmds[i];
       if (!cmd) continue;
       const type = cmd.type;
-      if (type === 'readback' || type === 'copyBuffer') {
+      if (
+        type === 'readback' ||
+        type === 'copyBuffer' ||
+        type === 'copyBufferToTexture' ||
+        type === 'resolveQuerySet' ||
+        type === 'queryResolve'
+      ) {
         inOffscreenRenderPass = false;
         inComputePass = false;
+        continue;
+      }
+      if (type === 'copyTexture') {
+        inOffscreenRenderPass = false;
+        inComputePass = false;
+        const cp = cmd.copyParams;
+        if (cp && (cp.srcId === SWAPCHAIN_TEXTURE_ID || cp.dstId === SWAPCHAIN_TEXTURE_ID)) {
+          return true;
+        }
+        continue;
+      }
+      if (type === 'clearTexture') {
+        inOffscreenRenderPass = false;
+        inComputePass = false;
+        if (cmd.textureId === SWAPCHAIN_TEXTURE_ID) return true;
+        continue;
+      }
+      if (type === 'visualProbePendingSkip') {
         continue;
       }
       if (type === 'setComputePipeline' || type === 'dispatchCompute' || type === 'dispatchIndirect') {
@@ -158,6 +182,19 @@
         continue;
       }
       if (typeof cmd.run === 'function') {
+        const metaKind = cmd._wgpuMeta && cmd._wgpuMeta.kind;
+        if (
+          metaKind === 'CopyTexture' ||
+          metaKind === 'CopyTextureTranscode' ||
+          metaKind === 'OrderedWriteTexture' ||
+          metaKind === 'ClearTexture' ||
+          metaKind === 'ResolveQuerySet' ||
+          metaKind === 'CopyBuffer'
+        ) {
+          inOffscreenRenderPass = false;
+          inComputePass = false;
+          continue;
+        }
         return true;
       }
     }
@@ -1431,6 +1468,7 @@
     canResolverHandleAliasOnEncoder,
     clampViewportValues,
     clampScissorValues,
+    readbackFlushNeedsSwapchain,
   };
 
   if (root && typeof root === 'object') {
