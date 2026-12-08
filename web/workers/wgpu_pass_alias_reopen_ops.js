@@ -378,6 +378,28 @@
       }
     };
 
+    // Dynamic offsets the pass applied to the groups a split / reopen rebinds (#2419). An alias-remapped
+    // group (a dynamic uniform copied to a small scratch buffer) was bound with that slot's offset
+    // zeroed; rebinding it with ps.activeGroupDynamicOffsets would apply the guest's ring offset to
+    // the scratch buffer (validation error, whole command buffer dropped). Fills only slots holding a
+    // group other than the guest's own, before _resetActivePassState clears the record; null if none.
+    TargetProto._snapshotSubstituteDynamicOffsets = function _snapshotSubstituteDynamicOffsets(processor, savedBgs, out) {
+      const ps = processor._presentState;
+      const aps = processor._activePassState;
+      const dyns = aps && Array.isArray(aps.bindGroupDynamicOffsets) ? aps.bindGroupDynamicOffsets : null;
+      let any = false;
+      for (let g = 0; g < 4; g += 1) {
+        out[g] = null;
+        const bg = savedBgs[g];
+        const d = dyns ? dyns[g] : null;
+        if (!bg || !d || !(d.count > 0)) continue;
+        if (ps && ps.activeGroupBindGroups && ps.activeGroupBindGroups[g] === bg) continue;
+        out[g] = d.values.slice(0, d.count);
+        any = true;
+      }
+      return any ? out : null;
+    };
+
     // Ends the active compute pass, runs `between(encoder)` outside any pass (false aborts), and opens
     // a new compute pass with the same pipeline and bind groups. Returns the new pass, or null.
     TargetProto._reopenComputePassAround = function _reopenComputePassAround(processor, rsExt, between) {
@@ -393,6 +415,11 @@
       for (let g = 0; g < 4; g += 1) {
         savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
       }
+      const savedDyn = this._snapshotSubstituteDynamicOffsets(
+        processor,
+        savedBgs,
+        this._scratchSavedIndirectDyn || (this._scratchSavedIndirectDyn = [null, null, null, null])
+      );
       if (ps.activePass) {
         try {
           ps.activePass.end();
@@ -445,9 +472,10 @@
           processor._recordOpValidationError('SetComputePipeline', err);
         }
       }
-      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, null, savedPipeId);
+      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, savedDyn, savedPipeId);
       for (let g = 0; g < 4; g += 1) {
         savedBgs[g] = null;
+        if (savedDyn) savedDyn[g] = null;
       }
       return newPass;
     };
@@ -697,6 +725,11 @@
       for (let g = 0; g < 4; g += 1) {
         savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
       }
+      const savedDyn = this._snapshotSubstituteDynamicOffsets(
+        processor,
+        savedBgs,
+        this._scratchSavedChunkDyn || (this._scratchSavedChunkDyn = [null, null, null, null])
+      );
       try {
         ps.activePass.end();
       } catch (err) {
@@ -745,9 +778,10 @@
           processor._recordOpValidationError('SetComputePipeline', err);
         }
       }
-      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, null, savedPipeId);
+      this._rebindActiveComputeBindGroups(processor, newPass, rsExt, savedBgs, savedDyn, savedPipeId);
       for (let g = 0; g < 4; g += 1) {
         savedBgs[g] = null;
+        if (savedDyn) savedDyn[g] = null;
       }
       this._computePassChunkSplits += 1;
       return true;
