@@ -15,3 +15,11 @@ force-pushed on every rebuild (do not base work on it).
 - Conflicts: git rerere is on for the run, and its cache stays in your local `.git/rr-cache`. A conflict nobody
   resolved yet stops the script (exit 2) and lists the files; resolve them in the worktree, `git add`,
   `git commit`, re-run. Later rebuilds replay the resolution. A resolution recorded on another machine is not shared.
+
+## Canonical pack + prewarm list
+
+Canonical pack + prewarm list live in `H:\pg6-data\prewarm\`; never delete; rebuild when the translator changes.
+Every boot study on that machine boots that pack (`--shader-pack`, its `.prewarm.pg6w` sidecar is staged with it), so
+runs stay comparable. `README.txt` there records the translator commit, the pack entry count and the date. Rebuild the
+pack with `tools/build_shader_pack.ps1` into a new folder, re-record the list in one boot (`--dump-pipelines
+--pipeline-warm-export`), write it with `tools/pack_prewarm_list.py --pack <pack>` (the match check must pass), then swap.
