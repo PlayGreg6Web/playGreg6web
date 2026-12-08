@@ -281,6 +281,9 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
         os::win32::SetHostGpuWaitCompensation(
             static_cast<int64_t>(std::strtoull(env, nullptr, 10)) * 1'000'000LL, os::win32::kHostGpuWaitMaxFreezeNs);
     }
+    if (const char* env = std::getenv("PG6_RING_PACKET_STATS"); env != nullptr && env[0] != '\0') {
+        options_.enable_ring_packet_stats = (env[0] != '0');
+    }
     // The title creates constant-buffer views at 16-byte aligned addresses and sizes (Xbox; PC
     // D3D12 requires 256).
     heaps_.set_cbv_alignment(16);
@@ -693,10 +696,14 @@ void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
     }
     SubmitLockGuard submit_held(submit_lock_held_);
     ring_op_bytes_.note_stream(bytes, n);
-    ring_packets_.note_stream(bytes, n);
+    if (options_.enable_ring_packet_stats) {
+        ring_packets_.note_stream(bytes, n);
+    }
     ro_reuse_.note_sink(bytes, n);
     if (bind_group_trace::enabled()) [[unlikely]] {
-        bind_group_trace::note_sink({bytes, n}, [this](uint32_t id) { return deferred_device_objects_.count(id) != 0; });
+        bind_group_trace::note_sink({bytes, n}, [this](uint32_t id) {
+            return deferred_obj_bits_.maybe_contains(id) && deferred_device_objects_.count(id) != 0;
+        });
     }
     if (sink_) {
         sink_(bytes, n);
@@ -867,7 +874,8 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
         if (id == 0) {
             return;
         }
-        if (const auto it = deferred_creates_.find(id); it != deferred_creates_.end()) {
+        if (const auto it = deferred_create_bits_.maybe_contains(id) ? deferred_creates_.find(id) : deferred_creates_.end();
+            it != deferred_creates_.end()) {
             if (it->second.pending_evict_destroy) {
                 // Eviction DestroyResource(id) is queued ahead of this re-parked create: the
                 // prior host object is still live, so do not materialize before that destroy runs.
@@ -875,6 +883,7 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
             }
             std::vector<uint8_t> pkt = std::move(it->second.packet);
             deferred_creates_.erase(it);
+            deferred_create_bits_.erase(id);
             gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
             gpu_objects_created_on_use_.fetch_add(1, std::memory_order_relaxed);
             count_work(Work::GpuObjectsCreatedOnUse);
@@ -887,9 +896,12 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
             out.insert(out.end(), pkt.begin(), pkt.end());
             return;
         }
-        if (const auto it = deferred_device_objects_.find(id); it != deferred_device_objects_.end()) {
+        if (const auto it =
+                deferred_obj_bits_.maybe_contains(id) ? deferred_device_objects_.find(id) : deferred_device_objects_.end();
+            it != deferred_device_objects_.end()) {
             std::vector<uint8_t> pkt = std::move(it->second);
             deferred_device_objects_.erase(it);
+            deferred_obj_bits_.erase(id);
             size_t poff = 0;
             while (poff + sizeof(GpuPacketHeader) <= pkt.size()) {
                 GpuPacketHeader ph{};
@@ -921,7 +933,9 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
             copied = next;  // drop unused nop_padded reservation slot
         } else if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::DestroyResource) {
             const uint32_t id = h.payload_bytes >= 4 ? read_u32(payload) : 0u;
-            if (const auto it = id != 0 ? deferred_creates_.find(id) : deferred_creates_.end();
+            if (const auto it = (id != 0 && deferred_create_bits_.maybe_contains(id))
+                                    ? deferred_creates_.find(id)
+                                    : deferred_creates_.end();
                 it != deferred_creates_.end()) {
                 if (it->second.pending_evict_destroy) {
                     // Eviction DestroyResource(id) for a previously resident placed/committed
@@ -934,6 +948,7 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
                 } else {
                     const bool from_eviction = it->second.from_eviction;
                     deferred_creates_.erase(it);
+                    deferred_create_bits_.erase(id);
                     gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
                     if (!from_eviction) {
                         gpu_objects_never_created_.fetch_add(1, std::memory_order_relaxed);
@@ -942,10 +957,12 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
                     flush_to(off);
                     copied = next;  // the packet is skipped
                 }
-            } else if (const auto dit =
-                           id != 0 ? deferred_device_objects_.find(id) : deferred_device_objects_.end();
+            } else if (const auto dit = (id != 0 && deferred_obj_bits_.maybe_contains(id))
+                                            ? deferred_device_objects_.find(id)
+                                            : deferred_device_objects_.end();
                        dit != deferred_device_objects_.end()) {
                 deferred_device_objects_.erase(dit);
+                deferred_obj_bits_.erase(id);
                 flush_to(off);
                 copied = next;  // never created on the worker: skip DestroyResource too
             }
@@ -992,6 +1009,7 @@ void Device::defer_create(uint32_t id, const CommandEncoder& create) {
         return;
     }
     std::lock_guard<std::mutex> lock(submit_mutex_);
+    deferred_create_bits_.insert(id);
     DeferredCreate& dc = deferred_creates_[id];
     dc.packet.assign(src->data(), src->data() + src->size());
     dc.pending_evict_destroy = false;
@@ -1043,6 +1061,7 @@ void Device::commit_evicted_textures_locked(const CommandEncoder& drop,
         bridge::ensure_internal_texture_binding_usage(&create_payload);
         CommandEncoder create_enc;
         create_enc.emit_packet(GpuOpcode::CreateTexture2, &create_payload, sizeof(create_payload));
+        deferred_create_bits_.insert(ev.id);
         DeferredCreate& dc = deferred_creates_[ev.id];
         dc.packet.assign(create_enc.data(), create_enc.data() + create_enc.size());
         dc.pending_evict_destroy = true;
@@ -1056,6 +1075,7 @@ void Device::defer_device_object(uint32_t id, const CommandEncoder& create) {
         return;
     }
     std::lock_guard<std::mutex> lock(submit_mutex_);
+    deferred_obj_bits_.insert(id);
     deferred_device_objects_[id].assign(create.data(), create.data() + create.size());
 }
 
@@ -1066,7 +1086,8 @@ void Device::replace_host_texture(const GpuCreateTexture2Payload& p, CommandEnco
     create.emit_packet(GpuOpcode::CreateTexture2, &patched, sizeof(patched));
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
-        const auto it = deferred_creates_.find(patched.id);
+        const auto it =
+            deferred_create_bits_.maybe_contains(patched.id) ? deferred_creates_.find(patched.id) : deferred_creates_.end();
         if (it != deferred_creates_.end() && !it->second.pending_evict_destroy) {
             it->second.packet.assign(create.data(), create.data() + create.size());
             return;
@@ -1081,12 +1102,13 @@ bool Device::cancel_deferred_create(uint32_t id) {
         return false;
     }
     std::lock_guard<std::mutex> lock(submit_mutex_);
-    const auto it = deferred_creates_.find(id);
+    const auto it = deferred_create_bits_.maybe_contains(id) ? deferred_creates_.find(id) : deferred_creates_.end();
     if (it == deferred_creates_.end()) {
         return false;
     }
     const bool from_eviction = it->second.from_eviction;
     deferred_creates_.erase(it);
+    deferred_create_bits_.erase(id);
     gpu_objects_pending_.store(deferred_creates_.size(), std::memory_order_relaxed);
     if (!from_eviction) {
         gpu_objects_never_created_.fetch_add(1, std::memory_order_relaxed);
@@ -1107,10 +1129,12 @@ void Device::cancel_deferred_creates(std::span<const uint32_t> ids, uint8_t* can
     uint64_t cancelled = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
         const uint32_t id = ids[i];
-        const auto it = id != 0 ? deferred_creates_.find(id) : deferred_creates_.end();
+        const auto it = (id != 0 && deferred_create_bits_.maybe_contains(id)) ? deferred_creates_.find(id)
+                                                                              : deferred_creates_.end();
         if (it != deferred_creates_.end()) {
             const bool from_eviction = it->second.from_eviction;
             deferred_creates_.erase(it);
+            deferred_create_bits_.erase(id);
             cancelled_out[i] = 1u;
             if (!from_eviction) {
                 ++cancelled;
@@ -1137,7 +1161,7 @@ void Device::query_deferred_creates(std::span<const uint32_t> ids, uint8_t* pend
     }
     for (size_t i = 0; i < ids.size(); ++i) {
         const uint32_t id = ids[i];
-        pending_out[i] = (id != 0 && deferred_creates_.count(id) != 0) ? 1u : 0u;
+        pending_out[i] = (id != 0 && deferred_create_bits_.maybe_contains(id) && deferred_creates_.count(id) != 0) ? 1u : 0u;
     }
 }
 
@@ -1145,7 +1169,7 @@ bool Device::release_deferred(uint32_t id) { return cancel_deferred_create(id); 
 
 bool Device::gpu_object_pending(uint32_t id) const {
     std::lock_guard<std::mutex> lock(submit_mutex_);
-    return deferred_creates_.count(id) != 0;
+    return id != 0 && deferred_create_bits_.maybe_contains(id) && deferred_creates_.count(id) != 0;
 }
 
 gpu::StorageTextureCensus Device::storage_texture_census() const {
@@ -1215,7 +1239,10 @@ gpu::StorageTextureCensus Device::storage_texture_census() const {
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
         all.erase(std::remove_if(all.begin(), all.end(),
-                                 [&](const gpu::CensusTexture& t) { return deferred_creates_.count(t.id) != 0; }),
+                                 [&](const gpu::CensusTexture& t) {
+                                     return deferred_create_bits_.maybe_contains(t.id) &&
+                                            deferred_creates_.count(t.id) != 0;
+                                 }),
                   all.end());
     }
     bridge_->age_intermediates();
@@ -1533,7 +1560,9 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
                                                              ring_op_bytes_);
             !line.empty()) {
             os::log(line);
-            os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
+            if (options_.enable_ring_packet_stats) {
+                os::log(ring_packets_window_.report(presented, ring_packets_.totals()));
+            }
             ro_pack_reuse::log_windows(ro_reuse_, presented, bridge_ ? &reuse_store : nullptr);
         }
         ring_span_guard_.end_span();

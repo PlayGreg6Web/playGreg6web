@@ -85,6 +85,7 @@
 #include "gpu/d3d12_readback.h"
 #include "gpu/d3d12_xs_dump.h"
 #include "gpu/d3d12_xs_xbox.h"
+#include "gpu/deferred_id_bitset.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/flush_page_index.h"
 #include "gpu/log_rate_limiter.h"
@@ -685,8 +686,7 @@ struct DeviceOptions {
     // Signal's value is published (the fence's completed-value word and GetCompletedValue) once
     // `present_epoch` has advanced by `fence_publish_lag_frames` presents (default 1: on the frame's
     // own PresentX, after all of its ExecuteCommandLists have already snapshotted upload-ring
-    // memory), or after
-    // `fence_publish_cap_ms` without a present (default 33 ms, one 30 Hz frame). Holding signals
+    // memory), or after `fence_publish_cap_ms` without a present (default 33 ms, one 30 Hz frame). Holding signals
     // within the submitting frame's epoch prevents mid-frame overwrites between earlier and later
     // ExecuteCommandLists, while publishing on that frame's PresentX avoids the 2-present (~66 ms)
     // 15 FPS stall when the render worker polls the completed-value word. Set
@@ -709,15 +709,15 @@ struct DeviceOptions {
     // passes (PG6_READBACK_RELEASE_MS overrides; `gpu_readback_timeout_ms` logs warnings).
 #ifdef __EMSCRIPTEN__
     bool gpu_readback_hold = true;
-    uint32_t gpu_readback_timeout_ms = 250;
     uint32_t gpu_readback_release_ms = 2000;
 #else
     bool gpu_readback_hold = false;
-    uint32_t gpu_readback_timeout_ms = 250;
     uint32_t gpu_readback_release_ms = 0;
 #endif
+    uint32_t gpu_readback_timeout_ms = 250;
     uint32_t readback_nonblocking_kinds = 0;  // #2419: bitmask (1 << ReadbackKind) never holding signals
     uint32_t readback_hold_trace_ms = 0;      // #2419: `[rb_hold]` hold-attribution log cadence in ms (0: off)
+    bool enable_ring_packet_stats = true;     // #2419: per-packet ring telemetry (PG6_RING_PACKET_STATS=0 disables)
 };
 
 // One PresentX plane of the plain canvas composition (Device::present): its texture and the host
@@ -1389,13 +1389,13 @@ private:
     };
     std::unordered_map<uint32_t, DeferredCreate> deferred_creates_;               // under submit_mutex_
     std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_device_objects_;  // under submit_mutex_
+    DeferredIdBitset deferred_create_bits_, deferred_obj_bits_;                   // under submit_mutex_
     std::atomic<uint64_t> gpu_objects_pending_{0};         // mirrored under submit_mutex_, read lock-free by stats()
     std::atomic<uint64_t> gpu_objects_created_on_use_{0};  // written under submit_mutex_, read lock-free by stats()
     std::atomic<uint64_t> gpu_objects_never_created_{0};   // written under submit_mutex_, read lock-free by stats()
     std::atomic<bool> submit_lock_held_{false};            // written under submit_mutex_, read lock-free by stats()
     bool frame_open_ = false;
-    std::atomic<uint64_t> presents_{0};     // written under submit_mutex_, read lock-free by stats()
-    std::atomic<uint64_t> submissions_{0};  // written under submit_mutex_, read lock-free by stats()
+    std::atomic<uint64_t> presents_{0}, submissions_{0};   // written under submit_mutex_, read lock-free by stats()
     RingSpanGuard ring_span_guard_;         // under submit_mutex_
     uint64_t ring_span_logged_splits_ = 0;  // under submit_mutex_
     ring_bytes::OpcodeCounters ring_op_bytes_;   // under submit_mutex_

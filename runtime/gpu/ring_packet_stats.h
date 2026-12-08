@@ -18,8 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
+#include <vector>
 
 namespace playgta6::gpu::ring_packets {
 
@@ -61,8 +60,14 @@ private:
         uint8_t len = 0xFF;  // 0xFF: nothing recorded in this scope
         uint8_t bytes[63];
     };
-    struct Created {
-        uint32_t sets = 0;
+    struct CreatedSlot {
+        uint32_t gen_sets = 0;  // top 30 bits = gen_, bottom 2 bits: 0/1/2 sets, 3 = tombstone
+        uint32_t id = 0;
+    };
+    struct ContentSlot {
+        uint64_t hash = 0;
+        uint32_t gen = 0;
+        uint32_t pad = 0;
     };
 
     void note_packet(uint16_t op, const uint8_t* payload, uint32_t len) noexcept;
@@ -70,11 +75,18 @@ private:
     void reset_scope() noexcept;
     void end_compute_run(uint16_t op) noexcept;
     void end_present() noexcept;
+    void record_created(uint32_t id) noexcept;
+    void note_created_set(uint32_t id) noexcept;
+    void note_created_destroy(uint32_t id) noexcept;
+    void note_content_hash(uint64_t hash) noexcept;
+    void rehash_created(size_t new_cap) noexcept;
+    void rehash_contents(size_t new_cap) noexcept;
 
     Totals t_;
     bool in_render_pass_ = false;
     bool pass_has_draw_ = false;
     bool in_compute_run_ = false;
+    bool scope_dirty_ = false;
     uint16_t pending_split_op_ = 0xFFFF;  // opcode that ended the last compute run (until a render pass)
     bool pipeline_changed_[8] = {};       // per bind group index: a SetPipeline since its last set
     Slot pipeline_;
@@ -89,8 +101,12 @@ private:
     bool last_was_write_ = false;
     uint32_t last_write_id_ = 0;
     uint64_t last_write_end_ = 0;
-    std::unordered_map<uint32_t, Created> created_;  // bind groups created this present
-    std::unordered_set<uint64_t> contents_;          // bind group content hashes this present
+    uint32_t gen_ = 1u;
+    size_t created_live_ = 0;
+    size_t created_used_ = 0;
+    std::vector<CreatedSlot> created_table_;   // bind groups created this present (generation-stamped)
+    size_t contents_count_ = 0;
+    std::vector<ContentSlot> contents_table_;  // bind group content hashes this present (generation-stamped)
 };
 
 // Builds the per-window `[ring_packets]` line from cumulative totals.
