@@ -2034,6 +2034,7 @@ class AsyncPipelineCache {
     }
 
     if (dedupeMapKey !== null) this._dedupe.set(dedupeMapKey, job);
+    if (device.__playgta6WarmList) device.__playgta6WarmList.noteRequestedPipeline(kind, descriptor); // record at request time (pipeline_warm_use.js)
     this._enqueueJob(job);
     if (isDemandJob(job)) this._wakePumpForDemand();
     else this._pump();

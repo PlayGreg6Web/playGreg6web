@@ -9,6 +9,7 @@
 // object ids. A prewarmed pipeline is kept alive until the title creates the same descriptor. Dawn
 // deduplicates identical pipelines (and their modules / layouts) while one is alive, so the title's create
 // then returns the compiled pipeline instead of queueing another compile behind the world-load burst.
+// A pipeline is recorded when the executor queues it, not only once compiled (pipeline_warm_use.js).
 //
 // List format (codec: pipeline_warm_codec.js): the PG6W container of runtime/gpu/pipeline_prewarm.h under its
 // own version. Kinds: 0 render pipeline, 1 compute pipeline (detail: canonical descriptor JSON), 2 shader
@@ -31,6 +32,8 @@
   // PG6W codec (pipeline_warm_codec.js); prewarm's shader modules and the list/pack check (pipeline_warm_modules.js).
   const codec = loadSibling('PlayGta6PipelineWarmCodec', './pipeline_warm_codec.js');
   const warmModules = loadSibling('PlayGta6PipelineWarmModules', './pipeline_warm_modules.js');
+  // Request-time recording: per-run `use` of a pipeline, save priority under the cap (pipeline_warm_use.js).
+  const warmUse = loadSibling('PlayGta6PipelineWarmUse', './pipeline_warm_use.js');
   const { WARM_VERSION, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_BGL, KIND_LAYOUT } = codec;
   const { encodeWarmList, encodeWarmListAsync, decodeWarmList, maybeGunzip } = codec;
 
@@ -478,6 +481,7 @@
       };
 
       this._titlePending = 0;
+      this._noted = null; // entry of the create being wrapped (_noteTitlePipeline -> _settleUse)
       this._lastTitleCreateMs = -Infinity;
       this._attachMs = 0;
       this._loadPromise = null;
@@ -628,16 +632,23 @@
           } catch (_) {
             // Recording must never disturb the executor.
           }
+          const noted = self._noted;
+          self._noted = null;
           if (built) return isAsync ? Promise.resolve(built) : built;
           const target = this === undefined ? device : this;
-          if (!isAsync) return fn.call(target, desc);
+          if (!isAsync) {
+            const pipeline = fn.call(target, desc);
+            self._settleUse(noted, true);
+            return pipeline;
+          }
           const p = fn.call(target, desc);
           self._titlePending += 1;
-          const settle = () => {
+          const settle = (ok) => {
             self._titlePending -= 1;
+            self._settleUse(noted, ok);
           };
-          if (p && typeof p.then === 'function') p.then(settle, settle);
-          else settle();
+          if (p && typeof p.then === 'function') p.then(() => settle(true), () => settle(false));
+          else settle(true);
           return p;
         };
       }
@@ -674,12 +685,34 @@
       return info.hash;
     }
 
-    _noteTitlePipeline(kind, desc) {
-      this._lastTitleCreateMs = this._now();
-      this.stats.titleCreates += 1;
-      if (this._prewarmActive()) this.stats.titleCreatesDuringPrewarm += 1;
+    /** The executor queued a compile for `desc` (async_pipeline_cache.js): record it now (pipeline_warm_use.js). */
+    noteRequestedPipeline(kind, desc) {
+      if (!this.enabled || this._destroyed || !this._device) return;
+      try { this._noteTitlePipeline(kind === 'compute' ? 'compute' : 'render', desc, true); } catch (_) { /* never disturb the executor */ }
+      this._noted = null;
+    }
+
+    // A failure leaves the saved list; success only changes it when the cap makes compiled ones win.
+    _settleUse(entry, ok) {
+      if (warmUse.settle(entry, ok) && (!ok || this._titleOrder.length > this._maxPipelines)) this._markDirty();
+    }
+
+    _overBudget() {
+      SCRATCH_DEPS.length = 0;
+      this.stats.overBudget += 1;
+      return null;
+    }
+
+    // Title create (or, with `requested`, a queued request). A create leaves its entry in this._noted.
+    _noteTitlePipeline(kind, desc, requested = false) {
+      this._noted = null;
+      if (!requested) {
+        this._lastTitleCreateMs = this._now();
+        this.stats.titleCreates += 1;
+        if (this._prewarmActive()) this.stats.titleCreatesDuringPrewarm += 1;
+      }
       if (!desc || typeof desc !== 'object' || !desc.layout || (desc.layout === 'auto' && !this._recordAutoLayout)) {
-        this.stats.unrecordedAuto += 1;
+        if (!requested) this.stats.unrecordedAuto += 1;
         return null;
       }
       const kindCode = kind === 'compute' ? KIND_COMPUTE : KIND_RENDER;
@@ -699,37 +732,32 @@
       const existing = this._pipelines.get(key);
       if (existing) {
         SCRATCH_DEPS.length = 0;
-        const built = this._built.get(key) || null;
-        if (built) this.stats.titleHits += 1;
         if (!existing.titleSeen) {
           existing.titleSeen = true;
           this._titleOrder.push(key);
-          if (existing.state === 'built') {
-            this.stats.hits += 1;
-          } else if (existing.state === 'inflight') {
-            this.stats.raced += 1;
-          } else if (existing.state === 'queued') {
-            this.stats.titleFirst += 1;
-          }
           this._markDirty();
         }
+        if (requested) {
+          if (existing.use === undefined) existing.use = 'requested';
+          return null;
+        }
+        const built = this._built.get(key) || null;
+        if (built) this.stats.titleHits += 1;
+        if (warmUse.noteCreate(existing, built, this.stats)) this._noted = existing;
         return built;
       }
-      if (this.stats.recorded >= this._maxPipelines) {
-        SCRATCH_DEPS.length = 0;
-        this.stats.overBudget += 1;
-        return;
-      }
+      const full = this.stats.recorded >= this._maxPipelines;
+      if (full && requested) return this._overBudget();
       // Store the module code and layouts this pipeline needs.
       let addBytes = 0;
       for (let i = 0; i < SCRATCH_DEPS.length; i += 2) {
         if (SCRATCH_DEPS[i + 1] !== null && !this._modules.has(SCRATCH_DEPS[i + 1])) addBytes += SCRATCH_DEPS[i].code.length;
       }
-      if (this._moduleBytes + addBytes > this._maxModuleBytes) {
-        SCRATCH_DEPS.length = 0;
-        this.stats.overBudget += 1;
-        return;
+      // At the cap a created pipeline takes the place of one only requested so far.
+      if (this._moduleBytes + addBytes > this._maxModuleBytes || (full && !warmUse.evictRequested(this._titleOrder, this._pipelines))) {
+        return this._overBudget();
       }
+      if (full) this.stats.recorded -= 1;
       for (let i = 0; i < SCRATCH_DEPS.length; i += 2) {
         const info = SCRATCH_DEPS[i];
         if (SCRATCH_DEPS[i + 1] !== null) {
@@ -748,7 +776,9 @@
       }
       SCRATCH_DEPS.length = 0;
       const snapshot = snapshotDescriptor(desc, this._pipelineRefSnapshot);
-      this._pipelines.set(key, { kind: kindCode, json: null, snapshot, age: 0, loaded: false, titleSeen: true, state: 'title' });
+      const entry = { kind: kindCode, json: null, snapshot, age: 0, loaded: false, titleSeen: true, state: 'title', use: requested ? 'requested' : 'created' };
+      if (!requested) this._noted = entry;
+      this._pipelines.set(key, entry);
       this._titleOrder.push(key);
       this.stats.recorded += 1;
       this._markDirty();
@@ -799,6 +829,7 @@
         this.stats.hits += 1;
         this._markDirty();
       }
+      if (existing) existing.use = 'compiled';
       return pipeline;
     }
 
@@ -930,7 +961,7 @@
             this._queue[this._queueHead] = null;
             this._queueHead += 1;
             const entry = this._pipelines.get(key);
-            if (entry && entry.state === 'queued' && !entry.titleSeen) this._startBuild(key, entry);
+            if (warmUse.prewarmable(entry)) this._startBuild(key, entry);
           }
         }
       } else if (this._queue.length > 0) {
@@ -1053,7 +1084,7 @@
         pool.retain(warmModules.moduleRefs(entry.json));
         for (let i = this._queueHead; i < this._queue.length; i += 1) {
           const q = this._queue[i] !== null ? this._pipelines.get(this._queue[i]) : null;
-          if (q && q.state === 'queued' && !q.titleSeen) pool.retain(warmModules.moduleRefs(q.json));
+          if (warmUse.prewarmable(q)) pool.retain(warmModules.moduleRefs(q.json));
         }
       }
       if (scoped) dev.pushErrorScope('validation');
@@ -1209,18 +1240,7 @@
     }
 
     _pickEntriesForSave() {
-      const picked = [];
-      for (let i = 0; i < this._titleOrder.length && picked.length < this._maxPipelines; i += 1) {
-        const key = this._titleOrder[i];
-        const e = this._pipelines.get(key);
-        if (e) picked.push({ kind: e.kind, key, entry: e, age: 0 });
-      }
-      for (const [key, e] of this._pipelines) {
-        if (picked.length >= this._maxPipelines) break;
-        if (!e.loaded || e.titleSeen || e.state === 'failed' || e.age + 1 > this._maxAge) continue;
-        picked.push({ kind: e.kind, key, entry: e, age: e.age + 1 });
-      }
-      return picked;
+      return warmUse.pickEntriesForSave(this._titleOrder, this._pipelines, this._maxPipelines, this._maxAge);
     }
 
     _assembleWarmEntries(picked) {
