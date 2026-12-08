@@ -18,6 +18,7 @@ import { PerfMonitor } from './telemetry/perf_monitor.js';
 import { CrashReporter } from './telemetry/crash_report.js';
 import { BootTracer } from './telemetry/boot_tracer.js';
 import './workers/perf_profile.js';
+import './bootstrap/gpu_budget_policy.js';
 
 import {
   CONSOLE_WASM_LOG_PREFIX,
@@ -942,24 +943,12 @@ export function bootstrapPlayGta6App(options = {}) {
     if (resolvedBcpackTables !== null) {
       fields.bcpackTables = resolvedBcpackTables;
     }
-    if (skipShaderQuery.skipShaders) {
-      fields.skipShaders = skipShaderQuery.skipShaders;
-    }
-    if (typeof skipShaderQuery.safeSkips === 'boolean') {
-      fields.safeSkips = skipShaderQuery.safeSkips;
-    }
-    for (const k of ['pipelineWarm', 'pipelineWarmExport', 'pipelineWarmPack']) {
-      if (typeof skipShaderQuery[k] === 'boolean') fields[k] = skipShaderQuery[k];
-    }
-    if (skipShaderQuery.pipelineWarmUrl) {
-      fields.pipelineWarmUrl = skipShaderQuery.pipelineWarmUrl;
-    }
-    if (typeof skipShaderQuery.lazyPso === 'boolean' || typeof skipShaderQuery.lazyPso === 'number') {
-      fields.lazyPso = skipShaderQuery.lazyPso;
-    }
-    if (typeof skipShaderQuery.gpuBreadcrumbs === 'boolean' || typeof skipShaderQuery.gpuBreadcrumbs === 'number') {
-      fields.gpuBreadcrumbs = skipShaderQuery.gpuBreadcrumbs;
-    }
+    if (skipShaderQuery.skipShaders) fields.skipShaders = skipShaderQuery.skipShaders;
+    if (typeof skipShaderQuery.safeSkips === 'boolean') fields.safeSkips = skipShaderQuery.safeSkips;
+    for (const k of ['pipelineWarm', 'pipelineWarmExport', 'pipelineWarmPack']) if (typeof skipShaderQuery[k] === 'boolean') fields[k] = skipShaderQuery[k];
+    if (skipShaderQuery.pipelineWarmUrl) fields.pipelineWarmUrl = skipShaderQuery.pipelineWarmUrl;
+    if (typeof skipShaderQuery.lazyPso === 'boolean' || typeof skipShaderQuery.lazyPso === 'number') fields.lazyPso = skipShaderQuery.lazyPso;
+    if (typeof skipShaderQuery.gpuBreadcrumbs === 'boolean' || typeof skipShaderQuery.gpuBreadcrumbs === 'number') fields.gpuBreadcrumbs = skipShaderQuery.gpuBreadcrumbs;
     if (skipShaderQuery.bgTrace === true) fields.bgTrace = true;
     if (skipShaderQuery.rbTrace === true) fields.rbTrace = true;
     if (skipShaderQuery.bgFastPath === false) fields.bgFastPath = false;
@@ -991,6 +980,7 @@ export function bootstrapPlayGta6App(options = {}) {
       if (waitMs && /^\d{1,4}$/.test(waitMs) && Number(waitMs) >= 0) fields.pipelineWaitMs = Number(waitMs);
       if (urlParams.get('pipelineWaitAll') === '1') fields.pipelineWaitAll = true;
     } catch {}
+    if (globalThis.PlayGta6GpuBudgetPolicy) globalThis.PlayGta6GpuBudgetPolicy.applyGpuBudgetQueryFields(fields, rawUrlSearch, options);
     const resolvedVisualProbe =
       typeof options.visualProbe === 'boolean' ? options.visualProbe : skipShaderQuery.visualProbe;
     if (resolvedVisualProbe === true) {

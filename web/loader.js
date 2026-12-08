@@ -177,36 +177,13 @@ if (typeof importScripts === 'function') {
   importScripts('./workers/userdata.js');
   importScripts('./workers/httpfs_mailbox.js');
   importScripts('./workers/loader_bcpack_tables.js');
-  try {
-    importScripts('./workers/prewarm_bridge.js');
-  } catch {
-    // Degrade safely if prewarm_bridge.js cannot be loaded in a custom harness.
-  }
-  try {
-    importScripts('./workers/loader_fault_diagnostics.js');
-  } catch {
-    // Degrade safely if loader_fault_diagnostics.js cannot be loaded in a custom harness.
-  }
-  try {
-    importScripts('./workers/loader_env_helpers.js');
-  } catch {
-    // Degrade safely if loader_env_helpers.js cannot be loaded in a custom harness.
-  }
-  try {
-    importScripts('./workers/loader_marks.js');
-  } catch {
-    // Loader timing marks are optional; the loader runs unchanged without them.
-  }
-  try {
-    importScripts('./workers/loader_asset_manifest.js');
-  } catch {
-    // Degrade safely if loader_asset_manifest.js cannot be loaded in a custom harness.
-  }
-  try {
-    importScripts('./workers/loader_wasm_imports.js');
-  } catch {
-    // Degrade safely if loader_wasm_imports.js cannot be loaded in a custom harness.
-  }
+  try { importScripts('./workers/prewarm_bridge.js'); } catch {}
+  try { importScripts('./workers/loader_fault_diagnostics.js'); } catch {}
+  try { importScripts('./workers/loader_env_helpers.js'); } catch {}
+  try { importScripts('./workers/loader_marks.js'); } catch {}
+  try { importScripts('./workers/loader_asset_manifest.js'); } catch {}
+  try { importScripts('./workers/loader_wasm_imports.js'); } catch {}
+  try { importScripts('./bootstrap/gpu_budget_policy.js'); } catch {}
 }
 
 // kRelaunchSelfExitCode (runtime/os/win32_compat.h, ASCII "RELN"): the title called XLaunchNewGame
@@ -266,6 +243,9 @@ loaderWasmImportsApi =
 const loaderMarksApi =
   (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderMarks) ||
   (typeof require === 'function' ? (() => { try { return require('./workers/loader_marks.js'); } catch { return null; } })() : null);
+const gpuBudgetPolicyApi =
+  (typeof globalThis !== 'undefined' && globalThis.PlayGta6GpuBudgetPolicy) ||
+  (typeof require === 'function' ? (() => { try { return require('./bootstrap/gpu_budget_policy.js'); } catch { return null; } })() : null);
 function loaderMark(name, detail) {
   if (loaderMarksApi) loaderMarksApi.mark(name, detail);
 }
@@ -4531,6 +4511,7 @@ let configuredDumpIntervalMs = undefined;
 let configuredDumpMaxConcurrentUploads = undefined;
 let configuredBcpackTables = null;
 let pendingBcpackTablesBytes = null;
+let configuredGpuBudgetMb = null, configuredPerfProfile = null, configuredRamProfile = null, configuredDeviceMemoryGb = 0, lastGpuAdapterInfo = null, lastGpuAdapterLimits = null;
 let activeCoordinatorPipelineDumpSyncer = null;
 let activeCoordinatorSaveSyncController = null;
 
@@ -5927,6 +5908,11 @@ async function tryBootWasmRuntime() {
         activeCoordinatorModuleConfig = null;
       }
       const moduleConfig = createRuntimeModuleOptions(runtimeOptions);
+      if (gpuBudgetPolicyApi) {
+        const budgetRes = gpuBudgetPolicyApi.resolveGpuBudgetMb({ queryGpuBudgetMb: configuredGpuBudgetMb, perfProfile: configuredPerfProfile, ramProfile: configuredRamProfile, deviceMemoryGb: configuredDeviceMemoryGb, adapterLimits: lastGpuAdapterLimits, gpuAdapter: lastGpuAdapterInfo });
+        const budgetArg = gpuBudgetPolicyApi.buildGpuBudgetRuntimeArg(budgetRes);
+        if (budgetArg) moduleConfig.arguments = Array.isArray(moduleConfig.arguments) ? [...moduleConfig.arguments, budgetArg] : [budgetArg];
+      }
       const loadPreloadedBcpack = (mod) => {
         if (!preloadedBcpackBytes) return;
         const bytes = preloadedBcpackBytes; preloadedBcpackBytes = null;
@@ -6415,7 +6401,7 @@ if (typeof self !== 'undefined') {
         if (activeCoordinatorModuleConfig) {
           try { if (typeof activeCoordinatorModuleConfig.destroy === 'function') activeCoordinatorModuleConfig.destroy(); else if (typeof activeCoordinatorModuleConfig.resetAudioRingAttachment === 'function') activeCoordinatorModuleConfig.resetAudioRingAttachment(); } catch {}
         }
-        activeCoordinatorRuntimeModule = null; activeCoordinatorModuleConfig = null; configuredBcpackTables = null; pendingBcpackTablesBytes = null;
+        activeCoordinatorRuntimeModule = null; activeCoordinatorModuleConfig = null; configuredBcpackTables = null; pendingBcpackTablesBytes = null; configuredGpuBudgetMb = null; configuredPerfProfile = null; configuredRamProfile = null; configuredDeviceMemoryGb = 0; lastGpuAdapterInfo = null; lastGpuAdapterLimits = null;
         safeDestroyHttpfsClient(httpfsClient); httpfsClient = null; httpfsMailboxSab = null; httpfsMailboxSabs = []; nextHttpfsBroadcastLane = 0;
         ioWorkerMailboxAttached = false; ioWorkerMailboxLanes = 0; lastIoWorkerStats = null; lastIoStatsPollMs = 0;
         teardownCoordinatorAudioWorker({ sendStop: true, terminate: true, destroyBridge: msg.type === 'destroy' });
@@ -6451,8 +6437,11 @@ if (typeof self !== 'undefined') {
     configuredGuestManifestUrl = typeof msg.guestManifestUrl === 'string' && msg.guestManifestUrl.trim().length > 0 ? msg.guestManifestUrl.trim() : null;
     configuredMaxConcurrentPthreadLoads = toOptionalNonNegativeInt(msg.maxConcurrentPthreadLoads);
     if (configuredMaxConcurrentPthreadLoads !== null) coordinatorPthreadPool.setMaxConcurrentPthreadLoads(configuredMaxConcurrentPthreadLoads);
+    configuredGpuBudgetMb = msg.gpuBudgetMb !== undefined ? msg.gpuBudgetMb : null; configuredPerfProfile = msg.perfProfile !== undefined ? msg.perfProfile : null; configuredRamProfile = msg.ramProfile !== undefined ? msg.ramProfile : msg.memoryProfile !== undefined ? msg.memoryProfile : null; lastGpuAdapterInfo = null; lastGpuAdapterLimits = null;
+    configuredDeviceMemoryGb = typeof msg.deviceMemoryGb === 'number' ? msg.deviceMemoryGb : typeof msg.deviceMemory === 'number' ? msg.deviceMemory : (typeof self !== 'undefined' && self.navigator && typeof self.navigator.deviceMemory === 'number' ? self.navigator.deviceMemory : 0);
     if (msg.disableGpuRing !== true) {
-      const allocGpuRing = initGpuRingSab(msg.gpuRingCapacityBytes);
+      const ringReqCap = isPowerOfTwoInt(msg.gpuRingCapacityBytes) ? msg.gpuRingCapacityBytes : (gpuBudgetPolicyApi ? gpuBudgetPolicyApi.resolveGpuRingCapacityBytes({ queryGpuRingMb: msg.gpuRingMb, perfProfile: configuredPerfProfile, ramProfile: configuredRamProfile, deviceMemoryGb: configuredDeviceMemoryGb }) : undefined);
+      const allocGpuRing = gpuBudgetPolicyApi ? gpuBudgetPolicyApi.allocateGpuRingSab(initGpuRingSab, ringReqCap) : initGpuRingSab(ringReqCap);
       if (allocGpuRing) {
         coordinatorGpuRingSab = allocGpuRing.sab; coordinatorGpuRingLockSab = allocGpuRing.lockSab;
         coordinatorGpuRing = allocGpuRing.producer; coordinatorGpuRingAttached = false;
@@ -6535,6 +6524,7 @@ if (typeof self !== 'undefined') {
         return;
       }
       if (data.ready) {
+        lastGpuAdapterInfo = data.gpuAdapter || data.adapter || null; lastGpuAdapterLimits = data.adapterLimits && typeof data.adapterLimits === 'object' ? data.adapterLimits : null;
         resetGpuPresentBackpressure();
         attachActiveCoordinatorGuestMemory();
         onWorkerReady('wgpu_worker', data.adapter);

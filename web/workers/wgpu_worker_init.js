@@ -1449,6 +1449,7 @@
         ready: true,
         adapter: info,
         gpuAdapter,
+        adapterLimits: (adapter.limits || (device && device.limits)) ? { maxBufferSize: Number((adapter.limits || device.limits).maxBufferSize) || 0, maxStorageBufferBindingSize: Number((adapter.limits || device.limits).maxStorageBufferBindingSize) || 0, maxTextureDimension2D: Number((adapter.limits || device.limits).maxTextureDimension2D) || 0 } : null,
         features: enabledFeatures,
         hasSubgroups,
         subgroupMinSize,

@@ -15,6 +15,10 @@
 
 struct Pg6Program;
 
+namespace playgta6::guest {
+struct BootConfig;
+}  // namespace playgta6::guest
+
 namespace playgta6::boot {
 
 inline constexpr char kPgimMagic[4] = {'P', 'G', 'I', 'M'};
@@ -117,7 +121,59 @@ struct WasmBootConfig {
     // boot-options.json default, which is false under __EMSCRIPTEN__ and true natively; 0: force
     // off; 1: force on, e.g. via --present-pacing=1). Kept trailing for ABI safety.
     int8_t present_pacing_override = -1;
+    // Optional GPU texture residency budget override in MiB (0: keep BootConfig / boot-options.json
+    // default; >0: applied when gpu_memory_budget_force is true or BootConfig has no explicit
+    // budget, via --gpu-budget-mb=<N> / --gpu-budget-mb-force=<N>). Kept trailing for ABI safety.
+    uint32_t gpu_memory_budget_mb_override = 0;
+    bool gpu_memory_budget_force = false;
 };
+
+inline constexpr uint32_t kMinGpuMemoryBudgetMb = 256;
+inline constexpr uint32_t kMaxGpuMemoryBudgetMb = 16384;
+
+// Parses "--gpu-budget-mb=<N>" (adaptive default; boot-options.json wins) or
+// "--gpu-budget-mb-force=<N>" (hard override, e.g. from ?gpuBudgetMb=). Clamps positive values to
+// [kMinGpuMemoryBudgetMb, kMaxGpuMemoryBudgetMb]; returns false without mutating outputs otherwise.
+constexpr bool parse_gpu_budget_mb_arg(std::string_view arg,
+                                       uint32_t& mb_out,
+                                       bool& force_out) noexcept {
+    constexpr std::string_view kSoftPrefix = "--gpu-budget-mb=";
+    constexpr std::string_view kForcePrefix = "--gpu-budget-mb-force=";
+    bool force = false;
+    std::string_view val;
+    if (arg.size() > kForcePrefix.size() && arg.substr(0, kForcePrefix.size()) == kForcePrefix) {
+        force = true;
+        val = arg.substr(kForcePrefix.size());
+    } else if (arg.size() > kSoftPrefix.size() && arg.substr(0, kSoftPrefix.size()) == kSoftPrefix) {
+        force = false;
+        val = arg.substr(kSoftPrefix.size());
+    } else {
+        return false;
+    }
+    uint64_t parsed = 0;
+    for (const char ch : val) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        if (parsed <= kMaxGpuMemoryBudgetMb) {
+            parsed = parsed * 10u + static_cast<uint64_t>(ch - '0');
+        }
+    }
+    if (parsed == 0) {
+        return false;
+    }
+    if (parsed < kMinGpuMemoryBudgetMb) {
+        parsed = kMinGpuMemoryBudgetMb;
+    } else if (parsed > kMaxGpuMemoryBudgetMb) {
+        parsed = kMaxGpuMemoryBudgetMb;
+    }
+    mb_out = static_cast<uint32_t>(parsed);
+    force_out = force;
+    return true;
+}
+
+// Applies WasmBootConfig CLI/policy overrides (present pacing + GPU texture budget) onto BootConfig.
+void apply_wasm_boot_overrides(guest::BootConfig& dst, const WasmBootConfig& src) noexcept;
 
 struct WasmBootResult {
     bool ok = false;

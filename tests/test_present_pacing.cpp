@@ -552,6 +552,49 @@ void test_browser_default_and_explicit_override() {
     // WasmBootConfig leaves override unset (-1) so BootConfig / boot-options.json govern by default.
     const WasmBootConfig wasm_cfg{};
     CHECK(wasm_cfg.present_pacing_override == -1);
+    CHECK(wasm_cfg.gpu_memory_budget_mb_override == 0);
+    CHECK(wasm_cfg.gpu_memory_budget_force == false);
+
+    // GPU texture budget CLI flag parsing (--gpu-budget-mb / --gpu-budget-mb-force).
+    using playgta6::boot::apply_wasm_boot_overrides;
+    using playgta6::boot::parse_gpu_budget_mb_arg;
+    uint32_t mb = 0;
+    bool force = true;
+    CHECK(parse_gpu_budget_mb_arg("--gpu-budget-mb=3072", mb, force) && mb == 3072 && !force);
+    CHECK(parse_gpu_budget_mb_arg("--gpu-budget-mb-force=4096", mb, force) && mb == 4096 && force);
+    CHECK(parse_gpu_budget_mb_arg("--gpu-budget-mb=128", mb, force) && mb == 256 && !force);
+    CHECK(parse_gpu_budget_mb_arg("--gpu-budget-mb-force=99999", mb, force) && mb == 16384 && force);
+    mb = 777;
+    force = true;
+    CHECK(!parse_gpu_budget_mb_arg("--gpu-budget-mb=0", mb, force) && mb == 777 && force);
+    CHECK(!parse_gpu_budget_mb_arg("--gpu-budget-mb=abc", mb, force) && mb == 777 && force);
+    CHECK(!parse_gpu_budget_mb_arg("--gpu-budget-mb=-512", mb, force) && mb == 777 && force);
+    CHECK(!parse_gpu_budget_mb_arg("--title-args=foo", mb, force) && mb == 777 && force);
+
+    // apply_wasm_boot_overrides precedence: adaptive fills 0, boot-options.json wins over adaptive,
+    // forced (?gpuBudgetMb=) overrides boot-options.json.
+    {
+        BootConfig cfg{};
+        WasmBootConfig adaptive{};
+        adaptive.gpu_memory_budget_mb_override = 3072;
+        adaptive.gpu_memory_budget_force = false;
+        apply_wasm_boot_overrides(cfg, adaptive);
+        CHECK(cfg.gpu_memory_budget_mb == 3072);
+
+        BootConfig from_json{};
+        CHECK(apply_boot_options_json(R"({"gpu_memory_budget_mb": 1536})", from_json));
+        CHECK(from_json.gpu_memory_budget_mb == 1536);
+        apply_wasm_boot_overrides(from_json, adaptive);
+        CHECK(from_json.gpu_memory_budget_mb == 1536);
+
+        WasmBootConfig forced{};
+        forced.gpu_memory_budget_mb_override = 4096;
+        forced.gpu_memory_budget_force = true;
+        forced.present_pacing_override = 1;
+        apply_wasm_boot_overrides(from_json, forced);
+        CHECK(from_json.gpu_memory_budget_mb == 4096);
+        CHECK(from_json.present_pacing == true);
+    }
 }
 
 }  // namespace

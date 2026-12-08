@@ -84,6 +84,13 @@ int main(int argc, char** argv) {
         } else if (bool pacing_val = false;
                    playgta6::guest::parse_present_pacing_arg(arg, pacing_val)) {
             boot_config.present_pacing_override = pacing_val ? 1 : 0;
+        } else {
+            uint32_t budget_mb = 0;
+            bool budget_force = false;
+            if (playgta6::boot::parse_gpu_budget_mb_arg(arg, budget_mb, budget_force)) {
+                boot_config.gpu_memory_budget_mb_override = budget_mb;
+                boot_config.gpu_memory_budget_force = budget_force;
+            }
         }
     }
     const playgta6::boot::WasmBootResult result = playgta6::boot::run_wasm_guest_boot(boot_config);

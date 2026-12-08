@@ -1466,9 +1466,7 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
             boot_options_bytes = out;
             return true;
         });
-    if (cfg.present_pacing_override >= 0) {
-        program_boot.config.present_pacing = cfg.present_pacing_override != 0;
-    }
+    apply_wasm_boot_overrides(program_boot.config, cfg);
     (void)try_load_bcpack_tables(
         cfg, std::string_view(reinterpret_cast<const char*>(boot_options_bytes.data()),
                               boot_options_bytes.size()));
@@ -1508,6 +1506,10 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
     return result;
 }
 
+void apply_wasm_boot_overrides(guest::BootConfig& dst, const WasmBootConfig& src) noexcept {
+    if (src.present_pacing_override >= 0) dst.present_pacing = src.present_pacing_override != 0;
+    if (src.gpu_memory_budget_mb_override != 0 && (src.gpu_memory_budget_force || dst.gpu_memory_budget_mb == 0)) dst.gpu_memory_budget_mb = src.gpu_memory_budget_mb_override;
+}
 WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
     os::calibrate_heap_growth_profiler();
 #if defined(PG6_BOOT_LINKED_GUEST) && defined(PG6_BOOT_PROGRAM)
@@ -1625,9 +1627,7 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
                              boot_options_bytes.size()),
             boot_cfg);
     }
-    if (cfg.present_pacing_override >= 0) {
-        boot_cfg.present_pacing = cfg.present_pacing_override != 0;
-    }
+    apply_wasm_boot_overrides(boot_cfg, cfg);
     os::win32::reset_relaunch_request();
 #ifdef __EMSCRIPTEN__
     ensure_browser_save_dir();
