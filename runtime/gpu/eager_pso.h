@@ -82,6 +82,14 @@ public:
     // True once per device recovery when a use reaches `pipeline_id`, the eager pipeline this PSO sent
     // before the recovery and not yet drawn: the caller emits its creation packet again.
     bool claim_rerequest(uint32_t pipeline_id) noexcept;
+    // Lock-free compute creation claim fast-path (#2419): compares against `recovery_generation() + 1`
+    // so device recovery automatically invalidates every PSO without iterating all PSOs.
+    bool is_compute_claimed(uint32_t gen) const noexcept {
+        return compute_claimed_gen_.load(std::memory_order_acquire) == uint64_t{gen} + 1u;
+    }
+    void mark_compute_claimed(uint32_t gen) noexcept {
+        compute_claimed_gen_.store(uint64_t{gen} + 1u, std::memory_order_release);
+    }
 
 private:
     uint32_t pipeline_id_ = 0;
@@ -89,6 +97,7 @@ private:
     std::atomic<bool> used_{false};
     std::atomic<bool> outstanding_{false};
     std::atomic<uint32_t> generation_{0};  // recovery_generation() when sent (meaningful while outstanding)
+    std::atomic<uint64_t> compute_claimed_gen_{0};  // recovery_generation() + 1 once claimed
 };
 
 struct Stats {

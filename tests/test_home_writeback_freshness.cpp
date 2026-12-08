@@ -97,15 +97,17 @@ struct CopyReplay {
                 in_rp = false;
             } else if (p.opcode == GpuOpcode::Draw) {
                 ++draws;
-                const auto& e = groups[gfx_bound[0].first][0];
-                last_read_word = word(e.resource_id, e.offset);
+                const auto& [bg_id, offs] = gfx_bound[0];
+                const auto& e = groups[bg_id][0];
+                last_read_word = word(e.resource_id, e.offset + (offs.empty() ? 0ull : offs[0]));
             } else if (p.opcode == GpuOpcode::DispatchCompute) {
                 if (cur_compute == write_pso && write_pso != 0) {
                     const auto& e = groups[comp_bound[0].first][0];
                     set_word(e.resource_id, e.offset, word(e.resource_id, e.offset) + 7u);
                 } else if (cur_compute == read_pso && read_pso != 0) {
-                    const auto& e = groups[comp_bound[0].first][0];
-                    last_read_word = word(e.resource_id, e.offset);
+                    const auto& [bg_id, offs] = comp_bound[0];
+                    const auto& e = groups[bg_id][0];
+                    last_read_word = word(e.resource_id, e.offset + (offs.empty() ? 0ull : offs[0]));
                 } else {
                     const auto& [bg_id, offs] = comp_bound[0];
                     const auto& e = groups[bg_id];

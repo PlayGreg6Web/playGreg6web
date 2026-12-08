@@ -296,6 +296,7 @@ void test_relocation_home_warm_pool_reuse_and_invalidation() {
 
     struct HomeSlotSource final : d3d::DescriptorSlotSource {
         uint64_t home_offset = 0x100u;
+        uint32_t home_elements = 64u;
         uint8_t word_tag = 0x33u;
         bool reads(const d3d::DescriptorHeap&) const override { return true; }
         bool snapshot(const d3d::DescriptorHeap&, uint32_t, uint32_t count, std::vector<uint8_t>* out) const override {
@@ -309,7 +310,7 @@ void test_relocation_home_warm_pool_reuse_and_invalidation() {
             v.resource_id = kHomeBuf;
             v.structure_byte_stride = 4u;
             v.first_element_or_address = home_offset / 4u;
-            v.num_elements_or_size = 64u;
+            v.num_elements_or_size = home_elements;
             return v;
         }
         bool sampler(const d3d::DescriptorHeap&, uint32_t, d3d::SamplerDesc*) const override { return false; }
@@ -396,12 +397,13 @@ void test_relocation_home_warm_pool_reuse_and_invalidation() {
     }
     CHECK(deferred_create_bg_count == 1u && device.deferred_destroy_count() == 0u);
 
-    // Refresh path: slot words change at execute time (offset 0x200), then Reset parks the refreshed group warm!
+    // Refresh path: slot words change static size + offset at execute time, then Reset parks the refreshed group warm!
     {
         gpu::CommandEncoder enc3, prelude3;
         bridge::CommandListBridge list3(device, enc3);
         record_once(list3, 4u);
         slot_source.home_offset = 0x200u;
+        slot_source.home_elements = 128u;
         slot_source.word_tag = 0x44u;
         ++reloc_epoch;
         CHECK(list3.refresh_memory_bind_groups(prelude3) == 1u);

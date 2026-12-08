@@ -324,7 +324,7 @@ struct BridgeOptions {
     bool drop_null_storage_dispatch = true;
     // #663: cache entries whose bind group would have the same GPU content as a live one of the same
     // list bind that group instead of creating another (CommandListBridge::emit_bind_group).
-    bool share_bind_groups = true, dynamic_uniform_offsets = true;
+    bool share_bind_groups = true, dynamic_uniform_offsets = true, dynamic_storage_offsets = true;
     uint32_t features = 0;  // pso::WgpuFeature bits enabled on the WebGPU device
     // Ray tracing (docs/RAYTRACING_DESIGN.md section 5): RT-class dispatches (layouts with the arena
     // group) run only when rt_enabled (off by default); otherwise they are skipped and counted
@@ -2010,7 +2010,7 @@ private:
     st_spill::Slice pending_st_spill_slice_{};
     bool pending_st_spill_active_ = false;
     struct BoundGroup {
-        static constexpr size_t kInlineOffsets = 8;
+        static constexpr size_t kInlineOffsets = 12;
         uint32_t bind_group_id = 0;
         std::array<uint32_t, kInlineOffsets> inline_offsets{};
         uint32_t offset_count = 0; uint8_t meta_flags = 0;  // scan mode for metadata vectors (bind_group_hot_meta.h)

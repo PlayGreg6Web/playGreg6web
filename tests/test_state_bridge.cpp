@@ -2716,7 +2716,8 @@ void test_unaligned_storage_relocation() {
         if (bind_group != nullptr) {
             const auto entry = pod<GpuBindGroupEntry2>(*bind_group, sizeof(GpuCreateBindGroup2Payload));
             if (with_hook) {
-                CHECK(entry.resource_id == 888 && entry.offset == 1024 && entry.size == 128);
+                const size_t si = find_op(p, GpuOpcode::SetBindGroup2);
+                CHECK(entry.resource_id == 888 && entry.offset == 0 && entry.size == 128 && si < p.size() && pod<GpuSetBindGroup2Payload>(p[si]).dynamic_offset_count == 1 && pod<uint32_t>(p[si], sizeof(GpuSetBindGroup2Payload)) == 1024);
                 CHECK(calls.size() == 1 && calls[0].first == kBufVa + 0x40 && calls[0].second == 128);
                 CHECK((list.diagnostics() & bridge::BridgeDiag::UnalignedStorage) == 0);
             } else {
@@ -2812,8 +2813,8 @@ void test_root_srv_read_as_uniform_and_storage() {
             pod<GpuBindGroupEntry2>(*bind_group, sizeof(GpuCreateBindGroup2Payload) + sizeof(GpuBindGroupEntry2));
         const size_t si = find_op(packets, GpuOpcode::SetBindGroup2);
         CHECK(e0.binding == 0 && e0.resource_id == 777 && e0.offset == 0 && si < packets.size() &&
-              pod<GpuSetBindGroup2Payload>(packets[si]).dynamic_offset_count == 1 && pod<uint32_t>(packets[si], sizeof(GpuSetBindGroup2Payload)) == 512);
-        CHECK(e3.binding == 3 && e3.resource_id == 888 && e3.offset == 1024 && e3.size == 4096 - kViewOffset);
+              pod<GpuSetBindGroup2Payload>(packets[si]).dynamic_offset_count == 2 && pod<uint32_t>(packets[si], sizeof(GpuSetBindGroup2Payload)) == 512 && pod<uint32_t>(packets[si], sizeof(GpuSetBindGroup2Payload) + 4) == 1024);
+        CHECK(e3.binding == 3 && e3.resource_id == 888 && e3.offset == 0 && e3.size == 4096 - kViewOffset);
         CHECK(uniform_calls.size() == 1 && uniform_calls[0].first == kBufVa + kViewOffset);
         CHECK(storage_calls.size() == 1 && storage_calls[0].first == kBufVa + kViewOffset &&
               storage_calls[0].second == 4096 - kViewOffset);
@@ -2893,24 +2894,26 @@ void test_cached_bind_group_follows_moved_relocation() {
         list.OMSetRenderTargets(1, &rtv0, false, nullptr);
         list.DrawInstanced(3, 1, 0, 0);
         list.Close();
-        std::vector<uint64_t> offsets;
+        std::vector<uint64_t> offsets; uint32_t creates = 0;
         for (const Packet& packet : decode(enc)) {
             if (packet.opcode == GpuOpcode::CreateBindGroup2 && packet.payload.size() > sizeof(GpuCreateBindGroup2Payload)) {
-                offsets.push_back(pod<GpuBindGroupEntry2>(packet, sizeof(GpuCreateBindGroup2Payload)).offset);
+                CHECK(pod<GpuBindGroupEntry2>(packet, sizeof(GpuCreateBindGroup2Payload)).offset == 0); ++creates;
+            } else if (packet.opcode == GpuOpcode::SetBindGroup2 && pod<GpuSetBindGroup2Payload>(packet).dynamic_offset_count == 1) {
+                offsets.push_back(pod<uint32_t>(packet, sizeof(GpuSetBindGroup2Payload)));
             }
         }
-        return offsets;
+        CHECK(creates == 1u); return offsets;
     };
     CHECK((record() == std::vector<uint64_t>{1024}));
-    CHECK((record() == std::vector<uint64_t>{1024}));  // cache hit, nothing moved
-    epoch = 1;                                          // another range evicted: same home, kept
-    CHECK((record() == std::vector<uint64_t>{1024}));
+    CHECK((record() == std::vector<uint64_t>{1024, 1024}));  // cache hit, nothing moved
+    epoch = 1;                                                // another range evicted: same home, kept
+    CHECK((record() == std::vector<uint64_t>{1024, 1024, 1024}));
     CHECK(list.stats().bind_groups_relocation_moved == 0);
-    home = 2048;  // this range's home handed away: the next lookup relocates it elsewhere
+    home = 2048;  // this range's home handed away: the next lookup relocates it elsewhere (reusing shared BG via dynamic offset)
     epoch = 2;
-    CHECK((record() == std::vector<uint64_t>{1024, 2048}));
+    CHECK((record() == std::vector<uint64_t>{1024, 1024, 1024, 2048}));
     CHECK(list.stats().bind_groups_relocation_moved == 1);
-    CHECK((record() == std::vector<uint64_t>{1024, 2048}));  // the new group is cached again
+    CHECK((record() == std::vector<uint64_t>{1024, 1024, 1024, 2048, 2048}));  // the new offset is cached again
     CHECK(calls >= 3);
 }
 

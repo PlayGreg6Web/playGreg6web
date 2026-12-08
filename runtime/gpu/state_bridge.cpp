@@ -1417,7 +1417,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
     std::vector<GroupLayoutRecord*> groups;
     groups.reserve(desc.groups.size() + ((desc.rt_arena || desc.ro_pack || desc.st_spill || desc.dyn_heap) ? 4u : 0u));
     std::vector<uint8_t> group_modified;
-    dynamic_cbv::promote_layout_dynamic_uniforms(desc.groups, options_.dynamic_uniform_offsets, &group_modified);
+    dynamic_cbv::promote_layout_dynamic_buffers(desc.groups, options_.dynamic_uniform_offsets,
+                                                options_.dynamic_storage_offsets, &group_modified);
     for (size_t gi = 0; gi < desc.groups.size(); ++gi) {
         GroupLayoutDesc& g = desc.groups[gi];
         auto record = std::make_unique<GroupLayoutRecord>();
@@ -7799,7 +7800,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
             continue;  // G66 mesh output group: bound by the caller
         }
         uint32_t bind_group_id = 0;
-        std::array<uint32_t, 8> stack_offsets{};
+        std::array<uint32_t, 12> stack_offsets{};
         uint32_t offset_count = 0;
         std::vector<uint32_t> heap_offsets;
         d3d::CachedBindGroup* cached = nullptr;
@@ -7969,14 +7970,15 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         const bool has_pool_home = device_.storage_home_reloc().live_count() != 0u;
         const bool is_compute_stage = !track_usage;
         const bool want_compute_scan = is_compute_stage && (trace_writes || dispatch_clamp_batch_.open());
+        const uint32_t* offsets_ptr = heap_offsets.empty() ? stack_offsets.data() : heap_offsets.data();
+        const bool same_dyn = b.same_offsets(offsets_ptr, offset_count);
         bind_group_hot_meta::populate_bound_group_meta<BoundGroup, WrittenTexture>(
-            b, bind_group_id, member, was_emitted, group.hot_meta, group.entries, cached,
+            b, bind_group_id, member, was_emitted || !same_dyn, group.hot_meta, group.entries, cached,
             trace_writes, want_compute_scan, has_ext_home, has_pool_home, is_compute_stage,
             [this](uint32_t id) { return device_.buffer_allocated_size(id); },
             [&is_home](uint32_t id) { return is_home(id); },
             [this](uint32_t id) { return device_.storage_home_reloc().is_pool_home(id); });
-        const uint32_t* offsets_ptr = heap_offsets.empty() ? stack_offsets.data() : heap_offsets.data();
-        if (b.bind_group_id != bind_group_id || !b.same_offsets(offsets_ptr, offset_count) || b.member != member) {
+        if (b.bind_group_id != bind_group_id || !same_dyn || b.member != member) {
             const GpuSetBindGroup2Payload header{static_cast<uint32_t>(g), bind_group_id, offset_count, 0u};
             const size_t at = encoder_.size();
             if (offset_count == 0) {
@@ -8643,9 +8645,9 @@ bool CommandListBridge::prepare_render_draw() {
     const bool has_mesh_output = has_layout_g3 && graphics_pso_->layout_->mesh_base != nullptr;
     const size_t prev_pass_begin = (has_ro_pack && render_pass_open_) ? render_pass_begin_at_ : kNoPacket;
     const size_t segs_before = ro_pack_segments_.segs.size();
-    barrier_filter::ActivePassResources saved_pass_resources;
+    std::optional<barrier_filter::ActivePassResources> saved_pass_resources;
     if (prev_pass_begin != kNoPacket) {
-        saved_pass_resources = pass_resources_;
+        saved_pass_resources.emplace(pass_resources_);
     }
     if (has_ro_pack) {
         if (!prepare_ro_pack(d3d::BindPoint::Graphics, graphics_pso_->layout_, graphics_pso_->ro_pack_plan_.get(),
@@ -8682,7 +8684,7 @@ bool CommandListBridge::prepare_render_draw() {
             if (ro_pack_segments_.attach_render_pass_split(
                     segs_before, encoder_.data(), encoder_.size(), prev_pass_begin, seg.split_end_begin,
                     seg.split_end_end, render_pass_begin_at_, render_pass_begin_at_ + kBeginSize)) {
-                pass_resources_ = std::move(saved_pass_resources);
+                pass_resources_ = std::move(*saved_pass_resources);
             }
         }
         if (ok && graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && graphics_pso_->layout_->dyn_heap) {
@@ -8923,32 +8925,37 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         diagnostics_ |= BridgeDiag::NoComputePipeline;
         return nullptr;
     }
-    // A pipeline the prewarm built (with another layout than this state's: created again) or a new one.
-    bool create = device_.claim_compute_creation(state->pipeline_id_) ||
-                  device_.note_pipeline_reached(state->pipeline_id_, state->layout_);
-    const bool eager_rerequest = !create && state->eager_.claim_rerequest(state->pipeline_id_);
-    if (state->eager_.first_use()) {
-        eager_pso::note_compute_first_use(!create);
-    }
-    if (eager_rerequest) {  // sent eagerly before a device recovery, not dispatched yet: send it again
-        create = true;
-        eager_pso::note_rerequested();
-    }
-    if (create) {
-        GpuCreateComputePipeline2Payload payload{};
-        payload.id = state->pipeline_id_;
-        payload.cs_module_id = state->cs_module_id_;
-        if (state->layout_ != nullptr) {
-            device_.ensure_layout_emitted(state->layout_, encoder_);
-            payload.pipeline_layout_id = state->layout_->id;
+    // Lock-free fast-path (#2419): skip device-global mutexes after first claim for this recovery gen.
+    const uint32_t rec_gen = eager_pso::recovery_generation();
+    if (!state->eager_.is_compute_claimed(rec_gen)) {
+        // A pipeline the prewarm built (with another layout than this state's: created again) or a new one.
+        bool create = device_.claim_compute_creation(state->pipeline_id_) ||
+                      device_.note_pipeline_reached(state->pipeline_id_, state->layout_);
+        const bool eager_rerequest = !create && state->eager_.claim_rerequest(state->pipeline_id_);
+        if (state->eager_.first_use()) {
+            eager_pso::note_compute_first_use(!create);
         }
-        std::memcpy(&payload.key, &state->key_, sizeof(payload.key));
-        device_.emit_device_object(payload.id, encoder_, [&](CommandEncoder& dst) {
-            dst.emit_packet(GpuOpcode::CreateComputePipeline2, &payload, sizeof(payload));
-        });
-        ++stats_.pipelines_created;
-        diagnostics_ |= state->diagnostics_;
-        device_.record_compute_pipeline(state->key_, state->cs_module_id_, state->layout_);
+        if (eager_rerequest) {  // sent eagerly before a device recovery, not dispatched yet: send it again
+            create = true;
+            eager_pso::note_rerequested();
+        }
+        if (create) {
+            GpuCreateComputePipeline2Payload payload{};
+            payload.id = state->pipeline_id_;
+            payload.cs_module_id = state->cs_module_id_;
+            if (state->layout_ != nullptr) {
+                device_.ensure_layout_emitted(state->layout_, encoder_);
+                payload.pipeline_layout_id = state->layout_->id;
+            }
+            std::memcpy(&payload.key, &state->key_, sizeof(payload.key));
+            device_.emit_device_object(payload.id, encoder_, [&](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateComputePipeline2, &payload, sizeof(payload));
+            });
+            ++stats_.pipelines_created;
+            diagnostics_ |= state->diagnostics_;
+            device_.record_compute_pipeline(state->key_, state->cs_module_id_, state->layout_);
+        }
+        state->eager_.mark_compute_claimed(rec_gen);
     }
     // Phase 1 ro_pack + Phase 2 st_spill: prepare BEFORE setting the consumer's compute pipeline
     // and bind groups so internal copy / dirty-clear compute passes never overwrite the consumer's
