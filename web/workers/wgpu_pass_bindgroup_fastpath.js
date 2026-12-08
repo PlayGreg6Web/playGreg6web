@@ -6,6 +6,10 @@
 // Zero external dependencies; dual classic Web Worker
 // (importScripts -> globalThis.PlayGta6WgpuPassBindGroupFastPath) and Node CommonJS.
 (function initPlayGta6WgpuPassBindGroupFastPath(root) {
+  let _cachedPreflight = null;
+  function resolveAliasPreflight() {
+    return _cachedPreflight || (_cachedPreflight = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasPreflight) || (root && root.PlayGta6WgpuPassAliasPreflight) || (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_alias_preflight.js'); } catch (_) { return null; } })() : null));
+  }
   function dynamicOffsetsEqualFast(a, b) {
     const lenA = a && (Array.isArray(a) || ArrayBuffer.isView(a)) ? a.length : 0;
     const lenB = b && (Array.isArray(b) || ArrayBuffer.isView(b)) ? b.length : 0;
@@ -153,31 +157,32 @@
     return true;
   }
 
-  /**
-   * Computes a conservative alias mask across active groups 0..3 (and render attachments when
-   * `isRender === true`). Returns 0 only when no buffer/texture aliases across active groups or
-   * attachments and every active slot has a known descriptor.
-   */
+  // Computes layout-masked exact alias/dynamic-sensitivity mask across active groups 0..limit-1.
   function computeActiveGroupsAliasMask(
-    ps, isRender, detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs
+    ps, isRender, detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs, groupCount
   ) {
     if (!ps || !populateActiveAliasGroupDescs) return 8;
-    const aliasDescs = populateActiveAliasGroupDescs(ps);
-    if (!aliasDescs) return 8;
+    const limit = typeof groupCount === 'number' && groupCount >= 0 && groupCount < 4 ? groupCount : 4;
+    const rawDescs = populateActiveAliasGroupDescs(ps, limit);
+    if (!rawDescs) return 8;
+    let aliasDescs = rawDescs;
+    if (limit < rawDescs.length && (rawDescs[limit] || (limit + 1 < rawDescs.length && rawDescs[limit + 1]) || (limit + 2 < rawDescs.length && rawDescs[limit + 2]) || (limit + 3 < rawDescs.length && rawDescs[limit + 3]))) {
+      aliasDescs = ps._watermarkAliasDescs || (ps._watermarkAliasDescs = [null, null, null, null]);
+      for (let g = 0; g < 4; g += 1) aliasDescs[g] = g < limit ? rawDescs[g] : null;
+    }
     let mask = 0;
     const bgs = ps.activeGroupBindGroups;
-    for (let g = 0; g < 4; g += 1) {
+    for (let g = 0; g < limit; g += 1) {
       if (bgs && bgs[g] && !aliasDescs[g]) { mask |= 8; break; }
     }
-    if (detectPotentialPassAliasMask) mask |= detectPotentialPassAliasMask(aliasDescs) | 0;
-    if (
-      isRender &&
-      hasRenderAttachmentTextureConflictSafe &&
-      ps.activeRenderPassAttachments &&
-      ps.activeRenderPassAttachments.length > 0 &&
-      hasRenderAttachmentTextureConflictSafe(aliasDescs, ps.activeRenderPassAttachments)
-    ) {
-      mask |= 4;
+    let coarse = detectPotentialPassAliasMask ? (detectPotentialPassAliasMask(aliasDescs) | 0) : 0;
+    const atts = isRender && ps.activeRenderPassAttachments && ps.activeRenderPassAttachments.length > 0 ? ps.activeRenderPassAttachments : null;
+    if (atts && hasRenderAttachmentTextureConflictSafe && hasRenderAttachmentTextureConflictSafe(aliasDescs, atts)) coarse |= 4;
+    if (coarse !== 0) {
+      const pf = resolveAliasPreflight();
+      mask |= pf && typeof pf.analyzeActualAliasConflictMask === 'function'
+        ? pf.analyzeActualAliasConflictMask(aliasDescs, ps.activeGroupDynamicOffsets, atts, limit)
+        : coarse;
     }
     return mask;
   }
@@ -210,13 +215,15 @@
 
   function stampRenderDrawWatermarkFast(
     processor, ps, pass, activePipelineId, activePipeline, baseStamp,
-    detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs
+    detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs, groupCount
   ) {
     if (baseStamp) baseStamp(processor, ps, pass, activePipelineId, activePipeline);
     if (!ps || ps.verifiedRenderPass !== pass) return;
+    const pf = resolveAliasPreflight();
+    const gc = typeof groupCount === 'number' ? groupCount : (pf && typeof pf.activeRenderLayoutGroupCount === 'function' ? pf.activeRenderLayoutGroupCount(processor, ps) : 4);
     ps.lastWatermarkRenderIdentityGen = ps.bindGroupIdentityGen || 0;
     ps.lastWatermarkRenderAliasMask = computeActiveGroupsAliasMask(
-      ps, true, detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs
+      ps, true, detectPotentialPassAliasMask, hasRenderAttachmentTextureConflictSafe, populateActiveAliasGroupDescs, gc
     );
   }
 
@@ -234,13 +241,16 @@
   }
 
   function stampComputeDispatchWatermarkFast(
-    ps, pass, activePipe, baseStamp, detectPotentialPassAliasMask, populateActiveAliasGroupDescs
+    ps, pass, activePipe, baseStamp, detectPotentialPassAliasMask, populateActiveAliasGroupDescs, groupCount
   ) {
     if (baseStamp) baseStamp(ps, pass, activePipe);
     if (!ps || ps.verifiedComputePass !== pass) return;
+    const gc = typeof groupCount === 'number' ? groupCount
+      : (ps.activeComputeLayoutPipelineId === ps.activeComputePipelineId && typeof ps.activeComputeLayoutGroups === 'number')
+        ? ps.activeComputeLayoutGroups : 4;
     ps.lastWatermarkComputeIdentityGen = ps.bindGroupIdentityGen || 0;
     ps.lastWatermarkComputeAliasMask = computeActiveGroupsAliasMask(
-      ps, false, detectPotentialPassAliasMask, null, populateActiveAliasGroupDescs
+      ps, false, detectPotentialPassAliasMask, null, populateActiveAliasGroupDescs, gc
     );
   }
 

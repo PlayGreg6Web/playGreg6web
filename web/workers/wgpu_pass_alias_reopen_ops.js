@@ -224,25 +224,17 @@
     // AddDispatchSyncScope), so groups left bound past the layout by an earlier pipeline (a
     // consumer's group-3 ro_pack / st_spill slice while the runtime's single-group slab copy or
     // scatter runs) cannot conflict. 4 (all) when the layout is unknown or auto.
-    TargetProto._activeComputeLayoutGroupCount = function _activeComputeLayoutGroupCount(processor, ps) {
-      const rsExt =
-        processor && typeof processor._getRenderStateExtension === 'function'
-          ? processor._getRenderStateExtension()
-          : null;
-      const metas = rsExt && rsExt.computePipelineMeta;
-      const cMeta = metas && ps.activeComputePipelineId != null ? metas.get(ps.activeComputePipelineId) : null;
-      if (!cMeta || cMeta.autoLayoutRemap || !(cMeta.layoutId > 0) || !rsExt.pipelineLayoutMeta) return 4;
-      const plMeta = rsExt.pipelineLayoutMeta.get(cMeta.layoutId);
-      const n = plMeta && typeof plMeta.groupCount === 'number' ? plMeta.groupCount : 4;
-      return n >= 0 && n < 4 ? n : 4;
+    TargetProto._activeComputeLayoutGroupCount = function _activeComputeLayoutGroupCount(processor, ps, pipelineIdOverride = null) {
+      const pf = resolvePassAliasPreflight();
+      return pf && typeof pf.activeComputeLayoutGroupCount === 'function' ? pf.activeComputeLayoutGroupCount(processor, ps, pipelineIdOverride) : 4;
     };
 
     TargetProto._resolveAliasesBeforeComputeDispatch = function _resolveAliasesBeforeComputeDispatch(processor) {
       const ps = processor._presentState;
+      const groupCount = ps ? this._activeComputeLayoutGroupCount(processor, ps) : 4;
       const twinLazy = processor._twinLazyRefresh;
       if (twinLazy && ps && ps.encoder && ps.activePass && ps.activePassKind === 'compute') {
-        const lazyGroups = this._activeComputeLayoutGroupCount(processor, ps);
-        if (twinLazy.needsReadRefresh(ps, populateActiveAliasGroupDescs(ps), lazyGroups)) {
+        if (twinLazy.needsReadRefresh(ps, populateActiveAliasGroupDescs(ps), groupCount)) {
           const rsExt = typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : null;
           if (this._reopenComputePassAround(processor, rsExt, twinLazy.betweenFn)) twinLazy.stats.readSplits += 1;
           else twinLazy.noteUnserved();
@@ -252,7 +244,6 @@
       if (!ps || !ps.encoder || !resolver || typeof resolver.resolvePassAliases !== 'function') {
         return ps ? ps.activePass : null;
       }
-      const groupCount = this._activeComputeLayoutGroupCount(processor, ps);
       // A check at this bind-group state covers this dispatch if it looked at least at its groups.
       if (
         ps.aliasResolvedGen === ps.bindGroupStateGen &&
@@ -260,14 +251,14 @@
       ) {
         return ps.activePass;
       }
-      let descs = populateActiveAliasGroupDescs(ps);
-      if (descs && groupCount < descs.length) {
-        const masked = ps.computeLayoutAliasDescs || (ps.computeLayoutAliasDescs = [null, null, null, null]);
-        for (let g = 0; g < masked.length; g += 1) masked[g] = g < groupCount ? descs[g] : null;
-        descs = masked;
-      }
+      const descs = populateActiveAliasGroupDescs(ps, groupCount);
       const aliasMask = detectPotentialPassAliasMask(descs);
-      if (aliasMask === 0 || !canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask)) {
+      const pf = aliasMask !== 0 ? resolvePassAliasPreflight() : null;
+      if (
+        aliasMask === 0 ||
+        !canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask) ||
+        (pf && typeof pf.hasActualComputeAliasConflict === 'function' && !pf.hasActualComputeAliasConflict(descs, ps.activeGroupDynamicOffsets, groupCount))
+      ) {
         ps.aliasResolvedGen = ps.bindGroupStateGen;
         ps.aliasResolvedGroups = groupCount;
         return ps.activePass;
@@ -516,9 +507,10 @@
       ) {
         return null;
       }
-      const descs = populateActiveAliasGroupDescs(ps);
+      const groupCount = this._activeComputeLayoutGroupCount(processor, ps);
+      const descs = populateActiveAliasGroupDescs(ps, groupCount);
       let hasConflict = false;
-      for (let g = 0; g < descs.length; g += 1) {
+      for (let g = 0, limit = descs ? Math.min(descs.length, groupCount) : 0; g < limit; g += 1) {
         const desc = descs[g];
         if (!desc) continue;
         const list = Array.isArray(desc.entries)
@@ -699,7 +691,7 @@
 
     // Split overly long compute passes (> DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS dispatches) so
     // a mid-frame submit cut can fall inside a monolithic compute pass (parity with native #2627).
-    TargetProto._noteComputeDispatchAndMaybeSplitPass = function _noteComputeDispatchAndMaybeSplitPass(processor, rsExt) {
+    TargetProto._noteComputeDispatchAndMaybeSplitPass = function _noteComputeDispatchAndMaybeSplitPass(processor, rsExt, nextCmd) {
       const ps = processor && processor._presentState;
       if (!ps) return false;
       ps.chunkDispatchCount = (ps.chunkDispatchCount || 0) + 1;
@@ -720,22 +712,22 @@
       if (maxPerPass <= 0 || ps.activeComputePassDispatches < maxPerPass) {
         return false;
       }
+      const hasNextHint = arguments.length >= 3 || processor._hasNextReplayCmd === true;
+      const pf = hasNextHint ? resolvePassAliasPreflight() : null;
+      const skipReopen = Boolean(pf && typeof pf.shouldSkipPostSplitComputeReopen === 'function' && pf.shouldSkipPostSplitComputeReopen(arguments.length >= 3 ? nextCmd : processor._nextReplayCmd));
       const savedPipe = ps.activeComputePipeline;
       const savedPipeId = ps.activeComputePipelineId;
       const savedHadPipe = Boolean(this._computePassHasPipeline && ps.computePassHasPipeline && savedPipe);
       const activePassBgs =
-        processor._activePassState && Array.isArray(processor._activePassState.bindGroups)
+        !skipReopen && processor._activePassState && Array.isArray(processor._activePassState.bindGroups)
           ? processor._activePassState.bindGroups
           : null;
       const savedBgs = this._scratchSavedChunkBgs;
-      for (let g = 0; g < 4; g += 1) {
-        savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
+      let savedDyn = null;
+      if (!skipReopen) {
+        for (let g = 0; g < 4; g += 1) savedBgs[g] = activePassBgs ? activePassBgs[g] : null;
+        savedDyn = this._snapshotSubstituteDynamicOffsets(processor, savedBgs, this._scratchSavedChunkDyn || (this._scratchSavedChunkDyn = [null, null, null, null]));
       }
-      const savedDyn = this._snapshotSubstituteDynamicOffsets(
-        processor,
-        savedBgs,
-        this._scratchSavedChunkDyn || (this._scratchSavedChunkDyn = [null, null, null, null])
-      );
       try {
         ps.activePass.end();
       } catch (err) {
@@ -756,9 +748,11 @@
       ps.activeComputePassDispatches = 0;
       ps.chunkPassCount = (ps.chunkPassCount || 0) + 1;
       this._maybeFlushSubmitChunkAtPassBoundary(processor);
-      if (!ps.encoder) {
-        for (let g = 0; g < 4; g += 1) savedBgs[g] = null;
+      if (skipReopen || !ps.encoder) {
+        if (!skipReopen) for (let g = 0; g < 4; g += 1) { savedBgs[g] = null; if (savedDyn) savedDyn[g] = null; }
+        ps.verifiedComputePass = null;
         processor._resetActivePassState();
+        if (skipReopen) { this._computePassChunkSplits += 1; return true; }
         return false;
       }
       const newPass = ps.encoder.beginComputePass();

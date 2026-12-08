@@ -35,6 +35,8 @@
       cacheActivePassTargetSize, clearCachedPassTargetSize,
     } = deps;
     const fastPathMod = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassBindGroupFastPath) || (root && root.PlayGta6WgpuPassBindGroupFastPath) || (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_bindgroup_fastpath.js'); } catch (_) { return null; } })() : null);
+    let _pfMod = null;
+    const getPreflightMod = () => _pfMod || (_pfMod = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasPreflight) || (root && root.PlayGta6WgpuPassAliasPreflight) || (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_alias_preflight.js'); } catch (_) { return null; } })() : null));
     const lazyPassMod =
       (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuLazyRenderPass) ||
       (root && root.PlayGta6WgpuLazyRenderPass) ||
@@ -236,17 +238,17 @@
         typeof processor._passAliasResolver.resolvePassAliases === 'function' &&
         ps.encoder
       ) {
-        const aliasDescs = populateActiveAliasGroupDescs(ps);
+        const groupCount = typeof this._activeComputeLayoutGroupCount === 'function' ? this._activeComputeLayoutGroupCount(processor, ps, pipelineIdHint) : 4;
+        const aliasDescs = populateActiveAliasGroupDescs(ps, groupCount);
         const aliasMask = detectPotentialPassAliasMask(aliasDescs);
-        if (canResolverHandleAliasOnEncoder(processor._passAliasResolver, ps.encoder, aliasMask)) {
+        const pf = aliasMask !== 0 ? getPreflightMod() : null;
+        const hasActual = aliasMask !== 0 && (!pf || typeof pf.hasActualComputeAliasConflict !== 'function' || pf.hasActualComputeAliasConflict(aliasDescs, ps.activeGroupDynamicOffsets, groupCount));
+        if (hasActual && canResolverHandleAliasOnEncoder(processor._passAliasResolver, ps.encoder, aliasMask)) {
           try {
-            const aliasRes = processor._passAliasResolver.resolvePassAliases(
-              ps.encoder,
-              aliasDescs,
-              ps.activeGroupDynamicOffsets
-            );
+            const aliasRes = processor._passAliasResolver.resolvePassAliases(ps.encoder, aliasDescs, ps.activeGroupDynamicOffsets);
             this._passAliasResolutions += 1;
             ps.aliasResolvedGen = ps.bindGroupStateGen;
+            ps.aliasResolvedGroups = groupCount;
             if (aliasRes && aliasRes.remappedBindGroups) {
               ps.pendingAliasRemappedBindGroups = aliasRes.remappedBindGroups;
               ps.pendingAliasRemappedDynamicOffsets = aliasRes.remappedDynamicOffsets || null;
@@ -257,6 +259,9 @@
           } catch (err) {
             processor._recordOpValidationError('PassAliasResolve', err);
           }
+        } else if (!hasActual) {
+          ps.aliasResolvedGen = ps.bindGroupStateGen;
+          ps.aliasResolvedGroups = groupCount;
         }
       }
       const reuseScratch = this._canReusePassDescScratch(ps.encoder);

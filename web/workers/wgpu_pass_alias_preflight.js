@@ -10,9 +10,20 @@
 (function (root) {
   const INF_RANGE = 0x7fffffff;
   const VALID_VIEW_DIMS = new Set(['1d', '2d', '2d-array', 'cube', 'cube-array', '3d']);
+  const NON_COMPUTE_POST_SPLIT_TYPES = new Set([
+    'copyBuffer', 'copyTexture', 'copyBufferToTexture', 'clearTexture', 'readback', 'present',
+    'setPipeline', 'setVertexBuffer', 'setIndexBuffer', 'setViewport', 'setScissorRect',
+    'setBlendConstant', 'setStencilReference', 'draw', 'drawIndexed', 'drawIndirect',
+    'drawIndexedIndirect', 'beginRenderPass', 'beginExtensionRenderPass', 'endRenderPass',
+  ]);
+  const NON_COMPUTE_POST_SPLIT_KINDS = new Set([
+    'beginRenderPass', 'beginExtensionRenderPass', 'endRenderPass', 'clearTexture',
+    'copyBuffer', 'copyTexture', 'readbackBuffer', 'readbackTexture', 'readback',
+  ]);
   const _bufObjs = new Array(64).fill(null), _bufIds = new Array(64).fill(0);
   const _bufOffs = new Array(64).fill(0), _bufEnds = new Array(64).fill(0);
   const _bufUnknown = new Array(64).fill(false), _bufWritable = new Array(64).fill(false);
+  const _bufHasDyn = new Array(64).fill(false);
   const _texObjs = new Array(64).fill(null), _texIds = new Array(64).fill(0);
   const _texBaseMip = new Array(64).fill(0), _texEndMip = new Array(64).fill(0);
   const _texBaseLayer = new Array(64).fill(0), _texEndLayer = new Array(64).fill(0);
@@ -64,6 +75,24 @@
     const n = plMeta && typeof plMeta.groupCount === 'number' ? plMeta.groupCount : 4;
     return n >= 0 && n < 4 ? n : 4;
   }
+  // Mirrors activeRenderLayoutGroupCount for compute pipelines and caches on ps for watermark stamping.
+  function activeComputeLayoutGroupCount(processor, ps, pipelineIdOverride = null) {
+    const rsExt = processor && typeof processor._getRenderStateExtension === 'function' ? processor._getRenderStateExtension() : null;
+    const metas = rsExt && rsExt.computePipelineMeta;
+    const pid = pipelineIdOverride != null ? pipelineIdOverride : ps ? ps.activeComputePipelineId : null;
+    const cMeta = metas && pid != null ? metas.get(pid) : null;
+    let res = 4;
+    if (cMeta && !cMeta.autoLayoutRemap && cMeta.layoutId > 0 && rsExt.pipelineLayoutMeta) {
+      const plMeta = rsExt.pipelineLayoutMeta.get(cMeta.layoutId);
+      const n = plMeta && typeof plMeta.groupCount === 'number' ? plMeta.groupCount : 4;
+      if (n >= 0 && n < 4) res = n;
+    }
+    if (pipelineIdOverride == null && ps) {
+      ps.activeComputeLayoutGroups = res;
+      ps.activeComputeLayoutPipelineId = ps.activeComputePipelineId;
+    }
+    return res;
+  }
   function resolveEntryTexSubresource(e, texObj, texMeta, out) {
     const br = e.boundResource !== undefined ? e.boundResource : e.resource;
     const vd = e.viewDesc || (br && (br.viewDesc || br._wgpuViewDesc || br.desc)) || null;
@@ -98,9 +127,13 @@
     return out;
   }
 
-  // Zero-alloc preflight matching PassAliasResolver.resolvePassAliases overlap rules.
-  function hasActualRenderAliasConflict(activeDescs, activeDynOffsets, activeAttachments, activeGroupCount) {
-    if (!Array.isArray(activeDescs) || activeDescs.length === 0) return false;
+  // Zero-alloc exact conflict + dynamic-offset-sensitivity mask matching PassAliasResolver rules:
+  //   bit 0 (1): actual buffer conflict (RO+RW same buffer, or overlapping/unknown RW+RW)
+  //   bit 1 (2): actual texture conflict (overlapping mip/layer on sampled+RW or RW+RW)
+  //   bit 2 (4): actual render-attachment texture conflict (overlapping mip/layer)
+  //   bit 4 (16): currently-disjoint RW+RW buffer pair with >=1 dynamic offset (watermark must re-check)
+  function analyzeActualAliasConflictMask(activeDescs, activeDynOffsets, activeAttachments, activeGroupCount) {
+    if (!Array.isArray(activeDescs) || activeDescs.length === 0) return 0;
     const limit = typeof activeGroupCount === 'number' && activeGroupCount >= 0 && activeGroupCount < activeDescs.length ? activeGroupCount : activeDescs.length;
     let bufCount = 0, texCount = 0, hasWritableBuf = false, hasWritableTex = false;
     for (let g = 0; g < limit; g += 1) {
@@ -131,7 +164,7 @@
           const rawSz = nonNegIntOr(e.size !== undefined ? e.size : br ? br.size : 0, 0);
           const effSz = rawSz > 0 ? (totalSz >= 0 ? Math.min(rawSz, Math.max(0, totalSz - effOff)) : rawSz) : (totalSz >= 0 ? Math.max(0, totalSz - effOff) : 0);
           _bufObjs[bufCount] = buf; _bufIds[bufCount] = bid; _bufOffs[bufCount] = effOff; _bufEnds[bufCount] = effOff + effSz;
-          _bufUnknown[bufCount] = rawSz === 0 && totalSz < 0; _bufWritable[bufCount] = wBuf;
+          _bufUnknown[bufCount] = rawSz === 0 && totalSz < 0; _bufWritable[bufCount] = wBuf; _bufHasDyn[bufCount] = dynIdx >= 0;
           bufCount += 1;
           continue;
         }
@@ -148,28 +181,29 @@
       }
     }
 
-    let conflict = false;
+    let mask = 0;
     if (hasWritableBuf && bufCount > 1) {
-      for (let i = 0; i < bufCount && !conflict; i += 1) {
+      for (let i = 0; i < bufCount && (mask & 1) === 0; i += 1) {
         for (let j = i + 1; j < bufCount; j += 1) {
           if (!_bufWritable[i] && !_bufWritable[j]) continue;
           if (!((_bufObjs[i] !== null && _bufObjs[i] === _bufObjs[j]) || (_bufIds[i] > 0 && _bufIds[i] === _bufIds[j]))) continue;
-          if (_bufWritable[i] !== _bufWritable[j]) { conflict = true; break; }
-          if (_bufUnknown[i] || _bufUnknown[j] || (_bufOffs[i] < _bufEnds[j] && _bufOffs[j] < _bufEnds[i] && _bufEnds[i] > _bufOffs[i] && _bufEnds[j] > _bufOffs[j])) { conflict = true; break; }
+          if (_bufWritable[i] !== _bufWritable[j]) { mask |= 1; break; }
+          if (_bufUnknown[i] || _bufUnknown[j] || (_bufOffs[i] < _bufEnds[j] && _bufOffs[j] < _bufEnds[i] && _bufEnds[i] > _bufOffs[i] && _bufEnds[j] > _bufOffs[j])) { mask |= 1; break; }
+          if (_bufHasDyn[i] || _bufHasDyn[j]) mask |= 16;
         }
       }
     }
-    if (!conflict && hasWritableTex && texCount > 1) {
-      for (let i = 0; i < texCount && !conflict; i += 1) {
+    if (hasWritableTex && texCount > 1) {
+      for (let i = 0; i < texCount && (mask & 2) === 0; i += 1) {
         for (let j = i + 1; j < texCount; j += 1) {
           if (!_texWritable[i] && !_texWritable[j]) continue;
           if (!((_texObjs[i] !== null && _texObjs[i] === _texObjs[j]) || (_texIds[i] > 0 && _texIds[i] === _texIds[j]))) continue;
-          if (_texBaseMip[i] < _texEndMip[j] && _texBaseMip[j] < _texEndMip[i] && _texBaseLayer[i] < _texEndLayer[j] && _texBaseLayer[j] < _texEndLayer[i]) { conflict = true; break; }
+          if (_texBaseMip[i] < _texEndMip[j] && _texBaseMip[j] < _texEndMip[i] && _texBaseLayer[i] < _texEndLayer[j] && _texBaseLayer[j] < _texEndLayer[i]) { mask |= 2; break; }
         }
       }
     }
-    if (!conflict && texCount > 0 && Array.isArray(activeAttachments) && activeAttachments.length > 0) {
-      for (let a = 0; a < activeAttachments.length && !conflict; a += 1) {
+    if (texCount > 0 && Array.isArray(activeAttachments) && activeAttachments.length > 0) {
+      for (let a = 0; a < activeAttachments.length && (mask & 4) === 0; a += 1) {
         const att = activeAttachments[a];
         if (!att || !(att.isColor === true || att.writableDepth === true || att.writableStencil === true)) continue;
         const attTex = att.texture && typeof att.texture === 'object' ? att.texture : null;
@@ -179,13 +213,32 @@
         const aBL = nonNegIntOr(att.baseArrayLayer, 0), aEL = aBL + posIntOr(att.arrayLayerCount, null, null, 1);
         for (let i = 0; i < texCount; i += 1) {
           if (!((attTex !== null && _texObjs[i] === attTex) || (attTid > 0 && _texIds[i] === attTid))) continue;
-          if (_texBaseMip[i] < aEM && aBM < _texEndMip[i] && _texBaseLayer[i] < aEL && aBL < _texEndLayer[i]) { conflict = true; break; }
+          if (_texBaseMip[i] < aEM && aBM < _texEndMip[i] && _texBaseLayer[i] < aEL && aBL < _texEndLayer[i]) { mask |= 4; break; }
         }
       }
     }
     for (let k = 0; k < bufCount; k += 1) _bufObjs[k] = null;
     for (let k = 0; k < texCount; k += 1) _texObjs[k] = null;
-    return conflict;
+    return mask;
+  }
+
+  function hasActualRenderAliasConflict(activeDescs, activeDynOffsets, activeAttachments, activeGroupCount) {
+    return (analyzeActualAliasConflictMask(activeDescs, activeDynOffsets, activeAttachments, activeGroupCount) & 7) !== 0;
+  }
+
+  function hasActualComputeAliasConflict(activeDescs, activeDynOffsets, activeGroupCount) {
+    return (analyzeActualAliasConflictMask(activeDescs, activeDynOffsets, null, activeGroupCount) & 3) !== 0;
+  }
+
+  // Returns true when `nextCmd` after a compute-pass chunk split is end-of-frame or a non-compute /
+  // pass-ending command, so eagerly calling `beginComputePass()` would create an empty 0-dispatch pass.
+  function shouldSkipPostSplitComputeReopen(nextCmd) {
+    if (nextCmd === undefined || nextCmd === null) return true;
+    const t = nextCmd.type;
+    if (typeof t === 'string' && NON_COMPUTE_POST_SPLIT_TYPES.has(t)) return true;
+    const mk = nextCmd._wgpuMeta && nextCmd._wgpuMeta.kind;
+    if (typeof mk === 'string' && NON_COMPUTE_POST_SPLIT_KINDS.has(mk)) return true;
+    return false;
   }
 
   function clearTexRangeList(list) {
@@ -343,7 +396,7 @@
     }
   }
 
-  const api = Object.freeze({ INF_RANGE, activeRenderLayoutGroupCount, resolveEntryTexSubresource, hasActualRenderAliasConflict, clearRenderPassTexSubresourceTracking, recordTexSubresourceUsage, hasCrossDrawRenderPassConflict, recordDrawPassResourceUsages });
+  const api = Object.freeze({ INF_RANGE, activeRenderLayoutGroupCount, activeComputeLayoutGroupCount, resolveEntryTexSubresource, analyzeActualAliasConflictMask, hasActualRenderAliasConflict, hasActualComputeAliasConflict, shouldSkipPostSplitComputeReopen, clearRenderPassTexSubresourceTracking, recordTexSubresourceUsage, hasCrossDrawRenderPassConflict, recordDrawPassResourceUsages });
   if (root && typeof root === 'object') root.PlayGta6WgpuPassAliasPreflight = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);
