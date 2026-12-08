@@ -9505,8 +9505,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         metavar="N",
-        help="worker shader-module LRU WGSL budget in MiB (?shaderModuleMb=N, 8..1024; default 256, 96 below 8 GiB, 48 below 4 GiB "
-        "device memory; web/workers/shader_module_lru.js) (#2419)",
+        help="worker shader-module LRU WGSL budget in MiB (?shaderModuleMb=N, 8..1024; default 16 MiB; "
+        "web/workers/shader_module_lru.js) (#2419)",
     )
     p.add_argument(
         "--visual-probe",

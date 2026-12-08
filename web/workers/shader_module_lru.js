@@ -75,44 +75,27 @@
     return DEFAULT_MAX_WGSL_BYTES;
   }
 
-  // Worker pack-module budget (#2419). After world load a Chrome run touches ~1.3k distinct pack
-  // modules (~70 KiB WGSL each on average). At 256 modules / 48 MiB the module count bound first
-  // (24 MiB resident) and ~360 evicted modules per run were re-created, each a synchronous WGSL parse
-  // on Chrome's GPU main thread; #3099 raised the count to 1024 so the byte budget binds. The byte
-  // budget sets both bounds here, by navigator.deviceMemory (each live module keeps its parsed AST in the
-  // GPU process: one run at ~770 live modules used ~3.4 GB more GPU-process memory than at 256):
-  // >= 8 GiB (or unknown) 256 MiB / 4096 modules, 4..8 GiB 96 MiB / 1536, < 4 GiB 48 MiB / 1024.
-  // `?shaderModuleMb=N` (8..1024) overrides; the module bound is then MODULES_PER_MIB per MiB, at least 1024.
-  // In game the budget still bound: Chrome's GPU main thread spent ~2/3 of its time re-creating evicted
-  // modules. Pack metadata averages ~66 KiB WGSL per module (median ~53 KiB, p99 ~245 KiB), so the
-  // ~1.3k-module in-game working set needs ~86 MiB. A later in-game run held ~144 MiB of modules in
-  // use, so 96 MiB / 1536 kept evicting and recreating (~51% of GPU-process main-thread time in
-  // createShaderModule, ~51% of worker time in V8 GC); at 512 MiB there were 0 recreates and GC was ~3%.
-  // Hence 256 MiB / 4096 on >= 8 GiB devices. WORKER_LRU_POLICY also keeps modules a pipeline create used in the last PROTECT_FRAMES
-  // presents, up to HARD_CEILING_FACTOR x the budget, so a burst of new pipelines doesn't evict
-  // modules that are still being referenced.
+  // Worker pack-module budget (#2419). Each live GPUShaderModule keeps its parsed program in Chrome's
+  // GPU process, ~7 MB per pack module in game (the WGSL text is ~66 KiB on average). With the old
+  // 256 MiB / 4096 budget nothing was evicted after world load: ~1.9k live modules, the GPU process
+  // grew ~82 MB/s from ~11 GB to ~25 GB and died (device lost). At 16 MiB (~270 live modules, ~2.2k
+  // evictions + re-creates per run) it stayed flat at ~14 GB with no device loss, and presents/s and
+  // the black share were no worse. So 16 MiB on every device. Evicting a module only drops the JS
+  // handle: a compiled pipeline doesn't need it, and a pipeline built later re-creates it from the pack.
+  // `?shaderModuleMb=N` (8..1024) overrides; the module bound is MODULES_PER_MIB per MiB, at least 1024.
+  // WORKER_LRU_POLICY also keeps modules a pipeline create used in the last PROTECT_FRAMES presents, up
+  // to HARD_CEILING_FACTOR x the budget, so a burst of new pipelines doesn't evict modules that are
+  // still being referenced.
   const MIB = 1024 * 1024;
-  const WORKER_WGSL_BUDGET_MIB = 256;
-  const WORKER_WGSL_BUDGET_MIB_MID_MEMORY = 96;
-  const WORKER_WGSL_BUDGET_MIB_LOW_MEMORY = 48;
+  const WORKER_WGSL_BUDGET_MIB = 16;
   const MODULES_PER_MIB = 16;
   const DEFAULT_WORKER_MAX_LIVE = 1024;
   const WORKER_LRU_POLICY = Object.freeze({ protectFrames: 300, hardCeilingFactor: 1.5, windowMs: 10000 });
 
-  function resolveWorkerWgslBudgetMib(shaderModuleMb, deviceMemoryGb) {
+  function resolveWorkerWgslBudgetMib(shaderModuleMb) {
     const mb = typeof shaderModuleMb === 'string' ? Number(shaderModuleMb) : shaderModuleMb;
     if (typeof mb === 'number' && Number.isFinite(mb) && mb > 0) {
       return Math.min(1024, Math.max(8, Math.floor(mb)));
-    }
-    const mem =
-      deviceMemoryGb !== undefined
-        ? deviceMemoryGb
-        : typeof navigator !== 'undefined' && navigator
-          ? navigator.deviceMemory
-          : undefined;
-    if (typeof mem === 'number' && mem > 0) {
-      if (mem < 4) return WORKER_WGSL_BUDGET_MIB_LOW_MEMORY;
-      if (mem < 8) return WORKER_WGSL_BUDGET_MIB_MID_MEMORY;
     }
     return WORKER_WGSL_BUDGET_MIB;
   }
@@ -121,19 +104,15 @@
    * Byte budget for the worker's pack-module LRU.
    *
    * @param {number | string | null | undefined} shaderModuleMb explicit MiB (`?shaderModuleMb=N`)
-   * @param {number} [deviceMemoryGb] defaults to navigator.deviceMemory (unknown counts as >= 8)
    * @returns {number}
    */
-  function resolveWorkerWgslBudgetBytes(shaderModuleMb, deviceMemoryGb) {
-    return resolveWorkerWgslBudgetMib(shaderModuleMb, deviceMemoryGb) * MIB;
+  function resolveWorkerWgslBudgetBytes(shaderModuleMb) {
+    return resolveWorkerWgslBudgetMib(shaderModuleMb) * MIB;
   }
 
   /** Live-module bound that goes with the byte budget: MODULES_PER_MIB per MiB, at least 1024. */
-  function resolveWorkerMaxLiveModules(shaderModuleMb, deviceMemoryGb) {
-    return Math.max(
-      DEFAULT_WORKER_MAX_LIVE,
-      resolveWorkerWgslBudgetMib(shaderModuleMb, deviceMemoryGb) * MODULES_PER_MIB
-    );
+  function resolveWorkerMaxLiveModules(shaderModuleMb) {
+    return Math.max(DEFAULT_WORKER_MAX_LIVE, resolveWorkerWgslBudgetMib(shaderModuleMb) * MODULES_PER_MIB);
   }
 
   function resolveMaxLiveShaderModules(options) {
