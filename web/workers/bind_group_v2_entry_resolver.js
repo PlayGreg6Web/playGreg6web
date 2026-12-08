@@ -90,7 +90,9 @@
     GPU_TEXTURE_USAGE_STORAGE_BINDING,
     EMPTY_TEXTURE_VIEW_DESC,
     deviceHasFeature,
+    isBcCompressedFormat,
     isCombinedDepthStencilFormat,
+    isDepthOrStencilTextureFormat,
     isFloat32TextureFormat,
     resolveEffectiveViewFormat,
     isTextureSampleTypeCompatible,
@@ -141,6 +143,46 @@
     targetViewDim: '2d',
     mismatchKind: null,
   };
+
+  function shouldWarnOnce(handler, key) {
+    const seen = handler._seenWarningKeys;
+    return !seen || !seen.has(key);
+  }
+
+  function resolveTextureFormatInline(texMeta, texObj, viewDesc) {
+    if (viewDesc && viewDesc !== EMPTY_TEXTURE_VIEW_DESC) {
+      const vf = viewDesc.format;
+      if (typeof vf === 'string' && vf !== 'undefined') {
+        if (texMeta && texMeta.bcFallback && isBcCompressedFormat(vf)) return texMeta.format;
+        if (
+          texMeta &&
+          texMeta.formatFallback &&
+          vf === 'depth32float-stencil8' &&
+          texMeta.format === 'depth24plus-stencil8'
+        ) {
+          return texMeta.format;
+        }
+        return vf;
+      }
+    }
+    if (texMeta && texMeta.format) return texMeta.format;
+    if (!texObj) return null;
+    const tf = texObj.format;
+    if (typeof tf === 'string') return tf;
+    const td = texObj.desc;
+    return td && typeof td.format === 'string' ? td.format : null;
+  }
+
+  function resolveTexExtent(texMeta, texObj, isHeight) {
+    const mVal = texMeta ? (isHeight ? texMeta.height : texMeta.width) : null;
+    if (typeof mVal === 'number' && mVal) return mVal;
+    if (!texObj) return null;
+    const tVal = isHeight ? texObj.height : texObj.width;
+    if (typeof tVal === 'number' && tVal) return tVal;
+    const size = texObj.desc && texObj.desc.size;
+    const sVal = size ? (isHeight ? size.height : size.width) : null;
+    return typeof sVal === 'number' && sVal ? sVal : null;
+  }
 
   function resolveSampleTypeHints(handler) {
     if (!handler) return null;
@@ -446,19 +488,15 @@
         bufOffset % offsetAlignment !== 0
       ) {
         countBindGroupFallback(handler, 'buffer_unaligned_offset');
-        handler._recordTelemetryWarningOnce(
-          `bg-buffer-unaligned-offset:${layoutId}:${effectiveBinding}:${offsetAlignment}`,
-          `bind group ${id}: binding ${effectiveBinding} offset ${bufOffset} not aligned to ${offsetAlignment}B; using dummy buffer`
-        );
+        const wk = `bg-buffer-unaligned-offset:${layoutId}:${effectiveBinding}:${offsetAlignment}`;
+        if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} offset ${bufOffset} not aligned to ${offsetAlignment}B; using dummy buffer`);
         entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
         entryUsedDummy = true;
       } else if (bufferSize !== null && bufOffset >= bufferSize) {
         if (layoutEntry) {
           countBindGroupFallback(handler, 'buffer_oob');
-          handler._recordTelemetryWarningOnce(
-            `bg-buffer-oob:${layoutId}:${binding}`,
-            `bind group ${id}: binding ${binding} offset ${bufOffset} exceeds buffer size ${bufferSize}; using dummy buffer`
-          );
+          const wk = `bg-buffer-oob:${layoutId}:${binding}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} offset ${bufOffset} exceeds buffer size ${bufferSize}; using dummy buffer`);
           entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
           entryUsedDummy = true;
         }
@@ -475,19 +513,15 @@
             effectiveSize = isStorageBufLayout
               ? Math.floor(maxBindingSize / 4) * 4
               : maxBindingSize;
-            handler._recordTelemetryWarningOnce(
-              `bg-buffer-max-size:${layoutId}:${effectiveBinding}:${maxBindingSize}`,
-              `bind group ${id}: binding ${effectiveBinding} size ${rawBoundSize} clamped to maxBindingSize ${effectiveSize}`
-            );
+            const wk = `bg-buffer-max-size:${layoutId}:${effectiveBinding}:${maxBindingSize}`;
+            if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} size ${rawBoundSize} clamped to maxBindingSize ${effectiveSize}`);
           }
           if (isStorageBufLayout) {
             const curStorageSize = effectiveSize > 0 ? effectiveSize : remaining;
             if (curStorageSize !== null && curStorageSize < 4 && minBindingSize <= 0) {
               undersizedForLayout = true;
-              handler._recordTelemetryWarningOnce(
-                `bg-storage-size-too-small:${layoutId}:${effectiveBinding}`,
-                `bind group ${id}: binding ${effectiveBinding} storage buffer size ${curStorageSize} < 4B; using dummy buffer`
-              );
+              const wk = `bg-storage-size-too-small:${layoutId}:${effectiveBinding}`;
+              if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} storage buffer size ${curStorageSize} < 4B; using dummy buffer`);
             } else if (effectiveSize > 0 && effectiveSize % 4 !== 0) {
               const alignedUp = Math.ceil(effectiveSize / 4) * 4;
               if (
@@ -516,10 +550,8 @@
               neededMin <= maxBindingSize
             ) {
               effectiveSize = neededMin;
-              handler._recordTelemetryWarningOnce(
-                `bg-buffer-widen:${layoutId}:${binding}:${neededMin}`,
-                `bind group ${id}: binding ${binding} size widened to layout minBindingSize ${neededMin}`
-              );
+              const wk = `bg-buffer-widen:${layoutId}:${binding}:${neededMin}`;
+              if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} size widened to layout minBindingSize ${neededMin}`);
             } else if (layoutEntry) {
               // Mirror Native Dawn #2221/#2226: preserve real guest CBV/storage bytes in a
               // zero-padded GPU buffer instead of discarding them for an all-zero dummy buffer.
@@ -539,15 +571,11 @@
                 effectiveSize = neededMin;
                 handler.telemetry.undersizedBufferZeroPads =
                   (handler.telemetry.undersizedBufferZeroPads || 0) + 1;
-                handler._recordTelemetryWarningOnce(
-                  `bg-buffer-zeropad:${layoutId}:${binding}:${neededMin}`,
-                  `bind group ${id}: binding ${binding} copied ${copyable}B into zero-padded ${neededMin}B buffer`
-                );
+                const wk = `bg-buffer-zeropad:${layoutId}:${binding}:${neededMin}`;
+                if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} copied ${copyable}B into zero-padded ${neededMin}B buffer`);
               } else {
-                handler._recordTelemetryWarningOnce(
-                  `bg-buffer-undersized:${layoutId}:${binding}:${neededMin}`,
-                  `bind group ${id}: binding ${binding} buffer smaller than minBindingSize ${neededMin}; using dummy buffer`
-                );
+                const wk = `bg-buffer-undersized:${layoutId}:${binding}:${neededMin}`;
+                if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} buffer smaller than minBindingSize ${neededMin}; using dummy buffer`);
                 undersizedForLayout = true;
               }
             }
@@ -569,18 +597,14 @@
           if (effectiveSize > 0) realResource.size = effectiveSize;
           if (kindMismatch) {
             handler.telemetry.bindGroupKindMismatches += 1;
-            handler._recordTelemetryWarningOnce(
-              `bg-kind-mismatch:${layoutId}:${binding}:buffer`,
-              `bind group ${id}: binding ${binding} buffer resource mismatches layout entry; substituting dummy resource`
-            );
+            const wk = `bg-kind-mismatch:${layoutId}:${binding}:buffer`;
+            if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} buffer resource mismatches layout entry; substituting dummy resource`);
             entryResource = handler._fallbackResourceForLayoutEntry(layoutEntry, false, effectiveBinding);
             entryUsedDummy = true;
           } else if (bufferUsageMismatch) {
             countBindGroupFallback(handler, 'buffer_usage_mismatch');
-            handler._recordTelemetryWarningOnce(
-              `bg-buffer-usage-mismatch:${layoutId}:${binding}:${bufLayoutType}`,
-              `bind group ${id}: binding ${binding} buffer usage 0x${bufferUsage.toString(16)} lacks required ${bufLayoutType} usage; using dummy buffer`
-            );
+            const wk = `bg-buffer-usage-mismatch:${layoutId}:${binding}:${bufLayoutType}`;
+            if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} buffer usage 0x${bufferUsage.toString(16)} lacks required ${bufLayoutType} usage; using dummy buffer`);
             entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
             entryUsedDummy = true;
           } else {
@@ -590,10 +614,8 @@
       }
     } else if (layoutEntry) {
       handler.telemetry.missingResourceFallbacks += 1;
-      handler._recordTelemetryWarningOnce(
-        `bg-missing-buffer:${layoutId}:${effectiveBinding}:${resourceId}`,
-        `bind group ${id}: binding ${effectiveBinding} buffer ${resourceId} unavailable; substituting dummy resource`
-      );
+      const wk = `bg-missing-buffer:${layoutId}:${effectiveBinding}:${resourceId}`;
+      if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} buffer ${resourceId} unavailable; substituting dummy resource`);
       entryResource = handler._fallbackResourceForLayoutEntry(
         layoutEntry,
         true,
@@ -650,9 +672,9 @@
         view.getUint32(o + 44, true)) === 0
         ? EMPTY_TEXTURE_VIEW_DESC
         : decodeTextureViewDesc(view, o + 32, scratchViewDesc);
-    const texFormat = handler._resolveTextureFormat(resourceId, viewDesc);
     const texMeta = handler.textureMeta.get(resourceId) || null;
     const texObj = handler.processor.textures.get(resourceId) || null;
+    const texFormat = resolveTextureFormatInline(texMeta, texObj, viewDesc);
     const texLive = Boolean(
       texObj && texObj.destroyed !== true && typeof texObj.createView === 'function'
     );
@@ -662,10 +684,8 @@
       }
       if (layoutEntry) {
         handler.telemetry.missingResourceFallbacks += 1;
-        handler._recordTelemetryWarningOnce(
-          `bg-missing-texture:${layoutId}:${effectiveBinding}:${resourceId}`,
-          `bind group ${id}: binding ${effectiveBinding} texture ${resourceId} unavailable; substituting dummy resource`
-        );
+        const wk = `bg-missing-texture:${layoutId}:${effectiveBinding}:${resourceId}`;
+        if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} texture ${resourceId} unavailable; substituting dummy resource`);
         entryResource = handler._fallbackResourceForLayoutEntry(
           layoutEntry,
           true,
@@ -677,10 +697,10 @@
       resolvedTextureObj = texObj;
       if (texMeta && typeof texMeta.usage === 'number') {
         textureUsage = texMeta.usage;
-      } else if (texObj && typeof texObj.usage === 'number') {
-        textureUsage = texObj.usage;
-      } else if (texObj && texObj.desc && typeof texObj.desc.usage === 'number') {
-        textureUsage = texObj.desc.usage;
+      } else if (texObj) {
+        const tu = texObj.usage;
+        if (typeof tu === 'number') textureUsage = tu;
+        else if (texObj.desc && typeof texObj.desc.usage === 'number') textureUsage = texObj.desc.usage;
       }
       textureFormat = texFormat || null;
       const actualTexDim = handler._resolveActualTextureDimension(texObj, texMeta);
@@ -730,10 +750,8 @@
           handler._packetError = null;
         }
         handler.telemetry.bindGroupKindMismatches += 1;
-        handler._recordTelemetryWarningOnce(
-          `bg-kind-mismatch:${layoutId}:${binding}:texture`,
-          `bind group ${id}: binding ${binding} texture resource mismatches layout entry; substituting dummy resource`
-        );
+        const wk = `bg-kind-mismatch:${layoutId}:${binding}:texture`;
+        if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} texture resource mismatches layout entry; substituting dummy resource`);
         entryResource = handler._fallbackResourceForLayoutEntry(layoutEntry, false);
         entryUsedDummy = true;
       } else if (layoutEntry && layoutEntry.storageTexture) {
@@ -746,20 +764,14 @@
           (!resolvedStorage.supportsStorageBinding || !resolvedStorage.storageFormat)
         ) {
           countBindGroupFallback(handler, 'storage_format_unsupported');
-          handler._recordTelemetryWarningOnce(
-            `bg-storage-format-unsupported:${texFormat}:${binding}`,
-            `bind group ${id}: binding ${binding} storageTexture format ${texFormat} unsupported${
-              resolvedStorage.reason ? ` (${resolvedStorage.reason})` : ''
-            }; substituting dummy storage texture`
-          );
+          const wk = `bg-storage-format-unsupported:${texFormat}:${binding}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} storageTexture format ${texFormat} unsupported${resolvedStorage.reason ? ` (${resolvedStorage.reason})` : ''}; substituting dummy storage texture`);
           entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
           entryUsedDummy = true;
         } else if (textureMultisampled === true) {
           countBindGroupFallback(handler, 'storage_multisampled');
-          handler._recordTelemetryWarningOnce(
-            `bg-storage-multisampled:${layoutId}:${effectiveBinding}`,
-            `bind group ${id}: binding ${effectiveBinding} multisampled texture cannot bind as storageTexture; substituting dummy storage texture`
-          );
+          const wk = `bg-storage-multisampled:${layoutId}:${effectiveBinding}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} multisampled texture cannot bind as storageTexture; substituting dummy storage texture`);
           entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
           entryUsedDummy = true;
         } else if (
@@ -767,10 +779,8 @@
           (textureUsage & GPU_TEXTURE_USAGE_STORAGE_BINDING) === 0
         ) {
           countBindGroupFallback(handler, 'storage_usage_mismatch');
-          handler._recordTelemetryWarningOnce(
-            `bg-storage-usage-mismatch:${layoutId}:${effectiveBinding}`,
-            `bind group ${id}: binding ${effectiveBinding} texture usage 0x${textureUsage.toString(16)} lacks STORAGE_BINDING; substituting dummy storage texture`
-          );
+          const wk = `bg-storage-usage-mismatch:${layoutId}:${effectiveBinding}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} texture usage 0x${textureUsage.toString(16)} lacks STORAGE_BINDING; substituting dummy storage texture`);
           entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
           entryUsedDummy = true;
         } else {
@@ -783,10 +793,8 @@
             effectiveStorageFormat !== expectedStorageFormat
           ) {
             countBindGroupFallback(handler, 'storage_format_mismatch');
-            handler._recordTelemetryWarningOnce(
-              `bg-storage-format-mismatch:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageFormat}`,
-              `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} mismatches layout ${expectedStorageFormat}; substituting dummy storage texture`
-            );
+            const wk = `bg-storage-format-mismatch:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageFormat}`;
+            if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} mismatches layout ${expectedStorageFormat}; substituting dummy storage texture`);
             entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
             entryUsedDummy = true;
           } else if (
@@ -794,10 +802,8 @@
             !isStorageAccessCompatible(effectiveStorageFormat, expectedStorageAccess, handler.device)
           ) {
             countBindGroupFallback(handler, 'storage_access_unsupported');
-            handler._recordTelemetryWarningOnce(
-              `bg-storage-access-unsupported:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageAccess}`,
-              `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} unsupported for ${expectedStorageAccess}; substituting dummy storage texture`
-            );
+            const wk = `bg-storage-access-unsupported:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageAccess}`;
+            if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} unsupported for ${expectedStorageAccess}; substituting dummy storage texture`);
             entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
             entryUsedDummy = true;
           } else {
@@ -892,10 +898,8 @@
                 );
               }
               countBindGroupFallback(handler, 'storage_dim_mismatch');
-              handler._recordTelemetryWarningOnce(
-                `bg-storage-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedStorageDim}`,
-                `bind group ${id}: binding ${effectiveBinding} storageTexture dimension ${textureViewDimension} mismatches layout ${expectedStorageDim}; substituting dummy storage texture`
-              );
+              const wk = `bg-storage-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedStorageDim}`;
+              if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} storageTexture dimension ${textureViewDimension} mismatches layout ${expectedStorageDim}; substituting dummy storage texture`);
               entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
               entryUsedDummy = true;
             } else {
@@ -920,14 +924,18 @@
               } else {
                 handler._packetError = null;
                 countBindGroupFallback(handler, 'storage_view_fallback');
-                handler._recordTelemetryWarningOnce(
-                  resolvedStorage && resolvedStorage.needsLinearSiblingView
-                    ? `bg-storage-linear-view-fallback:${texFormat}:${binding}`
-                    : `bg-storage-view-fallback:${layoutId}:${effectiveBinding}:${resourceId}`,
-                  resolvedStorage && resolvedStorage.needsLinearSiblingView
-                    ? `bind group ${id}: binding ${binding} linear sibling view ${resolvedStorage.storageFormat} unavailable for ${texFormat}; substituting dummy storage texture`
-                    : `bind group ${id}: binding ${effectiveBinding} storageTexture view unavailable for texture ${resourceId}; substituting dummy storage texture`
-                );
+                const isLinSib = Boolean(resolvedStorage && resolvedStorage.needsLinearSiblingView);
+                const wk = isLinSib
+                  ? `bg-storage-linear-view-fallback:${texFormat}:${binding}`
+                  : `bg-storage-view-fallback:${layoutId}:${effectiveBinding}:${resourceId}`;
+                if (shouldWarnOnce(handler, wk)) {
+                  handler._recordTelemetryWarningOnce(
+                    wk,
+                    isLinSib
+                      ? `bind group ${id}: binding ${binding} linear sibling view ${resolvedStorage.storageFormat} unavailable for ${texFormat}; substituting dummy storage texture`
+                      : `bind group ${id}: binding ${effectiveBinding} storageTexture view unavailable for texture ${resourceId}; substituting dummy storage texture`
+                  );
+                }
                 entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
                 entryUsedDummy = true;
               }
@@ -938,6 +946,44 @@
         const expectedSampleType = layoutEntry.texture.sampleType || 'float';
         const expectedDim = layoutEntry.texture.viewDimension || '2d';
         const expectedMultisampled = Boolean(layoutEntry.texture.multisampled);
+        // GpuBindGroupEntry2 offset 14: the SRV's channel order (0 = identity).
+        const swizzleCode = view.getUint16(o + 14, true);
+        if (
+          viewDesc === EMPTY_TEXTURE_VIEW_DESC &&
+          swizzleCode === 0 &&
+          texMeta !== null &&
+          texFormat &&
+          !isDepthOrStencilTextureFormat(texFormat) &&
+          actualTexDim === '2d' &&
+          expectedDim === '2d' &&
+          baseLayers === 1 &&
+          !expectedMultisampled &&
+          (sampleCount === null || sampleCount <= 1) &&
+          textureUsage !== null &&
+          (textureUsage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) !== 0 &&
+          isTextureSampleTypeCompatible(texFormat, expectedSampleType, handler.device)
+        ) {
+          if (ctx.sampleTypeNonIntegers !== null && isKnownNonIntegerTextureFormat(texFormat)) {
+            recordScratchNonIntegerBinding(
+              ctx.sampleTypeNonIntegers,
+              ctx.sampleTypeNonIntPool,
+              effectiveBinding,
+              texFormat
+            );
+          }
+          const resolvedView = handler._textureView(resourceId, EMPTY_TEXTURE_VIEW_DESC);
+          if (resolvedView) {
+            realResource = resolvedView;
+            entryResource = resolvedView;
+          } else {
+            handler._packetError = null;
+            countBindGroupFallback(handler, 'texture_view_fallback');
+            const wk = `bg-texture-view-fallback:${layoutId}:${effectiveBinding}:${resourceId}`;
+            if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} texture ${resourceId} createView failed; substituting dummy texture`);
+            entryResource = handler._dummyResource(layoutEntry);
+            entryUsedDummy = true;
+          }
+        } else {
         let sampledViewDesc = viewDesc;
         let effectiveAspect = (viewDesc && viewDesc.aspect) || 'all';
         if (texFormat && isCombinedDepthStencilFormat(texFormat) && effectiveAspect === 'all') {
@@ -946,8 +992,6 @@
         }
         const effectiveTexFormat = resolveEffectiveViewFormat(texFormat, effectiveAspect);
         if (effectiveTexFormat) textureFormat = effectiveTexFormat;
-        // GpuBindGroupEntry2 offset 14: the SRV's channel order (0 = identity).
-        const swizzleCode = view.getUint16(o + 14, true);
         if (swizzleCode !== 0 && viewSwizzle && expectedSampleType !== 'depth') {
           sampledViewDesc = viewSwizzle.applySampledViewSwizzle(
             handler, swizzleCode, sampledViewDesc, effectiveTexFormat, texObj, texMeta,
@@ -985,10 +1029,8 @@
           (textureUsage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) === 0
         ) {
           countBindGroupFallback(handler, 'texture_usage_mismatch');
-          handler._recordTelemetryWarningOnce(
-            `bg-texture-usage-mismatch:${layoutId}:${effectiveBinding}`,
-            `bind group ${id}: binding ${effectiveBinding} texture usage 0x${textureUsage.toString(16)} lacks TEXTURE_BINDING; substituting dummy texture`
-          );
+          const wk = `bg-texture-usage-mismatch:${layoutId}:${effectiveBinding}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} texture usage 0x${textureUsage.toString(16)} lacks TEXTURE_BINDING; substituting dummy texture`);
           entryResource = handler._dummyResource(layoutEntry);
           entryUsedDummy = true;
         } else if (
@@ -1003,10 +1045,8 @@
             handler._packetError = null;
           }
           countBindGroupFallback(handler, 'texture_multisample_mismatch');
-          handler._recordTelemetryWarningOnce(
-            `bg-texture-multisample-mismatch:${layoutId}:${effectiveBinding}:${textureMultisampled}:${expectedMultisampled}`,
-            `bind group ${id}: binding ${effectiveBinding} texture multisampled=${textureMultisampled} mismatches layout multisampled=${expectedMultisampled}; substituting dummy texture`
-          );
+          const wk = `bg-texture-multisample-mismatch:${layoutId}:${effectiveBinding}:${textureMultisampled}:${expectedMultisampled}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} texture multisampled=${textureMultisampled} mismatches layout multisampled=${expectedMultisampled}; substituting dummy texture`);
           entryResource = handler._dummyResource(layoutEntry);
           entryUsedDummy = true;
         } else if (
@@ -1023,10 +1063,8 @@
             handler._packetError = null;
           }
           handler.telemetry.unfilterableFloatFallbacks += 1;
-          handler._recordTelemetryWarningOnce(
-            `bg-unfilterable-float:${effectiveTexFormat}:${binding}`,
-            `bind group ${id}: binding ${binding} format ${effectiveTexFormat} requires unfilterable-float without float32-filterable; substituting filterable fallback`
-          );
+          const wk = `bg-unfilterable-float:${effectiveTexFormat}:${binding}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} format ${effectiveTexFormat} requires unfilterable-float without float32-filterable; substituting filterable fallback`);
           entryResource = handler._dummyResource(layoutEntry);
           entryUsedDummy = true;
         } else if (sampleTypeIncompatible && !needsTwin) {
@@ -1056,10 +1094,8 @@
               expectedSampleType,
             });
           }
-          handler._recordTelemetryWarningOnce(
-            `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
-            `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`
-          );
+          const wk = `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`);
           entryResource = handler._dummyResource(layoutEntry);
           entryUsedDummy = true;
         } else {
@@ -1068,33 +1104,12 @@
           let dimCompatible = true;
           let sampledMismatchKind = null;
           if (guards) {
-            let texWidth = null;
-            let texHeight = null;
-            if (expectedDim === 'cube' || expectedDim === 'cube-array') {
-              texWidth =
-                (texMeta && typeof texMeta.width === 'number' ? texMeta.width : null) ||
-                (texObj && typeof texObj.width === 'number' ? texObj.width : null) ||
-                (texObj &&
-                texObj.desc &&
-                texObj.desc.size &&
-                typeof texObj.desc.size.width === 'number'
-                  ? texObj.desc.size.width
-                  : null);
-              texHeight =
-                (texMeta && typeof texMeta.height === 'number' ? texMeta.height : null) ||
-                (texObj && typeof texObj.height === 'number' ? texObj.height : null) ||
-                (texObj &&
-                texObj.desc &&
-                texObj.desc.size &&
-                typeof texObj.desc.size.height === 'number'
-                  ? texObj.desc.size.height
-                  : null);
-            }
+            const isCube = expectedDim === 'cube' || expectedDim === 'cube-array';
             const p = _scratchViewDimParams;
             p.textureDimension = texDimForCheck;
             p.depthOrArrayLayers = baseLayers;
-            p.width = texWidth;
-            p.height = texHeight;
+            p.width = isCube ? resolveTexExtent(texMeta, texObj, false) : null;
+            p.height = isCube ? resolveTexExtent(texMeta, texObj, true) : null;
             p.viewDimension =
               sampledViewDesc && sampledViewDesc.dimension !== undefined
                 ? sampledViewDesc.dimension
@@ -1177,24 +1192,8 @@
               }
             }
             if (dimCompatible && (expectedDim === 'cube' || expectedDim === 'cube-array')) {
-              const texWidth =
-                (texMeta && typeof texMeta.width === 'number' ? texMeta.width : null) ||
-                (texObj && typeof texObj.width === 'number' ? texObj.width : null) ||
-                (texObj &&
-                texObj.desc &&
-                texObj.desc.size &&
-                typeof texObj.desc.size.width === 'number'
-                  ? texObj.desc.size.width
-                  : null);
-              const texHeight =
-                (texMeta && typeof texMeta.height === 'number' ? texMeta.height : null) ||
-                (texObj && typeof texObj.height === 'number' ? texObj.height : null) ||
-                (texObj &&
-                texObj.desc &&
-                texObj.desc.size &&
-                typeof texObj.desc.size.height === 'number'
-                  ? texObj.desc.size.height
-                  : null);
+              const texWidth = resolveTexExtent(texMeta, texObj, false);
+              const texHeight = resolveTexExtent(texMeta, texObj, true);
               const viewBaseLayer =
                 sampledViewDesc && typeof sampledViewDesc.baseArrayLayer === 'number'
                   ? sampledViewDesc.baseArrayLayer
@@ -1224,10 +1223,8 @@
               );
             }
             countBindGroupFallback(handler, 'texture_dim_mismatch');
-            handler._recordTelemetryWarningOnce(
-              `bg-texture-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedDim}`,
-              `bind group ${id}: binding ${effectiveBinding} texture viewDimension ${textureViewDimension} (layers=${baseLayers}) incompatible with layout ${expectedDim}; substituting dummy texture`
-            );
+            const wk = `bg-texture-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedDim}`;
+            if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} texture viewDimension ${textureViewDimension} (layers=${baseLayers}) incompatible with layout ${expectedDim}; substituting dummy texture`);
             entryResource = handler._dummyResource(layoutEntry);
             entryUsedDummy = true;
           } else if (needsTwin) {
@@ -1292,10 +1289,8 @@
                   sampleType: actualSampleType,
                 });
               }
-              handler._recordTelemetryWarningOnce(
-                `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`,
-                `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`
-              );
+              const wk = `bg-sample-type-mismatch:${layoutId}:${effectiveBinding}:${effectiveTexFormat}:${expectedSampleType}`;
+              if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} format ${effectiveTexFormat} incompatible with layout sampleType ${expectedSampleType}; substituting dummy texture`);
               entryResource = handler._dummyResource(layoutEntry);
               entryUsedDummy = true;
             }
@@ -1308,14 +1303,13 @@
             } else {
               handler._packetError = null;
               countBindGroupFallback(handler, 'texture_view_fallback');
-              handler._recordTelemetryWarningOnce(
-                `bg-texture-view-fallback:${layoutId}:${effectiveBinding}:${resourceId}`,
-                `bind group ${id}: binding ${effectiveBinding} texture ${resourceId} createView failed; substituting dummy texture`
-              );
+              const wk = `bg-texture-view-fallback:${layoutId}:${effectiveBinding}:${resourceId}`;
+              if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} texture ${resourceId} createView failed; substituting dummy texture`);
               entryResource = handler._dummyResource(layoutEntry);
               entryUsedDummy = true;
             }
           }
+        }
         }
       } else {
         const resolvedView = handler._textureView(resourceId, viewDesc);
@@ -1375,10 +1369,8 @@
       }
       if (kindMismatch) {
         handler.telemetry.bindGroupKindMismatches += 1;
-        handler._recordTelemetryWarningOnce(
-          `bg-kind-mismatch:${layoutId}:${binding}:sampler`,
-          `bind group ${id}: binding ${binding} sampler resource mismatches layout entry; substituting dummy resource`
-        );
+        const wk = `bg-kind-mismatch:${layoutId}:${binding}:sampler`;
+        if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${binding} sampler resource mismatches layout entry; substituting dummy resource`);
         entryResource = handler._fallbackResourceForLayoutEntry(layoutEntry, false);
         entryUsedDummy = true;
       } else if (layoutExpectsSampler) {
@@ -1390,10 +1382,8 @@
           expectedSamplerType === 'non-filtering' && samplerFiltering === true;
         if (comparisonMismatch || filteringMismatch) {
           countBindGroupFallback(handler, 'sampler_type_mismatch');
-          handler._recordTelemetryWarningOnce(
-            `bg-sampler-type-mismatch:${layoutId}:${effectiveBinding}:${expectedSamplerType}`,
-            `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} incompatible with layout type ${expectedSamplerType}; substituting default sampler`
-          );
+          const wk = `bg-sampler-type-mismatch:${layoutId}:${effectiveBinding}:${expectedSamplerType}`;
+          if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} incompatible with layout type ${expectedSamplerType}; substituting default sampler`);
           entryResource = handler._fallbackResourceForLayoutEntry(layoutEntry);
           entryUsedDummy = true;
         } else {
@@ -1416,16 +1406,12 @@
           entryResource = handler._dummyResource(layoutEntry);
           samplerComparison = samplerKind === 'comparison';
         }
-        handler._recordTelemetryWarningOnce(
-          `bg-missing-sampler:${layoutId}:${effectiveBinding}:${resourceId}`,
-          `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} unavailable; bound default ${samplerKind} sampler`
-        );
+        const wk = `bg-missing-sampler:${layoutId}:${effectiveBinding}:${resourceId}`;
+        if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} unavailable; bound default ${samplerKind} sampler`);
       } else {
         entryResource = handler._dummyResource(layoutEntry);
-        handler._recordTelemetryWarningOnce(
-          `bg-missing-sampler:${layoutId}:${effectiveBinding}:${resourceId}`,
-          `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} unavailable; substituting dummy resource`
-        );
+        const wk = `bg-missing-sampler:${layoutId}:${effectiveBinding}:${resourceId}`;
+        if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} unavailable; substituting dummy resource`);
       }
       entryUsedDummy = true;
     } else if (!kindMismatch) {
@@ -1436,10 +1422,8 @@
         samplerComparison = false;
         handler.telemetry.fallbackSamplersBound += 1;
         handler.telemetry.missingResourceFallbacks += 1;
-        handler._recordTelemetryWarningOnce(
-          `bg-missing-sampler:${layoutId}:${effectiveBinding}:${resourceId}`,
-          `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} unavailable; bound default filtering sampler`
-        );
+        const wk = `bg-missing-sampler:${layoutId}:${effectiveBinding}:${resourceId}`;
+        if (shouldWarnOnce(handler, wk)) handler._recordTelemetryWarningOnce(wk, `bind group ${id}: binding ${effectiveBinding} sampler ${resourceId} unavailable; bound default filtering sampler`);
       }
     }
     out.realResource = realResource;

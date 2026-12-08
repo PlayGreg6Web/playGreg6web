@@ -615,7 +615,7 @@ class WgpuCommandProcessor {
         ? options.resourceTable
         : null;
     this._zeroAllocDrains = 0;
-    this._zeroAllocDrainOpts = { reuseResult: true, directView: true };
+    this._zeroAllocDrainOpts = { reuseResult: true, directView: true, stopAtWrap: true };
     this._zeroAllocDrainPresents = 0;
     this._zeroAllocDrainSpanBytes = 0;
     this._preferDrainInto = options.preferDrainInto === true;

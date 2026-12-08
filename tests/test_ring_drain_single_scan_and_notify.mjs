@@ -347,7 +347,10 @@ test('WgpuCommandProcessor.drainRing skips scanCommandViewPresents while preserv
   }
   ring.writePacket(OPCODES.PRESENT, 0, null, false); // at cap - 12..cap - 4
   ring.writePacket(OPCODES.PRESENT, 0, null, false); // straddles cap - 4..4
+  // Force a single multi-packet wrapped span here to verify wrapped Present coalescing & scan skip.
+  proc._zeroAllocDrainOpts.stopAtWrap = false;
   const r2 = proc.drainRing();
+  proc._zeroAllocDrainOpts.stopAtWrap = true;
   assert.equal(scanCalls, 0, 'wrapped drainBatchZeroAlloc span must also skip second header scan');
   assert.equal(r2.presents, 1);
   assert.equal(proc._coalescedPresents, 3);

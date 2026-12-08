@@ -463,63 +463,21 @@
       const clampedLen = byteLength > cap ? cap : byteLength;
       const scratch = this._ensureWrapScratch(clampedLen);
       const data = this._data;
-      const dataU32 = this._dataU32;
-      const scratchU32 = this._wrapScratchU32;
       const firstLen = cap - startOffset;
       const secondLen = clampedLen - firstLen;
 
-      if (firstLen > 256) {
+      if (firstLen > 64) {
         scratch.set(data.subarray(startOffset, cap), 0);
-      } else if (firstLen <= 64) {
-        for (let i = 0; i < firstLen; i++) {
-          scratch[i] = data[startOffset + i];
-        }
-      } else if (dataU32 !== null && scratchU32 !== null && (startOffset & 3) === 0) {
-        const srcWord = startOffset >>> 2;
-        const words = firstLen >>> 2;
-        for (let i = 0; i < words; i++) {
-          scratchU32[i] = dataU32[srcWord + i];
-        }
-        for (let i = words << 2; i < firstLen; i++) {
-          scratch[i] = data[startOffset + i];
-        }
       } else {
-        const dv = this._dataView;
-        const sv = this._wrapScratchView;
-        let i = 0;
-        const limit4 = firstLen - 3;
-        for (; i < limit4; i += 4) {
-          sv.setUint32(i, dv.getUint32(startOffset + i, true), true);
-        }
-        for (; i < firstLen; i++) {
+        for (let i = 0; i < firstLen; i++) {
           scratch[i] = data[startOffset + i];
         }
       }
 
-      if (secondLen > 256) {
+      if (secondLen > 64) {
         scratch.set(data.subarray(0, secondLen), firstLen);
-      } else if (secondLen <= 64) {
-        for (let i = 0; i < secondLen; i++) {
-          scratch[firstLen + i] = data[i];
-        }
-      } else if (dataU32 !== null && scratchU32 !== null && (firstLen & 3) === 0) {
-        const dstWord = firstLen >>> 2;
-        const words = secondLen >>> 2;
-        for (let i = 0; i < words; i++) {
-          scratchU32[dstWord + i] = dataU32[i];
-        }
-        for (let i = words << 2; i < secondLen; i++) {
-          scratch[firstLen + i] = data[i];
-        }
       } else {
-        const dv = this._dataView;
-        const sv = this._wrapScratchView;
-        let i = 0;
-        const limit4 = secondLen - 3;
-        for (; i < limit4; i += 4) {
-          sv.setUint32(firstLen + i, dv.getUint32(i, true), true);
-        }
-        for (; i < secondLen; i++) {
+        for (let i = 0; i < secondLen; i++) {
           scratch[firstLen + i] = data[i];
         }
       }

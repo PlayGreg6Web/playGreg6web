@@ -3176,53 +3176,100 @@ class RenderStatePackets {
     const meta = this.textureMeta.get(textureId) || null;
     const texture =
       this.processor && this.processor.textures ? this.processor.textures.get(textureId) || null : null;
-    const desc = texture && texture.desc ? texture.desc : null;
-    const width =
-      (texture && typeof texture.width === 'number' && texture.width > 0 ? texture.width : null) ||
-      (meta && typeof meta.width === 'number' && meta.width > 0 ? meta.width : null);
-    const height =
-      (texture && typeof texture.height === 'number' && texture.height > 0 ? texture.height : null) ||
-      (meta && typeof meta.height === 'number' && meta.height > 0 ? meta.height : null);
-    const depthOrArrayLayers =
-      (texture && typeof texture.depthOrArrayLayers === 'number' && texture.depthOrArrayLayers > 0
-        ? texture.depthOrArrayLayers
-        : null) ||
-      (meta && typeof meta.depthOrArrayLayers === 'number' && meta.depthOrArrayLayers > 0
-        ? meta.depthOrArrayLayers
-        : 1);
-    const mipLevelCount =
-      (texture && typeof texture.mipLevelCount === 'number' && texture.mipLevelCount >= 1
-        ? texture.mipLevelCount
-        : null) ||
-      (meta && typeof meta.mipLevelCount === 'number' && meta.mipLevelCount >= 1
-        ? meta.mipLevelCount
-        : null);
-    const sampleCount =
-      (texture && typeof texture.sampleCount === 'number' && texture.sampleCount >= 1
-        ? texture.sampleCount
-        : null) ||
-      (meta && typeof meta.sampleCount === 'number' && meta.sampleCount >= 1
-        ? meta.sampleCount
-        : null) ||
-      (desc && typeof desc.sampleCount === 'number' && desc.sampleCount >= 1
-        ? desc.sampleCount
-        : null);
-    const format =
-      (meta && typeof meta.format === 'string' ? meta.format : null) ||
-      (texture && typeof texture.format === 'string' ? texture.format : null) ||
-      (desc && typeof desc.format === 'string' ? desc.format : null);
-    const usage =
-      meta && typeof meta.usage === 'number'
-        ? meta.usage
-        : texture && typeof texture.usage === 'number'
-          ? texture.usage
-          : desc && typeof desc.usage === 'number'
-            ? desc.usage
-            : null;
-    const dimension =
-      (texture && typeof texture.dimension === 'string' ? texture.dimension : null) ||
-      (meta && typeof meta.dimension === 'string' ? meta.dimension : null) ||
-      (desc && typeof desc.dimension === 'string' ? desc.dimension : null);
+    let desc = undefined;
+    let width = null;
+    let height = null;
+    let depthOrArrayLayers = null;
+    let mipLevelCount = null;
+    let sampleCount = null;
+    let format = null;
+    let usage = null;
+    let dimension = null;
+    if (meta) {
+      const mw = meta.width;
+      if (typeof mw === 'number' && mw > 0) width = mw;
+      const mh = meta.height;
+      if (typeof mh === 'number' && mh > 0) height = mh;
+      const md = meta.depthOrArrayLayers;
+      if (typeof md === 'number' && md > 0) depthOrArrayLayers = md;
+      const mm = meta.mipLevelCount;
+      if (typeof mm === 'number' && mm >= 1) mipLevelCount = mm;
+      const ms = meta.sampleCount;
+      if (typeof ms === 'number' && ms >= 1) sampleCount = ms;
+      const mf = meta.format;
+      if (typeof mf === 'string' && mf) format = mf;
+      const mu = meta.usage;
+      if (typeof mu === 'number') usage = mu;
+      const mdim = meta.dimension;
+      if (typeof mdim === 'string' && mdim) dimension = mdim;
+    }
+    if (texture) {
+      if (width === null) {
+        const tw = texture.width;
+        if (typeof tw === 'number' && tw > 0) width = tw;
+      }
+      if (height === null) {
+        const th = texture.height;
+        if (typeof th === 'number' && th > 0) height = th;
+      }
+      if (depthOrArrayLayers === null) {
+        const td = texture.depthOrArrayLayers;
+        if (typeof td === 'number' && td > 0) depthOrArrayLayers = td;
+      }
+      if (mipLevelCount === null) {
+        const tm = texture.mipLevelCount;
+        if (typeof tm === 'number' && tm >= 1) mipLevelCount = tm;
+      }
+      if (sampleCount === null) {
+        const ts = texture.sampleCount;
+        if (typeof ts === 'number' && ts >= 1) {
+          sampleCount = ts;
+        } else {
+          if (desc === undefined) desc = texture.desc || null;
+          if (desc) {
+            const ds = desc.sampleCount;
+            if (typeof ds === 'number' && ds >= 1) sampleCount = ds;
+          }
+        }
+      }
+      if (format === null) {
+        const tf = texture.format;
+        if (typeof tf === 'string' && tf) {
+          format = tf;
+        } else {
+          if (desc === undefined) desc = texture.desc || null;
+          if (desc) {
+            const df = desc.format;
+            if (typeof df === 'string' && df) format = df;
+          }
+        }
+      }
+      if (usage === null) {
+        const tu = texture.usage;
+        if (typeof tu === 'number') {
+          usage = tu;
+        } else {
+          if (desc === undefined) desc = texture.desc || null;
+          if (desc) {
+            const du = desc.usage;
+            if (typeof du === 'number') usage = du;
+          }
+        }
+      }
+      if (dimension === null) {
+        const tdim = texture.dimension;
+        if (typeof tdim === 'string' && tdim) {
+          dimension = tdim;
+        } else {
+          if (desc === undefined) desc = texture.desc || null;
+          if (desc) {
+            const ddim = desc.dimension;
+            if (typeof ddim === 'string' && ddim) dimension = ddim;
+          }
+        }
+      }
+    }
+    if (depthOrArrayLayers === null) depthOrArrayLayers = 1;
     if (out) {
       out.texture = texture;
       out.meta = meta;
@@ -3276,11 +3323,19 @@ class RenderStatePackets {
   }
 
   _resolveActualTextureDimension(texture, meta) {
-    if (texture && typeof texture.dimension === 'string') return texture.dimension;
-    if (texture && texture.desc && typeof texture.desc.dimension === 'string') {
-      return texture.desc.dimension;
+    if (meta) {
+      const md = meta.dimension;
+      if (typeof md === 'string' && md) return md;
     }
-    if (meta && typeof meta.dimension === 'string') return meta.dimension;
+    if (texture) {
+      const td = texture.dimension;
+      if (typeof td === 'string' && td) return td;
+      const desc = texture.desc;
+      if (desc) {
+        const dd = desc.dimension;
+        if (typeof dd === 'string' && dd) return dd;
+      }
+    }
     return null;
   }
 
