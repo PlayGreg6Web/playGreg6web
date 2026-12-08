@@ -93,6 +93,14 @@
         return dynamicOffsets;
       }
       const skipTelemetry = Boolean(options && options.skipTelemetry === true);
+      if (
+        skipTelemetry &&
+        fastPathMod &&
+        typeof fastPathMod.areExplicitDynamicOffsetsValidFast === 'function' &&
+        fastPathMod.areExplicitDynamicOffsetsValidFast(processor, rsExt, bindGroupDesc, dynamicOffsets)
+      ) {
+        return dynamicOffsets;
+      }
       if (!skipTelemetry && rsExt && typeof rsExt._sanitizeExplicitDynamicOffsets === 'function') {
         return rsExt._sanitizeExplicitDynamicOffsets(bindGroupId, bindGroupDesc, dynamicOffsets);
       }

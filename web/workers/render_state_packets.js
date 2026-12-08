@@ -715,11 +715,23 @@ class SetBindGroup2Command {
       ) {
         effectiveOffsets = this._sanitizedOffsets;
       } else {
-        effectiveOffsets = h._sanitizeExplicitDynamicOffsets(
-          this.bindGroupId,
-          this.bindGroupDesc,
-          effectiveOffsets
-        );
+        const pState = h.processor && h.processor._presentState;
+        if (
+          pState &&
+          pState._lastSanitizedRawOffsets === effectiveOffsets &&
+          pState._lastSanitizedBgDesc === this.bindGroupDesc &&
+          pState._lastSanitizedBgId === this.bindGroupId &&
+          pState._lastSanitizedOffsets !== null &&
+          (pState._lastSanitizedHasTelemetry === true || pState._lastSanitizedOffsets === effectiveOffsets)
+        ) {
+          effectiveOffsets = pState._lastSanitizedOffsets;
+        } else {
+          effectiveOffsets = h._sanitizeExplicitDynamicOffsets(
+            this.bindGroupId,
+            this.bindGroupDesc,
+            effectiveOffsets
+          );
+        }
         this._sanitizedOffsets = effectiveOffsets;
         this._sanitizedSourceOffsets = this.offsets;
         this._sanitizedBgDesc = this.bindGroupDesc;
@@ -772,11 +784,23 @@ class SetBindGroup2Command {
       ) {
         effectiveOffsets = this._sanitizedOffsets;
       } else {
-        effectiveOffsets = h._sanitizeExplicitDynamicOffsets(
-          this.bindGroupId,
-          this.bindGroupDesc,
-          effectiveOffsets
-        );
+        const pState = h.processor && h.processor._presentState;
+        if (
+          pState &&
+          pState._lastSanitizedRawOffsets === effectiveOffsets &&
+          pState._lastSanitizedBgDesc === this.bindGroupDesc &&
+          pState._lastSanitizedBgId === this.bindGroupId &&
+          pState._lastSanitizedOffsets !== null &&
+          (pState._lastSanitizedHasTelemetry === true || pState._lastSanitizedOffsets === effectiveOffsets)
+        ) {
+          effectiveOffsets = pState._lastSanitizedOffsets;
+        } else {
+          effectiveOffsets = h._sanitizeExplicitDynamicOffsets(
+            this.bindGroupId,
+            this.bindGroupDesc,
+            effectiveOffsets
+          );
+        }
         this._sanitizedOffsets = effectiveOffsets;
         this._sanitizedSourceOffsets = this.offsets;
         this._sanitizedBgDesc = this.bindGroupDesc;

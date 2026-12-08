@@ -670,6 +670,7 @@
               try {
                 if (meta && meta.kind === 'setBindGroup2') {
                   if (fastPathMod && fastPathMod.tryShortCircuitExactSetBindGroup2(processor, ps, rsExt, cmd, meta)) break;
+                  if (fastPathMod && fastPathMod.tryFastUpdateDynamicOffsetsSetBindGroup2(processor, ps, rsExt, cmd, meta)) break;
                   const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
                   const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
                   const extBgDesc = cmd.bindGroupDesc || (rsExt && rsExt.bindGroupDescriptors ? rsExt.bindGroupDescriptors.get(meta.bindGroupId) || null : null);

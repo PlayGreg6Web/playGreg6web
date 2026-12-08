@@ -437,15 +437,6 @@
         isRenderDeferSlot && ps.activeGroupDynamicOffsets ? ps.activeGroupDynamicOffsets[groupIndex] : null;
       const prevStateGen = ps ? ps.bindGroupStateGen || 0 : 0;
 
-      const sanitizedOffsets = this._recordActiveGroupSlot(
-        processor,
-        groupIndex,
-        bindGroupId,
-        bindGroup,
-        bindGroupDesc,
-        dynamicOffsets,
-        hasDirectRun ? SKIP_TELEMETRY_SANITIZE_OPTS : null
-      );
       const bgCodec = resolveBindGroupCodec();
       const activeId = isCompute ? ps.activeComputePipelineId : ps.activePipelineId;
       const activePipe = isCompute
@@ -457,6 +448,61 @@
           activePipe &&
           bgCodec.isPipelineAutoLayout(rsExt, isCompute, activeId, activePipe)
       );
+      const isV2DirectCmd = Boolean(runDirectObj !== null && runDirectObj._rsSetBindGroup);
+      const isRawRedundant = Boolean(
+        isV2DirectCmd &&
+          !isAuto &&
+          pass &&
+          bindGroup &&
+          rsExt &&
+          rsExt.elideRedundantState &&
+          !rsExt._flushHasV1BindGroup &&
+          (!processor._activePassState ||
+            (groupIndex >= 0 && groupIndex < 4
+              ? processor._activePassState.bindGroups[groupIndex] === bindGroup
+              : true)) &&
+          typeof rsExt._isPassBindGroupRedundant === 'function' &&
+          rsExt._isPassBindGroupRedundant(
+            pass,
+            groupIndex,
+            bindGroup,
+            dynamicOffsets,
+            isCompute ? 'compute' : 'render'
+          )
+      );
+      const runTelemetryOnce = Boolean(
+        isV2DirectCmd &&
+          !isAuto &&
+          pass &&
+          bindGroup &&
+          !(activePipe && (bindGroup._remappedForPipeline || bindGroup._aliasDesc)) &&
+          !isRawRedundant
+      );
+
+      const sanitizedOffsets = this._recordActiveGroupSlot(
+        processor,
+        groupIndex,
+        bindGroupId,
+        bindGroup,
+        bindGroupDesc,
+        dynamicOffsets,
+        hasDirectRun && !runTelemetryOnce ? SKIP_TELEMETRY_SANITIZE_OPTS : null
+      );
+      let setTransientSanitized = false;
+      if (hasDirectRun && ps && dynamicOffsets && dynamicOffsets.length > 0) {
+        const cachedDesc =
+          bindGroupDesc ||
+          (ps.activeGroupDescs && groupIndex >= 0 && groupIndex < 4 ? ps.activeGroupDescs[groupIndex] : null);
+        if (cachedDesc && cachedDesc.dynamicSlotMeta) {
+          ps._lastSanitizedBgId = bindGroupId || 0;
+          ps._lastSanitizedBgDesc = cachedDesc;
+          ps._lastSanitizedRawOffsets = dynamicOffsets;
+          ps._lastSanitizedOffsets = sanitizedOffsets;
+          ps._lastSanitizedHasTelemetry = runTelemetryOnce;
+          setTransientSanitized = true;
+        }
+      }
+      try {
 
       if (!isAuto) {
         // Never bind a bind group remapped for a layout:'auto' pipeline onto an explicit pipeline;
@@ -787,6 +833,15 @@
         }
       }
       return writeApplyBgResult(out, null, false, false, false, true, false);
+      } finally {
+        if (setTransientSanitized) {
+          ps._lastSanitizedBgId = 0;
+          ps._lastSanitizedBgDesc = null;
+          ps._lastSanitizedRawOffsets = null;
+          ps._lastSanitizedOffsets = null;
+          ps._lastSanitizedHasTelemetry = false;
+        }
+      }
     };
 
     TargetProto._ensureAutoLayoutGroupsBound = function _ensureAutoLayoutGroupsBound(processor, pass, isCompute, rsExt, deferBind = false) {
