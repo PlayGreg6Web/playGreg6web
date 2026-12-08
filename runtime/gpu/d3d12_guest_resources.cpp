@@ -961,7 +961,7 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
     if (tex.resource_id == 0 || tex.gpu_va == 0) {
         return;
     }
-    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+    std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
     texture_slot_index_.remove(texture_slot_key(tex.resource_id));
     texture_watch_index_.remove(texture_slot_key(tex.resource_id));
     TrackedTexture& slot = tracked_textures_[tex.resource_id];
@@ -977,13 +977,14 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
         slot.host_floor = prev.host_floor;
         slot.host_saved_bytes = prev.host_saved_bytes;
     }
+    tracked_texture_index_.insert_tracked(tex.resource_id);
     bump_texture_sync_generation();
 }
 
 void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget_bytes) {
     uint64_t saved_bytes = 0;
     {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         texture_slot_index_.remove(texture_slot_key(resource_id));
         texture_watch_index_.remove(texture_slot_key(resource_id));
         if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
@@ -993,6 +994,7 @@ void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget
         }
         copy_destinations_.erase(resource_id);
         readback_owned_.erase(resource_id);
+        tracked_texture_index_.erase_all(resource_id);
         bump_texture_sync_generation();
     }
     if (saved_bytes != 0) {
@@ -1010,8 +1012,9 @@ void Device::note_texture_readback_pending(uint32_t resource_id) {
     if (resource_id == 0) {
         return;
     }
-    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+    std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
     readback_owned_.try_emplace(resource_id);
+    tracked_texture_index_.insert_readback_owned(resource_id);
     bump_texture_sync_generation();
 }
 
@@ -1028,7 +1031,7 @@ bool Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     pages.clear();
     const bool primed = os::take_written_pages(host, bytes, &cursor, &pages);
     const uint64_t hash = content_hash(host, bytes);
-    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+    std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
     ReadbackOwned& o = readback_owned_[resource_id];
     const bool changed = !o.valid || o.hash != hash || o.va != cpu_va || o.bytes != bytes;
     o.valid = true;
@@ -1037,6 +1040,7 @@ bool Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     o.hash = hash;
     o.cursor = cursor;
     o.cursor_primed = primed;
+    tracked_texture_index_.insert_readback_owned(resource_id);
     bump_texture_sync_generation();
     return changed;
 }
@@ -1046,12 +1050,13 @@ void Device::note_texture_copy_destination(uint32_t resource_id) {
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         texture_slot_index_.remove(texture_slot_key(resource_id));
         copy_destinations_.insert(resource_id);
         if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             it->second.evictable_placed = false;
         }
+        tracked_texture_index_.insert_copy_dest(resource_id);
         bump_texture_sync_generation();
     }
     // GPU-copied / WriteToSubresource textures may hold pixels not mirrored in guest VA memory:
@@ -1061,14 +1066,12 @@ void Device::note_texture_copy_destination(uint32_t resource_id) {
 }
 
 bool Device::tracked_texture_info(uint32_t resource_id, TrackedTexture* out) const {
-    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+    if (!tracked_texture_index_.maybe_any(resource_id)) return false;
+    std::shared_lock<std::shared_mutex> lock(tracked_textures_mutex_);
+    if (!tracked_texture_index_.maybe_tracked_locked(resource_id)) return false;
     const auto it = tracked_textures_.find(resource_id);
-    if (it == tracked_textures_.end()) {
-        return false;
-    }
-    if (out != nullptr) {
-        *out = it->second;
-    }
+    if (it == tracked_textures_.end()) return false;
+    if (out != nullptr) *out = it->second;
     return true;
 }
 
@@ -1091,7 +1094,7 @@ void Device::begin_submission() {
 
 void Device::end_submission() {
     if (!t_inflight_textures.empty()) {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         for (const uint32_t id : t_inflight_textures) {
             if (const auto it = tracked_textures_.find(id); it != tracked_textures_.end()) {
                 TrackedTexture& cur = it->second;
@@ -1123,8 +1126,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     uint64_t fast_size = 0;
     os::WriteCursor fast_cursor{};
     {
-        std::unique_lock<std::mutex> lock(tracked_textures_mutex_);
-        if (!readback_owned_.empty()) {
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
+        if (tracked_texture_index_.maybe_readback_owned_locked(resource_id)) {
             const auto ro = readback_owned_.find(resource_id);
             if (ro != readback_owned_.end()) {
                 const ReadbackOwned owned = ro->second;
@@ -1161,6 +1164,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 // A genuine guest write since the re-tile: the guest owns the texels again.
                 lock.lock();
                 readback_owned_.erase(resource_id);
+                tracked_texture_index_.erase_readback_owned(resource_id);
                 if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
                     it->second.dirty_slots.mark_all();
                     it->second.slot_hashes.clear();
@@ -1171,7 +1175,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 }
             }
         }
-        if (!copy_destinations_.empty() && copy_destinations_.count(resource_id) != 0) {
+        if (tracked_texture_index_.maybe_copy_dest_locked(resource_id) && copy_destinations_.count(resource_id) != 0) {
             return false;  // a recorded copy defines the texels (note_texture_copy_destination)
         }
         const auto it = tracked_textures_.find(resource_id);
@@ -1218,6 +1222,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             tt.sample_count = info.sample_count;
             tt.synced_submission = t_submission;
             tracked_textures_[resource_id] = tt;
+            tracked_texture_index_.insert_tracked(resource_id);
         }
     }
     if (fast_host != nullptr) {
@@ -1225,7 +1230,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         fast_pages.clear();
         fast_cursor.peek_watch = true;  // as the full path's take
         const bool tracked = os::take_written_pages(fast_host, fast_size, &fast_cursor, &fast_pages);
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         const auto it = tracked_textures_.find(resource_id);
         if (it == tracked_textures_.end()) {
             return false;
@@ -1278,7 +1283,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     if (convert_norm16 && (mapping.diagnostics & pso::FormatDiag::LossyConversion) != 0) {
         bool first = false;
         {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
             first = lossy_reported_.insert(tt.dxgi_format).second;
         }
         if (first) {
@@ -1300,7 +1305,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         // the guest's texels do not fit it and are not converted. Skip, reported once per texture.
         bool first = false;
         {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
             first = conversion_skipped_.insert(resource_id).second;
         }
         if (first) {
@@ -1407,7 +1412,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     texture_dirty_slots::SlotSpan slot_span{};
     if (in_window && primary_size > 0) {
         slot_span = texture_dirty_slots::slot_span_for_window_range(cpu_va, primary_size);
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         const auto it = tracked_textures_.find(resource_id);
         if (it == tracked_textures_.end()) {
             return false;
@@ -1458,7 +1463,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             os::WriteCursor cursor{};
             bool same_range = false;
             {
-                std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+                std::shared_lock<std::shared_mutex> lock(tracked_textures_mutex_);
                 const auto it = tracked_textures_.find(resource_id);
                 if (it == tracked_textures_.end()) {
                     return false;
@@ -1473,7 +1478,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             const bool tracked = os::take_written_pages(host, primary_size, &cursor, &pages);
             bool skip = false;
             {
-                std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+                std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
                 const auto it = tracked_textures_.find(resource_id);
                 if (it == tracked_textures_.end()) {
                     return false;
@@ -1507,7 +1512,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         if (!view_tracked) {
             return;
         }
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             it->second.view_checked = true;
             it->second.view_checked_cap = texture_budget().current_cap();
@@ -1519,7 +1524,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     auto note_window_checked = [&]() {
         note_view_checked();
         if (!needs_window_checked && new_slot_hashes.empty()) return;
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
             if (it->second.window_indexed && it->second.window_indexed_va == cpu_va &&
                 it->second.window_indexed_size == primary_size) {
@@ -1608,7 +1613,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
 
     auto clear_host_evicted_if_zero = [&]() {
         if (tt.host_evicted) {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
             if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
                 it->second.host_evicted = false;
             }
@@ -1705,7 +1710,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
          hash == tt.last_upload_hash && !host_unsettled(tt))) {
         texture_budget().note_sync_unchanged_split(scanned_bytes, in_window);
         if (streaming_eligible && tt.streaming_full_frames != 0) {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
             if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
                 it->second.streaming_full_frames = 0;
             }
@@ -1726,7 +1731,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         uint32_t host_floor_now = 0;
         bool should_emit = false;
         {
-            std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+            std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
             const auto it = tracked_textures_.find(resource_id);
             if (it == tracked_textures_.end()) {
                 return false;
@@ -2047,7 +2052,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         !tt.ever_uploaded &&
         (single_linear_direct || (single_console_linear_direct && src_size == console_linear_bytes));
     {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         const auto it = tracked_textures_.find(resource_id);
         if (it == tracked_textures_.end()) {
             return false;
@@ -2377,7 +2382,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     GpuCreateTexture2Payload create_payload{};
                     bool can_evict_placed = false;
                     {
-                        std::lock_guard<std::mutex> tracked_lock(tracked_textures_mutex_);
+                        std::unique_lock<std::shared_mutex> tracked_lock(tracked_textures_mutex_);
                         const auto tit = tracked_textures_.find(cand.resource_id);
                         if (tit != tracked_textures_.end()) {
                             TrackedTexture& tt = tit->second;
@@ -2408,7 +2413,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                         continue;
                     }
                     if (!texture_budget().note_lru_evicted_to_pending(cand.resource_id, cand.bytes)) {
-                        std::lock_guard<std::mutex> tracked_lock(tracked_textures_mutex_);
+                        std::unique_lock<std::shared_mutex> tracked_lock(tracked_textures_mutex_);
                         if (const auto tit = tracked_textures_.find(cand.resource_id); tit != tracked_textures_.end()) {
                             tit->second.host_evicted = false;
                         }
@@ -2517,7 +2522,7 @@ void Device::reset_evicted_texture_upload_state(uint32_t resource_id) {
     if (resource_id == 0) {
         return;
     }
-    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+    std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
     const auto it = tracked_textures_.find(resource_id);
     if (it == tracked_textures_.end()) {
         return;
@@ -2757,7 +2762,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             Victim victim{oldest->second.id, oldest->second, candidates[v].in_frame,
                           bridge_->is_resource_recorded(oldest->second.id), candidates[v].pending, false};
             {
-                std::lock_guard<std::mutex> tracked_lock(tracked_textures_mutex_);
+                std::shared_lock<std::shared_mutex> tracked_lock(tracked_textures_mutex_);
                 const auto t = tracked_textures_.find(victim.id);
                 victim.shrunk =
                     t != tracked_textures_.end() && (t->second.host_floor != 0 || t->second.host_saved_bytes != 0 ||
@@ -3214,7 +3219,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     // GetWriteWatch per merged range and submission instead of one per bound texture).
     flush_texture_hulls_.clear();
     if (indexed && submission_batch != nullptr) {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         const auto& h = texture_watch_index_.hulls();
         flush_texture_hulls_.assign(h.begin(), h.end());
     }
@@ -3462,7 +3467,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     // slots to tracked window textures so textures sharing a slot with buffers never lose marks
     // and only re-hash bands overlapping those exact dirty slots.
     {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         if (!scanned) {
             if (texture_slot_index_.size() != 0) {
                 texture_slot_index_.clear();

@@ -404,24 +404,27 @@ uint64_t Device::texture_sync_generation() const noexcept {
 }
 
 uint64_t Device::texture_sync_generation_for(uint32_t resource_id) const {
-    if (resource_id == 0u) {
+    if (resource_id == 0u || !tracked_texture_index_.maybe_any(resource_id)) {
         return texture_sync_generation();
     }
     uint64_t check_va = 0;
     uint64_t check_size = 0;
     bool dedup_safe = true;
     {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
-        if (copy_destinations_.count(resource_id) == 0u) {
+        std::shared_lock<std::shared_mutex> lock(tracked_textures_mutex_);
+        const bool is_copy_dest =
+            tracked_texture_index_.maybe_copy_dest_locked(resource_id) && copy_destinations_.count(resource_id) != 0u;
+        if (!is_copy_dest && tracked_texture_index_.maybe_tracked_locked(resource_id)) {
             if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
                 const TrackedTexture& cur = it->second;
                 const bool host_unsettled =
                     cur.has_create && cur.layout >= gfx10::kConsoleLinearLayout &&
                     cap_floor_for(cur.width, cur.height, std::max(cur.mip_levels, 1u),
                                   texture_budget().current_cap()) != cur.host_floor;
+                const bool is_readback_owned = tracked_texture_index_.maybe_readback_owned_locked(resource_id) &&
+                                               readback_owned_.count(resource_id) != 0u;
                 if (cur.window_indexed && cur.window_checked && !cur.host_evicted && !cur.dirty_slots.any() &&
-                    !host_unsettled && readback_owned_.count(resource_id) == 0u &&
-                    !os::guest_window::write_marks_verified()) {
+                    !host_unsettled && !is_readback_owned && !os::guest_window::write_marks_verified()) {
                     check_va = cur.window_indexed_va;
                     check_size = cur.window_indexed_size;
                 } else {
@@ -612,7 +615,7 @@ void Device::submit_with_next(const CommandEncoder& encoder) {
 size_t Device::forget_texture_uploads_after_device_recovery() {
     size_t reset = 0;
     {
-        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
         for (auto& [id, tt] : tracked_textures_) {
             if (tt.host_evicted || copy_destinations_.count(id) != 0u || readback_owned_.count(id) != 0u) {
                 continue;  // re-uploaded when re-materialized / content not from an upload

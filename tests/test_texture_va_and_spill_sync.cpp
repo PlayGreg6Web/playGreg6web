@@ -1,13 +1,18 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <shared_mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
 #include "gpu/cmd_encoder.h"
+#include "gpu/d3d12_guest_objects.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/pso_cache.h"
@@ -15,6 +20,7 @@
 #include "gpu/st_spill_bridge.h"
 #include "gpu/state_bridge.h"
 #include "gpu/texture_va_lookup.h"
+#include "gpu/tracked_texture_index.h"
 
 namespace {
 
@@ -674,6 +680,330 @@ void test_st_spill_gpu_ordered_header_and_unconditional_gpu_dirty_clear() {
     }
 }
 
+// =================================================================================================
+// 4. TrackedTexturePresenceIndex & Device::texture_sync_generation_for lock-free + shared_mutex tests
+// =================================================================================================
+
+void test_tracked_texture_presence_index_unit_and_stress() {
+    auto idx = std::make_unique<gpu::TrackedTexturePresenceIndex>();
+    constexpr uint32_t kLimit = gpu::TrackedTexturePresenceIndex::kDirectLimit;  // 65536
+
+    // Empty state: direct, boundary, and overflow IDs are all absent.
+    CHECK(!idx->maybe_any(0u));
+    CHECK(!idx->maybe_any(1u));
+    CHECK(!idx->maybe_any(kLimit - 1u));
+    CHECK(!idx->maybe_any(kLimit));
+    CHECK(!idx->maybe_any(100000u));
+    CHECK(idx->overflow_count() == 0u);
+
+    // Direct IDs including 0, 63, 64, and 65535 (boundary).
+    const std::array<uint32_t, 5> direct_ids = {0u, 1u, 63u, 64u, kLimit - 1u};
+    for (const uint32_t id : direct_ids) {
+        idx->insert_tracked(id);
+        CHECK(idx->maybe_any(id));
+        CHECK(idx->maybe_tracked_locked(id));
+        CHECK(!idx->maybe_copy_dest_locked(id));
+        CHECK(!idx->maybe_readback_owned_locked(id));
+    }
+    CHECK(!idx->maybe_any(2u));
+    CHECK(!idx->maybe_any(kLimit - 2u));
+    CHECK(!idx->maybe_any(kLimit));
+    CHECK(idx->overflow_count() == 0u);
+
+    // Multi-map membership on a direct ID: erasing from one map keeps union bit set until all clear.
+    constexpr uint32_t kDirectMulti = 42u;
+    idx->insert_tracked(kDirectMulti);
+    idx->insert_copy_dest(kDirectMulti);
+    idx->insert_readback_owned(kDirectMulti);
+    // Idempotent duplicate insert.
+    idx->insert_tracked(kDirectMulti);
+    CHECK(idx->maybe_any(kDirectMulti));
+    CHECK(idx->maybe_tracked_locked(kDirectMulti));
+    CHECK(idx->maybe_copy_dest_locked(kDirectMulti));
+    CHECK(idx->maybe_readback_owned_locked(kDirectMulti));
+
+    idx->erase_tracked(kDirectMulti);
+    CHECK(idx->maybe_any(kDirectMulti));  // still in copy_dest & readback_owned
+    CHECK(!idx->maybe_tracked_locked(kDirectMulti));
+    CHECK(idx->maybe_copy_dest_locked(kDirectMulti));
+    CHECK(idx->maybe_readback_owned_locked(kDirectMulti));
+
+    idx->erase_copy_dest(kDirectMulti);
+    CHECK(idx->maybe_any(kDirectMulti));  // still in readback_owned
+    CHECK(!idx->maybe_copy_dest_locked(kDirectMulti));
+    CHECK(idx->maybe_readback_owned_locked(kDirectMulti));
+
+    idx->erase_readback_owned(kDirectMulti);
+    CHECK(!idx->maybe_any(kDirectMulti));
+    CHECK(!idx->maybe_readback_owned_locked(kDirectMulti));
+    // Idempotent duplicate erase.
+    idx->erase_readback_owned(kDirectMulti);
+    CHECK(!idx->maybe_any(kDirectMulti));
+
+    // Boundary 65536 and high overflow IDs: multi-map membership must not double-count or underflow.
+    constexpr uint32_t kOverA = kLimit;
+    constexpr uint32_t kOverB = 0x00123456u;
+    idx->insert_tracked(kOverA);
+    CHECK(idx->overflow_count() == 1u);
+    CHECK(idx->maybe_any(kOverA));
+    CHECK(idx->maybe_tracked_locked(kOverA));
+    CHECK(!idx->maybe_copy_dest_locked(kOverA));
+
+    idx->insert_copy_dest(kOverA);
+    idx->insert_copy_dest(kOverA);  // duplicate
+    CHECK(idx->overflow_count() == 1u);
+    CHECK(idx->maybe_copy_dest_locked(kOverA));
+
+    idx->insert_readback_owned(kOverB);
+    CHECK(idx->overflow_count() == 2u);
+    CHECK(idx->maybe_readback_owned_locked(kOverB));
+
+    idx->erase_tracked(kOverA);
+    CHECK(idx->overflow_count() == 2u);  // kOverA still in copy_dest
+    CHECK(idx->maybe_any(kOverA));
+    idx->erase_tracked(kOverA);  // duplicate erase must not underflow
+    CHECK(idx->overflow_count() == 2u);
+
+    idx->erase_copy_dest(kOverA);
+    CHECK(idx->overflow_count() == 1u);  // only kOverB remains
+
+    // erase_all removes across all 3 maps at once (direct & overflow).
+    idx->insert_tracked(123u);
+    idx->insert_copy_dest(123u);
+    idx->insert_readback_owned(123u);
+    idx->erase_all(123u);
+    CHECK(!idx->maybe_any(123u));
+    CHECK(!idx->maybe_tracked_locked(123u));
+    CHECK(!idx->maybe_copy_dest_locked(123u));
+    CHECK(!idx->maybe_readback_owned_locked(123u));
+
+    idx->insert_tracked(kOverB);
+    idx->erase_all(kOverB);
+    CHECK(idx->overflow_count() == 0u);
+    CHECK(!idx->maybe_any(kOverB));
+    CHECK(!idx->maybe_any(kOverA));
+
+    // clear() resets all direct and overflow state.
+    idx->insert_tracked(5u);
+    idx->insert_copy_dest(kLimit + 7u);
+    CHECK(idx->maybe_any(5u));
+    CHECK(idx->overflow_count() == 1u);
+    idx->clear();
+    CHECK(!idx->maybe_any(5u));
+    CHECK(!idx->maybe_any(kLimit - 1u));
+    CHECK(!idx->maybe_any(kLimit + 7u));
+    CHECK(idx->overflow_count() == 0u);
+
+    // Multi-thread concurrent reader/writer stress test: zero false negatives after publish.
+    std::shared_mutex rw_mtx;
+    std::unordered_set<uint32_t> tracked_set;
+    std::unordered_set<uint32_t> copy_set;
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> readers_ready{0u};
+    std::atomic<uint32_t> published_id{0u};
+    std::atomic<uint32_t> false_negatives{0u};
+    std::atomic<uint64_t> reads_done{0u};
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 4; ++r) {
+        readers.emplace_back([&, r]() {
+            readers_ready.fetch_add(1u, std::memory_order_release);
+            uint32_t probe = static_cast<uint32_t>(r * 17u + 1u);
+            uint32_t local_iters = 0u;
+            while (!stop.load(std::memory_order_acquire) || local_iters < 256u) {
+                const uint32_t pub = published_id.load(std::memory_order_acquire);
+                if (pub != 0u) {
+                    if (!idx->maybe_any(pub)) {
+                        // Could only miss if writer just removed it; confirm under shared_lock.
+                        std::shared_lock<std::shared_mutex> lk(rw_mtx);
+                        if (tracked_set.count(pub) != 0u || copy_set.count(pub) != 0u) {
+                            false_negatives.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    } else {
+                        std::shared_lock<std::shared_mutex> lk(rw_mtx);
+                        const bool has_t = tracked_set.count(pub) != 0u;
+                        const bool has_c = copy_set.count(pub) != 0u;
+                        if (has_t && !idx->maybe_tracked_locked(pub)) {
+                            false_negatives.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        if (has_c && !idx->maybe_copy_dest_locked(pub)) {
+                            false_negatives.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                const uint32_t id = (probe & 1u) ? (probe % 1024u) : (kLimit + (probe % 128u));
+                if (idx->maybe_any(id)) {
+                    std::shared_lock<std::shared_mutex> lk(rw_mtx);
+                    (void)idx->maybe_tracked_locked(id);
+                    (void)idx->maybe_copy_dest_locked(id);
+                }
+                probe += 13u;
+                ++local_iters;
+                reads_done.fetch_add(1u, std::memory_order_relaxed);
+            }
+        });
+    }
+    while (readers_ready.load(std::memory_order_acquire) < 4u) {
+        std::this_thread::yield();
+    }
+
+    for (uint32_t iter = 1u; iter <= 400u; ++iter) {
+        const uint32_t id = (iter % 3u == 0u) ? (kLimit + (iter % 64u)) : ((iter * 31u) % 512u + 1u);
+        {
+            std::unique_lock<std::shared_mutex> lk(rw_mtx);
+            tracked_set.insert(id);
+            idx->insert_tracked(id);
+            if ((iter & 1u) != 0u) {
+                copy_set.insert(id);
+                idx->insert_copy_dest(id);
+            }
+        }
+        published_id.store(id, std::memory_order_release);
+        // Verify synchronized reader on this thread never gets a false negative.
+        CHECK(idx->maybe_any(id));
+        if ((iter & 3u) == 0u) {
+            std::unique_lock<std::shared_mutex> lk(rw_mtx);
+            tracked_set.erase(id);
+            idx->erase_tracked(id);
+            copy_set.erase(id);
+            idx->erase_copy_dest(id);
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& t : readers) {
+        t.join();
+    }
+    CHECK(false_negatives.load() == 0u);
+    CHECK(reads_done.load() > 0u);
+}
+
+void test_device_texture_sync_generation_parity_and_concurrency() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    constexpr uint64_t kMissBit = uint64_t{1} << 63;
+
+    dg::DeviceOptions opts{};
+    auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+    CHECK(dev.get() != nullptr);
+
+    // 1. Untracked textures (0, direct IDs, boundary 65535, overflow 70000): lock-free stable gen.
+    const uint64_t base_gen = dev->texture_sync_generation();
+    CHECK((base_gen & kMissBit) == 0u);
+    CHECK(dev->texture_sync_generation_for(0u) == base_gen);
+    CHECK(dev->texture_sync_generation_for(17u) == base_gen);
+    CHECK(dev->texture_sync_generation_for(65535u) == base_gen);
+    CHECK(dev->texture_sync_generation_for(70000u) == base_gen);
+    CHECK(!dev->tracked_texture_info(17u, nullptr));
+    CHECK(!dev->tracked_texture_info(70000u, nullptr));
+
+    // 2. Tracked texture (not window_checked): returns unique high-bit miss nonce.
+    dg::TrackedTexture t1{};
+    t1.resource_id = 200u;
+    t1.gpu_va = 0x0000000020000000ull;
+    t1.width = 64u;
+    t1.height = 64u;
+    dev->track_guest_texture(t1);
+    dg::TrackedTexture info{};
+    CHECK(dev->tracked_texture_info(200u, &info));
+    CHECK(info.resource_id == 200u);
+    const uint64_t miss1 = dev->texture_sync_generation_for(200u);
+    const uint64_t miss2 = dev->texture_sync_generation_for(200u);
+    CHECK((miss1 & kMissBit) != 0u);
+    CHECK((miss2 & kMissBit) != 0u);
+    CHECK(miss1 != miss2);
+    // Untracked neighbor still takes the lock-free fast path and returns stable gen.
+    CHECK(dev->texture_sync_generation_for(201u) == dev->texture_sync_generation());
+
+    // 3. Copy destination overrides tracked_textures_: becomes dedup-safe (stable gen).
+    dev->note_texture_copy_destination(200u);
+    CHECK(dev->texture_sync_generation_for(200u) == dev->texture_sync_generation());
+    CHECK(dev->tracked_texture_info(200u, nullptr));
+
+    // 4. Dedup-safe window-checked tracked texture -> readback_owned forces miss nonce -> untrack restores fast path.
+    dg::TrackedTexture t2{};
+    t2.resource_id = 202u;
+    t2.gpu_va = 0x0000000020100000ull;
+    t2.width = 64u;
+    t2.height = 64u;
+    t2.window_indexed = true;
+    t2.window_checked = true;
+    t2.window_indexed_va = 0u;
+    t2.window_indexed_size = 0u;
+    t2.dirty_slots.clear();
+    dev->track_guest_texture(t2);
+    CHECK(dev->texture_sync_generation_for(202u) == dev->texture_sync_generation());
+
+    dev->note_texture_readback_pending(202u);
+    CHECK((dev->texture_sync_generation_for(202u) & kMissBit) != 0u);
+
+    dev->untrack_guest_texture(202u);
+    CHECK(!dev->tracked_texture_info(202u, nullptr));
+    CHECK(dev->texture_sync_generation_for(202u) == dev->texture_sync_generation());
+
+    // 5. Overflow ID (>= 65536) full lifecycle parity.
+    constexpr uint32_t kOverId = 70001u;
+    dg::TrackedTexture t_over{};
+    t_over.resource_id = kOverId;
+    t_over.gpu_va = 0x0000000020200000ull;
+    t_over.width = 32u;
+    t_over.height = 32u;
+    dev->track_guest_texture(t_over);
+    CHECK(dev->tracked_texture_info(kOverId, nullptr));
+    CHECK((dev->texture_sync_generation_for(kOverId) & kMissBit) != 0u);
+    dev->note_texture_copy_destination(kOverId);
+    CHECK(dev->texture_sync_generation_for(kOverId) == dev->texture_sync_generation());
+    dev->untrack_guest_texture(kOverId);
+    CHECK(!dev->tracked_texture_info(kOverId, nullptr));
+    CHECK(dev->texture_sync_generation_for(kOverId) == dev->texture_sync_generation());
+
+    // 6. Concurrent parallel recording-thread reads across untracked/tracked/copy-dest/readback-owned IDs.
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> ready{0u};
+    std::atomic<uint64_t> parallel_queries{0u};
+    std::vector<std::thread> threads;
+    for (int r = 0; r < 4; ++r) {
+        threads.emplace_back([&, r]() {
+            ready.fetch_add(1u, std::memory_order_release);
+            uint32_t step = static_cast<uint32_t>(r * 11u);
+            uint32_t iters = 0u;
+            while (!stop.load(std::memory_order_acquire) || iters < 256u) {
+                (void)dev->texture_sync_generation_for(200u);        // copy_dest
+                (void)dev->texture_sync_generation_for(500u + (step & 63u));  // untracked direct
+                (void)dev->texture_sync_generation_for(300u + (step & 15u));  // churned tracked
+                (void)dev->texture_sync_generation_for(70100u + (step & 7u)); // churned overflow
+                ++step;
+                ++iters;
+                parallel_queries.fetch_add(4u, std::memory_order_relaxed);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) < 4u) {
+        std::this_thread::yield();
+    }
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        dg::TrackedTexture tc{};
+        tc.resource_id = (i & 1u) ? (300u + (i & 15u)) : (70100u + (i & 7u));
+        tc.gpu_va = 0x0000000021000000ull + uint64_t{i} * 0x10000ull;
+        tc.width = 32u;
+        tc.height = 32u;
+        dev->track_guest_texture(tc);
+        if ((i & 3u) == 1u) {
+            dev->note_texture_readback_pending(tc.resource_id);
+        } else if ((i & 3u) == 2u) {
+            dev->note_texture_copy_destination(tc.resource_id);
+        }
+        if ((i & 7u) == 0u) {
+            dev->untrack_guest_texture(tc.resource_id);
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& t : threads) {
+        t.join();
+    }
+    CHECK(parallel_queries.load() > 0u);
+    dev->untrack_guest_texture(200u);
+}
+
 }  // namespace
 
 int main() {
@@ -681,6 +1011,8 @@ int main() {
     test_placed_heap_aliased_textures_and_decode_view_words();
     test_ro_pack_gpu_ordered_headers_wrap_and_empty_graphics_pass_split();
     test_st_spill_gpu_ordered_header_and_unconditional_gpu_dirty_clear();
+    test_tracked_texture_presence_index_unit_and_stress();
+    test_device_texture_sync_generation_parity_and_concurrency();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_texture_va_and_spill_sync: %d failure(s)\n", g_failures);
         return 1;

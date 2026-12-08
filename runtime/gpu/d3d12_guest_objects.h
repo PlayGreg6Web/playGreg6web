@@ -99,6 +99,7 @@
 #include "gpu/texture_dirty_slots.h"
 #include "gpu/texture_slot_hashes.h"
 #include "gpu/texture_sync_scratch.h"
+#include "gpu/tracked_texture_index.h"
 #include "gpu/storage_reuse_lru.h"
 #include "gpu/guest_resource_kinds.h"
 #include "gpu/device_loss_reupload.h"
@@ -1695,7 +1696,8 @@ private:
     std::vector<RelocatedIa*> flush_ia_candidates_;
     std::vector<uint8_t> flush_bytes_scratch_;
     std::vector<uint8_t> flush_unmapped_bytes_;  // StorageHashJob: bytes read from a range not mapped in one piece
-    mutable std::mutex tracked_textures_mutex_;
+    mutable std::shared_mutex tracked_textures_mutex_;
+    TrackedTexturePresenceIndex tracked_texture_index_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
     std::atomic<uint64_t> texture_sync_gen_{1};
     std::atomic<uint32_t> device_generation_seen_{0};  // device_generation::current() the uploads belong to
@@ -1703,9 +1705,7 @@ private:
     void bump_texture_sync_generation() noexcept { texture_sync_gen_.fetch_add(1, std::memory_order_release); }
     texture_sync_scratch::Pool texture_sync_scratch_pool_;
     os::guest_window::SlotIndex texture_slot_index_;    // G68: window slot -> resource_id (under tracked_textures_mutex_)
-    // #663: the native watched host range of each texture (TrackedTexture::view_host / view_size), under
-    // tracked_textures_mutex_. Its hulls join the flush's write-bit collect, so a bound texture's take in
-    // the same submission reads the stamps instead of calling GetWriteWatch once per texture.
+    // #663: watched host range per texture (under tracked_textures_mutex_); joined with flush write-bit collect.
     HostPageIndex texture_watch_index_;
     std::vector<HostPageIndex::Range> flush_texture_hulls_;
     std::unordered_set<uint32_t> copy_destinations_;  // under tracked_textures_mutex_
