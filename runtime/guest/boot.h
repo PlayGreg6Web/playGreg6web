@@ -574,6 +574,11 @@ struct BootConfig {
     // canaries, poison on release, logs out-of-order completions and late writes). 0 = off (default);
     // env PG6_READBACK_GUARD_MS sets it where no boot option does.
     uint32_t readback_guard_ms = 0;
+    // #2419: throttle of speculative compute-texture read-backs (gpu/compute_readback_dedup.h): each
+    // texture at most once every N present epochs (0/1 = every epoch) and at most M KiB per present
+    // epoch (0 = no budget). Both 0 = unchanged (default). Report: gpu_readback compute_*.
+    uint32_t compute_readback_min_presents = 0;
+    uint32_t compute_readback_kb_per_present = 0;
     // #2419 mitigation: at most this many ms of guest time between two presents; the guest clock
     // holds until the next present once a frame used it (os/win32_kernel.h SetGuestClockPresentCap).
     // 0 = off (default). Report: guest_clock.

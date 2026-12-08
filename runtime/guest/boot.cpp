@@ -5033,6 +5033,8 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "readback_guard_ms", u32)) {
         config.readback_guard_ms = u32;
     }
+    if (json_uint32(json, "compute_readback_min_presents", u32)) config.compute_readback_min_presents = u32;
+    if (json_uint32(json, "compute_readback_kb_per_present", u32)) config.compute_readback_kb_per_present = u32;
     if (json_uint32(json, "guest_clock_max_per_present_ms", u32)) {
         config.guest_clock_max_per_present_ms = u32;
     }
@@ -5542,6 +5544,7 @@ BootResult run_boot(const BootConfig& config) {
     gpu::texture_budget().set_pressure_mip_cap_enabled(config.texture_size_cap != 0);
     gpu::d3d12_state::set_bind_group_slot_budget(config.bind_group_slot_budget);
     gpu::d3d12_guest::xbox::set_present_max_interval(config.present_max_interval);
+    gpu::d3d12_guest::ComputeReadbackDedup::set_throttle({config.compute_readback_min_presents, uint64_t{config.compute_readback_kb_per_present} * 1024u});
     os::win32::SetGuestClockPresentCap(static_cast<int64_t>(config.guest_clock_max_per_present_ms) * 1'000'000LL);
     {
         // #2419 debug: opt-in canary / quarantine guard of compute read-back scratch buffers.

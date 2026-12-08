@@ -471,6 +471,8 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "bind_group_slot_budget",
         "present_max_interval",
         "readback_guard_ms",
+        "compute_readback_min_presents",
+        "compute_readback_kb_per_present",
         "guest_clock_max_per_present_ms",
         "indirect_writer_trace",
         "indirect_writer_trace_from_ms",

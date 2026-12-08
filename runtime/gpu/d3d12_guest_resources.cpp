@@ -1015,10 +1015,10 @@ void Device::note_texture_readback_pending(uint32_t resource_id) {
     bump_texture_sync_generation();
 }
 
-void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va, size_t bytes) {
+bool Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va, size_t bytes) {
     const void* host = com::guest_to_host(cpu_va, bytes);
     if (resource_id == 0 || host == nullptr) {
-        return;
+        return true;
     }
     // The take goes first (it also consumes the re-tile's own writes), so a guest write racing the
     // hash is reported by the next bind's take.
@@ -1030,6 +1030,7 @@ void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     const uint64_t hash = content_hash(host, bytes);
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     ReadbackOwned& o = readback_owned_[resource_id];
+    const bool changed = !o.valid || o.hash != hash || o.va != cpu_va || o.bytes != bytes;
     o.valid = true;
     o.va = cpu_va;
     o.bytes = bytes;
@@ -1037,6 +1038,7 @@ void Device::note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va
     o.cursor = cursor;
     o.cursor_primed = primed;
     bump_texture_sync_generation();
+    return changed;
 }
 
 void Device::note_texture_copy_destination(uint32_t resource_id) {

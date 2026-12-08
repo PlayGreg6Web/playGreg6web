@@ -139,6 +139,7 @@ const char* work_name(Work w) {
     case Work::ComputeTextureReadbacks: return "compute_texture_readbacks";
     case Work::ComputeTextureRetiled: return "compute_texture_retiled";
     case Work::ComputeTextureRetileDiscarded: return "compute_texture_retile_discarded";
+    case Work::ComputeTextureRetileUnchanged: return "compute_texture_retile_unchanged";
     case Work::StencilTwinBindings: return "stencil_twin_bindings";
     case Work::StencilTwinCopiesIn: return "stencil_twin_copies_in";
     case Work::StencilTwinCopiesOut: return "stencil_twin_copies_out";
@@ -3573,8 +3574,8 @@ void CommandList::issue_readbacks() {
                                                         static_cast<uint8_t*>(host),
                                                         static_cast<size_t>(plan.surface_bytes))) {
                     os::guest_window::mark_written(cpu_va, static_cast<size_t>(plan.surface_bytes));
-                    dev->note_texture_readback_retiled(tex_id, cpu_va, static_cast<size_t>(plan.surface_bytes));
-                    count_work(Work::ComputeTextureRetiled);
+                    const bool changed = dev->note_texture_readback_retiled(tex_id, cpu_va, static_cast<size_t>(plan.surface_bytes));
+                    count_work(changed ? Work::ComputeTextureRetiled : Work::ComputeTextureRetileUnchanged);
                 } else {
                     count_work(Work::ComputeTextureRetileDiscarded);
                 }
@@ -3634,7 +3635,7 @@ void CommandList::emit_compute_texture_readbacks() {
         if (cpu_va == 0 || com::guest_to_host(cpu_va, static_cast<size_t>(plan.surface_bytes)) == nullptr) {
             continue;
         }
-        if (!dedup.try_acquire(tt.resource_id, plan.mip, present_epoch)) {
+        if (!dedup.try_acquire(tt.resource_id, plan.mip, present_epoch, plan.linear_bytes)) {
             continue;
         }
         ComputeReadbackDedup::ScopedRelease lease(&dedup, tt.resource_id, plan.mip);

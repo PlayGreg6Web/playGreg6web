@@ -245,6 +245,13 @@ public:
         uint64_t nonblocking_in_flight = 0;
         uint64_t nonblocking_in_flight_high_water = 0;
         uint64_t nonblocking_evicted = 0;
+        // Speculative compute-texture read-back dedup / throttle (compute_readback_dedup.h).
+        uint64_t compute_acquired = 0;
+        uint64_t compute_acquired_bytes = 0;
+        uint64_t compute_skipped_same_present = 0;
+        uint64_t compute_skipped_in_flight = 0;
+        uint64_t compute_skipped_interval = 0;
+        uint64_t compute_skipped_budget = 0;
     };
 
     // `hold`: park queue signals behind outstanding read-backs (a consumer answers).

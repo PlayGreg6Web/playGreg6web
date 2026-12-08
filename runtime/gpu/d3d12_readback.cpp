@@ -1388,6 +1388,13 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.nonblocking_in_flight = static_cast<uint64_t>(st.nb_ranges_.size() + st.nb_evicted_live_.size());
     s.nonblocking_in_flight_high_water = st.nb_in_flight_high_water_;
     s.nonblocking_evicted = st.nb_evicted_;
+    const ComputeReadbackDedup::Stats cd = st.compute_dedup_.stats();
+    s.compute_acquired = cd.acquired;
+    s.compute_acquired_bytes = cd.acquired_bytes;
+    s.compute_skipped_same_present = cd.skipped_same_present;
+    s.compute_skipped_in_flight = cd.skipped_in_flight;
+    s.compute_skipped_interval = cd.skipped_interval;
+    s.compute_skipped_budget = cd.skipped_budget;
     return s;
 }
 
@@ -1427,6 +1434,12 @@ std::string readback_stats_json(const ReadbackGate::Stats& s) {
     field("nonblocking_in_flight", s.nonblocking_in_flight);
     field("nonblocking_in_flight_high_water", s.nonblocking_in_flight_high_water);
     field("nonblocking_evicted", s.nonblocking_evicted);
+    field("compute_acquired", s.compute_acquired);
+    field("compute_acquired_bytes", s.compute_acquired_bytes);
+    field("compute_skipped_same_present", s.compute_skipped_same_present);
+    field("compute_skipped_in_flight", s.compute_skipped_in_flight);
+    field("compute_skipped_interval", s.compute_skipped_interval);
+    field("compute_skipped_budget", s.compute_skipped_budget);
     out.append(",\"holding\":");
     out.append(s.holding ? "true" : "false");
     out.push_back('}');

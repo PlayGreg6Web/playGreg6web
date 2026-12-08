@@ -1166,7 +1166,7 @@ public:
     // host write. A later sync that finds different bytes saw a genuine guest CPU write: it drops
     // the ownership and uploads again.
     void note_texture_readback_pending(uint32_t resource_id);
-    void note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va, size_t bytes);
+    bool note_texture_readback_retiled(uint32_t resource_id, uint64_t cpu_va, size_t bytes);  // false: same bytes
     // Creates (or returns a cached) WebGPU texture for a GPU VA that has no ID3D12Resource
     // (Xbox Slot-70/71 address views and raw GFX10 T# image descriptors in descriptor memory).
     // Registers TextureInfo in the state bridge and tracks guest memory for detiled WriteTexture
@@ -2273,11 +2273,11 @@ enum class Work : size_t {
     DepthTwinCopiesIn,
     DepthTwinCopiesOut,
     // Backlog 8: compute-written float textures read back and re-tiled into guest memory: read-backs
-    // recorded, re-tiled into guest memory (real GPU bytes only), and discarded because the consumer
-    // completed them without writing (or the guest surface could not be addressed).
+    // recorded, re-tiled with new bytes / with the same bytes as the last re-tile (a wasted read-back),
+    // and discarded because the consumer completed them without writing (or no guest surface).
     ComputeTextureReadbacks,
     ComputeTextureRetiled,
-    ComputeTextureRetileDiscarded,
+    ComputeTextureRetileDiscarded, ComputeTextureRetileUnchanged,
     // Backlog 35, stencil plane: bindings bound to an unsigned-integer twin, copies in / out, masked draws.
     StencilTwinBindings,
     StencilTwinCopiesIn,

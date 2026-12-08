@@ -536,12 +536,62 @@ void test_park_for_seq_per_queue_and_out_of_order() {
 
 }  // namespace
 
+void test_dedup_throttle_interval_and_budget() {
+    using T = dg::ComputeReadbackDedup::Throttle;
+    // Interval: at most one read-back per key every 3 present epochs.
+    {
+        dg::ComputeReadbackDedup dedup;
+        const T every3{3, 0};
+        CHECK(dedup.try_acquire(1, 0, 10, 100, every3));
+        CHECK(dedup.release(1, 0));
+        CHECK(!dedup.try_acquire(1, 0, 11, 100, every3));
+        CHECK(!dedup.try_acquire(1, 0, 12, 100, every3));
+        CHECK(dedup.try_acquire(1, 0, 13, 100, every3));  // the next write after the interval
+        CHECK(dedup.try_acquire(2, 0, 13, 100, every3));  // a new key is never held back by the interval
+        const auto st = dedup.stats();
+        CHECK(st.skipped_interval == 2 && st.acquired == 3 && st.acquired_bytes == 300);
+        // A lower epoch (counter source change) is not treated as "too recent".
+        CHECK(dedup.release(1, 0));
+        CHECK(dedup.try_acquire(1, 0, 5, 100, every3));
+    }
+    // Budget: 250 bytes per epoch; the first read-back of an epoch always passes.
+    {
+        dg::ComputeReadbackDedup dedup;
+        const T budget{0, 250};
+        CHECK(dedup.try_acquire(1, 0, 1, 200, budget));
+        CHECK(!dedup.try_acquire(2, 0, 1, 100, budget));  // 300 > 250
+        CHECK(dedup.try_acquire(3, 0, 1, 50, budget));    // 250 fits
+        CHECK(dedup.try_acquire(4, 0, 2, 1000, budget));  // new epoch: first passes even over budget
+        CHECK(!dedup.try_acquire(2, 0, 2, 1, budget));
+        CHECK(dedup.try_acquire(2, 0, 3, 100, budget));   // the skipped key gets the next epoch
+        const auto st = dedup.stats();
+        CHECK(st.skipped_budget == 2 && st.acquired == 4 && st.acquired_bytes == 1350);
+        CHECK(!dedup.is_in_flight(5, 0) && st.active_entries == 4);  // a skipped new key takes no slot
+    }
+    // Off (default): unchanged behaviour, including through the process-wide setter.
+    {
+        dg::ComputeReadbackDedup dedup;
+        CHECK(dg::ComputeReadbackDedup::throttle().min_presents == 0 &&
+              dg::ComputeReadbackDedup::throttle().max_bytes_per_present == 0);
+        for (uint64_t epoch = 0; epoch < 4; ++epoch) {
+            CHECK(dedup.try_acquire(1, 0, epoch, 1u << 20));
+            CHECK(dedup.release(1, 0));
+        }
+        dg::ComputeReadbackDedup::set_throttle(T{2, 0});
+        CHECK(!dedup.try_acquire(1, 0, 4, 1));
+        CHECK(dedup.try_acquire(1, 0, 5, 1));
+        dg::ComputeReadbackDedup::set_throttle(T{});
+        CHECK(dedup.stats().skipped_interval == 1);
+    }
+}
+
 int main() {
     test_nonblocking_never_parks_and_completes_out_of_order();
     test_blocking_still_holds_fences_independently_of_nonblocking();
     test_nonblocking_reset_and_destructor_no_leaks_or_deadlock();
     test_dedup_epoch_and_in_flight_rules();
     test_dedup_destroy_scoped_release_and_bounded_capacity();
+    test_dedup_throttle_interval_and_budget();
     test_nonblocking_abi_flag_and_coalesce_state();
     test_park_for_seq_per_queue_and_out_of_order();
     if (g_failures != 0) {
