@@ -525,6 +525,7 @@
               } catch (err) {
                 processor._recordOpValidationError('Readback', err);
               }
+              if (this._cutSubmitAfterBlockingReadback(processor, cmd, cmds[i + 1])) encoder = ps.encoder;
               continue;
             }
 

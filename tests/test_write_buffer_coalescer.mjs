@@ -340,7 +340,8 @@ test('wgpu_pass_stream_ops defers mid-frame readback flush when Present follows,
   ]);
   const batch1 = concatPackets([makeDrawPkt(6, 1), encodePacket(OPCODES.PRESENT)]);
   assert.equal(proc.executeCommandBatches([batch0, batch1]).presents, 1);
-  assert.equal(gpu.getSubmitCount(), 1);
+  // #2419: the blocking read-back's copy ends its own chunk inside the Present replay (2 submits).
+  assert.equal(gpu.getSubmitCount(), 2);
   assert.equal(proc._earlyReadbackFlushes || 0, 0);
   gpu.resolveMaps();
   await new Promise((r) => setTimeout(r, 0));
@@ -361,12 +362,12 @@ test('wgpu_pass_stream_ops defers mid-frame readback flush when Present follows,
 
   const slice1 = proc.drainRing({ useDrainInto: true });
   assert.equal(slice1.presents, 0);
-  assert.equal(gpu.getSubmitCount(), 1, 'non-blocking readback rides across slicer yield without early submit');
+  assert.equal(gpu.getSubmitCount(), 2, 'non-blocking readback rides across slicer yield without early submit');
   assert.equal(proc._readbackFlushWanted, false);
 
   const slice2 = proc.drainRing({ useDrainInto: true });
   assert.equal(slice2.presents, 1);
-  assert.equal(gpu.getSubmitCount(), 2, 'Present submits deferred non-blocking readback + frame together');
+  assert.equal(gpu.getSubmitCount(), 3, 'Present submits deferred non-blocking readback + frame together');
   assert.equal(proc._earlyReadbackFlushes || 0, 0);
   gpu.resolveMaps();
   await new Promise((r) => setTimeout(r, 0));
@@ -382,12 +383,12 @@ test('wgpu_pass_stream_ops defers mid-frame readback flush when Present follows,
   ])), true);
   const blkSlice1 = proc.drainRing({ useDrainInto: true });
   assert.equal(blkSlice1.presents, 0);
-  assert.equal(gpu.getSubmitCount(), 3, 'blocking readback flushes immediately when slicer yields');
+  assert.equal(gpu.getSubmitCount(), 4, 'blocking readback flushes immediately when slicer yields');
   assert.equal(proc._earlyReadbackFlushes, 1);
   assert.equal(proc._readbackFlushWanted, false);
   const blkSlice2 = proc.drainRing({ useDrainInto: true });
   assert.equal(blkSlice2.presents, 1);
-  assert.equal(gpu.getSubmitCount(), 4);
+  assert.equal(gpu.getSubmitCount(), 5);
   gpu.resolveMaps();
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual([...new Uint8Array(guestMem, 320, 4)], [0xde, 0xad, 0xbe, 0xef]);
@@ -396,7 +397,7 @@ test('wgpu_pass_stream_ops defers mid-frame readback flush when Present follows,
   proc._drainSlicer = null;
   assert.equal(ring.writeBytes(makeReadbackBufferPkt({ seq: 4, bufferId: 7, srcOffset: 0, size: 4, dstAddr: 384, doneAddr: 64 })), true);
   assert.equal(proc.drainRing({ useDrainInto: true }).presents, 0);
-  assert.equal(gpu.getSubmitCount(), 5);
+  assert.equal(gpu.getSubmitCount(), 6);
   assert.equal(proc._earlyReadbackFlushes, 2);
   assert.equal(proc._readbackFlushWanted, false);
   gpu.resolveMaps();

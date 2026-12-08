@@ -690,6 +690,21 @@
       return nextEncoder !== null;
     };
 
+    // #2419: right after a blocking read-back's copy, cut the chunk so the copy goes out in a submit
+    // that ends with it and its mapAsync starts now. Back-to-back read-backs share one cut; a
+    // read-back that ends the replay is submitted by the final submit anyway.
+    TargetProto._cutSubmitAfterBlockingReadback = function _cutSubmitAfterBlockingReadback(processor, cmd, nextCmd) {
+      const ps = processor && processor._presentState;
+      if (!ps || !cmd) return false;
+      if (cmd.nonBlocking !== true) ps.blockingReadbackCutPending = true;
+      if (nextCmd && nextCmd.type === 'readback') return false;
+      const wanted = ps.blockingReadbackCutPending === true;
+      ps.blockingReadbackCutPending = false;
+      if (!wanted || !nextCmd || !this._maybeFlushSubmitChunkAtPassBoundary(processor, true)) return false;
+      processor._earlyReadbackSubmits = (processor._earlyReadbackSubmits || 0) + 1;
+      return true;
+    };
+
     // Split overly long compute passes (> DEFAULT_MAX_DISPATCHES_PER_COMPUTE_PASS dispatches) so
     // a mid-frame submit cut can fall inside a monolithic compute pass (parity with native #2627).
     TargetProto._noteComputeDispatchAndMaybeSplitPass = function _noteComputeDispatchAndMaybeSplitPass(processor, rsExt, nextCmd) {

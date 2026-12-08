@@ -834,7 +834,8 @@ test('_maybeFlushSubmitChunkAtPassBoundary does NOT map early when SubmitBatcher
     encodePacket(OPCODES.PRESENT),
   ));
 
-  assert.equal(proc._passDispatch.getGuardStats().midFrameSubmitChunks, 1, 'mid-frame chunk was deferred into SubmitBatcher');
+  // #2419: one cut right after the blocking read-back's copy, one at the dispatch limit.
+  assert.equal(proc._passDispatch.getGuardStats().midFrameSubmitChunks, 2, 'mid-frame chunks were deferred into SubmitBatcher');
   const firstSubmitIdx = gpu.events.findIndex((e) => e.op === 'submit');
   const firstMapIdx = gpu.events.findIndex((e) => e.op === 'mapAsync');
   assert.ok(firstSubmitIdx >= 0 && firstMapIdx > firstSubmitIdx, 'mapAsync must only start AFTER SubmitBatcher submits');
