@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <limits>
 
 #include "abi/playgta6_abi.h"
@@ -385,7 +386,6 @@ bool emit_gpu_ordered_header_copy(CommandEncoder& encoder,
         const uint32_t chunk_words = std::min<uint32_t>(total_words - word_pos, max_chunk_words);
         const uint32_t chunk_bytes = chunk_words * static_cast<uint32_t>(sizeof(uint32_t));
         const uint32_t hdr_off = alloc_ring(alloc_ctx, chunk_bytes);
-        encoder.write_buffer(params_ring_id, hdr_off, src_words + word_pos, chunk_bytes);
         CopyOp op{};
         op.src_buffer_id = params_ring_id;
         op.dst_buffer_id = dst_buffer_id;
@@ -394,10 +394,33 @@ bool emit_gpu_ordered_header_copy(CommandEncoder& encoder,
         op.word_offset = word_pos;
         op.word_len = chunk_words;
         if (copy_as_packet(op)) {
+            encoder.write_buffer(params_ring_id, hdr_off, src_words + word_pos, chunk_bytes);
             emit_copy_buffer(encoder, op);  // no params slot
         } else {
             const uint32_t params_off = alloc_ring(alloc_ctx, static_cast<uint32_t>(sizeof(CopyPassParams)));
-            emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op);
+            const uint32_t aligned_hdr = align_up_u32(chunk_bytes, kSliceAlignBytes);
+            if (params_off >= hdr_off && params_off - hdr_off == aligned_hdr &&
+                static_cast<size_t>(params_off - hdr_off) + sizeof(CopyPassParams) <= 65536u) {
+                const CopyPassParams params = copy_pass_params(op);
+                const size_t rel = static_cast<size_t>(params_off - hdr_off);
+                const size_t total = rel + sizeof(params);
+                if (total <= 512u) {
+                    uint8_t merged[512] = {};
+                    std::memcpy(merged, src_words + word_pos, chunk_bytes);
+                    std::memcpy(merged + rel, &params, sizeof(params));
+                    encoder.write_buffer(params_ring_id, hdr_off, merged, static_cast<uint32_t>(total));
+                } else {
+                    std::vector<uint8_t> merged(total, 0u);
+                    std::memcpy(merged.data(), src_words + word_pos, chunk_bytes);
+                    std::memcpy(merged.data() + rel, &params, sizeof(params));
+                    encoder.write_buffer(params_ring_id, hdr_off, merged.data(), static_cast<uint32_t>(total));
+                }
+                emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op,
+                                   /*write_params=*/false);
+            } else {
+                encoder.write_buffer(params_ring_id, hdr_off, src_words + word_pos, chunk_bytes);
+                emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off, op);
+            }
             dispatched = true;
         }
         word_pos += chunk_words;

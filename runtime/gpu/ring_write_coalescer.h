@@ -31,10 +31,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
 #include "gpu/cmd_encoder.h"
+#include "gpu/ro_pack_bridge.h"
 
 namespace playgta6::gpu {
 
@@ -327,5 +329,182 @@ private:
     std::array<DedupEntry, kDedupSlots> dedup_{};
     RingWriteCoalescerStats stats_{};
 };
+
+// Writes `header_bytes` at `hdr_off` and `CopyPassParams` at `params_off` as one contiguous
+// WriteBuffer packet when they occupy adjacent 256-byte ring slots (zero heap alloc for <= 256 B).
+inline void write_merged_header_and_params(CommandEncoder& encoder,
+                                           uint32_t params_ring_id,
+                                           uint32_t hdr_off,
+                                           const uint32_t* chunk_src,
+                                           uint32_t chunk_bytes,
+                                           uint32_t params_off,
+                                           const ro_pack::CopyPassParams& params) {
+    const size_t rel = static_cast<size_t>(params_off - hdr_off);
+    const size_t total = rel + sizeof(params);
+    if (total <= 512u) {
+        uint8_t stack_buf[512] = {};
+        std::memcpy(stack_buf, chunk_src, chunk_bytes);
+        std::memcpy(stack_buf + rel, &params, sizeof(params));
+        encoder.write_buffer(params_ring_id, hdr_off, stack_buf, static_cast<uint32_t>(total));
+        return;
+    }
+    std::vector<uint8_t> buf(total, 0u);
+    std::memcpy(buf.data(), chunk_src, chunk_bytes);
+    std::memcpy(buf.data() + rel, &params, sizeof(params));
+    encoder.write_buffer(params_ring_id, hdr_off, buf.data(), static_cast<uint32_t>(total));
+}
+
+// Coalesced + deduped variant of ro_pack::emit_gpu_ordered_header_copy (#2419).
+//   - Non-skippable (`skippable_segment == false`): routes header words (and CopyPassParams when
+//     !copy_as_packet) through `coalescer` with `defer_flush = true`, so identical <= 256 B headers
+//     deduplicate across the ring lap and distinct adjacent writes merge into one WriteBuffer.
+//   - Skippable (`skippable_segment == true`, inside a ro_pack_reuse segment): caller must have
+//     flushed `coalescer` before segment_begin. Performs read-only dedup lookup against already-
+//     flushed unconditional writes without inserting skippable offsets (so Send::None / Send::Part
+//     skipping can never poison later callers) and keeps [segment_begin, header_end) self-contained,
+//     merging adjacent header + CopyPassParams into one WriteBuffer when !copy_as_packet.
+template <typename Alloc>
+bool emit_coalesced_header_copy(CommandEncoder& encoder,
+                                RingWriteCoalescer& coalescer,
+                                bool skippable_segment,
+                                uint32_t copy_pipeline_id,
+                                uint32_t copy_bind_group_id,
+                                uint32_t params_ring_id,
+                                uint32_t ring_capacity_bytes,
+                                Alloc&& alloc_ring,
+                                uint32_t dst_buffer_id,
+                                uint64_t dst_byte_offset,
+                                std::span<const uint32_t> header_words,
+                                uint32_t min_zero_words) {
+    if (dst_buffer_id == 0u || dst_byte_offset > uint64_t{UINT32_MAX}) {
+        return false;
+    }
+    static constexpr uint32_t kZeroWords[16] = {};
+    const uint32_t* src_words = header_words.data();
+    uint32_t total_words = static_cast<uint32_t>(header_words.size());
+    if (src_words == nullptr || total_words == 0u) {
+        src_words = kZeroWords;
+        total_words = std::min<uint32_t>(std::max<uint32_t>(min_zero_words, 4u), 16u);
+    }
+    if (copy_pipeline_id == 0u || copy_bind_group_id == 0u || params_ring_id == 0u ||
+        ring_capacity_bytes < 2u * ro_pack::kSliceAlignBytes) {
+        encoder.write_buffer(dst_buffer_id, static_cast<uint32_t>(dst_byte_offset), src_words,
+                             total_words * static_cast<uint32_t>(sizeof(uint32_t)));
+        return false;
+    }
+    const uint32_t max_chunk_bytes =
+        (ring_capacity_bytes - ro_pack::kSliceAlignBytes) & ~(ro_pack::kSliceAlignBytes - 1u);
+    const uint32_t max_chunk_words = std::max<uint32_t>(max_chunk_bytes / 4u, 1u);
+    uint32_t word_pos = 0u;
+    bool dispatched = false;
+    while (word_pos < total_words) {
+        const uint32_t chunk_words = std::min<uint32_t>(total_words - word_pos, max_chunk_words);
+        const uint32_t chunk_bytes = chunk_words * static_cast<uint32_t>(sizeof(uint32_t));
+        const uint32_t* chunk_src = src_words + word_pos;
+
+        if (!skippable_segment) {
+            uint32_t hdr_off = coalescer.upload(encoder, params_ring_id, chunk_src, chunk_bytes, alloc_ring,
+                                                /*defer_flush=*/true);
+            ro_pack::CopyOp op{};
+            op.src_buffer_id = params_ring_id;
+            op.dst_buffer_id = dst_buffer_id;
+            op.src_byte_offset = hdr_off;
+            op.dst_byte_offset = dst_byte_offset + static_cast<uint64_t>(word_pos) * 4ull;
+            op.word_offset = word_pos;
+            op.word_len = chunk_words;
+            if (ro_pack::copy_as_packet(op)) {
+                ro_pack::emit_copy_buffer(encoder, op);
+            } else {
+                const uint64_t wraps_before = coalescer.stats().ring_wraps;
+                ro_pack::CopyPassParams params = ro_pack::copy_pass_params(op);
+                uint32_t params_off =
+                    coalescer.upload(encoder, params_ring_id, &params, static_cast<uint32_t>(sizeof(params)),
+                                     alloc_ring, /*defer_flush=*/true);
+                if (coalescer.stats().ring_wraps != wraps_before) {
+                    hdr_off = coalescer.upload(encoder, params_ring_id, chunk_src, chunk_bytes, alloc_ring,
+                                               /*defer_flush=*/true);
+                    op.src_byte_offset = hdr_off;
+                    params = ro_pack::copy_pass_params(op);
+                    params_off = coalescer.upload(encoder, params_ring_id, &params,
+                                                  static_cast<uint32_t>(sizeof(params)), alloc_ring,
+                                                  /*defer_flush=*/true);
+                }
+                ro_pack::emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off,
+                                            op, /*write_params=*/false);
+                dispatched = true;
+            }
+            word_pos += chunk_words;
+            continue;
+        }
+
+        // Skippable ro_pack_reuse segment: read-only lookup against unconditional writes flushed
+        // before segment_begin; never insert into coalescer or leave staged bytes past header_end.
+        uint32_t hdr_off = 0u;
+        size_t hdr_vis = 0u;
+        bool hdr_hit = coalescer.lookup(chunk_src, chunk_bytes, &hdr_off, &hdr_vis) &&
+                       hdr_vis != RingWriteCoalescer::kPendingVisible;
+        if (hdr_hit) {
+            coalescer.note_dedup_hit();
+        } else {
+            hdr_off = alloc_ring(chunk_bytes);
+        }
+        ro_pack::CopyOp op{};
+        op.src_buffer_id = params_ring_id;
+        op.dst_buffer_id = dst_buffer_id;
+        op.src_byte_offset = hdr_off;
+        op.dst_byte_offset = dst_byte_offset + static_cast<uint64_t>(word_pos) * 4ull;
+        op.word_offset = word_pos;
+        op.word_len = chunk_words;
+        if (ro_pack::copy_as_packet(op)) {
+            if (!hdr_hit) {
+                encoder.write_buffer(params_ring_id, hdr_off, chunk_src, chunk_bytes);
+            }
+            ro_pack::emit_copy_buffer(encoder, op);
+        } else {
+            ro_pack::CopyPassParams params = ro_pack::copy_pass_params(op);
+            uint32_t params_off = 0u;
+            size_t params_vis = 0u;
+            const bool params_hit =
+                coalescer.lookup(&params, static_cast<uint32_t>(sizeof(params)), &params_off, &params_vis) &&
+                params_vis != RingWriteCoalescer::kPendingVisible;
+            if (params_hit) {
+                coalescer.note_dedup_hit();
+                if (!hdr_hit) {
+                    encoder.write_buffer(params_ring_id, hdr_off, chunk_src, chunk_bytes);
+                }
+                ro_pack::emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id, params_off,
+                                            op, /*write_params=*/false);
+            } else {
+                const uint64_t wraps_before = coalescer.stats().ring_wraps;
+                params_off = alloc_ring(static_cast<uint32_t>(sizeof(params)));
+                if (hdr_hit && coalescer.stats().ring_wraps != wraps_before) {
+                    // Wrap while allocating params_off invalidated prior-lap hdr_off; allocate a fresh
+                    // slot in the new lap so hdr_off and params_off cannot alias.
+                    hdr_hit = false;
+                    hdr_off = alloc_ring(chunk_bytes);
+                    op.src_byte_offset = hdr_off;
+                    params = ro_pack::copy_pass_params(op);
+                }
+                const uint32_t aligned_hdr = RingWriteCoalescer::align_up_slot(chunk_bytes);
+                if (!hdr_hit && params_off >= hdr_off && params_off - hdr_off == aligned_hdr &&
+                    static_cast<size_t>(params_off - hdr_off) + sizeof(params) <= RingWriteCoalescer::kMaxStagedBytes) {
+                    write_merged_header_and_params(encoder, params_ring_id, hdr_off, chunk_src, chunk_bytes, params_off,
+                                                   params);
+                    ro_pack::emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id,
+                                                params_off, op, /*write_params=*/false);
+                } else {
+                    if (!hdr_hit) {
+                        encoder.write_buffer(params_ring_id, hdr_off, chunk_src, chunk_bytes);
+                    }
+                    ro_pack::emit_copy_dispatch(encoder, copy_pipeline_id, copy_bind_group_id, params_ring_id,
+                                                params_off, op, /*write_params=*/true);
+                }
+            }
+            dispatched = true;
+        }
+        word_pos += chunk_words;
+    }
+    return dispatched;
+}
 
 }  // namespace playgta6::gpu

@@ -270,32 +270,6 @@ void test_multi_root_constants_and_dword_offset() {
         }
     }
 
-    auto read_ring_words = [&](uint32_t ring_offset) -> std::array<uint32_t, 8> {
-        std::array<uint32_t, 8> out{};
-        bool found = false;
-        for (const Packet& p : pkts) {
-            if (p.opcode == GpuOpcode::WriteBuffer) {
-                const auto hdr = pod<GpuWriteBufferPayload>(p);
-                if (ring_offset >= hdr.dst_offset && ring_offset + 256u <= hdr.dst_offset + hdr.data_len) {
-                    const size_t rel = static_cast<size_t>(ring_offset - hdr.dst_offset);
-                    std::memcpy(out.data(), p.payload.data() + sizeof(GpuWriteBufferPayload) + rel, sizeof(out));
-                    found = true;
-                }
-            }
-        }
-        CHECK(found);
-        return out;
-    };
-
-    const auto w0 = read_ring_words(dyn_offsets[0]);
-    CHECK(w0[0] == 10 && w0[3] == 13 && w0[4] == 14 && w0[7] == 17);
-    const auto w1 = read_ring_words(dyn_offsets[1]);
-    CHECK(w1[0] == 14 && w1[1] == 15 && w1[2] == 16 && w1[3] == 17 && w1[4] == 0 && w1[7] == 0);
-    const auto w2 = read_ring_words(dyn_offsets[2]);
-    CHECK(w2[0] == 20 && w2[1] == 21 && w2[2] == 22 && w2[3] == 23 && w2[4] == 0);
-    const auto w3 = read_ring_words(dyn_offsets[3]);
-    CHECK(w3[0] == 22 && w3[1] == 23 && w3[2] == 0 && w3[3] == 0);
-
     // Mutate only dword 5 of param 0 (15 -> 99): param 0 (offset 0 and offset 4) re-upload,
     // while param 1 (offset 0 and offset 2) remain cached.
     const size_t mark = enc.size();
@@ -321,6 +295,34 @@ void test_multi_root_constants_and_dword_offset() {
     CHECK(dyn_offsets2[2] == dyn_offsets[2]);
     CHECK(dyn_offsets2[3] == dyn_offsets[3]);
     cl.Close();
+
+    // Deferred ring_coalescer_ writes flush on Close(); verify all uploaded slices bit-exactly.
+    const std::vector<Packet> closed_pkts = decode_packets(enc);
+    auto read_ring_words = [&](uint32_t ring_offset) -> std::array<uint32_t, 8> {
+        std::array<uint32_t, 8> out{};
+        bool found = false;
+        for (const Packet& p : closed_pkts) {
+            if (p.opcode == GpuOpcode::WriteBuffer) {
+                const auto hdr = pod<GpuWriteBufferPayload>(p);
+                if (ring_offset >= hdr.dst_offset && ring_offset + 256u <= hdr.dst_offset + hdr.data_len) {
+                    const size_t rel = static_cast<size_t>(ring_offset - hdr.dst_offset);
+                    std::memcpy(out.data(), p.payload.data() + sizeof(GpuWriteBufferPayload) + rel, sizeof(out));
+                    found = true;
+                }
+            }
+        }
+        CHECK(found);
+        return out;
+    };
+
+    const auto w0 = read_ring_words(dyn_offsets[0]);
+    CHECK(w0[0] == 10 && w0[3] == 13 && w0[4] == 14 && w0[7] == 17);
+    const auto w1 = read_ring_words(dyn_offsets[1]);
+    CHECK(w1[0] == 14 && w1[1] == 15 && w1[2] == 16 && w1[3] == 17 && w1[4] == 0 && w1[7] == 0);
+    const auto w2 = read_ring_words(dyn_offsets[2]);
+    CHECK(w2[0] == 20 && w2[1] == 21 && w2[2] == 22 && w2[3] == 23 && w2[4] == 0);
+    const auto w3 = read_ring_words(dyn_offsets[3]);
+    CHECK(w3[0] == 22 && w3[1] == 23 && w3[2] == 0 && w3[3] == 0);
 }
 
 // ---------------------------------------------------------------------------

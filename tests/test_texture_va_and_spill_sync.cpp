@@ -354,11 +354,12 @@ void test_ro_pack_gpu_ordered_headers_wrap_and_empty_graphics_pass_split() {
     CHECK(list.stats().ro_pack_dispatches == 2u);
     CHECK(list.stats().ro_pack_pool_wraps == 1u);
 
+    std::unordered_set<uint32_t> slab_ids;
+    uint32_t params_ring_id = 0u;
+    std::vector<uint32_t> hdr_params_offsets;
     {
         const std::vector<Packet> pkts = decode(enc);
         // Collect created storage-only ro_pack slab IDs (Storage | CopyDst without Uniform).
-        std::unordered_set<uint32_t> slab_ids;
-        uint32_t params_ring_id = 0u;
         for (const Packet& pkt : pkts) {
             if (pkt.opcode == O::CreateBuffer) {
                 const auto cb = pod<GpuCreateBufferPayload>(pkt);
@@ -374,21 +375,18 @@ void test_ro_pack_gpu_ordered_headers_wrap_and_empty_graphics_pass_split() {
         CHECK(params_ring_id != 0u);
 
         // CRITICAL invariant (2a): ZERO WriteBuffer packets ever target the ro_pack slab directly!
-        std::vector<uint32_t> hdr_stage_offsets;
-        std::vector<std::array<uint32_t, 2>> hdr_values;
         uint32_t copy_dispatches_before_d1 = 0u;
         uint32_t copy_dispatches_between_d1_d2 = 0u;
+        uint32_t last_dyn_off = 0u;
         bool saw_d1 = false;
         bool saw_d2 = false;
         for (const Packet& pkt : pkts) {
             if (pkt.opcode == O::WriteBuffer) {
-                const auto w = pod<GpuWriteBufferPayload>(pkt);
-                CHECK(slab_ids.count(w.id) == 0u);
-                if (w.id == params_ring_id && w.data_len == 8u) {
-                    hdr_stage_offsets.push_back(w.dst_offset);
-                    std::array<uint32_t, 2> hw{};
-                    std::memcpy(hw.data(), pkt.payload.data() + sizeof(w), sizeof(hw));
-                    hdr_values.push_back(hw);
+                CHECK(slab_ids.count(pod<GpuWriteBufferPayload>(pkt).id) == 0u);
+            } else if (pkt.opcode == O::SetBindGroup2) {
+                const auto s = pod<GpuSetBindGroup2Payload>(pkt);
+                if (s.group_index == 0u && s.dynamic_offset_count == 1u) {
+                    last_dyn_off = pod<uint32_t>(pkt, sizeof(s));
                 }
             } else if (pkt.opcode == O::DispatchCompute) {
                 const auto d = pod<GpuDispatchComputePayload>(pkt);
@@ -397,8 +395,10 @@ void test_ro_pack_gpu_ordered_headers_wrap_and_empty_graphics_pass_split() {
                 } else if (d.workgroup_x == 3u && d.workgroup_y == 1u && d.workgroup_z == 1u) {
                     saw_d2 = true;
                 } else if (!saw_d1) {
+                    if (copy_dispatches_before_d1 == 0u) hdr_params_offsets.push_back(last_dyn_off);
                     ++copy_dispatches_before_d1;
                 } else if (!saw_d2) {
+                    if (copy_dispatches_between_d1_d2 == 0u) hdr_params_offsets.push_back(last_dyn_off);
                     ++copy_dispatches_between_d1_d2;
                 }
             }
@@ -407,13 +407,7 @@ void test_ro_pack_gpu_ordered_headers_wrap_and_empty_graphics_pass_split() {
         // Each dispatch emits 1 GPU header copy + 1 entry copy = 2 compute dispatches before consumer.
         CHECK(copy_dispatches_before_d1 == 2u);
         CHECK(copy_dispatches_between_d1_d2 == 2u);
-        // Both headers staged at DISTINCT params_ring offsets with distinct word lengths (64 vs 32)!
-        CHECK(hdr_stage_offsets.size() == 2u);
-        if (hdr_stage_offsets.size() == 2u) {
-            CHECK(hdr_stage_offsets[0] != hdr_stage_offsets[1]);
-            CHECK(hdr_values[0][0] == 4u && hdr_values[0][1] == 64u);
-            CHECK(hdr_values[1][0] == 4u && hdr_values[1][1] == 32u);
-        }
+        CHECK(hdr_params_offsets.size() == 2u);
     }
 
     // Graphics ro_pack PSO with 0 live entries (all unbound) inside an open render pass MUST STILL
@@ -465,6 +459,36 @@ void test_ro_pack_gpu_ordered_headers_wrap_and_empty_graphics_pass_split() {
     list.SetPipelineState(empty_ro_pso.get());
     list.DrawInstanced(3, 1, 0, 0);
     list.Close();
+
+    // After Close() flushes deferred ring_coalescer_ writes, reconstruct params_ring and verify
+    // both headers were staged at DISTINCT params_ring offsets with exact word lengths (64 vs 32),
+    // and ZERO WriteBuffer packets ever targeted the ro_pack slab directly!
+    {
+        const std::vector<Packet> all_pkts = decode(enc);
+        std::vector<uint8_t> ring_img(opts.root_constant_ring_bytes, 0u);
+        for (const Packet& pkt : all_pkts) {
+            if (pkt.opcode == O::WriteBuffer) {
+                const auto w = pod<GpuWriteBufferPayload>(pkt);
+                CHECK(slab_ids.count(w.id) == 0u);
+                if (w.id == params_ring_id && w.dst_offset + w.data_len <= ring_img.size()) {
+                    std::memcpy(ring_img.data() + w.dst_offset, pkt.payload.data() + sizeof(w), w.data_len);
+                }
+            }
+        }
+        if (hdr_params_offsets.size() == 2u) {
+            ro::CopyPassParams p0{}, p1{};
+            std::memcpy(&p0, ring_img.data() + hdr_params_offsets[0], sizeof(p0));
+            std::memcpy(&p1, ring_img.data() + hdr_params_offsets[1], sizeof(p1));
+            const uint32_t h0_off = p0.src_word_offset * 4u;
+            const uint32_t h1_off = p1.src_word_offset * 4u;
+            CHECK(h0_off != h1_off);
+            uint32_t h0[2] = {}, h1[2] = {};
+            std::memcpy(h0, ring_img.data() + h0_off, sizeof(h0));
+            std::memcpy(h1, ring_img.data() + h1_off, sizeof(h1));
+            CHECK(h0[0] == 4u && h0[1] == 64u);
+            CHECK(h1[0] == 4u && h1[1] == 32u);
+        }
+    }
 
     {
         const std::vector<Packet> pkts = decode(enc, mark_gfx);

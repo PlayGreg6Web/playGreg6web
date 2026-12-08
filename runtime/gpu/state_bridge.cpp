@@ -5176,6 +5176,7 @@ void CommandListBridge::Close() {
 void CommandListBridge::Present() {
     const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::Present);
     if (open_) {
+        ring_coalescer_.flush(encoder_);
         tracker_.flush_pending_clears();
         tracker_.end_render_pass();
         drain_events();
@@ -7952,7 +7953,8 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     [&](uint32_t param, uint32_t dword_off) {
                         return upload_root_constants(bind_point, param, dword_off, /*defer_flush=*/true);
                     },
-                    &stack_offsets, &offset_count, &heap_offsets)) {
+                    &stack_offsets, &offset_count, &heap_offsets) &&
+                !device_.options().elide_unused_dynamic_state) {
                 ring_coalescer_.flush(encoder_);
             }
         }
@@ -8034,7 +8036,7 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         const GpuBindGroupLayoutEntry& le = layout->ro_pack_entries[idx].entry;
         const bool is_uniform = le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform);
         if (e.kind == d3d::BindResourceKind::RootConstants) {
-            const uint32_t dyn_off = upload_root_constants(bind_point, e.root_parameter_index);
+            const uint32_t dyn_off = upload_root_constants(bind_point, e.root_parameter_index, 0u, /*defer_flush=*/true);
             const uint32_t ring_id = device_.ensure_root_constant_ring(encoder_);
             const std::span<const uint32_t> vals = root_args_.root_constants(bind_point, e.root_parameter_index);
             const uint32_t bytes =
@@ -8226,9 +8228,9 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         encoder_.break_merge();
     }
     const size_t segment_begin = encoder_.size();
-    bool copy_dispatched = ro_pack::emit_gpu_ordered_header_copy(
-        encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
-        [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
+    bool copy_dispatched = emit_coalesced_header_copy(
+        encoder_, ring_coalescer_, cached, copy_pass.pipeline, hdr_copy_bg, params_ring,
+        device_.options().root_constant_ring_bytes, [this](uint32_t bytes) { return allocate_ring(bytes); },
         slice.buffer_id, slice.byte_offset, ro_pack_plan_scratch_.header_words, ro_pack::kMinSliceBytes / 4u);
     const size_t header_end = encoder_.size();
 
@@ -8504,9 +8506,9 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
     const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
     const uint32_t hdr_copy_bg =
         device_.ro_pack_copy_group(copy_pass, params_ring, params_ring, slice.buffer_id, encoder_);
-    ro_pack::emit_gpu_ordered_header_copy(
-        encoder_, copy_pass.pipeline, hdr_copy_bg, params_ring, device_.options().root_constant_ring_bytes,
-        [](void* ctx, uint32_t bytes) { return static_cast<CommandListBridge*>(ctx)->allocate_ring(bytes); }, this,
+    emit_coalesced_header_copy(
+        encoder_, ring_coalescer_, /*skippable_segment=*/false, copy_pass.pipeline, hdr_copy_bg, params_ring,
+        device_.options().root_constant_ring_bytes, [this](uint32_t bytes) { return allocate_ring(bytes); },
         slice.buffer_id, slice.byte_offset, st_spill_plan_scratch_.header_words, st_spill::kHeaderWordsPerSlot);
     st_spill_pin_scratch_.push_back(params_ring);
     st_spill_pin_scratch_.push_back(hdr_copy_bg);
@@ -9917,6 +9919,7 @@ size_t CommandListBridge::Readback(GpuOpcode opcode, const void* payload, uint32
     if (!writable()) {
         return SIZE_MAX;
     }
+    ring_coalescer_.flush(encoder_);
     dispatch_clamp_batch_.close();
     tracker_.flush_pending_clears();
     tracker_.end_render_pass();

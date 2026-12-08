@@ -9747,11 +9747,10 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
         }
         CHECK(found_g3_bgl);
 
-        // Find the consumer dispatch (4, 1, 1) and verify header staging WriteBuffer + 1 GPU header
-        // copy dispatch + 4 entry copy dispatches (5 total) and SetBindGroup2(group=3) precede it.
+        // Find the consumer dispatch (4, 1, 1) and verify 1 GPU header copy + 4 entry copy
+        // dispatches (5 total) and SetBindGroup2(group=3) precede it.
         size_t consumer_dispatch = pkts.size();
         uint32_t copy_dispatches = 0;
-        bool saw_header_write = false;
         uint32_t bound_g3_bg = 0;
         for (size_t i = 0; i < pkts.size(); ++i) {
             if (pkts[i].opcode == O::DispatchCompute) {
@@ -9761,23 +9760,6 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
                     break;
                 }
                 ++copy_dispatches;
-            } else if (pkts[i].opcode == O::WriteBuffer) {
-                const auto w = pod<GpuWriteBufferPayload>(pkts[i]);
-                if (w.data_len == 40u) {
-                    // 5 entries * 2 u32 words = 40 bytes staged in params_ring for GPU-ordered copy.
-                    saw_header_write = true;
-                    std::array<uint32_t, 10> hdr{};
-                    std::memcpy(hdr.data(), pkts[i].payload.data() + sizeof(w), sizeof(hdr));
-                    // data_start_word = (10 + 3) & ~3 = 12.
-                    CHECK(hdr[0] == 12u && hdr[1] == 64u);   // slot 0: CBV 256B = 64w
-                    CHECK(hdr[2] == 76u && hdr[3] == 8u);    // slot 1: SRV 32B = 8w
-                    CHECK(hdr[4] == 84u && hdr[5] == 64u);   // slot 2: root constants 256B = 64w
-                    CHECK(hdr[6] == 148u && hdr[7] == 128u);  // slot 3: root CBV full 512B = 128w
-                    CHECK(hdr[8] == 0u && hdr[9] == 0u);     // slot 4: unresolved -> (0, 0)
-                    for (int k = 0; k < 4; ++k) {
-                        CHECK((hdr[static_cast<size_t>(k) * 2u] % 4u) == 0u);  // 16-byte aligned!
-                    }
-                }
             } else if (pkts[i].opcode == O::SetBindGroup2) {
                 const auto s = pod<GpuSetBindGroup2Payload>(pkts[i]);
                 if (s.group_index == ro::kBindGroup) {
@@ -9786,7 +9768,6 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
             }
         }
         CHECK(consumer_dispatch < pkts.size());
-        CHECK(saw_header_write);
         CHECK(copy_dispatches == 5u);
         CHECK(bound_g3_bg != 0u);
     }
@@ -9903,6 +9884,23 @@ void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
     CHECK(ps_mid.live_slabs <= 2u && ps_mid.live_bytes <= 16384u);
     CHECK(ps_mid.pool_wraps >= 1u);
     list.Close();
+    {  // Verify coalesced params_ring WriteBuffer flushed Case A's 40-byte header at ring offset 256.
+        bool saw_header_write = false;
+        for (const Packet& pkt : decode(enc)) {
+            if (pkt.opcode != O::WriteBuffer) continue;
+            const auto w = pod<GpuWriteBufferPayload>(pkt);
+            if (w.dst_offset > 256u || w.dst_offset + w.data_len < 296u) continue;
+            std::array<uint32_t, 10> hdr{};
+            std::memcpy(hdr.data(), pkt.payload.data() + sizeof(w) + (256u - w.dst_offset), sizeof(hdr));
+            if (hdr[0] != 12u || hdr[1] != 64u) continue;
+            saw_header_write = true;
+            CHECK(hdr[2] == 76u && hdr[3] == 8u && hdr[4] == 84u && hdr[5] == 64u && hdr[6] == 148u &&
+                  hdr[7] == 128u && hdr[8] == 0u && hdr[9] == 0u && (hdr[0] % 4u) == 0u && (hdr[2] % 4u) == 0u &&
+                  (hdr[4] % 4u) == 0u && (hdr[6] % 4u) == 0u);
+            break;
+        }
+        CHECK(saw_header_write);
+    }
     device.present(enc);
     CHECK(device.ro_pack_pool_stats().frame_resets >= 1u);
 }
@@ -10668,30 +10666,16 @@ void test_st_spill_group3_compositions_and_packets() {
         }
         CHECK(checked_bgl);
 
-        // Verify strict GPU command-stream ordering: header staging WriteBuffer -> GPU header copy
-        // DispatchCompute -> GPU dirty-clear DispatchCompute -> SetBindGroup2(group=3) ->
-        // main DispatchCompute(4,2,1) -> 2 scatter dispatches (2,1,1) & (1,1,2)!
-        size_t hdr_stage_idx = pkts.size();
+        // Verify strict GPU command-stream ordering: GPU header copy DispatchCompute -> GPU
+        // dirty-clear DispatchCompute -> SetBindGroup2(group=3) -> main DispatchCompute(4,2,1) ->
+        // 2 scatter dispatches (2,1,1) & (1,1,2)!
         size_t hdr_copy_idx = pkts.size();
         size_t clr_idx = pkts.size();
         size_t g3_set_idx = pkts.size();
         size_t main_idx = pkts.size();
         std::vector<GpuDispatchComputePayload> post_scatters;
         for (size_t i = 0; i < pkts.size(); ++i) {
-            if (pkts[i].opcode == O::WriteBuffer) {
-                const auto w = pod<GpuWriteBufferPayload>(pkts[i]);
-                if (w.data_len == 96u) {
-                    hdr_stage_idx = i;
-                    std::array<uint32_t, 24> hdr{};
-                    std::memcpy(hdr.data(), pkts[i].payload.data() + sizeof(w), sizeof(hdr));
-                    // Slot 0 (16x8x1): dirty_base=24 (4w), data_base=32 (512w)
-                    CHECK(hdr[0] == 16u && hdr[1] == 8u && hdr[2] == 1u && hdr[3] == 32u && hdr[4] == 24u);
-                    // Slot 1 (8x4x2): dirty_base=28 (2w -> aligned 4w), data_base=544 (256w)
-                    CHECK(hdr[8] == 8u && hdr[9] == 4u && hdr[10] == 2u && hdr[11] == 544u && hdr[12] == 28u);
-                    // Slot 2 (unbound): all zero
-                    CHECK(hdr[16] == 0u && hdr[17] == 0u && hdr[18] == 0u && hdr[19] == 0u && hdr[20] == 0u);
-                }
-            } else if (pkts[i].opcode == O::SetBindGroup2) {
+            if (pkts[i].opcode == O::SetBindGroup2) {
                 const auto s = pod<GpuSetBindGroup2Payload>(pkts[i]);
                 if (s.group_index == sp::kBindGroup && main_idx == pkts.size()) {
                     g3_set_idx = i;
@@ -10711,8 +10695,7 @@ void test_st_spill_group3_compositions_and_packets() {
                 }
             }
         }
-        CHECK(hdr_stage_idx < hdr_copy_idx && hdr_copy_idx < clr_idx && clr_idx < g3_set_idx &&
-              g3_set_idx < main_idx && main_idx < pkts.size());
+        CHECK(hdr_copy_idx < clr_idx && clr_idx < g3_set_idx && g3_set_idx < main_idx && main_idx < pkts.size());
         CHECK(post_scatters.size() == 2u);
         if (post_scatters.size() == 2u) {
             // 16x8x1 @ 8x8x1 -> (2, 1, 1); 8x4x2 @ 8x8x1 -> (1, 1, 2)
@@ -11018,6 +11001,23 @@ void test_st_spill_group3_compositions_and_packets() {
     }
     list.Present();
     list.Close();
+    {  // Verify Case A's 96-byte st_spill header was flushed via coalesced params_ring WriteBuffer.
+        bool saw_st_hdr = false;
+        for (const Packet& pkt : decode(enc)) {
+            if (pkt.opcode != O::WriteBuffer) continue;
+            const auto w = pod<GpuWriteBufferPayload>(pkt);
+            if (w.dst_offset != 0u || w.data_len < 96u) continue;
+            std::array<uint32_t, 24> hdr{};
+            std::memcpy(hdr.data(), pkt.payload.data() + sizeof(w), sizeof(hdr));
+            if (hdr[0] != 16u || hdr[1] != 8u || hdr[2] != 1u) continue;
+            saw_st_hdr = true;
+            CHECK(hdr[3] == 32u && hdr[4] == 24u && hdr[8] == 8u && hdr[9] == 4u && hdr[10] == 2u &&
+                  hdr[11] == 544u && hdr[12] == 28u && hdr[16] == 0u && hdr[17] == 0u && hdr[18] == 0u &&
+                  hdr[19] == 0u && hdr[20] == 0u);
+            break;
+        }
+        CHECK(saw_st_hdr);
+    }
     const sp::PoolStats pstats = device.st_spill_pool_stats();
     CHECK(pstats.live_slabs <= opts.st_spill_pool.max_slabs);
     CHECK(pstats.live_bytes <= opts.st_spill_pool.max_total_bytes);
