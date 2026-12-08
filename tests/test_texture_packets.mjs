@@ -1288,20 +1288,26 @@ test('W164 (#871): 4K Bink2 3840x2160 r8unorm Y plane takes zero-copy direct que
 
   processor.executeCommandBuffer(pkt);
 
-  // Must go directly to queue.writeTexture with the exact command packet ArrayBuffer (zero-copy).
+  // Must go directly to queue.writeTexture with zero-copy command packet ArrayBuffer subarrays
+  // chunked to <= 4 MiB (3840x2160 = 7.91 MiB splits into 1092 + 1068 row strips).
   const wtCalls = gpu.calls.filter((c) => c.op === 'writeTexture');
   const c2tCalls = gpu.calls.filter((c) => c.op === 'copyBufferToTexture');
-  assert.equal(wtCalls.length, 1);
+  assert.equal(wtCalls.length, 2);
   assert.equal(c2tCalls.length, 0);
-  assert.equal(wtCalls[0].bufferRef, pkt.buffer, '3840x2160 aligned r8unorm upload must be zero-copy');
+  const strip0Rows = Math.floor((4 * 1024 * 1024) / W);
+  const strip1Rows = H - strip0Rows;
+  assert.equal(wtCalls[0].bufferRef, pkt.buffer, '3840x2160 strip 0 must be zero-copy');
+  assert.equal(wtCalls[1].bufferRef, pkt.buffer, '3840x2160 strip 1 must be zero-copy');
   assert.equal(wtCalls[0].byteOffset, 8 + 48);
-  assert.equal(wtCalls[0].byteLength, W * H);
+  assert.equal(wtCalls[0].byteLength, strip0Rows * W);
+  assert.equal(wtCalls[1].byteOffset, 8 + 48 + strip0Rows * W);
+  assert.equal(wtCalls[1].byteLength, strip1Rows * W);
   assert.equal(wtCalls[0].dataLayout.bytesPerRow, W);
-  assert.equal(wtCalls[0].dataLayout.rowsPerImage, H);
+  assert.equal(wtCalls[1].dataLayout.bytesPerRow, W);
   assert.equal(wtCalls[0].bytes[0], 0x11);
   assert.equal(wtCalls[0].bytes[W - 1], 0x22);
-  assert.equal(wtCalls[0].bytes[(H - 1) * W], 0x33);
-  assert.equal(wtCalls[0].bytes[W * H - 1], 0x44);
+  assert.equal(wtCalls[1].bytes[(strip1Rows - 1) * W], 0x33);
+  assert.equal(wtCalls[1].bytes[strip1Rows * W - 1], 0x44);
 
   // No staging buffer chunks allocated and no scratch buffer touched.
   assert.equal(stagingPool.getStats().totalChunksAllocated, 0);
@@ -1330,7 +1336,7 @@ test('W164 (#871): 4K Bink2 3840x2160 r8unorm Y plane takes zero-copy direct que
     bytesUploaded: W * H,
     srgbSiblingViewFormatsAdded: 0,
     promoted1DTo2DCount: 0,
-    chunkedWrites: 0,
+    chunkedWrites: 1,
     trimmedStagingBytes: 0,
     destroyedTextures: 0,
   });
@@ -1430,7 +1436,7 @@ test('W164 (#871): 4K Bink2 1920x1080 r8unorm Cr/Cb planes reuse persistent scra
 
   const wtCalls = gpu.calls.filter((c) => c.op === 'writeTexture');
   const c2tCalls = gpu.calls.filter((c) => c.op === 'copyBufferToTexture');
-  assert.equal(wtCalls.length, FRAMES, 'Y plane uses direct zero-copy writeTexture each frame');
+  assert.equal(wtCalls.length, FRAMES * 2, 'Y plane uses 2x <=4 MiB direct zero-copy writeTexture strips each frame');
   assert.equal(c2tCalls.length, FRAMES * 2, 'Cr + Cb planes stage repacked 2048B rows');
 
   // Verify Cb frame 0 repacked rows have exact active pixels and strictly zeroed padding [1920..2048).
@@ -1470,7 +1476,7 @@ test('W164 (#871): 4K Bink2 1920x1080 r8unorm Cr/Cb planes reuse persistent scra
     bytesUploaded: expectedBytes,
     srgbSiblingViewFormatsAdded: 0,
     promoted1DTo2DCount: 0,
-    chunkedWrites: 0,
+    chunkedWrites: FRAMES,
     trimmedStagingBytes: 0,
     destroyedTextures: 0,
   });
@@ -1854,38 +1860,45 @@ test('W191: tightly packed and already-aligned WriteTexture payloads pass exact 
   processor.executeCommandBuffer(cmdSlice);
 
   const wtCalls = gpu.calls.filter((c) => c.op === 'writeTexture');
-  assert.equal(wtCalls.length, 4);
+  assert.equal(wtCalls.length, 5);
 
   // Every single upload must reference the exact underlying combined.buffer (zero copies!).
+  // 4K Y (7.91 MiB) splits into 2 <= 4 MiB zero-copy strips sharing combined.buffer.
+  const yStrip0Rows = Math.floor((4 * 1024 * 1024) / YW);
+  const yStrip1Rows = YH - yStrip0Rows;
   assert.equal(wtCalls[0].bufferRef, combined.buffer);
   assert.equal(wtCalls[0].byteOffset, offY + 8 + 48);
-  assert.equal(wtCalls[0].byteLength, YW * YH);
+  assert.equal(wtCalls[0].byteLength, yStrip0Rows * YW);
   assert.equal(wtCalls[0].dataLayout.bytesPerRow, YW);
-  assert.equal(wtCalls[0].dataLayout.rowsPerImage, YH);
   assert.equal(wtCalls[0].bytes[0], 0x1a);
-  assert.equal(wtCalls[0].bytes[YW * YH - 1], 0x2b);
 
   assert.equal(wtCalls[1].bufferRef, combined.buffer);
-  assert.equal(wtCalls[1].byteOffset, offU + 8 + 48);
-  assert.equal(wtCalls[1].byteLength, CW * CH);
-  assert.equal(wtCalls[1].dataLayout.bytesPerRow, CW);
-  assert.equal(wtCalls[1].bytes[0], 0x3c);
-  assert.equal(wtCalls[1].bytes[CW * CH - 1], 0x4d);
+  assert.equal(wtCalls[1].byteOffset, offY + 8 + 48 + yStrip0Rows * YW);
+  assert.equal(wtCalls[1].byteLength, yStrip1Rows * YW);
+  assert.equal(wtCalls[1].dataLayout.bytesPerRow, YW);
+  assert.equal(wtCalls[1].bytes[yStrip1Rows * YW - 1], 0x2b);
 
   assert.equal(wtCalls[2].bufferRef, combined.buffer);
-  assert.equal(wtCalls[2].byteOffset, offV + 8 + 48);
+  assert.equal(wtCalls[2].byteOffset, offU + 8 + 48);
   assert.equal(wtCalls[2].byteLength, CW * CH);
   assert.equal(wtCalls[2].dataLayout.bytesPerRow, CW);
-  assert.equal(wtCalls[2].bytes[0], 0x5e);
-  assert.equal(wtCalls[2].bytes[CW * CH - 1], 0x6f);
+  assert.equal(wtCalls[2].bytes[0], 0x3c);
+  assert.equal(wtCalls[2].bytes[CW * CH - 1], 0x4d);
 
   assert.equal(wtCalls[3].bufferRef, combined.buffer);
-  assert.equal(wtCalls[3].byteOffset, offLayers + 8 + 48);
-  assert.equal(wtCalls[3].byteLength, 64);
-  assert.equal(wtCalls[3].dataLayout.bytesPerRow, 8);
-  assert.equal(wtCalls[3].dataLayout.rowsPerImage, 4);
-  assert.equal(wtCalls[3].bytes[0], 0x71);
-  assert.equal(wtCalls[3].bytes[63], 0x82);
+  assert.equal(wtCalls[3].byteOffset, offV + 8 + 48);
+  assert.equal(wtCalls[3].byteLength, CW * CH);
+  assert.equal(wtCalls[3].dataLayout.bytesPerRow, CW);
+  assert.equal(wtCalls[3].bytes[0], 0x5e);
+  assert.equal(wtCalls[3].bytes[CW * CH - 1], 0x6f);
+
+  assert.equal(wtCalls[4].bufferRef, combined.buffer);
+  assert.equal(wtCalls[4].byteOffset, offLayers + 8 + 48);
+  assert.equal(wtCalls[4].byteLength, 64);
+  assert.equal(wtCalls[4].dataLayout.bytesPerRow, 8);
+  assert.equal(wtCalls[4].dataLayout.rowsPerImage, 4);
+  assert.equal(wtCalls[4].bytes[0], 0x71);
+  assert.equal(wtCalls[4].bytes[63], 0x82);
 
   const expectedTotalBytes = YW * YH + CW * CH * 2 + 64;
   const uploadStats = handler.getUploadStats();
@@ -3598,7 +3611,8 @@ test('W344: 4K Bink2 SAB Y+Cr+Cb multi-frame uploads reuse a single persistent s
     if (frame === 0) {
       stableScratchRef = handler._scratchBuffer;
       assert.ok(stableScratchRef instanceof Uint8Array);
-      assert.equal(stableScratchRef.byteLength, YW * YH);
+      const yStrip0Bytes = Math.floor((4 * 1024 * 1024) / YW) * YW;
+      assert.equal(stableScratchRef.byteLength, yStrip0Bytes);
       // Poison chroma padding zone inside the shared scratch buffer to prove strict zero-padding on reuse.
       stableScratchRef.fill(0xee, CW, ALIGNED_CW);
     }
@@ -3627,20 +3641,21 @@ test('W344: 4K Bink2 SAB Y+Cr+Cb multi-frame uploads reuse a single persistent s
     assert.equal(
       handler._scratchBuffer,
       stableScratchRef,
-      `Frame ${frame}: single 8.3 MiB scratch buffer must serve Y, Cr, and Cb with zero reallocations`
+      `Frame ${frame}: single <=4 MiB scratch buffer must serve Y strips, Cr, and Cb with zero reallocations`
     );
     stagingPool.endFrame();
   }
 
   const wtCalls = gpu.calls.filter((c) => c.op === 'writeTexture');
   const c2tCalls = gpu.calls.filter((c) => c.op === 'copyBufferToTexture');
-  assert.equal(wtCalls.length, FRAMES);
+  assert.equal(wtCalls.length, FRAMES * 2);
   assert.equal(c2tCalls.length, FRAMES * 2);
   assert.ok(wtCalls.every((c) => c.isSab === false), 'no SAB views may reach queue.writeTexture');
+  assert.ok(wtCalls.every((c) => c.byteLength <= 4 * 1024 * 1024), 'every Y strip must be <= 4 MiB');
 
-  // Verify frame 0 Y plane bytes and Cr plane zero-padded tail [1920..2048).
+  // Verify frame 0 Y plane bytes across both strips and Cr plane zero-padded tail [1920..2048).
   assert.equal(wtCalls[0].bytes[0], 0x10);
-  assert.equal(wtCalls[0].bytes[YW * YH - 1], 0x20);
+  assert.equal(wtCalls[1].bytes[wtCalls[1].byteLength - 1], 0x20);
   assert.equal(c2tCalls[0].bytes[0], 0x30);
   assert.equal(c2tCalls[0].bytes[CW - 1], 0x40);
   for (let p = CW; p < ALIGNED_CW; p += 1) {
@@ -3648,8 +3663,8 @@ test('W344: 4K Bink2 SAB Y+Cr+Cb multi-frame uploads reuse a single persistent s
   }
 
   const stats = handler.getStats();
-  assert.equal(stats.scratchBufferAllocations, 1, 'only 1 scratch allocation across 12 SAB plane uploads');
-  assert.equal(stats.scratchBufferReuses, FRAMES * 3 - 1, 'remaining 11 uploads must reuse scratch');
+  assert.equal(stats.scratchBufferAllocations, 1, 'only 1 <=4 MiB scratch allocation across all SAB uploads');
+  assert.equal(stats.scratchBufferReuses, FRAMES * 4 - 1, 'remaining 15 strip/plane uploads must reuse scratch');
   assert.equal(stats.sabCopyCount, FRAMES * 3);
   assert.equal(stats.reusedDescriptorCount, FRAMES * 3);
   // Internal reusable holders must not pin buffer references after uploads finish.

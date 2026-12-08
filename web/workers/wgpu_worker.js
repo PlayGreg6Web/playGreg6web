@@ -92,6 +92,7 @@ const wgpuRecoveryGenMod = resolveWgpuSiblingModule('PlayGta6WgpuRecoveryGen', '
 resolveWgpuSiblingModule('PlayGta6WgpuReplayLog', './wgpu_replay_log.js');
 const wgpuResourceOpsMod = resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
 const textureCopyTranscodeMod = resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
+resolveWgpuSiblingModule('PlayGta6TextureWriteChunker', './texture_write_chunker.js');
 const wgpuTextureTwinsMod = resolveWgpuSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
 resolveWgpuSiblingModule('PlayGta6WgpuBindGroupAliasSummary', './wgpu_bindgroup_alias_summary.js');
 resolveWgpuSiblingModule('PlayGta6WgpuPassBindGroupFastPath', './wgpu_pass_bindgroup_fastpath.js');

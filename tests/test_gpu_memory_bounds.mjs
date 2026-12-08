@@ -592,8 +592,8 @@ test('W352: ResourceTable chunks >4 MiB writeBuffer calls and destroys every rep
   assert.equal(table.getStats().destroyedTextures, 0);
 });
 
-test('W352: TexturePackets chunks >8 MiB SAB 4K RGBA/array uploads through bounded scratch, preserves W341/BC3D guards, and reports telemetry', () => {
-  assert.equal(tp.DEFAULT_MAX_WRITE_TEXTURE_CHUNK_BYTES, 8 * MiB);
+test('W352: TexturePackets chunks >4 MiB SAB 4K RGBA/array uploads through bounded scratch, preserves W341/BC3D guards, and reports telemetry', () => {
+  assert.equal(tp.DEFAULT_MAX_WRITE_TEXTURE_CHUNK_BYTES, 4 * MiB);
 
   const gpu = createBoundedMockGpu({
     maxAllowedWriteBufferBytes: 4 * MiB,

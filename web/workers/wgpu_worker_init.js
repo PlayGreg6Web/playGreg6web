@@ -644,7 +644,7 @@
             ? globalThis.PlayGta6TexturePackets
             : null;
         if (!texturePacketsApi && typeof importScripts === 'function') {
-          importScripts('./texture_packets.js');
+          importScripts('./texture_write_chunker.js', './texture_packets.js');
           texturePacketsApi =
             typeof globalThis !== 'undefined' && globalThis.PlayGta6TexturePackets
               ? globalThis.PlayGta6TexturePackets

@@ -42,7 +42,7 @@
   const MAX_VIEW_FORMATS = 8;
   const WEBGPU_BYTES_PER_ROW_ALIGNMENT = 256;
   const DEFAULT_MAX_SCRATCH_BYTES = 16 * 1024 * 1024; // 16 MiB cap for persistent row-repack / SAB scratch
-  const DEFAULT_MAX_WRITE_TEXTURE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB strip cap (keeps 4K Bink2 Y 7.91 MiB single-call while chunking >=32 MiB 4K RGBA/array uploads)
+  const DEFAULT_MAX_WRITE_TEXTURE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB strip cap (matches Dawn DynamicUploader ring and writeBuffer cap)
   const DEFAULT_MAX_WRITE_BUFFER_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB cap per queue.writeBuffer fallback
   const DEFAULT_MAX_TRACKED_TEXTURES = 16384; // Bounded ID-keyed texture metadata/format tracking cap
   const DEFAULT_MAX_PENDING_STAGED_TEXTURES = 4096; // Bounded per-encoder staged texture set cap
@@ -62,6 +62,18 @@
       } catch (_) {
         return null;
       }
+    }
+    return null;
+  }
+
+  function resolveTextureWriteChunkerApi() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6TextureWriteChunker) return globalThis.PlayGta6TextureWriteChunker;
+    if (typeof importScripts === 'function') {
+      try { importScripts('./texture_write_chunker.js'); } catch (_) { /* optional in isolated VM */ }
+      if (typeof globalThis !== 'undefined' && globalThis.PlayGta6TextureWriteChunker) return globalThis.PlayGta6TextureWriteChunker;
+    }
+    if (typeof require === 'function') {
+      try { return require('./texture_write_chunker.js'); } catch (_) { return null; }
     }
     return null;
   }
@@ -2253,7 +2265,11 @@
         : desc && typeof desc.format === 'string' && desc.format
           ? desc.format
           : null;
-    return { width, height, depthOrArrayLayers, mipLevelCount, dimension, format };
+    const usage = typeof texture.usage === 'number' ? texture.usage
+      : desc && typeof desc.usage === 'number' ? desc.usage : undefined;
+    const sampleCount = Number.isInteger(texture.sampleCount) && texture.sampleCount >= 1 ? texture.sampleCount
+      : desc && Number.isInteger(desc.sampleCount) && desc.sampleCount >= 1 ? desc.sampleCount : undefined;
+    return { width, height, depthOrArrayLayers, mipLevelCount, dimension, format, usage, sampleCount };
   }
 
   /**
@@ -2675,6 +2691,21 @@
         reusedScratch: false,
         chunked: false,
       };
+      this._writeChunker = null;
+      this._reusableChunkParams = {
+        chunkMax: this._maxWriteChunkBytes, srcAvailBytes: 0, hasSize: false, texture: null,
+        texMeta: null, textureFormat: null, blockInfo: null, effMipLevel: 0, effOx: 0, effOy: 0,
+        effOz: 0, effW: 0, effH: 0, effD: 1, dstAspect: 'all', layoutOffset: 0,
+        layoutBytesPerRow: undefined, layoutRowsPerImage: undefined,
+      };
+      this._reusableChunkHooks = {
+        prepareChunkData: (src, off, len) => this._prepareDirectWriteDataInto(
+          this._reusablePreparedData, off === 0 && len === src.byteLength ? src : src.subarray(off, off + len)
+        ),
+        fillCopyTexture: (t, m, x, y, z, a) => this._fillCopyTexture(t, m, x, y, z, a),
+        fillDataLayout: (o, b, r) => this._fillDataLayout(o, b, r),
+        fillCopySize: (w, h, d) => this._fillCopySize(w, h, d),
+      };
       this._reusableExpandA8Result = {
         data: null,
         width: 0,
@@ -2854,6 +2885,14 @@
       this._reusableDispatchResult.copiedFromSab = false;
       this._reusableDispatchResult.reusedScratch = false;
       this._reusableDispatchResult.chunked = false;
+      if (this._reusableChunkParams) {
+        this._reusableChunkParams.texture = null;
+        this._reusableChunkParams.texMeta = null;
+        this._reusableChunkParams.blockInfo = null;
+      }
+      if (this._writeChunker && typeof this._writeChunker.destroy === 'function') {
+        this._writeChunker.destroy();
+      }
       this._reusableExpandA8Result.data = null;
       this._reusableExpandA8Opts.scratchBuffer = null;
       this._cachedScratchBacking = null;
@@ -3678,10 +3717,8 @@
 
     /**
      * Dispatch a direct `queue.writeTexture` upload, automatically splitting huge
-     * uploads (> `_maxWriteChunkBytes`, default 8 MiB) into bounded row-strips or
-     * depth-slice batches so Dawn's upload ring never spikes and SAB-backed huge
-     * textures copy through the bounded reusable scratch buffer without giant
-     * transient allocations.
+     * uploads (> `_maxWriteChunkBytes`, default 4 MiB) into bounded row-strips or
+     * depth-slice batches via `texture_write_chunker.js` so Dawn's upload ring never spikes.
      */
     _markTwinWritten(textureId, texture, mipLevel, originZ, depthOrArrayLayers) {
       const p = this.processor;
@@ -3697,6 +3734,15 @@
         if (hasSubres && typeof twins.markTextureObjectSubresourceWritten === 'function') twins.markTextureObjectSubresourceWritten(texture, mipLevel, layer, count);
         else if (typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(texture);
       }
+    }
+
+    _getWriteChunker() {
+      if (this._writeChunker) return this._writeChunker;
+      const api = resolveTextureWriteChunkerApi();
+      if (api && typeof api.TextureWriteChunker === 'function') {
+        this._writeChunker = new api.TextureWriteChunker({ maxChunkBytes: this._maxWriteChunkBytes });
+      }
+      return this._writeChunker;
     }
 
     _dispatchDirectWriteTexture(
@@ -3717,7 +3763,8 @@
       effD,
       dstAspect,
       hasSize,
-      rawSizeFallback
+      rawSizeFallback,
+      textureId
     ) {
       const src = toUint8Array(rawData, 'writeTexture');
       // #2543: Prevent queue.writeTexture from overtaking an earlier staged copyBufferToTexture
@@ -3795,114 +3842,32 @@
       const chunkMax = this._maxWriteChunkBytes;
       const srcAvailBytes = Math.max(0, src.byteLength - layoutOffset);
 
-      if (hasSize && srcAvailBytes > chunkMax && blockInfo &&
-          Number.isInteger(layoutBytesPerRow) && layoutBytesPerRow > 0 &&
-          effW > 0 && effH > 0 && effD >= 1) {
-        const bw = blockInfo.blockWidth;
-        const bh = blockInfo.blockHeight;
-        const blockBytes = blockInfo.bytesPerBlock;
-        const blocksX = Math.ceil(effW / bw);
-        const blocksY = Math.ceil(effH / bh);
-        const rowBytes = blocksX * blockBytes;
-        const rpi = Number.isInteger(layoutRowsPerImage) && layoutRowsPerImage > 0
-          ? layoutRowsPerImage : blocksY;
-        const required = (effD - 1) * rpi * layoutBytesPerRow +
-          (blocksY - 1) * layoutBytesPerRow + rowBytes;
-        // Validate the complete footprint before writing any part of the upload.
-        // Invalid input takes the unsplit path so WebGPU still reports its error.
-        const texMeta = this._getTextureMeta(texture);
-        const texDesc = texture && texture.desc;
-        const usage = texture && Number.isInteger(texture.usage) ? texture.usage
-          : texMeta && Number.isInteger(texMeta.usage) ? texMeta.usage : texDesc && texDesc.usage;
-        const samples = texture && Number.isInteger(texture.sampleCount) ? texture.sampleCount
-          : texDesc && Number.isInteger(texDesc.sampleCount) ? texDesc.sampleCount : 1;
-        const physicalWidth = texMeta
-          ? Math.ceil(calcMipDimension(texMeta.width, effMipLevel) / bw) * bw
-          : 0;
-        const physicalHeight = texMeta
-          ? Math.ceil(calcMipDimension(texMeta.height, effMipLevel) / bh) * bh
-          : 0;
-        const physicalDepth =
-          texMeta && texMeta.dimension === '3d'
-            ? calcMipDimension(texMeta.depthOrArrayLayers, effMipLevel)
-            : texMeta && texMeta.depthOrArrayLayers;
-        if (texMeta && Number.isInteger(usage) && (usage & 0x02) !== 0 && samples === 1 &&
-            typeof textureFormat === 'string' &&
-            !textureFormat.startsWith('depth') && textureFormat !== 'stencil8' &&
-            effMipLevel >= 0 && effMipLevel < texMeta.mipLevelCount &&
-            effOx >= 0 && effOy >= 0 && effOz >= 0 &&
-            effOx + effW <= physicalWidth && effOy + effH <= physicalHeight && effOz + effD <= physicalDepth &&
-            effOx % bw === 0 && effOy % bh === 0 && effW % bw === 0 && effH % bh === 0 &&
-            (layoutRowsPerImage === undefined ||
-              (Number.isInteger(layoutRowsPerImage) && layoutRowsPerImage >= blocksY)) &&
-            (effD === 1 || layoutRowsPerImage !== undefined) &&
-            Number.isInteger(layoutOffset) && layoutOffset >= 0 &&
-            layoutBytesPerRow >= rowBytes && rpi >= blocksY &&
-            Number.isSafeInteger(required) && required <= srcAvailBytes) {
-          const fromSab = isSharedBuffer(src.buffer);
-          const blocksPerWrite = Math.max(1, Math.floor(chunkMax / blockBytes));
-          let totalUploadedBytes = 0;
-          let anyReusedScratch = false;
-          let chunkCount = 0;
-          const sliceStride = rpi * layoutBytesPerRow;
-          const sliceDataBytes = (blocksY - 1) * layoutBytesPerRow + rowBytes;
-          if (effD > 1 && sliceDataBytes <= chunkMax) {
-            const slicesPerWrite = Math.max(1, Math.floor((chunkMax - sliceDataBytes) / sliceStride) + 1);
-            for (let z = 0; z < effD; z += slicesPerWrite) {
-              const slices = Math.min(slicesPerWrite, effD - z);
-              const byteStart = layoutOffset + z * sliceStride;
-              const byteLen = (slices - 1) * sliceStride + sliceDataBytes;
-              const prepared = this._prepareDirectWriteDataInto(
-                this._reusablePreparedData, src.subarray(byteStart, byteStart + byteLen));
-              anyReusedScratch = anyReusedScratch || prepared.reusedScratch;
-              const dst = this._fillCopyTexture(texture, effMipLevel, effOx, effOy, effOz + z, dstAspect);
-              const layout = this._fillDataLayout(0, layoutBytesPerRow, rpi);
-              const size = this._fillCopySize(effW, effH, slices);
-              queue.writeTexture(dst, prepared.data, layout, size);
-              totalUploadedBytes += prepared.data.byteLength;
-              prepared.data = null;
-              ++chunkCount;
-            }
-          } else for (let z = 0; z < effD; ++z) {
-            for (let x = 0; x < blocksX; x += blocksPerWrite) {
-              const blocks = Math.min(blocksPerWrite, blocksX - x);
-              const writeRowBytes = blocks * blockBytes;
-              const rowsPerWrite = Math.max(1,
-                Math.floor((chunkMax - writeRowBytes) / layoutBytesPerRow) + 1);
-              for (let y = 0; y < blocksY; y += rowsPerWrite) {
-                const rows = Math.min(rowsPerWrite, blocksY - y);
-                const byteStart = layoutOffset + (z * rpi + y) * layoutBytesPerRow + x * blockBytes;
-                const byteLen = (rows - 1) * layoutBytesPerRow + writeRowBytes;
-                const prepared = this._prepareDirectWriteDataInto(
-                  this._reusablePreparedData, src.subarray(byteStart, byteStart + byteLen));
-                anyReusedScratch = anyReusedScratch || prepared.reusedScratch;
-                const dst = this._fillCopyTexture(texture, effMipLevel,
-                  effOx + x * bw, effOy + y * bh, effOz + z, dstAspect);
-                const layout = this._fillDataLayout(0, rows > 1 ? layoutBytesPerRow : undefined, undefined);
-                const size = this._fillCopySize(Math.min(effW - x * bw, blocks * bw),
-                  Math.min(effH - y * bh, rows * bh), 1);
-                queue.writeTexture(dst, prepared.data, layout, size);
-                totalUploadedBytes += prepared.data.byteLength;
-                prepared.data = null;
-                ++chunkCount;
-              }
-            }
+      if (hasSize && srcAvailBytes > chunkMax && blockInfo && effW > 0 && effH > 0 && effD >= 1) {
+        const chunker = this._getWriteChunker();
+        if (chunker) {
+          const cp = this._reusableChunkParams;
+          cp.chunkMax = chunkMax; cp.srcAvailBytes = srcAvailBytes; cp.hasSize = hasSize;
+          cp.texture = texture; cp.texMeta = this._getTextureMeta(texture, textureId);
+          cp.textureFormat = textureFormat; cp.blockInfo = blockInfo;
+          cp.effMipLevel = effMipLevel; cp.effOx = effOx; cp.effOy = effOy; cp.effOz = effOz;
+          cp.effW = effW; cp.effH = effH; cp.effD = effD; cp.dstAspect = dstAspect;
+          cp.layoutOffset = layoutOffset; cp.layoutBytesPerRow = layoutBytesPerRow; cp.layoutRowsPerImage = layoutRowsPerImage;
+          const chunkRes = chunker.dispatch(queue, src, cp, this._reusableChunkHooks);
+          cp.texture = null; cp.texMeta = null; cp.blockInfo = null;
+          if (chunkRes.handled) {
+            if (chunkRes.fromSab) this.stats.sabCopyCount += 1;
+            if (chunkRes.chunked) this.stats.chunkedWrites += 1;
+            this.stats.reusedDescriptorCount += 1;
+            this._recordUploadCount();
+            this._recordUploadBytes(chunkRes.totalUploadedBytes);
+            if (!chunkRes.fromSab) { this.stats.directZeroCopyUploads += 1; this.stats.zeroCopyUploads += 1; }
+            if (textureFormat === 'r8unorm') this.stats.r8unormUploads += 1;
+            const result = this._reusableDispatchResult;
+            result.copiedFromSab = chunkRes.fromSab;
+            result.reusedScratch = chunkRes.anyReusedScratch;
+            result.chunked = chunkRes.chunked;
+            return result;
           }
-          if (fromSab) this.stats.sabCopyCount += 1;
-          if (chunkCount > 1) this.stats.chunkedWrites += 1;
-          this.stats.reusedDescriptorCount += 1;
-          this._recordUploadCount();
-          this._recordUploadBytes(totalUploadedBytes);
-          if (!fromSab) {
-            this.stats.directZeroCopyUploads += 1;
-            this.stats.zeroCopyUploads += 1;
-          }
-          if (textureFormat === 'r8unorm') this.stats.r8unormUploads += 1;
-          const result = this._reusableDispatchResult;
-          result.copiedFromSab = fromSab;
-          result.reusedScratch = anyReusedScratch;
-          result.chunked = chunkCount > 1;
-          return result;
         }
       }
 
@@ -3974,6 +3939,14 @@
         this._prepareDirectWriteDataInto(prepared, src, layoutOffset, neededCopyLen);
         if (prepared.copiedFromSab) {
           this.stats.sabCopyCount += 1;
+          reusedLayout.offset = 0;
+        } else if (
+          neededCopyLen <= chunkMax &&
+          prepared.data.byteLength > chunkMax &&
+          neededCopyLen > 0 &&
+          layoutOffset + neededCopyLen <= prepared.data.byteLength
+        ) {
+          prepared.data = prepared.data.subarray(layoutOffset, layoutOffset + neededCopyLen);
           reusedLayout.offset = 0;
         }
         queue.writeTexture(reusedDest, prepared.data, reusedLayout, reusedSize);
@@ -4224,7 +4197,8 @@
         effD,
         dstAspect,
         hasSize,
-        size
+        size,
+        textureId
       );
       this._markTwinWritten(textureId, texture, effMipLevel, effOz, effD);
 
@@ -4267,7 +4241,8 @@
       layoutRowsPerImage,
       effW,
       effH,
-      effD
+      effD,
+      textureId
     ) {
       const p = this.processor;
       if (!p || !p.device || !p.device.queue || typeof p.device.queue.writeTexture !== 'function') {
@@ -4293,7 +4268,8 @@
         effD,
         'all',
         true,
-        null
+        null,
+        textureId
       );
     }
 
@@ -5340,7 +5316,8 @@
           directRpi,
           copyWidth,
           copyHeight,
-          effDepth
+          effDepth,
+          textureId
         );
         this._markTwinWritten(textureId, texture, effMipLevel, effOriginZ, effDepth);
         return;
@@ -5460,7 +5437,8 @@
         fallbackRpi,
         copyWidth,
         copyHeight,
-        effDepth
+        effDepth,
+        textureId
       );
       this._markTwinWritten(textureId, texture, effMipLevel, effOriginZ, effDepth);
     }
@@ -5797,6 +5775,9 @@
           promoted1DTo2D,
           format: effectiveDescriptor.format || null,
           usage: typeof effectiveDescriptor.usage === 'number' ? effectiveDescriptor.usage : 0,
+          sampleCount: Number.isInteger(effectiveDescriptor.sampleCount)
+            ? effectiveDescriptor.sampleCount
+            : 1,
           viewFormats: Array.isArray(effectiveDescriptor.viewFormats)
             ? effectiveDescriptor.viewFormats
             : null,
