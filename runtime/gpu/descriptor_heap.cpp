@@ -3165,6 +3165,9 @@ void BindGroupCache::recycle_entry(std::unique_ptr<CachedBindGroup> entry) {
     if (entry == nullptr) {
         return;
     }
+    if (entry->gpu_id != 0) {
+        gpu_id_index_.remove(entry->gpu_id, entry->key_hash);
+    }
     if (free_entries_.size() < kMaxRecycledBindGroups) {
         if (entry->entries.capacity() > kMaxRecycledEntryCapacity) {
             std::vector<BindGroupEntry>().swap(entry->entries);
@@ -3691,7 +3694,7 @@ BindGroupLookup BindGroupCache::get_or_build(
             cb_index_misses_ += scratch_build_.cb_index_misses;
             result.rebuilt = true;
             result.retired_gpu_id = cached.gpu_id;
-            cached.gpu_id = 0;
+            set_gpu_id(cached, 0);
             cached.key = scratch_key_;
             cached.entries.swap(scratch_build_.entries);
             cached.null_entries = scratch_build_.null_entries;
@@ -3717,7 +3720,7 @@ BindGroupLookup BindGroupCache::get_or_build(
         ++miss_reasons_.content;
         result.rebuilt = true;
         result.retired_gpu_id = cached.gpu_id;
-        cached.gpu_id = 0;
+        set_gpu_id(cached, 0);
         build_entries(state, bind_point, *signature, plan, resolver, resolver_user, &cached);
         note_group_ids(cached);
         return result;
@@ -4175,6 +4178,7 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
 }
 
 void BindGroupCache::clear(std::vector<uint32_t>* retired) {
+    gpu_id_index_.clear();
     for (Slot& s : table_) {
         if (s.state == kBindSlotOccupied) {
             if (retired != nullptr && s.entry->gpu_id != 0) {
@@ -4263,57 +4267,18 @@ void BindGroupCache::reset_id_tracking() noexcept {
     }
     id_index_.clear();
     filter_notes_ = 0;
-    held_gpu_ids_.clear();  // an empty table holds no ids: the index stays exact
-    new_gpu_ids_.clear();
+    gpu_id_index_.clear();
 }
 
 void BindGroupCache::set_gpu_id(CachedBindGroup& group, uint32_t gpu_id) {
+    const uint32_t prev = group.gpu_id;
+    if (prev != 0 && prev != gpu_id) {
+        gpu_id_index_.remove(prev, group.key_hash);
+    }
     group.gpu_id = gpu_id;
-    if (gpu_id == 0 || !held_gpu_ids_valid_) {
-        return;
+    if (gpu_id != 0 && gpu_id_index_.seeded()) {
+        gpu_id_index_.add(gpu_id, group.key_hash);
     }
-    new_gpu_ids_.push_back(gpu_id);
-    if (new_gpu_ids_.size() < kMaxNewGpuIds) {
-        return;
-    }
-    if (held_gpu_ids_.size() > 2 * size_ + 1024) {
-        // Mostly dropped groups' ids: let the next walk rebuild the index.
-        held_gpu_ids_valid_ = false;
-        held_gpu_ids_.clear();
-        new_gpu_ids_.clear();
-        return;
-    }
-    std::sort(new_gpu_ids_.begin(), new_gpu_ids_.end());
-    const auto mid = static_cast<std::ptrdiff_t>(held_gpu_ids_.size());
-    held_gpu_ids_.insert(held_gpu_ids_.end(), new_gpu_ids_.begin(), new_gpu_ids_.end());
-    std::inplace_merge(held_gpu_ids_.begin(), held_gpu_ids_.begin() + mid, held_gpu_ids_.end());
-    new_gpu_ids_.clear();
-}
-
-bool BindGroupCache::may_hold_any_gpu_id(std::span<const uint32_t> ids, bool ids_sorted) const {
-    auto listed = [&](uint32_t id) noexcept {
-        return ids_sorted ? std::binary_search(ids.begin(), ids.end(), id)
-                          : std::find(ids.begin(), ids.end(), id) != ids.end();
-    };
-    for (const uint32_t id : new_gpu_ids_) {
-        if (listed(id)) {
-            return true;
-        }
-    }
-    if (ids_sorted && ids.size() > held_gpu_ids_.size()) {
-        for (const uint32_t id : held_gpu_ids_) {
-            if (std::binary_search(ids.begin(), ids.end(), id)) {
-                return true;
-            }
-        }
-        return false;
-    }
-    for (const uint32_t id : ids) {
-        if (id != 0 && std::binary_search(held_gpu_ids_.begin(), held_gpu_ids_.end(), id)) {
-            return true;
-        }
-    }
-    return false;
 }
 
 void BindGroupCache::note_group_ids(const CachedBindGroup& g) {
@@ -4539,70 +4504,66 @@ size_t BindGroupCache::evict_resources_and_views(std::span<const uint32_t> resou
 
 size_t BindGroupCache::evict_gpu_ids(std::span<const uint32_t> gpu_ids,
                                      std::vector<uint32_t>* retired,
-                                     std::vector<uint64_t>* evicted_key_hashes) {
+                                     std::vector<uint64_t>* evicted_key_hashes,
+                                     bool (*should_skip)(uint32_t, void*),
+                                     void* skip_user) {
     if (size_ == 0 || gpu_ids.empty()) {
         return 0;
     }
-    // #2419: the budget pass hands every bridge the same sorted candidate list; it is searched in place
-    // instead of being copied and sorted again per bridge per pass.
-    const bool sort_ids = gpu_ids.size() > 8;
-    std::span<const uint32_t> sorted_ids = gpu_ids;
-    if (sort_ids && !std::is_sorted(gpu_ids.begin(), gpu_ids.end())) {
-        scratch_evict_res_.assign(gpu_ids.begin(), gpu_ids.end());
-        std::sort(scratch_evict_res_.begin(), scratch_evict_res_.end());
-        sorted_ids = scratch_evict_res_;
-    }
-    auto contains = [&](uint32_t id) noexcept -> bool {
-        if (id == 0) {
-            return false;
-        }
-        if (sort_ids) {
-            return std::binary_search(sorted_ids.begin(), sorted_ids.end(), id);
-        }
-        for (const uint32_t candidate : gpu_ids) {
-            if (candidate == id) {
-                return true;
+    bool seeded_now = false;
+    if (!gpu_id_index_.seeded()) {
+        gpu_id_index_.clear();
+        for (const Slot& s : table_) {
+            if (s.state == kBindSlotOccupied && s.entry->gpu_id != 0) {
+                gpu_id_index_.add(s.entry->gpu_id, s.hash);
             }
         }
-        return false;
-    };
-    if (held_gpu_ids_valid_ && !may_hold_any_gpu_id(sorted_ids, sort_ids)) {
+        gpu_id_index_.set_seeded(true);
+        seeded_now = true;
+    }
+    if (gpu_id_index_.empty()) {
+        ++(seeded_now ? gpu_id_walks_ : gpu_id_walks_skipped_);
+        return 0;
+    }
+    size_t dropped = 0;
+    for (const uint32_t id : gpu_ids) {
+        if (id == 0) {
+            continue;
+        }
+        scratch_key_.clear();
+        if (!gpu_id_index_.take_if(id, should_skip, skip_user, &scratch_key_)) {
+            continue;
+        }
+        for (const uint64_t h : scratch_key_) {
+            Slot* sp = find_slot(h);
+            if (sp == nullptr || sp->state != kBindSlotOccupied || sp->entry->gpu_id != id) {
+                continue;
+            }
+            if (retired != nullptr) {
+                retired->push_back(id);
+            }
+            if (evicted_key_hashes != nullptr) {
+                evicted_key_hashes->push_back(sp->hash);
+            }
+            if (last_entry_ == sp->entry.get()) {
+                last_entry_ = nullptr;
+                last_hash_ = 0;
+                last_layout_key_ = 0;
+            }
+            sp->entry->gpu_id = 0;  // already removed from gpu_id_index_
+            recycle_entry(std::move(sp->entry));
+            sp->state = kBindSlotTombstone;
+            --size_;
+            ++tombstones_;
+            ++dropped;
+        }
+    }
+    if (seeded_now || dropped != 0) {
+        ++gpu_id_walks_;
+    } else {
         ++gpu_id_walks_skipped_;
         return 0;
     }
-    ++gpu_id_walks_;
-    held_gpu_ids_.clear();  // rebuilt from the groups this walk keeps
-    new_gpu_ids_.clear();
-    size_t dropped = 0;
-    for (Slot& s : table_) {
-        if (s.state != kBindSlotOccupied) {
-            continue;
-        }
-        if (!contains(s.entry->gpu_id)) {
-            if (s.entry->gpu_id != 0) {
-                held_gpu_ids_.push_back(s.entry->gpu_id);
-            }
-            continue;
-        }
-        if (retired != nullptr) {
-            retired->push_back(s.entry->gpu_id);
-        }
-        if (evicted_key_hashes != nullptr) {
-            evicted_key_hashes->push_back(s.hash);
-        }
-        if (last_entry_ == s.entry.get()) {
-            last_entry_ = nullptr;
-            last_hash_ = 0;
-            last_layout_key_ = 0;
-        }
-        recycle_entry(std::move(s.entry));
-        s.state = kBindSlotTombstone;
-        --size_;
-        ++tombstones_;
-        ++dropped;
-    }
-    std::sort(held_gpu_ids_.begin(), held_gpu_ids_.end());
-    held_gpu_ids_valid_ = true;
     if (size_ == 0) {
         if (tombstones_ > 0) {
             for (Slot& s : table_) {

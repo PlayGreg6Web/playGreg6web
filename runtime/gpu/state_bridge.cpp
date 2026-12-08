@@ -627,12 +627,14 @@ void StateBridgeDevice::compact_warm_shared_lru_locked() {
     warm_shared_lru_.swap(kept);
 }
 
-void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id, bool was_evicted) {
+void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id, bool was_evicted, bool defer_untrack) {
     const auto it = device_shared_groups_.find(id);
     if (it == device_shared_groups_.end()) {
         return;
     }
-    bind_group_budget_.untrack(id, was_evicted);
+    if (!defer_untrack) {
+        bind_group_budget_.untrack(id, was_evicted);
+    }
     if (const auto c = device_shared_by_content_.find(it->second.hash);
         c != device_shared_by_content_.end() && c->second == id) {
         device_shared_by_content_.erase(c);
@@ -829,6 +831,33 @@ bool StateBridgeDevice::release_shared_bind_group(uint32_t id, bool allow_warm_p
     return true;
 }
 
+void StateBridgeDevice::release_shared_bind_groups_batch(std::span<const uint32_t> ids, bool count_budget_evict,
+                                                         std::vector<uint32_t>* last_ref_ids) {
+    if (ids.empty()) return;
+    std::vector<uint32_t> to_untrack;
+    to_untrack.reserve(ids.size());
+    {
+        std::lock_guard lock(shared_bg_mutex_);
+        for (const uint32_t id : ids) {
+            const auto it = device_shared_groups_.find(id);
+            if (it == device_shared_groups_.end()) {
+                to_untrack.push_back(id);
+                continue;
+            }
+            if (it->second.refs > 0) --it->second.refs;
+            if (it->second.refs != 0) continue;
+            erase_device_shared_group_locked(id, /*was_evicted=*/count_budget_evict, /*defer_untrack=*/true);
+            to_untrack.push_back(id);
+        }
+    }
+    if (!to_untrack.empty()) {
+        bind_group_budget_.untrack_batch(to_untrack, /*was_evicted=*/count_budget_evict);
+        if (last_ref_ids != nullptr) {
+            last_ref_ids->insert(last_ref_ids->end(), to_untrack.begin(), to_untrack.end());
+        }
+    }
+}
+
 size_t StateBridgeDevice::evict_warm_shared_bind_groups(size_t max_count, std::vector<uint32_t>* evicted_ids) {
     if (max_count == 0) {
         return 0;
@@ -862,7 +891,7 @@ size_t StateBridgeDevice::enforce_bind_group_budget(CommandEncoder* immediate_en
     if (lim == 0 || bind_group_budget_.live() <= lim) {
         return 0;
     }
-    const size_t headroom = std::min<size_t>(lim / 16u, 256u);
+    const size_t headroom = (lim >= 16u) ? (lim / 4u) : 0u;
     // #2419: every recording thread that saw live > lim used to collect candidates, queue on
     // bridges_mutex_, and then walk every bridge with candidates the first pass had already evicted,
     // holding the lock nearly full time while the frame's recording threads waited on it.
@@ -4615,23 +4644,30 @@ void CommandListBridge::queue_invalidation(std::span<const uint32_t> resource_id
     pending_invalidation_epoch_.fetch_add(1, std::memory_order_release);
 }
 
-void CommandListBridge::drain_invalidations_locked() {
-    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::BudgetDrained);
-    const uint64_t epoch = pending_invalidation_epoch_.load(std::memory_order_acquire);
-    if (epoch == seen_invalidation_epoch_) {
+void CommandListBridge::drain_invalidations_locked(bool include_budget_evictions) {
+    constexpr size_t kDeferredBudgetValve = 1024u;
+    const bool need_crit = pending_invalidation_epoch_.load(std::memory_order_acquire) != seen_invalidation_epoch_;
+    const bool need_budget =
+        (include_budget_evictions || pending_budget_count_.load(std::memory_order_relaxed) >= kDeferredBudgetValve) &&
+        pending_budget_epoch_.load(std::memory_order_acquire) != seen_budget_epoch_;
+    if (!need_crit && !need_budget) {
         return;
     }
-    std::vector<uint32_t> resources;
-    std::vector<uint32_t> views;
-    std::vector<uint32_t> budget_evictions;
-    std::vector<uint32_t> bound_forgets;
+    const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::BudgetDrained);
+    std::vector<uint32_t> resources, views, budget_evictions, bound_forgets;
     {
         std::lock_guard lock(pending_mutex_);
-        resources.swap(pending_invalidated_resources_);
-        views.swap(pending_invalidated_views_);
-        budget_evictions.swap(pending_budget_evictions_);
-        bound_forgets.swap(pending_bound_forgets_);
-        seen_invalidation_epoch_ = pending_invalidation_epoch_.load(std::memory_order_relaxed);
+        if (need_crit) {
+            resources.swap(pending_invalidated_resources_);
+            views.swap(pending_invalidated_views_);
+            bound_forgets.swap(pending_bound_forgets_);
+            seen_invalidation_epoch_ = pending_invalidation_epoch_.load(std::memory_order_relaxed);
+        }
+        if (need_budget) {
+            budget_evictions.swap(pending_budget_evictions_);
+            pending_budget_count_.store(0u, std::memory_order_relaxed);
+            seen_budget_epoch_ = pending_budget_epoch_.load(std::memory_order_relaxed);
+        }
     }
     for (const uint32_t bg_id : bound_forgets) {
         forget_bound_bind_group_locked(bg_id);
@@ -4709,77 +4745,74 @@ void CommandListBridge::try_unpin_if_executed() {
 
 void CommandListBridge::evict_budget_bind_groups_locked(std::span<const uint32_t> candidate_ids,
                                                         std::vector<uint32_t>* to_destroy) {
-    if (candidate_ids.empty()) {
-        return;
-    }
-    // #2419: sorted (the budget pass already sorts its candidates), so the lookups below are binary
-    // searches instead of one memory_groups_ walk per evicted group and one std::find per empty group.
-    // A drained queue concatenates several passes' lists, which repeat the oldest groups a busy list
-    // has not dropped yet: sorted once, repeats removed.
-    std::vector<uint32_t> sorted_ids;
-    std::span<const uint32_t> ids = candidate_ids;
-    if (!std::is_sorted(ids.begin(), ids.end())) {
-        sorted_ids.assign(ids.begin(), ids.end());
-        std::sort(sorted_ids.begin(), sorted_ids.end());
-        sorted_ids.erase(std::unique(sorted_ids.begin(), sorted_ids.end()), sorted_ids.end());
-        ids = sorted_ids;
-    }
-    // Never evict a bind group pinned by this list's active or unsubmitted recording. Lists that pin
-    // nothing (all but the recording ones) use the candidates as they are, without a copy per pass.
-    std::vector<uint32_t> unpinned;
-    std::span<const uint32_t> evictable = ids;
-    if (!pinned_budget_set_.empty()) {
-        unpinned.reserve(ids.size());
-        for (const uint32_t id : ids) {
-            if (id != 0 && pinned_budget_set_.count(id) == 0) {
-                unpinned.push_back(id);
-            }
-        }
-        evictable = unpinned;
-    }
-    if (evictable.empty()) {
-        return;
-    }
+    if (candidate_ids.empty()) return;
+    // #2419: O(k) exact gpu_id index lookup — pinned_budget_set_ is queried only on actual hits!
+    auto skip_pinned = [](uint32_t id, void* ctx) -> bool {
+        return static_cast<const std::unordered_set<uint32_t>*>(ctx)->count(id) != 0;
+    };
+    const bool has_pins = !pinned_budget_set_.empty();
     std::vector<uint32_t> evicted_ids;
-    bind_groups_.evict_gpu_ids(evictable, &evicted_ids, nullptr);
-    if (!evicted_ids.empty() && !memory_groups_.empty()) {
-        std::vector<uint32_t> sorted_evicted = evicted_ids;
-        std::sort(sorted_evicted.begin(), sorted_evicted.end());
-        for (MemoryBindGroup& m : memory_groups_) {
-            if (m.built.gpu_id != 0 &&
-                std::binary_search(sorted_evicted.begin(), sorted_evicted.end(), m.built.gpu_id)) {
-                m.invalidated = true;
+    bind_groups_.evict_gpu_ids(candidate_ids, &evicted_ids, nullptr, has_pins ? +skip_pinned : nullptr,
+                               has_pins ? &pinned_budget_set_ : nullptr);
+    if (!evicted_ids.empty()) {
+        if (!memory_groups_.empty()) {
+            std::vector<uint32_t> sorted_evicted = evicted_ids;
+            std::sort(sorted_evicted.begin(), sorted_evicted.end());
+            for (MemoryBindGroup& m : memory_groups_) {
+                if (m.built.gpu_id != 0 &&
+                    std::binary_search(sorted_evicted.begin(), sorted_evicted.end(), m.built.gpu_id)) {
+                    m.invalidated = true;
+                }
             }
         }
-    }
-    for (const uint32_t bg_id : evicted_ids) {
-        const bool last_ref =
-            release_bind_group_locked(bg_id, /*allow_warm_park=*/false, nullptr, /*count_budget_evict=*/true);
-        if (!last_ref && !device_.is_device_shared_mode()) {
-            continue;
-        }
-        redirects_.erase(bg_id);
-        forget_bound_bind_group_locked(bg_id);
-        if (!last_ref) {
-            continue;  // Another command list still references this device-shared group.
-        }
-        device_.bind_group_budget().untrack(bg_id, /*was_evicted=*/true);
-        if (to_destroy != nullptr) {
-            to_destroy->push_back(bg_id);
+        if (device_.is_device_shared_mode()) {
+            for (const uint32_t bg_id : evicted_ids) {
+                redirects_.erase(bg_id);
+                forget_bound_bind_group_locked(bg_id);
+            }
+            device_.release_shared_bind_groups_batch(evicted_ids, /*count_budget_evict=*/true, to_destroy);
+        } else {
+            std::vector<uint32_t> batch_destroy;
+            batch_destroy.reserve(evicted_ids.size());
+            for (const uint32_t bg_id : evicted_ids) {
+                if (!release_bind_group_locked(bg_id, /*allow_warm_park=*/false, nullptr, /*count_budget_evict=*/true)) {
+                    continue;
+                }
+                redirects_.erase(bg_id);
+                forget_bound_bind_group_locked(bg_id);
+                batch_destroy.push_back(bg_id);
+            }
+            if (!batch_destroy.empty()) {
+                device_.bind_group_budget().untrack_batch(batch_destroy, /*was_evicted=*/true);
+                if (to_destroy != nullptr) {
+                    to_destroy->insert(to_destroy->end(), batch_destroy.begin(), batch_destroy.end());
+                }
+            }
         }
     }
     if (!empty_bind_groups_.empty()) {
+        std::vector<uint32_t> sorted_ids;
+        std::span<const uint32_t> ids = candidate_ids;
+        if (!std::is_sorted(ids.begin(), ids.end())) {
+            sorted_ids.assign(ids.begin(), ids.end());
+            std::sort(sorted_ids.begin(), sorted_ids.end());
+            ids = sorted_ids;
+        }
+        std::vector<uint32_t> empty_evicted;
         for (auto it = empty_bind_groups_.begin(); it != empty_bind_groups_.end();) {
             const uint32_t id = it->second;
-            if (std::binary_search(evictable.begin(), evictable.end(), id)) {
+            if ((!has_pins || pinned_budget_set_.count(id) == 0) && std::binary_search(ids.begin(), ids.end(), id)) {
                 it = empty_bind_groups_.erase(it);
                 forget_bound_bind_group_locked(id);
-                device_.bind_group_budget().untrack(id, /*was_evicted=*/true);
-                if (to_destroy != nullptr) {
-                    to_destroy->push_back(id);
-                }
+                empty_evicted.push_back(id);
             } else {
                 ++it;
+            }
+        }
+        if (!empty_evicted.empty()) {
+            device_.bind_group_budget().untrack_batch(empty_evicted, /*was_evicted=*/true);
+            if (to_destroy != nullptr) {
+                to_destroy->insert(to_destroy->end(), empty_evicted.begin(), empty_evicted.end());
             }
         }
     }
@@ -4795,6 +4828,14 @@ bool CommandListBridge::try_evict_budget_bind_groups(std::span<const uint32_t> c
         return false;
     }
     foreign_cache_access_ = true;
+    std::vector<uint32_t> queued;
+    if (pending_budget_epoch_.load(std::memory_order_acquire) != seen_budget_epoch_) {
+        std::lock_guard plock(pending_mutex_);
+        queued.swap(pending_budget_evictions_);
+        pending_budget_count_.store(0u, std::memory_order_relaxed);
+        seen_budget_epoch_ = pending_budget_epoch_.load(std::memory_order_relaxed);
+    }
+    if (!queued.empty()) evict_budget_bind_groups_locked(queued, to_destroy);
     evict_budget_bind_groups_locked(candidate_ids, to_destroy);
     foreign_cache_access_ = false;
     return true;
@@ -4826,12 +4867,11 @@ void CommandListBridge::forget_bound_bind_group_locked(uint32_t bg_id) {
 }
 
 void CommandListBridge::queue_budget_eviction(std::span<const uint32_t> candidate_ids) {
-    if (candidate_ids.empty()) {
-        return;
-    }
+    if (candidate_ids.empty()) return;
     std::lock_guard lock(pending_mutex_);
-    pending_budget_evictions_.insert(pending_budget_evictions_.end(), candidate_ids.begin(), candidate_ids.end());
-    pending_invalidation_epoch_.fetch_add(1, std::memory_order_release);
+    gpu::merge_capped_unique_budget_ids(pending_budget_evictions_, candidate_ids, 4096u);
+    pending_budget_count_.store(pending_budget_evictions_.size(), std::memory_order_relaxed);
+    pending_budget_epoch_.fetch_add(1, std::memory_order_release);
 }
 
 void CommandListBridge::flush_invalidations() {
@@ -7761,7 +7801,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
     const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::BindRebuild);
     const std::vector<d3d::BindGroupPlan>& plans = *shared_plans;
     std::unique_lock cache_lock(cache_mutex_);
-    drain_invalidations_locked();
+    drain_invalidations_locked(/*include_budget_evictions=*/false);
     bound->resize(layout->groups.size());
     bool null_unresolved = false, null_empty = false;  // fallback path accounting, see BridgeStats
     uint32_t null_unresolved_reason_mask = 0;
@@ -7860,7 +7900,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 stats_.bg_miss_content += r.content - reasons_before.content;
             }
             if (lookup.status != d3d::Status::Ok || lookup.bind_group == nullptr) {
-                drain_invalidations_locked();
+                drain_invalidations_locked(/*include_budget_evictions=*/false);
                 diagnostics_ |= lookup.status == d3d::Status::RootArgumentNotSet ? BridgeDiag::RootArgumentNotSet
                                                                                   : BridgeDiag::BindGroupBuildFailed;
                 return false;
@@ -7885,7 +7925,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     ++stats_.bind_groups_retired;
                 }
                 if (!emitted) {
-                    drain_invalidations_locked();
+                    drain_invalidations_locked(/*include_budget_evictions=*/false);
                     return false;
                 }
             } else if (relocations_moved(cached)) {
@@ -7893,7 +7933,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 const uint32_t old_id = cached->gpu_id;
                 device_.ensure_layout_emitted(layout, encoder_);
                 if (!emit_bind_group(bind_point, group, cached, shared_plans, g)) {
-                    drain_invalidations_locked();
+                    drain_invalidations_locked(/*include_budget_evictions=*/false);
                     return false;
                 }
                 if (release_bind_group_locked(old_id, false, nullptr)) {
@@ -7905,7 +7945,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 const uint32_t old_id = cached->gpu_id;
                 device_.ensure_layout_emitted(layout, encoder_);
                 if (!emit_bind_group(bind_point, group, cached, shared_plans, g)) {
-                    drain_invalidations_locked();
+                    drain_invalidations_locked(/*include_budget_evictions=*/false);
                     return false;
                 }
                 if (release_bind_group_locked(old_id, false, nullptr)) {
@@ -7978,8 +8018,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 add_usage(cached->entries[i], group.joins[i]);
             }
         }
-        // Drain any re-entrant invalidation that arrived while building this group.
-        drain_invalidations_locked();
+        // Drain any re-entrant correctness invalidation that arrived while building this group;
+        // budget evictions stay deferred until Close/Reset/Present (or safety valve >= 1024).
+        drain_invalidations_locked(/*include_budget_evictions=*/false);
     }
     if (null_unresolved) {
         last_unresolved_reason_mask_ = null_unresolved_reason_mask;

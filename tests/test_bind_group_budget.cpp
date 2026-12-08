@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -8,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -696,11 +698,11 @@ void test_multithreaded_recording_safety() {
 
 // #2419: over the cap with nothing evictable (every group pinned by an open list), each new bind group
 // used to start another full pass over every bridge. A pass that makes no progress now backs off until
-// `headroom` (cap / 16) more groups are live; a forced pass at a present boundary still runs.
+// `headroom` (cap / 4) more groups are live; a forced pass at a present boundary still runs.
 void test_enforce_backs_off_after_no_progress() {
     constexpr size_t kCap = 64;
     constexpr uint32_t kDraws = 160;
-    constexpr size_t kHeadroom = kCap / 16u;
+    constexpr size_t kHeadroom = kCap / 4u;
     BudgetScene scene(kCap, kDraws, /*device_shared=*/false);
     gpu::CommandEncoder enc;
     bridge::CommandListBridge list(scene.device, enc);
@@ -930,6 +932,234 @@ void test_device_shared_hit_preserves_budget_lru() {
     list1.mark_submitted();
 }
 
+void test_bind_group_gpu_id_index_and_cache_eviction() {
+    // 1. Direct BindGroupGpuIdIndex tests: inline + overflow (>4 keys/id), remove/promote,
+    //    should_skip predicate, and clear().
+    d3d::BindGroupGpuIdIndex idx;
+    CHECK(!idx.seeded() && idx.empty() && idx.size() == 0);
+    idx.set_seeded(true);
+    CHECK(idx.seeded());
+
+    // 7 distinct key hashes sharing a single gpu_id (4 inline + 3 overflow).
+    for (uint64_t h = 100; h < 107; ++h) {
+        idx.add(500u, h);
+    }
+    idx.add(500u, 100u);  // duplicate key hash is deduplicated
+    idx.add(501u, 200u);
+    idx.add(502u, 300u);
+    CHECK(idx.size() == 3u && idx.contains(500u) && idx.contains(501u) && idx.contains(502u));
+
+    // Remove 1 inline hash and 1 overflow hash from 500u -> 5 hashes remain.
+    idx.remove(500u, 100u);
+    idx.remove(500u, 105u);
+    CHECK(idx.contains(500u));
+
+    // Pinned predicate skips 501u while taking 500u (all 5 remaining hashes).
+    std::unordered_set<uint32_t> pinned = {501u};
+    auto skip_fn = [](uint32_t id, void* u) -> bool {
+        return static_cast<const std::unordered_set<uint32_t>*>(u)->count(id) != 0;
+    };
+    std::vector<uint64_t> taken;
+    CHECK(!idx.take_if(501u, skip_fn, &pinned, &taken));
+    CHECK(taken.empty() && idx.contains(501u));
+    CHECK(idx.take_if(500u, skip_fn, &pinned, &taken));
+    std::sort(taken.begin(), taken.end());
+    CHECK(taken == (std::vector<uint64_t>{101u, 102u, 103u, 104u, 106u}));
+    CHECK(!idx.contains(500u) && idx.size() == 2u);
+
+    // Removing the last hash of 502u drops the slot cleanly; clear() preserves seeded().
+    idx.remove(502u, 300u);
+    CHECK(!idx.contains(502u) && idx.size() == 1u);
+    idx.clear();
+    CHECK(idx.empty() && idx.seeded() && !idx.contains(501u));
+
+    // 2. BindGroupCache O(k) evict_gpu_ids: multiple keys sharing 1 gpu_id, pinned preservation,
+    //    should_skip only queried on index hits, and stale-id update via set_gpu_id().
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::DescriptorHeap* srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 32, true);
+    for (uint32_t i = 0; i < 16; ++i) {
+        d3d::ViewDesc srv{};
+        srv.format = 28;
+        srv.dimension = d3d::ViewDimension::Texture2D;
+        srv.mip_levels = 1;
+        CHECK(heaps.create_shader_resource_view(1000u + i, &srv, srv_heap->cpu_handle(i)) == d3d::Status::Ok);
+    }
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc tbl{};
+    tbl.parameter_type = d3d::RootParameterType::DescriptorTable;
+    d3d::DescriptorRangeDesc rng{};
+    rng.range_type = d3d::DescriptorRangeType::Srv;
+    rng.num_descriptors = 1;
+    tbl.ranges.push_back(rng);
+    rsd.parameters.push_back(tbl);
+    d3d::RootSignature rs;
+    CHECK(d3d::RootSignature::build(rsd, &rs).ok());
+
+    const d3d::ShaderBinding binding = join(0, d3d::DescriptorRangeType::Srv, 0);
+    const d3d::BindGroupPlan plan =
+        d3d::BindGroupPlan::build(rs, std::span<const d3d::ShaderBinding>(&binding, 1), d3d::WebGpuStage::Fragment);
+    CHECK(!plan.entries().empty());
+
+    d3d::RootArgumentState state;
+    d3d::DescriptorHeap* vis[] = {srv_heap};
+    CHECK(state.set_descriptor_heaps(1, vis) == d3d::Status::Ok);
+    CHECK(state.set_root_signature(d3d::BindPoint::Graphics, &rs) == d3d::Status::Ok);
+
+    d3d::BindGroupCache cache;
+    std::vector<d3d::CachedBindGroup*> entries;
+    auto build_entry = [&](uint32_t slot, uint32_t gpu_id) {
+        CHECK(state.set_descriptor_table(d3d::BindPoint::Graphics, 0, srv_heap->gpu_handle(slot)) == d3d::Status::Ok);
+        const d3d::BindGroupLookup lk = cache.get_or_build(state, d3d::BindPoint::Graphics, plan, 77u, nullptr, nullptr);
+        CHECK(lk.status == d3d::Status::Ok && lk.bind_group != nullptr);
+        cache.set_gpu_id(*lk.bind_group, gpu_id);
+        entries.push_back(lk.bind_group);
+    };
+    // 6 distinct descriptor-table keys sharing gpu_id 8000 (tests overflow), 1 pinned at 8001,
+    // and 1 updated from 8002 -> 8003 via set_gpu_id.
+    for (uint32_t i = 0; i < 6; ++i) build_entry(i, 8000u);
+    build_entry(6, 8001u);
+    build_entry(7, 8002u);
+
+    // Seed index with an absent probe, then reassign entry[7] from 8002 -> 8003.
+    const std::array<uint32_t, 2> absent = {9991u, 9992u};
+    CHECK(cache.evict_gpu_ids(absent) == 0u);
+    cache.set_gpu_id(*entries[7], 8003u);
+
+    // Evicting old id 8002 must NOT evict entry[7]!
+    const std::array<uint32_t, 1> stale_id = {8002u};
+    CHECK(cache.evict_gpu_ids(stale_id) == 0u);
+    CHECK(cache.size() == 8u);
+
+    // Probe 200 absent ids + 8000 (shared x6) + 8001 (pinned) + 8003 (reassigned):
+    // predicate must ONLY be called for actual hits (8000, 8001, 8003 = 3 calls, NOT 203!).
+    struct SkipCtx {
+        uint32_t pinned_id = 8001u;
+        uint32_t calls = 0;
+    } skip_ctx;
+    auto count_skip = [](uint32_t id, void* u) -> bool {
+        auto* c = static_cast<SkipCtx*>(u);
+        ++c->calls;
+        return id == c->pinned_id;
+    };
+    std::vector<uint32_t> candidates;
+    for (uint32_t id = 10000u; id < 10200u; ++id) candidates.push_back(id);
+    candidates.push_back(8000u);
+    candidates.push_back(8001u);
+    candidates.push_back(8003u);
+    std::vector<uint32_t> retired;
+    const size_t dropped = cache.evict_gpu_ids(candidates, &retired, nullptr, count_skip, &skip_ctx);
+    CHECK(dropped == 7u);  // 6 keys sharing 8000 + 1 key at 8003
+    CHECK(skip_ctx.calls == 3u);  // queried ONLY on the 3 index hits!
+    CHECK(cache.size() == 1u);    // pinned 8001 survived
+    CHECK(std::count(retired.begin(), retired.end(), 8000u) == 6);
+    CHECK(std::count(retired.begin(), retired.end(), 8003u) == 1);
+    CHECK(std::count(retired.begin(), retired.end(), 8001u) == 0);
+
+    // Unpinned now: evicting 8001 empties cache cleanly.
+    const std::array<uint32_t, 1> last = {8001u};
+    retired.clear();
+    CHECK(cache.evict_gpu_ids(last, &retired) == 1u && retired == std::vector<uint32_t>{8001u});
+    CHECK(cache.size() == 0u);
+}
+
+void test_untrack_batch_and_capped_queue_merge() {
+    using namespace playgta6::gpu;
+    BindGroupBudget b_single(64);
+    BindGroupBudget b_batch(64);
+    for (uint32_t id = 1; id <= 20; ++id) {
+        CHECK(b_single.track(id, 1));
+        CHECK(b_batch.track(id, 1));
+        if (id % 3 == 0) {
+            CHECK(b_single.pin(id));
+            CHECK(b_batch.pin(id));
+        }
+    }
+    // Mix of unpinned, pinned, duplicate, zero, and unknown ids.
+    const std::vector<uint32_t> remove_evicted = {0u, 2u, 3u, 2u, 6u, 999u, 10u, 15u, 20u};
+    size_t single_removed = 0;
+    for (const uint32_t id : remove_evicted) {
+        if (b_single.untrack(id, /*was_evicted=*/true)) ++single_removed;
+    }
+    const size_t batch_removed = b_batch.untrack_batch(remove_evicted, /*was_evicted=*/true);
+    CHECK(batch_removed == single_removed && batch_removed == 6u);
+    const BindGroupBudgetStats s1 = b_single.stats();
+    const BindGroupBudgetStats s2 = b_batch.stats();
+    CHECK(s1.live == s2.live && s1.pinned == s2.pinned && s1.evicted == s2.evicted);
+    for (uint32_t id = 1; id <= 20; ++id) {
+        CHECK(b_single.contains(id) == b_batch.contains(id));
+        CHECK(b_single.is_pinned(id) == b_batch.is_pinned(id));
+    }
+
+    // Non-evicted untrack_batch preserves evicted count and updates unpinned head atomics.
+    const std::array<uint32_t, 3> remove_normal = {1u, 19u, 18u};
+    CHECK(b_batch.untrack_batch(remove_normal, /*was_evicted=*/false) == 3u);
+    CHECK(b_batch.stats().evicted == s2.evicted);
+    CHECK(b_batch.live() == s2.live - 3u);
+
+    // merge_capped_unique_budget_ids deduplicates repeated passes, drops zeros, and enforces cap.
+    std::vector<uint32_t> queued;
+    const std::array<uint32_t, 5> p1 = {10u, 20u, 0u, 30u, 40u};
+    const std::array<uint32_t, 5> p2 = {20u, 30u, 50u, 10u, 60u};
+    const std::array<uint32_t, 4> p3 = {70u, 80u, 90u, 100u};
+    merge_capped_unique_budget_ids(queued, p1, 6u);
+    CHECK(queued == (std::vector<uint32_t>{10u, 20u, 30u, 40u}));
+    merge_capped_unique_budget_ids(queued, p2, 6u);
+    CHECK(queued == (std::vector<uint32_t>{10u, 20u, 30u, 40u, 50u, 60u}));
+    merge_capped_unique_budget_ids(queued, p3, 6u);  // already at cap 6
+    CHECK(queued.size() == 6u);
+}
+
+void test_deferred_budget_drain_on_close_and_reset() {
+    for (const bool device_shared : {false, true}) {
+        constexpr size_t kCap = 32;
+        BudgetScene scene(kCap, /*texture_count=*/128, device_shared);
+        {
+            gpu::CommandEncoder enc1, enc2;
+            bridge::CommandListBridge list1(scene.device, enc1);
+            bridge::CommandListBridge list2(scene.device, enc2);
+
+            // List 1 builds 30 bind groups, closes, submits, and advances frame so they unpin.
+            scene.begin_list(list1);
+            for (uint32_t i = 0; i < 30; ++i) scene.draw_slot(list1, i);
+            list1.Close();
+            list1.mark_submitted();
+            gpu::CommandEncoder f1;
+            scene.device.advance_present_frame(1, f1);
+            CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+
+            // List 1 opens again (old 30 cached groups are unpinned!) and draws 2 new slots while
+            // list 2 records 30 new slots pushing total live past kCap = 32 (headroom = 8 -> target 24).
+            list1.Reset();
+            scene.begin_list(list1);
+            scene.draw_slot(list1, 30);
+            scene.draw_slot(list1, 31);
+
+            scene.begin_list(list2);
+            for (uint32_t i = 32; i < 62; ++i) scene.draw_slot(list2, i);
+            list2.Close();
+            list2.mark_submitted();
+
+            // Close + Reset list1 drains any queued budget evictions cleanly without leaking ids.
+            list1.Close();
+            list1.mark_submitted();
+            gpu::CommandEncoder f2;
+            scene.device.advance_present_frame(2, f2);
+            CHECK(scene.device.bind_group_budget_stats().live <= kCap);
+            CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+            list1.Reset();
+            list2.Reset();
+        }
+        gpu::CommandEncoder final_flush;
+        scene.device.flush_deferred_destroys(final_flush);
+        CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+        if (!device_shared) {
+            CHECK(scene.device.bind_group_budget_stats().live == 0);
+        } else {
+            CHECK(scene.device.bind_group_budget_stats().live <= kCap);
+        }
+    }
+}
+
 int main() {
     test_env_value_parsing();
     test_lru_and_pin_semantics();
@@ -943,6 +1173,9 @@ int main() {
     test_refreshed_list_pins_groups_until_submitted();
     test_track_pinned_and_touch_if_unpinned();
     test_device_shared_hit_preserves_budget_lru();
+    test_bind_group_gpu_id_index_and_cache_eviction();
+    test_untrack_batch_and_capped_queue_merge();
+    test_deferred_budget_drain_on_close_and_reset();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {

@@ -80,6 +80,45 @@ size_t default_bind_group_budget_from_env() noexcept {
     return kFallback;
 }
 
+void merge_capped_unique_budget_ids(std::vector<uint32_t>& dst, std::span<const uint32_t> incoming,
+                                    size_t max_count) {
+    if (incoming.empty() || max_count == 0) {
+        return;
+    }
+    const size_t prev_n = dst.size();
+    if (prev_n == 0) {
+        dst.reserve(std::min(incoming.size(), max_count));
+        for (const uint32_t id : incoming) {
+            if (id != 0) {
+                dst.push_back(id);
+                if (dst.size() >= max_count) {
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if (prev_n >= max_count) {
+        return;
+    }
+    if (!std::is_sorted(dst.begin(), dst.end())) {
+        std::sort(dst.begin(), dst.end());
+    }
+    for (const uint32_t id : incoming) {
+        const uint32_t* base = dst.data();
+        if (id != 0 && !std::binary_search(base, base + prev_n, id)) {
+            dst.push_back(id);
+            if (dst.size() >= max_count) {
+                break;
+            }
+        }
+    }
+    if (dst.size() > prev_n) {
+        std::sort(dst.begin(), dst.end());
+        dst.erase(std::unique(dst.begin(), dst.end()), dst.end());
+    }
+}
+
 BindGroupBudget::BindGroupBudget(size_t limit) : limit_(limit) {}
 
 void BindGroupBudget::set_limit(size_t limit) noexcept {
@@ -395,6 +434,44 @@ bool BindGroupBudget::untrack(uint32_t id, bool was_evicted) {
     }
     untrack_node_locked(idx, was_evicted);
     return true;
+}
+
+size_t BindGroupBudget::untrack_batch(std::span<const uint32_t> ids, bool was_evicted) {
+    if (ids.empty()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t removed = 0;
+    for (const uint32_t id : ids) {
+        if (id == 0) {
+            continue;
+        }
+        const uint32_t idx = find_node_locked(id);
+        if (idx == kNone) {
+            continue;
+        }
+        Node& n = nodes_[idx];
+        if (n.pin_count == 0) {
+            unlink(unpinned_head_, unpinned_tail_, idx);
+        } else {
+            unlink(pinned_head_, pinned_tail_, idx);
+            if (pinned_count_ > 0) {
+                --pinned_count_;
+            }
+        }
+        erase_map_locked(id);
+        free_node_locked(idx);
+        ++removed;
+    }
+    if (removed > 0) {
+        const size_t cur = live_.load(std::memory_order_relaxed);
+        live_.store(cur > removed ? (cur - removed) : 0u, std::memory_order_relaxed);
+        if (was_evicted) {
+            evicted_ += removed;
+        }
+        sync_unpinned_atomics_locked();
+    }
+    return removed;
 }
 
 bool BindGroupBudget::pin(uint32_t id) {

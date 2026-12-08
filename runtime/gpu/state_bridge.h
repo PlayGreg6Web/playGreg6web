@@ -1153,11 +1153,13 @@ private:
                                                  bool skip_budget_touch = false, bool* out_pinned = nullptr);
     bool release_shared_bind_group(uint32_t id, bool allow_warm_park, std::vector<uint32_t>* evicted_warm_ids,
                                    bool count_budget_evict = false);
+    void release_shared_bind_groups_batch(std::span<const uint32_t> ids, bool count_budget_evict,
+                                          std::vector<uint32_t>* last_ref_ids);
     size_t evict_warm_shared_bind_groups(size_t max_count, std::vector<uint32_t>* evicted_ids);
     size_t enforce_bind_group_budget_pass(size_t target_live, CommandEncoder* immediate_encoder);
     void invalidate_shared_bind_groups_for_resources(std::span<const uint32_t> resource_ids,
                                                      std::vector<uint32_t>* to_destroy);
-    void erase_device_shared_group_locked(uint32_t id, bool was_evicted = false);
+    void erase_device_shared_group_locked(uint32_t id, bool was_evicted = false, bool defer_untrack = false);
     void compact_device_shared_links_locked();
     void compact_warm_shared_lru_locked();
     bool resolve_view_descriptor(uint64_t cpu_handle, d3d::DescriptorKind kind, d3d::ViewDescriptor* out) const;
@@ -2110,7 +2112,7 @@ private:
                                     std::span<const uint32_t> view_ids,
                                     std::vector<uint32_t>* retired_bgs);
     void queue_invalidation(std::span<const uint32_t> resource_ids, std::span<const uint32_t> view_ids);
-    void drain_invalidations_locked();
+    void drain_invalidations_locked(bool include_budget_evictions = true);
     uint64_t budget_owner_id() const noexcept { return budget_owner_id_; }
     void pin_budget_bind_group_locked(uint32_t bg_id);
     void note_prepinned_budget_bind_group_locked(uint32_t bg_id);
@@ -2278,6 +2280,9 @@ private:
     std::vector<uint32_t> invalidated_bgs_to_retire_;
     std::atomic<uint64_t> pending_invalidation_epoch_{0};
     uint64_t seen_invalidation_epoch_ = 0;
+    std::atomic<uint64_t> pending_budget_epoch_{0};
+    uint64_t seen_budget_epoch_ = 0;
+    std::atomic<size_t> pending_budget_count_{0};
     uint64_t budget_owner_id_ = 0;
     std::vector<uint32_t> pinned_budget_bgs_;
     std::unordered_set<uint32_t> pinned_budget_set_;

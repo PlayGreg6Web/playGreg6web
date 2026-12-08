@@ -43,6 +43,11 @@ size_t default_bind_group_budget_from_env() noexcept;
 // Pure helper for testing env parsing without mutating process environment.
 size_t parse_bind_group_budget_value(const char* value, size_t fallback = kDefaultBindGroupBudget) noexcept;
 
+// Merges non-zero ids from `incoming` into `dst`, keeping `dst` sorted/deduplicated and capped
+// at `max_count` entries (used to bound deferred budget eviction queues on busy bridges, #2419).
+void merge_capped_unique_budget_ids(std::vector<uint32_t>& dst, std::span<const uint32_t> incoming,
+                                    size_t max_count);
+
 struct BindGroupBudgetStats {
     size_t limit = 0;             // 0 = unlimited
     size_t live = 0;              // currently tracked live bind groups
@@ -102,6 +107,10 @@ public:
     // Removes a tracked bind group. When `was_evicted` is true, increments `evicted`.
     // Returns true if the id was present and removed.
     bool untrack(uint32_t id, bool was_evicted = false);
+
+    // Removes a batch of tracked bind groups under a single lock acquisition.
+    // Returns the number of ids that were present and removed.
+    size_t untrack_batch(std::span<const uint32_t> ids, bool was_evicted = false);
 
     // Increments the pin count on a tracked bind group, moving it off the unpinned LRU list while
     // pin_count > 0 so eviction never selects or scans it. Returns false if `id` is not tracked.
