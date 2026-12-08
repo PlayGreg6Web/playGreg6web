@@ -555,12 +555,12 @@
           const compatRes = this._resolvePassCompatibleRenderPipeline(processor, activePipelineId, basePipe, rsExt, this._scratchPassCompatResult);
           ps.activePipelinePassFormatsChecked = ps.activePassFormats;
           if (compatRes.status === 'pending') {
-            ps.activePipelinePassPending = true;
-            ps.activePipelinePassIncompatible = false;
-            ps.activePipeline = null;
-            this._promotePendingAsyncPipeline(processor, activePipelineId, 'render');
-            processor._pendingAsyncPipelineSkips += 1;
-            return;
+            ps.activePipelinePassPending = true; ps.activePipelinePassIncompatible = false; ps.activePipeline = null;
+            const ck = compatRes.cacheKey || (compatRes.variantKey ? `pass-compat:${compatRes.variantKey}` : null), pcc = !ck ? processor._passCompatibleRenderPipelines : null, pKeys = pcc && pcc.byPipelineId ? pcc.byPipelineId.get(activePipelineId) : null;
+            let promoted = Boolean(ck && (this._promotePendingAsyncPipeline(processor, ck, 'render'), true));
+            if (!promoted && pKeys && pcc.pendingPassCompatiblePipelines) { for (const vk of pKeys) if (pcc.pendingPassCompatiblePipelines.has(vk)) { this._promotePendingAsyncPipeline(processor, `pass-compat:${vk}`, 'render'); promoted = true; } }
+            if (!promoted) this._promotePendingAsyncPipeline(processor, activePipelineId, 'render');
+            processor._pendingAsyncPipelineSkips += 1; return;
           }
           if (compatRes.status === 'incompatible' || !compatRes.pipeline) {
             ps.activePipelinePassPending = false;

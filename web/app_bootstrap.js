@@ -987,7 +987,7 @@ export function bootstrapPlayGta6App(options = {}) {
         if (presentHoldFrames && /^\d{1,6}$/.test(presentHoldFrames)) fields.presentPolicy.maxHoldFrames = Number(presentHoldFrames);
       }
       const waitMs = urlParams.get('pipelineWaitMs');
-      if (waitMs && /^\d{1,4}$/.test(waitMs) && Number(waitMs) > 0) fields.pipelineWaitMs = Number(waitMs);
+      if (waitMs && /^\d{1,4}$/.test(waitMs) && Number(waitMs) >= 0) fields.pipelineWaitMs = Number(waitMs);
       if (urlParams.get('pipelineWaitAll') === '1') fields.pipelineWaitAll = true;
     } catch {}
     const resolvedVisualProbe =

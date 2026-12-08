@@ -89,6 +89,7 @@
       enqR: createTrack(), enqC: createTrack(), walkR: createTrack(), walkC: createTrack(),
       indCache: { bufId: -1, buf: null, meta: null },
       bgScratch: { gIdx: 0, bgId: 0, bgDesc: null, dynOff: null, isSbg2: false },
+      waitOpts: { processor: null, rsExt: null, isSwapchain: false },
       cleanComputeDispatches: 0, cleanComputePipeIds: [], cleanComputePipeCount: 0,
       _cachedMaxWgDevice: null, _cachedMaxWg: 65535, preflightGen: 1, fastSkips: 0, fullWalks: 0,
     };
@@ -304,6 +305,32 @@
     return res;
   }
 
+  function hasSubsequentDrawInPass(cmds, startIdx, cmdCount) {
+    for (let j = startIdx; j < cmdCount; j += 1) {
+      const next = cmds[j];
+      if (!next) continue;
+      const nt = next.type;
+      if (nt === 'draw' || nt === 'drawIndexed' || nt === 'drawIndirect' || nt === 'drawIndexedIndirect') return true;
+      if (nt === 'setPipeline' || nt === 'setComputePipeline') return false;
+      const pk = (next._wgpuMeta && next._wgpuMeta.kind) || next._rsPassOp || null;
+      if (pk === 'beginRenderPass' || pk === 'endRenderPass') return false;
+    }
+    return false;
+  }
+
+  function hasSubsequentDispatchInPass(cmds, startIdx, cmdCount) {
+    for (let j = startIdx; j < cmdCount; j += 1) {
+      const next = cmds[j];
+      if (!next) continue;
+      const nt = next.type;
+      if (nt === 'dispatchCompute' || nt === 'dispatchIndirect') return true;
+      if (nt === 'setComputePipeline' || nt === 'setPipeline') return false;
+      const pk = (next._wgpuMeta && next._wgpuMeta.kind) || next._rsPassOp || null;
+      if (pk === 'beginRenderPass' || pk === 'endRenderPass') return false;
+    }
+    return false;
+  }
+
   function preparePassCommandsForFlush(handler, deps) {
     const genBefore = handler._cachedDeviceGeneration;
     handler._syncDeviceGeneration();
@@ -342,13 +369,18 @@
     const indCache = pf ? pf.indCache : { bufId: -1, buf: null, meta: null };
     indCache.bufId = -1; indCache.buf = null; indCache.meta = null;
     const bgScratch = pf ? pf.bgScratch : { gIdx: 0, bgId: 0, bgDesc: null, dynOff: null, isSbg2: false };
+    const waitOpts = pf ? pf.waitOpts : { processor: null, rsExt: null, isSwapchain: false };
+    const pipelineWait =
+      proc._presentPipelineWait && typeof proc._presentPipelineWait.tryResolveInPreflight === 'function'
+        ? proc._presentPipelineWait
+        : null;
 
     let activePassMode = null, inExplicitRenderPass = false, hasIndexBufferInPass = false;
     let hasPrePassIndexBuffer = false, activePassIsSwapchain = true;
     const deviceHasStrictValidation = Boolean(handler.device && typeof handler.device.pushErrorScope === 'function');
     const presentPolicy = proc._presentPolicy && typeof proc._presentPolicy.noteSkippedDrawInPass === 'function' ? proc._presentPolicy : null;
     const visualProbeEnabled = Boolean(proc._visualProbe && proc._visualProbe.enabled);
-    const hasRenderAutoLayouts = Boolean(handler.renderPipelineAutoLayoutMeta && handler.renderPipelineAutoLayoutMeta.size > 0);
+    let hasRenderAutoLayouts = Boolean(handler.renderPipelineAutoLayoutMeta && handler.renderPipelineAutoLayoutMeta.size > 0);
     let preflightGen = 1;
     if (pf) {
       preflightGen = ((pf.preflightGen | 0) + 1) | 0;
@@ -403,6 +435,15 @@
         resetTrack(c, activePassMode === 'compute');
         activePassMode = 'render'; r.overLimit = false; r.pipeId = cmd.pipelineId;
         r.pending = handler.isAsyncPipelinePending(cmd.pipelineId, false);
+        if (r.pending && pipelineWait && hasSubsequentDrawInPass(cmds, i + 1, cmdCount)) {
+          waitOpts.processor = proc; waitOpts.rsExt = handler; waitOpts.isSwapchain = activePassIsSwapchain;
+          if (pipelineWait.tryResolveInPreflight('render', cmd.pipelineId, waitOpts)) {
+            r.pending = handler.isAsyncPipelinePending(cmd.pipelineId, false);
+            if (!r.pending && !hasRenderAutoLayouts && handler.renderPipelineAutoLayoutMeta && handler.renderPipelineAutoLayoutMeta.size > 0) {
+              hasRenderAutoLayouts = true;
+            }
+          }
+        }
         if (r.pending) { clearTrackPipeline(r); continue; }
         const rMeta = hasRenderAutoLayouts ? handler.renderPipelineAutoLayoutMeta.get(cmd.pipelineId) || null : null;
         r.autoLayout = rMeta && rMeta.autoLayoutRemap ? rMeta : null;
@@ -419,6 +460,12 @@
         resetTrack(r, activePassMode === 'render');
         activePassMode = 'compute'; c.overLimit = false; c.hadExplicitPipe = true; c.pipeId = cmd.pipelineId;
         c.pending = handler.isAsyncPipelinePending(cmd.pipelineId, true);
+        if (c.pending && pipelineWait && hasSubsequentDispatchInPass(cmds, i + 1, cmdCount)) {
+          waitOpts.processor = proc; waitOpts.rsExt = handler; waitOpts.isSwapchain = false;
+          if (pipelineWait.tryResolveInPreflight('compute', cmd.pipelineId, waitOpts)) {
+            c.pending = handler.isAsyncPipelinePending(cmd.pipelineId, true);
+          }
+        }
         if (c.pending) { c.pipeValid = false; clearTrackPipeline(c); continue; }
         c.pipeValid = Boolean(proc.computePipelines && proc.computePipelines.has(cmd.pipelineId));
         if (!c.pipeValid) {
@@ -574,6 +621,7 @@
     lastComputeG0.bindGroupId = 0; lastComputeG0.bindGroupDesc = null; lastComputeG0.dynamicOffsets = EMPTY_DYNAMIC_OFFSETS;
     handler._scratchRemapResult.status = 'empty'; handler._scratchRemapResult.bindGroup = null;
     indCache.bufId = -1; indCache.buf = null; indCache.meta = null; bgScratch.bgDesc = null; bgScratch.dynOff = null;
+    waitOpts.processor = null; waitOpts.rsExt = null; waitOpts.isSwapchain = false;
     resetFramePreflight(proc, pf);
     return false;
   }

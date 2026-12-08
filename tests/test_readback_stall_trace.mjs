@@ -215,3 +215,45 @@ test('histogram quantiles report bucket upper bounds capped at the max', () => {
   h.reset();
   assert.equal(h.summary().n, 0);
 });
+
+test('non-blocking speculative read-back maps classify idle as none, while blocking maps classify as maps and split when the last blocking map lands', () => {
+  const clock = fakeClock();
+  const p = fakeProcessor(clock);
+  p._inFlightBlockingReadbackMaps = 0;
+  const trace = installIfEnabled(p, true, { now: clock.now, summaryEveryMs: 0 });
+
+  // Non-blocking speculative maps in flight (blocking === 0): idle classifies as `none`, NOT `maps`.
+  p._inFlightReadbackMaps = 5;
+  p._inFlightBlockingReadbackMaps = 0;
+  p.drainRing(); // t 0 -> 5
+  clock.t = 55; // 50 ms idle with 5 non-blocking maps in flight -> must be `none`
+
+  // Now 1 blocking map joins alongside 4 non-blocking maps.
+  p._handleReadback(0, null, 0, 0, true); // non-blocking
+  p._handleReadback(0, null, 0, 0, false); // blocking
+  p._startRecordedReadbacks(true);
+  p._inFlightReadbackMaps = 5;
+  p._inFlightBlockingReadbackMaps = 1;
+  p.drainRing(); // t 55 -> 60 (books 50 ms as `none`), ends with 1 blocking map in flight
+
+  // A non-blocking map lands at t=75: blocking count stays 1, so gap stays `maps`.
+  clock.t = 75;
+  p._inFlightReadbackMaps = 4;
+  trace.noteDelivered();
+
+  // The blocking map lands at t=90 while 3 non-blocking maps remain: splits 30 ms to `maps`, rest to `none`.
+  clock.t = 90;
+  p._inFlightReadbackMaps = 3;
+  p._inFlightBlockingReadbackMaps = 0;
+  trace.noteDelivered();
+
+  clock.t = 190; // 100 ms idle with 3 non-blocking maps still in flight -> `none`
+  trace.drainStart(p);
+
+  const s = trace.takeSummary(p, clock.t);
+  assert.deepEqual(s.gapMs, { backlog: 0, maps: 30, compiles: 0, none: 150 });
+  assert.equal(s.readbacks.mapsInFlightMax, 5);
+  assert.equal(s.readbacks.blockingMapsInFlightMax, 1);
+  assert.equal(s.readbacks.blockingDecoded, 1);
+  assert.equal(s.readbacks.nonBlockingDecoded, 1);
+});

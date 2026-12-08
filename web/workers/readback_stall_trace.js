@@ -10,8 +10,9 @@
 //   decode -> submit   ReadbackBuffer/Texture packet decoded until its copy was submitted
 //   submit -> deliver  queue.submit until mapAsync resolved and the bytes were in guest memory
 //   gap.backlog        idle although the previous drain left bytes in the ring
-//   gap.maps           idle while read-back maps were in flight (waiting on the GPU process); when
-//                      the last map lands mid-gap, the rest of the gap is re-classified
+//   gap.maps           idle while blocking read-back maps were in flight (waiting on the GPU
+//                      process; ignores non-blocking speculative maps when tracked); when the last
+//                      blocking map lands mid-gap, the rest of the gap is re-classified
 //   gap.compiles       idle while async pipeline compiles were queued or running
 //   gap.none           idle with nothing outstanding (waiting on the producer)
 // `installIfEnabled` wraps the processor's own drainRing / _handleReadback / _startRecordedReadbacks
@@ -180,12 +181,12 @@
       this._splitMapsGap(t);
     }
 
-    // The last in-flight map landed while the worker was idle in a `maps` gap: book the time so far
-    // as maps and re-classify the rest (otherwise a producer stall after it reads as a map wait).
+    // The last in-flight blocking map landed while the worker was idle in a `maps` gap: book the
+    // time so far as maps and re-classify the rest (otherwise a producer stall reads as map wait).
     _splitMapsGap(t) {
       const processor = this._processor;
       if (this._inDrain || this._idleClass !== GAP_MAPS || this._lastDrainEnd < 0 || !processor) return;
-      if (processor._inFlightReadbackMaps > 0) return;
+      if (activeBlockingMaps(processor) > 0) return;
       if (t > this._lastDrainEnd) this.gapMs[GAP_MAPS] += t - this._lastDrainEnd;
       this.gapCount[GAP_MAPS] += 1;
       this._lastDrainEnd = t;
@@ -223,7 +224,7 @@
       if (maps > this.mapsInFlightMax) this.mapsInFlightMax = maps;
       if (blockingMaps > this.blockingMapsInFlightMax) this.blockingMapsInFlightMax = blockingMaps;
       if (compiles > this.compileQueueMax) this.compileQueueMax = compiles;
-      this._idleClass = classifyIdle(processor, maps);
+      this._idleClass = classifyIdle(processor, activeBlockingMaps(processor));
       this._lastDrainEnd = t;
       if (this._summaryEveryMs > 0 && t - this._windowStart >= this._summaryEveryMs) {
         this._emit(this.takeSummary(processor, t));
@@ -320,9 +321,18 @@
     }
   }
 
+  function activeBlockingMaps(processor) {
+    if (!processor) return 0;
+    if (typeof processor._inFlightBlockingReadbackMaps === 'number') {
+      return processor._inFlightBlockingReadbackMaps > 0 ? processor._inFlightBlockingReadbackMaps : 0;
+    }
+    return processor._inFlightReadbackMaps > 0 ? processor._inFlightReadbackMaps : 0;
+  }
+
   function classifyIdle(processor, maps) {
     if (ringUsed(processor) > 0) return GAP_BACKLOG;
-    if (maps > 0) return GAP_MAPS;
+    const blockingMaps = typeof maps === 'number' ? maps : activeBlockingMaps(processor);
+    if (blockingMaps > 0) return GAP_MAPS;
     return compileBacklog(processor) > 0 ? GAP_COMPILES : GAP_NONE;
   }
 
