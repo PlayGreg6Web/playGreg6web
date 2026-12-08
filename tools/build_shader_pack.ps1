@@ -75,7 +75,10 @@ param(
     [switch]$DryRun,
     [switch]$Help
 )
-$ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 turns every native stderr line (python/node progress such as wgsl_pack_meta.cjs "2000/N") into a
+# terminating error under "Stop" when the caller redirects (2>&1, *>, a background job), failing a finished build. So: no stop on
+# stderr; cmdlets that must fail loudly carry -ErrorAction Stop and each native step checks $LASTEXITCODE and throws.
+$ErrorActionPreference = "Continue"
 if ($Help) { Get-Help $PSCommandPath -Detailed; exit 0 }
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Dump -PathType Container)) { throw "Pipeline dump directory not found: $Dump" }
@@ -107,7 +110,7 @@ if ($StorageFormatHints) {
 $resolvedPrewarmList = ""
 if ($PrewarmList) {
     if (-not (Test-Path -LiteralPath $PrewarmList -PathType Leaf)) { throw "-PrewarmList not found: $PrewarmList" }
-    $resolvedPrewarmList = (Resolve-Path -LiteralPath $PrewarmList).ProviderPath
+    $resolvedPrewarmList = (Resolve-Path -LiteralPath $PrewarmList -ErrorAction Stop).ProviderPath
 }
 foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
 if (-not $OutDir) {
@@ -120,7 +123,7 @@ if (-not $OutDir) {
 }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 $parts = Join-Path $OutDir "parts"
-if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $parts | Out-Null }
+if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $parts -ErrorAction Stop | Out-Null }
 $pack = Join-Path $parts "std.wgsl.pack"
 $summary = Join-Path $parts "pack.json"
 $preferFirst = $MergeWith.Count -gt 0
@@ -155,7 +158,7 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         manifest = $(if ($Manifest) { [IO.Path]::GetFullPath($Manifest) } else { $null })
         only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
         from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
-        merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
+        merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_ -ErrorAction Stop; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
         flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); prewarm_list = [bool]$PrewarmList }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
