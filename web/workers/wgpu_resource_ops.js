@@ -1177,6 +1177,9 @@
             // Ignore teardown errors on lost device transcode scratch buffers.
           }
         }
+        if (processor._textureReusePool && typeof processor._textureReusePool.onDeviceLost === 'function') {
+          try { processor._textureReusePool.onDeviceLost(); } catch (_) {}
+        }
         if (Array.isArray(processor._rangedShaderCompileQueue)) {
           this.clearRangedShaderCompileQueue(processor);
         }
@@ -1408,27 +1411,7 @@
         if (byteSize > 0) {
           processor._liveTextureBytes = Math.max(0, processor._liveTextureBytes - byteSize);
         }
-        let retiredTex = false;
-        if (processor.resourceRegistry && typeof processor.resourceRegistry.retire === 'function') {
-          retiredTex = Boolean(processor.resourceRegistry.retire('texture', id));
-          processor.resourceRegistry.retire('textureView', id);
-          if (
-            processor.resourceRegistry._hasFenceDonePending &&
-            typeof processor.resourceRegistry.collectFenceDone === 'function'
-          ) {
-            processor.resourceRegistry.collectFenceDone();
-          } else if (
-            retiredTex &&
-            typeof processor.resourceRegistry.collect === 'function' &&
-            processor._liveTextureBytes + processor._liveBufferBytes >= HIGH_LIVE_VRAM_PRESSURE_BYTES &&
-            processor.resourceRegistry._pendingRetireBytes >= HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES
-          ) {
-            processor.resourceRegistry.collect(false);
-          }
-        }
-        if (!retiredTex) {
-          processor._retireOrDestroyGpuResource(existing, byteSize);
-        }
+        this._retireOrPoolDestroyedTexture(processor, id, existing, meta, byteSize);
         processor.textures.delete(id);
         processor._textureMeta.delete(id);
         if (processor._textureObjMeta) {
@@ -1645,7 +1628,7 @@
         stallVramReclaimPasses: toNonNegativeInt(processor._stallVramReclaimPasses, 0),
         totalLiveGpuBytes,
         auxPoolBytes: aux ? aux.auxPoolBytes : 0,
-        auxPoolBreakdown: aux ? aux.breakdown : { detileSrcBytes: 0, paddedBufferBytes: 0, passAliasBufferBytes: 0, passAliasTextureBytes: 0 },
+        auxPoolBreakdown: aux ? aux.breakdown : { detileSrcBytes: 0, paddedBufferBytes: 0, passAliasBufferBytes: 0, passAliasTextureBytes: 0, textureReusePoolBytes: 0 },
       };
     }
   }

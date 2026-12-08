@@ -406,6 +406,9 @@
           // Device-lost cleanup must never throw.
         }
       }
+      if (processor._textureReusePool && typeof processor._textureReusePool.onDeviceLost === 'function') {
+        try { processor._textureReusePool.onDeviceLost(); } catch (_) {}
+      }
       let ext = processor.extension;
       while (ext) {
         if (clearBglCompatMemo) clearBglCompatMemo(ext);

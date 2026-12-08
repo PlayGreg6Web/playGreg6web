@@ -601,6 +601,10 @@
       bindGroupBudget: proc.getBindGroupBudgetStats(),
       shaderModuleLru: proc.getShaderModuleLruStats(),
       textureClearTracker: proc.getTextureClearStats(),
+      textureReusePool:
+        proc._textureReusePool && typeof proc._textureReusePool.getStats === 'function'
+          ? proc._textureReusePool.getStats()
+          : null,
       textureTwins: proc.getTextureTwinStats(),
       clearTextureStats: { ...proc._clearTextureStats },
       copyTextureStats: { ...proc._copyTextureStats },
@@ -730,6 +734,7 @@
       proc._transcodeScratchPool = null;
     }
     if (typeof destroyTextureTwinsForProcessor === 'function') destroyTextureTwinsForProcessor(proc);
+    if (proc._textureReusePool && typeof proc._textureReusePool.destroy === 'function') { try { proc._textureReusePool.destroy(); } catch (_) {} proc._textureReusePool = null; }
     if (proc._passAliasResolver && typeof proc._passAliasResolver.destroy === 'function') { try { proc._passAliasResolver.destroy(); } catch (_) {} proc._passAliasResolver = null; }
     proc._hasPendingGpuDetile = false;
     if (proc._gpuDetiler) {

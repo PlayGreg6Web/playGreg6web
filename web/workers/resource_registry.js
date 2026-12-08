@@ -4424,6 +4424,31 @@
     }
 
     /**
+     * Remove `(kind, handle)` from active tables and VRAM accounting without scheduling
+     * GPU destruction or marking the underlying object destroyed (used when transferring
+     * ownership to `TextureReusePool`).
+     */
+    detach(kind, handle) {
+      assertValidKind(kind);
+      assertValidHandle(handle);
+      const table = this._tablesByKind[kind];
+      const entry = table.get(handle);
+      if (!entry) return false;
+      table.delete(handle);
+      this._clearFastSlot(kind, handle, table);
+      if (this._kindIndex !== null) this._kindIndex.unmark(handle, this._kindNameToMask[kind] || 0);
+      this._markHandleStale(kind, handle);
+      this._cleanupKindMetadata(kind, handle, entry, 'detach');
+      const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
+      const vramKind = entry.vramKind || VRAM_KIND.OTHER;
+      this._activeBytes = Math.max(0, this._activeBytes - byteSize);
+      this._activeBytesByKind[kind] = Math.max(0, this._activeBytesByKind[kind] - byteSize);
+      this._vramLiveBytesByKind[vramKind] = Math.max(0, this._vramLiveBytesByKind[vramKind] - byteSize);
+      this._vramLiveCountByKind[vramKind] = Math.max(0, this._vramLiveCountByKind[vramKind] - 1);
+      return true;
+    }
+
+    /**
      * O(1) alias for `retire(kind, handle)` removing `(kind, handle)` from active tables
      * and enqueuing deferred GPU destruction.
      *

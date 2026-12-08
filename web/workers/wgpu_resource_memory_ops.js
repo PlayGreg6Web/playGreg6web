@@ -1166,6 +1166,9 @@
 
       let shadowReclaimedBytes = 0;
       if (underPressure) {
+        if (processor._textureReusePool && !processor._textureReusePool._destroyed && typeof processor._textureReusePool.trimToBytes === 'function') {
+          try { processor._textureReusePool.trimToBytes(0); } catch (_) {}
+        }
         if (this._fallbackWriteScratch) {
           this._fallbackWriteScratch = null;
         }

@@ -301,7 +301,6 @@ const {
   createInitialPresentState,
 } = wgpuPassDispatchMod;
 
-
 const wgpuWorkerResolversMod =
   resolveWgpuSiblingModule('PlayGta6WgpuWorkerResolvers', './wgpu_worker_resolvers.js') || {};
 const wgpuShaderPackBridgeMod =
@@ -406,7 +405,6 @@ const {
 } = wgpuProcessorLifecycleMod;
 
 const { createWgpuWorkerHandler } = wgpuWorkerMessageHandlerMod;
-
 
 class WgpuCommandProcessor {
   constructor(device, ctx, options = {}) {
@@ -1211,6 +1209,8 @@ class WgpuCommandProcessor {
       ? options.textureClearTracker
       : (typeof TextureClearTracker === 'function' ? new TextureClearTracker({ skipCleanClears: this._skipCleanTextureClears, fullSubresourceElisionOnly: options.fullSubresourceClearElisionOnly !== false }) : null);
     this.textureClearTracker = this._textureClearTracker;
+    this._disableTextureReusePool = options.disableTextureReusePool === true || options.textureReusePool === false || options.deferredDestroyEnabled === false;
+    this._textureReusePool = options.textureReusePool && typeof options.textureReusePool === 'object' ? options.textureReusePool : null; this._textureReusePoolOptions = options.textureReusePoolOptions && typeof options.textureReusePoolOptions === 'object' ? { ...options.textureReusePoolOptions } : null;
     if (typeof attachTextureTwinsToProcessor === 'function') attachTextureTwinsToProcessor(this, options);
     const _PassAliasResolver = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasResolver && globalThis.PlayGta6WgpuPassAliasResolver.PassAliasResolver) || wgpuPassAliasResolverMod.PassAliasResolver || null;
     this._passAliasResolver = (options.passAliasResolver && typeof options.passAliasResolver === 'object') ? options.passAliasResolver : (typeof _PassAliasResolver === 'function' ? new _PassAliasResolver(this.device) : null);

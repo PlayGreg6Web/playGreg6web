@@ -43,6 +43,7 @@
   const fallbackShadersMod = resolveSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
   const deviceRecoveryMod = resolveSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
   const resourceOpsMod = resolveSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
+  resolveSiblingModule('PlayGta6TextureReusePool', './texture_reuse_pool.js');
   const shaderPackBridgeMod = resolveSiblingModule('PlayGta6WgpuShaderPackBridge', './wgpu_shader_pack_bridge.js') || {};
   const telemetrySnapshotMod = resolveSiblingModule('PlayGta6WgpuTelemetrySnapshot', './wgpu_telemetry_snapshot.js') || {};
 

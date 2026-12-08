@@ -5745,13 +5745,23 @@
         }
       }
 
-      let texture;
-      try {
-        texture = p.device.createTexture(effectiveDescriptor);
-      } catch (err) {
-        const label = isV2 ? 'CreateTexture2' : 'CreateTexture';
-        this._error(`${label} ${id}: ${String(err && err.message ? err.message : err)}`);
-        return;
+      const reuseMod =
+        !bc3dFallback &&
+        ((typeof globalThis !== 'undefined' && globalThis.PlayGta6TextureReusePool) ||
+          (globalScope && globalScope.PlayGta6TextureReusePool) ||
+          null);
+      let texture = reuseMod && typeof reuseMod.tryAcquireForProcessor === 'function'
+        ? reuseMod.tryAcquireForProcessor(p, id, effectiveDescriptor)
+        : null;
+      const recycledFromPool = Boolean(texture);
+      if (!texture) {
+        try {
+          texture = p.device.createTexture(effectiveDescriptor);
+        } catch (err) {
+          const label = isV2 ? 'CreateTexture2' : 'CreateTexture';
+          this._error(`${label} ${id}: ${String(err && err.message ? err.message : err)}`);
+          return;
+        }
       }
       p.textures.set(id, texture);
       this._evictOldestTrackedTextureMeta();
@@ -5871,6 +5881,9 @@
             label: `textureView:${id}`,
           });
         }
+      }
+      if (recycledFromPool && reuseMod && typeof reuseMod.armRecycledTextureIfPending === 'function') {
+        reuseMod.armRecycledTextureIfPending(p, id, texture, true);
       }
       this.stats.created += 1;
       if (isV2) {

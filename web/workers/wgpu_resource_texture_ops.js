@@ -14,6 +14,8 @@
       COMBINED_DEPTH_STENCIL_ASPECT_FORMATS,
       DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS,
       FROZEN_VIEW_DIM_DESCS,
+      HIGH_LIVE_VRAM_PRESSURE_BYTES,
+      HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES,
       MAX_CACHED_VIEWS_PER_TEXTURE,
       PROMOTABLE_SHADER_GEOMETRY_BUFFER_USAGE,
       PROMOTED_SHADER_BUFFER_USAGE,
@@ -39,6 +41,44 @@
         srgbStorageViewPolicy || (root && root.PlayGta6SrgbStorageViewPolicy) || null
       );
     }
+
+    let _cachedReusePoolMod = null;
+    function getTextureReusePoolMod() {
+      if (_cachedReusePoolMod) return _cachedReusePoolMod;
+      let mod = (root && root.PlayGta6TextureReusePool) || (typeof globalThis !== 'undefined' && globalThis.PlayGta6TextureReusePool) || null;
+      if (!mod && typeof importScripts === 'function') {
+        try { importScripts('./texture_reuse_pool.js'); mod = (root && root.PlayGta6TextureReusePool) || (typeof globalThis !== 'undefined' && globalThis.PlayGta6TextureReusePool) || null; } catch (_) {}
+      }
+      if (!mod && typeof require === 'function') {
+        try { mod = require('./texture_reuse_pool.js'); } catch (_) {}
+      }
+      if (mod) _cachedReusePoolMod = mod;
+      return mod;
+    }
+
+    TargetProto._retireOrPoolDestroyedTexture = function _retireOrPoolDestroyedTexture(processor, id, existing, meta, byteSize) {
+      const reuseMod = getTextureReusePoolMod();
+      if (reuseMod && typeof reuseMod.tryReleaseForProcessor === 'function' && reuseMod.tryReleaseForProcessor(processor, id, existing, meta)) {
+        return true;
+      }
+      let retiredTex = false;
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.retire === 'function') {
+        retiredTex = Boolean(processor.resourceRegistry.retire('texture', id));
+        processor.resourceRegistry.retire('textureView', id);
+        if (processor.resourceRegistry._hasFenceDonePending && typeof processor.resourceRegistry.collectFenceDone === 'function') {
+          processor.resourceRegistry.collectFenceDone();
+        } else if (
+          retiredTex &&
+          typeof processor.resourceRegistry.collect === 'function' &&
+          processor._liveTextureBytes + processor._liveBufferBytes >= HIGH_LIVE_VRAM_PRESSURE_BYTES &&
+          processor.resourceRegistry._pendingRetireBytes >= HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES
+        ) {
+          processor.resourceRegistry.collect(false);
+        }
+      }
+      if (!retiredTex) processor._retireOrDestroyGpuResource(existing, byteSize);
+      return false;
+    };
 
     function bumpEpochTracked(processor) {
       if (!processor || typeof processor !== 'object') {
@@ -996,16 +1036,18 @@
 
       processor._destroyTextureIfPresent(id);
       const srgbPolicy = getSrgbPolicy();
-      let texture;
-      if (srgbPolicy && typeof srgbPolicy.createTextureWithSrgbStorageFallback === 'function') {
-        const created = srgbPolicy.createTextureWithSrgbStorageFallback(
-          processor.device,
-          effectiveDescriptor
-        );
-        texture = created.texture;
-        effectiveDescriptor = created.descriptor;
-      } else {
-        texture = processor.device.createTexture(effectiveDescriptor);
+      const reuseMod = getTextureReusePoolMod();
+      let texture = reuseMod && typeof reuseMod.tryAcquireForProcessor === 'function'
+        ? reuseMod.tryAcquireForProcessor(processor, id, effectiveDescriptor)
+        : null;
+      if (!texture) {
+        if (srgbPolicy && typeof srgbPolicy.createTextureWithSrgbStorageFallback === 'function') {
+          const created = srgbPolicy.createTextureWithSrgbStorageFallback(processor.device, effectiveDescriptor);
+          texture = created.texture;
+          effectiveDescriptor = created.descriptor;
+        } else {
+          texture = processor.device.createTexture(effectiveDescriptor);
+        }
       }
       if (texture && processor._textureViewCache) {
         processor._textureViewCache.delete(texture);
@@ -1104,6 +1146,10 @@
         typeof processor._textureClearTracker.registerTexture === 'function'
       ) {
         processor._textureClearTracker.registerTexture(id, entry);
+      }
+      const reuseMod = getTextureReusePoolMod();
+      if (reuseMod && typeof reuseMod.armRecycledTextureIfPending === 'function') {
+        reuseMod.armRecycledTextureIfPending(processor, id, texture, false);
       }
     };
 

@@ -1739,6 +1739,7 @@
       if (processor._textureTwins && typeof processor._textureTwins.onDeviceLost === 'function') {
         try { processor._textureTwins.onDeviceLost(); } catch (_) {}
       }
+      if (processor._textureReusePool && typeof processor._textureReusePool.onDeviceLost === 'function') { try { processor._textureReusePool.onDeviceLost(); } catch (_) {} }
       processor._clearPassCommands();
       return true;
     }
@@ -2834,6 +2835,7 @@
           // Ignore twin teardown errors during device reset.
         }
       }
+      if (processor._textureReusePool && typeof processor._textureReusePool.onDeviceLost === 'function') { try { processor._textureReusePool.onDeviceLost(); } catch (_) {} }
       processor._clearPassCommands();
       processor._clearPresentPassBindings();
       processor._frameBegunForIndex = -1;

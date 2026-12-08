@@ -30,7 +30,7 @@
   const LOW_RAM_PASS_ALIAS_BUFFER_BUDGET_BYTES = 64 * 1024 * 1024;
   const LOW_RAM_PASS_ALIAS_TEXTURE_BUDGET_BYTES = 32 * 1024 * 1024;
 
-  const AUX_POOL_NAMES = Object.freeze({ DETILE_SRC: 'detileSrc', PADDED_BUFFERS: 'paddedBuffers', PASS_ALIAS_SCRATCH: 'passAliasScratch' });
+  const AUX_POOL_NAMES = Object.freeze({ DETILE_SRC: 'detileSrc', PADDED_BUFFERS: 'paddedBuffers', PASS_ALIAS_SCRATCH: 'passAliasScratch', TEXTURE_REUSE: 'textureReusePool' });
   const PRESSURE_TARGET_RATIOS = Object.freeze({ normal: 1.0, low: 1.0, moderate: 0.5, high: 0.25, critical: 0.0 });
 
   let _cachedFallbackResMod = null;
@@ -252,6 +252,9 @@
           'default';
     const lowRam = isLowRamProfile(profileName);
     if (processor._passAliasResolver) applyPassAliasPoolProfile(processor._passAliasResolver, profileName);
+    if (processor._textureReusePool && !processor._textureReusePool._destroyed && typeof processor._textureReusePool.applyProfile === 'function') {
+      processor._textureReusePool.applyProfile(profileName);
+    }
     const rsExt = resolveRenderStateExtension(processor);
     const paddedBudget = lowRam ? LOW_RAM_PADDED_BUFFER_SOFT_BUDGET_BYTES : DEFAULT_PADDED_BUFFER_SOFT_BUDGET_BYTES;
     if (rsExt && !rsExt._hasExplicitPaddedBufferBudget) rsExt._paddedBufferSoftBudgetBytes = paddedBudget;
@@ -275,9 +278,13 @@
     const resolver = processor && processor._passAliasResolver;
     const passAliasBufferBytes = resolver && !resolver._destroyed ? getPoolLiveBytes(resolver._bufferPool) : 0;
     const passAliasTextureBytes = resolver && !resolver._destroyed ? getPoolLiveBytes(resolver._texturePool) : 0;
-    const auxPoolBytes = detileSrcBytes + paddedBufferBytes + passAliasBufferBytes + passAliasTextureBytes;
+    const reusePool = processor && processor._textureReusePool && !processor._textureReusePool._destroyed ? processor._textureReusePool : null;
+    const reuseStats = reusePool && typeof reusePool.getStats === 'function' ? reusePool.getStats() : null;
+    const textureReusePoolBytes = reuseStats ? nonNegativeInt(reuseStats.bytes, 0) : 0;
+    const auxPoolBytes = detileSrcBytes + paddedBufferBytes + passAliasBufferBytes + passAliasTextureBytes + textureReusePoolBytes;
     const breakdown = { detileSrcBytes, paddedBufferBytes, passAliasBufferBytes, passAliasTextureBytes };
-    return { auxPoolBytes, detileSrcBytes, paddedBufferBytes, passAliasBufferBytes, passAliasTextureBytes, breakdown };
+    if (reusePool !== null) breakdown.textureReusePoolBytes = textureReusePoolBytes;
+    return { auxPoolBytes, detileSrcBytes, paddedBufferBytes, passAliasBufferBytes, passAliasTextureBytes, textureReusePoolBytes, textureReusePool: reuseStats, breakdown };
   }
 
   function trimPaddedBuffersOnHandler(handler, currentFrame, maxIdleFrames, targetBytes) {
@@ -304,12 +311,16 @@
       const pRes = trimPaddedBuffersOnHandler(rsExt, frame, opts ? nonNegativeInt(opts.paddedIdleFrames, DEFAULT_PADDED_BUFFER_IDLE_FRAMES) : DEFAULT_PADDED_BUFFER_IDLE_FRAMES, 0);
       reclaimed += nonNegativeInt(pRes && pRes.reclaimedBytes, 0);
     }
+    if (processor._textureReusePool && !processor._textureReusePool._destroyed && typeof processor._textureReusePool.endFrame === 'function') {
+      const rRes = processor._textureReusePool.endFrame(frame);
+      reclaimed += nonNegativeInt(rRes && rRes.reclaimedBytes, 0);
+    }
     return reclaimed;
   }
 
   function trimAuxGpuPools(processor, options = null) {
     if (!processor || processor._destroyed) {
-      return { reclaimedBytes: 0, reclaimedCount: 0, detileSrcReclaimedBytes: 0, paddedBufferReclaimedBytes: 0, passAliasReclaimedBytes: 0 };
+      return { reclaimedBytes: 0, reclaimedCount: 0, detileSrcReclaimedBytes: 0, paddedBufferReclaimedBytes: 0, passAliasReclaimedBytes: 0, textureReuseReclaimedBytes: 0 };
     }
     const opts = options && typeof options === 'object' ? options : null;
     const level = opts && typeof opts.level === 'string' ? normalizePressureLevel(opts.level) : 'critical';
@@ -318,6 +329,7 @@
     let detileSrcReclaimedBytes = 0;
     let paddedBufferReclaimedBytes = 0;
     let passAliasReclaimedBytes = 0;
+    let textureReuseReclaimedBytes = 0;
     let reclaimedCount = 0;
     if (processor._stagingHelper && !processor._stagingHelper._destroyed && processor._stagingHelper._gpuDetileSrcBuffer) {
       detileSrcReclaimedBytes = trimDetileSrcBuffer(processor._stagingHelper, opts && typeof opts.detileTargetBytes === 'number' ? nonNegativeInt(opts.detileTargetBytes, 0) : 0, Boolean(processor._hasPendingGpuDetile));
@@ -337,14 +349,32 @@
       passAliasReclaimedBytes = nonNegativeInt(aRes && aRes.reclaimedBytes, 0);
       reclaimedCount += nonNegativeInt(aRes && aRes.evictedBuffers, 0) + nonNegativeInt(aRes && aRes.evictedTextures, 0);
     }
+    if (processor._textureReusePool && !processor._textureReusePool._destroyed && typeof processor._textureReusePool.trimToBytes === 'function') {
+      const rp = processor._textureReusePool;
+      const evBefore = nonNegativeInt(rp._evictions, 0);
+      const reuseTarget = opts && typeof opts.textureReuseTargetBytes === 'number' ? nonNegativeInt(opts.textureReuseTargetBytes, 0) : Math.floor(nonNegativeInt(rp._maxPoolBytes, 0) * ratio);
+      const frameActive = typeof processor._isFrameOrBatchActive === 'function' && processor._isFrameOrBatchActive();
+      textureReuseReclaimedBytes = nonNegativeInt(rp.trimToBytes(reuseTarget, { includePending: !frameActive }), 0);
+      reclaimedCount += Math.max(0, nonNegativeInt(rp._evictions, 0) - evBefore);
+    }
     return {
-      reclaimedBytes: detileSrcReclaimedBytes + paddedBufferReclaimedBytes + passAliasReclaimedBytes,
-      reclaimedCount, detileSrcReclaimedBytes, paddedBufferReclaimedBytes, passAliasReclaimedBytes,
+      reclaimedBytes: detileSrcReclaimedBytes + paddedBufferReclaimedBytes + passAliasReclaimedBytes + textureReuseReclaimedBytes,
+      reclaimedCount, detileSrcReclaimedBytes, paddedBufferReclaimedBytes, passAliasReclaimedBytes, textureReuseReclaimedBytes,
     };
   }
 
   function registerAuxMemoryPressurePools(processor, mp) {
     if (!processor || !mp || typeof mp.registerPool !== 'function') return false;
+    mp.registerPool({
+      name: AUX_POOL_NAMES.TEXTURE_REUSE, priority: 70,
+      getBytes: () => (processor._textureReusePool && !processor._textureReusePool._destroyed ? nonNegativeInt(processor._textureReusePool.totalBytes, 0) : 0),
+      trimToBytes: (targetBytes) => {
+        const rp = processor._textureReusePool;
+        if (!rp || rp._destroyed || typeof rp.trimToBytes !== 'function') return 0;
+        const frameActive = typeof processor._isFrameOrBatchActive === 'function' && processor._isFrameOrBatchActive();
+        return nonNegativeInt(rp.trimToBytes(targetBytes, { includePending: !frameActive }), 0);
+      },
+    });
     mp.registerPool({
       name: AUX_POOL_NAMES.DETILE_SRC, priority: 65,
       getBytes: () => (processor._stagingHelper && !processor._stagingHelper._destroyed ? nonNegativeInt(processor._stagingHelper._gpuDetileSrcBufferBytes, 0) : 0),
@@ -368,6 +398,7 @@
 
   function unregisterAuxMemoryPressurePools(mp) {
     if (!mp || typeof mp.unregisterPool !== 'function') return;
+    mp.unregisterPool(AUX_POOL_NAMES.TEXTURE_REUSE);
     mp.unregisterPool(AUX_POOL_NAMES.DETILE_SRC);
     mp.unregisterPool(AUX_POOL_NAMES.PADDED_BUFFERS);
     mp.unregisterPool(AUX_POOL_NAMES.PASS_ALIAS_SCRATCH);
