@@ -180,17 +180,17 @@
     else { views._u32[baseIdx] += delta; }
   }
 
-  function deliverSlabEntries(host, views, entries, mapped, doneAddrsScratch, doneCountsScratch) {
+  function deliverSlabEntryPhase(host, views, entries, mapped, doneAddrsScratch, doneCountsScratch, filterNonBlocking) {
     const memLen = views && views._u8 ? views._u8.byteLength : 0;
     const stats = host && host.readbackStats ? host.readbackStats : null;
-    const rbTrace = host && host._rbTrace ? host._rbTrace : null;
     let uniqueDoneCount = 0;
     let liveDelivered = 0;
     for (let i = 0, len = entries.length; i < len; i += 1) {
       const se = entries[i];
       if (!se || se.evicted) continue;
-      liveDelivered += 1;
       const req = se.req;
+      if (filterNonBlocking !== null && Boolean(req && req.nonBlocking === true) !== filterNonBlocking) continue;
+      liveDelivered += 1;
       let ok = false;
       if (mapped && views) {
         try { ok = copyEntryToGuestMemory(views, req, se.layout, mapped, se.slabOffset); } catch (_) { ok = false; }
@@ -216,6 +216,28 @@
     if (views && uniqueDoneCount > 0) {
       try { for (let i = 0; i < uniqueDoneCount; i += 1) bumpDoneAddr(views, doneAddrsScratch[i], doneCountsScratch[i]); } catch (_) {}
     }
+    return liveDelivered;
+  }
+
+  function deliverSlabEntries(host, views, entries, mapped, doneAddrsScratch, doneCountsScratch) {
+    let hasBlocking = false;
+    let hasNonBlocking = false;
+    for (let i = 0, len = entries.length; i < len; i += 1) {
+      const se = entries[i];
+      if (!se || se.evicted) continue;
+      if (se.req && se.req.nonBlocking === true) hasNonBlocking = true;
+      else hasBlocking = true;
+      if (hasBlocking && hasNonBlocking) break;
+    }
+    let liveDelivered = 0;
+    if (hasBlocking && hasNonBlocking) {
+      // Deliver & notify blocking entries first so guest waiters wake before non-blocking copies run.
+      liveDelivered += deliverSlabEntryPhase(host, views, entries, mapped, doneAddrsScratch, doneCountsScratch, false);
+      liveDelivered += deliverSlabEntryPhase(host, views, entries, mapped, doneAddrsScratch, doneCountsScratch, true);
+    } else {
+      liveDelivered = deliverSlabEntryPhase(host, views, entries, mapped, doneAddrsScratch, doneCountsScratch, null);
+    }
+    const rbTrace = host && host._rbTrace ? host._rbTrace : null;
     if (rbTrace) {
       for (let i = 0; i < liveDelivered; i += 1) rbTrace.noteDelivered();
     }
@@ -262,8 +284,10 @@
       }
       this._device = null;
       this._generation = 1;
-      this._activeSlab = null;
+      this._activeBlockingSlab = null;
+      this._activeNonBlockingSlab = null;
       this._sealedSlabs = [];
+      this._pendingBlockingCount = 0;
       this._guestViews = new GuestMemoryViewCache();
       this._doneAddrsScratch = [];
       this._doneCountsScratch = [];
@@ -271,8 +295,21 @@
       this._slabMapCalls = 0; this._singleBufferFallbacks = 0; this._oversizeFallbacks = 0;
     }
 
-    hasActiveSlabFor(encoder) {
-      return Boolean(this._activeSlab && this._activeSlab.encoder === encoder && this._activeSlab.buffer);
+    hasBlockingPending() {
+      return this._pendingBlockingCount > 0;
+    }
+
+    hasActiveSlabFor(encoder, nonBlocking) {
+      if (nonBlocking === true) {
+        return Boolean(this._activeNonBlockingSlab && this._activeNonBlockingSlab.encoder === encoder && this._activeNonBlockingSlab.buffer);
+      }
+      if (nonBlocking === false) {
+        return Boolean(this._activeBlockingSlab && this._activeBlockingSlab.encoder === encoder && this._activeBlockingSlab.buffer);
+      }
+      return Boolean(
+        (this._activeBlockingSlab && this._activeBlockingSlab.encoder === encoder && this._activeBlockingSlab.buffer) ||
+          (this._activeNonBlockingSlab && this._activeNonBlockingSlab.encoder === encoder && this._activeNonBlockingSlab.buffer)
+      );
     }
 
     shouldUseSlab(host, encoder, stagingSize) {
@@ -289,12 +326,21 @@
       return false;
     }
 
-    sealActiveSlab() {
-      if (!this._activeSlab) return;
-      this._activeSlab.sealed = true;
-      this._activeSlab.encoder = null;
-      this._sealedSlabs.push(this._activeSlab);
-      this._activeSlab = null;
+    _sealSlabSlot(nonBlocking) {
+      const slab = nonBlocking ? this._activeNonBlockingSlab : this._activeBlockingSlab;
+      if (!slab) return;
+      slab.sealed = true;
+      slab.encoder = null;
+      this._sealedSlabs.push(slab);
+      if (nonBlocking) this._activeNonBlockingSlab = null;
+      else this._activeBlockingSlab = null;
+    }
+
+    sealActiveSlab(nonBlocking) {
+      if (nonBlocking === true) { this._sealSlabSlot(true); return; }
+      if (nonBlocking === false) { this._sealSlabSlot(false); return; }
+      this._sealSlabSlot(false);
+      this._sealSlabSlot(true);
     }
 
     allocate(device, encoder, req, layout, alignment = BUFFER_OFFSET_ALIGNMENT) {
@@ -307,19 +353,24 @@
       if (this._device !== null && this._device !== device) this.destroyAll();
       this._device = device;
       const align = alignment >= TEXTURE_OFFSET_ALIGNMENT ? TEXTURE_OFFSET_ALIGNMENT : BUFFER_OFFSET_ALIGNMENT;
-      let slab = this._activeSlab;
+      const isNonBlocking = Boolean(req.nonBlocking);
+      let slab = isNonBlocking ? this._activeNonBlockingSlab : this._activeBlockingSlab;
       if (slab) {
-        const offset = slab.encoder === encoder ? alignUp(slab.usedBytes, align) : -1;
+        const offset = slab.encoder === encoder && slab.nonBlocking === isNonBlocking ? alignUp(slab.usedBytes, align) : -1;
         if (offset >= 0 && offset + copyBytes <= slab.capacity) {
           slab.usedBytes = alignUp(offset + copyBytes, BUFFER_OFFSET_ALIGNMENT);
           const slabEntry = { req, layout, slabOffset: offset, evicted: false };
           slab.entries.push(slabEntry);
           slab.liveCount += 1;
+          if (!isNonBlocking) {
+            slab.blockingLiveCount += 1;
+            this._pendingBlockingCount += 1;
+          }
           this._batchedEntries += 1;
           this._batchedBytes += copyBytes;
           return { slab, buffer: slab.buffer, offset, slabEntry };
         }
-        this.sealActiveSlab();
+        this._sealSlabSlot(isNonBlocking);
       }
       const slabSize = selectSlabSize(copyBytes, this._minSlabBytes, this._maxSlabBytes);
       if (slabSize <= 0) { this._oversizeFallbacks += 1; return null; }
@@ -333,9 +384,15 @@
       const slabEntry = { req, layout, slabOffset: 0, evicted: false };
       slab = {
         buffer, capacity, usedBytes: alignUp(copyBytes, BUFFER_OFFSET_ALIGNMENT), encoder,
-        entries: [slabEntry], liveCount: 1, generation: this._generation, sealed: false, _started: false,
+        nonBlocking: isNonBlocking, entries: [slabEntry], liveCount: 1,
+        blockingLiveCount: isNonBlocking ? 0 : 1,
+        generation: this._generation, sealed: false, _started: false,
       };
-      this._activeSlab = slab;
+      if (isNonBlocking) this._activeNonBlockingSlab = slab;
+      else {
+        this._activeBlockingSlab = slab;
+        this._pendingBlockingCount += 1;
+      }
       this._slabsOpened += 1;
       this._batchedEntries += 1;
       this._batchedBytes += copyBytes;
@@ -346,9 +403,14 @@
       if (!slab || !slabEntry || slabEntry.evicted) return;
       slabEntry.evicted = true;
       slab.liveCount = Math.max(0, slab.liveCount - 1);
+      if (!(slabEntry.req && slabEntry.req.nonBlocking === true)) {
+        slab.blockingLiveCount = Math.max(0, (slab.blockingLiveCount || 0) - 1);
+        this._pendingBlockingCount = Math.max(0, this._pendingBlockingCount - 1);
+      }
       if (slab.liveCount === 0) {
         const destroyFn = typeof safeDestroy === 'function' ? safeDestroy : defaultSafeDestroy;
-        if (this._activeSlab === slab) this._activeSlab = null;
+        if (this._activeBlockingSlab === slab) this._activeBlockingSlab = null;
+        else if (this._activeNonBlockingSlab === slab) this._activeNonBlockingSlab = null;
         else { const idx = this._sealedSlabs.indexOf(slab); if (idx >= 0) this._sealedSlabs.splice(idx, 1); }
         destroyFn(slab.buffer);
         slab.buffer = null; slab.encoder = null;
@@ -360,16 +422,33 @@
       const destroyFn = typeof safeDestroy === 'function' ? safeDestroy : defaultSafeDestroy;
       const mapRead = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
       this.sealActiveSlab();
+      // Pass 0: start blocking slabs & single-buffer readbacks first so their mapAsync IPCs lead.
       for (let i = 0, len = entries.length; i < len; i += 1) {
         const entry = entries[i];
         if (!entry) continue;
-        entry.encoder = null;
         const slab = entry.slab;
         if (slab) {
+          if (slab.nonBlocking === true) continue;
+          if (!slab._started) { slab._started = true; this._launchSlab(host, slab, submitted, mapRead, destroyFn); }
+          continue;
+        }
+        if (entry.req && entry.req.nonBlocking === true) continue;
+        entry.encoder = null;
+        this._launchSingleEntry(host, entry, submitted, mapRead, stagingPool, destroyFn);
+      }
+      // Pass 1: start non-blocking slabs & single-buffer readbacks and detach all slab references.
+      for (let i = 0, len = entries.length; i < len; i += 1) {
+        const entry = entries[i];
+        if (!entry) continue;
+        const slab = entry.slab;
+        if (slab) {
+          entry.encoder = null;
           entry.slab = null; entry.slabEntry = null;
           if (!slab._started) { slab._started = true; this._launchSlab(host, slab, submitted, mapRead, destroyFn); }
           continue;
         }
+        if (!(entry.req && entry.req.nonBlocking === true)) continue;
+        entry.encoder = null;
         this._launchSingleEntry(host, entry, submitted, mapRead, stagingPool, destroyFn);
       }
       this._sealedSlabs.length = 0;
@@ -418,6 +497,10 @@
 
     _launchSlab(host, slab, submitted, mapRead, destroyFn) {
       const { buffer, usedBytes, capacity, generation: slabGen, entries: slabEntries } = slab;
+      if (slab.blockingLiveCount > 0) {
+        this._pendingBlockingCount = Math.max(0, this._pendingBlockingCount - slab.blockingLiveCount);
+        slab.blockingLiveCount = 0;
+      }
       slab.buffer = null; slab.encoder = null;
       if (slab.liveCount <= 0) { if (buffer) destroyFn(buffer); return; }
       if (!submitted || !buffer || usedBytes <= 0 || typeof buffer.mapAsync !== 'function') {
@@ -454,15 +537,20 @@
 
     destroyAll(safeDestroy = defaultSafeDestroy) {
       const destroyFn = typeof safeDestroy === 'function' ? safeDestroy : defaultSafeDestroy;
-      if (this._activeSlab) {
-        destroyFn(this._activeSlab.buffer);
-        this._activeSlab.buffer = null; this._activeSlab.encoder = null; this._activeSlab = null;
+      if (this._activeBlockingSlab) {
+        destroyFn(this._activeBlockingSlab.buffer);
+        this._activeBlockingSlab.buffer = null; this._activeBlockingSlab.encoder = null; this._activeBlockingSlab = null;
+      }
+      if (this._activeNonBlockingSlab) {
+        destroyFn(this._activeNonBlockingSlab.buffer);
+        this._activeNonBlockingSlab.buffer = null; this._activeNonBlockingSlab.encoder = null; this._activeNonBlockingSlab = null;
       }
       for (let i = 0; i < this._sealedSlabs.length; i += 1) {
         const s = this._sealedSlabs[i];
         if (s && s.buffer) { destroyFn(s.buffer); s.buffer = null; s.encoder = null; }
       }
       this._sealedSlabs.length = 0;
+      this._pendingBlockingCount = 0;
       if (this._pool && typeof this._pool.destroyAll === 'function') this._pool.destroyAll(destroyFn);
       this._guestViews.clear(); this._device = null; this._generation += 1;
     }

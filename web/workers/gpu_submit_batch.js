@@ -89,12 +89,37 @@
       cutBefore('onSubmittedWorkDone', 'workDone');
     }
 
-    /** Holds one finished chunk; submits the batch once it holds `maxBuffers`. */
-    defer(cb) {
+    /** Returns true when the attached processor has any pending blocking recorded readback. */
+    hasBlockingRecordedReadbacks() {
+      const processor = this._processor;
+      if (!processor) return false;
+      const rbBatcher = processor._readbackSlabBatcher;
+      if (rbBatcher && typeof rbBatcher.hasBlockingPending === 'function' && rbBatcher.hasBlockingPending()) {
+        return true;
+      }
+      const list = processor._recordedReadbacks;
+      if (!Array.isArray(list) || list.length === 0) return false;
+      for (let i = 0, len = list.length; i < len; i += 1) {
+        const entry = list[i];
+        if (entry && !(entry.req && entry.req.nonBlocking === true)) return true;
+      }
+      return false;
+    }
+
+    /** Holds one finished chunk; submits immediately on blocking readback or once full. */
+    defer(cb, hasBlockingReadback = false) {
       this.pending.push(cb);
       this.stats.chunks += 1;
       this.totals.chunks += 1;
-      if (this.pending.length >= this.maxBuffers) this.flush('full');
+      if (hasBlockingReadback === true) {
+        this.flush('readback');
+        return true;
+      }
+      if (this.pending.length >= this.maxBuffers) {
+        this.flush('full');
+        return true;
+      }
+      return false;
     }
 
     /** Runs `fn` with queue writes allowed ahead of the held buffers. */
@@ -130,7 +155,7 @@
       ) {
         return;
       }
-      if (reason !== 'full' && reason !== 'end' && reason !== 'destroy') {
+      if (reason !== 'full' && reason !== 'readback' && reason !== 'end' && reason !== 'destroy') {
         const ps = processor._presentState;
         const openEnc = ps && ps.encoder && ps.encoder !== ps.lastFinishedEncoder ? ps.encoder : null;
         if (openEnc) {
@@ -148,8 +173,8 @@
       this.pending = [];
       this.stats.submits += 1;
       this.totals.submits += 1;
-      this.stats.cuts[reason] += 1;
-      this.totals.cuts[reason] += 1;
+      this.stats.cuts[reason] = (this.stats.cuts[reason] || 0) + 1;
+      this.totals.cuts[reason] = (this.totals.cuts[reason] || 0) + 1;
       this._maybeEmit();
       return list;
     }

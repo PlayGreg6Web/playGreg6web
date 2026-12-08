@@ -608,7 +608,7 @@ test('mixed slab counts only blocking entries in _inFlightBlockingReadbackMaps a
   srcBuf.contents.fill(0x33);
   proc.buffers.set(1, srcBuf);
 
-  // Mixed slab: 2 non-blocking + 2 blocking readbacks in ONE Present -> 1 slab map, 2 blocking entries.
+  // Isolated slabs: 2 non-blocking + 2 blocking readbacks in ONE Present -> 2 slab maps (1 blocking w/ 2 entries + 1 non-blocking).
   proc.executeCommandBuffer(concatBytes(
     makeReadbackBufferPkt({ seq: 1, bufferId: 1, size: 8, dstAddr: 128, doneAddr: 64, flags: GPU_PACKET_FLAG_NON_BLOCKING_READBACK }),
     makeReadbackBufferPkt({ seq: 2, bufferId: 1, size: 8, dstAddr: 144, doneAddr: 64, flags: 0 }),
@@ -616,13 +616,14 @@ test('mixed slab counts only blocking entries in _inFlightBlockingReadbackMaps a
     makeReadbackBufferPkt({ seq: 4, bufferId: 1, size: 8, dstAddr: 176, doneAddr: 64, flags: 0 }),
     encodePacket(OPCODES.PRESENT),
   ));
-  assert.equal(proc._inFlightReadbackMaps, 1);
+  assert.equal(proc._inFlightReadbackMaps, 2);
   assert.equal(proc._inFlightBlockingReadbackMaps, 2);
-  assert.equal(proc._inFlightNonBlockingReadbackMaps, 0);
+  assert.equal(proc._inFlightNonBlockingReadbackMaps, 1);
   gpu.resolveAllMaps();
   await tick();
   assert.equal(proc._inFlightReadbackMaps, 0);
   assert.equal(proc._inFlightBlockingReadbackMaps, 0);
+  assert.equal(proc._inFlightNonBlockingReadbackMaps, 0);
 
   // Device-loss reset zeroes all three counters cleanly.
   proc.executeCommandBuffer(

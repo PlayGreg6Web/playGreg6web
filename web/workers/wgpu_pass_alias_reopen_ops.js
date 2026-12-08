@@ -650,7 +650,8 @@
         try {
           if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('chunk');
           if (batcher) {
-            batcher.defer(chunkCb);
+            const hasBlockingRb = typeof batcher.hasBlockingRecordedReadbacks === 'function' && batcher.hasBlockingRecordedReadbacks();
+            batcher.defer(chunkCb, hasBlockingRb);
           } else if (submitSingleCommandBuffer) {
             submitSingleCommandBuffer(device.queue, chunkCb, this._scratchSubmitList, true);
             chunkSubmitted = true;

@@ -120,7 +120,7 @@
       processor._deferWriteBufferShadowMirror = deferWriteShadow;
       processor._drainIntoPresents += processor._dispatchPacket(opcode, view, payloadOffset, payloadBytes);
       processor._deferWriteBufferShadowMirror = false;
-      if (processor._deviceRecovering) {
+      if (processor._deviceRecovering || processor._readbackFlushWanted) {
         return false;
       }
       return true;
@@ -210,7 +210,7 @@
                 ? res.remainingBytes
                 : 0;
             lastRemainingBytes = remainingBytes;
-            if (batchBytes <= 0 || remainingBytes <= 0) {
+            if (batchBytes <= 0 || remainingBytes <= 0 || processor._readbackFlushWanted) {
               break;
             }
             // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
@@ -225,12 +225,9 @@
         if (!stoppedBySlicer || !ringHasUnreadBytes(processor.ring, lastRemainingBytes) || processor._readbackFlushWanted) {
           flushCoalescedBufferWrites(processor);
         }
+        // #2419: Always flush blocking readbacks immediately; never defer when ringHasUnreadBytes.
         if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
-          if (!stoppedBySlicer && ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
-            processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
-          } else {
-            processor._flushReadbacksNow();
-          }
+          processor._flushReadbacksNow();
         }
         if (reuseResult) {
           const out = processor._drainRingResultScratch;
@@ -272,7 +269,7 @@
                 ? res.remainingBytes
                 : 0;
             lastRemainingBytes = remainingBytes;
-            if (batchBytes <= 0 || remainingBytes <= 0) {
+            if (batchBytes <= 0 || remainingBytes <= 0 || processor._readbackFlushWanted) {
               break;
             }
             // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
@@ -287,12 +284,9 @@
         if (!stoppedBySlicer || !ringHasUnreadBytes(processor.ring, lastRemainingBytes) || processor._readbackFlushWanted) {
           flushCoalescedBufferWrites(processor);
         }
+        // #2419: Always flush blocking readbacks immediately; never defer when ringHasUnreadBytes.
         if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
-          if (!stoppedBySlicer && ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
-            processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
-          } else {
-            processor._flushReadbacksNow();
-          }
+          processor._flushReadbacksNow();
         }
         if (reuseResult) {
           const out = processor._drainRingResultScratch;
@@ -327,11 +321,7 @@
       }
       flushCoalescedBufferWrites(processor);
       if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
-        if (ringHasUnreadBytes(processor.ring, 0)) {
-          processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
-        } else {
-          processor._flushReadbacksNow();
-        }
+        processor._flushReadbacksNow();
       }
       if (reuseResult) {
         const out = processor._drainRingResultScratch;
