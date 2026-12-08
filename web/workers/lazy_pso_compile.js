@@ -98,13 +98,13 @@
     }
 
     /**
-     * Title compile work for the warm list's "is the title busy" check: with the policy on, held
-     * speculative jobs do not count.
+     * Title compile work for the warm list's "is the title busy" check: with the policy on, neither
+     * held nor in-flight unproven speculative PSOs pause proven warm-list prewarming.
      */
     isDemandBusy(cache) {
       if (!cache) return false;
       if (!this.enabled) return (cache._inFlight | 0) > 0 || (cache._queue && cache._queue.length > 0);
-      return this._isDemandActive(cache) || (cache._speculativeInFlight | 0) > 0;
+      return this._isDemandActive(cache);
     }
 
     /**

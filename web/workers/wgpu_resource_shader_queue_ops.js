@@ -48,6 +48,7 @@
     // pump ran one compile per worker task: ~1.4 compute modules/s, 500+ pipelines stuck > 60 s.
     const URGENT_COMPUTE_AGE_MS = 2000;
     const URGENT_COMPUTE_SYNC_PER_SLICE = 4;
+    const MAX_DEMAND_CAPACITY_BYPASS_ACTIVE = 2;
 
     function isUrgentComputeJob(job, nowMs) {
       if (!job || isGraphicsJob(job)) return false;
@@ -55,6 +56,14 @@
       if (bytes >= DEFAULT_MEGA_SHADER_COMPILE_BYTES) return false;
       const age = getJobAgeMs(job, nowMs);
       return age >= DEFAULT_NON_MEGA_STARVATION_AGE_MS || (job.demandPromoted === true && age >= URGENT_COMPUTE_AGE_MS);
+    }
+
+    function isDemandCapacityBypassJob(processor, job) {
+      if (!job || job.demandPromoted !== true) return false;
+      if (processor._slotAwaitedRangedShaders && processor._slotAwaitedRangedShaders.size > 0) return false;
+      if (processor._activeRangedShaderCompiles >= MAX_DEMAND_CAPACITY_BYPASS_ACTIVE) return false;
+      const bytes = typeof job.byteLength === 'number' ? job.byteLength : Number.MAX_SAFE_INTEGER;
+      return bytes < DEFAULT_MEGA_SHADER_COMPILE_BYTES;
     }
 
     function pumpStats(processor) {
@@ -406,7 +415,12 @@
           seq: ++processor._rangedShaderCompileSeq,
           enqueuedMs: typeof processor._getNowMs === 'function' ? processor._getNowMs() : Date.now(),
         });
-        processor._pumpRangedShaderCompileQueue();
+        processor._inSyncRangedEnqueue = true;
+        try {
+          processor._pumpRangedShaderCompileQueue();
+        } finally {
+          processor._inSyncRangedEnqueue = false;
+        }
       });
     };
 
@@ -1114,9 +1128,20 @@
         // capacity so shader compiles and pipeline compiles never pile up on Dawn simultaneously,
         // bounded by `_maxPipelineCapacityYieldMs` (or extended backoff for mega-shaders / stalls)
         // so slow compiles never starve Present or fence readbacks.
-        if (nextUrgent) stats.urgentBypasses += 1;
+        const nextDemandCapacityBypass =
+          !nextUrgent && isDemandCapacityBypassJob(processor, nextJob);
+        if (
+          nextDemandCapacityBypass &&
+          processor._inSyncRangedEnqueue === true &&
+          processor._isAsyncPipelineCacheAtCapacity()
+        ) {
+          processor._scheduleRangedShaderCompilePump(false);
+          return;
+        }
+        if (nextUrgent || nextDemandCapacityBypass) stats.urgentBypasses += 1;
         if (
           !nextUrgent &&
+          !nextDemandCapacityBypass &&
           !this._nextRangedShaderIsSlotAwaited(processor) &&
           (processor._isAsyncPipelineCacheAtCapacity() ||
             (nextIsMega && this._hasAsyncPipelineWork(processor)))

@@ -95,6 +95,10 @@
     'PlayGta6PipelinePassCompatAsync',
     './pipeline_pass_compat_async.js'
   );
+  const warmHandoff = resolveSiblingModule(
+    'PlayGta6PipelineWarmHandoff',
+    './pipeline_warm_handoff.js'
+  );
 
   function attachPatchedShaderMeta(mod, hash, code) {
     if (deferredStageWaiter && typeof deferredStageWaiter.attachPg6ShaderMeta === 'function') {
@@ -3106,7 +3110,12 @@
 
   function isAutoDedupeShaderEntry(entry) {
     if (!entry || typeof entry !== 'object') return false;
-    if (entry.source === 'pack' || entry.source === 'builtin' || entry.source === 'fallback') {
+    if (
+      entry.source === 'pack' ||
+      entry.source === 'builtin' ||
+      entry.source === 'fallback' ||
+      (entry.lazyRanged && !entry.oversizedRejected && !entry.rangedFailed)
+    ) {
       return true;
     }
     return isSynthesizedMeshDrawVertexShader(entry, null);
@@ -3145,6 +3154,10 @@
       return `M${getDedupeWeakId(stageModule)}:${ep}`;
     }
     if (entry) {
+      const lazyPackHash = warmHandoff ? warmHandoff.encodeLazyRangedPackHash(entry) : '';
+      if (lazyPackHash.length > 0) {
+        return `P:${lazyPackHash}:${ep}`;
+      }
       if (
         entry.source === 'pack' &&
         !entry.pendingRanged &&
@@ -3412,7 +3425,9 @@
       const shaderMap = proc && proc.shaderModules;
       const vsEntry = shaderMap ? shaderMap.get(vsId) || null : null;
       const fsEntry = fsId !== 0 && shaderMap ? shaderMap.get(fsId) || null : null;
+      const warmHasStages = Boolean(warmHandoff && warmHandoff.hasBuiltForStages(handler, vsEntry, fsEntry));
       if (
+        !warmHasStages &&
         vsEntry &&
         (fsId === 0 || fsEntry) &&
         (isDeferredLazyPackShaderEntry(vsEntry) || isDeferredLazyPackShaderEntry(fsEntry))
@@ -3584,6 +3599,12 @@
       wgslBindings:
         autoLayoutInfo && Array.isArray(autoLayoutInfo.wgslBindings) ? autoLayoutInfo.wgslBindings : [],
     };
+    const warmBuilt = warmHandoff ? warmHandoff.tryAcquireWarmBuilt(handler, 'render', descriptor) : null;
+    if (warmBuilt) {
+      warmHandoff.clearPendingAsyncForWarmInstall(handler, asyncCache, 'render', id, unpinTokenIfOwned, invalidatePassCompatibleRenderPipelines);
+      handler._installRenderPipeline(id, warmBuilt, descriptor, info);
+      return true;
+    }
     if (asyncCache) {
       return handler._compileRenderPipelineAsync(asyncCache, id, descriptor, info);
     }
@@ -4294,7 +4315,8 @@
     if (canDeferQueuedShaderMaterialization(asyncCache)) {
       const proc = handler.processor;
       const csEntry = proc && proc.shaderModules ? proc.shaderModules.get(csId) || null : null;
-      if (isDeferredLazyPackShaderEntry(csEntry)) {
+      const warmHasStages = Boolean(warmHandoff && warmHandoff.hasBuiltForStages(handler, csEntry, null));
+      if (!warmHasStages && isDeferredLazyPackShaderEntry(csEntry)) {
         const layout = handler._layoutFor(layoutId);
         if (!layout) return false;
         const deferredDedupeKey = shouldAutoDedupePipeline(handler, asyncCache, 'compute', csId, 0)
@@ -4398,6 +4420,12 @@
     const built = buildComputePipelineState(handler, id, csId, layoutId);
     if (!built) return false;
     const { descriptor, info } = built;
+    const warmBuilt = warmHandoff ? warmHandoff.tryAcquireWarmBuilt(handler, 'compute', descriptor) : null;
+    if (warmBuilt) {
+      warmHandoff.clearPendingAsyncForWarmInstall(handler, asyncCache, 'compute', id, unpinTokenIfOwned, invalidatePassCompatibleRenderPipelines);
+      handler._installComputePipeline(id, warmBuilt, info);
+      return true;
+    }
     const csEntryForSync =
       asyncCache && handler.processor && handler.processor.shaderModules
         ? handler.processor.shaderModules.get(csId) || null
@@ -4603,42 +4631,40 @@
     );
     const descriptor = built.descriptor;
     const fallbackDescriptor = wgslBindings.length > 0 ? { ...descriptor, layout: 'auto' } : null;
-    handler._compilePipelineAsync(
-      asyncCache,
-      'compute',
-      id,
-      descriptor,
-      fallbackDescriptor,
-      (pipeline, retried) => {
-        const usedFallback = retried && fallbackDescriptor !== null;
-        if (usedFallback) {
-          // The reflected layouts no longer describe this pipeline; use its 'auto' layouts.
-          if (proc._computePipelineBindGroupLayouts) proc._computePipelineBindGroupLayouts.delete(id);
-          handler.telemetry.autoLayoutFallbacks += 1;
-          handler._recordTelemetryWarningOnce(
-            `async-auto-layout:compute:${id}:v1`,
-            `compute pipeline ${id}: reflected layout rejected by async compile; using layout:'auto'`
-          );
-        }
-        proc._registerComputePipelineV1(id, pipeline);
-        handler._invalidateRemappedBindGroupsForPipeline(id, true);
-        handler.computePipelineMeta.set(id, {
-          id,
-          csId,
-          layoutId: 0,
-          entryPoint: inspected ? inspected.entryPoint : DEFAULT_ENTRY_POINTS.compute,
-          hasComputeAttr: Boolean(inspected && inspected.hasComputeAttr),
-          autoLayoutRemap: usedFallback,
-          wgslBindings: usedFallback ? wgslBindings : [],
-          wgslBindingsByGroup: usedFallback && csPreParsed ? csPreParsed.byGroup : undefined,
-          wgslMaxReachableGroup: usedFallback && csPreParsed ? csPreParsed.maxReachableGroup : undefined,
-          wgslHadDeadDeclsByGroup: usedFallback && csPreParsed ? csPreParsed.hadDeadDeclsByGroup : undefined,
-        });
-        handler.telemetry.computePipelineCount += 1;
-      },
-      csId,
-      0
-    );
+    const installV1 = (pipeline, retried) => {
+      const usedFallback = retried && fallbackDescriptor !== null;
+      if (usedFallback) {
+        // The reflected layouts no longer describe this pipeline; use its 'auto' layouts.
+        if (proc._computePipelineBindGroupLayouts) proc._computePipelineBindGroupLayouts.delete(id);
+        handler.telemetry.autoLayoutFallbacks += 1;
+        handler._recordTelemetryWarningOnce(
+          `async-auto-layout:compute:${id}:v1`,
+          `compute pipeline ${id}: reflected layout rejected by async compile; using layout:'auto'`
+        );
+      }
+      proc._registerComputePipelineV1(id, pipeline);
+      handler._invalidateRemappedBindGroupsForPipeline(id, true);
+      handler.computePipelineMeta.set(id, {
+        id,
+        csId,
+        layoutId: 0,
+        entryPoint: inspected ? inspected.entryPoint : DEFAULT_ENTRY_POINTS.compute,
+        hasComputeAttr: Boolean(inspected && inspected.hasComputeAttr),
+        autoLayoutRemap: usedFallback,
+        wgslBindings: usedFallback ? wgslBindings : [],
+        wgslBindingsByGroup: usedFallback && csPreParsed ? csPreParsed.byGroup : undefined,
+        wgslMaxReachableGroup: usedFallback && csPreParsed ? csPreParsed.maxReachableGroup : undefined,
+        wgslHadDeadDeclsByGroup: usedFallback && csPreParsed ? csPreParsed.hadDeadDeclsByGroup : undefined,
+      });
+      handler.telemetry.computePipelineCount += 1;
+    };
+    const warmBuilt = warmHandoff ? warmHandoff.tryAcquireWarmBuilt(handler, 'compute', descriptor) : null;
+    if (warmBuilt) {
+      warmHandoff.clearPendingAsyncForWarmInstall(handler, asyncCache, 'compute', id, unpinTokenIfOwned, invalidatePassCompatibleRenderPipelines);
+      installV1(warmBuilt, false);
+      return true;
+    }
+    handler._compilePipelineAsync(asyncCache, 'compute', id, descriptor, fallbackDescriptor, installV1, csId, 0);
     return true;
   }
 

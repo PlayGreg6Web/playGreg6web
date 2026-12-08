@@ -30,6 +30,8 @@
 
   const KIND_ANY_TEXTURE = KIND_TEXTURE | KIND_VIEW;
   const KIND_ANY_PIPELINE = KIND_PIPELINE | KIND_COMPUTE_PIPELINE | KIND_PENDING_RANGED_PIPELINE;
+  const KIND_BG_ENTRY_RESOURCE =
+    KIND_BUFFER | KIND_TEXTURE | KIND_VIEW | KIND_SAMPLER | KIND_BIND_GROUP_LAYOUT;
   const KIND_ALL = 0xffff;
 
   const KIND_NAME_TO_MASK = Object.freeze(
@@ -195,14 +197,21 @@
     TargetProto[methodName] = wrapped;
   }
 
+  function markProcessorResourceKind(processor, id, kindMask) {
+    if (!processor || typeof processor !== 'object' || typeof id !== 'number' || id < 0) return;
+    getOrCreateProcessorKindIndex(processor).mark(id, kindMask);
+  }
+
   function wrapPendingRangedPipeline(TargetProto) {
     const orig = TargetProto.registerPendingRangedPipeline;
     if (typeof orig !== 'function' || orig._playGta6KindWrapped) return;
     const wrapped = function kindTrackedPendingRangedPipeline(processor, id, kind) {
       const result = orig.apply(this, arguments);
       if (processor && typeof id === 'number') {
-        const baseMask = kind === 'compute' ? KIND_COMPUTE_PIPELINE : KIND_PIPELINE;
-        const markMask = result ? (baseMask | KIND_PENDING_RANGED_PIPELINE) : baseMask;
+        const baseMask =
+          kind === 'compute' || kind === 'compute2' ? KIND_COMPUTE_PIPELINE : KIND_PIPELINE;
+        const isPending = Boolean(result && (result === true || result.pending));
+        const markMask = isPending ? (baseMask | KIND_PENDING_RANGED_PIPELINE) : baseMask;
         getOrCreateProcessorKindIndex(processor).mark(id, markMask);
       }
       return result;
@@ -232,10 +241,10 @@
     KIND_SHADER_MODULE, KIND_QUERY_SET, KIND_SWAPCHAIN, KIND_VIEW,
     KIND_TEXTURE_VIEW, KIND_EXTRA_META, KIND_COMPUTE_PIPELINE,
     KIND_PIPELINE_LAYOUT, KIND_PENDING_RANGED_PIPELINE,
-    KIND_ANY_TEXTURE, KIND_ANY_PIPELINE, KIND_ALL,
+    KIND_ANY_TEXTURE, KIND_ANY_PIPELINE, KIND_BG_ENTRY_RESOURCE, KIND_ALL,
     KIND_NAME_TO_MASK, REGISTRY_KIND_BITS, REGISTRY_KIND_NAMES,
     kindNameToMask, ResourceKindIndex, createResourceKindIndex,
-    getOrCreateProcessorKindIndex, wrapWgpuResourceOpsCreateMethods,
+    getOrCreateProcessorKindIndex, markProcessorResourceKind, wrapWgpuResourceOpsCreateMethods,
   });
 
   if (typeof globalThis !== 'undefined') globalThis.PlayGta6ResourceKindIndex = api;

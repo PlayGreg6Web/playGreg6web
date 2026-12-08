@@ -32,8 +32,28 @@
   let cachedPipelineCodec = null;
   let cachedPassPerfHelpers = null;
   let cachedBindGroupAliasSummary = null;
+  let cachedPassAliasPreflight = null;
   const _scratchV1TexOwner = { texObj: null, texId: 0 };
-  const _immediateReadTexScratch = { desc: null, ps: null, count: 0, texObjs: [], texIds: [] };
+  const _immediateReadTexScratch = { desc: null, ps: null, count: 0, texObjs: [], texIds: [], entries: [] };
+
+  function resolvePassAliasPreflight() {
+    if (cachedPassAliasPreflight !== null) return cachedPassAliasPreflight;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasPreflight) {
+      return (cachedPassAliasPreflight = globalThis.PlayGta6WgpuPassAliasPreflight);
+    }
+    if (root && root.PlayGta6WgpuPassAliasPreflight) {
+      return (cachedPassAliasPreflight = root.PlayGta6WgpuPassAliasPreflight);
+    }
+    if (typeof importScripts === 'function') {
+      try { importScripts('./wgpu_pass_alias_preflight.js'); } catch (_) {}
+      const loaded = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasPreflight) || (root && root.PlayGta6WgpuPassAliasPreflight) || null;
+      if (loaded) return (cachedPassAliasPreflight = loaded);
+    }
+    if (typeof require === 'function') {
+      try { const m = require('./wgpu_pass_alias_preflight.js'); if (m) return (cachedPassAliasPreflight = m); } catch (_) {}
+    }
+    return null;
+  }
 
   function resolveBindGroupAliasSummary() {
     if (cachedBindGroupAliasSummary !== null) return cachedBindGroupAliasSummary;
@@ -62,7 +82,7 @@
 
   function clearImmediateReadTexScratch() {
     const n = _immediateReadTexScratch.count;
-    for (let k = 0; k < n; k += 1) _immediateReadTexScratch.texObjs[k] = null;
+    for (let k = 0; k < n; k += 1) { _immediateReadTexScratch.texObjs[k] = null; _immediateReadTexScratch.entries[k] = null; }
     _immediateReadTexScratch.count = 0;
     _immediateReadTexScratch.desc = null;
     _immediateReadTexScratch.ps = null;
@@ -286,6 +306,8 @@
     if (ps.renderPassWriteTex && ps.renderPassWriteTex.size > 0) ps.renderPassWriteTex.clear();
     if (ps.renderPassReadBuf && ps.renderPassReadBuf.size > 0) ps.renderPassReadBuf.clear();
     if (ps.renderPassWriteBuf && ps.renderPassWriteBuf.size > 0) ps.renderPassWriteBuf.clear();
+    const pf = resolvePassAliasPreflight();
+    if (pf) pf.clearRenderPassTexSubresourceTracking(ps);
   }
 
   function clearActiveRenderPassAttachments(ps) {
@@ -774,13 +796,15 @@
 
   // Zero-alloc view of effective bind group descriptors for PassAliasResolver (honoring
   // auto-layout remapped bind groups' auto BGL + subset of bound entries, and skipped slots).
-  function populateActiveAliasGroupDescs(ps) {
+  function populateActiveAliasGroupDescs(ps, maxGroups = 4) {
     if (!ps || !ps.activeGroupDescs) return null;
     const out = ps.activeAliasGroupDescs || (ps.activeAliasGroupDescs = [null, null, null, null]);
     const bgs = ps.activeGroupBindGroups;
     const rawDescs = ps.activeGroupDescs;
     const autoMask = ps.autoLayoutBoundGroupsMask || 0;
+    const limit = typeof maxGroups === 'number' && maxGroups >= 0 && maxGroups < 4 ? maxGroups : 4;
     for (let g = 0; g < 4; g += 1) {
+      if (g >= limit) { out[g] = null; continue; }
       const bg = bgs ? bgs[g] : null;
       if (bg && bg._aliasDesc) {
         out[g] = bg._aliasDesc;
@@ -1304,6 +1328,7 @@
       if ((texObj || texId > 0) && isEntryReadTex(e, true)) {
         _immediateReadTexScratch.texObjs[recCount] = texObj;
         _immediateReadTexScratch.texIds[recCount] = texId;
+        _immediateReadTexScratch.entries[recCount] = e;
         recCount += 1;
         _immediateReadTexScratch.count = recCount;
       }
@@ -1317,6 +1342,12 @@
     if (!ps) return;
     const readTex = ps.renderPassReadTex || (ps.renderPassReadTex = new Set());
     const readBuf = ps.renderPassReadBuf || (ps.renderPassReadBuf = new Set());
+    const pf = resolvePassAliasPreflight();
+    const recordReadTex = (texObj, texId, entry) => {
+      if (pf) pf.recordTexSubresourceUsage(ps, false, texObj, texId, entry, null);
+      if (texObj) readTex.add(texObj);
+      if (texId > 0) readTex.add(texId);
+    };
     if (!desc) {
       const v1Meta =
         bindGroupId > 0 && processor && processor._bindGroupMeta
@@ -1330,8 +1361,7 @@
         if (e.resource.buffer && typeof e.resource.buffer === 'object') {
           readBuf.add(e.resource.buffer);
         } else if (resolveV1TextureViewOwner(processor, e.resource, _scratchV1TexOwner)) {
-          if (_scratchV1TexOwner.texObj) readTex.add(_scratchV1TexOwner.texObj);
-          if (_scratchV1TexOwner.texId > 0) readTex.add(_scratchV1TexOwner.texId);
+          recordReadTex(_scratchV1TexOwner.texObj, _scratchV1TexOwner.texId, null);
           _scratchV1TexOwner.texObj = null;
           _scratchV1TexOwner.texId = 0;
         }
@@ -1344,10 +1374,7 @@
     const hitScratch = _immediateReadTexScratch.desc === desc && _immediateReadTexScratch.ps === ps;
     if (hitScratch) {
       for (let k = 0, n = _immediateReadTexScratch.count; k < n; k += 1) {
-        const texObj = _immediateReadTexScratch.texObjs[k];
-        const texId = _immediateReadTexScratch.texIds[k];
-        if (texObj) readTex.add(texObj);
-        if (texId > 0) readTex.add(texId);
+        recordReadTex(_immediateReadTexScratch.texObjs[k], _immediateReadTexScratch.texIds[k], _immediateReadTexScratch.entries[k]);
       }
       clearImmediateReadTexScratch();
     }
@@ -1361,10 +1388,7 @@
           const texId = extractEntryTextureId(e);
           let texObj = extractEntryTextureObj(e);
           if (!texObj && texId > 0 && texMap) texObj = texMap.get(texId) || null;
-          if ((texObj || texId > 0) && isEntryReadTex(e, true)) {
-            if (texObj) readTex.add(texObj);
-            if (texId > 0) readTex.add(texId);
-          }
+          if ((texObj || texId > 0) && isEntryReadTex(e, true)) recordReadTex(texObj, texId, e);
         }
       }
       const rb = summary.readBufEntryIndices;
@@ -1381,10 +1405,7 @@
         const texId = extractEntryTextureId(e);
         let texObj = extractEntryTextureObj(e);
         if (!texObj && texId > 0 && texMap) texObj = texMap.get(texId) || null;
-        if ((texObj || texId > 0) && isEntryReadTex(e, true)) {
-          if (texObj) readTex.add(texObj);
-          if (texId > 0) readTex.add(texId);
-        }
+        if ((texObj || texId > 0) && isEntryReadTex(e, true)) recordReadTex(texObj, texId, e);
       }
       const bufObj = extractEntryBufferObj(e);
       if (bufObj && isEntryReadBuf(e, true)) readBuf.add(bufObj);

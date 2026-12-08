@@ -425,7 +425,7 @@ test('AsyncPipelineCache: compileOnDraw preempts 30 queued background prewarm sh
 // =============================================================================
 
 test('AsyncPipelineCache: bounded LRU eviction protects pending compiles, refreshes MRU on hit, and frees evicted pipelines', async () => {
-  assert.equal(DEFAULT_MAX_CACHED_PIPELINES, 2048);
+  assert.equal(DEFAULT_MAX_CACHED_PIPELINES, 4096);
 
   const device = createManualAsyncDevice('lru-dev');
   const cache = new AsyncPipelineCache({

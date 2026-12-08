@@ -157,20 +157,29 @@ test('canonicalJson sorts keys, drops labels and rejects unknown objects', () =>
   assert.throws(() => canonicalJson({ m: new Map() }, null));
 });
 
-test('records explicit-layout pipelines with their modules and layouts; round-trips the PG6W list', () => {
+test('records explicit and layout:auto pipelines with their modules and layouts; round-trips the PG6W list', () => {
   const { warm, built, bytes } = recordList();
-  assert.equal(built.pipelines, 2);
-  assert.equal(warm.stats.recorded, 2);
-  assert.equal(warm.stats.unrecordedAuto, 1);
+  assert.equal(built.pipelines, 3);
+  assert.equal(warm.stats.recorded, 3);
+  assert.equal(warm.stats.unrecordedAuto, 0);
   const kinds = built.entries.map((e) => e.kind);
   assert.deepEqual(
     kinds.sort(),
-    [KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_MODULE, KIND_MODULE, KIND_BGL, KIND_LAYOUT].sort()
+    [KIND_RENDER, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_MODULE, KIND_MODULE, KIND_BGL, KIND_LAYOUT].sort()
   );
   assert.equal(String.fromCharCode(...bytes.subarray(0, 4)), 'PG6W');
   const parsed = decodeWarmList(bytes);
   assert.equal(parsed.ok, true);
   assert.deepEqual(parsed.entries, built.entries.map((e) => ({ ...e, age: e.age })));
+  // Opting out of layout:'auto' recording keeps backward-compatible unrecordedAuto accounting.
+  const gpuOptOut = makeDevice();
+  const warmOptOut = new PipelineWarmList({ store: null, logger: null, recordAutoLayout: false, setTimeout: () => null });
+  warmOptOut.instrumentDevice(gpuOptOut.device);
+  createTitlePipelines(gpuOptOut.device);
+  gpuOptOut.release();
+  assert.equal(warmOptOut.stats.recorded, 2);
+  assert.equal(warmOptOut.stats.unrecordedAuto, 1);
+  warmOptOut.destroy();
   // A native list version is refused.
   const native = new Uint8Array(bytes);
   new DataView(native.buffer).setUint32(4, 2, true);
@@ -195,7 +204,7 @@ test('prewarms a loaded list with <= maxInFlight builds, pauses while the title 
   warm.instrumentDevice(gpu.device);
   await warm._loadPromise;
   await clock.advance(50);
-  assert.equal(warm.stats.loaded, 2);
+  assert.equal(warm.stats.loaded, 3);
   assert.equal(gpu.calls.pipelines, 0, 'nothing before startDelayMs');
 
   titleBusy = true;
@@ -212,24 +221,29 @@ test('prewarms a loaded list with <= maxInFlight builds, pauses while the title 
   assert.equal(gpu.calls.pipelines, 2);
   gpu.release();
   await clock.advance(200);
-  assert.equal(warm.stats.prewarmed, 2);
-  assert.equal(warm.getStats().held, 2);
+  assert.equal(gpu.calls.pipelines, 3);
+  gpu.release();
+  await clock.advance(200);
+  assert.equal(warm.stats.prewarmed, 3);
+  assert.equal(warm.getStats().held, 3);
   assert.equal(warm.stats.recorded, 0, 'prewarm builds are not recorded as title pipelines');
 
-  // The title now creates the same descriptors (new module objects, same WGSL): both are hits.
+  // The title now creates the same descriptors (new module objects, same WGSL): all 3 hit without calling Dawn again.
   createTitlePipelines(gpu.device);
-  assert.equal(warm.stats.hits, 2);
-  assert.equal(warm.getStats().held, 0, 'references handed over to the title');
+  assert.equal(warm.stats.hits, 3);
+  assert.equal(gpu.calls.pipelines, 3, 'prewarmed pipelines returned directly without re-invoking Dawn');
+  assert.equal(warm.getStats().held, 3, 'built cache retained for duplicate PSO IDs until device loss/destroy');
   gpu.release();
   warm.destroy();
+  assert.equal(warm.getStats().held, 0, 'built cache cleared on destroy');
 });
 
 test('unreached loaded entries age and drop out; opt-out leaves the device untouched', () => {
   const { bytes } = recordList();
   const warm = new PipelineWarmList({ store: null, logger: null, maxAge: 1, setTimeout: () => null });
-  assert.equal(warm.loadWarmList(bytes), 2);
+  assert.equal(warm.loadWarmList(bytes), 3);
   const once = warm.buildWarmList();
-  assert.equal(once.pipelines, 2);
+  assert.equal(once.pipelines, 3);
   assert.ok(once.entries.filter((e) => e.kind <= KIND_COMPUTE).every((e) => e.age === 1));
   const next = new PipelineWarmList({ store: null, logger: null, maxAge: 1, setTimeout: () => null });
   next.loadWarmList(encodeWarmList(once.entries));
@@ -592,12 +606,12 @@ test('first launch prewarms the gzipped pack-shipped list in list order, behind 
   await clock.advance(50);
   assert.deepEqual(fetched, ['/shaders/synthetic.wgsl.pack.prewarm.pg6w']);
   assert.equal(warm.stats.loadedFrom, 'pack');
-  assert.equal(warm.stats.packLoaded, 2);
+  assert.equal(warm.stats.packLoaded, 3);
   assert.equal(warm.stats.loadError, null);
   await clock.advance(1000);
   assert.equal(gpu.calls.pipelines, 0, 'demand compiles keep priority over the pack list');
   titleBusy = false;
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     await clock.advance(200);
     gpu.release();
   }
@@ -605,11 +619,11 @@ test('first launch prewarms the gzipped pack-shipped list in list order, behind 
     .entries.filter((e) => e.kind <= KIND_COMPUTE)
     .map((e) => (e.kind === KIND_RENDER ? 'render' : 'compute'));
   assert.deepEqual(gpu.calls.order, expected, 'list order kept');
-  assert.equal(warm.stats.prewarmed, 2);
+  assert.equal(warm.stats.prewarmed, 3);
   warm.destroy();
 });
 
-test('pack list tops up a smaller profile list only; a missing pack list is not an error', async () => {
+test('pack list merges missing entries into profile list; a missing pack list is not an error', async () => {
   const { bytes } = recordList();
   const all = decodeWarmList(bytes).entries;
   const firstPipe = all.find((e) => e.kind <= KIND_COMPUTE);
@@ -620,8 +634,8 @@ test('pack list tops up a smaller profile list only; a missing pack list is not 
   topUp.warm.instrumentDevice(makeDevice().device);
   await clock.advance(50);
   assert.equal(topUp.warm.stats.loadedFrom, 'store+pack');
-  assert.equal(topUp.warm.stats.packLoaded, 1, 'profile entries are not queued twice');
-  assert.equal(topUp.warm.stats.loaded, 2);
+  assert.equal(topUp.warm.stats.packLoaded, 2, 'profile entries are not queued twice');
+  assert.equal(topUp.warm.stats.loaded, 3);
   topUp.warm.destroy();
 
   const same = packWarm(bytes, bytes, clock, () => false);

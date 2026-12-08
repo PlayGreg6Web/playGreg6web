@@ -82,6 +82,45 @@
   const pipelineCensusMod = resolveSiblingModule('PlayGta6PipelineCensus', './pipeline_census.js') || null;
   const passFlushPreflightMod =
     resolveSiblingModule('PlayGta6WgpuPassFlushPreflight', './wgpu_pass_flush_preflight.js') || null;
+  const resourceKindIndexMod =
+    resolveSiblingModule('PlayGta6ResourceKindIndex', './resource_kind_index.js') || null;
+  const v2DestroyRouterMod =
+    resolveSiblingModule('PlayGta6V2ResourceDestroyRouter', './v2_resource_destroy_router.js') || null;
+  const bindGroupLayoutCodecMod =
+    resolveSiblingModule('PlayGta6BindGroupLayoutCodec', './bind_group_layout_codec.js') || null;
+  const V2_DESTROY_DEPS = Object.freeze({
+    passFlushPreflightMod,
+    invalidateRemappedBindGroupsForBindGroupOnly:
+      bindGroupLayoutCodecMod && typeof bindGroupLayoutCodecMod.invalidateRemappedBindGroupsForBindGroupOnly === 'function'
+        ? bindGroupLayoutCodecMod.invalidateRemappedBindGroupsForBindGroupOnly
+        : null,
+    invalidateRemappedBindGroupsForResourceOnly:
+      bindGroupLayoutCodecMod && typeof bindGroupLayoutCodecMod.invalidateRemappedBindGroupsForResourceOnly === 'function'
+        ? bindGroupLayoutCodecMod.invalidateRemappedBindGroupsForResourceOnly
+        : null,
+  });
+  const _KIND_SAMPLER = 4;
+  const _KIND_BIND_GROUP = 8;
+  const _KIND_BIND_GROUP_LAYOUT = 16;
+  const _KIND_RENDER_PIPELINE = 32;
+  const _KIND_ANY_TEXTURE = 2 | 512;
+  const _KIND_COMPUTE_PIPELINE = 2048;
+  const _KIND_PIPELINE_LAYOUT = 4096;
+
+  function markV2ResourceKind(processor, id, kindMask) {
+    if (!processor || typeof id !== 'number' || id < 0) return;
+    let idx = processor._resourceKindIndex;
+    if (!idx) {
+      const mod =
+        resourceKindIndexMod ||
+        (typeof globalThis !== 'undefined' && globalThis.PlayGta6ResourceKindIndex) ||
+        null;
+      if (mod && typeof mod.getOrCreateProcessorKindIndex === 'function') {
+        idx = mod.getOrCreateProcessorKindIndex(processor);
+      }
+    }
+    if (idx) idx.mark(id, kindMask);
+  }
 
   // Authoritative post-rewrite GPUTextureView format (e.g. -srgb views rewritten to linear
   // sibling on STORAGE_BINDING textures, BC/depth/norm16 fallbacks, or attachment proxies).
@@ -2618,87 +2657,34 @@ class RenderStatePackets {
     this._destroyed = true;
   }
 
-  // DestroyResource hook: forget layouts, metadata and cached views of `id`.
-  destroyResource(id) {
-    if (this.processor && this.processor._bgTrace) {
-      this.processor._bgTrace.noteDestroy(id, this.processor);
-      this.processor._bgTrace.noteObjectDestroy(id, this.processor);
+  // DestroyResource hook: kind-masked O(1) cleanup via v2_resource_destroy_router.js.
+  destroyResource(id, kindMask) {
+    const router =
+      v2DestroyRouterMod ||
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6V2ResourceDestroyRouter) ||
+      null;
+    if (router && typeof router.destroyV2Resource === 'function') {
+      router.destroyV2Resource(this, id, kindMask, V2_DESTROY_DEPS);
+      return;
     }
     this.bindGroupLayouts.delete(id);
     this.pipelineLayouts.delete(id);
     this.pipelineLayoutMeta.delete(id);
     this.computePipelineMeta.delete(id);
     this.renderPipelineAutoLayoutMeta.delete(id);
-    const pendingRenderTok = this.pendingAsyncRenderPipelines.get(id);
-    if (pendingRenderTok) {
-      this.pendingAsyncRenderPipelines.delete(id);
-      if (this.processor && typeof this.processor._unpinShaderModuleIds === 'function') {
-        this.processor._unpinShaderModuleIds(pendingRenderTok.shaderIdA, pendingRenderTok.shaderIdB);
-      }
-    }
-    const pendingComputeTok = this.pendingAsyncComputePipelines.get(id);
-    if (pendingComputeTok) {
-      this.pendingAsyncComputePipelines.delete(id);
-      if (this.processor && typeof this.processor._unpinShaderModuleIds === 'function') {
-        this.processor._unpinShaderModuleIds(pendingComputeTok.shaderIdA, pendingComputeTok.shaderIdB);
-      }
-    }
+    this.pendingAsyncRenderPipelines.delete(id);
+    this.pendingAsyncComputePipelines.delete(id);
     this.bindGroupDescriptors.delete(id);
     this.samplerMeta.delete(id);
     this._invalidateRemappedBindGroupsForPipeline(id, true);
     this._invalidateRemappedBindGroupsForPipeline(id, false);
     this._invalidateRemappedBindGroupsForBindGroup(id);
-    if (this._v2BindGroupDedupCache) {
-      this._v2BindGroupDedupCache.invalidateResource(id);
-    }
+    if (this._v2BindGroupDedupCache) this._v2BindGroupDedupCache.invalidateResource(id);
     this.invalidatePaddedBuffersForSource(id);
-    const wasTrackedTexture =
-      this.textureMeta.has(id) ||
-      this.textureViews.has(id) ||
-      this._textureViewOwners.has(id) ||
-      this._textureGenerations.has(id) ||
-      Boolean(this.processor && this.processor.textures && this.processor.textures.has(id)) ||
-      Boolean(this.processor && this.processor._textureMeta && this.processor._textureMeta.has(id));
     this._invalidatePresentXCacheForResource(id);
-    if (wasTrackedTexture) {
-      this._bumpTextureGeneration(id);
-    }
-    const prevOwner = this._textureViewOwners.get(id);
-    if (prevOwner) {
-      this._textureViewWeakCache.delete(prevOwner);
-      this._textureViewOwners.delete(id);
-    }
-    const liveTex = this.processor && this.processor.textures ? this.processor.textures.get(id) : null;
-    if (liveTex && liveTex !== prevOwner) {
-      this._textureViewWeakCache.delete(liveTex);
-    }
+    this._textureViewOwners.delete(id);
     this.textureViews.delete(id);
     this.textureMeta.delete(id);
-    if (
-      this.processor &&
-      this.processor._diagnosticsTracker &&
-      typeof this.processor._diagnosticsTracker.removeResource === 'function'
-    ) {
-      this.processor._diagnosticsTracker.removeResource(id);
-    }
-    if (
-      this.processor &&
-      this.processor._pipelineMeta &&
-      typeof this.processor._pipelineMeta.delete === 'function'
-    ) {
-      this.processor._pipelineMeta.delete(id);
-    }
-    if (
-      passFlushPreflightMod &&
-      this.processor &&
-      this.processor._passCommands &&
-      this.processor._passCommands.length > 0
-    ) {
-      passFlushPreflightMod.markFramePreflightDirty(
-        this.processor,
-        passFlushPreflightMod.PREFLIGHT_FLAG_RESOURCE_MUTATED
-      );
-    }
   }
 
   _queue(run) {
@@ -2718,7 +2704,11 @@ class RenderStatePackets {
   // ---- Layouts ----
 
   _createBindGroupLayout(view, offset, payloadBytes) {
-    return createBindGroupLayoutCodec(this, view, offset, payloadBytes);
+    const ok = createBindGroupLayoutCodec(this, view, offset, payloadBytes);
+    if (view && payloadBytes >= 4 && offset + 4 <= view.byteLength) {
+      markV2ResourceKind(this.processor, view.getUint32(offset, true), _KIND_BIND_GROUP_LAYOUT);
+    }
+    return ok;
   }
 
   _emptyBindGroupLayout() {
@@ -2726,7 +2716,11 @@ class RenderStatePackets {
   }
 
   _createPipelineLayout(view, offset, payloadBytes) {
-    return createPipelineLayoutCodec(this, view, offset, payloadBytes);
+    const ok = createPipelineLayoutCodec(this, view, offset, payloadBytes);
+    if (view && payloadBytes >= 4 && offset + 4 <= view.byteLength) {
+      markV2ResourceKind(this.processor, view.getUint32(offset, true), _KIND_PIPELINE_LAYOUT);
+    }
+    return ok;
   }
 
   _layoutFor(layoutId) {
@@ -2749,7 +2743,11 @@ class RenderStatePackets {
       this._logPipelineCensus();
     }
     this._noteSampleTypeHintPipeline(view, offset, false);
-    return createRenderPipelineCodec(this, view, offset);
+    const ok = createRenderPipelineCodec(this, view, offset);
+    if (view && offset + 4 <= view.byteLength) {
+      markV2ResourceKind(this.processor, view.getUint32(offset, true), _KIND_RENDER_PIPELINE);
+    }
+    return ok;
   }
 
   // Sample-type hints at create time (#2419): register the pipeline's stage hashes under the bind
@@ -2865,7 +2863,11 @@ class RenderStatePackets {
       this._logPipelineCensus();
     }
     this._noteSampleTypeHintPipeline(view, offset, true);
-    return createComputePipelineCodec(this, view, offset);
+    const ok = createComputePipelineCodec(this, view, offset);
+    if (view && offset + 4 <= view.byteLength) {
+      markV2ResourceKind(this.processor, view.getUint32(offset, true), _KIND_COMPUTE_PIPELINE);
+    }
+    return ok;
   }
 
   _installComputePipeline(id, pipeline, info) {
@@ -2876,7 +2878,11 @@ class RenderStatePackets {
     if (this._pipelineCensus && view && payloadOffset + 8 <= view.byteLength) {
       this._pipelineCensus.recordCompute(view.getUint32(payloadOffset, true), view.getUint32(payloadOffset + 4, true));
     }
-    return handleV1CreateComputePipelineCodec(this, origHandler, view, payloadOffset);
+    const result = handleV1CreateComputePipelineCodec(this, origHandler, view, payloadOffset);
+    if (view && payloadOffset + 4 <= view.byteLength) {
+      markV2ResourceKind(this.processor, view.getUint32(payloadOffset, true), _KIND_COMPUTE_PIPELINE);
+    }
+    return result;
   }
 
   _handleV1CreateComputePipelineAsync(id, csId, cs, inspected, view, payloadOffset) {
@@ -2979,6 +2985,7 @@ class RenderStatePackets {
       return false;
     }
     this.processor.textures.set(id, texture);
+    markV2ResourceKind(this.processor, id, _KIND_ANY_TEXTURE);
     this._textureViewOwners.set(id, texture);
     let defaultView = null;
     if (texture && typeof texture.createView === 'function') {
@@ -4376,7 +4383,11 @@ class RenderStatePackets {
   }
 
   _createBindGroup(view, offset, payloadBytes) {
-    return createBindGroupCodec(this, view, offset, payloadBytes);
+    const ok = createBindGroupCodec(this, view, offset, payloadBytes);
+    if (view && payloadBytes >= 4 && offset + 4 <= view.byteLength) {
+      markV2ResourceKind(this.processor, view.getUint32(offset, true), _KIND_BIND_GROUP);
+    }
+    return ok;
   }
 
   _sanitizeExplicitDynamicOffsets(bindGroupId, bindGroupDesc, rawOffsets) {
@@ -4395,7 +4406,11 @@ class RenderStatePackets {
   }
 
   _createSampler(view, offset) {
-    return createSamplerCodec(this, view, offset);
+    const ok = createSamplerCodec(this, view, offset);
+    if (view && offset + 4 <= view.byteLength) {
+      markV2ResourceKind(this.processor, view.getUint32(offset, true), _KIND_SAMPLER);
+    }
+    return ok;
   }
 }
 
