@@ -1091,11 +1091,15 @@
         case OPCODES.DESTROY_RESOURCE:
           if (payloadBytes >= 4) {
             const destroyId = view.getUint32(payloadOffset, true);
-            const destroyBuf = processor.buffers.get(destroyId);
-            if (destroyBuf !== undefined) {
-              flushCoalescedBufferWritesForBuffer(processor, destroyBuf, destroyId);
+            const opsIdx = processor._resourceKindIndex;
+            const destroyKindMask = opsIdx ? opsIdx.get(destroyId) : 0;
+            if (destroyKindMask === 0 || (destroyKindMask & 1) !== 0) {
+              const destroyBuf = processor.buffers.get(destroyId);
+              if (destroyBuf !== undefined) {
+                flushCoalescedBufferWritesForBuffer(processor, destroyBuf, destroyId);
+              }
             }
-            if (invalidateBglCompatMemoForId && typeof processor._getRenderStateExtension === 'function') {
+            if ((destroyKindMask === 0 || (destroyKindMask & 16) !== 0) && invalidateBglCompatMemoForId && typeof processor._getRenderStateExtension === 'function') {
               const rsExt = processor._getRenderStateExtension();
               if (
                 rsExt &&
