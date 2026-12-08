@@ -386,6 +386,42 @@ void test_output_pacer_adaptive_target() {
     }
 }
 
+// The underrun counter counts real dropouts only: not the late wake of a 10 ms tick, not an idle title.
+void test_output_pacer_underruns_only_real_dropouts() {
+    using P = ga::OutputPacer;
+    // 10.05 ms wakes with a near-empty buffer (every tick "late" by the gap > 10 ms test used to count).
+    {
+        P p{};
+        int64_t t = 0;
+        uint32_t read_index = 96;
+        p.adjust(1, read_index, 480, t);
+        for (int i = 0; i < 1000; ++i) {
+            t += 10050;
+            read_index += 96;
+            p.adjust(1, read_index, 100, t);
+        }
+        CHECK(p.underruns == 0 && p.window_underruns == 0);
+        CHECK(p.target_frames == P::kLowFrames);
+    }
+    // No started stream: an empty buffer and a long producer gap are not an underrun.
+    {
+        P p{};
+        p.adjust(1, 96, 480, 0, false);
+        CHECK(p.adjust(1, 192, 0, 600000, false) >= 1);
+        CHECK(p.adjust(1, 288, 0, 1200000, false) >= 1);
+        CHECK(p.underruns == 0 && p.target_frames == P::kLowFrames);
+    }
+    // A started stream whose producer was away for 30 ms beyond what the buffer covered still counts once.
+    {
+        P p{};
+        p.adjust(1, 96, 480, 0);
+        p.adjust(1, 192, 480, 10000);
+        p.adjust(1, 288, 480, 40000);
+        CHECK(p.underruns == 1 && p.window_underruns == 1);
+        CHECK(p.target_frames >= P::kStallTargetFrames);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -394,6 +430,7 @@ int main() {
     test_audio_pacer_brief_stall_bounded_catchup();
     test_output_pacer_follows_consumption();
     test_output_pacer_adaptive_target();
+    test_output_pacer_underruns_only_real_dropouts();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_audio_downmix_and_pacing failed with %d failure(s)\n", g_failures);
         return 1;

@@ -642,8 +642,10 @@ struct OutputPacer {
     uint64_t window_samples = 0;
     uint64_t window_underruns = 0;
 
-    // `due` periods from AudioPacer::step; returns the periods to credit now.
-    uint32_t adjust(uint32_t due, uint32_t read_index, size_t buffered_frames, int64_t now_us);
+    // `due` periods from AudioPacer::step; returns the periods to credit now. Underruns count only while
+    // `streams_playing` (a started guest audio stream) and for a producer gap beyond two periods.
+    uint32_t adjust(uint32_t due, uint32_t read_index, size_t buffered_frames, int64_t now_us,
+                    bool streams_playing = true);
     // Fills `line` with the `[audio] window` line and starts a new window once kWindowUs passed
     // since the window began (and a consumer was seen); otherwise returns false.
     bool take_window_line(int64_t now_us, char* line, size_t size);

@@ -532,7 +532,8 @@ private:
             audio_downmix::PcmRing& ring = audio_downmix::runtime_ring();
             const uint32_t due = output_pacer.adjust(
                 wall_due, std::atomic_ref<uint32_t>(*ring.read_index).load(std::memory_order_acquire),
-                audio_downmix::ring_readable(ring) / 2 + audio_downmix::staged_frames(), now_us);
+                audio_downmix::ring_readable(ring) / 2 + audio_downmix::staged_frames(), now_us,
+                active_started_streams_.load(std::memory_order_acquire) > 0);
             if (wall_due > 0 && due == 0) {
                 audio_downmix::flush_pending(kPeriodFrames, 1);  // keep the ring fed while withheld
             }
@@ -1977,7 +1978,8 @@ uint32_t AudioPacer::step(int64_t now_us) {
     return due;
 }
 
-uint32_t OutputPacer::adjust(uint32_t due, uint32_t read_index, size_t buffered_frames, int64_t now_us) {
+uint32_t OutputPacer::adjust(uint32_t due, uint32_t read_index, size_t buffered_frames, int64_t now_us,
+                             bool streams_playing) {
     if (!consumer_seen || read_index != last_read_index) {
         consumer_seen = consumer_seen || read_index != last_read_index;
         last_read_index = read_index;
@@ -1990,9 +1992,11 @@ uint32_t OutputPacer::adjust(uint32_t due, uint32_t read_index, size_t buffered_
     if (!consumer_seen || now_us - last_read_change_us > kConsumerIdleUs) {
         return due;
     }
-    // Underrun: the buffer ran dry, or the producer was away longer than the buffer lasted.
-    const bool gap_underrun = gap_us > kAudioPeriodUs && static_cast<uint64_t>(gap_us) * 48 / 1000 > covered;
-    if ((buffered_frames == 0 || gap_underrun) && (!starved || gap_underrun)) {
+    // Underrun: the buffer ran dry, or the producer was away longer than the buffer lasted. Only while a
+    // stream plays (an idle title feeds nothing), and a 10 ms tick that wakes a bit late is not a stall:
+    // the gap must exceed two periods (the jitter on every tick otherwise counted ~50 "underruns" a second).
+    const bool gap_underrun = gap_us > 2 * kAudioPeriodUs && static_cast<uint64_t>(gap_us) * 48 / 1000 > covered;
+    if (streams_playing && (buffered_frames == 0 || gap_underrun) && (!starved || gap_underrun)) {
         ++underruns;
         ++window_underruns;
         target_frames = std::min(kMaxTargetFrames, std::max(kStallTargetFrames, target_frames + kStepFrames));
