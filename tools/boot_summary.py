@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import audio_report as ar  # noqa: E402
 import browser_parity_guard as bpg  # noqa: E402
 import guest_symbols as gs  # noqa: E402
 import screen_flow as sf  # noqa: E402
@@ -49,6 +50,10 @@ def load(path: str | Path) -> dict[str, Any]:
                 data.setdefault(k, v)
             for k, v in _d(t.get("summary")).items():
                 data.setdefault(k, v)
+    if "audio_windows" not in data:  # the run's `[audio] window` lines (tools/audio_report.py)
+        aw = ar.from_run_dir(p.parent, data)
+        if aw:
+            data["audio_windows"] = aw
     return data
 
 
@@ -841,6 +846,7 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
     elif a:
         L.append(f"audio: xapu {_i(a.get('xapu_decoded_packets'))} packets ({_i(a.get('xapu_failed_packets'))} failed), "
                  f"{_i(a.get('xapu_commands'))} cmds, non-silent {_n(a.get('non_silent_fraction')) * 100:.2f}%")
+    L.extend(ar.lines(report.get("audio_windows")))
     ap = _d(report.get("audio_probes"))
     probes = [p for p in ap.get("probes") or [] if isinstance(p, dict)]
     if probes:
