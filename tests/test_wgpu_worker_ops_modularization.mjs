@@ -379,6 +379,7 @@ test('#2336 wgpu_resource_ops.js & wgpu_pass_dispatch.js: UMD dual export, zero 
     'PlayGta6WgpuPassBindGroupCompatOps',
     'PlayGta6WgpuPassBufferCopyOps',
     'PlayGta6WgpuPassCoalesceOps',
+    'PlayGta6WgpuPassCopyHoist',
     'PlayGta6WgpuPassDispatch',
     'PlayGta6WgpuPassDrawOps',
     'PlayGta6WgpuPassLifecycleOps',

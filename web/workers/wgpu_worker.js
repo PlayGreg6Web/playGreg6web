@@ -95,6 +95,7 @@ const textureCopyTranscodeMod = resolveWgpuSiblingModule('PlayGta6TextureCopyTra
 const wgpuTextureTwinsMod = resolveWgpuSiblingModule('PlayGta6WgpuTextureTwins', './wgpu_texture_twins.js') || {};
 resolveWgpuSiblingModule('PlayGta6WgpuBindGroupAliasSummary', './wgpu_bindgroup_alias_summary.js');
 resolveWgpuSiblingModule('PlayGta6WgpuPassBindGroupFastPath', './wgpu_pass_bindgroup_fastpath.js');
+resolveWgpuSiblingModule('PlayGta6WgpuPassCopyHoist', './wgpu_pass_copy_hoist.js');
 const wgpuPassAliasResolverMod = resolveWgpuSiblingModule('PlayGta6WgpuPassAliasResolver', './wgpu_pass_alias_resolver.js') || {};
 const wgpuPassDispatchMod = resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
 const pipelineWarmListMod = resolveWgpuSiblingModule('PlayGta6PipelineWarmList', './pipeline_warm_list.js') || null;

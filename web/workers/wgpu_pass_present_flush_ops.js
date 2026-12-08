@@ -21,6 +21,11 @@
       (root && root.PlayGta6WgpuLazyRenderPass) ||
       (typeof importScripts === 'function' ? (() => { try { importScripts('./wgpu_lazy_render_pass.js'); return (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuLazyRenderPass) || (root && root.PlayGta6WgpuLazyRenderPass) || null; } catch (_) { return null; } })() : null) ||
       (typeof require === 'function' ? (() => { try { return require('./wgpu_lazy_render_pass.js'); } catch (_) { return null; } })() : null);
+    const copyHoistMod =
+      (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassCopyHoist) ||
+      (root && root.PlayGta6WgpuPassCopyHoist) ||
+      (typeof importScripts === 'function' ? (() => { try { importScripts('./wgpu_pass_copy_hoist.js'); return (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassCopyHoist) || (root && root.PlayGta6WgpuPassCopyHoist) || null; } catch (_) { return null; } })() : null) ||
+      (typeof require === 'function' ? (() => { try { return require('./wgpu_pass_copy_hoist.js'); } catch (_) { return null; } })() : null);
 
     /**
      * @param {{ readbackOnly?: boolean }} [opts] G66: `readbackOnly` submits the recorded work up to
@@ -176,6 +181,9 @@
         rsExt && typeof rsExt._onPassPipelineLayoutChange === 'function'
       );
       const cmds = processor._passCommands;
+      if (copyHoistMod && processor._disablePassCopyHoist !== true && cmds.length >= 3) {
+        copyHoistMod.hoistCopyBuffersAndCoalescePasses(processor, cmds);
+      }
       for (let i = 0, cmdLen = cmds.length; i < cmdLen; i += 1) {
         const cmd = cmds[i];
         switch (cmd.type) {

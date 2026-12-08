@@ -616,7 +616,9 @@ test('Lazy render pass: 0-draw elided passes trigger 0 twin refreshes; sequentia
     setPipelinePacket(11),
     drawPacket(),
     endRenderPassPacket(),
-    beginRenderPassPacket({ colors: [{ textureId: 101, loadOp: 1, storeOp: 1 }], depthStencil: { textureId: 100, depthLoadOp: 1, depthStoreOp: 1 } }),
+    // Use color loadOp=clear on Pass 2 so Pass 1 and Pass 2 remain distinct render passes
+    // (not coalesced by same-target pass-copy-hoist) while depth 100 stays loadOp=load and writable.
+    beginRenderPassPacket({ colors: [{ textureId: 101, loadOp: 2, storeOp: 1 }], depthStencil: { textureId: 100, depthLoadOp: 1, depthStoreOp: 1 } }),
     setPipelinePacket(11),
     drawPacket(),
     endRenderPassPacket(),
