@@ -3683,14 +3683,19 @@
      * textures copy through the bounded reusable scratch buffer without giant
      * transient allocations.
      */
-    _markTwinWritten(textureId, texture) {
+    _markTwinWritten(textureId, texture, mipLevel, originZ, depthOrArrayLayers) {
       const p = this.processor;
       const twins = p && p._textureTwins;
       if (!twins) return;
-      if (Number.isInteger(textureId) && textureId > 0 && typeof twins.markTextureWritten === 'function') {
-        twins.markTextureWritten(textureId);
-      } else if (texture && typeof twins.markTextureObjectWritten === 'function') {
-        twins.markTextureObjectWritten(texture);
+      const hasSubres = Number.isInteger(mipLevel) && mipLevel >= 0;
+      const layer = Number.isInteger(originZ) && originZ >= 0 ? originZ : 0;
+      const count = Number.isInteger(depthOrArrayLayers) && depthOrArrayLayers > 0 ? depthOrArrayLayers : 1;
+      if (Number.isInteger(textureId) && textureId > 0) {
+        if (hasSubres && typeof twins.markTextureSubresourceWritten === 'function') twins.markTextureSubresourceWritten(textureId, mipLevel, layer, count);
+        else if (typeof twins.markTextureWritten === 'function') twins.markTextureWritten(textureId);
+      } else if (texture) {
+        if (hasSubres && typeof twins.markTextureObjectSubresourceWritten === 'function') twins.markTextureObjectSubresourceWritten(texture, mipLevel, layer, count);
+        else if (typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(texture);
       }
     }
 
@@ -4221,7 +4226,7 @@
         hasSize,
         size
       );
-      this._markTwinWritten(textureId, texture);
+      this._markTwinWritten(textureId, texture, effMipLevel, effOz, effD);
 
       if (outTarget !== null) {
         outTarget.uploaded = true;
@@ -4874,7 +4879,7 @@
           const packedBpr = packed.bytesPerRow;
           packed.data = null;
           p.stagingPool.stageTextureUpload(encoder, dstTexture, packedData, stageLayout);
-          this._markTwinWritten(0, dstTexture);
+          this._markTwinWritten(0, dstTexture, effMip, effOz, effD);
           if (p._pendingEncoder && encoder === p._pendingEncoder) {
             this._recordPendingStagedTexture(encoder, dstTexture);
           }
@@ -4924,7 +4929,7 @@
           );
           const reusedSize = this._fillCopySize(effW, effH, effD);
           encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
-          this._markTwinWritten(0, dstTexture);
+          this._markTwinWritten(0, dstTexture, effMip, effOz, effD);
           this.stats.reusedDescriptorCount += 1;
           this._recordUploadCount();
           this._recordUploadBytes(packedLen);
@@ -4993,7 +4998,7 @@
         );
         const reusedSize = this._fillCopySize(effW, effH, effD);
         encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
-        this._markTwinWritten(0, dstTexture);
+        this._markTwinWritten(0, dstTexture, effMip, effOz, effD);
         this.stats.reusedDescriptorCount += 1;
         this._recordUploadCount();
         this._recordUploadBytes(packedLen);
@@ -5035,7 +5040,7 @@
         );
         const reusedSize = this._fillCopySize(effW, effH, effD);
         encoder.copyBufferToTexture(reusedSrc, reusedDest, reusedSize);
-        this._markTwinWritten(0, dstTexture);
+        this._markTwinWritten(0, dstTexture, effMip, effOz, effD);
         this.stats.reusedDescriptorCount += 1;
         this._recordUploadCount();
         if (rawBytesPerRow > 0) {
@@ -5113,7 +5118,7 @@
           this._fillCopyTexture(dstTexture, effMip, effOx, effOy, effOz, dstAspect),
           this._fillCopySize(effW, effH, effD)
         );
-        this._markTwinWritten(0, dstTexture);
+        this._markTwinWritten(0, dstTexture, effMip, effOz, effD);
         this.stats.reusedDescriptorCount += 1;
         this._recordUploadCount();
         this.stats.rowPitchRepackCount += 1;
@@ -5337,7 +5342,7 @@
           copyHeight,
           effDepth
         );
-        this._markTwinWritten(textureId, texture);
+        this._markTwinWritten(textureId, texture, effMipLevel, effOriginZ, effDepth);
         return;
       }
 
@@ -5409,7 +5414,7 @@
             p.stagingPool.stageTextureUpload(encoder, texture, packedData, stageLayout);
             p._hasPendingUploadCommands = true;
             this._recordPendingStagedTexture(encoder, texture);
-            this._markTwinWritten(textureId, texture);
+            this._markTwinWritten(textureId, texture, effMipLevel, effOriginZ, effDepth);
             this.stats.reusedDescriptorCount += 1;
             this._recordUploadCount();
             this._recordUploadBytes(packedLen);
@@ -5457,7 +5462,7 @@
         copyHeight,
         effDepth
       );
-      this._markTwinWritten(textureId, texture);
+      this._markTwinWritten(textureId, texture, effMipLevel, effOriginZ, effDepth);
     }
 
     _create(id, descriptor, isV2 = true) {

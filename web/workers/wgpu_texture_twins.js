@@ -24,6 +24,43 @@
     return;
   }
 
+  let cachedRefreshMod = null;
+  function resolveRefreshMod() {
+    if (cachedRefreshMod) return cachedRefreshMod;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuTextureTwinsRefresh) {
+      cachedRefreshMod = globalThis.PlayGta6WgpuTextureTwinsRefresh;
+      return cachedRefreshMod;
+    }
+    if (globalScope && globalScope.PlayGta6WgpuTextureTwinsRefresh) {
+      cachedRefreshMod = globalScope.PlayGta6WgpuTextureTwinsRefresh;
+      return cachedRefreshMod;
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./wgpu_texture_twins_refresh.js');
+      } catch (_) {}
+      const loaded =
+        (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuTextureTwinsRefresh) ||
+        (globalScope && globalScope.PlayGta6WgpuTextureTwinsRefresh) ||
+        null;
+      if (loaded) {
+        cachedRefreshMod = loaded;
+        return cachedRefreshMod;
+      }
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./wgpu_texture_twins_refresh.js');
+        if (mod) {
+          cachedRefreshMod = mod;
+          return cachedRefreshMod;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+  resolveRefreshMod();
+
   // WebGPU GPUTextureUsage flags (spec §6.3 / playgta6_abi.h).
   const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
   const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
@@ -357,6 +394,7 @@
       this._normTwinSources = new Map(); // texId -> TwinEntry
       this._depthTwinSources = new Map(); // texId -> TwinEntry
       this._texObjToId = new Map(); // source GPUTexture -> texId
+      this._twinTexToId = new Map(); // twin GPUTexture -> texId
       this._dirtyDepthIds = new Set();
       this._dirtyNormIds = new Set();
       this._dirtyCount = 0;
@@ -389,6 +427,9 @@
         stencilFloatTwinCopies: 0,
         twinViewHits: 0,
         twinViewMisses: 0,
+        subresourcesRefreshed: 0,
+        subresourcesSkipped: 0,
+        excludedFromRefresh: 0,
       };
     }
 
@@ -467,8 +508,12 @@
           this._texObjToId.delete(entry.sourceTexture);
         }
       }
+      if (entry.twinTexture && this._twinTexToId.get(entry.twinTexture) === entry.texId) {
+        this._twinTexToId.delete(entry.twinTexture);
+      }
       entry.views.length = 0;
       entry.copySlots = null;
+      entry.dirtyState = null;
       const tex = entry.twinTexture;
       entry.twinTexture = null;
       entry.sourceTexture = null;
@@ -477,8 +522,12 @@
       }
     }
 
-    _markEntryDirty(entry) {
+    _markEntryDirty(entry, preserveSubresources = false) {
       if (!entry || entry.destroyed) return;
+      if (!preserveSubresources && entry.dirtyState) {
+        const rm = resolveRefreshMod();
+        if (rm) rm.markDirtyAll(entry.dirtyState);
+      }
       if (entry.dirty) return;
       entry.dirty = true;
       if (isDepthMapKind(entry.kind)) {
@@ -487,6 +536,21 @@
         this._dirtyNormIds.add(entry.texId);
       }
       this._dirtyCount += 1;
+    }
+
+    _markEntrySubresourceDirty(entry, mipLevel, baseLayer, layerCount) {
+      if (!entry || entry.destroyed) return;
+      const rm = resolveRefreshMod();
+      if (rm && entry.dirtyState) {
+        if (!rm.markDirtySubresource(entry.dirtyState, mipLevel, baseLayer, layerCount)) {
+          return;
+        }
+        entry.writeGen += 1;
+        this._markEntryDirty(entry, true);
+        return;
+      }
+      entry.writeGen += 1;
+      this._markEntryDirty(entry, false);
     }
 
     _getOrCreateTwinEntry(kind, texId, texObj, geom, twinFormat, sourceFormat) {
@@ -530,6 +594,7 @@
       }
       if (!twinTexture) return null;
 
+      const rm = resolveRefreshMod();
       const entry = {
         kind,
         texId,
@@ -545,11 +610,15 @@
         writeGen: 1,
         twinGen: 0,
         dirty: false,
+        dirtyState: rm
+          ? rm.createDirtySubresourceState(geom.mipLevelCount, geom.depthOrArrayLayers, geom.dimension === '3d')
+          : null,
         destroyed: false,
         views: [],
       };
       map.set(texId, entry);
       this._texObjToId.set(texObj, texId);
+      this._twinTexToId.set(twinTexture, texId);
       this._markEntryDirty(entry);
       if (kind === 'depth') {
         this._stats.depthTwinsCreated += 1;
@@ -802,12 +871,25 @@
       const normEntry = this._normTwinSources.get(texId);
       if (normEntry && !normEntry.destroyed) {
         normEntry.writeGen += 1;
-        this._markEntryDirty(normEntry);
+        this._markEntryDirty(normEntry, false);
       }
       const depthEntry = this._depthTwinSources.get(texId);
       if (depthEntry && !depthEntry.destroyed) {
         depthEntry.writeGen += 1;
-        this._markEntryDirty(depthEntry);
+        this._markEntryDirty(depthEntry, false);
+      }
+    }
+
+    markTextureSubresourceWritten(texId, mipLevel, baseLayer = 0, layerCount = 1) {
+      if (this._destroyed) return;
+      if (this._normTwinSources.size === 0 && this._depthTwinSources.size === 0) return;
+      const normEntry = this._normTwinSources.get(texId);
+      if (normEntry && !normEntry.destroyed) {
+        this._markEntrySubresourceDirty(normEntry, mipLevel, baseLayer, layerCount);
+      }
+      const depthEntry = this._depthTwinSources.get(texId);
+      if (depthEntry && !depthEntry.destroyed) {
+        this._markEntrySubresourceDirty(depthEntry, mipLevel, baseLayer, layerCount);
       }
     }
 
@@ -816,6 +898,14 @@
       const texId = this._texObjToId.get(texObj);
       if (texId !== undefined) {
         this.markTextureWritten(texId);
+      }
+    }
+
+    markTextureObjectSubresourceWritten(texObj, mipLevel, baseLayer = 0, layerCount = 1) {
+      if (this._destroyed || !texObj || this._texObjToId.size === 0) return;
+      const texId = this._texObjToId.get(texObj);
+      if (texId !== undefined) {
+        this.markTextureSubresourceWritten(texId, mipLevel, baseLayer, layerCount);
       }
     }
 
@@ -1065,116 +1155,18 @@
     }
 
     _refreshColorTwinEntry(encoder, entry, pipeRec, is3d, srcAspect, statKey) {
-      const device = this._device;
-      if (
-        !entry ||
-        entry.destroyed ||
-        !entry.sourceTexture ||
-        entry.sourceTexture.destroyed === true ||
-        !entry.twinTexture ||
-        entry.twinTexture.destroyed === true
-      ) {
-        return false;
-      }
-      if (entry.twinGen === entry.writeGen) {
-        entry.dirty = false;
-        return false;
-      }
-      if (!pipeRec) return false;
-      const { pipeline, bgl } = pipeRec;
-      const mips = entry.mipLevelCount;
-      for (let m = 0; m < mips; m += 1) {
-        const slices = is3d
-          ? Math.max(1, entry.depthOrArrayLayers >>> m)
-          : entry.depthOrArrayLayers;
-        if (is3d) {
-          let slot = this._copySlot(entry, m, bgl);
-          if (!slot) {
-            const srcView = entry.sourceTexture.createView({
-              dimension: '3d',
-              baseMipLevel: m,
-              mipLevelCount: 1,
-            });
-            const dstView = entry.twinTexture.createView({
-              dimension: '3d',
-              format: entry.twinFormat,
-              aspect: 'all',
-              baseMipLevel: m,
-              mipLevelCount: 1,
-            });
-            const bg = device.createBindGroup({
-              layout: bgl,
-              entries: [{ binding: 0, resource: srcView }],
-            });
-            slot = this._storeCopySlot(entry, m, bgl, dstView, bg);
-          }
-          const dstView = slot.dstView;
-          const bg = slot.bg;
-          for (let l = 0; l < slices; l += 1) {
-            const pass = encoder.beginRenderPass({
-              colorAttachments: [
-                {
-                  view: dstView,
-                  depthSlice: l,
-                  loadOp: 'clear',
-                  storeOp: 'store',
-                  clearValue: CLEAR_VALUE_ZERO,
-                },
-              ],
-            });
-            if (pass) {
-              pass.setPipeline(pipeline);
-              pass.setBindGroup(0, bg);
-              pass.draw(3, 1, 0, l);
-              pass.end();
-            }
-          }
-        } else {
-          for (let l = 0; l < slices; l += 1) {
-            let slot = this._copySlot(entry, m * slices + l, bgl);
-            if (slot) {
-              this._drawTwinCopyPass(encoder, pipeline, slot, false);
-              continue;
-            }
-            const srcViewDesc = srcAspect
-              ? {
-                  dimension: '2d',
-                  aspect: srcAspect,
-                  baseMipLevel: m,
-                  mipLevelCount: 1,
-                  baseArrayLayer: l,
-                  arrayLayerCount: 1,
-                }
-              : {
-                  dimension: '2d',
-                  baseMipLevel: m,
-                  mipLevelCount: 1,
-                  baseArrayLayer: l,
-                  arrayLayerCount: 1,
-                };
-            const srcView = entry.sourceTexture.createView(srcViewDesc);
-            const dstView = entry.twinTexture.createView({
-              dimension: '2d',
-              format: entry.twinFormat,
-              aspect: 'all',
-              baseMipLevel: m,
-              mipLevelCount: 1,
-              baseArrayLayer: l,
-              arrayLayerCount: 1,
-            });
-            const bg = device.createBindGroup({
-              layout: bgl,
-              entries: [{ binding: 0, resource: srcView }],
-            });
-            slot = this._storeCopySlot(entry, m * slices + l, bgl, dstView, bg);
-            this._drawTwinCopyPass(encoder, pipeline, slot, false);
-          }
-        }
-      }
-      entry.twinGen = entry.writeGen;
-      entry.dirty = false;
-      this._stats[statKey] += 1;
-      return true;
+      const rm = resolveRefreshMod();
+      if (!rm) return false;
+      return rm.refreshColorTwinEntry(
+        this,
+        encoder,
+        entry,
+        pipeRec,
+        is3d,
+        srcAspect,
+        statKey,
+        CLEAR_VALUE_ZERO
+      );
     }
 
     _refreshDepthEntry(encoder, entry) {
@@ -1189,60 +1181,9 @@
     }
 
     _refreshFloatDepthEntry(encoder, entry) {
-      const device = this._device;
-      if (
-        !entry ||
-        entry.destroyed ||
-        !entry.sourceTexture ||
-        entry.sourceTexture.destroyed === true ||
-        !entry.twinTexture ||
-        entry.twinTexture.destroyed === true
-      ) {
-        return false;
-      }
-      if (entry.twinGen === entry.writeGen) {
-        entry.dirty = false;
-        return false;
-      }
-      const pipeRec = this._getFloatDepthCopyPipeline();
-      if (!pipeRec) return false;
-      const { pipeline, bgl } = pipeRec;
-      const mips = entry.mipLevelCount;
-      const layers = entry.depthOrArrayLayers;
-      for (let m = 0; m < mips; m += 1) {
-        for (let l = 0; l < layers; l += 1) {
-          const cached = this._copySlot(entry, m * layers + l, bgl);
-          if (cached) {
-            this._drawTwinCopyPass(encoder, pipeline, cached, true);
-            continue;
-          }
-          const srcView = entry.sourceTexture.createView({
-            dimension: '2d',
-            baseMipLevel: m,
-            mipLevelCount: 1,
-            baseArrayLayer: l,
-            arrayLayerCount: 1,
-          });
-          const dstView = entry.twinTexture.createView({
-            dimension: '2d',
-            format: entry.twinFormat,
-            aspect: 'all',
-            baseMipLevel: m,
-            mipLevelCount: 1,
-            baseArrayLayer: l,
-            arrayLayerCount: 1,
-          });
-          const bg = device.createBindGroup({
-            layout: bgl,
-            entries: [{ binding: 0, resource: srcView }],
-          });
-          this._drawTwinCopyPass(encoder, pipeline, this._storeCopySlot(entry, m * layers + l, bgl, dstView, bg), true);
-        }
-      }
-      entry.twinGen = entry.writeGen;
-      entry.dirty = false;
-      this._stats.floatDepthTwinCopies += 1;
-      return true;
+      const rm = resolveRefreshMod();
+      if (!rm) return false;
+      return rm.refreshFloatDepthEntry(this, encoder, entry);
     }
 
     _refreshNormEntry(encoder, entry) {
@@ -1281,74 +1222,11 @@
       );
     }
 
-    refreshPendingTwins(encoder) {
-      // Zero-alloc steady-state fast path when no twins are dirty.
+    refreshPendingTwins(encoder, excludeIds = null) {
       if (this._dirtyCount === 0) return 0;
-      if (
-        this._destroyed ||
-        !this._device ||
-        !encoder ||
-        typeof encoder.beginRenderPass !== 'function' ||
-        typeof this._device.createBindGroup !== 'function'
-      ) {
-        return 0;
-      }
-
-      let refreshed = 0;
-      if (this._dirtyDepthIds.size > 0) {
-        for (const texId of this._dirtyDepthIds) {
-          const entry = this._depthTwinSources.get(texId);
-          if (!entry || entry.destroyed) continue;
-          if (entry.sourceTexture && entry.sourceTexture.destroyed === true) {
-            this._depthTwinSources.delete(texId);
-            this._destroyEntry(entry, false);
-            continue;
-          }
-          try {
-            const copied =
-              entry.kind === 'float-depth'
-                ? this._refreshFloatDepthEntry(encoder, entry)
-                : this._refreshDepthEntry(encoder, entry);
-            if (copied) {
-              refreshed += 1;
-            }
-          } catch (_) {
-            entry.dirty = false;
-          }
-        }
-        this._dirtyDepthIds.clear();
-      }
-
-      if (this._dirtyNormIds.size > 0) {
-        for (const texId of this._dirtyNormIds) {
-          const entry = this._normTwinSources.get(texId);
-          if (!entry || entry.destroyed) continue;
-          if (entry.sourceTexture && entry.sourceTexture.destroyed === true) {
-            this._normTwinSources.delete(texId);
-            this._destroyEntry(entry, false);
-            continue;
-          }
-          try {
-            let copied = false;
-            if (entry.kind === 'uint32-float') {
-              copied = this._refreshUint32FloatEntry(encoder, entry);
-            } else if (entry.kind === 'stencil-float') {
-              copied = this._refreshStencilFloatEntry(encoder, entry);
-            } else {
-              copied = this._refreshNormEntry(encoder, entry);
-            }
-            if (copied) {
-              refreshed += 1;
-            }
-          } catch (_) {
-            entry.dirty = false;
-          }
-        }
-        this._dirtyNormIds.clear();
-      }
-
-      this._dirtyCount = 0;
-      return refreshed;
+      const rm = resolveRefreshMod();
+      if (!rm) return 0;
+      return rm.refreshPendingTwinEntries(this, encoder, excludeIds);
     }
 
     destroyTexture(texId) {
@@ -1378,6 +1256,7 @@
       this._normTwinSources.clear();
       this._depthTwinSources.clear();
       this._texObjToId.clear();
+      this._twinTexToId.clear();
       this._dirtyDepthIds.clear();
       this._dirtyNormIds.clear();
       this._dirtyCount = 0;
@@ -1420,6 +1299,9 @@
         dirtyCount: this._dirtyCount,
         twinViewHits: this._stats.twinViewHits,
         twinViewMisses: this._stats.twinViewMisses,
+        subresourcesRefreshed: this._stats.subresourcesRefreshed,
+        subresourcesSkipped: this._stats.subresourcesSkipped,
+        excludedFromRefresh: this._stats.excludedFromRefresh,
       };
     }
   }

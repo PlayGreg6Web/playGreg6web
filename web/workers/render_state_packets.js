@@ -961,19 +961,42 @@ class BeginRenderPassCommand {
     let pass = null;
     try {
       pass = ctl.beginRenderPass(desc);
-      if (pass && trackTwinWrites) {
+      if (pass && !pass._isLazyRenderPassRecorder && trackTwinWrites) {
+        const useSubres = typeof twins.markTextureSubresourceWritten === 'function';
         const decodedColors = this._decoded && this._decoded.colors;
         if (Array.isArray(decodedColors) && Array.isArray(colorAtts)) {
           for (let i = 0; i < decodedColors.length; i += 1) {
             const dc = decodedColors[i];
             if (dc && dc.textureId && dc.textureId !== SWAPCHAIN_TEXTURE_ID && colorAtts[i] && colorAtts[i].view) {
-              twins.markTextureWritten(dc.textureId);
+              if (useSubres) {
+                const v = dc.view;
+                const mip = v && typeof v.baseMipLevel === 'number' && v.baseMipLevel >= 0 ? Math.floor(v.baseMipLevel) : 0;
+                const hasDsSlice = colorAtts[i].depthSlice !== undefined && Number.isFinite(colorAtts[i].depthSlice);
+                const layer = hasDsSlice ? Math.floor(colorAtts[i].depthSlice) : (v && typeof v.baseArrayLayer === 'number' && v.baseArrayLayer >= 0 ? Math.floor(v.baseArrayLayer) : 0);
+                const count = hasDsSlice ? 1 : (v && typeof v.arrayLayerCount === 'number' && v.arrayLayerCount > 0 ? Math.floor(v.arrayLayerCount) : 1);
+                twins.markTextureSubresourceWritten(dc.textureId, mip, layer, count);
+              } else {
+                twins.markTextureWritten(dc.textureId);
+              }
             }
           }
         }
         const decodedDs = this._decoded && this._decoded.depthStencil;
-        if (hasWritableDepth && decodedDs && decodedDs.textureId && decodedDs.textureId !== SWAPCHAIN_TEXTURE_ID) {
-          twins.markTextureWritten(decodedDs.textureId);
+        const hasWritableStencil = Boolean(
+          hasDepthStencil &&
+            !desc.depthStencilAttachment.stencilReadOnly &&
+            desc.depthStencilAttachment.stencilLoadOp !== undefined
+        );
+        if ((hasWritableDepth || hasWritableStencil) && decodedDs && decodedDs.textureId && decodedDs.textureId !== SWAPCHAIN_TEXTURE_ID) {
+          if (useSubres) {
+            const v = decodedDs.view;
+            const mip = v && typeof v.baseMipLevel === 'number' && v.baseMipLevel >= 0 ? Math.floor(v.baseMipLevel) : 0;
+            const layer = v && typeof v.baseArrayLayer === 'number' && v.baseArrayLayer >= 0 ? Math.floor(v.baseArrayLayer) : 0;
+            const count = v && typeof v.arrayLayerCount === 'number' && v.arrayLayerCount > 0 ? Math.floor(v.arrayLayerCount) : 1;
+            twins.markTextureSubresourceWritten(decodedDs.textureId, mip, layer, count);
+          } else {
+            twins.markTextureWritten(decodedDs.textureId);
+          }
         }
       }
     } finally {

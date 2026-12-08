@@ -730,10 +730,13 @@
       }
       encoder = ps.encoder;
       if (!ps.renderPassOpened && !readbackOnly && encoder) {
+        ps._skipTwinRefreshForFallbackClear = true;
         try {
           processor._ensurePresentRenderPass();
         } catch (err) {
           processor._recordOpValidationError('BeginRenderPass', this._sanitizeGpuErrorDetail(err));
+        } finally {
+          ps._skipTwinRefreshForFallbackClear = false;
         }
         processor._endPresentActivePass();
         if (visualProbe && typeof this._flushVisualProbeActivePass === 'function') {

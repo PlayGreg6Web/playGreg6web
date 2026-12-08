@@ -55,6 +55,7 @@
       processor._endPresentActivePass();
       if (!ps.encoder) return null;
       if (
+        !ps._skipTwinRefreshForFallbackClear &&
         processor._textureTwins &&
         typeof processor._textureTwins.refreshPendingTwins === 'function'
       ) {
@@ -224,6 +225,7 @@
       this._computePassHasPipeline = false;
       ps.computePassHasPipeline = false;
       if (
+        !ps._skipTwinRefreshForFallbackClear &&
         processor._textureTwins &&
         typeof processor._textureTwins.refreshPendingTwins === 'function'
       ) {
@@ -400,19 +402,31 @@
       this._updatePassFormatsFromDescriptor(processor, descriptor);
       if (fastPathMod) fastPathMod.markBeginExtensionRenderPassPopulated(ps, pass);
       if (twins && descriptor && typeof twins.hasAnyTwins === 'function' && twins.hasAnyTwins()) {
+        const useSubres = typeof twins.markTextureSubresourceWritten === 'function';
+        const useObjSubres = typeof twins.markTextureObjectSubresourceWritten === 'function';
+        const markAtt = (att) => {
+          const vd = att.view && (att.view.viewDesc || att.view.desc || att.view);
+          const mip = vd && typeof vd.baseMipLevel === 'number' && vd.baseMipLevel >= 0 ? Math.floor(vd.baseMipLevel) : 0;
+          const hasSlice = att.depthSlice !== undefined && Number.isFinite(att.depthSlice);
+          const layer = hasSlice ? Math.floor(att.depthSlice) : (vd && typeof vd.baseArrayLayer === 'number' && vd.baseArrayLayer >= 0 ? Math.floor(vd.baseArrayLayer) : 0);
+          const count = hasSlice ? 1 : (vd && typeof vd.arrayLayerCount === 'number' && vd.arrayLayerCount > 0 ? Math.floor(vd.arrayLayerCount) : 1);
+          if (Number.isInteger(att.textureId) && att.textureId > 0) {
+            if (useSubres) twins.markTextureSubresourceWritten(att.textureId, mip, layer, count);
+            else twins.markTextureWritten(att.textureId);
+          } else if (att.view.texture) {
+            if (useObjSubres) twins.markTextureObjectSubresourceWritten(att.view.texture, mip, layer, count);
+            else if (typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(att.view.texture);
+          }
+        };
         const colors = descriptor.colorAttachments;
         if (Array.isArray(colors)) {
           for (let i = 0; i < colors.length; i += 1) {
-            const att = colors[i];
-            if (!att || !att.view) continue;
-            if (Number.isInteger(att.textureId) && att.textureId > 0) twins.markTextureWritten(att.textureId);
-            else if (att.view.texture && typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(att.view.texture);
+            if (colors[i] && colors[i].view) markAtt(colors[i]);
           }
         }
         const ds = descriptor.depthStencilAttachment;
-        if (ds && ds.view && !ds.depthReadOnly && ds.depthLoadOp !== undefined) {
-          if (Number.isInteger(ds.textureId) && ds.textureId > 0) twins.markTextureWritten(ds.textureId);
-          else if (ds.view.texture && typeof twins.markTextureObjectWritten === 'function') twins.markTextureObjectWritten(ds.view.texture);
+        if (ds && ds.view && ((!ds.depthReadOnly && ds.depthLoadOp !== undefined) || (!ds.stencilReadOnly && ds.stencilLoadOp !== undefined))) {
+          markAtt(ds);
         }
       }
       if (notePassOpened) notePassOpened(ps);

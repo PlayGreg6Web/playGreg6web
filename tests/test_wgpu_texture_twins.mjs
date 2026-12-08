@@ -607,6 +607,43 @@ function dispatchComputePacket(x = 1, y = 1, z = 1) {
   });
 }
 
+function createRenderPipeline2Packet(id, vsId, fsId, targetFormatCode = formatCodeOf('rgba8unorm'), depthFormatCode = 0) {
+  return makePacket(V2_OPCODES.CREATE_RENDER_PIPELINE2, 16 + 376, (dv, o) => {
+    dv.setUint32(o + 0, id, true);
+    dv.setUint32(o + 4, vsId, true);
+    dv.setUint32(o + 8, fsId, true);
+    dv.setUint32(o + 12, 0, true);
+    const k = o + 16;
+    dv.setUint32(k + 20, 1, true);
+    dv.setUint8(k + 24, targetFormatCode);
+    dv.setUint8(k + 25, 0);
+    dv.setUint8(k + 26, 0xf);
+    dv.setUint8(k + 120, depthFormatCode);
+    dv.setUint8(k + 122, 2);
+    dv.setUint8(k + 152, 3);
+    dv.setUint32(k + 160, 1, true);
+    dv.setUint32(k + 164, 0xffffffff, true);
+  });
+}
+
+function setPipelinePacket(id) {
+  return makePacket(OPCODES.SET_PIPELINE, 4, (dv, o) => {
+    dv.setUint32(o + 0, id, true);
+  });
+}
+
+function drawPacket(vertexCount = 3) {
+  return makePacket(OPCODES.DRAW, 16, (dv, o) => {
+    dv.setUint32(o + 0, vertexCount, true);
+    dv.setUint32(o + 4, 1, true);
+    dv.setUint32(o + 8, 0, true);
+    dv.setUint32(o + 12, 0, true);
+  });
+}
+
+const SIMPLE_DRAW_VS = '@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }';
+const SIMPLE_DRAW_FS = '@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }';
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -926,6 +963,10 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
 
   // 1. Create RG16Unorm BRDF LUT (100), depth16unorm shadow map (101), color RT (102), RG16Unorm copy src (103)
   const stream1 = concat(
+    createShaderModulePacket(901, SIMPLE_DRAW_VS, 0),
+    createShaderModulePacket(902, SIMPLE_DRAW_FS, 1),
+    createRenderPipeline2Packet(903, 901, 902, formatCodeOf('rgba8unorm'), 0),
+    createRenderPipeline2Packet(904, 901, 902, formatCodeOf('rgba8unorm'), formatCodeOf('depth16unorm')),
     createTexture2Packet({ id: 100, width: 16, height: 16, format: formatCodeOf('rg16unorm'), usage: 0x04 | 0x02 | 0x10 }),
     createTexture2Packet({ id: 101, width: 16, height: 16, format: formatCodeOf('depth16unorm'), usage: 0x04 | 0x10 }),
     createTexture2Packet({ id: 102, width: 16, height: 16, format: formatCodeOf('rgba8unorm'), usage: 0x04 | 0x10 }),
@@ -940,17 +981,32 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
       { binding: 0, type: 1, id: 100 },
       { binding: 1, type: 1, id: 101 },
     ]),
-    // Pass 1: write to depth16unorm (101) with clear+store
+    // Pass 1: write to depth16unorm (101) with clear+store (writable attachment excluded from pre-pass refresh!)
     beginRenderPassPacket({
       colors: [{ textureId: 102, loadOp: 2, storeOp: 1 }],
       depthStencil: { textureId: 101, depthLoadOp: 2, depthStoreOp: 1, depthReadOnly: false },
     }),
     endRenderPassPacket(),
-    // Pass 2: sample both twins (100 & 101)
+    // Pass 2: sample both twins (100 & 101) with a real draw -> materializes and refreshes both once
     beginRenderPassPacket({
       colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }],
     }),
+    setPipelinePacket(903),
     setBindGroup2Packet(0, 300),
+    drawPacket(),
+    endRenderPassPacket(),
+    // Pass 3: write to depth16unorm (101) again, then Pass 4 draws -> refreshes depth twin a second time
+    beginRenderPassPacket({
+      colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }],
+      depthStencil: { textureId: 101, depthLoadOp: 2, depthStoreOp: 1, depthReadOnly: false },
+    }),
+    endRenderPassPacket(),
+    beginRenderPassPacket({
+      colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }],
+    }),
+    setPipelinePacket(903),
+    setBindGroup2Packet(0, 300),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );
@@ -971,7 +1027,7 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
   assert.equal(bg300.desc.entries[0].resource.format, 'rg32float');
   assert.equal(bg300.desc.entries[1].resource.format, 'r32float');
 
-  // Verify twin stats: 1 norm16 twin created & copied, 1 depth twin created & copied TWICE (initial + after Pass 1 writable depth!).
+  // Verify twin stats: 1 norm16 twin created & copied, 1 depth twin created & copied TWICE (after Pass 1 and Pass 3 writable depth!).
   const stats1 = processor.getTextureTwinStats();
   assert.equal(stats1.norm16TwinsCreated, 1);
   assert.equal(stats1.norm16TwinCopies, 1);
@@ -985,10 +1041,14 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
       colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }],
       depthStencil: { textureId: 101, depthLoadOp: 0, depthStoreOp: 0, depthReadOnly: true },
     }),
+    setPipelinePacket(904),
+    drawPacket(),
     endRenderPassPacket(),
     beginRenderPassPacket({
       colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }],
     }),
+    setPipelinePacket(903),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );
@@ -999,6 +1059,8 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
   const streamCopy = concat(
     copyTexturePacket({ srcId: 103, dstId: 100, width: 16, height: 16, depth: 1 }),
     beginRenderPassPacket({ colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(903),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );
@@ -1008,6 +1070,8 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
   const streamClear = concat(
     clearTexturePacket(100),
     beginRenderPassPacket({ colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(903),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );
@@ -1020,7 +1084,9 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
     destroyResourcePacket(100),
     createTexture2Packet({ id: 100, width: 16, height: 16, format: formatCodeOf('rg16unorm'), usage: 0x04 | 0x02 }),
     beginRenderPassPacket({ colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(903),
     setBindGroup2Packet(0, 300),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );
@@ -1037,6 +1103,8 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
     bindGroupLayoutPacket(201, [{ binding: 0, visibility: 4, type: 2, subtype: 0, dimension: 2 }]),
     bindGroup2Packet(301, 201, [{ binding: 0, type: 1, id: 104 }]),
     beginRenderPassPacket({ colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(903),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );
@@ -1054,9 +1122,13 @@ test('End-to-end worker pipeline: RG16Unorm & depth16unorm bind real twin views 
     ]),
     bindGroup2Packet(302, 202, [{ binding: 0, type: 1, id: 104 }]),
     beginRenderPassPacket({ colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(903),
     setBindGroup2Packet(0, 302),
+    drawPacket(),
     endRenderPassPacket(),
     beginRenderPassPacket({ colors: [{ textureId: 102, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(903),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );
@@ -1134,17 +1206,30 @@ test('End-to-end worker pipeline: r32float colour target bound to a depth-sample
   installTexturePackets(processor);
 
   const stream = concat(
+    createShaderModulePacket(911, SIMPLE_DRAW_VS, 0),
+    createShaderModulePacket(912, SIMPLE_DRAW_FS, 1),
+    createRenderPipeline2Packet(913, 911, 912, formatCodeOf('rgba8unorm'), 0),
     createTexture2Packet({ id: 120, width: 16, height: 16, format: formatCodeOf('r32float'), usage: 0x04 | 0x10 }),
     createTexture2Packet({ id: 121, width: 16, height: 16, format: formatCodeOf('rgba8unorm'), usage: 0x04 | 0x10 }),
     // binding 0 = sampleType depth (subtype 2), 2d
     bindGroupLayoutPacket(220, [{ binding: 0, visibility: 6, type: 2, subtype: 2, dimension: 2 }]),
     bindGroup2Packet(320, 220, [{ binding: 0, type: 1, id: 120 }]),
-    // Pass 1 writes the r32float texture as a colour target.
+    // Pass 1 writes the r32float texture as a colour target (0-draw clear: skips wasted pre-clear twin copy).
     beginRenderPassPacket({ colors: [{ textureId: 120, loadOp: 2, storeOp: 1 }] }),
     endRenderPassPacket(),
-    // Pass 2 samples it through the depth slot.
+    // Pass 2 samples it through the depth slot with a draw -> refreshes twin.
     beginRenderPassPacket({ colors: [{ textureId: 121, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(913),
     setBindGroup2Packet(0, 320),
+    drawPacket(),
+    endRenderPassPacket(),
+    // Pass 3 writes r32float again -> Pass 4 samples it -> second refresh.
+    beginRenderPassPacket({ colors: [{ textureId: 120, loadOp: 2, storeOp: 1 }] }),
+    endRenderPassPacket(),
+    beginRenderPassPacket({ colors: [{ textureId: 121, loadOp: 1, storeOp: 1 }] }),
+    setPipelinePacket(913),
+    setBindGroup2Packet(0, 320),
+    drawPacket(),
     endRenderPassPacket(),
     presentPacket()
   );

@@ -789,10 +789,19 @@
             : null
         );
         if (processor && processor._textureTwins) {
+          const tw = processor._textureTwins;
           if (Number.isInteger(copyParams.dstTextureId) && copyParams.dstTextureId > 0) {
-            processor._textureTwins.markTextureWritten(copyParams.dstTextureId);
+            if (typeof tw.markTextureSubresourceWritten === 'function' && Number.isInteger(copyParams.dstMip)) {
+              tw.markTextureSubresourceWritten(copyParams.dstTextureId, copyParams.dstMip, copyParams.dstZ || 0, copyParams.depthOrArrayLayers || 1);
+            } else {
+              tw.markTextureWritten(copyParams.dstTextureId);
+            }
           } else if (copyParams.dstTexture) {
-            processor._textureTwins.markTextureObjectWritten(copyParams.dstTexture);
+            if (typeof tw.markTextureObjectSubresourceWritten === 'function' && Number.isInteger(copyParams.dstMip)) {
+              tw.markTextureObjectSubresourceWritten(copyParams.dstTexture, copyParams.dstMip, copyParams.dstZ || 0, copyParams.depthOrArrayLayers || 1);
+            } else {
+              tw.markTextureObjectWritten(copyParams.dstTexture);
+            }
           }
         }
         return res;
@@ -820,10 +829,19 @@
         }
       );
       if (processor && processor._textureTwins) {
+        const tw = processor._textureTwins;
         if (Number.isInteger(copyParams.dstTextureId) && copyParams.dstTextureId > 0) {
-          processor._textureTwins.markTextureWritten(copyParams.dstTextureId);
+          if (typeof tw.markTextureSubresourceWritten === 'function' && Number.isInteger(copyParams.dstMip)) {
+            tw.markTextureSubresourceWritten(copyParams.dstTextureId, copyParams.dstMip, copyParams.dstZ || 0, copyParams.depthOrArrayLayers || 1);
+          } else {
+            tw.markTextureWritten(copyParams.dstTextureId);
+          }
         } else if (copyParams.dstTexture) {
-          processor._textureTwins.markTextureObjectWritten(copyParams.dstTexture);
+          if (typeof tw.markTextureObjectSubresourceWritten === 'function' && Number.isInteger(copyParams.dstMip)) {
+            tw.markTextureObjectSubresourceWritten(copyParams.dstTexture, copyParams.dstMip, copyParams.dstZ || 0, copyParams.depthOrArrayLayers || 1);
+          } else {
+            tw.markTextureObjectWritten(copyParams.dstTexture);
+          }
         }
       }
     };
