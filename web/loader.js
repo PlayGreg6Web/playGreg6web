@@ -1725,7 +1725,7 @@ function applySkipShadersToGpuInit(gpuInit, msg = {}) {
     if (msg.rbTrace === true) gpuInit.rbTrace = true;
     if (msg.bgFastPath === false) gpuInit.bgFastPath = false; // #2419 (?bgFastPath=0)
     if (msg.gpuCallTiming === true) gpuInit.gpuCallTiming = true; if (msg.gpuObjLog === true) gpuInit.gpuObjLog = true; if (typeof msg.pipelineBudget === 'number') gpuInit.pipelineBudget = msg.pipelineBudget; // #2419 opt-in (?gpuCallTiming=1, ?gpuObjLog=1, ?pipelineBudget=N)
-    for (const k of ['submitCap', 'submitBatch']) if (typeof msg[k] === 'number') gpuInit[k] = msg[k]; // #2419 opt-in (?submitCap=N, ?submitBatch=K)
+    for (const k of ['submitCap', 'submitBatch']) if (typeof msg[k] === 'number') gpuInit[k] = msg[k]; // #2419 (?submitCap=N, ?submitBatch=K; unset = 8 / 8, 0 = off)
     if (typeof msg.gpuPassTime === 'number') Object.assign(gpuInit, { gpuPassTime: msg.gpuPassTime, enablePassTimer: false }); // #2419 opt-in (?gpuPassTime=N); keeps gpu_timer.js off
     if (typeof msg.frameGraphTrace === 'number' || msg.frameGraphTrace === true) gpuInit.frameGraphTrace = msg.frameGraphTrace; // #2419 opt-in (?frameGraphTrace=N)
     if (msg.shaderChurn === true) gpuInit.shaderChurn = true; if (msg.twinLazy === false) gpuInit.twinLazy = false; // #2419 opt-in ?shaderChurn=1, opt-out ?twinLazy=0

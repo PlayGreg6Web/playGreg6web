@@ -1,7 +1,8 @@
 'use strict';
 
-// Opt-in batching of mid-frame submit chunks (#2419). Off by default: `?submitBatch=K` (K = 2..64
-// command buffers per queue.submit), worker option `submitBatch`, `run_browser_boot.py --submit-batch K`.
+// Batching of mid-frame submit chunks (#2419). On by default at 8 command buffers per queue.submit
+// (every boot study ran `?submitBatch=8`); `?submitBatch=K` (K = 2..64) overrides it, `?submitBatch=0`
+// (worker option `submitBatch: 0`) submits every chunk on its own, `run_browser_boot.py --submit-batch K`.
 //
 // The pass dispatcher cuts a frame into chunks at pass boundaries (`?submitCap=8`: 8 dispatches /
 // 4 passes / 64 draws each) and submits every chunk on its own, ~2,000 queue.submit calls per present
@@ -24,6 +25,7 @@
 // UMD: classic workers (importScripts -> globalThis.PlayGta6GpuSubmitBatch) and Node CommonJS.
 (function initPlayGta6GpuSubmitBatch(root) {
   const MAX_BUFFERS_PER_SUBMIT = 64;
+  const DEFAULT_SUBMIT_BATCH = 8;
   const WINDOW_MS = 10000;
   const CUT_REASONS = ['full', 'submit', 'write', 'workDone', 'destroy', 'end'];
 
@@ -236,9 +238,9 @@
     }
   }
 
-  /** Installs the batcher on `processor` (processor._submitBatcher); returns it, or null when off. */
+  /** Installs the batcher on `processor` (processor._submitBatcher); unset = DEFAULT_SUBMIT_BATCH, 0 = off; returns it, or null when off. */
   function installIfEnabled(device, processor, value, opts = {}) {
-    const maxBuffers = resolveSubmitBatch(value);
+    const maxBuffers = resolveSubmitBatch(value === undefined || value === null ? DEFAULT_SUBMIT_BATCH : value);
     if (maxBuffers <= 0 || !processor || typeof processor !== 'object' || processor._gpuBreadcrumbs) return null;
     const queue = device && device.queue;
     if (!queue || typeof queue.submit !== 'function' || processor._submitBatcher) return null;
@@ -254,7 +256,7 @@
     return batcher;
   }
 
-  const api = { resolveSubmitBatch, SubmitBatcher, installIfEnabled };
+  const api = { DEFAULT_SUBMIT_BATCH, resolveSubmitBatch, SubmitBatcher, installIfEnabled };
 
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;

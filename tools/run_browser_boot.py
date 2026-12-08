@@ -9476,11 +9476,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu-obj-log", action="store_true", help="opt-in WebGPU object census (?gpuObjLog=1, web/workers/gpu_object_census.js): a [gpu_obj] line per 5 s with created / destroyed / collected objects per kind, live bytes, pipeline / shader-module / compile-queue sizes (#2419)")
     p.add_argument(
         "--submit-cap", type=int, default=None, metavar="N",
-        help="opt-in smaller GPU submits (?submitCap=N, web/workers/gpu_submit_cap.js): N compute dispatches "
-        "per queue.submit (1..64; passes and draws scale with N) without the breadcrumb bookkeeping (#2419)",
+        help="GPU submit cap (?submitCap=N, web/workers/gpu_submit_cap.js, default 8): N compute dispatches "
+        "per queue.submit (1..64; passes and draws scale with N) without the breadcrumb bookkeeping; 0 = off (#2419)",
     )
     boot_query_flags.add_pipeline_wait_args(p)
-    p.add_argument("--submit-batch", type=int, default=None, metavar="K", help="opt-in: K mid-frame chunks per queue.submit (?submitBatch=K, 2..64, #2419)")
+    p.add_argument("--submit-batch", type=int, default=None, metavar="K", help="K mid-frame chunks per queue.submit (?submitBatch=K, 2..64, default 8; 0 = off, #2419)")
     p.add_argument(
         "--gpu-pass-time",
         type=int,
@@ -9712,12 +9712,12 @@ def _run(
     if args.no_bg_fast_path:
         pipeline_warm_query = [*pipeline_warm_query, ("bgFastPath", "0")]
     if args.submit_cap is not None:
-        if not 1 <= args.submit_cap <= 64:
-            raise RunnerError("--submit-cap must be 1..64")
+        if not 0 <= args.submit_cap <= 64:
+            raise RunnerError("--submit-cap must be 0..64")
         pipeline_warm_query = [*pipeline_warm_query, ("submitCap", str(args.submit_cap))]
     pipeline_warm_query = [*pipeline_warm_query, *boot_query_flags.pipeline_wait_query(args, RunnerError)]
     if args.submit_batch is not None:
-        pipeline_warm_query = [*pipeline_warm_query, ("submitBatch", str(min(64, max(2, args.submit_batch))))]
+        pipeline_warm_query = [*pipeline_warm_query, ("submitBatch", str(0 if args.submit_batch < 2 else min(64, args.submit_batch)))]
     if args.gpu_pass_time is not None:
         if args.gpu_pass_time <= 0:
             raise RunnerError("--gpu-pass-time must be > 0")

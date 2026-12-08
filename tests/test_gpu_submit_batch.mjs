@@ -7,7 +7,7 @@ const require = createRequire(import.meta.url);
 const { WgpuCommandProcessor, OPCODES } = require('../web/workers/wgpu_worker.js');
 const { installRenderStatePackets } = require('../web/workers/render_state_packets.js');
 const submitCapMod = require('../web/workers/gpu_submit_cap.js');
-const { resolveSubmitBatch, SubmitBatcher, installIfEnabled } = require('../web/workers/gpu_submit_batch.js');
+const { DEFAULT_SUBMIT_BATCH, resolveSubmitBatch, SubmitBatcher, installIfEnabled } = require('../web/workers/gpu_submit_batch.js');
 
 const STAGE = Object.freeze({ COMPUTE: 4 });
 const BUF_USAGE = Object.freeze({ COPY_SRC: 0x0004, COPY_DST: 0x0008, STORAGE: 0x0080 });
@@ -219,7 +219,7 @@ test('resolveSubmitBatch accepts 2..64 and rejects everything else', () => {
 });
 
 test('submitCap=8 frame: submitBatch=4 cuts queue.submit calls ~4x and keeps every command buffer in order', () => {
-  const base = runFrame(undefined);
+  const base = runFrame(0);
   assert.equal(base.batcher, null);
   assert.ok(base.chunks >= 20, `submitCap=8 splits 200 dispatches into many chunks (${base.chunks})`);
   assert.equal(base.submits.length, base.chunks + 1, 'one submit per chunk plus the present');
@@ -288,6 +288,13 @@ test('installIfEnabled: off with breadcrumbs; _flushPresent and deferred destroy
   const { queue, events } = mockQueue();
   assert.equal(installIfEnabled({ queue }, { _gpuBreadcrumbs: {} }, 4), null);
   assert.equal(installIfEnabled({ queue }, {}, 1), null);
+  assert.equal(installIfEnabled({ queue }, {}, 0), null, '0 opts out of the default');
+  assert.equal(DEFAULT_SUBMIT_BATCH, 8);
+  const dflt = {};
+  const db = installIfEnabled({ queue }, dflt);
+  assert.equal(db && db.maxBuffers, 8, 'unset batches 8 chunks per submit');
+  assert.equal(dflt._submitBatcher, db);
+  assert.equal(installIfEnabled({ queue }, { _gpuBreadcrumbs: {} }, undefined), null, 'default is off with breadcrumbs');
   const proc = {
     frameCount: 0,
     _flushPresent() { proc._submitBatcher.defer('x'); proc._submitBatcher.defer('y'); },

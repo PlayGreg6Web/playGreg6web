@@ -387,7 +387,7 @@ export function bootstrapPlayGta6App(options = {}) {
       let gpuCallTiming = null, gpuObjLog = null, pipelineBudget = null; // #2419 gpu_call_timing / gpu_object_census / pipeline_memory_budget
       // #2419: opt-in submit-size cap (web/workers/gpu_submit_cap.js): dispatches per submit, 1..64.
       let submitCap = null;
-      let submitBatch = null; // gpu_submit_batch.js: chunk command buffers per submit, 2..64
+      let submitBatch = null; // gpu_submit_batch.js: chunk command buffers per submit, 2..64 (default 8, 0 = off)
       // #2419: opt-in per-pass GPU timestamps (web/workers/gpu_pass_timestamps.js): slow-pass threshold in ms.
       let gpuPassTime = null;
       // #2419: opt-in 1-frame backwards swapchain tracer (web/workers/frame_graph_tracer.js): ?frameGraphTrace=N.
@@ -431,10 +431,10 @@ export function bootstrapPlayGta6App(options = {}) {
           gpuObjLog = parseBooleanQueryFlag(v);
         } else if (lower === 'pipelinebudget') {
           pipelineBudget = /^\d{1,6}$/.test(v) ? Number(v) : (parseBooleanQueryFlag(v) === false ? 0 : null);
-        } else if (lower === 'submitcap' && /^\d{1,2}$/.test(v) && Number(v) > 0) {
-          submitCap = Number(v);
-        } else if (lower === 'submitbatch' && /^\d{1,2}$/.test(v) && Number(v) > 1) {
-          submitBatch = Number(v);
+        } else if (lower === 'submitcap' && /^\d{1,2}$/.test(v)) {
+          submitCap = Number(v); // 0 = off (default 8, gpu_submit_cap.js)
+        } else if (lower === 'submitbatch' && /^\d{1,2}$/.test(v)) {
+          submitBatch = Number(v); // 0 / 1 = off (default 8, gpu_submit_batch.js)
         } else if (lower === 'gpupasstime' && /^\d{1,5}$/.test(v) && Number(v) > 0) {
           gpuPassTime = Number(v);
         } else if (lower === 'framegraphtrace' || lower === 'frame_graph_trace') {
