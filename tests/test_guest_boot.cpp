@@ -1173,6 +1173,8 @@ void test_fault_reports() {
     check_fault(run, "unknown_target", kUnknownInsideEntry, kEntry);
     CHECK(run.report["fault"]["trap_kind"].text == "INDIRECT_CALL_MISS");
     CHECK(run.report["fault"]["detail"].hex() == kEntry);  // nearest entry below the target
+    CHECK(run.report["fault"]["context"]["address_class"].type == Json::String);
+    CHECK(run.report["fault_record"]["context"]["recent_host_calls"].type == Json::Array);
     {
         // The dispatch miss is counted and its target listed for recomp seeding (`--entry`).
         const Json& misses = run.report["code_misses"];
@@ -1566,6 +1568,10 @@ void test_wasm_off_thread_fault_records() {
         CHECK(!j["recent_entries"].items.empty());
         CHECK(j["recent_entries"].items.back()["target"].hex() == 0);
         CHECK(j["recent_entries"].items.back()["from"].hex() == kWorker + 4);
+        // Thread context (guest/fault_context.h): a null call lands in the null page.
+        CHECK(j["context"]["address_class"].text == "null_page");
+        CHECK(j["context"]["recent_host_calls"].type == Json::Array);
+        CHECK(j["context"]["recent_d3d12_calls"].type == Json::Array);
     }
     {
         const Json j = run_off_thread_record(Scenario::OffThreadUnknownTarget);

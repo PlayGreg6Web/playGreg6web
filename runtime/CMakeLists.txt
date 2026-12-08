@@ -177,6 +177,7 @@ add_library(playgta6_core STATIC
     guest/guest_memory.cpp
     guest/memory_model.cpp
     guest/boot.cpp
+    guest/fault_context.cpp
     guest/boot_ro_pack.cpp
     guest/export_counters.cpp
     guest/bink_rate.cpp
@@ -611,6 +612,10 @@ else()
     add_executable(test_thread_state_table ../tests/test_thread_state_table.cpp)
     target_link_libraries(test_thread_state_table PRIVATE playgta6_core)
     add_test(NAME playgta6_thread_state_table_tests COMMAND test_thread_state_table)
+
+    add_executable(test_fault_context ../tests/test_fault_context.cpp)
+    target_link_libraries(test_fault_context PRIVATE playgta6_core)
+    add_test(NAME playgta6_fault_context_tests COMMAND test_fault_context)
 
     add_executable(test_host_sleep_pacing ../tests/test_host_sleep_pacing.cpp)
     target_link_libraries(test_host_sleep_pacing PRIVATE playgta6_core)

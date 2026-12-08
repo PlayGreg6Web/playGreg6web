@@ -48,6 +48,7 @@
 #include "os/host_memory.h"
 #include "os/host_sleep.h"
 #include "os/runtime_thread_counter.h"
+#include "guest/fault_context.h"
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
 #include "gpu/frame_time_hist.h"
@@ -282,6 +283,7 @@ struct FaultRecord {
     bool has_host_frames = false;
     std::vector<HostFrame> host_frames;
     std::vector<DispatchRecord> recent_dispatches;  // faulting thread, oldest first
+    std::string context;  // guest/fault_context.h thread_context_json of the faulting thread
     // Fault record (BootConfig::fault_record): context captured with the fault.
     uint32_t thread_id = 0;
     uint64_t elapsed_ms = 0;
@@ -1326,6 +1328,7 @@ void capture_fault(const char* kind, GuestState* state, uint64_t va, uint64_t de
     capture_host_frames(r);
     r.thread_id = t_active != nullptr ? t_active->thread_id : 0;
     r.elapsed_ms = elapsed_ms();
+    r.context = fault_context::thread_context_json(va, b.arena);
     if (b.fault_record) {
         std::unique_lock<std::mutex> lock(b.mutex, std::try_to_lock);
         if (lock.owns_lock() && b.present_samples.total() != 0) {
@@ -2055,6 +2058,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         SyntheticTarget info;
         bool has_info = false;
         bool counted_fast_callable = false;
+        const char* fast_name = nullptr;
         const uint64_t synth_off = target - kSyntheticBase;
         const bool synth_aligned = (synth_off & (kSyntheticStride - 1)) == 0;
         const size_t synth_idx = synth_aligned ? static_cast<size_t>(synth_off / kSyntheticStride) : SIZE_MAX;
@@ -2066,7 +2070,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
                 b.callable_chunks[synth_idx >> BootState::kCallableChunkBits].load(std::memory_order_acquire);
             if (chunk != nullptr) {
                 BootState::CallableFastSlot& slot = chunk->slots[synth_idx & (BootState::kCallableChunkSize - 1)];
-                if (slot.name.load(std::memory_order_acquire) != nullptr) {
+                if ((fast_name = slot.name.load(std::memory_order_acquire)) != nullptr) {
                     slot.calls.fetch_add(1, std::memory_order_relaxed);
                     counted_fast_callable = true;
                 }
@@ -2078,6 +2082,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
                 index = find_import(info.image_base, info.slot_rva);
             }
         }
+        fault_context::note_host_call(target, index >= 0 ? b.imports[index].import.symbol : has_info ? info.name : fast_name);
         if (index >= 0) {
             const uint64_t previous =
                 b.import_counts[static_cast<size_t>(index)].fetch_add(1, std::memory_order_relaxed);
@@ -3128,7 +3133,8 @@ std::string fault_record_json(const FaultRecord& f) {
                     (f.has_present ? "{\"presents\": " + std::to_string(f.presents) +
                                          ", \"draws_per_frame\": " + std::to_string(f.draws_per_frame) + "}"
                                    : std::string("null")) +
-                    ", \"function\": " + code_location_json(f.va);
+                    ", \"function\": " + code_location_json(f.va) +
+                    ", \"context\": " + (f.context.empty() ? std::string("null") : f.context);
     // Source of an indirect miss: the call site's return address of the faulting dispatch.
     std::string source = "null";
     if (f.kind == "unknown_target") {
@@ -3225,7 +3231,7 @@ std::string build_report() {
         o += ", \"host_address\": " + (f.has_host ? hex(f.host_address) : std::string("null"));
         o += ", \"guest_address\": " + (f.has_host ? hex_or_null(host_to_guest(f.host_address)) : std::string("null"));
         o += ", \"host_pc\": " + (f.has_host ? hex(f.host_pc) : std::string("null"));
-        o += "},\n";
+        o += ", \"context\": " + (f.context.empty() ? std::string("null") : f.context) + "},\n";
         if (b.fault_record) {
             o += "  \"fault_record\": " + fault_record_json(f) + ",\n";
         }
@@ -4120,7 +4126,8 @@ void log_fault_brief() {
         source = "{\"resume_rip\": " + hex(regs->resume_rip) +
                  ", \"location\": " + code_location_json(regs->resume_rip) + "}";
     }
-    o += ", \"source\": " + source + ", \"registers\": ";
+    o += ", \"source\": " + source + ", \"context\": " + (f.context.empty() ? std::string("null") : f.context) +
+         ", \"registers\": ";
     if (regs != nullptr) {
         o += "{";
         for (unsigned i = 0; i < 16; ++i) {
@@ -4643,6 +4650,10 @@ GuestThreadContext* activate_guest_thread(GuestThreadContext* context) {
     }
     t_active = context;
     uint32_t* slot = nullptr;
+    if (context != nullptr) {  // what a wasm trap leaves for the coordinator to read (#2419)
+        fault_context::register_thread(t_dispatch_ring, kDispatchRing, &t_dispatch_count, context->thread_id,
+                                       context->thread.stack_limit, context->thread.stack_top);
+    }
     if (context != nullptr && b.arena != nullptr) {
         slot = reinterpret_cast<uint32_t*>(b.arena->host_ptr(
             context->teb + offsetof(win64::Teb64, last_error_value), sizeof(uint32_t)));

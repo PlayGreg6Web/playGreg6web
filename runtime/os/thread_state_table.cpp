@@ -30,7 +30,8 @@ struct Header {
     uint64_t readback_issued;
     uint64_t readback_done_counter_addr;
     double created_ms;
-    uint8_t reserved[kHeaderBytes - 80];
+    uint64_t fault_context_table;  // guest/fault_context.h
+    uint8_t reserved[kHeaderBytes - 88];
 };
 
 struct Slot {
@@ -61,7 +62,8 @@ static_assert(sizeof(Header) == kHeaderBytes, "thread state header layout");
 static_assert(sizeof(Slot) == kSlotBytes, "thread state slot layout");
 static_assert(offsetof(Header, coordinator_heartbeat_ms) == 32 && offsetof(Header, coordinator_activity) == 40 &&
                   offsetof(Header, coordinator_activity_since_ms) == 48 && offsetof(Header, readback_issued) == 56 &&
-                  offsetof(Header, readback_done_counter_addr) == 64 && offsetof(Header, created_ms) == 72,
+                  offsetof(Header, readback_done_counter_addr) == 64 && offsetof(Header, created_ms) == 72 &&
+                  offsetof(Header, fault_context_table) == 80,
               "thread state header offsets are read by web/telemetry/thread_state_poller.js");
 static_assert(offsetof(Slot, object) == 16 && offsetof(Slot, state_since_ms) == 32 && offsetof(Slot, futex_addr) == 48 &&
                   offsetof(Slot, guest_entry) == 64 && offsetof(Slot, transitions) == 72 && offsetof(Slot, kind) == 80 &&
@@ -301,6 +303,14 @@ void note_readback_issued(uint64_t issued, const void* done_counter) noexcept {
     Header& h = header();
     put(h.readback_issued, issued);
     put(h.readback_done_counter_addr, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(done_counter)));
+}
+
+int current_slot() noexcept {
+    return claim();
+}
+
+void set_fault_context_table(const void* table) noexcept {
+    put(header().fault_context_table, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(table)));
 }
 
 const uint8_t* table() noexcept {

@@ -9349,6 +9349,9 @@
         } catch {
           // Ignore progress report failures during printErr capture.
         }
+      } else if (boundModule) {  // a wasm trap: what the trapped thread was doing (fault_context_table.js, #2419)
+        const fct = (root && root.PlayGta6FaultContextTable) || (typeof require === 'function' ? safeRequire('./fault_context_table.js') : null);
+        if (fct) fct.reportWasmTrap(boundModule, text, (line) => captureModuleFaultRecord(line, { source: 'wasm-trap' }), activeReportFn);
       }
       if (userPrintErr) {
         return userPrintErr.apply(this, arguments);

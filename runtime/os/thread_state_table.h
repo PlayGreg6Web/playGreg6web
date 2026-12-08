@@ -10,7 +10,7 @@
 //     u32 slots_high_water, u32 overflow, u32 0, f64 coordinator_heartbeat_ms @32 (written by the
 //     coordinator JS), u32 coordinator_activity @40, f64 coordinator_activity_since_ms @48,
 //     u64 readback_issued @56, u64 readback_done_counter_addr @64 (u32 the GPU consumer bumps),
-//     f64 created_ms @72.
+//     f64 created_ms @72, u64 fault_context_table @80 (guest/fault_context.h).
 //   slot (kSlotBytes) at 128 + i * kSlotBytes: u32 tid (0: free), u32 state, u32 guest_tid, u32 flags,
 //     u64 object, u64 caller, f64 state_since_ms, f64 progress_ms, u64 futex_addr, f64 futex_since_ms,
 //     u64 guest_entry, u32 transitions, u32 futex_waits, char kind[16], char name[32],
@@ -168,6 +168,11 @@ void mark_stack_valid() noexcept;
 
 // GPU read-back gate (gpu/d3d12_readback.cpp): issued count and the consumer's completion counter.
 void note_readback_issued(uint64_t issued, const void* done_counter) noexcept;
+
+// The calling thread's slot index (claimed on first use; -1 when the table is full).
+int current_slot() noexcept;
+// Publishes the fault context table's address in the header (guest/fault_context.h).
+void set_fault_context_table(const void* table) noexcept;
 
 // The table (kHeaderBytes + kSlotCount * kSlotBytes bytes).
 const uint8_t* table() noexcept;

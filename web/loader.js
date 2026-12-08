@@ -179,6 +179,7 @@ if (typeof importScripts === 'function') {
   importScripts('./workers/loader_bcpack_tables.js');
   try { importScripts('./workers/prewarm_bridge.js'); } catch {}
   try { importScripts('./workers/loader_fault_diagnostics.js'); } catch {}
+  try { importScripts('./workers/fault_context_table.js'); } catch {}
   try { importScripts('./workers/loader_env_helpers.js'); } catch {}
   try { importScripts('./workers/loader_marks.js'); } catch {}
   try { importScripts('./workers/loader_asset_manifest.js'); } catch {}
@@ -5812,6 +5813,7 @@ async function tryBootWasmRuntime() {
           activeCoordinatorModuleConfig = null;
         },
         onAbort: (what) => {
+          try { const fct = globalThis.PlayGta6FaultContextTable, line = fct && fct.wasmTrapFaultRecordLine(activeCoordinatorRuntimeModule, String(what), threadStateTable && threadStateTable.ptr); if (line) recordCoordinatorFaultRecord(null, { rawLine: line }); } catch {}
           preloadedBcpackBytes = null;
           pendingBcpackTablesBytes = null;
           if (
