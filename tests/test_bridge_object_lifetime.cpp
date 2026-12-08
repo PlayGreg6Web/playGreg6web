@@ -276,6 +276,7 @@ void test_prewarm_bgl_materializes_before_title_bind_group() {
         // Reverse ordering check: fresh prewarm submits first -> BGL then PL then CreateRenderPipeline2.
         gpu::PrewarmPipelineDesc desc2 = desc;
         desc2.layout = make_cbv_layout_desc(0x4444ull, 0x5555ull);
+        desc2.layout.groups[0].bindings[0].entry.binding = 1; // distinct BGL signature from desc's promoted dynamic CBV BGL
         desc2.graphics.primitive.cull_mode = pso::WgpuCullMode::Back;
         const size_t mark_rev = stream.size();
         const auto res2 = sb.prewarm_pipeline(desc2, kVsMod, kFsMod, 2u,
