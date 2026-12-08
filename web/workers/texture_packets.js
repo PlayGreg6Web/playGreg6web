@@ -2699,9 +2699,14 @@
         layoutBytesPerRow: undefined, layoutRowsPerImage: undefined,
       };
       this._reusableChunkHooks = {
-        prepareChunkData: (src, off, len) => this._prepareDirectWriteDataInto(
-          this._reusablePreparedData, off === 0 && len === src.byteLength ? src : src.subarray(off, off + len)
-        ),
+        prepareChunkData: (src, off, len) => {
+          const slice = off === 0 && len === src.byteLength ? src : src.subarray(off, off + len);
+          // writeTexture takes AllowSharedBufferSource: pass SAB strips uncopied unless probed out.
+          if (this._sharedDirectSupported === false) return this._prepareDirectWriteDataInto(this._reusablePreparedData, slice);
+          const out = this._reusablePreparedData;
+          out.data = slice; out.copiedFromSab = false; out.reusedScratch = false;
+          return out;
+        },
         fillCopyTexture: (t, m, x, y, z, a) => this._fillCopyTexture(t, m, x, y, z, a),
         fillDataLayout: (o, b, r) => this._fillDataLayout(o, b, r),
         fillCopySize: (w, h, d) => this._fillCopySize(w, h, d),
@@ -3841,6 +3846,10 @@
       }
       const chunkMax = this._maxWriteChunkBytes;
       const srcAvailBytes = Math.max(0, src.byteLength - layoutOffset);
+      if (queue !== this._sharedDirectQueue) {
+        this._sharedDirectQueue = queue;
+        this._sharedDirectSupported = null;
+      }
 
       if (hasSize && srcAvailBytes > chunkMax && blockInfo && effW > 0 && effH > 0 && effD >= 1) {
         const chunker = this._getWriteChunker();
@@ -3852,9 +3861,21 @@
           cp.effMipLevel = effMipLevel; cp.effOx = effOx; cp.effOy = effOy; cp.effOz = effOz;
           cp.effW = effW; cp.effH = effH; cp.effD = effD; cp.dstAspect = dstAspect;
           cp.layoutOffset = layoutOffset; cp.layoutBytesPerRow = layoutBytesPerRow; cp.layoutRowsPerImage = layoutRowsPerImage;
-          const chunkRes = chunker.dispatch(queue, src, cp, this._reusableChunkHooks);
+          const sabProbe = isSharedBuffer(src.buffer) && this._sharedDirectSupported === null;
+          let chunkRes;
+          try {
+            chunkRes = chunker.dispatch(queue, src, cp, this._reusableChunkHooks);
+          } catch (error) {
+            // Only the first SAB strip can be the probe; a rejection there falls back to copies.
+            const firstStrip = Boolean(chunker._reusableResult && chunker._reusableResult.chunkCount === 0);
+            if (!sabProbe || !firstStrip || !error || error.name !== 'TypeError') throw error;
+            this._sharedDirectSupported = false;
+            chunkRes = chunker.dispatch(queue, src, cp, this._reusableChunkHooks);
+          }
+          if (sabProbe && chunkRes.handled && this._sharedDirectSupported === null) this._sharedDirectSupported = true;
           cp.texture = null; cp.texMeta = null; cp.blockInfo = null;
           if (chunkRes.handled) {
+            chunkRes.fromSab = chunkRes.fromSab && this._sharedDirectSupported === false;
             if (chunkRes.fromSab) this.stats.sabCopyCount += 1;
             if (chunkRes.chunked) this.stats.chunkedWrites += 1;
             this.stats.reusedDescriptorCount += 1;
@@ -3886,11 +3907,7 @@
       // accepts AllowSharedBufferSource and copies its contents on
       // the content timeline, before this call returns. Probe using the actual
       // write; older implementations synchronously reject SAB views with TypeError.
-      // Huge/chunked uploads retain their existing bounded scratch path above.
-      if (queue !== this._sharedDirectQueue) {
-        this._sharedDirectQueue = queue;
-        this._sharedDirectSupported = null;
-      }
+      // Chunked uploads above share the same probe result.
       // Compute exact needed upload byte span so oversized SAB views never copy full src.byteLength.
       let neededCopyLen = srcAvailBytes;
       if (hasSize && effW > 0 && effH > 0 && effD >= 1) {

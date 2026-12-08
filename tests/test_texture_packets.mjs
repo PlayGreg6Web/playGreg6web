@@ -4399,19 +4399,22 @@ test('direct SAB writes propagate non-TypeError failures without copying or retr
   assert.equal(handler.getStats().scratchBufferAllocations, 0);
 });
 
-test('shared uploads above the chunk cap retain bounded snapshots on modern queues', () => {
-  const gpu = createMockWebGpu();
-  const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx);
-  const handler = tp.installTexturePackets(processor, { maxWriteChunkBytes: 256 });
-  processor.executeCommandBuffer(createTexture2Packet({ id: 8803, width: 256, height: 2, usage: 0x06, format: 1 }));
-  const pkt = writeTexturePacket({ textureId: 8803, width: 256, height: 2, bytesPerRow: 256, rowsPerImage: 2, data: new Uint8Array(512).fill(63), useSab: true });
-  processor.executeCommandBuffer(pkt);
-  const calls = gpu.calls.filter((c) => c.op === 'writeTexture');
-  assert.equal(calls.length, 2);
-  assert.ok(calls.every((call) => !call.isSab && call.byteLength === 256 && call.bytes[0] === 63));
-  assert.equal(handler.getStats().sabCopyCount, 1);
-  assert.equal(handler.getStats().chunkedWrites, 1);
-});
+for (const strictWebGpu of [false, true]) {
+  test(`shared uploads above the chunk cap write ${strictWebGpu ? 'bounded snapshots on legacy' : 'zero-copy strips on modern'} queues`, () => {
+    const gpu = createMockWebGpu({ strictWebGpu });
+    const processor = new WgpuCommandProcessor(gpu.device, gpu.ctx);
+    const handler = tp.installTexturePackets(processor, { maxWriteChunkBytes: 256 });
+    processor.executeCommandBuffer(createTexture2Packet({ id: 8803, width: 256, height: 2, usage: 0x06, format: 1 }));
+    const pkt = writeTexturePacket({ textureId: 8803, width: 256, height: 2, bytesPerRow: 256, rowsPerImage: 2, data: new Uint8Array(512).fill(63), useSab: true });
+    processor.executeCommandBuffer(pkt);
+    processor.executeCommandBuffer(pkt);
+    const calls = gpu.calls.filter((c) => c.op === 'writeTexture');
+    assert.equal(calls.length, 4);
+    assert.ok(calls.every((call) => call.isSab === !strictWebGpu && call.byteLength === 256 && call.bytes[0] === 63));
+    assert.equal(handler.getStats().sabCopyCount, strictWebGpu ? 2 : 0);
+    assert.equal(handler.getStats().chunkedWrites, 2);
+  });
+}
 
 
 test('cross-realm TypeError selects legacy fallback and counts snapshots even when retry fails', () => {
