@@ -587,7 +587,10 @@
           mipLevelCount: geom.mipLevelCount,
           sampleCount: 1,
           format: twinFormat,
-          usage: kind === 'depth' ? TWIN_TEXTURE_USAGE | GPU_TEXTURE_USAGE_COPY_SRC : TWIN_TEXTURE_USAGE,
+          usage:
+            (kind === 'depth' ? TWIN_TEXTURE_USAGE | GPU_TEXTURE_USAGE_COPY_SRC : TWIN_TEXTURE_USAGE) |
+            // ?twinLazy=1 adds STORAGE_BINDING to 3D twins it can copy in one dispatch (wgpu_twin_lazy_refresh.js).
+            (typeof this.extraTwinUsage === 'function' ? this.extraTwinUsage(kind, geom, twinFormat) : 0),
         });
       } catch (_) {
         return null;
