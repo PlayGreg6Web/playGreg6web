@@ -46,9 +46,14 @@
                table goes to <OutDir>\wgsl-check.tsv. Optional: without it only naga runs.
   -Target      Browser (default) or Native: `pack-rdna2 --target`. Browser drops the runtime-array index clamps Tint's
                robustness transform repeats (zero-OOB guards stay; #2419). Native keeps them (a pack for Dawn native only).
-  -PrewarmList  a browser pipeline warm list saved by an earlier run (.pg6w; `?pipelineWarmExport=1` with --dump-pipelines,
-               web/workers/pipeline_warm_list.js). Written next to the final pack as <pack>.prewarm.pg6w by
-               tools/pack_prewarm_list.py; a first browser launch then compiles those pipelines during the intro (#2419).
+  -PrewarmList  one or more browser pipeline warm lists saved by earlier runs (.pg6w; `?pipelineWarmExport=1` with
+               --dump-pipelines, `run_browser_boot.py --save-warm-list`, web/workers/pipeline_warm_list.js). Written next to the
+               final pack as <pack>.prewarm.pg6w by `tools/pack_prewarm_list.py --merge-existing`: the lists are united (one run
+               seldom reaches every pipeline), capped like the worker's prewarm and checked against the final pack (under 50%
+               matching pipelines fails the build). A first browser launch then compiles those pipelines during the intro (#2419).
+  -PrewarmFromProfile  one or more Chrome user-data-dirs whose saved warm list (OPFS) is extracted with
+               tools/collect_warm_list.py into <OutDir>\parts\ and used like -PrewarmList. Read-only on the profile; combinable
+               with -PrewarmList.
   -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
   build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
                dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
@@ -71,7 +76,8 @@ param(
     [switch]$Verify,
     [string]$Tint = "",
     [ValidateSet("Browser", "Native")][string]$Target = "Browser",
-    [string]$PrewarmList = "",
+    [string[]]$PrewarmList = @(),
+    [string[]]$PrewarmFromProfile = @(),
     [switch]$DryRun,
     [switch]$Help
 )
@@ -107,10 +113,15 @@ if ($StorageFormatHints) {
         Write-Host "[pack] auto-using work/storage_format_hints.json"
     }
 }
-$resolvedPrewarmList = ""
-if ($PrewarmList) {
-    if (-not (Test-Path -LiteralPath $PrewarmList -PathType Leaf)) { throw "-PrewarmList not found: $PrewarmList" }
-    $resolvedPrewarmList = (Resolve-Path -LiteralPath $PrewarmList -ErrorAction Stop).ProviderPath
+$resolvedPrewarmLists = @()
+foreach ($l in $PrewarmList) {
+    if (-not (Test-Path -LiteralPath $l -PathType Leaf)) { throw "-PrewarmList not found: $l" }
+    $resolvedPrewarmLists += (Resolve-Path -LiteralPath $l -ErrorAction Stop).ProviderPath
+}
+$resolvedPrewarmProfiles = @()
+foreach ($d in $PrewarmFromProfile) {
+    if (-not (Test-Path -LiteralPath $d -PathType Container)) { throw "-PrewarmFromProfile directory not found: $d" }
+    $resolvedPrewarmProfiles += (Resolve-Path -LiteralPath $d -ErrorAction Stop).ProviderPath
 }
 foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
 if (-not $OutDir) {
@@ -159,7 +170,7 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
         from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_ -ErrorAction Stop; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); prewarm_list = [bool]$PrewarmList }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); prewarm_list = [bool]($resolvedPrewarmLists.Count + $resolvedPrewarmProfiles.Count) }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
         wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
@@ -192,12 +203,25 @@ try {
             Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
             Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
         }
-        if ($resolvedPrewarmList) { Write-Host "[dry-run] python tools/pack_prewarm_list.py $resolvedPrewarmList --pack <final pack>" }
+        $dryLists = @($resolvedPrewarmLists)
+        for ($i = 0; $i -lt $resolvedPrewarmProfiles.Count; $i++) {
+            $dryLists += Join-Path $parts "warm-from-profile-$i.pg6w"
+            Write-Host "[dry-run] python tools/collect_warm_list.py --profile $($resolvedPrewarmProfiles[$i]) --out $($dryLists[-1])"
+        }
+        if ($dryLists.Count -gt 0) { Write-Host "[dry-run] python tools/pack_prewarm_list.py $($dryLists -join ' ') --pack <final pack> --merge-existing" }
         Write-Host "[dry-run] node tools/wgsl_pack_meta.cjs write --pack <final pack>"
         if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck$(if ($Tint) { " --tint $Tint --detail-out $wgslDetail" })" }
         exit 0
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
+    # Extract the profiles' lists first: a profile without a saved list fails before the long translation.
+    $prewarmInputs = @($resolvedPrewarmLists)
+    for ($i = 0; $i -lt $resolvedPrewarmProfiles.Count; $i++) {
+        $extracted = Join-Path $parts "warm-from-profile-$i.pg6w"
+        & python tools/collect_warm_list.py --profile $resolvedPrewarmProfiles[$i] --out $extracted
+        if ($LASTEXITCODE -ne 0) { throw "collect_warm_list failed (exit $LASTEXITCODE) for $($resolvedPrewarmProfiles[$i])" }
+        $prewarmInputs += $extracted
+    }
     if ($FromReport.Count -gt 0) {
         & python tools/extract_active_shader_hashes.py @extractInputs --out $resolvedOnlyHashesFile
         if ($LASTEXITCODE -ne 0) { throw "extract_active_shader_hashes failed (exit $LASTEXITCODE)" }
@@ -221,8 +245,8 @@ try {
         & python @mergedStampArgs
         if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
     }
-    if ($resolvedPrewarmList) {
-        & python tools/pack_prewarm_list.py $resolvedPrewarmList --pack $final
+    if ($prewarmInputs.Count -gt 0) {
+        & python tools/pack_prewarm_list.py @prewarmInputs --pack $final --merge-existing
         if ($LASTEXITCODE -ne 0) { throw "pack_prewarm_list failed (exit $LASTEXITCODE)" }
     }
     # #2419: the worker's per-shader WGSL metadata (<pack>.wgslmeta.json), so it skips the JS parse in game.

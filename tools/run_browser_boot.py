@@ -17,7 +17,7 @@
         [--console-wasm-log | --no-console-wasm-log] [--screenshot-at SPEC]
         [--user-data-dir DIR | --persist-profile]
         [--boot-options JSON|FILE] [--report-to-log] [--max-wall-ms MS] [--dump-pipelines]
-        [--quiet-server] [--warm-boot-check] [--warm-duration-s N]
+        [--quiet-server] [--warm-boot-check] [--warm-duration-s N] [--save-warm-list FILE]
 
 What it does, in order:
 
@@ -123,6 +123,7 @@ import chrome_host_memory  # noqa: E402
 import guest_symbols  # noqa: E402
 import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
+import collect_warm_list  # noqa: E402
 import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
 import shader_pack_guard  # noqa: E402
@@ -6719,6 +6720,7 @@ def run_browser_session(
     allow_stale: bool = False,
     user_data_dir: Path | None = None,
     cleanup_user_data_dir: bool = True,
+    save_warm_list: Path | None = None,
     log_prefix: str = "",
     web_dir: Path | None = None,
     bcpack_tables_path: Path | None = None,
@@ -7533,6 +7535,8 @@ def run_browser_session(
                     fh.close()
                 except OSError:
                     pass
+        if save_warm_list is not None:  # Chrome has exited: the profile's OPFS is complete
+            collect_warm_list.save_for_run(profile_dir, save_warm_list, result.warnings)
         if cleanup_user_data_dir:
             wait_for_chrome_profile_unlocked(profile_dir, timeout_s=2.0)
             shutil.rmtree(profile_dir, ignore_errors=True)
@@ -9429,6 +9433,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="POST the browser pipeline warm list to <run>/pg6_dump/pipeline-warm.pg6w on each save (needs --dump-pipelines)",
     )
     p.add_argument(
+        "--save-warm-list",
+        type=Path,
+        metavar="FILE",
+        help="after the run, extract the browser pipeline warm list from the run's Chrome profile (OPFS) into FILE "
+        "(tools/collect_warm_list.py; feed it to tools/pack_prewarm_list.py or build_shader_pack.ps1 -PrewarmList)",
+    )
+    p.add_argument(
         "--no-pipeline-warm",
         action="store_true",
         help="disable the browser pipeline warm list (no recording, no prewarm)",
@@ -10155,6 +10166,8 @@ def _run(
             cold_kwargs["chrome_trace"] = args.chrome_trace
         if pipeline_warm_query:
             cold_kwargs["pipeline_warm_query"] = pipeline_warm_query
+        if args.save_warm_list:
+            cold_kwargs["save_warm_list"] = args.save_warm_list
         if args.visual_probe:
             cold_kwargs["visual_probe"] = True
         if args.compute_no_skip:
