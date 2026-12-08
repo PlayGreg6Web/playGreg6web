@@ -223,14 +223,19 @@ def parse_pdh_gpu_pid(instance_name: str | None) -> int | None:
 
 
 def aggregate_process_memory(
-    pid_mem_bytes: Mapping[int, tuple[int, int]],
+    pid_mem_bytes: Mapping[int, tuple[int, ...]],
     *,
     root_pid: int | None = None,
     role_map: Mapping[int, str] | None = None,
     cmdline_map: Mapping[int, str] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate `(private_bytes, working_set_bytes)` per Chrome role and total (in MiB)."""
+    """Aggregate `(private_bytes, working_set_bytes[, peak_private_bytes])` per Chrome role and total (in MiB).
+
+    When readers supply the optional OS lifetime peak, each role also gets `os_peak_private_mb`:
+    the largest single-process `PeakPagefileUsage` in that role (e.g. the renderer's private peak).
+    """
     role_private_bytes: dict[str, int] = {}
+    role_os_peak_bytes: dict[str, int] = {}
     role_ws_bytes: dict[str, int] = {}
     role_counts: dict[str, int] = {}
 
@@ -240,9 +245,9 @@ def aggregate_process_memory(
 
     for pid in sorted(pid_mem_bytes):
         entry = pid_mem_bytes[pid]
-        if not isinstance(entry, tuple) or len(entry) != 2:
+        if not isinstance(entry, tuple) or len(entry) not in (2, 3):
             continue
-        raw_priv, raw_ws = entry
+        raw_priv, raw_ws = entry[0], entry[1]
         if (
             isinstance(raw_priv, bool)
             or isinstance(raw_ws, bool)
@@ -262,6 +267,11 @@ def aggregate_process_memory(
         role_private_bytes[role] = role_private_bytes.get(role, 0) + priv
         role_ws_bytes[role] = role_ws_bytes.get(role, 0) + ws
         role_counts[role] = role_counts.get(role, 0) + 1
+        if len(entry) == 3:
+            raw_peak = entry[2]
+            if not isinstance(raw_peak, bool) and isinstance(raw_peak, (int, float)):
+                peak = max(priv, int(raw_peak))
+                role_os_peak_bytes[role] = max(role_os_peak_bytes.get(role, 0), peak)
         total_private += priv
         total_ws += ws
         process_count += 1
@@ -274,6 +284,8 @@ def aggregate_process_memory(
                 "working_set_mb": bytes_to_mb(role_ws_bytes[role]),
                 "process_count": role_counts[role],
             }
+            if role in role_os_peak_bytes:
+                by_role[role]["os_peak_private_mb"] = bytes_to_mb(role_os_peak_bytes[role])
 
     return {
         "private_mb": bytes_to_mb(total_private),
@@ -404,6 +416,21 @@ def _max_optional(a: float | None, b: float | None) -> float | None:
     return a if a >= b else b
 
 
+def _with_os_peak(
+    role_vals: dict[str, Any],
+    peak_vals: Mapping[str, Any] | None,
+    cur_vals: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Carry the max `os_peak_private_mb` of `peak_vals` / `cur_vals` into `role_vals` when either has one."""
+    best: float | None = None
+    for vals in (peak_vals, cur_vals):
+        if isinstance(vals, Mapping) and vals.get("os_peak_private_mb") is not None:
+            best = _max_optional(best, float(vals["os_peak_private_mb"]))
+    if best is not None:
+        role_vals["os_peak_private_mb"] = best
+    return role_vals
+
+
 def merge_peak_snapshot(peak: Mapping[str, Any] | None, current: Mapping[str, Any]) -> dict[str, Any]:
     """Update a running peak host-memory + GPU-VRAM snapshot with a new `current` sample."""
     if not peak:
@@ -414,11 +441,15 @@ def merge_peak_snapshot(peak: Mapping[str, Any] | None, current: Mapping[str, An
             "working_set_mb": float(current.get("working_set_mb", 0.0)),
             "process_count": int(current.get("process_count", 0)),
             "by_role": {
-                role: {
-                    "private_mb": float(vals.get("private_mb", 0.0)),
-                    "working_set_mb": float(vals.get("working_set_mb", 0.0)),
-                    "process_count": int(vals.get("process_count", 0)),
-                }
+                role: _with_os_peak(
+                    {
+                        "private_mb": float(vals.get("private_mb", 0.0)),
+                        "working_set_mb": float(vals.get("working_set_mb", 0.0)),
+                        "process_count": int(vals.get("process_count", 0)),
+                    },
+                    None,
+                    vals,
+                )
                 for role, vals in cur_roles.items()
                 if isinstance(vals, Mapping)
             },
@@ -445,11 +476,15 @@ def merge_peak_snapshot(peak: Mapping[str, Any] | None, current: Mapping[str, An
         c_priv = float(c_r.get("private_mb", 0.0)) if isinstance(c_r, Mapping) else 0.0
         c_ws = float(c_r.get("working_set_mb", 0.0)) if isinstance(c_r, Mapping) else 0.0
         c_cnt = int(c_r.get("process_count", 0)) if isinstance(c_r, Mapping) else 0
-        merged_roles[role] = {
-            "private_mb": max(p_priv, c_priv),
-            "working_set_mb": max(p_ws, c_ws),
-            "process_count": max(p_cnt, c_cnt),
-        }
+        merged_roles[role] = _with_os_peak(
+            {
+                "private_mb": max(p_priv, c_priv),
+                "working_set_mb": max(p_ws, c_ws),
+                "process_count": max(p_cnt, c_cnt),
+            },
+            p_r,
+            c_r,
+        )
 
     p_gpu = peak.get("gpu") if isinstance(peak.get("gpu"), Mapping) else _empty_gpu_snapshot()
     c_gpu = current.get("gpu") if isinstance(current.get("gpu"), Mapping) else _empty_gpu_snapshot()
@@ -510,6 +545,15 @@ def format_host_memory_digest_line(summary: Mapping[str, Any] | None) -> str:
         ]
         if role_items:
             parts.append(f"roles=[{', '.join(role_items)}]")
+
+    peak_roles = peak.get("by_role") if isinstance(peak.get("by_role"), Mapping) else {}
+    os_peak_items = [
+        f"{role}={float(peak_roles[role]['os_peak_private_mb']):.1f}MB"
+        for role in CHROME_ROLES
+        if isinstance(peak_roles.get(role), Mapping) and peak_roles[role].get("os_peak_private_mb") is not None
+    ]
+    if os_peak_items:
+        parts.append(f"os_peak_private=[{', '.join(os_peak_items)}]")
 
     cur_gpu = cur.get("gpu") if isinstance(cur.get("gpu"), Mapping) else {}
     peak_gpu = peak.get("gpu") if isinstance(peak.get("gpu"), Mapping) else cur_gpu
@@ -652,8 +696,12 @@ def enumerate_windows_parent_map() -> tuple[dict[int, int], dict[int, str]]:
         return {}, {}
 
 
-def read_process_memory_bytes(pid: int) -> tuple[int, int] | None:
-    """Read `(private_bytes, working_set_bytes)` for `pid` via `GetProcessMemoryInfo` (`PROCESS_MEMORY_COUNTERS_EX`)."""
+def read_process_memory_bytes(pid: int) -> tuple[int, int, int] | None:
+    """Read `(private_bytes, working_set_bytes, peak_private_bytes)` for `pid` via `GetProcessMemoryInfo`.
+
+    `peak_private_bytes` is the OS-tracked lifetime peak of the process's private commit
+    (`PeakPagefileUsage`), so a spike between two samples is still caught (#2419).
+    """
     if sys.platform != "win32" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None
     try:
@@ -703,7 +751,8 @@ def read_process_memory_bytes(pid: int) -> tuple[int, int] | None:
                 return None
             private_bytes = int(counters.PrivateUsage or counters.PagefileUsage)
             working_set_bytes = int(counters.WorkingSetSize)
-            return private_bytes, working_set_bytes
+            peak_private_bytes = max(private_bytes, int(counters.PeakPagefileUsage))
+            return private_bytes, working_set_bytes, peak_private_bytes
         finally:
             k32.CloseHandle(handle)
     except (OSError, AttributeError, ValueError):
@@ -1079,7 +1128,7 @@ class _PdhGpuMemoryReader:
 
 
 PidProvider = Callable[[], Sequence[int]]
-MemoryReader = Callable[[int], tuple[int, int] | None]
+MemoryReader = Callable[[int], tuple[int, ...] | None]
 GpuReader = Callable[[Collection[int], Collection[int]], Mapping[str, Any]]
 CmdlineReader = Callable[[int], str | None]
 CmdlineBatchReader = Callable[[Sequence[int]], Mapping[int, str]]
@@ -1300,7 +1349,7 @@ class ChromeHostMemorySampler:
         pids = self._collect_pids()
         effective_cmdlines = self._resolve_command_lines(pids)
         reader = self._memory_reader or read_process_memory_bytes
-        pid_mem: dict[int, tuple[int, int]] = {}
+        pid_mem: dict[int, tuple[int, ...]] = {}
         gpu_pids: list[int] = []
         for pid in pids:
             mem = reader(pid)
