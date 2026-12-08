@@ -9,11 +9,17 @@
 // can restore buffer contents onto a recovered GPUDevice without retaining unbounded host RAM.
 // Evicting shadows is strictly lossless: live VRAM buffers are untouched; only redundant CPU
 // recovery copies are reclaimed under memory pressure.
+//
+// A buffer evicted to fit the total budget is marked unshadowed and is not shadowed again
+// until it is destroyed or the store is cleared (device loss). Re-creating its shadow on the
+// next write would evict another buffer, so a working set over budget reallocated a full
+// shadow on every write. Unshadowed buffers come back zeroed after a device loss.
 
 (function (root) {
   const DEFAULT_MAX_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MiB per buffer shadow
   const DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB total shadow budget
   const MAX_TRACKED_STAGING_IDS = 65536;
+  const MAX_TRACKED_UNSHADOWED_IDS = 65536;
 
   // WebGPU GPUBufferUsage bitmasks for classifying upload/staging vs GPU-bindable buffers.
   const BUFFER_USAGE = Object.freeze({
@@ -168,6 +174,7 @@
      *   maxEntryBytes?: number,
      *   maxTotalBytes?: number,
      *   onBytesChanged?: (deltaBytes: number, totalBytes: number) => void,
+     *   warn?: (message: string) => void,
      * }} [options]
      */
     constructor(options = {}) {
@@ -190,10 +197,19 @@
       this._maxTotalBytes = maxTotalBytes;
       this._onBytesChanged =
         typeof opts.onBytesChanged === 'function' ? opts.onBytesChanged : null;
+      this._warn =
+        typeof opts.warn === 'function'
+          ? opts.warn
+          : typeof console !== 'undefined' && typeof console.warn === 'function'
+            ? (message) => console.warn(message)
+            : null;
 
       // Map insertion order implements O(1) LRU (oldest key first, MRU key last).
       this._entries = new Map();
       this._stagingBufferIds = new Set();
+      // Buffers evicted for the total budget; writes to them are skipped (see header).
+      this._unshadowedIds = new Set();
+      this._budgetUnshadowLogged = false;
       this._hasMru = false;
       this._mruBufferId = undefined;
       this._totalBytes = 0;
@@ -205,6 +221,9 @@
       this._bytesWritten = 0;
       this._skippedOversized = 0;
       this._skippedStagingWrites = 0;
+      this._budgetUnshadowed = 0;
+      this._unshadowedWritesSkipped = 0;
+      this._reallocs = 0;
       this._destroyed = false;
     }
 
@@ -237,6 +256,16 @@
     }
 
     /**
+     * True when `bufferId` was evicted for the total budget and is no longer shadowed.
+     *
+     * @param {number | string} bufferId
+     * @returns {boolean}
+     */
+    isUnshadowed(bufferId) {
+      return this._unshadowedIds.has(bufferId);
+    }
+
+    /**
      * Register a buffer's WebGPU usage flags at creation time so subsequent `recordWrite` /
      * `recordWriteView` calls can skip pure staging/upload buffers with zero allocations.
      *
@@ -254,6 +283,7 @@
       ) {
         return false;
       }
+      this._unshadowedIds.delete(bufferId);
       if (isStagingOnlyBufferUsage(usage)) {
         if (this._entries.has(bufferId)) {
           this.delete(bufferId);
@@ -466,15 +496,40 @@
         if (oldestId === protectId) {
           continue;
         }
-        entries.delete(oldestId);
-        if (this._hasMru && this._mruBufferId === oldestId) {
-          this._hasMru = false;
-          this._mruBufferId = undefined;
+        this._evictForBudget(oldestId, oldest);
+      }
+    }
+
+    _evictForBudget(bufferId, entry) {
+      this._entries.delete(bufferId);
+      if (this._hasMru && this._mruBufferId === bufferId) {
+        this._hasMru = false;
+        this._mruBufferId = undefined;
+      }
+      const byteLen = getShadowEntryByteLength(entry);
+      releaseEntryData(entry);
+      this._totalBytes = Math.max(0, this._totalBytes - byteLen);
+      this._evictions += 1;
+
+      const unshadowed = this._unshadowedIds;
+      if (unshadowed.size >= MAX_TRACKED_UNSHADOWED_IDS) {
+        unshadowed.delete(unshadowed.values().next().value);
+      }
+      unshadowed.add(bufferId);
+      this._budgetUnshadowed += 1;
+      if (!this._budgetUnshadowLogged) {
+        this._budgetUnshadowLogged = true;
+        if (this._warn !== null) {
+          try {
+            this._warn(
+              `[wgpu_replay_shadows] shadow budget full (${this._maxTotalBytes} bytes): ` +
+                'evicted buffers stop being shadowed and come back zeroed after a device loss ' +
+                '(count: replayShadows.budgetUnshadowed)'
+            );
+          } catch (_) {
+            // Logging must never interrupt shadow recording.
+          }
         }
-        const byteLen = getShadowEntryByteLength(oldest);
-        releaseEntryData(oldest);
-        this._totalBytes = Math.max(0, this._totalBytes - byteLen);
-        this._evictions += 1;
       }
     }
 
@@ -509,6 +564,10 @@
       }
       if (this._shouldSkipStagingWrite(bufferId, bufferUsage)) {
         this._noteSkippedStagingWrite(bufferId, bufferUsage);
+        return false;
+      }
+      if (this._unshadowedIds.size > 0 && this._unshadowedIds.has(bufferId)) {
+        this._unshadowedWritesSkipped += 1;
         return false;
       }
 
@@ -577,6 +636,7 @@
         if (neededSize > prevByteLen) {
           this._evictLruForAdditionalBytes(neededSize - prevByteLen, bufferId);
           const grown = new Uint8Array(neededSize);
+          this._reallocs += 1;
           if (shadow.data && prevByteLen > 0) {
             grown.set(shadow.data, 0);
           }
@@ -586,6 +646,7 @@
         } else if (hasExplicitSize && targetAllocSize < prevByteLen) {
           // Buffer was resized smaller without drop: reallocate to match exact bufferByteSize.
           const shrunk = new Uint8Array(targetAllocSize);
+          this._reallocs += 1;
           if (shadow.data) {
             shrunk.set(shadow.data.subarray(0, targetAllocSize), 0);
           }
@@ -608,6 +669,7 @@
       } else {
         this._evictLruForAdditionalBytes(targetAllocSize, bufferId);
         shadow = { data: new Uint8Array(targetAllocSize), dirtyEnd: 0 };
+        this._reallocs += 1;
         deltaBytes = targetAllocSize;
         this._totalBytes += targetAllocSize;
         entries.set(bufferId, shadow);
@@ -638,15 +700,7 @@
           if (this._totalBytes <= this._maxTotalBytes || entries.size <= 1) {
             break;
           }
-          entries.delete(oldestId);
-          if (this._hasMru && this._mruBufferId === oldestId) {
-            this._hasMru = false;
-            this._mruBufferId = undefined;
-          }
-          const byteLen = getShadowEntryByteLength(oldest);
-          releaseEntryData(oldest);
-          this._totalBytes = Math.max(0, this._totalBytes - byteLen);
-          this._evictions += 1;
+          this._evictForBudget(oldestId, oldest);
         }
       }
 
@@ -670,6 +724,7 @@
      */
     delete(bufferId) {
       this._stagingBufferIds.delete(bufferId);
+      this._unshadowedIds.delete(bufferId);
       const shadow = this._entries.get(bufferId);
       if (!shadow) {
         return false;
@@ -800,6 +855,7 @@
       }
       this._entries.clear();
       this._stagingBufferIds.clear();
+      this._unshadowedIds.clear();
       this._totalBytes = 0;
       this._hasMru = false;
       this._mruBufferId = undefined;
@@ -848,6 +904,9 @@
       this._bytesWritten = 0;
       this._skippedOversized = 0;
       this._skippedStagingWrites = 0;
+      this._budgetUnshadowed = 0;
+      this._unshadowedWritesSkipped = 0;
+      this._reallocs = 0;
     }
 
     /**
@@ -867,6 +926,10 @@
         bytesWritten: this._bytesWritten,
         skippedOversized: this._skippedOversized,
         skippedStagingWrites: this._skippedStagingWrites,
+        unshadowedCount: this._unshadowedIds.size,
+        budgetUnshadowed: this._budgetUnshadowed,
+        unshadowedWritesSkipped: this._unshadowedWritesSkipped,
+        reallocs: this._reallocs,
       };
     }
   }
