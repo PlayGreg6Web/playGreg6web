@@ -130,8 +130,40 @@
     else { u32[baseIdx + 3] = 1; u32[slotIdx] = req.seq >>> 0; }
   }
 
+  function hasInFlightBlockingReadbackMaps(host) {
+    if (!host || typeof host !== 'object') return false;
+    const blocking = host._inFlightBlockingReadbackMaps;
+    if (typeof blocking === 'number') {
+      if (blocking > 0) return true;
+      if (typeof host._inFlightNonBlockingReadbackMaps === 'number') {
+        return (host._inFlightReadbackMaps || 0) > host._inFlightNonBlockingReadbackMaps;
+      }
+      return false;
+    }
+    return (host._inFlightReadbackMaps || 0) > 0;
+  }
+
+  function hasPendingBlockingRecordedReadbacks(host) {
+    const list = host && host._recordedReadbacks;
+    if (!Array.isArray(list) || list.length === 0) return false;
+    for (let i = 0, len = list.length; i < len; i += 1) {
+      const entry = list[i];
+      if (entry && !(entry.req && entry.req.nonBlocking === true)) return true;
+    }
+    return false;
+  }
+
+  function hasBlockingReadbacks(host) {
+    if (!host || typeof host !== 'object') return false;
+    return Boolean(
+      hasInFlightBlockingReadbackMaps(host) ||
+        host._readbackFlushWanted === true ||
+        hasPendingBlockingRecordedReadbacks(host)
+    );
+  }
+
   function wakeReadbackWaiters(host) {
-    if (!host || host._inFlightReadbackMaps > 0) return;
+    if (!host || hasInFlightBlockingReadbackMaps(host)) return;
     if (host.asyncPipelineCache && typeof host.asyncPipelineCache.notifyExternalReady === 'function') {
       host.asyncPipelineCache.notifyExternalReady();
     }
@@ -343,13 +375,26 @@
       this._sealedSlabs.length = 0;
     }
 
-    _mapAndDeliver(host, buffer, mapRead, mapSize, releasePool, releaseBucket, slabGen, onDeliver, destroyFn) {
+    _mapAndDeliver(host, buffer, mapRead, mapSize, releasePool, releaseBucket, slabGen, onDeliver, destroyFn, blockingCount = 1) {
+      const bCount = blockingCount > 0 ? blockingCount : 0;
       host._inFlightReadbackMaps = (host._inFlightReadbackMaps || 0) + 1;
+      if (bCount > 0) {
+        host._inFlightBlockingReadbackMaps = (host._inFlightBlockingReadbackMaps || 0) + bCount;
+      } else {
+        host._inFlightNonBlockingReadbackMaps = (host._inFlightNonBlockingReadbackMaps || 0) + 1;
+      }
       let settled = false;
       const finish = (mapped) => {
         if (settled) return;
         settled = true;
-        host._inFlightReadbackMaps = Math.max(0, (host._inFlightReadbackMaps || 0) - 1);
+        if (slabGen === 0 || slabGen === this._generation) {
+          host._inFlightReadbackMaps = Math.max(0, (host._inFlightReadbackMaps || 0) - 1);
+          if (bCount > 0) {
+            host._inFlightBlockingReadbackMaps = Math.max(0, (host._inFlightBlockingReadbackMaps || 0) - bCount);
+          } else {
+            host._inFlightNonBlockingReadbackMaps = Math.max(0, (host._inFlightNonBlockingReadbackMaps || 0) - 1);
+          }
+        }
         onDeliver(mapped);
         wakeReadbackWaiters(host);
       };
@@ -380,10 +425,15 @@
         deliverSlabEntries(host, this._guestViews.resolve(host && host._guestMemory), slabEntries, null, this._doneAddrsScratch, this._doneCountsScratch);
         return;
       }
+      let blockingCount = 0;
+      for (let i = 0, len = slabEntries.length; i < len; i += 1) {
+        const se = slabEntries[i];
+        if (se && !se.evicted && !(se.req && se.req.nonBlocking === true)) blockingCount += 1;
+      }
       this._slabMapCalls += 1;
       this._mapAndDeliver(host, buffer, mapRead, usedBytes, this._pool, capacity, slabGen, (mapped) => {
         deliverSlabEntries(host, this._guestViews.resolve(host && host._guestMemory), slabEntries, mapped, this._doneAddrsScratch, this._doneCountsScratch);
-      }, destroyFn);
+      }, destroyFn, blockingCount);
     }
 
     _launchSingleEntry(host, entry, submitted, mapRead, stagingPool, destroyFn) {
@@ -395,10 +445,11 @@
         if (staging) destroyFn(staging);
         return;
       }
+      const blockingCount = req && req.nonBlocking === true ? 0 : 1;
       this._singleBufferFallbacks += 1;
       this._mapAndDeliver(host, staging, mapRead, 0, stagingPool, bucketSize, 0, (mapped) => {
         deliverSingleEntry(host, this._guestViews.resolve(host && host._guestMemory), req, layout, mapped);
-      }, destroyFn);
+      }, destroyFn, blockingCount);
     }
 
     destroyAll(safeDestroy = defaultSafeDestroy) {
@@ -433,6 +484,7 @@
   const exportedApi = Object.freeze({
     ReadbackSlabBatcher, createReadbackSlabBatcher, GuestMemoryViewCache, alignUp, selectSlabSize,
     copyEntryToGuestMemory, reportReadbackSeqCached, deliverSlabEntries, deliverSingleEntry,
+    hasInFlightBlockingReadbackMaps, hasPendingBlockingRecordedReadbacks, hasBlockingReadbacks,
     MIN_SLAB_BYTES, MID_SLAB_BYTES, MAX_SLAB_BYTES, DEFAULT_MAX_TOTAL_SLAB_BYTES,
     DEFAULT_MAX_SLABS_PER_TIER, BUFFER_OFFSET_ALIGNMENT, TEXTURE_OFFSET_ALIGNMENT,
   });

@@ -283,7 +283,8 @@
           t === 'dispatchIndirect' ||
           t === 'copyTexture' ||
           t === 'copyBufferToTexture' ||
-          t === 'copyBuffer'
+          t === 'copyBuffer' ||
+          t === 'readback'
         ) {
           hasCoalescedGpuWork = true;
           break;
@@ -511,6 +512,19 @@
               inSwapchainRenderPass = false;
               encoder = ps.encoder;
               cmd.run(passControl);
+              continue;
+            }
+
+            if (cmd.type === 'readback' && typeof cmd.run === 'function') {
+              processor._endPresentActivePass();
+              inOffscreenRenderPass = false;
+              inSwapchainRenderPass = false;
+              encoder = ps.encoder;
+              try {
+                cmd.run(passControl);
+              } catch (err) {
+                processor._recordOpValidationError('Readback', err);
+              }
               continue;
             }
 
@@ -1242,6 +1256,7 @@
             timerResolved = Boolean(processor.passTimer.resolveFrame(finalEncoder));
           }
           const cb = finalEncoder ? finalEncoder.finish() : null;
+          let submitted = false;
           if (cb && processor.device.queue && typeof processor.device.queue.submit === 'function') {
             const submitStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
             if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('present');
@@ -1250,6 +1265,7 @@
             } else {
               processor.device.queue.submit([cb]);
             }
+            submitted = true;
             if (processor._gpuStallWarnMs > 0) {
               processor._maybeWarnGpuStall(
                 'queue.submit',
@@ -1281,8 +1297,22 @@
               });
             }
           }
+          if (
+            typeof processor._startRecordedReadbacks === 'function' &&
+            Array.isArray(processor._recordedReadbacks) &&
+            processor._recordedReadbacks.length > 0
+          ) {
+            processor._startRecordedReadbacks(submitted);
+          }
         } catch (err) {
           processor._notePresentSubmitFailure(err);
+          if (
+            typeof processor._startRecordedReadbacks === 'function' &&
+            Array.isArray(processor._recordedReadbacks) &&
+            processor._recordedReadbacks.length > 0
+          ) {
+            processor._startRecordedReadbacks(false);
+          }
         } finally {
           const ps = processor._presentState;
           const passControl = processor._passControl;

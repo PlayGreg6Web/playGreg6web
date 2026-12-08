@@ -1288,11 +1288,33 @@
     return asyncCacheOpts;
   }
 
+  function hasInFlightBlockingReadbackMaps(host) {
+    const blocking = host._inFlightBlockingReadbackMaps;
+    if (typeof blocking === 'number') {
+      if (blocking > 0) return true;
+      if (typeof host._inFlightNonBlockingReadbackMaps === 'number') {
+        return (host._inFlightReadbackMaps || 0) > host._inFlightNonBlockingReadbackMaps;
+      }
+      return false;
+    }
+    return (host._inFlightReadbackMaps || 0) > 0;
+  }
+
+  function hasPendingBlockingRecordedReadbacks(host) {
+    const list = host._recordedReadbacks;
+    if (!Array.isArray(list) || list.length === 0) return false;
+    for (let i = 0, len = list.length; i < len; i += 1) {
+      const entry = list[i];
+      if (entry && !(entry.req && entry.req.nonBlocking === true)) return true;
+    }
+    return false;
+  }
+
   /**
    * Build the default browser `shouldDeferStart` predicate for `AsyncPipelineCache` (#2419).
-   * Speculative/background compiles defer while GPU readbacks are in flight so Chrome's GPU
-   * process can drain `mapAsync` promptly, while demand-priority (actively bound/drawn) jobs
-   * retain at least 1 compile slot so continuous 3D readbacks never starve active-frame PSOs.
+   * Speculative/background compiles defer while blocking GPU readbacks are in flight so Chrome's
+   * GPU process can drain `mapAsync` promptly, while non-blocking speculative readbacks never
+   * throttle compilation and demand-priority jobs retain at least 1 compile slot.
    */
   function createReadbackDeferPredicate(host, maxDemandInFlight = 1) {
     const demandCap =
@@ -1304,9 +1326,9 @@
         return false;
       }
       const hasReadbacks = Boolean(
-        host._inFlightReadbackMaps > 0 ||
+        hasInFlightBlockingReadbackMaps(host) ||
           host._readbackFlushWanted === true ||
-          (Array.isArray(host._recordedReadbacks) && host._recordedReadbacks.length > 0)
+          hasPendingBlockingRecordedReadbacks(host)
       );
       if (!hasReadbacks) {
         return false;

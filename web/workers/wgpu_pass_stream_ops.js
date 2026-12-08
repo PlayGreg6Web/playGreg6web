@@ -13,6 +13,8 @@
   const MAX_ZERO_ALLOC_RING_BATCHES_PER_DRAIN = 1024;
   const LEGACY_PASS_DISPATCH_DRAIN_BATCH_CAP = 256;
   const GPU_OPCODE_PRESENT = 7;
+  // GpuPacketHeader::flags bit 0 (runtime/abi/playgta6_abi.h kGpuPacketFlagNonBlockingReadback).
+  const GPU_PACKET_FLAG_NON_BLOCKING_READBACK = 1;
 
   function installWgpuPassStreamOps(TargetProto, deps) {
     const {
@@ -60,6 +62,16 @@
         } catch (_) {
           return false;
         }
+      }
+      return false;
+    }
+
+    function hasPendingBlockingRecordedReadbacks(processor) {
+      const list = processor && processor._recordedReadbacks;
+      if (!Array.isArray(list) || list.length === 0) return false;
+      for (let i = 0, len = list.length; i < len; i += 1) {
+        const entry = list[i];
+        if (entry && !(entry.req && entry.req.nonBlocking === true)) return true;
       }
       return false;
     }
@@ -153,6 +165,7 @@
       if (useDrainInto) {
         let bytesDrained = 0;
         let lastRemainingBytes = 0;
+        let stoppedBySlicer = false;
         processor._deferReadbackFlushDepth = (processor._deferReadbackFlushDepth || 0) + 1;
         try {
           for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
@@ -180,6 +193,7 @@
             }
             // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
             if (processor._drainSlicer && processor._drainSlicer.expired()) {
+              stoppedBySlicer = true;
               break;
             }
           }
@@ -188,7 +202,7 @@
         }
         flushCoalescedBufferWrites(processor);
         if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
-          if (ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
+          if (!stoppedBySlicer && ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
             processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
           } else {
             processor._flushReadbacksNow();
@@ -208,6 +222,7 @@
       if (hasDrainBatchZeroAlloc) {
         let bytesDrained = 0;
         let lastRemainingBytes = 0;
+        let stoppedBySlicer = false;
         processor._deferReadbackFlushDepth = (processor._deferReadbackFlushDepth || 0) + 1;
         try {
           for (let batch = 0; batch < maxRingDrainBatches; batch += 1) {
@@ -238,6 +253,7 @@
             }
             // #2419: time-sliced drain (ring_drain_slicer.js) stops at a batch boundary past its deadline.
             if (processor._drainSlicer && processor._drainSlicer.expired()) {
+              stoppedBySlicer = true;
               break;
             }
           }
@@ -246,7 +262,7 @@
         }
         flushCoalescedBufferWrites(processor);
         if (processor._readbackFlushWanted && !processor._deferReadbackFlushDepth) {
-          if (ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
+          if (!stoppedBySlicer && ringHasUnreadBytes(processor.ring, lastRemainingBytes)) {
             processor._deferredReadbackFlushes = (processor._deferredReadbackFlushes || 0) + 1;
           } else {
             processor._flushReadbacksNow();
@@ -450,7 +466,7 @@
             shouldCoalesceIntermediate &&
             (deferFinalPresent || offset < lastPresentOffset) &&
             !processor._readbackFlushWanted &&
-            (!Array.isArray(processor._recordedReadbacks) || processor._recordedReadbacks.length === 0)
+            !hasPendingBlockingRecordedReadbacks(processor)
           ) {
             flushCoalescedBufferWrites(processor);
             processor._coalesceIntermediatePresent();
@@ -1011,6 +1027,7 @@
           flushCoalescedBufferWrites(processor);
           processor._flushPresent();
           processor._readbackFlushWanted = false;
+          processor._hasPendingBlockingReadback = false;
           return 1;
         case OPCODES.DESTROY_RESOURCE:
           flushCoalescedBufferWrites(processor);
@@ -1226,8 +1243,10 @@
         case OPCODES.READBACK_BUFFER:
         case OPCODES.READBACK_TEXTURE: {
           flushCoalescedBufferWrites(processor);
+          const pktFlags = payloadOffset >= 6 && view ? view.getUint16(payloadOffset - 6, true) : 0;
+          const nonBlocking = (pktFlags & GPU_PACKET_FLAG_NON_BLOCKING_READBACK) !== 0;
           const prevLen = processor._passCommands.length;
-          processor._handleReadback(opcode, view, payloadOffset, payloadBytes);
+          processor._handleReadback(opcode, view, payloadOffset, payloadBytes, nonBlocking);
           if (pfMod && processor._passCommands.length > prevLen) {
             pfMod.noteBenignCommands(processor, prevLen);
           }

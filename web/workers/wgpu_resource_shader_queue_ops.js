@@ -853,13 +853,35 @@
       return processor._pumpRangedShaderCompileQueue();
     };
 
+    function hasInFlightBlockingReadbackMaps(processor) {
+      const blocking = processor._inFlightBlockingReadbackMaps;
+      if (typeof blocking === 'number') {
+        if (blocking > 0) return true;
+        if (typeof processor._inFlightNonBlockingReadbackMaps === 'number') {
+          return (processor._inFlightReadbackMaps || 0) > processor._inFlightNonBlockingReadbackMaps;
+        }
+        return false;
+      }
+      return (processor._inFlightReadbackMaps || 0) > 0;
+    }
+
+    function hasPendingBlockingRecordedReadbacks(processor) {
+      const list = processor._recordedReadbacks;
+      if (!Array.isArray(list) || list.length === 0) return false;
+      for (let i = 0, len = list.length; i < len; i += 1) {
+        const entry = list[i];
+        if (entry && !(entry.req && entry.req.nonBlocking === true)) return true;
+      }
+      return false;
+    }
+
     TargetProto._hasPendingReadbacksForShaderDefer = function _hasPendingReadbacksForShaderDefer(processor, nextJob) {
       if (
         !processor ||
         !(
-          processor._inFlightReadbackMaps > 0 ||
+          hasInFlightBlockingReadbackMaps(processor) ||
           processor._readbackFlushWanted === true ||
-          (Array.isArray(processor._recordedReadbacks) && processor._recordedReadbacks.length > 0)
+          hasPendingBlockingRecordedReadbacks(processor)
         )
       ) {
         return false;

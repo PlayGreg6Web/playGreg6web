@@ -2852,23 +2852,30 @@
       const mapRead = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
       for (let i = 0; i < entries.length; i += 1) {
         const entry = entries[i];
+        const isBlocking = !(entry.req && entry.req.nonBlocking === true);
         let finished = false;
         let counted = false;
         const finish = (pieces) => {
           if (finished) return;
           finished = true;
-          if (counted) { counted = false; host._inFlightReadbackMaps = Math.max(0, (host._inFlightReadbackMaps || 0) - 1); }
+          if (counted) {
+            counted = false; host._inFlightReadbackMaps = Math.max(0, (host._inFlightReadbackMaps || 0) - 1);
+            if (isBlocking) host._inFlightBlockingReadbackMaps = Math.max(0, (host._inFlightBlockingReadbackMaps || 0) - 1);
+            else host._inFlightNonBlockingReadbackMaps = Math.max(0, (host._inFlightNonBlockingReadbackMaps || 0) - 1);
+          }
           let ok = false;
           try { ok = deliverReadback(host._guestMemory, entry.req, pieces); }
           catch (_) { deliverReadback(host._guestMemory, entry.req, null); }
           if (ok) { host.readbackStats.delivered += 1; host.readbackStats.bytes += entry.req.size; }
           else { host.readbackStats.failed += 1; }
           if (host._rbTrace) host._rbTrace.noteDelivered();
-          if (!(host._inFlightReadbackMaps > 0)) {
+          const hasBlk = typeof host._inFlightBlockingReadbackMaps === 'number'
+            ? host._inFlightBlockingReadbackMaps > 0 || (typeof host._inFlightNonBlockingReadbackMaps === 'number' && (host._inFlightReadbackMaps || 0) > host._inFlightNonBlockingReadbackMaps)
+            : host._inFlightReadbackMaps > 0;
+          if (!hasBlk) {
             if (host.asyncPipelineCache && typeof host.asyncPipelineCache.notifyExternalReady === 'function') host.asyncPipelineCache.notifyExternalReady();
             if (host._rangedShaderWaitingForReadbacks === true && typeof host._scheduleRangedShaderCompilePump === 'function') {
-              host._rangedShaderWaitingForReadbacks = false;
-              host._rangedShaderReadbackYieldStartMs = 0;
+              host._rangedShaderWaitingForReadbacks = false; host._rangedShaderReadbackYieldStartMs = 0;
               host._scheduleRangedShaderCompilePump(true, 0);
             }
           }
@@ -2883,6 +2890,8 @@
           continue;
         }
         host._inFlightReadbackMaps = (host._inFlightReadbackMaps || 0) + 1;
+        if (isBlocking) host._inFlightBlockingReadbackMaps = (host._inFlightBlockingReadbackMaps || 0) + 1;
+        else host._inFlightNonBlockingReadbackMaps = (host._inFlightNonBlockingReadbackMaps || 0) + 1;
         counted = true;
         let p;
         try { p = staging.mapAsync(mapRead); } catch (_) { defaultSafeDestroy(staging); finish(null); continue; }
@@ -2912,7 +2921,7 @@
 
     destroyPendingReadbacks(host, safeDestroy = defaultSafeDestroy) {
       const target = host || this;
-      target._inFlightReadbackMaps = 0;
+      target._inFlightReadbackMaps = 0; target._inFlightBlockingReadbackMaps = 0; target._inFlightNonBlockingReadbackMaps = 0;
       const destroyFn = typeof safeDestroy === 'function' ? safeDestroy : defaultSafeDestroy;
       if (Array.isArray(target._recordedReadbacks) && target._recordedReadbacks.length > 0) {
         for (let i = 0; i < target._recordedReadbacks.length; i += 1) {

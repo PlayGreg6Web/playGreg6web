@@ -105,6 +105,8 @@
       this._decodeAt = new Float64Array(SEQ_RING);
       this._submitAt = new Float64Array(SEQ_RING);
       this.decodeSeq = 0;
+      this.blockingDecoded = 0;
+      this.nonBlockingDecoded = 0;
       this.submitSeq = 0;
       this.deliverSeq = 0;
       this._skipFrom = new Float64Array(SKIP_RING);
@@ -123,6 +125,7 @@
       this.ringUsedMax = 0;
       this.ringUsedSum = 0;
       this.mapsInFlightMax = 0;
+      this.blockingMapsInFlightMax = 0;
       this.compileQueueMax = 0;
       this.unsubmitted = 0;
       this._lastDrainEnd = -1;
@@ -135,9 +138,11 @@
     }
 
     /** A ReadbackBuffer/ReadbackTexture packet was decoded (stream order). */
-    noteDecode() {
+    noteDecode(nonBlocking = false) {
       this._decodeAt[this.decodeSeq & SEQ_MASK] = this._now();
       this.decodeSeq += 1;
+      if (nonBlocking === true) this.nonBlockingDecoded += 1;
+      else this.blockingDecoded += 1;
     }
 
     /** `count` recorded read-backs reached `_startRecordedReadbacks` (submitted or failed). */
@@ -212,8 +217,11 @@
       this.drains += 1;
       this.drainBytes += bytesDrained > 0 ? bytesDrained : 0;
       const maps = processor && processor._inFlightReadbackMaps > 0 ? processor._inFlightReadbackMaps : 0;
+      const blockingMaps =
+        processor && processor._inFlightBlockingReadbackMaps > 0 ? processor._inFlightBlockingReadbackMaps : 0;
       const compiles = compileBacklog(processor);
       if (maps > this.mapsInFlightMax) this.mapsInFlightMax = maps;
+      if (blockingMaps > this.blockingMapsInFlightMax) this.blockingMapsInFlightMax = blockingMaps;
       if (compiles > this.compileQueueMax) this.compileQueueMax = compiles;
       this._idleClass = classifyIdle(processor, maps);
       this._lastDrainEnd = t;
@@ -245,6 +253,8 @@
         },
         readbacks: {
           decoded: this.decodeSeq,
+          blockingDecoded: this.blockingDecoded,
+          nonBlockingDecoded: this.nonBlockingDecoded,
           submitted: this.submitSeq,
           delivered: this.deliverSeq,
           unsubmitted: this.unsubmitted,
@@ -252,6 +262,7 @@
           decodeToSubmitMs: this.decodeToSubmit.summary(),
           submitToDeliverMs: this.submitToDeliver.summary(),
           mapsInFlightMax: this.mapsInFlightMax,
+          blockingMapsInFlightMax: this.blockingMapsInFlightMax,
         },
         compileBacklogMax: this.compileQueueMax,
       };
@@ -280,6 +291,7 @@
       this.ringUsedMax = 0;
       this.ringUsedSum = 0;
       this.mapsInFlightMax = 0;
+      this.blockingMapsInFlightMax = 0;
       this.compileQueueMax = 0;
       this._windowStart = t;
       this._windowFrames = frames;
@@ -341,9 +353,9 @@
     }
     const handleReadback = processor._handleReadback;
     if (typeof handleReadback === 'function') {
-      processor._handleReadback = function handleReadbackTraced(opcode, view, payloadOffset, payloadBytes) {
-        trace.noteDecode();
-        return handleReadback.call(processor, opcode, view, payloadOffset, payloadBytes);
+      processor._handleReadback = function handleReadbackTraced(opcode, view, payloadOffset, payloadBytes, nonBlocking) {
+        trace.noteDecode(nonBlocking === true);
+        return handleReadback.call(processor, opcode, view, payloadOffset, payloadBytes, nonBlocking);
       };
     }
     const startRecorded = processor._startRecordedReadbacks;

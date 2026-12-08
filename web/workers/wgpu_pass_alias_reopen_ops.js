@@ -590,6 +590,7 @@
       } catch (err) {
         processor._notePresentSubmitFailure(err);
       }
+      let chunkSubmitted = false;
       if (chunkCb !== null) {
         try {
           if (processor._gpuBreadcrumbs) processor._gpuBreadcrumbs.markPassSubmit('chunk');
@@ -597,13 +598,23 @@
             batcher.defer(chunkCb);
           } else if (submitSingleCommandBuffer) {
             submitSingleCommandBuffer(device.queue, chunkCb, this._scratchSubmitList, true);
+            chunkSubmitted = true;
           } else {
             device.queue.submit([chunkCb]);
+            chunkSubmitted = true;
           }
           this._midFrameSubmitChunks += 1;
         } catch (err) {
           processor._notePresentSubmitFailure(err);
         }
+      }
+      if (
+        chunkSubmitted &&
+        Array.isArray(processor._recordedReadbacks) &&
+        processor._recordedReadbacks.length > 0 &&
+        typeof processor._startRecordedReadbacks === 'function'
+      ) {
+        processor._startRecordedReadbacks(true);
       }
       let nextEncoder = null;
       try {

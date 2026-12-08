@@ -455,6 +455,9 @@ class WgpuCommandProcessor {
     this._guestMemory = options.guestMemory || null;
     this._recordedReadbacks = [];
     this._readbackFlushWanted = false;
+    this._hasPendingBlockingReadback = false;
+    this._inFlightBlockingReadbackMaps = 0;
+    this._inFlightNonBlockingReadbackMaps = 0;
     this._earlyFlushedThisFrame = false;
     this._earlyReadbackFlushes = 0;
     this.readbackStats = { requested: 0, delivered: 0, failed: 0, bytes: 0 };
@@ -2565,42 +2568,38 @@ class WgpuCommandProcessor {
     this._guestMemory = buffer || null;
   }
 
-  _handleReadback(opcode, view, payloadOffset, payloadBytes) {
+  _handleReadback(opcode, view, payloadOffset, payloadBytes, nonBlocking = false) {
     const req = decodeReadbackPayload(opcode, view, payloadOffset, payloadBytes);
     if (!req) {
-      this._recordOpValidationError(
-        opcode === OPCODES.READBACK_BUFFER ? 'ReadbackBuffer' : 'ReadbackTexture',
-        `truncated payload (${payloadBytes}B)`
-      );
+      this._recordOpValidationError(opcode === OPCODES.READBACK_BUFFER ? 'ReadbackBuffer' : 'ReadbackTexture', `truncated payload (${payloadBytes}B)`);
       return;
     }
+    req.nonBlocking = nonBlocking === true;
     this.readbackStats.requested += 1;
-    this._readbackFlushWanted = true;
-    // Runs in stream order with the frame's passes: after the work recorded before it.
-    this._passCommands.push({
-      type: 'readback',
-      run: (pc) => this._recordReadbackCopy(pc, req),
-    });
+    if (!req.nonBlocking) { this._readbackFlushWanted = true; this._hasPendingBlockingReadback = true; }
+    this._passCommands.push({ type: 'readback', nonBlocking: req.nonBlocking, run: (pc) => this._recordReadbackCopy(pc, req) });
   }
 
   /**
    * G66: the title may block on a fence guarding a read-back, and in the browser a read-back only
    * completes once its copy is submitted and mapped. Submit everything recorded up to the last
-   * read-back now (no present) so the maps start without waiting for a Present packet. The
-   * remaining commands stay queued for the frame.
+   * blocking read-back now (no present) so the maps start without waiting for a Present packet.
    * @returns {boolean} True when a flush ran.
    */
   _flushReadbacksNow() {
     this._readbackFlushWanted = false;
+    this._hasPendingBlockingReadback = false;
     if (this._destroyed || !this.device || !this.ctx || this._deviceRecovering) return false;
     const cmds = this._passCommands;
     let last = -1;
+    let lastAny = -1;
     for (let i = cmds.length - 1; i >= 0; i -= 1) {
-      if (cmds[i].type === 'readback') {
-        last = i;
-        break;
+      if (cmds[i] && cmds[i].type === 'readback') {
+        if (lastAny < 0) lastAny = i;
+        if (cmds[i].nonBlocking !== true) { last = i; break; }
       }
     }
+    if (last < 0) last = lastAny;
     if (last < 0) return false;
     const tailLen = cmds.length - (last + 1);
     if (tailLen === 0) {

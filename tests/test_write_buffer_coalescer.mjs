@@ -58,11 +58,12 @@ function createMockQueue({ rejectSab = true, supportsRange = true } = {}) {
   return { queue, calls };
 }
 
-function encodePacket(opcode, payload = new Uint8Array(0)) {
+function encodePacket(opcode, payload = new Uint8Array(0), flags = 0) {
   const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
   const out = new Uint8Array(8 + bytes.byteLength);
   const dv = new DataView(out.buffer);
   dv.setUint16(0, opcode, true);
+  dv.setUint16(2, flags, true);
   dv.setUint32(4, bytes.byteLength, true);
   out.set(bytes, 8);
   return out;
@@ -106,13 +107,13 @@ function makeDrawPkt(vc = 3, ic = 1) {
   return encodePacket(OPCODES.DRAW, p);
 }
 
-function makeReadbackBufferPkt({ seq, bufferId, srcOffset, size, dstAddr, doneAddr }) {
+function makeReadbackBufferPkt({ seq, bufferId, srcOffset, size, dstAddr, doneAddr, flags = 0 }) {
   const p = new Uint8Array(40);
   const dv = new DataView(p.buffer);
   dv.setUint32(0, seq, true); dv.setUint32(4, bufferId, true);
   dv.setBigUint64(8, BigInt(srcOffset), true); dv.setBigUint64(16, BigInt(size), true);
   dv.setBigUint64(24, BigInt(dstAddr), true); dv.setBigUint64(32, BigInt(doneAddr), true);
-  return encodePacket(OPCODES.READBACK_BUFFER, p);
+  return encodePacket(OPCODES.READBACK_BUFFER, p, flags);
 }
 
 function createFullMockWebGpu({ rejectSab = true } = {}) {
@@ -345,7 +346,7 @@ test('wgpu_pass_stream_ops defers mid-frame readback flush when Present follows,
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual([...new Uint8Array(guestMem, 128, 4)], [0xde, 0xad, 0xbe, 0xef]);
 
-  // 2) Time-sliced drainRing: slice 1 breaks with remainingBytes > 0 after Readback; slice 2 drains Present.
+  // 2a) Time-sliced drainRing with NON-BLOCKING readback (flags=1): rides across slicer yield to Present.
   const ring = GpuRingBuffer.create(8192);
   proc.attachRing(ring);
   proc._drainIntoOpts = { maxPackets: 2, reuseResult: true };
@@ -353,36 +354,55 @@ test('wgpu_pass_stream_ops defers mid-frame readback flush when Present follows,
   proc._drainSlicer = { expired() { if (!expiredOnce) { expiredOnce = true; return true; } return false; } };
   assert.equal(ring.writeBytes(concatPackets([
     makeDrawPkt(3, 1),
-    makeReadbackBufferPkt({ seq: 2, bufferId: 7, srcOffset: 0, size: 4, dstAddr: 256, doneAddr: 64 }),
+    makeReadbackBufferPkt({ seq: 2, bufferId: 7, srcOffset: 0, size: 4, dstAddr: 256, doneAddr: 64, flags: 1 }),
     makeDrawPkt(9, 1),
     encodePacket(OPCODES.PRESENT),
   ])), true);
 
   const slice1 = proc.drainRing({ useDrainInto: true });
   assert.equal(slice1.presents, 0);
-  assert.equal(gpu.getSubmitCount(), 1, 'deferred while unread packets remain in ring');
-  assert.equal(proc._readbackFlushWanted, true);
-  assert.ok((proc._deferredReadbackFlushes || 0) >= 1);
+  assert.equal(gpu.getSubmitCount(), 1, 'non-blocking readback rides across slicer yield without early submit');
+  assert.equal(proc._readbackFlushWanted, false);
 
   const slice2 = proc.drainRing({ useDrainInto: true });
   assert.equal(slice2.presents, 1);
-  assert.equal(gpu.getSubmitCount(), 2, 'Present submits deferred readback + frame together');
+  assert.equal(gpu.getSubmitCount(), 2, 'Present submits deferred non-blocking readback + frame together');
   assert.equal(proc._earlyReadbackFlushes || 0, 0);
   gpu.resolveMaps();
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual([...new Uint8Array(guestMem, 256, 4)], [0xde, 0xad, 0xbe, 0xef]);
 
+  // 2b) Time-sliced drainRing with BLOCKING readback (flags=0): flushes immediately on slicer yield so fence never stalls.
+  expiredOnce = false;
+  assert.equal(ring.writeBytes(concatPackets([
+    makeDrawPkt(3, 1),
+    makeReadbackBufferPkt({ seq: 3, bufferId: 7, srcOffset: 0, size: 4, dstAddr: 320, doneAddr: 64, flags: 0 }),
+    makeDrawPkt(9, 1),
+    encodePacket(OPCODES.PRESENT),
+  ])), true);
+  const blkSlice1 = proc.drainRing({ useDrainInto: true });
+  assert.equal(blkSlice1.presents, 0);
+  assert.equal(gpu.getSubmitCount(), 3, 'blocking readback flushes immediately when slicer yields');
+  assert.equal(proc._earlyReadbackFlushes, 1);
+  assert.equal(proc._readbackFlushWanted, false);
+  const blkSlice2 = proc.drainRing({ useDrainInto: true });
+  assert.equal(blkSlice2.presents, 1);
+  assert.equal(gpu.getSubmitCount(), 4);
+  gpu.resolveMaps();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual([...new Uint8Array(guestMem, 320, 4)], [0xde, 0xad, 0xbe, 0xef]);
+
   // 3) Loading-screen drain-to-empty (0 Presents): flushes immediately so guest never hangs.
   proc._drainSlicer = null;
-  assert.equal(ring.writeBytes(makeReadbackBufferPkt({ seq: 3, bufferId: 7, srcOffset: 0, size: 4, dstAddr: 384, doneAddr: 64 })), true);
+  assert.equal(ring.writeBytes(makeReadbackBufferPkt({ seq: 4, bufferId: 7, srcOffset: 0, size: 4, dstAddr: 384, doneAddr: 64 })), true);
   assert.equal(proc.drainRing({ useDrainInto: true }).presents, 0);
-  assert.equal(gpu.getSubmitCount(), 3);
-  assert.equal(proc._earlyReadbackFlushes, 1);
+  assert.equal(gpu.getSubmitCount(), 5);
+  assert.equal(proc._earlyReadbackFlushes, 2);
   assert.equal(proc._readbackFlushWanted, false);
   gpu.resolveMaps();
   await new Promise((r) => setTimeout(r, 0));
   assert.deepEqual([...new Uint8Array(guestMem, 384, 4)], [0xde, 0xad, 0xbe, 0xef]);
-  assert.equal(Atomics.load(new Uint32Array(guestMem, 64, 1), 0), 3);
+  assert.equal(Atomics.load(new Uint32Array(guestMem, 64, 1), 0), 4);
 
   proc.destroy();
   ring.destroy();
