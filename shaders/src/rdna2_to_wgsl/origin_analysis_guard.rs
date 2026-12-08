@@ -2173,19 +2173,24 @@ mod tests {
             "expected 0 dynamic_offset_unbounded: {:?}",
             out.bindings
         );
+        // The emitted guard is constant-false (`vcc_lo` is modelled as 0/1, so the xor/or chain
+        // is never 0). Once `ir_opt::branch_select` turns the `v49` phi into a `select`, the
+        // optimizer folds it and prunes the dead `image_load` with its binding; a surviving
+        // texture binding must still be the lane-indexed one.
+        let textures: Vec<_> = out.bindings.iter().filter(|b| b.kind == "texture_2d").collect();
         assert!(
-            out.bindings.iter().any(|b| {
-                b.kind == "texture_2d"
-                    && b.source
+            textures.is_empty()
+                || textures.iter().any(|b| {
+                    b.source
                         == Some(WgslBindingSource::LaneIndexedResourceHeap(
                             LaneIndexedHeapSource {
                                 max_count: DEFAULT_LANE_INDEXED_WINDOW,
                                 shift: 5,
                                 stride: 32,
                                 window_base: None,
-                            }
+                            },
                         ))
-            }),
+                }),
             "expected LaneIndexedResourceHeap texture_2d: {:?}",
             out.bindings
         );

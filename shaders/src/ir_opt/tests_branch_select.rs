@@ -67,7 +67,10 @@ fn two_armed_precomputed_values_become_select_let() {
 ");
     assert!(!has_x(&locals), "{locals:?}\n{wgsl}");
     assert!(wgsl.contains("select("), "{wgsl}");
-    assert!(wgsl.contains("buf[2] = 5u;") && wgsl.contains("buf[3] = 6u;"), "{wgsl}");
+    assert!(
+        wgsl.contains("buf[2] = 5u;") && wgsl.contains("buf[3] = 6u;"),
+        "{wgsl}"
+    );
 }
 
 #[test]
@@ -278,7 +281,10 @@ fn sequential_ifs_chain_into_selects() {
     // The diamond merges two stores into one; the one-armed self-update then has exactly one
     // earlier store in its block and is lifted as `select(x, x + 1u, c)`.
     assert!(!has_x(&locals), "{locals:?}\n{wgsl}");
-    assert!(wgsl.contains("buf[4] = select(_e18, (_e18 + 1u), _e21);"), "{wgsl}");
+    assert!(
+        wgsl.contains("buf[4] = select(_e18, (_e18 + 1u), _e21);"),
+        "{wgsl}"
+    );
 }
 
 #[test]

@@ -116,7 +116,12 @@ pub(super) fn lift_branch_assignments_to_select(
     }
     let origins = compute_local_ptr_origins(func);
     let counts = StoreCounts::of(&func.body, func, &origins);
-    if !counts.whole.iter().zip(&counts.partial).any(|(&n, &p)| n >= 1 && !p) {
+    if !counts
+        .whole
+        .iter()
+        .zip(&counts.partial)
+        .any(|(&n, &p)| n >= 1 && !p)
+    {
         return 0;
     }
     let escaped = compute_escaped_locals(func, &origins);
@@ -240,7 +245,9 @@ fn arm_store(
     if counts.whole[lv.index()] != 1 || counts.partial[lv.index()] {
         return None;
     }
-    let i = arm.iter().position(|stmt| is_whole_store_to(stmt, lv, func))?;
+    let i = arm
+        .iter()
+        .position(|stmt| is_whole_store_to(stmt, lv, func))?;
     let Statement::Store { value, .. } = arm[i] else {
         return None;
     };
@@ -363,7 +370,11 @@ fn entry_def(
         // Merges two stores into one, so nested `else if` diamonds collapse bottom-up.
         (2, _) => Some(Entry::Unused),
         (1, 1) => prior_store().map(Entry::Value),
-        (1, 0) if !in_loop => Some(func.local_variables[lv].init.map_or(Entry::Zero, Entry::Value)),
+        (1, 0) if !in_loop => Some(
+            func.local_variables[lv]
+                .init
+                .map_or(Entry::Zero, Entry::Value),
+        ),
         _ => None,
     }
 }
@@ -381,8 +392,17 @@ fn lift_if(
     pass: &mut BranchSelect<'_>,
     out: &mut Block,
 ) {
-    if pass.st.is_const.get(condition.index()).copied().unwrap_or(true)
-        || pass.st.resolved.get(condition.index()).and_then(|t| t.as_ref())
+    if pass
+        .st
+        .is_const
+        .get(condition.index())
+        .copied()
+        .unwrap_or(true)
+        || pass
+            .st
+            .resolved
+            .get(condition.index())
+            .and_then(|t| t.as_ref())
             != Some(&TypeInner::Scalar(Scalar::BOOL))
     {
         return;
@@ -459,8 +479,22 @@ fn lift_if(
         for h in clones {
             out.push(Statement::Emit(Range::new_from_bounds(h, h)), span);
         }
-        let ptr = append_expr(func, pass, Expression::LocalVariable(lv), span, None, false, Some(lv));
-        out.push(Statement::Store { pointer: ptr, value }, span);
+        let ptr = append_expr(
+            func,
+            pass,
+            Expression::LocalVariable(lv),
+            span,
+            None,
+            false,
+            Some(lv),
+        );
+        out.push(
+            Statement::Store {
+                pointer: ptr,
+                value,
+            },
+            span,
+        );
 
         if let Some((i, _)) = a_store {
             remove_stmt(accept, i);
@@ -495,7 +529,16 @@ fn walk_block(block: &mut Block, func: &mut Function, pass: &mut BranchSelect<'_
                 // Bottom-up, so a store lifted out of a nested `else if` can be lifted again here.
                 walk_block(&mut accept, func, pass, in_loop);
                 walk_block(&mut reject, func, pass, in_loop);
-                lift_if(condition, &mut accept, &mut reject, span, in_loop, func, pass, &mut out);
+                lift_if(
+                    condition,
+                    &mut accept,
+                    &mut reject,
+                    span,
+                    in_loop,
+                    func,
+                    pass,
+                    &mut out,
+                );
                 out.push(
                     Statement::If {
                         condition,
