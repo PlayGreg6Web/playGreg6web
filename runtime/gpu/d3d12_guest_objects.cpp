@@ -267,6 +267,9 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     if (readback_release_ms != 0) {
         readback_gate_->set_release_on_timeout(true, std::chrono::milliseconds(readback_release_ms));
     }
+    if (options_.readback_hold_trace_ms != 0) {
+        readback_gate_->set_hold_trace(std::chrono::milliseconds(options_.readback_hold_trace_ms));
+    }
     if (const char* env = std::getenv("PG6_QUEUE_WAIT_HOLD"); env == nullptr || std::strcmp(env, "0") != 0) {
         const char* ms = std::getenv("PG6_QUEUE_WAIT_TIMEOUT_MS");
         queue_wait_gate_ = std::make_unique<QueueWaitGate>(
@@ -2924,7 +2927,9 @@ HResult Fence::SetEventOnCompletion(uint64_t value, uint64_t event_handle) {
         if (value_.load(std::memory_order_acquire) < value) {
             os::win32::HostGpuWaitScope gpu_wait;  // #2419: host GPU work, not guest time
             std::unique_lock<std::mutex> lock(mutex_);
+            const auto waiter = sync_waits_.emplace(value, 0u);
             cv_.wait(lock, [&] { return value_.load(std::memory_order_acquire) >= value || destroyed_; });
+            sync_waits_.erase(waiter);
         }
         if (publish_for_wait(value)) {
             device_->count(xbox::Counter::FencePublishesByWait);
@@ -3024,6 +3029,12 @@ void Fence::publish_locked(uint64_t value) {
         pending_.pop_front();
     }
     publish_value_locked();
+}
+
+bool Fence::has_waiter_upto(uint64_t value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (!waits_.empty() && waits_.begin()->first <= value) ||
+           (!sync_waits_.empty() && sync_waits_.begin()->first <= value);
 }
 
 bool Fence::publish_for_wait(uint64_t value) {
@@ -3154,7 +3165,10 @@ void CommandQueue::signal_now(Fence* f, uint64_t value) {
         f->note_readback_seq(value, required_seq);
     }
     if (device->readbacks().park_for_seq(
-            [keep = com::Ref<Fence>::share(f), device, value] {
+            [keep = com::Ref<Fence>::share(f), device, value,
+             parked_at = std::chrono::steady_clock::now()] {
+                device->readbacks().note_held_release(keep->has_waiter_upto(value),
+                                                      std::chrono::steady_clock::now() - parked_at);
                 keep->signal_from_queue(value, device->present_epoch());
             },
             required_seq)) {

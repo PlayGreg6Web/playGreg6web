@@ -585,6 +585,8 @@ private:
         compute_readback::Plan retile_plan{};
         uint64_t retile_cpu_va = 0;
         uint32_t retile_texture_id = 0;
+        ReadbackKind kind = ReadbackKind::Buffer;
+        size_t done_offset = 0;  // the payload's done_addr (patched for a non-blocking kind, #2419)
     };
     std::vector<ReadbackRecord> readbacks_;
     // Backlog 8: textures a dispatch of this recording wrote (bridge take_written_textures); at Close
@@ -595,7 +597,7 @@ private:
     // [va, va + bytes).
     bool readback_target(uint64_t va, uint64_t bytes, uint64_t* dst_addr, uint64_t* done_addr);
     void record_readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id,
-                         uint64_t va, uint64_t bytes);
+                         uint64_t va, uint64_t bytes, ReadbackKind kind = ReadbackKind::Buffer);
     void copy_texture_to_footprint(com::CallContext& ctx, const GuestTextureCopyLocation& dst,
                                    const GuestTextureCopyLocation& src, Resource* buf, Resource* tex);
     uint64_t diag_count_ = 0;

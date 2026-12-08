@@ -704,24 +704,20 @@ struct DeviceOptions {
     // never bound; creating them all at once costs the browser's GPU process gigabytes. Ids are
     // allocated at creation either way, so recorded packets stay valid. Off: created at once.
     bool defer_gpu_objects = true;
-    // GPU -> CPU read-back (G66, d3d12_readback.h): copies into CPU-visible memory become
-    // ReadbackBuffer / ReadbackTexture packets either way. With `gpu_readback_hold` a queue Signal
-    // issued after one is held until the consumer reports the bytes written or
-    // `gpu_readback_release_ms` passed (`gpu_readback_timeout_ms` only logs a warning per held signal). Default: on where a consumer answers (the browser build).
+    // GPU -> CPU read-back (G66, d3d12_readback.h / readback_hold_trace.h): `gpu_readback_hold`
+    // holds queue signals behind outstanding read-backs until delivered or `gpu_readback_release_ms`
+    // passes (PG6_READBACK_RELEASE_MS overrides; `gpu_readback_timeout_ms` logs warnings).
 #ifdef __EMSCRIPTEN__
     bool gpu_readback_hold = true;
-#else
-    bool gpu_readback_hold = false;
-#endif
     uint32_t gpu_readback_timeout_ms = 250;
-    // #2419: a held signal still waiting after this long is released anyway (the title sees the
-    // bytes present so far) so a read-back the consumer never answers cannot park the title's render
-    // thread forever. 0: never (held until the consumer answers). PG6_READBACK_RELEASE_MS overrides.
-#ifdef __EMSCRIPTEN__
     uint32_t gpu_readback_release_ms = 2000;
 #else
+    bool gpu_readback_hold = false;
+    uint32_t gpu_readback_timeout_ms = 250;
     uint32_t gpu_readback_release_ms = 0;
 #endif
+    uint32_t readback_nonblocking_kinds = 0;  // #2419: bitmask (1 << ReadbackKind) never holding signals
+    uint32_t readback_hold_trace_ms = 0;      // #2419: `[rb_hold]` hold-attribution log cadence in ms (0: off)
 };
 
 // One PresentX plane of the plain canvas composition (Device::present): its texture and the host
@@ -930,6 +926,7 @@ public:
     uint64_t present_epoch() const { return present_epoch_.load(std::memory_order_acquire); }
     // GPU -> CPU read-back ordering (d3d12_readback.h).
     ReadbackGate& readbacks() { return *readback_gate_; }
+    bool readback_nonblocking(ReadbackKind kind) const { return readback_kind_in_mask(options_.readback_nonblocking_kinds, kind); }
     // ID3D12CommandQueue::Wait ordering (d3d12_queue_wait.h); null when PG6_QUEUE_WAIT_HOLD=0.
     QueueWaitGate* queue_waits() { return queue_wait_gate_.get(); }
     void register_lag_fence(Fence* fence);
@@ -1969,6 +1966,7 @@ public:
     bool publish_for_wait(uint64_t value);
     void note_readback_seq(uint64_t value, uint64_t seq);
     uint64_t readback_seq_for(uint64_t value);
+    bool has_waiter_upto(uint64_t value);  // #2419: guest thread waits for <= `value` (event or blocking wait)
 
 private:
     void fire_events_locked(std::vector<uint64_t>* to_set);
@@ -1987,6 +1985,7 @@ private:
     std::condition_variable cv_;
     std::multimap<uint64_t, uint64_t> waits_;  // value -> event handle
     FenceReadbackWatermarks rb_watermarks_;
+    std::multimap<uint64_t, uint32_t> sync_waits_;  // value -> blocking SetEventOnCompletion(null) waiters
 };
 
 class DescriptorHeap final : public ChildBase<IDescriptorHeapHost> {

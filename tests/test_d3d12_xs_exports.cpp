@@ -2186,6 +2186,102 @@ void test_copies_and_barriers() {
     scene.release_all({list, upload, gpu_buf, tex});
 }
 
+// #2419: read-back kinds in DeviceOptions::readback_nonblocking_kinds never hold queue signals: the
+// packet names the non-blocking completion block, and a signal behind it completes at once (the
+// bytes land when delivered). Other kinds still hold, and a guest waiting on a held fence counts.
+void test_gpu_readback_nonblocking_kinds() {
+    auto wait_for = [](auto pred) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!pred() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return pred();
+    };
+    Fixture fx;
+    dg::DeviceOptions options;
+    options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    options.fence_publish_lag = false;
+    options.gpu_readback_hold = true;
+    options.gpu_readback_timeout_ms = 60000;
+    options.readback_nonblocking_kinds = 1u << static_cast<uint32_t>(dg::ReadbackKind::Buffer);
+    dx::set_device_options(options);
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    CHECK(dev->readback_nonblocking(dg::ReadbackKind::Buffer) && !dev->readback_nonblocking(dg::ReadbackKind::Texture));
+    const uint64_t list = scene.new_list();
+    const uint64_t gpu_buf = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t readback = committed(fx, scene.device, 3, buffer_desc(4096), 0x400);
+    const uint64_t tex = committed(fx, scene.device, 1, texture_desc(16, 4, 28, 0), 0x800);
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::CopyBufferRegion, {I(readback), I(16), I(gpu_buf), I(8), I(32)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    size_t mark = fx.captured.size();
+    scene.execute({list});
+    auto ps = packets_since(fx, mark);
+    const Packet* rbb = find_op(ps, GpuOpcode::ReadbackBuffer);
+    CHECK(rbb != nullptr);
+    if (rbb == nullptr) {
+        return;
+    }
+    const auto b = payload_as<GpuReadbackBufferPayload>(*rbb);
+    CHECK(b.seq == 1 && b.done_addr == dev->readbacks().nonblocking_done_address());
+    int32_t result = -1;
+    const uint64_t fence = fx.create(scene.device, Slot::CreateFence, {I(0), I(0)}, dg::IID_ID3D12Fence, &result);
+    const uint64_t word = fx.vcall(fence, 12);
+    CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(1)})) == 0);
+    CHECK(load64(word) == 1 && dev->readbacks().stats().signals_pending == 0);  // not held
+    auto st = dev->readbacks().stats();
+    CHECK(st.issued == 0 && st.nonblocking_issued == 1 &&
+          st.issued_by_kind[static_cast<size_t>(dg::ReadbackKind::Buffer)] == 1);
+    // The consumer delivers later: the bytes land, the non-blocking completion counts it.
+    std::vector<uint8_t> data(32, 0x3C);
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(b.dst_addr)), data.data(), data.size());
+    reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(b.done_addr))->fetch_add(1);
+    dev->readbacks().poll_nonblocking();
+    CHECK(dev->readbacks().stats().nonblocking_completed == 1);
+
+    // A texture read-back still holds; a guest blocked on the held value counts as waited.
+    const uint64_t list2 = scene.new_list();
+    CHECK(hr(fx.vcall(list2, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    dg::GuestTextureCopyLocation dst{};
+    dst.pResource = readback;
+    dst.Type = 1;
+    dst.PlacedFootprint = {1024, {28, 16, 4, 1, 256}};
+    dg::GuestTextureCopyLocation src{};
+    src.pResource = tex;
+    src.Type = 0;
+    fx.vcall(list2, Slot2::CopyTextureRegion, {I(put(dst)), I(0), I(0), I(0), I(put(src)), I(0)});
+    CHECK(hr(fx.vcall(list2, Slot2::Close)) == 0);
+    mark = fx.captured.size();
+    scene.execute({list2});
+    ps = packets_since(fx, mark);
+    const Packet* rbt = find_op(ps, GpuOpcode::ReadbackTexture);
+    CHECK(rbt != nullptr);
+    if (rbt == nullptr) {
+        return;
+    }
+    const auto t = payload_as<GpuReadbackTexturePayload>(*rbt);
+    CHECK(t.done_addr == dev->readbacks().done_address());
+    CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(2)})) == 0);
+    CHECK(load64(word) == 1 && dev->readbacks().stats().signals_pending == 1);  // held
+    auto* fence_obj = object_of<dg::Fence>(fence);
+    std::atomic<bool> woke{false};
+    std::thread waiter([&] {
+        fence_obj->SetEventOnCompletion(2, 0);  // null event: blocks until 2
+        woke = true;
+    });
+    CHECK(wait_for([&] { return fence_obj->has_waiter_upto(2); }));
+    CHECK(!fence_obj->has_waiter_upto(1));
+    reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(t.done_addr))->fetch_add(1);
+    CHECK(wait_for([&] { return woke.load(); }));
+    waiter.join();
+    st = dev->readbacks().stats();
+    CHECK(st.held_released == 1 && st.held_waited == 1 &&
+          st.held_by_kind[static_cast<size_t>(dg::ReadbackKind::Texture)] == 1);
+    CHECK(load64(word) == 2);
+    scene.release_all({list, list2, gpu_buf, readback, tex, fence});
+}
+
 // G66: GPU -> CPU read-back. A copy from GPU memory into a readback-heap buffer (buffer range or a
 // texture region into a placed footprint) becomes a ReadbackBuffer / ReadbackTexture packet that
 // names the source, the guest bytes' host address and the completion counter. A queue signal behind
@@ -2277,6 +2373,16 @@ void test_gpu_readback() {
         done->fetch_add(1);
         CHECK(wait_for([&] { return load64(word) == 2; }));
         CHECK(fx.vcall(fence, Slot::GetCompletedValue) == 2);
+        {
+            // #2419 hold attribution: both signals waited last for the texture read-back (seq 2).
+            const auto st = dev->readbacks().stats();
+            CHECK(st.held_released == 2 && st.held_waited == 0);
+            CHECK(st.held_by_kind[static_cast<size_t>(dg::ReadbackKind::Texture)] == 2);
+            CHECK(st.issued_by_kind[static_cast<size_t>(dg::ReadbackKind::Buffer)] == 1 &&
+                  st.issued_by_kind[static_cast<size_t>(dg::ReadbackKind::Texture)] == 1);
+            const std::string json = dg::readback_stats_json(st);
+            CHECK(json.find("\"held_by_kind\":[0,2,0,0,0,0,0,0]") != std::string::npos);
+        }
         std::vector<uint8_t> got(32);
         CHECK(com::read_guest(rb_cpu + 16, got.data(), got.size()) && got == data);
         uint8_t texel = 0;
@@ -12726,6 +12832,7 @@ int main() {
     test_unresolved_shaders_and_indexed_draws();
     test_copies_and_barriers();
     test_gpu_readback();
+    test_gpu_readback_nonblocking_kinds();
     test_a8_upload_widened();
     test_pooled_a8_zero_fill_uses_host_format();
     test_pooled_texture_gpu_clear();

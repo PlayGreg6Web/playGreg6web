@@ -3514,18 +3514,19 @@ bool CommandList::readback_target(uint64_t va, uint64_t bytes, uint64_t* dst_add
 }
 
 void CommandList::record_readback(GpuOpcode opcode, const void* payload, uint32_t payload_bytes, uint32_t resource_id,
-                                  uint64_t va, uint64_t bytes) {
+                                  uint64_t va, uint64_t bytes, ReadbackKind kind) {
     CommandListAux& aux = aux_of(this);
-    if (opcode == GpuOpcode::ReadbackBuffer && !readbacks_.empty() &&
+    if (opcode == GpuOpcode::ReadbackBuffer && !readbacks_.empty() && readbacks_.back().kind == kind &&
         aux.last_buffer_readback.try_coalesce(encoder_, readbacks_.back().seq_offset, readbacks_.back().retile,
                                               readbacks_.back().bytes, payload, payload_bytes, va,
                                               [](uint64_t gva, size_t len) { return com::guest_to_host(gva, len); })) {
         return;
     }
-    const size_t at = bridge_.Readback(opcode, payload, payload_bytes, resource_id);
+    const size_t at = bridge_.Readback(opcode, payload, payload_bytes, resource_id,
+                                       device_->readback_nonblocking(kind) ? kGpuPacketFlagNonBlockingReadback : uint16_t{0});
     if (at == SIZE_MAX) return;
     aux.last_buffer_readback.note_emitted(opcode, at, encoder_.size(), payload, payload_bytes, va);
-    readbacks_.push_back(ReadbackRecord{at, va, bytes, false, {}, 0, 0});
+    readbacks_.push_back(ReadbackRecord{at, va, bytes, false, {}, 0, 0, kind, readback_done_offset(opcode, at)});
 }
 
 uint64_t CommandList::issue_readbacks() {
@@ -3534,9 +3535,9 @@ uint64_t CommandList::issue_readbacks() {
     size_t lease_idx = 0;
     for (const ReadbackRecord& r : readbacks_) {
         if (!r.retile) {
-            const uint64_t seq64 = device_->readbacks().issue64(r.guest_va, r.bytes);
-            const uint32_t seq = static_cast<uint32_t>(seq64);
-            encoder_.patch(r.seq_offset, &seq, sizeof(seq));
+            const uint64_t seq64 = issue_command_list_readback(
+                device_->readbacks(), encoder_, r.seq_offset, r.done_offset, r.guest_va, r.bytes, r.kind,
+                device_->readback_nonblocking(r.kind));
             if (seq64 > max_blocking_seq) max_blocking_seq = seq64;
             continue;
         }
@@ -3654,10 +3655,8 @@ void CommandList::emit_compute_texture_readbacks() {
         p.dst_size = plan.linear_bytes;
         p.done_addr = device_->readbacks().nonblocking_done_address();
         const size_t at = bridge_.Readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tt.resource_id, kGpuPacketFlagNonBlockingReadback);
-        if (at == SIZE_MAX) {
-            continue;
-        }
-        readbacks_.push_back(ReadbackRecord{at, 0, 0, true, plan, cpu_va, tt.resource_id});
+        if (at == SIZE_MAX) continue;
+        readbacks_.push_back(ReadbackRecord{at, 0, 0, true, plan, cpu_va, tt.resource_id, ReadbackKind::SpeculativeComputeTexture, 0});
         aux_of(this).compute_readback_leases.push_back(std::move(lease));
         device_->note_texture_readback_pending(tt.resource_id);
         count_work(Work::ComputeTextureReadbacks);
@@ -3773,7 +3772,7 @@ void CommandList::copy_texture_to_footprint(com::CallContext& ctx, const GuestTe
     p.dst_size = len;
     const uint64_t va = buf->cpu_address() + start;
     if (readback_target(va, len, &p.dst_addr, &p.done_addr)) {
-        record_readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tex->id(), va, len);
+        record_readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tex->id(), va, len, ReadbackKind::Texture);
     }
 }
 
@@ -4033,7 +4032,7 @@ void CommandList::ResolveQueryData(com::CallContext& ctx) {
         rb.size = count * 8;
         if (readback_target(dst->cpu_address() + offset, count * 8, &rb.dst_addr, &rb.done_addr)) {
             record_readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), dst->id(), dst->cpu_address() + offset,
-                            count * 8);
+                            count * 8, readback_kind_for_query_type(type));
         }
     }
 }

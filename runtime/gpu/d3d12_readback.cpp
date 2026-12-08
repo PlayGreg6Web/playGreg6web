@@ -1052,6 +1052,7 @@ bool ReadbackGate::park_for_seq(std::function<void()> release, uint64_t required
 }
 
 size_t ReadbackGate::poll_state(State& st) {
+    maybe_log_hold_trace(st);
     std::unique_lock<std::mutex> lock(st.mutex_);
     if (st.releasing_) {
         // Another thread is actively draining parked callbacks (or this is a re-entrant call from
@@ -1122,6 +1123,10 @@ size_t ReadbackGate::poll_state(State& st) {
                     ++write_idx;
                     continue;
                 }
+                // Hold attribution (#2419): what the signal waited for last and for how long.
+                const ReadbackSlot& last = st.ring_[p.needed % st.ring_capacity_];
+                st.hold_trace_.record_release_locked(
+                    now, p.at, last.seq == p.needed ? kind_index(last.kind) : kind_index(ReadbackKind::Other));
                 ready.push_back(std::move(p.release));
             }
             st.parked_.resize(write_idx);
@@ -1350,6 +1355,10 @@ std::thread ReadbackGate::start_poller_locked() {
 ReadbackGate::Stats ReadbackGate::stats() const {
     const State& st = *state_;
     std::lock_guard<std::mutex> lock(st.mutex_);
+    return stats_locked(st);
+}
+
+ReadbackGate::Stats ReadbackGate::stats_locked(const State& st) {
     const uint64_t done = peek_completed_locked(st);
     Stats s;
     s.issued = st.issued_;
@@ -1395,55 +1404,32 @@ ReadbackGate::Stats ReadbackGate::stats() const {
     s.compute_skipped_in_flight = cd.skipped_in_flight;
     s.compute_skipped_interval = cd.skipped_interval;
     s.compute_skipped_budget = cd.skipped_budget;
+    st.hold_trace_.copy_to_stats_locked(s);
     return s;
 }
 
+void ReadbackGate::note_held_release(bool waited, std::chrono::steady_clock::duration held) {
+    state_->hold_trace_.note_held_release(waited, held);
+}
+
+void ReadbackGate::set_hold_trace(std::chrono::milliseconds every) {
+    state_->hold_trace_.set_hold_trace(every);
+}
+
+void ReadbackGate::maybe_log_hold_trace(State& st) {
+    if (!st.hold_trace_.try_take_trace_slot()) {
+        return;
+    }
+    Stats s;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex_);
+        s = stats_locked(st);
+    }
+    os::log("[rb_hold] " + readback_stats_json(s));
+}
+
 std::string readback_stats_json(const ReadbackGate::Stats& s) {
-    std::string out;
-    out.reserve(640);
-    auto field = [&out](const char* name, uint64_t v) {
-        if (out.size() > 1) {
-            out.push_back(',');
-        }
-        out.push_back('"');
-        out.append(name);
-        out.append("\":");
-        out.append(std::to_string(v));
-    };
-    out.push_back('{');
-    field("issued", s.issued);
-    field("completed", s.completed);
-    field("pending", s.pending);
-    field("pending_high_water", s.pending_high_water);
-    field("bytes", s.bytes);
-    field("signals_held", s.signals_held);
-    field("signals_pending", s.signals_pending);
-    field("timeouts", s.timeouts);
-    field("readback_timeouts_released", s.timed_out_releases);
-    field("abandoned", s.abandoned);
-    field("abandoned_outstanding", s.abandoned_outstanding);
-    field("release_after_ms", s.release_after_ms);
-    field("ring_capacity", s.ring_capacity);
-    field("ring_issue_slot", s.ring_capacity != 0 ? s.issued % s.ring_capacity : 0u);
-    field("ring_done_slot", s.ring_capacity != 0 ? s.completed % s.ring_capacity : 0u);
-    field("ring_overflows", s.ring_overflows);
-    field("ranges_evicted", s.ranges_evicted);
-    field("parked_overflows", s.parked_overflows);
-    field("nonblocking_issued", s.nonblocking_issued);
-    field("nonblocking_completed", s.nonblocking_completed);
-    field("nonblocking_in_flight", s.nonblocking_in_flight);
-    field("nonblocking_in_flight_high_water", s.nonblocking_in_flight_high_water);
-    field("nonblocking_evicted", s.nonblocking_evicted);
-    field("compute_acquired", s.compute_acquired);
-    field("compute_acquired_bytes", s.compute_acquired_bytes);
-    field("compute_skipped_same_present", s.compute_skipped_same_present);
-    field("compute_skipped_in_flight", s.compute_skipped_in_flight);
-    field("compute_skipped_interval", s.compute_skipped_interval);
-    field("compute_skipped_budget", s.compute_skipped_budget);
-    out.append(",\"holding\":");
-    out.append(s.holding ? "true" : "false");
-    out.push_back('}');
-    return out;
+    return format_readback_stats_json(s);
 }
 
 bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {

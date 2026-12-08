@@ -5012,38 +5012,23 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
         config.import_trace_limit = static_cast<size_t>(n);
     }
     uint32_t u32 = 0;
-    if (json_uint32(json, "fence_publish_lag_frames", u32)) {
-        config.fence_publish_lag_frames = u32;
-    }
-    if (json_uint32(json, "fence_publish_cap_ms", u32)) {
-        config.fence_publish_cap_ms = u32;
-    }
-    if (json_uint32(json, "gpu_memory_budget_mb", u32)) {
-        config.gpu_memory_budget_mb = u32;
-    }
-    if (json_uint32(json, "texture_size_cap", u32)) {
-        config.texture_size_cap = u32;
-    }
-    if (json_uint32(json, "bind_group_slot_budget", u32)) {
-        config.bind_group_slot_budget = u32;
-    }
-    if (json_uint32(json, "present_max_interval", u32)) {
-        config.present_max_interval = u32;
-    }
-    if (json_uint32(json, "readback_guard_ms", u32)) {
-        config.readback_guard_ms = u32;
-    }
-    if (json_uint32(json, "compute_readback_min_presents", u32)) config.compute_readback_min_presents = u32;
-    if (json_uint32(json, "compute_readback_kb_per_present", u32)) config.compute_readback_kb_per_present = u32;
-    if (json_uint32(json, "guest_clock_max_per_present_ms", u32)) {
-        config.guest_clock_max_per_present_ms = u32;
-    }
-    if (json_uint32(json, "indirect_writer_trace", u32)) {
-        config.indirect_writer_trace = u32;
-    }
-    if (json_uint32(json, "indirect_writer_trace_from_ms", u32)) {
-        config.indirect_writer_trace_from_ms = u32;
-    }
+    auto set_u32 = [&](std::string_view key, uint32_t& dst) {
+        if (json_uint32(json, key, u32)) dst = u32;
+    };
+    set_u32("fence_publish_lag_frames", config.fence_publish_lag_frames);
+    set_u32("fence_publish_cap_ms", config.fence_publish_cap_ms);
+    set_u32("gpu_memory_budget_mb", config.gpu_memory_budget_mb);
+    set_u32("texture_size_cap", config.texture_size_cap);
+    set_u32("bind_group_slot_budget", config.bind_group_slot_budget);
+    set_u32("present_max_interval", config.present_max_interval);
+    set_u32("readback_guard_ms", config.readback_guard_ms);
+    set_u32("compute_readback_min_presents", config.compute_readback_min_presents);
+    set_u32("compute_readback_kb_per_present", config.compute_readback_kb_per_present);
+    set_u32("readback_nonblocking_kinds", config.readback_nonblocking_kinds);
+    set_u32("readback_hold_trace_ms", config.readback_hold_trace_ms);
+    set_u32("guest_clock_max_per_present_ms", config.guest_clock_max_per_present_ms);
+    set_u32("indirect_writer_trace", config.indirect_writer_trace);
+    set_u32("indirect_writer_trace_from_ms", config.indirect_writer_trace_from_ms);
     if (const std::string_view dd = json_value(json, "dynamic_descriptors"); dd == "true" || dd == "false") {
         config.dynamic_descriptors = dd == "true";
     }
@@ -5610,7 +5595,12 @@ BootResult run_boot(const BootConfig& config) {
         const bool lag_cap_changed = device_options.fence_publish_cap_ms != config.fence_publish_cap_ms;
         const bool dump_dir_changed =
             !config.dump_pipelines_dir.empty() && device_options.dump_dir != config.dump_pipelines_dir;
-        if (lag_changed || defer_changed || lag_frames_changed || lag_cap_changed || dump_dir_changed) {
+        const bool readback_changed = device_options.readback_nonblocking_kinds != config.readback_nonblocking_kinds ||
+                                      device_options.readback_hold_trace_ms != config.readback_hold_trace_ms;
+        if (lag_changed || defer_changed || lag_frames_changed || lag_cap_changed || dump_dir_changed ||
+            readback_changed) {
+            device_options.readback_nonblocking_kinds = config.readback_nonblocking_kinds;
+            device_options.readback_hold_trace_ms = config.readback_hold_trace_ms;
             device_options.fence_publish_lag = config.fence_publish_lag;
             device_options.defer_gpu_objects = device_options.defer_gpu_objects && config.defer_gpu_objects;
             device_options.fence_publish_lag_frames = config.fence_publish_lag_frames;

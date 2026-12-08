@@ -55,6 +55,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/cmd_encoder.h"
 #include "gpu/compute_readback_dedup.h"
+#include "gpu/readback_hold_trace.h"
 
 namespace playgta6::gpu::d3d12_guest {
 
@@ -221,22 +222,7 @@ private:
     std::atomic<uint64_t> max_seq_{0};
 };
 
-// Categorises GPU -> CPU readbacks tracked in the non-blocking readback ring.
-enum class ReadbackKind : uint8_t {
-    Buffer = 0,
-    Texture = 1,
-    OcclusionQuery = 2,
-    TimestampQuery = 3,
-    ComputeReadback = 4,
-    SpeculativeComputeTexture = 5,
-    InternalDiagnostic = 6,
-    Other = 7,
-    Count = 8,
-    // Descriptive aliases matching D3D12 guest operations:
-    GuestCopyBuffer = Buffer,
-    GuestCopyTexture = Texture,
-    GuestResolveQuery = OcclusionQuery,
-};
+// ReadbackKind is defined in gpu/readback_hold_trace.h.
 
 // Snapshot of a single readback ring slot returned by non-blocking query / drain helpers.
 struct ReadbackSlot {
@@ -317,6 +303,17 @@ public:
         uint64_t compute_skipped_in_flight = 0;
         uint64_t compute_skipped_interval = 0;
         uint64_t compute_skipped_budget = 0;
+        // Hold attribution (#2419): parked signals released once their read-backs landed (timed-out
+        // releases excluded), how long they were held, and the kind of the read-back each waited for
+        // last (`held_*_by_kind`). `held_waited*`: those whose fence had a guest waiter (an event set
+        // with SetEventOnCompletion or a blocking wait) at release (note_held_release).
+        uint64_t held_released = 0;
+        uint64_t held_ms_total = 0;
+        uint64_t held_ms_max = 0;
+        uint64_t held_waited = 0;
+        uint64_t held_waited_ms = 0;
+        std::array<uint64_t, kKindCount> held_by_kind{};
+        std::array<uint64_t, kKindCount> held_ms_by_kind{};
     };
 
     // `hold`: park queue signals behind outstanding read-backs (a consumer answers).
@@ -448,6 +445,14 @@ public:
 
     Stats stats() const;
 
+    // Hold attribution (#2419): a parked signal's release reports whether its fence had a guest waiter
+    // then and how long it was parked. Lock-free; safe from a release callback.
+    void note_held_release(bool waited, std::chrono::steady_clock::duration held);
+
+    // #2419: logs the cumulative hold stats as one `[rb_hold] {...}` line at most every `every`
+    // (from the poller; <= 0: off).
+    void set_hold_trace(std::chrono::milliseconds every);
+
     // Test helper: seeds the internal 64-bit sequence and 32-bit atomic counter (only when no
     // readbacks or signals are pending) so 32-bit wraparound can be exercised deterministically.
     bool seed_sequence_for_testing(uint64_t base_seq);
@@ -542,6 +547,7 @@ private:
         std::array<uint64_t, kKindCount> issued_by_kind_{};
         std::array<uint64_t, kKindCount> completed_by_kind_{};
         std::array<uint64_t, kKindCount> bytes_by_kind_{};
+        ReadbackHoldTracker hold_trace_;
         std::vector<ReadbackSlot> ring_;            // fixed-size metadata ring indexed by seq % ring_capacity_
         std::deque<PendingRange> ranges_;           // issued, not yet marked written
         // Ranges evicted while their read-back is still in flight (per-seq mode): their completion
@@ -587,6 +593,8 @@ private:
     // is decided against. Never used to complete ranges.
     static uint64_t effective_done_locked(State& st, uint64_t done);
     static size_t poll_state(State& st);
+    static Stats stats_locked(const State& st);
+    static void maybe_log_hold_trace(State& st);
     // Ensures a live poller thread is running. Returns any previously retired poller thread handle
     // so the caller can join it outside state_->mutex_.
     std::thread start_poller_locked();
@@ -599,6 +607,28 @@ private:
     std::shared_ptr<State> state_;
     std::thread poller_;
 };
+
+// Issues one non-retile command-list read-back packet and patches its seq (and done_addr /
+// non-blocking header flag when `nonblocking` is true). Returns the 64-bit blocking seq, or 0
+// when issued on the non-blocking DoneBlock (#2419).
+inline uint64_t issue_command_list_readback(ReadbackGate& gate, CommandEncoder& encoder, size_t seq_offset,
+                                            size_t done_offset, uint64_t guest_va, uint64_t bytes, ReadbackKind kind,
+                                            bool nonblocking) {
+    if (nonblocking) {
+        const uint64_t nb_done = gate.nonblocking_done_address();
+        encoder.patch(done_offset, &nb_done, sizeof(nb_done));
+        const uint16_t nb_flag = kGpuPacketFlagNonBlockingReadback;
+        encoder.patch(seq_offset - sizeof(GpuPacketHeader) + offsetof(GpuPacketHeader, flags), &nb_flag,
+                      sizeof(nb_flag));
+        const uint32_t seq = gate.issue_nonblocking_with_completion(guest_va, bytes, kind, 0, {});
+        encoder.patch(seq_offset, &seq, sizeof(seq));
+        return 0;
+    }
+    const uint64_t seq64 = gate.issue64(guest_va, bytes, kind);
+    const uint32_t seq = static_cast<uint32_t>(seq64);
+    encoder.patch(seq_offset, &seq, sizeof(seq));
+    return seq64;
+}
 
 // The gate's counters and ring positions as a JSON object (runtime diagnostics / boot report).
 std::string readback_stats_json(const ReadbackGate::Stats& s);

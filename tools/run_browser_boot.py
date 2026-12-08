@@ -473,6 +473,8 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "readback_guard_ms",
         "compute_readback_min_presents",
         "compute_readback_kb_per_present",
+        "readback_nonblocking_kinds",
+        "readback_hold_trace_ms",
         "guest_clock_max_per_present_ms",
         "indirect_writer_trace",
         "indirect_writer_trace_from_ms",

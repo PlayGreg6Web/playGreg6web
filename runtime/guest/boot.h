@@ -579,6 +579,12 @@ struct BootConfig {
     // epoch (0 = no budget). Both 0 = unchanged (default). Report: gpu_readback compute_*.
     uint32_t compute_readback_min_presents = 0;
     uint32_t compute_readback_kb_per_present = 0;
+    // #2419: read-back kinds (bit 1 << ReadbackKind: 1 buffer copy, 2 texture copy, 4 occlusion
+    // resolve, 8 timestamp resolve, 128 other resolve) that never hold queue signals
+    // (DeviceOptions::readback_nonblocking_kinds). 0 = every read-back holds (default).
+    uint32_t readback_nonblocking_kinds = 0;
+    // #2419: `[rb_hold]` read-back hold-attribution line at most this often in ms (0 = off).
+    uint32_t readback_hold_trace_ms = 0;
     // #2419 mitigation: at most this many ms of guest time between two presents; the guest clock
     // holds until the next present once a frame used it (os/win32_kernel.h SetGuestClockPresentCap).
     // 0 = off (default). Report: guest_clock.
@@ -639,6 +645,7 @@ BootResult run_boot(const BootConfig& config);
 //    "import_trace_limit": 0, "report_to_log": true, "verify_window_marks": false,
 //    "present_pacing": false, "present_interval": "min1", "gpu_memory_budget_mb": 0,
 //    "texture_size_cap": 0, "bind_group_slot_budget": 0, "present_max_interval": 0, "readback_guard_ms": 0,
+//    "readback_nonblocking_kinds": 0, "readback_hold_trace_ms": 0,
 //    "guest_clock_max_per_present_ms": 0,
 //    "fence_publish_lag": false, "fence_publish_lag_frames": 1, "fence_publish_cap_ms": 33,
 //    "defer_gpu_objects": true, "xmem_shared_pages": true, "present_frame_waits": true,
