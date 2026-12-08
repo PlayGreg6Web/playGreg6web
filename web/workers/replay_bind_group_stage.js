@@ -44,6 +44,26 @@
   // The replay log's CreateBindGroup(2) dependency parser and its scratch list, from init().
   let collectBindGroupDeps = null;
   let depScratch = null;
+  let cachedSlabMod = null;
+
+  function resolveSlabModule() {
+    if (cachedSlabMod !== null) return cachedSlabMod;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6ReplayBgSlab) {
+      return (cachedSlabMod = globalThis.PlayGta6ReplayBgSlab);
+    }
+    if (root && root.PlayGta6ReplayBgSlab) {
+      return (cachedSlabMod = root.PlayGta6ReplayBgSlab);
+    }
+    if (typeof importScripts === 'function') {
+      try { importScripts('./replay_bg_slab.js'); } catch (_) {}
+      const loaded = (typeof globalThis !== 'undefined' && globalThis.PlayGta6ReplayBgSlab) || (root && root.PlayGta6ReplayBgSlab) || null;
+      if (loaded) return (cachedSlabMod = loaded);
+    }
+    if (typeof require === 'function') {
+      try { const m = require('./replay_bg_slab.js'); if (m) return (cachedSlabMod = m); } catch (_) {}
+    }
+    return null;
+  }
 
   /** `collectDeps(opcode, view, offset, bytes)` fills `scratch[0..n)` with dependency keys, returns n. */
   function init(processor, opts, collectDeps, scratch) {
@@ -55,6 +75,11 @@
     processor._replayForgetEpoch = new Map();
     processor._replayRecreateEpoch = new Map();
     processor._replayMaterializing = false;
+    const slabMod = resolveSlabModule();
+    processor._replayBgSlab =
+      slabMod && typeof slabMod.ReplayBgSlab === 'function'
+        ? new slabMod.ReplayBgSlab(opts ? opts.replayBgSlabBytes : undefined)
+        : null;
     const v = opts ? opts.replayLazyBindGroups : undefined;
     processor._replayBgLazyOpt = v !== false && v !== 0 && v !== '0';
     applyCap(processor, null);
@@ -71,6 +96,7 @@
     if (!processor._replayBgPending) return;
     processor._replayBgPending.clear();
     processor._replayBgPendingBytes = 0;
+    if (processor._replayBgSlab) processor._replayBgSlab.clear();
     processor._replayForgetEpoch.clear();
     processor._replayRecreateEpoch.clear();
   }
@@ -79,7 +105,11 @@
     const staged = processor._replayBgPending.get(id);
     if (staged === undefined) return false;
     processor._replayBgPending.delete(id);
-    processor._replayBgPendingBytes -= staged.payload.byteLength;
+    processor._replayBgPendingBytes -=
+      staged.payloadBytes !== undefined ? staged.payloadBytes : staged.payload.byteLength;
+    if (staged.slabOwned && processor._replayBgSlab) {
+      processor._replayBgSlab.free(staged);
+    }
     return true;
   }
 
@@ -102,15 +132,26 @@
     if (pending.size > 0) dropStaged(processor, id);
     processor._replayBgPendingSeq += 1;
     processor._replayBgPendingBytes += payloadBytes;
-    pending.set(id, {
+    const entry = {
       kind,
       id,
       opcode,
       phase,
-      payload: new Uint8Array(view.buffer, view.byteOffset + payloadOffset, payloadBytes).slice(),
+      payload: null,
+      payloadBytes,
+      slabOwned: false,
+      slabOffset: 0,
+      slabLen: 0,
       touched: false,
       seq: processor._replayBgPendingSeq,
-    });
+    };
+    const slab = processor._replayBgSlab;
+    if (slab) {
+      slab.alloc(entry, view, payloadOffset, payloadBytes, pending);
+    } else {
+      entry.payload = new Uint8Array(view.buffer, view.byteOffset + payloadOffset, payloadBytes).slice();
+    }
+    pending.set(id, entry);
     if (pending.size > processor._replayBgPendingMax) {
       materialize(processor, recovery, (processor._replayBgPendingMax * 3) >> 2);
     }
@@ -139,9 +180,19 @@
     if (forget.size === 0 && recreate.size === 0) {
       return true;
     }
-    const payload = entry.payload;
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    const n = collectBindGroupDeps(entry.opcode, view, 0, payload.byteLength);
+    let n;
+    if (entry.slabOwned && processor._replayBgSlab) {
+      n = collectBindGroupDeps(
+        entry.opcode,
+        processor._replayBgSlab.getDataView(),
+        entry.slabOffset,
+        entry.payloadBytes
+      );
+    } else {
+      const payload = entry.payload;
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      n = collectBindGroupDeps(entry.opcode, view, 0, payload.byteLength);
+    }
     for (let i = 0; i < n; i += 1) {
       const depKey = depScratch[i];
       const r = recreate.size > 0 ? recreate.get(depKey) : undefined;
@@ -157,7 +208,11 @@
     const pending = processor._replayBgPending;
     const staged = pending && pending.size > 0 ? pending.get(id) : undefined;
     if (staged === undefined) return undefined;
-    return isAlive(processor, staged) ? staged : null;
+    if (!isAlive(processor, staged)) return null;
+    if (staged.payload === null && staged.slabOwned && processor._replayBgSlab) {
+      staged.payload = processor._replayBgSlab.sliceEntry(staged);
+    }
+    return staged;
   }
 
   function touch(processor, id) {
@@ -177,19 +232,41 @@
       return 0;
     }
     const budget = processor._bindGroupBudget || null;
+    const slab = processor._replayBgSlab || null;
     let moved = 0;
     processor._replayMaterializing = true;
     try {
       for (const entry of pending.values()) {
         if (pending.size <= keep) break;
-        dropStaged(processor, entry.id);
-        if (!isAlive(processor, entry)) {
+        pending.delete(entry.id);
+        processor._replayBgPendingBytes -=
+          entry.payloadBytes !== undefined ? entry.payloadBytes : entry.payload.byteLength;
+        const alive = isAlive(processor, entry);
+        if (!alive) {
+          if (entry.slabOwned && slab) slab.free(entry);
           processor._replayBindGroupPrunedCount = (processor._replayBindGroupPrunedCount || 0) + 1;
           if (budget && typeof budget.forgetEvicted === 'function') budget.forgetEvicted(entry.id);
           continue;
         }
-        const p = entry.payload;
-        recovery.recordReplayPacket(processor, entry.opcode, new DataView(p.buffer, p.byteOffset, p.byteLength), 0, p.byteLength);
+        if (entry.slabOwned && slab) {
+          recovery.recordReplayPacket(
+            processor,
+            entry.opcode,
+            slab.getDataView(),
+            entry.slabOffset,
+            entry.payloadBytes
+          );
+          slab.free(entry);
+        } else {
+          const p = entry.payload;
+          recovery.recordReplayPacket(
+            processor,
+            entry.opcode,
+            new DataView(p.buffer, p.byteOffset, p.byteLength),
+            0,
+            p.byteLength
+          );
+        }
         if (entry.touched) {
           const storedKey = processor._replayBindGroupKeys ? processor._replayBindGroupKeys.get(entry.id) : undefined;
           const stored = storedKey !== undefined ? processor._replayLog.get(storedKey) : processor._replayLog.get(`${entry.kind}:${entry.id}`);

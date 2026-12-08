@@ -95,6 +95,10 @@
     'PlayGta6BindGroupV2Fastpath',
     './bind_group_v2_fastpath.js'
   );
+  const rawDedupMod = resolveSiblingModule(
+    'PlayGta6BindGroupV2RawDedup',
+    './bind_group_v2_raw_dedup.js'
+  );
   const packTextureViewKey = (v2FastpathMod && v2FastpathMod.packTextureViewKey) || null;
   const packPresentXViewDescKey =
     remapFastIdxMod && typeof remapFastIdxMod.packPresentXViewDescKey === 'function'
@@ -176,6 +180,91 @@
       handler._packetError = `bind group ${id}: bind group layout ${layoutId} is destroyed`;
       return false;
     }
+    const liveDeviceGen =
+      typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
+    let rawDedupCache = null;
+    if (
+      rawDedupMod &&
+      typeof rawDedupMod.BindGroupV2RawDedupCache === 'function' &&
+      !isBindingArrayBg &&
+      !record.hasBindingArrays &&
+      !record.overLimits &&
+      record.layout &&
+      count > 0 &&
+      handler._v2BindGroupDedupCache &&
+      typeof handler._v2BindGroupDedupCache.touchRawHit === 'function'
+    ) {
+      rawDedupCache = handler._v2BindGroupDedupCache._rawIndex;
+      if (!rawDedupCache) {
+        rawDedupCache = new rawDedupMod.BindGroupV2RawDedupCache();
+        handler._v2BindGroupDedupCache._rawIndex = rawDedupCache;
+      }
+      const rawHit = rawDedupCache.lookup(
+        handler,
+        record,
+        view,
+        offset,
+        count,
+        liveDeviceGen,
+        handler._v2BindGroupDedupCache
+      );
+      if (rawHit !== null) {
+        const lastBgMeta =
+          handler._lastCreateBindGroup2Meta ||
+          (handler._lastCreateBindGroup2Meta = {
+            id: 0,
+            layoutId: 0,
+            hasCbv: false,
+            hasTexture: false,
+            hasSampler: false,
+          });
+        lastBgMeta.id = id;
+        lastBgMeta.layoutId = layoutId;
+        lastBgMeta.hasCbv = rawHit.hasCbv;
+        lastBgMeta.hasTexture = rawHit.hasTexture;
+        lastBgMeta.hasSampler = rawHit.hasSampler;
+        handler.processor.bindGroups.set(id, rawHit.bindGroup);
+        const bgDesc = {
+          id,
+          layoutId,
+          layout: record.layout,
+          device: handler.device || null,
+          deviceGen: liveDeviceGen,
+          resources: rawHit.descriptorResources,
+          entries: rawHit.descriptorResources,
+          hasRtArenaBindings: rawHit.hasRtArenaBindings,
+          dynamicSlotMeta: rawHit.dynamicSlotMeta,
+          writableStorageTexIds: rawHit.writableStorageTexIds,
+          hasWritableBuffer: rawHit.hasWritableBuffer,
+          hasWritableTexture: rawHit.hasWritableTexture,
+          hasReadOnlyBuffer: rawHit.hasReadOnlyBuffer,
+          hasSampledTexture: rawHit.hasSampledTexture,
+          sampleTypeDummies: null,
+          sampleTypeReverseMismatches: null,
+          sampleTypeNonIntegers: rawHit.sampleTypeNonIntegers,
+          dummyCount: 0,
+          nullBindingCount: 0,
+          fallbackDummyCount: 0,
+          _livenessPlan: rawHit.livenessPlan,
+        };
+        stampVerifiedEpoch(bgDesc, handler, liveDeviceGen);
+        handler.bindGroupDescriptors.set(id, bgDesc);
+        if (rawHit.sampleTypeNonIntegers !== null) {
+          const hints = resolveSampleTypeHints(handler);
+          if (hints && layoutId > 0 && typeof hints.noteBindGroupLayoutNonInteger === 'function') {
+            hints.noteBindGroupLayoutNonInteger(layoutId, rawHit.sampleTypeNonIntegers);
+          }
+        }
+        if (
+          handler.processor._diagnosticsTracker &&
+          typeof handler.processor._diagnosticsTracker.recordBindGroupFlags === 'function'
+        ) {
+          handler.processor._diagnosticsTracker.recordBindGroupFlags(id, 0, 0);
+        }
+        invalidateRemappedBindGroupsForBindGroupOnly(handler, id);
+        return true;
+      }
+    }
     const bgBindings =
       handler._scratchCreateBgBindings || (handler._scratchCreateBgBindings = []);
     const bgResources =
@@ -218,6 +307,7 @@
     let dummyCount = 0;
     let nullBindingCount = 0;
     let fallbackDummyCount = 0;
+    let hasTwinOrProxy = false;
     let writableStorageTexIds = null;
     let sampleTypeDummies = null;
     let sampleTypeReverseMismatches = null;
@@ -536,6 +626,7 @@
               descEntry.bufferObj = resolvedBufferObj;
               if (!entryUsedDummy && entryResource && entryResource.buffer !== resolvedBufferObj) {
                 dedupExtraObjs.push(resolvedBufferObj);
+                hasTwinOrProxy = true;
               }
             }
             if (bufferSizeKnown !== null) descEntry.bufferSize = bufferSizeKnown;
@@ -569,6 +660,7 @@
         if (isNullBinding) nullBindingCount += 1;
         if (entryUsedDummy && !isNullBinding) fallbackDummyCount += 1;
         if (entryUsedTwin) {
+          hasTwinOrProxy = true;
           descEntry.isTwinView = true;
           if (entryOut.twinSampleType) descEntry.twinSampleType = entryOut.twinSampleType;
           if (entryOut.twinFormat) descEntry.twinFormat = entryOut.twinFormat;
@@ -1148,8 +1240,6 @@
       );
     }
     handler.processor.bindGroups.set(id, bindGroup);
-    const liveDeviceGen =
-      typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
     const bgDesc = {
       id,
       layoutId,
@@ -1176,6 +1266,38 @@
       stampVerifiedEpoch(bgDesc, handler, liveDeviceGen);
     }
     handler.bindGroupDescriptors.set(id, bgDesc);
+    if (
+      rawDedupCache &&
+      !presentxCacheKey &&
+      !fellBackToAllDummies &&
+      !hasTwinOrProxy &&
+      bgEntryCount === count &&
+      descriptorResources.length === count &&
+      dummyCount === 0 &&
+      fallbackDummyCount === 0 &&
+      nullBindingCount === 0 &&
+      !sampleTypeDummies &&
+      !sampleTypeReverseMismatches &&
+      dedupCache &&
+      typeof dedupCache.hasBindGroup === 'function' &&
+      dedupCache.hasBindGroup(bindGroup)
+    ) {
+      rawDedupCache.store(handler, record, view, offset, count, liveDeviceGen, {
+        bindGroup,
+        descriptorResources,
+        dynamicSlotMeta,
+        writableStorageTexIds,
+        sampleTypeNonIntegers,
+        hasCbv,
+        hasTexture,
+        hasSampler,
+        hasRtArenaBindings: Boolean(record.hasRtArenaBindings),
+        hasWritableBuffer,
+        hasWritableTexture,
+        hasReadOnlyBuffer,
+        hasSampledTexture,
+      });
+    }
     flushSampleTypeHintsForLayout(
       sampleTypeHints,
       layoutId,

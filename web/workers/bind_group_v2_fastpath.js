@@ -15,12 +15,9 @@
   const MAX_FORMAT_IDS = 255;
   const MAX_INTERNED_VIEW_DESCS = 256;
   const DEFAULT_V2_BG_DEDUP_LIMIT = 4096;
-  // Adaptive admission (#2419): when almost nothing is reused, store only 1 in 2^shift misses
-  // instead of inserting + evicting a record per miss; a direct-mapped ghost table of recently
-  // evicted / skipped hashes detects reuse that would come back and restores full admission
-  // (or grows the cap when the working set just does not fit).
-  const DEDUP_WINDOW_STORES = 2048; // window length in lookups or stores
-  const DEDUP_SAMPLED_ADMIT_SHIFT = 3;
+  // Adaptive 2-hit ghost admission (#2419): when reuse dips, a 2-way ghost filter admits any
+  // bind group immediately on its 2nd occurrence while one-shots never pollute the LRU.
+  const DEDUP_WINDOW_STORES = 2048;
   const DEDUP_LOW_REUSE_DIVISOR = 32;
   const DEDUP_GHOST_BITS = 13;
   const DEDUP_MAX_GROWTH = 2;
@@ -478,30 +475,22 @@
     }
   }
 
-  function resolveRemapFastIndexModule() {
-    const key = 'PlayGta6BindGroupRemapFastIndex';
+  function resolveSiblingMod(key, relPath) {
     if (typeof globalThis !== 'undefined' && globalThis[key]) return globalThis[key];
     if (globalScope && globalScope[key]) return globalScope[key];
     if (typeof importScripts === 'function') {
-      try {
-        importScripts('./bind_group_remap_fast_index.js');
-      } catch (_) {
-        // Optional sibling unavailable in bare VM sandbox.
-      }
+      try { importScripts(relPath); } catch (_) {}
       if (typeof globalThis !== 'undefined' && globalThis[key]) return globalThis[key];
       if (globalScope && globalScope[key]) return globalScope[key];
     }
     if (typeof require === 'function') {
-      try {
-        return require('./bind_group_remap_fast_index.js');
-      } catch (_) {
-        // Optional sibling unavailable in bare VM sandbox.
-      }
+      try { return require(relPath); } catch (_) {}
     }
     return null;
   }
 
-  const _remapFastIndexMod = resolveRemapFastIndexModule();
+  const _remapFastIndexMod = resolveSiblingMod('PlayGta6BindGroupRemapFastIndex', './bind_group_remap_fast_index.js');
+  const _rawDedupMod = resolveSiblingMod('PlayGta6BindGroupV2RawDedup', './bind_group_v2_raw_dedup.js');
 
   // Delegated to bind_group_remap_fast_index.js (groups 0-3 + dynamic offsets);
   // minimal fallback preserved only for bare VM sandboxes without importScripts/require.
@@ -509,10 +498,7 @@
     _remapFastIndexMod && typeof _remapFastIndexMod.RemapFastIndex === 'function'
       ? _remapFastIndexMod.RemapFastIndex
       : class FallbackRemapFastIndex {
-          constructor() {
-            this.render = new Map();
-            this.compute = new Map();
-          }
+          constructor() { this.render = new Map(); this.compute = new Map(); }
           get(isCompute, pipelineId, bindGroupId) {
             const inner = (isCompute ? this.compute : this.render).get(pipelineId);
             return inner !== undefined ? inner.get(bindGroupId) : undefined;
@@ -531,22 +517,11 @@
             if (inner.size === 0) outer.delete(pipelineId);
             return removed;
           }
-          deletePipeline(isCompute, pipelineId) {
-            return (isCompute ? this.compute : this.render).delete(pipelineId);
-          }
-          deleteByCacheKey() {
-            return false;
-          }
-          clear() {
-            this.render.clear();
-            this.compute.clear();
-          }
-          onDeviceLost() {
-            this.clear();
-          }
-          destroy() {
-            this.clear();
-          }
+          deletePipeline(isCompute, pipelineId) { return (isCompute ? this.compute : this.render).delete(pipelineId); }
+          deleteByCacheKey() { return false; }
+          clear() { this.render.clear(); this.compute.clear(); }
+          onDeviceLost() { this.clear(); }
+          destroy() { this.clear(); }
         };
 
   // ---- 4. Cached device alignment & binding-size limits per device generation ----
@@ -652,8 +627,12 @@
       this.ghostHits = 0;
       this._baseMaxEntries = this.maxEntries;
       this._admitShift = 0;
-      this._admitCounter = 0;
-      this._ghost = new Int32Array(1 << DEDUP_GHOST_BITS);
+      this._ghostFilter =
+        _rawDedupMod && typeof _rawDedupMod.TwoHitGhostFilter === 'function'
+          ? new _rawDedupMod.TwoHitGhostFilter(1 << (DEDUP_GHOST_BITS - 1))
+          : null;
+      this._ghost = this._ghostFilter ? null : new Int32Array(1 << DEDUP_GHOST_BITS);
+      this._rawIndex = null;
       this._wLookups = 0;
       this._wHits = 0;
       this._wStores = 0;
@@ -662,32 +641,28 @@
 
     getStats() {
       return {
-        size: this._entries.size,
-        maxEntries: this.maxEntries,
-        lookups: this.lookups,
-        hits: this.hits,
-        misses: this.misses,
-        evictions: this.evictions,
-        admitSkips: this.admitSkips,
-        ghostHits: this.ghostHits,
-        sampledAdmission: this._admitShift > 0,
+        size: this._entries.size, maxEntries: this.maxEntries, lookups: this.lookups,
+        hits: this.hits, misses: this.misses, evictions: this.evictions,
+        admitSkips: this.admitSkips, ghostHits: this.ghostHits, sampledAdmission: this._admitShift > 0,
       };
     }
 
-    // Returns false when this miss should not be stored (sampled admission under low reuse).
+    _recordGhost(hash) {
+      if (this._ghostFilter) this._ghostFilter.record(hash);
+      else if (this._ghost) this._ghost[hash & ((1 << DEDUP_GHOST_BITS) - 1)] = hash || 1;
+    }
+
+    // 2-hit ghost admission: under low reuse, 1st miss records in ghost filter (skipping LRU
+    // insertion), and 2nd occurrence admits immediately without random 1-in-8 delay.
     _admit(hash) {
-      const gi = hash & ((1 << DEDUP_GHOST_BITS) - 1);
-      const ghost = this._ghost[gi] === hash;
-      if (ghost) {
-        this.ghostHits += 1;
-        this._wGhost += 1;
-      }
+      const ghost = this._ghostFilter
+        ? this._ghostFilter.check(hash)
+        : Boolean(this._ghost && this._ghost[hash & ((1 << DEDUP_GHOST_BITS) - 1)] === (hash || 1));
+      if (ghost) { this.ghostHits += 1; this._wGhost += 1; }
       this._wStores += 1;
       if (this._wStores >= DEDUP_WINDOW_STORES) this._adaptAdmission();
       if (this._admitShift === 0 || ghost) return true;
-      this._admitCounter += 1;
-      if ((this._admitCounter & ((1 << this._admitShift) - 1)) === 0) return true;
-      this._ghost[gi] = hash;
+      this._recordGhost(hash);
       this.admitSkips += 1;
       return false;
     }
@@ -695,15 +670,32 @@
     _adaptAdmission() {
       const reused = this._wHits + this._wGhost;
       const grow = this._wGhost * 4 > this._wStores && this._wStores * 8 >= DEDUP_WINDOW_STORES;
-      if (grow && this.maxEntries < this._baseMaxEntries * DEDUP_MAX_GROWTH) {
-        this.maxEntries *= 2;
+      if (grow && this.maxEntries < this._baseMaxEntries * DEDUP_MAX_GROWTH) this.maxEntries *= 2;
+      this._admitShift = reused * DEDUP_LOW_REUSE_DIVISOR < this._wLookups + this._wStores ? 1 : 0;
+      this._wLookups = 0; this._wHits = 0; this._wStores = 0; this._wGhost = 0;
+    }
+
+    hasBindGroup(bg) {
+      if (!bg || typeof bg !== 'object') return false;
+      const key = this._keyByBindGroup.get(bg);
+      return key !== undefined && this._entries.has(key);
+    }
+
+    touchRawHit(bg, device, deviceGen, layout) {
+      if (this._destroyed || !bg || typeof bg !== 'object') return false;
+      const key = this._keyByBindGroup.get(bg);
+      if (key === undefined) return false;
+      const rec = this._entries.get(key);
+      if (!rec || rec.bindGroup !== bg || rec.device !== device || rec.deviceGen !== deviceGen || rec.layout !== layout || !this._isRecResourcesLive(rec)) {
+        if (rec) this._deleteEntry(key, rec, -1, null);
+        return false;
       }
-      this._admitShift =
-        reused * DEDUP_LOW_REUSE_DIVISOR < this._wLookups + this._wStores ? DEDUP_SAMPLED_ADMIT_SHIFT : 0;
-      this._wLookups = 0;
-      this._wHits = 0;
-      this._wStores = 0;
-      this._wGhost = 0;
+      this.lookups += 1;
+      if (++this._wLookups >= DEDUP_WINDOW_STORES) this._adaptAdmission();
+      rec.ref = true;
+      this.hits += 1;
+      this._wHits += 1;
+      return true;
     }
 
     get size() {
@@ -1239,7 +1231,7 @@
           continue;
         }
         if (oldestRec.hash !== null) {
-          this._ghost[oldestRec.hash & ((1 << DEDUP_GHOST_BITS) - 1)] = oldestRec.hash;
+          this._recordGhost(oldestRec.hash);
         }
         this._deleteEntry(oldestKey, oldestRec, -1, null);
         this.evictions += 1;
@@ -1308,6 +1300,9 @@
       this._byResourceId.clear();
       this._byGpuObject = new WeakMap();
       this._keyByBindGroup = new WeakMap();
+      if (this._ghostFilter) this._ghostFilter.clear();
+      else if (this._ghost) this._ghost.fill(0);
+      if (this._rawIndex) this._rawIndex.clear();
     }
 
     onDeviceLost() {

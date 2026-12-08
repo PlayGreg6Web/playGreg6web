@@ -10,6 +10,26 @@
 (function (root) {
   const DEFAULT_SUBMIT_CHUNK_CLOCK_STRIDE = 8;
 
+  let cachedPreflightMod = null;
+  function resolvePassAliasPreflight() {
+    if (cachedPreflightMod !== null) return cachedPreflightMod;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasPreflight) {
+      return (cachedPreflightMod = globalThis.PlayGta6WgpuPassAliasPreflight);
+    }
+    if (root && root.PlayGta6WgpuPassAliasPreflight) {
+      return (cachedPreflightMod = root.PlayGta6WgpuPassAliasPreflight);
+    }
+    if (typeof importScripts === 'function') {
+      try { importScripts('./wgpu_pass_alias_preflight.js'); } catch (_) {}
+      const loaded = (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuPassAliasPreflight) || (root && root.PlayGta6WgpuPassAliasPreflight) || null;
+      if (loaded) return (cachedPreflightMod = loaded);
+    }
+    if (typeof require === 'function') {
+      try { const m = require('./wgpu_pass_alias_preflight.js'); if (m) return (cachedPreflightMod = m); } catch (_) {}
+    }
+    return null;
+  }
+
   function installWgpuPassAliasReopenOps(TargetProto, deps) {
     const {
       BUFFER_USAGE_COPY_DST,
@@ -774,179 +794,51 @@
       }
     };
 
-    TargetProto._hasCrossDrawRenderPassConflict = function _hasCrossDrawRenderPassConflict(processor, descs) {
-      const ps = processor._presentState;
-      if (!ps || !descs) return false;
-      const readTex = ps.renderPassReadTex;
-      const writeTex = ps.renderPassWriteTex;
-      const readBuf = ps.renderPassReadBuf;
-      const writeBuf = ps.renderPassWriteBuf;
-      const hasReadTex = Boolean(readTex && readTex.size > 0);
-      const hasWriteTex = Boolean(writeTex && writeTex.size > 0);
-      const hasReadBuf = Boolean(readBuf && readBuf.size > 0);
-      const hasWriteBuf = Boolean(writeBuf && writeBuf.size > 0);
-      if (!hasReadTex && !hasWriteTex && !hasReadBuf && !hasWriteBuf) {
-        return false;
-      }
-      if (!hasWriteTex && !hasWriteBuf) {
-        let curMayWrite = false;
-        for (let g = 0; g < descs.length; g += 1) {
-          const d = descs[g];
-          if (!d) continue;
-          if (
-            d.hasWritableTexture === true ||
-            d.hasWritableBuffer === true ||
-            d.hasWritableTexture === undefined ||
-            d.hasWritableBuffer === undefined
-          ) {
-            curMayWrite = true;
-            break;
-          }
-        }
-        if (!curMayWrite) return false;
-      }
-      const texMap = processor.textures || null;
-      for (let g = 0; g < descs.length; g += 1) {
-        const desc = descs[g];
-        if (!desc) continue;
-        const list = Array.isArray(desc.entries)
-          ? desc.entries
-          : Array.isArray(desc.resources)
-            ? desc.resources
-            : null;
-        if (!list) continue;
-        for (let i = 0; i < list.length; i += 1) {
-          const e = list[i];
-          if (!e || e.entryUsedDummy === true || e.isDummy === true) continue;
-          if (e.isTwinView !== true) {
-            const texId = extractEntryTextureId(e);
-            let texObj = extractEntryTextureObj(e);
-            if (!texObj && texId > 0 && texMap) {
-              texObj = texMap.get(texId) || null;
-            }
-            if (texObj || texId > 0) {
-              if (isEntryWritableTex(e)) {
-                if (
-                  (hasReadTex && ((texObj && readTex.has(texObj)) || (texId > 0 && readTex.has(texId)))) ||
-                  (hasWriteTex && ((texObj && writeTex.has(texObj)) || (texId > 0 && writeTex.has(texId))))
-                ) {
-                  return true;
-                }
-              } else if (isEntryReadTex(e, true)) {
-                if (
-                  hasWriteTex &&
-                  ((texObj && writeTex.has(texObj)) || (texId > 0 && writeTex.has(texId)))
-                ) {
-                  return true;
-                }
-              }
-            }
-          }
-          const bufObj = extractEntryBufferObj(e);
-          if (bufObj) {
-            if (isEntryWritableBuf(e)) {
-              if (hasReadBuf && readBuf.has(bufObj)) {
-                return true;
-              }
-            } else if (isEntryReadBuf(e, true)) {
-              if (hasWriteBuf && writeBuf.has(bufObj)) {
-                return true;
-              }
-            }
-          }
-        }
+    const _crossDrawHelperBag = {
+      extractEntryBufferObj,
+      extractEntryTextureId,
+      extractEntryTextureObj,
+      isEntryReadBuf,
+      isEntryReadTex,
+      isEntryWritableBuf,
+      isEntryWritableTex,
+    };
+
+    TargetProto._activeRenderLayoutGroupCount = function _activeRenderLayoutGroupCount(processor, ps) {
+      const pf = resolvePassAliasPreflight();
+      return pf ? pf.activeRenderLayoutGroupCount(processor, ps) : 4;
+    };
+
+    TargetProto._hasCrossDrawRenderPassConflict = function _hasCrossDrawRenderPassConflict(processor, descs, maxGroups) {
+      const pf = resolvePassAliasPreflight();
+      if (pf) {
+        const ps = processor && processor._presentState;
+        const limit =
+          typeof maxGroups === 'number'
+            ? maxGroups
+            : ps && ps.activePassKind === 'render'
+              ? pf.activeRenderLayoutGroupCount(processor, ps)
+              : 4;
+        return pf.hasCrossDrawRenderPassConflict(processor, descs, limit, _crossDrawHelperBag);
       }
       return false;
     };
 
-    TargetProto._recordDrawPassResourceUsages = function _recordDrawPassResourceUsages(processor, descs, aliasApplied) {
-      const ps = processor._presentState;
-      if (!ps || !descs) return;
-      const readTex = ps.renderPassReadTex || (ps.renderPassReadTex = new Set());
-      const writeTex = ps.renderPassWriteTex || (ps.renderPassWriteTex = new Set());
-      const readBuf = ps.renderPassReadBuf || (ps.renderPassReadBuf = new Set());
-      const writeBuf = ps.renderPassWriteBuf || (ps.renderPassWriteBuf = new Set());
-      const texMap = processor.textures || null;
-      const recordEntry = (e, writesOnly, readsOnly) => {
-        if (!e || e.entryUsedDummy === true || e.isDummy === true) return;
-        if (e.isTwinView !== true) {
-          const texId = extractEntryTextureId(e);
-          let texObj = extractEntryTextureObj(e);
-          if (!texObj && texId > 0 && texMap) {
-            texObj = texMap.get(texId) || null;
-          }
-          if (texObj || texId > 0) {
-            if (isEntryWritableTex(e)) {
-              if (!readsOnly) {
-                if (texObj) writeTex.add(texObj);
-                if (texId > 0) writeTex.add(texId);
-              }
-            } else if (isEntryReadTex(e, true)) {
-              if (!writesOnly) {
-                const swappedByAlias =
-                  aliasApplied &&
-                  ((texObj && writeTex.has(texObj)) || (texId > 0 && writeTex.has(texId)));
-                if (!swappedByAlias) {
-                  if (texObj) readTex.add(texObj);
-                  if (texId > 0) readTex.add(texId);
-                }
-              }
-            }
-          }
-        }
-        const bufObj = extractEntryBufferObj(e);
-        if (bufObj) {
-          if (isEntryWritableBuf(e)) {
-            if (!readsOnly) {
-              writeBuf.add(bufObj);
-            }
-          } else if (isEntryReadBuf(e, true)) {
-            if (!writesOnly) {
-              if (!(aliasApplied && writeBuf.has(bufObj))) {
-                readBuf.add(bufObj);
-              }
-            }
-          }
-        }
-      };
-
-      if (aliasApplied) {
-        for (let passIdx = 0; passIdx < 2; passIdx += 1) {
-          const writesOnly = passIdx === 0;
-          const readsOnly = passIdx === 1;
-          for (let g = 0; g < descs.length; g += 1) {
-            const desc = descs[g];
-            if (!desc) continue;
-            const list = Array.isArray(desc.entries)
-              ? desc.entries
-              : Array.isArray(desc.resources)
-                ? desc.resources
-                : null;
-            if (!list) continue;
-            for (let i = 0; i < list.length; i += 1) {
-              recordEntry(list[i], writesOnly, readsOnly);
-            }
-          }
-        }
-        return;
-      }
-
-      for (let g = 0; g < descs.length; g += 1) {
-        const desc = descs[g];
-        if (!desc) continue;
-        const list = Array.isArray(desc.entries)
-          ? desc.entries
-          : Array.isArray(desc.resources)
-            ? desc.resources
-            : null;
-        if (!list) continue;
-        for (let i = 0; i < list.length; i += 1) {
-          recordEntry(list[i], false, false);
-        }
+    TargetProto._recordDrawPassResourceUsages = function _recordDrawPassResourceUsages(processor, descs, aliasApplied, maxGroups) {
+      const pf = resolvePassAliasPreflight();
+      if (pf) {
+        const ps = processor && processor._presentState;
+        const limit =
+          typeof maxGroups === 'number'
+            ? maxGroups
+            : ps && ps.activePassKind === 'render'
+              ? pf.activeRenderLayoutGroupCount(processor, ps)
+              : 4;
+        pf.recordDrawPassResourceUsages(processor, descs, aliasApplied, limit, _crossDrawHelperBag);
       }
     };
 
-    TargetProto._reopenActiveRenderPass = function _reopenActiveRenderPass(processor, resolveAliases = false, aliasDescs = null) {
+    TargetProto._reopenActiveRenderPass = function _reopenActiveRenderPass(processor, resolveAliases = false, aliasDescs = null, aliasGroupCount = 4) {
       const ps = processor._presentState;
       const out = this._scratchReopenResult;
       out.pass = null;
@@ -1135,11 +1027,13 @@
         }
         this._warnUnfixableTexAliases(processor, resolver, hadTexAlias, aliasRes, hadBefore);
         ps.aliasResolvedGen = ps.bindGroupStateGen;
+        ps.aliasResolvedGroups = aliasGroupCount;
         if (aliasRes && aliasRes.postPassMerges) {
           ps.pendingPostPassMerges = aliasRes.postPassMerges;
         }
       } else {
         ps.aliasResolvedGen = -1;
+        ps.aliasResolvedGroups = 0;
       }
 
       const reuseScratch = this._canReusePassDescScratch(ps.encoder);
@@ -1332,10 +1226,12 @@
         }
       }
       clearDeferredRenderBindGroups(ps);
+      const recordGroups = this._activeRenderLayoutGroupCount(processor, ps);
       this._recordDrawPassResourceUsages(
         processor,
-        populateActiveAliasGroupDescs(ps),
-        Boolean(aliasRes)
+        populateActiveAliasGroupDescs(ps, recordGroups),
+        Boolean(aliasRes),
+        recordGroups
       );
       out.pass = newPass;
       out.aliasRes = aliasRes;
@@ -1348,12 +1244,17 @@
       if (!ps || !ps.encoder || ps.activePassKind !== 'render') {
         return ps ? ps.activePass : null;
       }
-      const descs = populateActiveAliasGroupDescs(ps);
-      const needsCrossDrawSplit = this._hasCrossDrawRenderPassConflict(processor, descs);
+      const pf = resolvePassAliasPreflight();
+      const groupCount = pf ? pf.activeRenderLayoutGroupCount(processor, ps) : 4;
+      const descs = populateActiveAliasGroupDescs(ps, groupCount);
+      const needsCrossDrawSplit = this._hasCrossDrawRenderPassConflict(processor, descs, groupCount);
       const resolver = processor._passAliasResolver;
       const hasResolver = Boolean(resolver && typeof resolver.resolvePassAliases === 'function');
+      const alreadyResolved =
+        ps.aliasResolvedGen === ps.bindGroupStateGen &&
+        (typeof ps.aliasResolvedGroups !== 'number' || ps.aliasResolvedGroups >= groupCount);
       let needsWithinDrawAlias = false;
-      if (hasResolver && (needsCrossDrawSplit || ps.aliasResolvedGen !== ps.bindGroupStateGen)) {
+      if (hasResolver && (needsCrossDrawSplit || !alreadyResolved)) {
         const aliasMask = detectPotentialPassAliasMask(descs);
         const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
           descs,
@@ -1363,14 +1264,27 @@
           (aliasMask !== 0 || hasAttConflict) &&
           canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask, hasAttConflict)
         ) {
-          needsWithinDrawAlias = true;
+          // Preflight exact byte-range / mip-layer overlap before paying a render-pass split.
+          if (
+            !hasAttConflict &&
+            pf &&
+            !pf.hasActualRenderAliasConflict(descs, ps.activeGroupDynamicOffsets, null, groupCount)
+          ) {
+            if (!needsCrossDrawSplit) {
+              ps.aliasResolvedGen = ps.bindGroupStateGen;
+              ps.aliasResolvedGroups = groupCount;
+            }
+          } else {
+            needsWithinDrawAlias = true;
+          }
         } else if (!needsCrossDrawSplit) {
           ps.aliasResolvedGen = ps.bindGroupStateGen;
+          ps.aliasResolvedGroups = groupCount;
         }
       }
 
       if (needsWithinDrawAlias) {
-        const reopen = this._reopenActiveRenderPass(processor, true, descs);
+        const reopen = this._reopenActiveRenderPass(processor, true, descs, groupCount);
         if (reopen.aliasRes) {
           this._lastRenderDrawAliasApplied = true;
         }
@@ -1381,10 +1295,11 @@
           ps.activeRenderPassDesc || (ps.activeRenderPassIsSwapchain === true && ps.swapchainView)
         );
         if (canReopen) {
-          const reopen = this._reopenActiveRenderPass(processor, false, null);
+          const reopen = this._reopenActiveRenderPass(processor, false, null, groupCount);
           if (reopen.pass) {
             this._crossDrawPassSplits += 1;
             ps.aliasResolvedGen = ps.bindGroupStateGen;
+            ps.aliasResolvedGroups = groupCount;
             this._lastRenderDrawAliasApplied = false;
             return reopen.pass;
           }
@@ -1396,16 +1311,18 @@
     TargetProto._resolveAliasesBeforeRenderDraw = function _resolveAliasesBeforeRenderDraw(processor) {
       const ps = processor._presentState;
       const resolver = processor._passAliasResolver;
-      if (
-        !ps ||
-        !ps.encoder ||
-        !resolver ||
-        typeof resolver.resolvePassAliases !== 'function' ||
-        ps.aliasResolvedGen === ps.bindGroupStateGen
-      ) {
+      if (!ps || !ps.encoder || !resolver || typeof resolver.resolvePassAliases !== 'function') {
         return ps ? ps.activePass : null;
       }
-      const descs = populateActiveAliasGroupDescs(ps);
+      const pf = resolvePassAliasPreflight();
+      const groupCount = pf ? pf.activeRenderLayoutGroupCount(processor, ps) : 4;
+      if (
+        ps.aliasResolvedGen === ps.bindGroupStateGen &&
+        (typeof ps.aliasResolvedGroups !== 'number' || ps.aliasResolvedGroups >= groupCount)
+      ) {
+        return ps.activePass;
+      }
+      const descs = populateActiveAliasGroupDescs(ps, groupCount);
       const aliasMask = detectPotentialPassAliasMask(descs);
       const hasAttConflict = hasRenderAttachmentTextureConflictSafe(
         descs,
@@ -1413,12 +1330,16 @@
       );
       if (
         (aliasMask === 0 && !hasAttConflict) ||
-        !canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask, hasAttConflict)
+        !canResolverHandleAliasOnEncoder(resolver, ps.encoder, aliasMask, hasAttConflict) ||
+        (!hasAttConflict &&
+          pf &&
+          !pf.hasActualRenderAliasConflict(descs, ps.activeGroupDynamicOffsets, null, groupCount))
       ) {
         ps.aliasResolvedGen = ps.bindGroupStateGen;
+        ps.aliasResolvedGroups = groupCount;
         return ps.activePass;
       }
-      const reopen = this._reopenActiveRenderPass(processor, true, descs);
+      const reopen = this._reopenActiveRenderPass(processor, true, descs, groupCount);
       return reopen.pass;
     };
 
