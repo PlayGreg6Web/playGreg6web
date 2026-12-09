@@ -154,7 +154,7 @@ void test_root_phase_view_size_carries_the_phase_in_the_low_bits() {
     // Size == phase (mod 256), as large as fits, with at least 256 bytes past the phase.
     assert(root_phase_view_size(4096, 0) == 4096);
     assert(root_phase_view_size(4096, 0x40) == 0xF40);
-    assert(root_phase_view_size(4095, 0x40) == 0xE40);
+    assert(root_phase_view_size(0xF3F, 0x40) == 0xE40);  // one byte short of 0xF40
     assert((root_phase_view_size(1u << 20, 0xF0) / 4u & 63u) == 0xF0 / 4u);
     assert(root_phase_view_size(0x13F, 0x40) == 0);  // nothing past the phase
     assert(root_phase_view_size(4096, 0x42) == 0);   // not a whole word
@@ -198,6 +198,24 @@ void test_len_phase_raw_root_storage_shares_the_slab_from_the_aligned_address() 
     assert(!b3.used_slab && b3.bind_size % kRootPhaseAlign == 0);
 }
 
+void test_len_phase_raw_root_storage_takes_the_slab_when_the_wide_region_is_refused() {
+    std::vector<std::pair<uint64_t, uint64_t>> calls;
+    BridgeOptions opts{};
+    opts.relocate_storage = [&](uint64_t va, uint64_t size, uint32_t* out_id, uint64_t* out_offset) -> bool {
+        calls.emplace_back(va, size);
+        *out_id = 7;
+        *out_offset = 512;
+        return size != kRawRootWideBytes;  // wide budget full
+    };
+    const uint64_t va = 0x4'0104'0210ULL;  // phase 0x10
+    RawRootStorageBinding b{};
+    assert(try_relocate_raw_root_storage(va, opts, &b, /*len_phase=*/true));
+    assert(calls.size() == 2 && calls[0].second == kRawRootWideBytes);
+    assert(calls[1].first == (va & ~(kRawRootSlabAlign - 1u)) && calls[1].second == kRawRootSlabBytes);
+    assert(b.used_slab && b.reloc_size == kRawRootSlabBytes && b.bind_size % kRootPhaseAlign == 0x10);
+    assert(b.reloc_va + (b.bind_offset - b.reloc_offset) + b.bind_size % kRootPhaseAlign == va);
+}
+
 }  // namespace
 
 int main() {
@@ -206,6 +224,7 @@ int main() {
     test_raw_root_descriptor_relocates_uniform_and_storage_layouts();
     test_root_phase_view_size_carries_the_phase_in_the_low_bits();
     test_len_phase_raw_root_storage_shares_the_slab_from_the_aligned_address();
+    test_len_phase_raw_root_storage_takes_the_slab_when_the_wide_region_is_refused();
     std::printf("test_root_descriptor_reloc: OK\n");
     return 0;
 }
