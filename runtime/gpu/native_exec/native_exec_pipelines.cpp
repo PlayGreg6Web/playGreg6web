@@ -634,11 +634,14 @@ bool NativeExecutor::Impl::await_pipe(const AsyncSlot& slot) {
     if (slot.pending->ready()) return true;
     const uint64_t allow = pipe_budget.allowance(slot.fullscreen);
     if (allow == 0) return false;
-    // Cap any single non-fullscreen pipeline wait so one slow compile cannot burn the entire frame
-    // budget and starve every subsequent deferred pipeline on frame after frame (#3380).
+    // Cap any single non-fullscreen pipeline wait when other pipelines are also pending/deferred so
+    // one slow compile cannot burn the entire frame budget and starve subsequent pipelines (#3380).
     constexpr uint64_t kMaxSinglePipeWaitNs = 150ull * 1000000ull;
-    const uint64_t wait_ns =
-        (allow == kPipeWaitUnlimited || slot.fullscreen) ? allow : std::min(allow, kMaxSinglePipeWaitNs);
+    const bool others_waiting = !deferred_render.empty() || !deferred_compute.empty() ||
+                                g_compile_pending.load(std::memory_order_relaxed) > 1u;
+    const uint64_t wait_ns = (allow == kPipeWaitUnlimited || slot.fullscreen || !others_waiting)
+                                 ? allow
+                                 : std::min(allow, kMaxSinglePipeWaitNs);
     ++stats.async_pipeline_waits;
     const uint64_t t0 = now_ns();
     wait_slot(slot, wait_ns);
