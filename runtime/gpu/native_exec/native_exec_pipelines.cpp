@@ -351,16 +351,12 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
         e.failed = true;  // never created; draws using it are skipped (pipeline_failed_skips)
         e.pipeline = error_render_placeholder();
         ++stats.invalid_pipelines;
-    } else if (options.async_pipelines && [&] {
-                   const uint64_t total_bytes =
-                       (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
-                       (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
-                   const bool synthetic = vs.hash == 0 && (!fs || fs->hash == 0);
-                   return !(!replaying && should_fast_sync_pipeline(synthetic, total_bytes));
-               }()) {
+    } else if (options.async_pipelines) {
         const uint64_t total_bytes = (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
                                      (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
-        create_render_async(rd, &e, total_bytes >= kHugeShaderBytes);
+        const bool synthetic = vs.hash == 0 && (!fs || fs->hash == 0);
+        const bool fast_sync = !replaying && should_fast_sync_pipeline(synthetic, total_bytes);
+        create_render_async(rd, &e, total_bytes >= kHugeShaderBytes, fast_sync);
     } else if (!created_valid([&] {
                    SyncCompileScope compiling;
                    e.pipeline = device.CreateRenderPipeline(&rd);
@@ -400,12 +396,26 @@ void NativeExecutor::Impl::keep_rebuild(uint32_t id, const GpuCreateRenderPipeli
     it->second.rebuild = std::move(rb);
 }
 
-void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e, bool is_huge) {
+void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e,
+                                               bool is_huge, bool fast_sync) {
     auto state = std::make_shared<PendingPipe>();
     std::shared_ptr<ReplayCapture> cap = replay_capture(&rd, nullptr);
     if (join_replay(cap, state)) {
         e->pending = std::move(state);
         ++stats.async_pipelines;
+        return;
+    }
+    if (fast_sync) {
+        if (!created_valid([&] {
+                SyncCompileScope compiling;
+                e->pipeline = device.CreateRenderPipeline(&rd);
+            })) {
+            e->failed = true;
+            e->pipeline = error_render_placeholder();
+            ++stats.invalid_pipelines;
+        } else if (cap && replay_rec) {
+            replay_commit(*replay_rec, *cap);
+        }
         return;
     }
     g_compile_pending.fetch_add(1, std::memory_order_relaxed);
@@ -428,12 +438,26 @@ void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescrip
     ++stats.async_pipelines;
 }
 
-void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e, bool is_huge) {
+void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e,
+                                                bool is_huge, bool fast_sync) {
     auto state = std::make_shared<PendingPipe>();
     std::shared_ptr<ReplayCapture> cap = replay_capture(nullptr, &cd);
     if (join_replay(cap, state)) {
         e->pending = std::move(state);
         ++stats.async_pipelines;
+        return;
+    }
+    if (fast_sync) {
+        if (!created_valid([&] {
+                SyncCompileScope compiling;
+                e->pipeline = device.CreateComputePipeline(&cd);
+            })) {
+            e->failed = true;
+            e->pipeline = error_compute_placeholder();
+            ++stats.invalid_pipelines;
+        } else if (cap && replay_rec) {
+            replay_commit(*replay_rec, *cap);
+        }
         return;
     }
     g_compile_pending.fetch_add(1, std::memory_order_relaxed);
@@ -952,12 +976,10 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
         ce.failed = true;  // never created; dispatches using it are skipped
         ce.pipeline = error_compute_placeholder();
         ++stats.invalid_pipelines;
-    } else if (options.async_pipelines && [&] {
-                   const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
-                   return !(!replaying && should_fast_sync_pipeline(cs.hash == 0, cs_bytes));
-               }()) {
+    } else if (options.async_pipelines) {
         const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
-        create_compute_async(cd, &ce, cs_bytes >= kHugeShaderBytes);
+        const bool fast_sync = !replaying && should_fast_sync_pipeline(cs.hash == 0, cs_bytes);
+        create_compute_async(cd, &ce, cs_bytes >= kHugeShaderBytes, fast_sync);
     } else if (!created_valid([&] {
                    SyncCompileScope compiling;
                    ce.pipeline = device.CreateComputePipeline(&cd);
