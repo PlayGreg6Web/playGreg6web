@@ -1391,7 +1391,7 @@ void test_usage_scope_skips(NativeExecutor& ex) {
     auto ub = bg_entry(0, GpuBindResourceType::Buffer, 3210);
     ub.size = 16;
     create_bind_group(setup, 3216, 3213, {ub});
-    // compute: two write-only views of mip 0 of one texture, then a plain dispatch writing a buffer
+    // compute: two write-only views of mip 0 of one texture (resolved via dual-writer texture twin), then a plain dispatch
     emit(setup, GpuOpcode::CreateTexture2,
          bytes_of(texture2(3220, 4, 4, GpuTextureUsage::StorageBinding | GpuTextureUsage::CopySrc, 22)));
     setup.create_shader_module(3221, GpuShaderStage::Compute, kTwoTexWriters);
@@ -1450,11 +1450,12 @@ void test_usage_scope_skips(NativeExecutor& ex) {
     ex.poll();
     const ExecutorStats& after = ex.stats();
     CHECK(after.device_errors == mid.device_errors);  // the command buffer is valid
-    CHECK(after.skip_usage_alias_texture == mid.skip_usage_alias_texture + 1);
+    CHECK(after.skip_usage_alias_texture == mid.skip_usage_alias_texture);  // dual-writer texture twin resolved it
+    CHECK(after.storage_alias_twin_writers == mid.storage_alias_twin_writers + 1);
     CHECK(after.skip_usage_rw_buffer == mid.skip_usage_rw_buffer + 1);
     CHECK(after.usage_snapshot_over_cap == mid.usage_snapshot_over_cap + 1);
-    CHECK(after.dispatches == mid.dispatches + 1);
-    CHECK(after.dispatches_skipped == mid.dispatches_skipped + 1);
+    CHECK(after.dispatches == mid.dispatches + 2);
+    CHECK(after.dispatches_skipped == mid.dispatches_skipped);
     CHECK(after.draws == mid.draws + 1);
     CHECK(after.draws_skipped == mid.draws_skipped + 1);
     CHECK(frame_is(ex, {0, 255, 0, 255}));  // the other draw rendered
@@ -7076,6 +7077,50 @@ void test_storage_texture_aliasing(NativeExecutor& ex) {
     const ExecutorStats& s = ex.stats();
     CHECK(s.device_errors == before.device_errors);
     CHECK(s.storage_tex_alias_copies + s.usage_texture_snapshots == before.storage_tex_alias_copies + before.usage_texture_snapshots + 2);
+
+    // Two writable storage-texture bindings on the same CopySrc texture: twin + bit-exact diff-merge.
+    const ExecutorStats b2 = ex.stats();
+    const uint32_t t2 = 9770, sh2 = 9771, bgl2 = 9772, pl2 = 9773, pipe2 = 9774, bg2 = 9775;
+    gpu::CommandEncoder s2;
+    emit(s2, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(t2, 4, 4, GpuTextureUsage::StorageBinding | GpuTextureUsage::CopySrc, fmt)));
+    GpuBindGroupLayoutEntry w0 = dst; w0.binding = 0;
+    GpuBindGroupLayoutEntry w1 = dst; w1.binding = 1;
+    create_layouts(s2, bgl2, pl2, {w0, w1});
+    s2.create_shader_module(
+        sh2, GpuShaderStage::Compute,
+        "@group(0) @binding(0) var a: texture_storage_2d<r32uint, write>;\n"
+        "@group(0) @binding(1) var b: texture_storage_2d<r32uint, write>;\n"
+        "@compute @workgroup_size(4, 4, 1) fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
+        "  if ((id.x & 1u) == 0u) { textureStore(a, id.xy, vec4<u32>(0x11111111u, 0u, 0u, 0u)); }\n"
+        "  else { textureStore(b, id.xy, vec4<u32>(0x22222222u, 0u, 0u, 0u)); }\n}\n");
+    cp.id = pipe2; cp.cs_module_id = sh2; cp.pipeline_layout_id = pl2;
+    emit(s2, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    GpuBindGroupEntry2 e0 = b0; e0.resource_id = t2; e0.binding = 0;
+    GpuBindGroupEntry2 e1 = b1; e1.resource_id = t2; e1.binding = 1;
+    create_bind_group(s2, bg2, bgl2, {e0, e1});
+    s2.begin_frame();
+    s2.set_compute_pipeline(pipe2);
+    set_bind_group2(s2, 0, bg2);
+    s2.dispatch_compute(1, 1, 1);
+    s2.present();
+    run(ex, s2);
+    ex.wait_idle();
+    ex.poll();
+    px.clear();
+    CHECK(ex.read_texture(t2, 0, &px, &w, &h, &err) && w == 4 && h == 4 && px.size() == 64);
+    bool merged_ok = px.size() == 64;
+    for (uint32_t y = 0; merged_ok && y < 4; ++y)
+        for (uint32_t x = 0; merged_ok && x < 4; ++x) {
+            uint32_t v = 0;
+            std::memcpy(&v, px.data() + (y * 4 + x) * 4, 4);
+            merged_ok = v == ((x & 1u) == 0u ? 0x11111111u : 0x22222222u);
+        }
+    CHECK(merged_ok);
+    const ExecutorStats& s2a = ex.stats();
+    CHECK(s2a.device_errors == b2.device_errors);
+    CHECK(s2a.skip_usage_alias_texture == b2.skip_usage_alias_texture);
+    CHECK(s2a.storage_alias_twin_writers == b2.storage_alias_twin_writers + 1);
 }
 
 void test_error_scope_attribution() {

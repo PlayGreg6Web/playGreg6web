@@ -1221,13 +1221,15 @@ struct NativeExecutor::Impl {
     // The compute kernels that copy / merge buffer ranges inside the pass (no pass split).
     std::unordered_map<std::string, wgpu::BindGroup> alias_kernel_groups;
     void ensure_alias_kernels();
+    wgpu::ComputePipeline alias_tex_merge_pipeline(wgpu::TextureFormat fmt, uint8_t kind);
     void alias_run_kernel(Encoder& e, const wgpu::ComputePipeline& pl, const std::vector<KBuf>& bufs, uint64_t words);
     // resolve_buffer_aliases scratch: the bound buffer / texture bindings of the dispatch and where they come from.
     std::vector<AliasBinding> alias_bs;
     std::vector<AliasRef> alias_refs;
     std::vector<AliasTexBinding> alias_ts;
     std::vector<std::pair<const BgInfo*, size_t>> alias_trefs;
-    std::vector<AliasMerge> alias_merges;  // after the dispatch: fold the changed words of each twin writer back
+    std::vector<AliasMerge> alias_merges;         // after the dispatch: fold the changed words of each twin writer back
+    std::vector<AliasTexMerge> alias_tex_merges;  // after the dispatch: fold changed texels of each twin texture writer back
     std::vector<AliasSnap> alias_snaps;    // pre-dispatch read-only snapshots reusable as twin-writer `base`
     std::vector<AliasCopyKey> alias_prev_copies, alias_cur_copies;  // storage_alias_repeat_prev
     void restore_compute_pipeline(Encoder& e);

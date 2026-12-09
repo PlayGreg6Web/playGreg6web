@@ -227,11 +227,13 @@ struct AliasTexBinding {
     uint32_t group = 0, binding = 0;
     uint32_t base_mip = 0, mip_count = 1, base_layer = 0, layer_count = 1;
     bool writable = false;
+    bool never_written = false;  // declared writable in layout, but shader only calls textureLoad/textureDimensions
 };
 
 struct TexAliasPlan {
-    std::vector<size_t> copy;  // indexes of the non-writable bindings to bind through a twin texture
-    uint32_t unfixable = 0;    // overlapping writable pairs
+    std::vector<size_t> copy;  // non-writable (or never-written) bindings to bind through a read-only twin texture
+    std::vector<size_t> twin;  // later overlapping writable bindings to bind through a writable twin + diff-merge back
+    uint32_t unfixable = 0;
 };
 
 inline bool tex_ranges_overlap(const AliasTexBinding& a, const AliasTexBinding& b) {
@@ -241,19 +243,45 @@ inline bool tex_ranges_overlap(const AliasTexBinding& a, const AliasTexBinding& 
 
 inline TexAliasPlan plan_texture_alias(const std::vector<AliasTexBinding>& v) {
     TexAliasPlan p;
+    std::vector<bool> in_copy(v.size(), false);
+    auto mark_copy = [&](size_t idx) {
+        if (!in_copy[idx]) {
+            in_copy[idx] = true;
+            p.copy.push_back(idx);
+        }
+    };
     for (size_t i = 0; i < v.size(); ++i) {
         for (size_t j = i + 1; j < v.size(); ++j) {
             const AliasTexBinding &a = v[i], &b = v[j];
             if ((!a.writable && !b.writable) || !tex_ranges_overlap(a, b)) continue;
-            if (a.writable && b.writable) {
-                ++p.unfixable;
+            if (!a.writable || !b.writable) {
+                mark_copy(a.writable ? j : i);
                 continue;
             }
-            const size_t ro = a.writable ? j : i;
-            if (std::find(p.copy.begin(), p.copy.end(), ro) == p.copy.end()) p.copy.push_back(ro);
+            // Both bindings are declared writable storage textures overlapping the same subresource:
+            // if either never writes (textureLoad-only), give it a cheap read-only twin copy.
+            if (a.never_written && !b.never_written) mark_copy(i);
+            else if (!a.never_written && b.never_written) mark_copy(j);
+            else if (a.never_written && b.never_written && !in_copy[i]) mark_copy(j);
         }
     }
+    // Remaining overlapping writable bindings: the first stays on the texture and every later
+    // overlapping writer runs on a writable twin whose changed texels are merged back after dispatch.
+    std::vector<bool> stays_on_src(v.size(), false);
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (!v[i].writable || in_copy[i]) continue;
+        bool overlaps_kept = false;
+        for (size_t k = 0; k < i; ++k) {
+            if (stays_on_src[k] && tex_ranges_overlap(v[i], v[k])) {
+                overlaps_kept = true;
+                break;
+            }
+        }
+        if (overlaps_kept) p.twin.push_back(i);
+        else stays_on_src[i] = true;
+    }
     std::sort(p.copy.begin(), p.copy.end());
+    std::sort(p.twin.begin(), p.twin.end());
     return p;
 }
 

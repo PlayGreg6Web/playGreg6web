@@ -861,6 +861,7 @@ void NativeExecutor::Impl::release_device_objects() {
         if (b) b.Destroy();
     });
     alias_merges.clear();
+    alias_tex_merges.clear();
     alias_snaps.clear();
     for (auto& kv : alias_tex_pool) {
         for (AliasTexEntry& entry : kv.second) {

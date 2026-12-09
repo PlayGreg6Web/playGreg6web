@@ -1118,7 +1118,13 @@ struct RemapResult {
 };
 struct AliasKernels {
     wgpu::ComputePipeline copy1, copy2, merge;
+    std::unordered_map<uint64_t, wgpu::ComputePipeline> tex_merge;
     bool ready = false;
+};
+struct AliasTexMerge {
+    wgpu::Texture dst, cur, base;
+    wgpu::TextureFormat fmt = wgpu::TextureFormat::Undefined;
+    uint32_t base_mip = 0, mip_count = 1, base_layer = 0, layer_count = 1;
 };
 struct KBuf {
     wgpu::Buffer buf;

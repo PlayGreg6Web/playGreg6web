@@ -2092,8 +2092,12 @@ void test_view_alias_model() {
     CHECK(tp.copy.empty());
     tp = plan_texture_alias({tb(1, 0, 1, 0, 1, false), tb(1, 0, 1, 0, 1, false)});  // two readers
     CHECK(tp.copy.empty() && tp.unfixable == 0);
-    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, true), tb(1, 0, 1, 0, 1, true)});  // two writers: counted
-    CHECK(tp.copy.empty() && tp.unfixable == 1);
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, true), tb(1, 0, 1, 0, 1, true)});  // two writers: second twinned
+    CHECK(tp.copy.empty() && tp.twin.size() == 1 && tp.twin[0] == 1 && tp.unfixable == 0);
+    AliasTexBinding nw = tb(1, 0, 1, 0, 1, true);
+    nw.never_written = true;
+    tp = plan_texture_alias({tb(1, 0, 1, 0, 1, true), nw});  // read-only storage texture -> cheap copy, no twin
+    CHECK(tp.copy.size() == 1 && tp.copy[0] == 1 && tp.twin.empty() && tp.unfixable == 0);
 }
 
 void test_binding_fit() {
@@ -3106,6 +3110,14 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         "@group(0) @binding(1) var<storage, read_write> o: array<u32>;\n"
         "@compute @workgroup_size(1) fn main() { let x = 3u & b[0]; let y = (x == 1u) && (b[1] == 2u); o[0] = x; }\n");
     CHECK(band.known && band.of(0, 0) == A::Read && band.of(0, 1) == A::Written);
+    // storage textures: textureLoad/textureDimensions-only is Read, textureStore is Written
+    const ShaderBindingAccess stex = scan_binding_access(
+        "@group(0) @binding(0) var r_img: texture_storage_2d<r32uint, read_write>;\n"
+        "@group(0) @binding(1) var w_img: texture_storage_2d<r32uint, read_write>;\n"
+        "@compute @workgroup_size(1) fn main() {\n"
+        "  let d = textureDimensions(r_img); let v = textureLoad(r_img, vec2<u32>(0u, d.x & 0u));\n"
+        "  textureStore(w_img, vec2<u32>(0u, 0u), v);\n}\n");
+    CHECK(stex.known && stex.of(0, 0) == A::Read && stex.of(0, 1) == A::Written);
 
     // A pipeline: the strongest access over its stages; an unknown stage makes it unknown.
     const ShaderBindingAccess vs = scan_binding_access(

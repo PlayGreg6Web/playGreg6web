@@ -133,7 +133,7 @@ void NativeExecutor::Impl::maybe_trim_alias_scratch_midframe() {
     if (!should_trim_alias_scratch_midframe(alias_scratch_pool.live_bytes(),
                                             options.alias_scratch_soft_budget_bytes,
                                             alias_scratch_pool.borrowed_buckets(),
-                                            alias_merges.size(),
+                                            alias_merges.size() + alias_tex_merges.size(),
                                             alias_snaps.size())) {
         return;
     }
@@ -212,6 +212,98 @@ void NativeExecutor::Impl::ensure_alias_kernels() {
                      "  if (i < arrayLength(&dst) && i < arrayLength(&cur) && i < arrayLength(&base)) {\n"
                      "    let c = cur[i]; if (c != base[i]) { dst[i] = c; } }\n}\n");
     ak.ready = true;
+}
+
+static bool alias_tex_storage_wgsl(wgpu::TextureFormat f, const char** fmt_name, const char** scalar) {
+    using F = wgpu::TextureFormat;
+    switch (f) {
+        case F::RGBA8Unorm: *fmt_name = "rgba8unorm"; *scalar = "f32"; return true;
+        case F::RGBA8Snorm: *fmt_name = "rgba8snorm"; *scalar = "f32"; return true;
+        case F::BGRA8Unorm: *fmt_name = "bgra8unorm"; *scalar = "f32"; return true;
+        case F::RGBA16Float: *fmt_name = "rgba16float"; *scalar = "f32"; return true;
+        case F::RGBA32Float: *fmt_name = "rgba32float"; *scalar = "f32"; return true;
+        case F::R32Float: *fmt_name = "r32float"; *scalar = "f32"; return true;
+        case F::RG32Float: *fmt_name = "rg32float"; *scalar = "f32"; return true;
+        case F::RGBA8Uint: *fmt_name = "rgba8uint"; *scalar = "u32"; return true;
+        case F::RGBA16Uint: *fmt_name = "rgba16uint"; *scalar = "u32"; return true;
+        case F::RGBA32Uint: *fmt_name = "rgba32uint"; *scalar = "u32"; return true;
+        case F::R32Uint: *fmt_name = "r32uint"; *scalar = "u32"; return true;
+        case F::RG32Uint: *fmt_name = "rg32uint"; *scalar = "u32"; return true;
+        case F::RGBA8Sint: *fmt_name = "rgba8sint"; *scalar = "i32"; return true;
+        case F::RGBA16Sint: *fmt_name = "rgba16sint"; *scalar = "i32"; return true;
+        case F::RGBA32Sint: *fmt_name = "rgba32sint"; *scalar = "i32"; return true;
+        case F::R32Sint: *fmt_name = "r32sint"; *scalar = "i32"; return true;
+        case F::RG32Sint: *fmt_name = "rg32sint"; *scalar = "i32"; return true;
+        case F::R8Unorm: *fmt_name = "r8unorm"; *scalar = "f32"; return true;
+        case F::RG8Unorm: *fmt_name = "rg8unorm"; *scalar = "f32"; return true;
+        case F::R16Float: *fmt_name = "r16float"; *scalar = "f32"; return true;
+        case F::RG16Float: *fmt_name = "rg16float"; *scalar = "f32"; return true;
+        case F::RGB10A2Unorm: *fmt_name = "rgb10a2unorm"; *scalar = "f32"; return true;
+        case F::RG11B10Ufloat: *fmt_name = "rg11b10ufloat"; *scalar = "f32"; return true;
+        default: return false;
+    }
+}
+
+static uint8_t alias_tex_merge_kind(const wgpu::Texture& src, uint32_t layer_count) {
+    if (src.GetDimension() == wgpu::TextureDimension::e1D) return 0;
+    if (src.GetDimension() == wgpu::TextureDimension::e3D) return 3;
+    return layer_count > 1 ? 2 : 1;
+}
+
+wgpu::ComputePipeline NativeExecutor::Impl::alias_tex_merge_pipeline(wgpu::TextureFormat fmt, uint8_t kind) {
+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(fmt)) << 8) | kind;
+    auto it = ak.tex_merge.find(key);
+    if (it != ak.tex_merge.end()) return it->second;
+    const char *fn = nullptr, *sc = nullptr;
+    if (!alias_tex_storage_wgsl(fmt, &fn, &sc)) {
+        ak.tex_merge.emplace(key, wgpu::ComputePipeline{});
+        return {};
+    }
+    std::string body;
+    if (kind == 0) {
+        body = std::string("@group(0) @binding(0) var dst: texture_storage_1d<") + fn + ", write>;\n" +
+               "@group(0) @binding(1) var cur: texture_1d<" + sc + ">;\n" +
+               "@group(0) @binding(2) var base: texture_1d<" + sc + ">;\n"
+               "@compute @workgroup_size(64, 1, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+               "  if (g.x >= textureDimensions(dst)) { return; }\n"
+               "  let c = textureLoad(cur, g.x, 0u); let b = textureLoad(base, g.x, 0u);\n"
+               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g.x, c); }\n}\n";
+    } else if (kind == 1) {
+        body = std::string("@group(0) @binding(0) var dst: texture_storage_2d<") + fn + ", write>;\n" +
+               "@group(0) @binding(1) var cur: texture_2d<" + sc + ">;\n" +
+               "@group(0) @binding(2) var base: texture_2d<" + sc + ">;\n"
+               "@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+               "  let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y) { return; }\n"
+               "  let c = textureLoad(cur, g.xy, 0u); let b = textureLoad(base, g.xy, 0u);\n"
+               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g.xy, c); }\n}\n";
+    } else if (kind == 2) {
+        body = std::string("@group(0) @binding(0) var dst: texture_storage_2d_array<") + fn + ", write>;\n" +
+               "@group(0) @binding(1) var cur: texture_2d_array<" + sc + ">;\n" +
+               "@group(0) @binding(2) var base: texture_2d_array<" + sc + ">;\n"
+               "@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+               "  let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y || g.z >= textureNumLayers(dst)) { return; }\n"
+               "  let c = textureLoad(cur, g.xy, g.z, 0u); let b = textureLoad(base, g.xy, g.z, 0u);\n"
+               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g.xy, g.z, c); }\n}\n";
+    } else {
+        body = std::string("@group(0) @binding(0) var dst: texture_storage_3d<") + fn + ", write>;\n" +
+               "@group(0) @binding(1) var cur: texture_3d<" + sc + ">;\n" +
+               "@group(0) @binding(2) var base: texture_3d<" + sc + ">;\n"
+               "@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+               "  let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y || g.z >= d.z) { return; }\n"
+               "  let c = textureLoad(cur, g, 0u); let b = textureLoad(base, g, 0u);\n"
+               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g, c); }\n}\n";
+    }
+    wgpu::ComputePipeline pl;
+    if (!created_valid([&] {
+            wgpu::ComputePipelineDescriptor cd{};
+            cd.compute.module = make_module(body);
+            cd.compute.entryPoint = {"main", WGPU_STRLEN};
+            pl = device.CreateComputePipeline(&cd);
+        })) {
+        pl = nullptr;
+    }
+    ak.tex_merge.emplace(key, pl);
+    return pl;
 }
 
 // Runs a kernel on `words` words with the given buffers (binding i = bufs[i]) as bindings 0..n-1.
@@ -321,17 +413,64 @@ void NativeExecutor::Impl::alias_restore_state(Encoder& e, const std::vector<Ali
     }
 }
 
-// After a dispatch that ran on twin scratch buffers: fold the words the shader changed back into the buffer.
+// After a dispatch that ran on twin scratch buffers / textures: fold changed words / texels back.
 void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
-    if (!alias_merges.empty()) {
+    if (!alias_merges.empty() || !alias_tex_merges.empty()) {
         if (!e.cpass) {
             alias_merges.clear();
+            alias_tex_merges.clear();
         } else {
             for (const AliasMerge& m : alias_merges)
                 alias_run_kernel(
                     e, ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, m.base_offset, m.size}},
                     m.size / 4);
+            for (const AliasTexMerge& tm : alias_tex_merges) {
+                const bool tex3d = tm.dst.GetDimension() == wgpu::TextureDimension::e3D;
+                const uint32_t layers = tex3d ? 1u : tm.layer_count;
+                const uint8_t kind = alias_tex_merge_kind(tm.dst, layers);
+                wgpu::ComputePipeline pl = alias_tex_merge_pipeline(tm.fmt, kind);
+                if (!pl) continue;
+                const wgpu::TextureViewDimension vdim =
+                    kind == 0 ? wgpu::TextureViewDimension::e1D
+                    : kind == 1 ? wgpu::TextureViewDimension::e2D
+                    : kind == 2 ? wgpu::TextureViewDimension::e2DArray
+                                : wgpu::TextureViewDimension::e3D;
+                const uint64_t seg_prev = e.seg_hash;
+                if (e.seg_open)
+                    e.seg_switch(d3d12_guest::gpu_helper_key(d3d12_guest::GpuHelper::AliasKernel),
+                                 d3d12_guest::GpuPassKind::Compute);
+                e.set_compute_pipeline(pl);
+                for (uint32_t mip = tm.base_mip;
+                     mip < tm.base_mip + tm.mip_count && mip < tm.dst.GetMipLevelCount(); ++mip) {
+                    wgpu::TextureViewDescriptor vd{};
+                    vd.format = tm.fmt;
+                    vd.dimension = vdim;
+                    vd.baseMipLevel = mip;
+                    vd.mipLevelCount = 1;
+                    vd.baseArrayLayer = tex3d ? 0u : tm.base_layer;
+                    vd.arrayLayerCount = layers;
+                    wgpu::BindGroupEntry es[3]{};
+                    es[0].binding = 0; es[0].textureView = tm.dst.CreateView(&vd);
+                    es[1].binding = 1; es[1].textureView = tm.cur.CreateView(&vd);
+                    es[2].binding = 2; es[2].textureView = tm.base.CreateView(&vd);
+                    wgpu::BindGroupDescriptor bd{};
+                    bd.layout = pl.GetBindGroupLayout(0);
+                    bd.entryCount = 3;
+                    bd.entries = es;
+                    wgpu::BindGroup bg = device.CreateBindGroup(&bd);
+                    e.set_compute_bind_group(0, bg, 0, nullptr);
+                    const uint32_t w = std::max<uint32_t>(1, tm.dst.GetWidth() >> mip);
+                    const uint32_t h = std::max<uint32_t>(1, tm.dst.GetHeight() >> mip);
+                    const uint32_t d = tex3d ? std::max<uint32_t>(1, tm.dst.GetDepthOrArrayLayers() >> mip) : layers;
+                    if (kind == 0) e.cpass.DispatchWorkgroups((w + 63) / 64, 1, 1);
+                    else e.cpass.DispatchWorkgroups((w + 7) / 8, (h + 7) / 8, d);
+                    ++stats.storage_alias_copy_dispatches;
+                }
+                if (e.seg_open && e.seg_hash != seg_prev)
+                    e.seg_switch(seg_prev, d3d12_guest::GpuPassKind::Compute);
+            }
             alias_merges.clear();
+            alias_tex_merges.clear();
             e.alias_replaced = 0;
             alias_restore_state(e, {});
         }
@@ -346,7 +485,9 @@ void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
 // after the dispatch; a texture read side is bound through a twin texture (that needs the pass split).
 void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     alias_merges.clear();
+    alias_tex_merges.clear();
     if (!e.cpass) return;
+    const ShaderBindingAccess* acc = active_access(e);
     // Per-dispatch scratch (keeps its capacity).
     std::vector<AliasBinding>& bs = alias_bs;
     std::vector<AliasRef>& refs = alias_refs;
@@ -395,6 +536,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             tb.base_layer = t.meta.base_layer;
             tb.layer_count = t.meta.layer_count;
             tb.writable = t.writable;
+            tb.never_written = t.writable && acc && acc->of(g, tb.binding) == BindingAccess::Read;
             any_tex_writable = any_tex_writable || t.writable;
             ts.push_back(tb);
             trefs.push_back({&info, i});
@@ -411,6 +553,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     for (size_t c : plan.copy) need |= static_cast<uint8_t>(1u << bs[c].group);
     for (size_t c : plan.twin) need |= static_cast<uint8_t>(1u << bs[c].group);
     for (size_t c : tplan.copy) need |= static_cast<uint8_t>(1u << ts[c].group);
+    for (size_t c : tplan.twin) need |= static_cast<uint8_t>(1u << ts[c].group);
     for (uint32_t g = 0; g < e.cbound.size(); ++g) {
         const uint8_t bit = static_cast<uint8_t>(1u << g);
         if ((e.alias_replaced & bit) && !(need & bit)) {
@@ -418,38 +561,61 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             e.alias_replaced &= static_cast<uint8_t>(~bit);
         }
     }
-    if (plan.copy.empty() && plan.twin.empty() && tplan.copy.empty()) return;
+    if (plan.copy.empty() && plan.twin.empty() && tplan.copy.empty() && tplan.twin.empty()) return;
 
     alias_scratch_pool.begin_dispatch();
     for (auto& kv : alias_tex_used) kv.second = 0;
     std::vector<AliasSwap> swaps;
 
-    // Texture twins: CopyTextureToTexture needs the pass closed, then the pass is re-opened.
-    std::vector<std::pair<size_t, wgpu::Texture>> tcopies;
+    // Texture twins (read-only copies + dual-writer cur/base pairs): CopyTextureToTexture needs the
+    // pass closed, then the pass is re-opened.
+    struct TexTwinCopy {
+        size_t idx;
+        wgpu::Texture cur;
+        wgpu::Texture base;  // non-null for dual-writer texture twins (diff-merged back in alias_post_dispatch)
+    };
+    auto tex_copy_blocker = [&](const TexViewMeta& m, bool need_merge) -> uint64_t* {
+        const wgpu::Texture& src = m.tex;
+        if (src.GetSampleCount() > 1) return &stats.storage_alias_unfixable_tex_ms;
+        if (alias_fmt_depth(src.GetFormat())) return &stats.storage_alias_unfixable_tex_depth;
+        if (alias_fmt_compressed(src.GetFormat())) return &stats.storage_alias_unfixable_tex_bc;
+        if (m.fmt != src.GetFormat() ||
+            (m.aspect != wgpu::TextureAspect::All && m.aspect != wgpu::TextureAspect::Undefined))
+            return &stats.storage_alias_unfixable_tex_view;
+        if (!(src.GetUsage() & wgpu::TextureUsage::CopySrc)) return &stats.storage_alias_unfixable_tex_copysrc;
+        if (need_merge) {
+            if (!(src.GetUsage() & wgpu::TextureUsage::StorageBinding)) return &stats.storage_alias_unfixable_tex_writers;
+            const bool tex3d = src.GetDimension() == wgpu::TextureDimension::e3D;
+            const uint8_t kind = alias_tex_merge_kind(src, tex3d ? 1u : m.layer_count);
+            if (!alias_tex_merge_pipeline(m.fmt, kind)) return &stats.storage_alias_unfixable_tex_writers;
+        }
+        return nullptr;
+    };
+    std::vector<TexTwinCopy> tcopies;
     for (size_t c : tplan.copy) {
         const TexViewMeta& m = trefs[c].first->texs[trefs[c].second].meta;
-        const wgpu::Texture& src = m.tex;
-        uint64_t* why = nullptr;
-        if (src.GetSampleCount() > 1) why = &stats.storage_alias_unfixable_tex_ms;
-        else if (alias_fmt_depth(src.GetFormat())) why = &stats.storage_alias_unfixable_tex_depth;
-        else if (alias_fmt_compressed(src.GetFormat())) why = &stats.storage_alias_unfixable_tex_bc;
-        else if (m.fmt != src.GetFormat() ||
-                 (m.aspect != wgpu::TextureAspect::All && m.aspect != wgpu::TextureAspect::Undefined))
-            why = &stats.storage_alias_unfixable_tex_view;
-        else if (!(src.GetUsage() & wgpu::TextureUsage::CopySrc)) why = &stats.storage_alias_unfixable_tex_copysrc;
-        if (why) {
+        if (uint64_t* why = tex_copy_blocker(m, false)) {
             ++*why;
             ++stats.storage_alias_unfixable;
             continue;
         }
-        tcopies.push_back({c, alias_texture_twin(src)});
+        tcopies.push_back({c, alias_texture_twin(m.tex), {}});
+    }
+    for (size_t c : tplan.twin) {
+        const TexViewMeta& m = trefs[c].first->texs[trefs[c].second].meta;
+        if (uint64_t* why = tex_copy_blocker(m, true)) {
+            ++*why;
+            ++stats.storage_alias_unfixable;
+            continue;
+        }
+        tcopies.push_back({c, alias_texture_twin(m.tex), alias_texture_twin(m.tex)});
     }
     if (!tcopies.empty()) {
         const uint8_t saved_subst = e.subst_applied, saved_drop = e.drop_applied;
         e.end_segment();
         HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::UsageSnapshot);
         for (auto& tc : tcopies) {
-            const BgTexInfo& ti = trefs[tc.first].first->texs[trefs[tc.first].second];
+            const BgTexInfo& ti = trefs[tc.idx].first->texs[trefs[tc.idx].second];
             const TexViewMeta& m = ti.meta;
             const wgpu::Texture& src = m.tex;
             const bool tex3d = src.GetDimension() == wgpu::TextureDimension::e3D;
@@ -458,7 +624,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
                 s.texture = src;
                 s.mipLevel = mip;
                 s.origin = {0, 0, tex3d ? 0 : m.base_layer};
-                d.texture = tc.second;
+                d.texture = tc.cur;
                 d.mipLevel = mip;
                 d.origin = s.origin;
                 const wgpu::Extent3D ext{std::max<uint32_t>(1, src.GetWidth() >> mip),
@@ -466,6 +632,10 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
                                          tex3d ? std::max<uint32_t>(1, src.GetDepthOrArrayLayers() >> mip)
                                                : m.layer_count};
                 e.enc.CopyTextureToTexture(&s, &d, &ext);
+                if (tc.base) {
+                    d.texture = tc.base;
+                    e.enc.CopyTextureToTexture(&s, &d, &ext);
+                }
             }
             wgpu::TextureViewDescriptor vd{};
             vd.format = m.fmt;
@@ -475,10 +645,16 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             vd.baseArrayLayer = m.base_layer;
             vd.arrayLayerCount = m.layer_count;
             AliasSwap sw{};
-            sw.group = ts[tc.first].group;
+            sw.group = ts[tc.idx].group;
             sw.entry = ti.entry;
-            sw.view = tc.second.CreateView(&vd);
+            sw.view = tc.cur.CreateView(&vd);
             swaps.push_back(std::move(sw));
+            if (tc.base) {
+                alias_tex_merges.push_back(
+                    {src, std::move(tc.cur), std::move(tc.base), m.fmt, m.base_mip, m.mip_count, m.base_layer,
+                     m.layer_count});
+                ++stats.storage_alias_twin_writers;
+            }
             ++stats.storage_tex_alias_copies;
         }
         ++stats.storage_tex_alias_restarts;

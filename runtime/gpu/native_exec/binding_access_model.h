@@ -143,6 +143,20 @@ inline bool occurrence_writes(std::string_view s, size_t p, size_t e) {
     return false;
 }
 
+// True when an occurrence of a storage-texture variable at `p` can write to it (only direct
+// arguments to read-only textureLoad / textureDimensions / textureNumLayers are non-writing).
+inline bool storage_tex_occurrence_writes(std::string_view s, size_t p) {
+    size_t b = skip_ws_back(s, p);
+    size_t parens = 0;
+    while (b != std::string_view::npos && s[b] == '(') {
+        ++parens;
+        b = skip_ws_back(s, b);
+    }
+    const std::string_view fn = ident_ending_at(s, b);
+    if (parens > 0 && (fn == "textureLoad" || fn == "textureDimensions" || fn == "textureNumLayers")) return false;
+    return true;
+}
+
 inline size_t count_token(std::string_view s, std::string_view tok) {
     size_t n = 0;
     for (size_t p = s.find(tok); p != std::string_view::npos; p = s.find(tok, p + tok.size()))
@@ -164,7 +178,8 @@ inline ShaderBindingAccess scan_binding_access(std::string_view wgsl) {
         bool writable_decl = false;  // can be written at all (read_write storage, storage texture, unknown kind)
         bool referenced = false, written = false;
         bool declared_writable = false;
-        bool written_if_referenced = false;  // storage texture (textureStore), or a kind the scan does not know
+        bool storage_tex = false;
+        bool written_if_referenced = false;  // a kind the scan does not know
     };
     std::vector<Var> vars;
     for (size_t i = 0; i < cleaned.size();) {
@@ -186,7 +201,7 @@ inline ShaderBindingAccess scan_binding_access(std::string_view wgsl) {
             } else if (type.rfind("texture_storage_", 0) == 0) {
                 v.writable_decl = type.find(",read>") == std::string::npos && type.find(", read>") == std::string::npos;
                 v.declared_writable = v.writable_decl;
-                v.written_if_referenced = v.writable_decl;
+                v.storage_tex = v.writable_decl;
             } else if (type.rfind("texture_", 0) == 0 || type.rfind("sampler", 0) == 0) {
                 v.writable_decl = false;
             } else {
@@ -223,12 +238,21 @@ inline ShaderBindingAccess scan_binding_access(std::string_view wgsl) {
         const bool member = before != std::string_view::npos && s[before] == '.';
         if (it != by_name.end() && !member) {
             bool w = false, w_known = false;
+            bool tw = false, tw_known = false;
             for (size_t k : it->second) {
                 Var& v = vars[k];
                 v.referenced = true;
                 if (!v.writable_decl || v.written) continue;
                 if (v.written_if_referenced) {
                     v.written = true;
+                    continue;
+                }
+                if (v.storage_tex) {
+                    if (!tw_known) {
+                        tw = storage_tex_occurrence_writes(s, i);
+                        tw_known = true;
+                    }
+                    if (tw) v.written = true;
                     continue;
                 }
                 if (!w_known) {
