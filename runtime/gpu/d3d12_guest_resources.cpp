@@ -7128,7 +7128,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         }
         return placeholder("mesh shaders (pipeline layout)");
     }
-    const uint64_t stage_identity = bridge::mesh_compute_pack_key(ms_id);
+    const uint64_t stage_identity = ms_key;  // the module's own pack key (find_mesh_stage_pack_key)
     bridge::MeshInterstageRemap mesh_remap{};
     const auto* remap_ptr = (ps_id != 0 && bridge::build_mesh_interstage_remap(cap.embedded_ms.stage_params.data(), cap.embedded_ms.stage_param_count, cap.embedded_ps.stage_params.data(), cap.embedded_ps.stage_param_count, output.vertex_words >= 4 ? (output.vertex_words - 4u) / 4u : 0u, &mesh_remap)) ? &mesh_remap : nullptr;
     const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(output, remap_ptr);

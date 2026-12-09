@@ -56,6 +56,11 @@ MeshPsoDumpCapture capture_mesh_pso_for_dump(Device& dev, const GuestGraphicsPip
 
 // Resolves a mesh or paired pixel stage's shader-pack key: joined slot-57 native code identity
 // first, then container-embedded native code identity, then DXIL identity (salted by `salt`).
+// One DXIL mesh shader can resolve to different keys over time (the joined native stage is indexed
+// later), and each key has its own translation and mesh_output record layout. A mesh PSO therefore
+// registers its compute stage under the key it resolved, not under mesh_compute_pack_key(DXIL
+// identity): under that shared identity two such PSOs got one compute pipeline, and the second PSO's
+// draw read records of the other layout (stretched triangles, #3380).
 uint64_t find_mesh_stage_pack_key(const Device& dev, const ShaderPackIndex& pack, const Device::DxilDigest& digest,
                                   uint64_t dxil, uint64_t salt, PackStage stage,
                                   const Device::NativeStageRecord& embedded);
