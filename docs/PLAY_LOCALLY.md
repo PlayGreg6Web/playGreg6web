@@ -448,6 +448,12 @@ and every storage texture a dispatch wrote as PNGs into `<screenshot dir>/target
 scope) up to the next pass, and per target `BLACK` / `FLAT` / `ok`, its max and mean: the first `BLACK` stage is where
 to look. PNGs are scaled by the target's own max, so dim HDR targets stay visible.
 
+A full 3D frame has thousands of passes; copying all of them stalls that frame long enough for the title's own GPU
+watchdog to fault the guest. `--dump-targets-only depth` (kinds: `colour`, `depth`, `storage`, `bound`, `run-end`, or
+`none`) copies only those targets and keeps the index. `--dump-inputs indirect` reads back the arguments of every
+indirect draw of the frame into `inputs.txt` (`EMPTY` when a draw has zero vertices or instances), which shows at once
+whether GPU-written draw counts are zero.
+
 ## One boot at a time: the machine-wide boot lock
 
 `tools/run_native_boot.py` (and so `play_native.ps1`, `play_local.ps1`, `live_vs_replay.py` and the `update_prebuilt.ps1` smoke gate)

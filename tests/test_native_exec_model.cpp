@@ -3459,6 +3459,20 @@ void test_target_dump_model() {
     CHECK(!parse_dump_probe("0x5e,", &all, &hashes, &err) && !parse_dump_probe("zz", &all, &hashes, &err));
     CHECK(parse_dump_inputs("0xeaf8501eccc9ce3f", &hashes, &err) && hashes.size() == 1 && hashes[0] == 0xeaf8501eccc9ce3full);
     CHECK(!parse_dump_inputs("all", &hashes, &err) && !parse_dump_inputs("", &hashes, &err));
+    CHECK(parse_dump_inputs("indirect", &hashes, &err) && hashes.size() == 1 && hashes[0] == kDumpInputsIndirect);
+    CHECK(parse_dump_inputs("0x12,indirect", &hashes, &err) && hashes.size() == 2 && hashes[0] == 0x12 &&
+          hashes[1] == kDumpInputsIndirect);
+    CHECK(!parse_dump_inputs("indirect,all", &hashes, &err));
+    const uint32_t args[5] = {36, 0, 6, static_cast<uint32_t>(-4), 2};
+    CHECK(indirect_args_text(reinterpret_cast<const uint8_t*>(args), 20, true) ==
+          "indexed count 36 instances 0 first 6 base_vertex -4 first_instance 2 EMPTY");
+    CHECK(indirect_args_text(reinterpret_cast<const uint8_t*>(args), 16, false) == "count 36 instances 0 first 6 first_instance 4294967292 EMPTY");
+    uint32_t kinds = 0;
+    CHECK(parse_dump_kinds("depth", &kinds, &err) && kinds == kDumpDepth);
+    CHECK(parse_dump_kinds("depth,run-end", &kinds, &err) && kinds == (kDumpDepth | kDumpRunEnd));
+    CHECK(parse_dump_kinds("none", &kinds, &err) && kinds == 0);
+    CHECK(parse_dump_kinds("all", &kinds, &err) && kinds == kDumpAll);
+    CHECK(!parse_dump_kinds("depht", &kinds, &err) && !parse_dump_kinds("", &kinds, &err));
 
     // input_range_stats_text: a zero range, a range with an identity (affine) and a projection matrix, NaN / Inf.
     std::vector<uint8_t> zeros(64, 0);

@@ -14,6 +14,7 @@
 // --dump-dir D  where --dump-frame writes (default: the current directory)
 // --dump-targets-at 0,10,... [--dump-targets-dir D]  write every render / storage target of those presents as PNG +
 //               index.txt (value stats, draws run / skipped per pass) into D/present-N (gpu/native_exec/target_dump_model.h)
+// --dump-targets-only none|colour|depth|storage|bound|run-end[,...]  with --dump-targets-at: copy only those kinds
 // --dump-probe all|0xHASH[,...]  with --dump-targets-at: per draw of those pipelines, occlusion counts as run and with
 //               depth / stencil Always and no writes (what the vertex stage covers) into D/present-N/probes.txt
 // --dump-inputs 0xHASH[,...]  with --dump-targets-at: copy what the first draws of those pipelines read (vertex /
@@ -194,6 +195,9 @@ int main(int argc, char** argv) {
             if (!parse_screenshot_at(v, &opts.dump_targets_at, &err)) return usage();
         } else if (a == "--dump-targets-dir" && (v = next())) {
             opts.dump_targets_dir = v;
+        } else if (a == "--dump-targets-only" && (v = next())) {
+            std::string err;
+            if (!parse_dump_kinds(v, &opts.dump_targets_kinds, &err)) return usage();
         } else if (a == "--dump-probe" && (v = next())) {
             std::string err;
             if (!parse_dump_probe(v, &opts.dump_probe_all, &opts.dump_probe, &err)) return usage();

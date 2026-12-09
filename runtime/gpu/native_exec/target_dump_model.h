@@ -303,14 +303,82 @@ inline bool parse_dump_probe(const std::string& v, bool* all, std::vector<uint64
     return true;
 }
 
-// --dump-inputs 0x<hash>[,...]: the --dump-probe list without "all" (each dumped draw copies its buffers out).
-inline bool parse_dump_inputs(const std::string& v, std::vector<uint64_t>* hashes, std::string* err) {
-    bool all = false;
-    if (!parse_dump_probe(v, &all, hashes, err) || all) {
-        *err = "--dump-inputs: expected 0x<hash>[,0x<hash>...], got '" + v + "'";
-        return false;
+// --dump-targets-only <kind>[,<kind>...]: which targets a dumped frame copies out (a full 3D frame has hundreds;
+// copying them all stalls the frame long enough to break the title). Kinds: colour, depth, storage (dispatch-
+// written), bound (sampled), run-end (the per-run copies; without it only the frame's final state is copied),
+// none (only the index, --dump-probe and --dump-inputs). The default (all) is every kind.
+enum DumpKind : uint32_t {
+    kDumpColour = 1u << 0,
+    kDumpDepth = 1u << 1,
+    kDumpStorage = 1u << 2,
+    kDumpBound = 1u << 3,
+    kDumpRunEnd = 1u << 4,
+    kDumpAll = 0x1Fu,
+};
+inline bool parse_dump_kinds(const std::string& v, uint32_t* mask, std::string* err) {
+    *mask = 0;
+    size_t at = 0;
+    while (at <= v.size()) {
+        const size_t comma = std::min(v.find(',', at), v.size());
+        const std::string item = v.substr(at, comma - at);
+        if (item == "colour" || item == "color") *mask |= kDumpColour;
+        else if (item == "depth") *mask |= kDumpDepth;
+        else if (item == "storage") *mask |= kDumpStorage;
+        else if (item == "bound") *mask |= kDumpBound;
+        else if (item == "run-end") *mask |= kDumpRunEnd;
+        else if (item == "all") *mask |= kDumpAll;
+        else if (item != "none") {
+            *err = "--dump-targets-only: expected none|all|colour|depth|storage|bound|run-end[,...], got '" + item + "'";
+            return false;
+        }
+        at = comma + 1;
     }
     return true;
+}
+
+// --dump-inputs 0x<hash>[,...]: the --dump-probe list without "all" (each dumped draw copies its buffers out).
+// The item `indirect` (kDumpInputsIndirect in the list) also reads back the arguments of every indirect draw of the
+// dumped frame (only those, up to kMaxIndirectArgDumps): GPU-written draw counts are the first thing to rule out.
+inline constexpr uint64_t kDumpInputsIndirect = ~uint64_t{0};
+inline bool parse_dump_inputs(const std::string& v, std::vector<uint64_t>* hashes, std::string* err) {
+    bool all = false;
+    std::string rest;
+    bool indirect = false;
+    size_t at = 0;
+    while (at <= v.size()) {
+        const size_t comma = std::min(v.find(',', at), v.size());
+        const std::string item = v.substr(at, comma - at);
+        if (item == "indirect") indirect = true;
+        else rest += (rest.empty() ? "" : ",") + item;
+        at = comma + 1;
+    }
+    hashes->clear();
+    if (!rest.empty() && (!parse_dump_probe(rest, &all, hashes, err) || all)) {
+        *err = "--dump-inputs: expected indirect or 0x<hash>[,0x<hash>...], got '" + v + "'";
+        return false;
+    }
+    if (rest.empty() && !indirect) {
+        *err = "--dump-inputs: expected indirect or 0x<hash>[,0x<hash>...], got '" + v + "'";
+        return false;
+    }
+    if (indirect) hashes->push_back(kDumpInputsIndirect);
+    return true;
+}
+
+// --dump-inputs indirect: an indirect draw's argument record as the draw read it (DrawIndirect: vertex count,
+// instance count, first vertex, first instance; DrawIndexedIndirect: index count, instance count, first index,
+// base vertex, first instance), flagged EMPTY when it draws nothing.
+inline std::string indirect_args_text(const uint8_t* p, size_t bytes, bool indexed) {
+    uint32_t w[5] = {};
+    std::memcpy(w, p, std::min<size_t>(bytes, sizeof w));
+    char buf[160];
+    if (indexed)
+        std::snprintf(buf, sizeof buf, "indexed count %u instances %u first %u base_vertex %d first_instance %u%s", w[0], w[1],
+                      w[2], static_cast<int32_t>(w[3]), w[4], w[0] == 0 || w[1] == 0 ? " EMPTY" : "");
+    else
+        std::snprintf(buf, sizeof buf, "count %u instances %u first %u first_instance %u%s", w[0], w[1], w[2], w[3],
+                      w[0] == 0 || w[1] == 0 ? " EMPTY" : "");
+    return buf;
 }
 
 // --dump-probe: per probed draw of a dumped frame, two occlusion counts in the draw's own pass: the samples that

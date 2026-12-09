@@ -48,7 +48,7 @@ void NativeExecutor::Impl::dump_note_pass(const BeginPassCmd& b) {
 // before, that run of passes ended and its targets (and the storage written since the last run end) are
 // copied now, before a later pass can overwrite them.
 void NativeExecutor::Impl::dump_note_run_end(wgpu::CommandEncoder& enc) {
-    if (!dump_wanted_now() || dump_passes.size() < 2) return;
+    if (!dump_wanted_now() || dump_passes.size() < 2 || !(options.dump_targets_kinds & kDumpRunEnd)) return;
     const uint32_t p = static_cast<uint32_t>(dump_passes.size() - 2);
     const DumpPass& d = dump_passes[p];
     if (d.same_targets(dump_passes.back())) return;
@@ -59,10 +59,12 @@ void NativeExecutor::Impl::dump_note_run_end(wgpu::CommandEncoder& enc) {
         encode_dump_job(enc, ref, kind, j.get());
         dump_run_ends.push_back(DumpRunEnd{p, label, std::move(j)});
     };
-    for (size_t c = 0; c < d.colors.size(); ++c)
+    const uint32_t kinds = options.dump_targets_kinds;
+    for (size_t c = 0; c < d.colors.size() && (kinds & kDumpColour); ++c)
         add(d.colors[c], "colour " + std::to_string(d.slots[c]), "", d.slots[c]);
-    if (d.depth) add(*d.depth, "depth", "depth", 0);
+    if (d.depth && (kinds & kDumpDepth)) add(*d.depth, "depth", "depth", 0);
     for (const DumpStorage& s : dump_run_storage) {
+        if (!(kinds & kDumpStorage)) break;
         const uint32_t id = dump_tex_id(s.res);
         if (id) add(TargetRef{id, false, s.mip, s.layer}, "storage", "storage", 0);
     }
@@ -118,6 +120,11 @@ std::shared_ptr<DumpFrame> NativeExecutor::Impl::encode_target_dump(wgpu::Comman
     };
     std::vector<std::pair<Key, size_t>> done;  // target -> job index
     auto job_for = [&](const TargetRef& ref, const std::string& stem, const char* kind) -> std::string {
+        const uint32_t want = ref.depth && *kind == 'd' ? kDumpDepth
+                              : *kind == 's'            ? kDumpStorage
+                              : *kind == 'b'            ? kDumpBound
+                                                        : kDumpColour;
+        if (!(options.dump_targets_kinds & want)) return "not dumped (--dump-targets-only)";
         const Key k{ref.id, ref.mip, ref.layer, ref.depth};
         for (const auto& [dk, ji] : done)
             if (dk == k) return "@" + std::to_string(ji);
@@ -637,14 +644,19 @@ void NativeExecutor::Impl::inputs_note(Encoder& e, const char* kind, uint32_t co
     if (it == render_pipelines.end()) return;
     const RenderPipelineEntry& base = it->second;
     uint64_t hit = 0;
-    for (uint64_t h : options.dump_inputs)
+    bool any_indirect = false;
+    for (uint64_t h : options.dump_inputs) {
         if (h == base.perf_hash || h == base.vs_hash || h == base.fs_hash) hit = h;
-    if (!hit) return;
+        any_indirect = any_indirect || h == kDumpInputsIndirect;
+    }
+    const bool args_only = !hit && any_indirect && indirect;  // --dump-inputs indirect: just the arguments
+    if (!hit && !args_only) return;
     if (inputs_frame != frame_count) {
         inputs_frame = frame_count;
         inputs_taken.clear();
+        indirect_args_taken = 0;
     }
-    if (inputs_taken[hit]++ >= kMaxInputDumpsPerHash) return;
+    if (args_only ? indirect_args_taken++ >= kMaxIndirectArgDumps : inputs_taken[hit]++ >= kMaxInputDumpsPerHash) return;
     const bool plain = !std::strcmp(kind, "draw"), indexed = !std::strcmp(kind, "indexed");
     Encoder::InputCap cap;
     cap.seq = inputs_seq++;
@@ -671,7 +683,7 @@ void NativeExecutor::Impl::inputs_note(Encoder& e, const char* kind, uint32_t co
     // The vertex layout the pipeline was built with (the title's key) and the bound vertex buffers.
     uint32_t strides[8] = {};
     uint8_t steps[8] = {};
-    if (base.rebuild) {
+    if (base.rebuild && !args_only) {  // args only: no layout, no WGSL copies
         const GpuRenderPipelineKey& k = base.rebuild->h.key;
         const uint32_t nb = std::min<uint32_t>(k.vertex_buffer_count, 8);
         for (uint32_t i = 0; i < nb; ++i) {
@@ -689,7 +701,7 @@ void NativeExecutor::Impl::inputs_note(Encoder& e, const char* kind, uint32_t co
         cap.vs = base.rebuild->vs;
         cap.fs = base.rebuild->fs;
     }
-    for (uint32_t i = 0; i < 8; ++i) {
+    for (uint32_t i = 0; i < 8 && !args_only; ++i) {
         if (!e.vbs[i].buffer) continue;
         // From the draw's first vertex / instance on (when the step and stride are known); an indexed draw's
         // highest index is not known here, so its range runs to the cap.
@@ -705,11 +717,15 @@ void NativeExecutor::Impl::inputs_note(Encoder& e, const char* kind, uint32_t co
     }
     const uint64_t isz = e.ib_format == wgpu::IndexFormat::Uint32 ? 4 : 2;
     const std::string ib_label = std::string("ib u") + (isz == 4 ? "32" : "16");
-    if (e.ib && indexed)
+    if (e.ib && indexed && !args_only)
         add(e.ib, e.ib_offset + uint64_t{first} * isz, uint64_t{count} * isz, kInputDumpVertexCap, ib_label);
-    else if (e.ib && indirect && !std::strcmp(kind, "indexed-indirect"))
+    else if (e.ib && indirect && !args_only && !std::strcmp(kind, "indexed-indirect"))
         add(e.ib, e.ib_offset, kInputDumpVertexCap, kInputDumpVertexCap, ib_label);
     if (indirect) add(*indirect, indirect_offset, 20, 20, "indirect args");
+    if (args_only) {
+        e.input_caps.push_back(std::move(cap));
+        return;
+    }
     // A layout:'auto' remap pipeline: the stream's group 0 the remap picked from (binding, kind, dummy, buffer)
     // and the WGSL bindings it filled (by number, else by kind in order).
     if (base.auto_meta.remap && remap.has_last_render && remap.last_render.desc) {
@@ -791,7 +807,9 @@ void NativeExecutor::Impl::inputs_write(const InputRead& r, const uint8_t* data)
             continue;
         }
         const uint8_t* p = data + rg.at;
-        text += input_range_stats_text(p, static_cast<size_t>(rg.c.size));
+        text += rg.label.rfind("indirect args", 0) == 0
+                    ? indirect_args_text(p, static_cast<size_t>(rg.c.size), r.cap.head.find("indexed-indirect") != std::string::npos)
+                    : input_range_stats_text(p, static_cast<size_t>(rg.c.size));
         std::ofstream(sub / (stem + std::to_string(i) + ".bin"), std::ios::binary)
             .write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(rg.c.size));
     }

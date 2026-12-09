@@ -82,10 +82,13 @@
 //   --dump-targets-at N[,N...] [--dump-targets-dir D]  (with --window / --live-executor) at those presents write every render
 //                target and dispatch-written storage texture of the frame as PNG + index.txt (value stats, draws run / skipped
 //                per pass) into D/present-N (default <screenshot dir>/targets; gpu/native_exec/target_dump_model.h)
+//   --dump-targets-only none|colour|depth|storage|bound|run-end[,...]  with --dump-targets-at: copy only those kinds of
+//                targets (default all; a full 3D frame has hundreds, `depth` or `none` keeps the dumped frame light)
 //   --dump-probe all|0xHASH[,...]  with --dump-targets-at: occlusion-count those pipelines' draws as run and with
 //                depth / stencil Always and no writes (coverage of the vertex stage) into D/present-N/probes.txt
 //   --dump-inputs 0xHASH[,...]  with --dump-targets-at: copy what the first draws of those pipelines read (vertex /
-//                index / indirect / bind group buffers) into D/present-N/inputs.txt + inputs/ (local files)
+//                index / indirect / bind group buffers) into D/present-N/inputs.txt + inputs/ (local files); the item
+//                `indirect` reads back the arguments of every indirect draw of the frame (EMPTY when it draws nothing)
 //   --present-mode auto|fifo|mailbox|immediate / --max-fps N (0 = off)  with --window: surface present mode, host-side cap
 //   --overlay            (with --window) start with the on-screen stats overlay on (F3 toggles it, rebindable [hotkeys] overlay; gpu/native_exec/overlay_model.h)
 //   --show-target <selector>  (with --window) present a render target / texture instead of the swapchain image (read-only; Ctrl+F7 mip, Ctrl+F8 layer, Ctrl+F9/F10 target, rebindable in keymap.ini [hotkeys]; gpu/native_exec/show_target_model.h)
@@ -367,6 +370,7 @@ struct Options {
     std::vector<uint64_t> screenshot_at;  // --screenshot-at: present indices saved as PNG (F12 always works)
     std::vector<uint64_t> dump_targets_at;  // --dump-targets-at: presents whose render / storage targets are dumped
     std::string dump_targets_dir;   // --dump-targets-dir
+    uint32_t dump_targets_kinds = playgta6::gpu::native_exec::kDumpAll;  // --dump-targets-only
     bool dump_probe_all = false;    // --dump-probe all
     std::vector<uint64_t> dump_probe;  // --dump-probe 0x<hash>,...: draws of the dumped presents to probe
     std::vector<uint64_t> dump_inputs;  // --dump-inputs 0x<hash>,...: draws of the dumped presents whose inputs are copied
@@ -842,6 +846,12 @@ bool parse(int argc, char** argv, Options& o) {
             }
         } else if (a == "--dump-targets-dir" && i + 1 < argc) {
             o.dump_targets_dir = argv[++i];
+        } else if (a == "--dump-targets-only" && i + 1 < argc) {
+            std::string err;
+            if (!playgta6::gpu::native_exec::parse_dump_kinds(argv[++i], &o.dump_targets_kinds, &err)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return false;
+            }
         } else if (a == "--dump-probe" && i + 1 < argc) {
             std::string err;
             if (!playgta6::gpu::native_exec::parse_dump_probe(argv[++i], &o.dump_probe_all, &o.dump_probe, &err)) {
@@ -1993,6 +2003,7 @@ bool start_live_window() {
     options.screenshot_at = g_options.screenshot_at;
     options.dump_targets_at = g_options.dump_targets_at;
     options.dump_targets_dir = g_options.dump_targets_dir;
+    options.dump_targets_kinds = g_options.dump_targets_kinds;
     options.dump_probe_all = g_options.dump_probe_all;
     options.dump_probe = g_options.dump_probe;
     options.dump_inputs = g_options.dump_inputs;

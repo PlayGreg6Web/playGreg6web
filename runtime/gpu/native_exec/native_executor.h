@@ -260,6 +260,8 @@ struct ExecutorOptions {
     std::vector<uint64_t> dump_targets_at;
     std::string dump_targets_dir;
     uint32_t dump_targets_max_dim = 640;
+    // --dump-targets-only (target_dump_model.h DumpKind): the kinds of targets a dumped frame copies out.
+    uint32_t dump_targets_kinds = 0x1Fu;  // kDumpAll
     // --dump-probe all | 0x<hash>[,...] (with dump_targets_at; target_dump_model.h probe_text): in a dumped frame
     // every draw of these pipelines (perf hash, vertex or fragment shader hash) is counted with an occlusion query
     // as the title runs it, then drawn again in the same pass with depth / stencil Always, culling off and every
@@ -272,7 +274,8 @@ struct ExecutorOptions {
     // get what their stages read copied out when their pass ends: the bound vertex buffers, the index range, the
     // indirect arguments and every bound buffer of their bind groups. Written to <dump dir>/present-<N>/inputs.txt
     // (layout, ranges, value stats) plus inputs/<n>-<range>.bin and the stages' WGSL (local files). Diagnosis only;
-    // every buffer is created copyable while it is set.
+    // every buffer is created copyable while it is set. kDumpInputsIndirect (the item `indirect`): also the
+    // argument record of every indirect draw of the frame, read back alone (target_dump_model.h indirect_args_text).
     std::vector<uint64_t> dump_inputs;
     // Dispatch watch (dispatch_watch_model.h; --watch-gpu-va cs:0x<hash>): every dispatch of these compute
     // shaders is logged with its arguments and its bound buffers, read back right before it. Diagnosis only.
