@@ -389,10 +389,15 @@ fn pg6_dyn_word(base_id: u32, byte_off: u32) -> u32 {
 fn pg6_dyn_vsharp_bytes(vs: vec4<u32>) -> u32 {
     let stride = (vs.y >> 16u) & 0x3fffu;
     if (stride != 0u && ((vs.w >> 28u) & 3u) != 3u) {
-        if (vs.z > 0xffffffffu / stride) {
+        // num_records * stride saturated to u32 without a division: `0xffffffffu / stride` made
+        // NVIDIA's D3D12 compiler fail the cull pipelines with E_OUTOFMEMORY. stride < 2^14, so
+        // neither partial product overflows.
+        let hi = (vs.z >> 16u) * stride;
+        let lo = (vs.z & 0xffffu) * stride;
+        if ((hi >> 16u) != 0u || (hi << 16u) > 0xffffffffu - lo) {
             return 0xffffffffu;
         }
-        return vs.z * stride;
+        return (hi << 16u) + lo;
     }
     return vs.z;
 }

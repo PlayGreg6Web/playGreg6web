@@ -147,3 +147,23 @@ fn prelude_copy_matches_the_runtime_prelude() {
     let end = src[start..].find(")WGSL\"").expect("prelude end") + start;
     assert_eq!(&src[start..end].replace("\r\n", "\n"), DYN_HEAP_PRELUDE_WGSL);
 }
+
+#[test]
+fn prelude_vsharp_size_saturates_without_a_division() {
+    // An integer division in pg6_dyn_vsharp_bytes failed the whole D3D12 pipeline on NVIDIA
+    // (E_OUTOFMEMORY); the prelude computes num_records * stride from two 16-bit partial products.
+    let code: String = DYN_HEAP_PRELUDE_WGSL.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    assert!(!code.contains(" / "), "the prelude has no integer division");
+    let prelude = |records: u32, stride: u32| -> u32 {
+        let hi = (records >> 16).wrapping_mul(stride);
+        let lo = (records & 0xffff).wrapping_mul(stride);
+        if (hi >> 16) != 0 || (hi << 16) > u32::MAX - lo { u32::MAX } else { (hi << 16) + lo }
+    };
+    for stride in [1u32, 2, 3, 12, 16, 0x3fff] {
+        let limit = u32::MAX / stride;
+        for records in [0u32, 1, 0xffff, 0x10000, 0x12345, limit - 1, limit, limit + 1, u32::MAX] {
+            let want = u32::try_from(u64::from(records) * u64::from(stride)).unwrap_or(u32::MAX);
+            assert_eq!(prelude(records, stride), want, "records {records:#x} stride {stride:#x}");
+        }
+    }
+}
