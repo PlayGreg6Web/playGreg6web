@@ -3,6 +3,8 @@
 #include <string>
 #include <vector>
 
+#include "abi/playgta6_abi.h"
+#include "gpu/pipeline_draw_table.h"
 #include "gpu/storage_texture_census.h"
 
 namespace {
@@ -108,6 +110,27 @@ void test_peak_keeps_largest() {
     CHECK(j.find("\"samples\": 3") != std::string::npos);
     CHECK(j.find("\"bytes\": 30") != std::string::npos);
 }
+
+// pack-rdna2 matches storage-format hints by pack key; a hint recorded under a D3D12 shader id that resolved
+// to a pack stage is reported under that key (the id kept as dxil_hash), an unresolved one unchanged.
+void test_hints_report_pack_key() {
+    reset_storage_format_hints();
+    pipeline_draw_table().note_alias(0x1111, 0x2222);
+    StorageFormatHint h;
+    h.shader_hash = 0x1111;
+    h.stage = playgta6::GpuShaderStageBits::Compute;
+    h.binding = 3;
+    h.kind = StorageFormatHintKind::DepthUntwinned;
+    note_storage_format_hint(h);
+    h.shader_hash = 0x3333;
+    h.binding = 4;
+    note_storage_format_hint(h);
+    const std::string j = storage_format_hints_json();
+    CHECK(j.find("\"shader_hash\": \"0x2222\", \"dxil_hash\": \"0x1111\"") != std::string::npos);
+    CHECK(j.find("\"shader_hash\": \"0x3333\", \"stage\"") != std::string::npos);
+    CHECK(j.find("\"shader_hash\": \"0x1111\"") == std::string::npos);
+    reset_storage_format_hints();
+}
 }  // namespace
 
 int main() {
@@ -116,6 +139,7 @@ int main() {
     test_format_bits();
     test_intermediates();
     test_peak_keeps_largest();
+    test_hints_report_pack_key();
     if (g_failures == 0) std::printf("test_storage_texture_census: all passed\n");
     return g_failures == 0 ? 0 : 1;
 }

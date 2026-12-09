@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/pipeline_draw_table.h"
 #include "gpu/pso_cache.h"
 
 namespace playgta6::gpu {
@@ -281,9 +282,11 @@ std::string storage_format_hints_json() {
                     ", \"dropped\": " + std::to_string(dropped) + ", \"entries\": [";
     for (size_t i = 0; i < entries.size(); ++i) {
         const StorageFormatHint& h = entries[i];
+        const uint64_t key = pipeline_draw_table().pack_key_of(h.shader_hash);
         if (i != 0) o += ", ";
-        o += "{\"shader_hash\": \"" + hex_u64(h.shader_hash) +
-             "\", \"stage\": \"" + hint_stage_name(h.stage) +
+        o += "{\"shader_hash\": \"" + hex_u64(key) + "\", ";
+        if (key != h.shader_hash) o += "\"dxil_hash\": \"" + hex_u64(h.shader_hash) + "\", ";
+        o += std::string("\"stage\": \"") + hint_stage_name(h.stage) +
              "\", \"group\": " + std::to_string(h.group) +
              ", \"binding\": " + std::to_string(h.binding) +
              ", \"kind\": \"" +

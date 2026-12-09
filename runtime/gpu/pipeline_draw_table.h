@@ -195,6 +195,11 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         return table_.evictions();
     }
+    // The pack / native key a DXIL id resolved to (note_alias); any other hash comes back unchanged.
+    uint64_t pack_key_of(uint64_t hash) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return canonical_locked(hash);
+    }
 
     // {"tracked","max_hashes","evicted","other":{draws,dispatches},
     //  "watched":[row...] (every --watch-pipeline hash, zeros included),

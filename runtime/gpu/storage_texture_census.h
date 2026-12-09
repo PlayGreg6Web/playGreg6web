@@ -108,7 +108,10 @@ inline constexpr size_t kMaxStorageFormatHints = 4096;
 void note_storage_format_hint(const StorageFormatHint& hint);
 void reset_storage_format_hints();
 std::vector<StorageFormatHint> snapshot_storage_format_hints();
-// Empty string when zero hints were recorded; JSON object otherwise.
+// Empty string when zero hints were recorded; JSON object otherwise. Each entry's "shader_hash" is the
+// stage's pack key (what `pack-rdna2 --storage-format-hints` matches): a recorded D3D12 shader id that
+// resolved to a pack stage (pipeline_draw_table note_alias) is reported as that key, with the id kept in
+// "dxil_hash".
 std::string storage_format_hints_json();
 
 }  // namespace playgta6::gpu
