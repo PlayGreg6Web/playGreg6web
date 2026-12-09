@@ -136,8 +136,11 @@ inline bool ranges_overlap(const AliasBinding& a, const AliasBinding& b) {
     return a.offset < b.offset + b.size && b.offset < a.offset + a.size;
 }
 
-// Dawn rejects a dispatch whose writable storage binding overlaps any other binding of the same buffer.
-//  - a read-only binding overlapping a writable one is bound through a copy of its range;
+// Dawn rejects a dispatch whose writable storage binding shares a buffer with any read-only binding
+// (even on disjoint byte ranges: WebGPU tracks buffer usage scopes for the whole buffer) or overlaps
+// another writable binding of the same buffer.
+//  - a read-only binding sharing a buffer with a writable one is bound through a copy of its range
+//    (or, when the writer is much smaller, the writer runs on a scratch copy instead);
 //  - of several overlapping writable bindings the first stays on the buffer and every later one that overlaps
 //    a binding staying on the buffer is bound through a scratch copy whose changed words are merged back
 //    after the dispatch (`twin`).
@@ -153,7 +156,7 @@ inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
     for (size_t i = 0; i < v.size(); ++i) {
         for (size_t j = i + 1; j < v.size(); ++j) {
             const AliasBinding &a = v[i], &b = v[j];
-            if (a.buffer != b.buffer || (!a.writable && !b.writable) || !ranges_overlap(a, b)) continue;
+            if (a.buffer != b.buffer || (!a.writable && !b.writable)) continue;
             if (a.writable && b.writable) continue;
             const size_t ro = a.writable ? j : i, w = a.writable ? i : j;
             if (prefer_writer_twin(v[ro].size, v[w].size)) {

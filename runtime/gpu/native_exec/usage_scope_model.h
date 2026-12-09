@@ -137,8 +137,9 @@ inline std::vector<SnapshotUse> plan_snapshots(const std::vector<BoundUses>& bou
                 for (const ResUse& w : wb.uses->uses) {
                     if (!use_writable(w.kind) || !uses_conflict(r, w)) continue;
                     hit = true;
-                    if (r.texture) vol = true;
-                    else {
+                    if (r.texture) {
+                        if (!w.never_written) vol = true;
+                    } else {
                         const uint64_t ro = use_offset(r, rb.dyn), wo = use_offset(w, wb.dyn);
                         // size 0 = to the end of the buffer
                         const uint64_t rs = r.size ? r.size : UINT64_MAX - ro, ws = w.size ? w.size : UINT64_MAX - wo;

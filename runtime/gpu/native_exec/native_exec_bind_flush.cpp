@@ -280,9 +280,13 @@ void NativeExecutor::Impl::alias_restore_state(Encoder& e, const std::vector<Ali
         if (!sg.group) continue;
         wgpu::BindGroup use = sg.group;
         std::vector<uint32_t> offs = sg.offsets;
-        auto it = bg_infos.find(sg.group.Get());
+        auto sit = e.subst_bg_infos.find(sg.group.Get());
         const BgInfo* info =
-            it != bg_infos.end() && it->second->group.Get() == sg.group.Get() ? it->second.get() : nullptr;
+            sit != e.subst_bg_infos.end() && sit->second->group.Get() == sg.group.Get() ? sit->second.get() : nullptr;
+        if (!info) {
+            auto it = bg_infos.find(sg.group.Get());
+            info = it != bg_infos.end() && it->second->group.Get() == sg.group.Get() ? it->second.get() : nullptr;
+        }
         if (info && !swaps.empty()) {
             std::vector<wgpu::BindGroupEntry> wes = info->entries;
             bool changed = false;
@@ -356,9 +360,15 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     for (uint32_t g = 0; g < e.cbound.size(); ++g) {
         const auto& sg = e.cbound[g];
         if (!sg.group) continue;
-        auto it = bg_infos.find(sg.group.Get());
-        if (it == bg_infos.end() || it->second->group.Get() != sg.group.Get()) continue;
-        const BgInfo& info = *it->second;
+        auto sit = e.subst_bg_infos.find(sg.group.Get());
+        const BgInfo* infop =
+            sit != e.subst_bg_infos.end() && sit->second->group.Get() == sg.group.Get() ? sit->second.get() : nullptr;
+        if (!infop) {
+            auto it = bg_infos.find(sg.group.Get());
+            if (it == bg_infos.end() || it->second->group.Get() != sg.group.Get()) continue;
+            infop = it->second.get();
+        }
+        const BgInfo& info = *infop;
         for (size_t i = 0; i < info.bufs.size(); ++i) {
             const BgBufInfo& b = info.bufs[i];
             AliasBinding ab;
@@ -480,12 +490,13 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     }
 
     // Buffer copies and twin writers: kernels inside the pass.
+    const uint64_t align = storage_offset_align ? storage_offset_align : 1;
     auto fit_words = [&](size_t c, uint64_t* words) {
         const AliasBinding& ab = bs[c];
         const BgBufInfo& b = refs[c].info->bufs[refs[c].buf];
         const uint64_t total = b.buffer.GetSize();
         *words = ab.size / 4;
-        if (*words == 0 || ab.offset + *words * 4 > total) {
+        if (*words == 0 || (align > 1 && (ab.offset % align) != 0) || ab.offset + *words * 4 > total) {
             ++stats.storage_alias_unfixable;
             ++stats.storage_alias_unfixable_buf_range;
             return false;
@@ -550,7 +561,6 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     }
     if (!alias_cur_copies.empty()) alias_prev_copies.swap(alias_cur_copies);
     alias_cur_copies.clear();
-    const uint64_t align = storage_offset_align ? storage_offset_align : 1;
     for (size_t c : plan.twin) {
         uint64_t words;
         if (!fit_words(c, &words)) continue;
@@ -875,7 +885,7 @@ bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
                 const BgUsage& u = *e.want[b.group].usage;
                 for (uint32_t ui = 0; ui < u.m.uses.size(); ++ui) {
                     const ResUse& r = u.m.uses[ui];
-                    if (r.texture || r.entry >= u.entries.size()) continue;
+                    if (r.entry >= u.entries.size()) continue;
                     const BindingAccess a = acc->of(b.group, u.entries[r.entry].binding);
                     if (a == BindingAccess::Written) continue;
                     if (a == BindingAccess::Read) {
@@ -886,19 +896,20 @@ bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
                         ++stats.usage_never_written_uses;
                         continue;
                     }
+                    if (r.texture && (ui >= u.src.size() || !u.src[ui].has_dummy_entry)) continue;
                     bool hit = render && e.scope.conflicts(r);
                     for (const BoundUses& o : bound) {
                         if (hit) break;
                         const std::vector<ResUse>& ov = e.want[o.group].usage->m.uses;
                         for (uint32_t oj = 0; oj < ov.size() && !hit; ++oj)
-                            hit = !(o.group == b.group && oj == ui) && !ov[oj].texture && ov[oj].res == r.res &&
+                            hit = !(o.group == b.group && oj == ui) && uses_touch(r, ov[oj]) &&
                                   (use_writable(r.kind) || use_writable(ov[oj].kind));
                     }
                     if (!hit) continue;
                     if (!(touched >> b.group & 1u)) masked[b.group] = u.m;
                     touched |= static_cast<uint8_t>(1u << b.group);
                     masked[b.group].uses[ui].res = nullptr;  // out of every conflict check
-                    masked[b.group].uses[ui].kind = UseKind::Uniform;
+                    masked[b.group].uses[ui].kind = r.texture ? UseKind::Sampled : UseKind::Uniform;
                     drops[b.group].push_back(ui);
                     drop_mask |= static_cast<uint8_t>(1u << b.group);
                 }
@@ -946,6 +957,7 @@ bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
     if (!render && !plan.snapshots.empty()) {
         // A big read-only range against a small writable one: the writer runs on a scratch copy instead
         // (resolve_buffer_aliases), so the big range is not copied.
+        const uint64_t align = storage_offset_align ? storage_offset_align : 1;
         auto writer_twinnable = [&](const BoundUses& rb, const ResUse& r) {
             if (r.texture || !r.size) return false;
             bool any = false;
@@ -954,9 +966,8 @@ bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
                 for (const ResUse& w : wb.uses->uses) {
                     if (!use_writable(w.kind) || !uses_conflict(r, w)) continue;
                     if (w.texture || !prefer_writer_twin(r.size, w.size)) return false;
-                    // the aliasing pass only twins a writer whose range overlaps the read
-                    const uint64_t ro = use_offset(r, rb.dyn), wo = use_offset(w, wb.dyn);
-                    if (!spans_overlap(ro, r.size, wo, w.size ? w.size : UINT64_MAX - wo)) return false;
+                    const uint64_t wo = use_offset(w, wb.dyn);
+                    if (w.size < 4 || (align > 1 && (wo % align) != 0)) return false;
                     auto bit = bg_infos.find(e.want[wb.group].group.Get());
                     if (bit == bg_infos.end() || bit->second->group.Get() != e.want[wb.group].group.Get()) return false;
                     any = true;
@@ -1022,6 +1033,14 @@ bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
             for (uint32_t ui : drops[g]) {
                 const ResUse& r = u.m.uses[ui];
                 if (entries.empty()) entries = u.entries;
+                if (r.texture) {
+                    const BgSnapSrc& s = u.src[ui];
+                    const uint64_t owner = reinterpret_cast<uintptr_t>(u.layout.Get()) ^ (uint64_t{g} << 48);
+                    entries[r.entry].textureView = dummy_resource(s.dummy_entry, owner).view;
+                    ++stats.usage_unref_dummies;
+                    any = true;
+                    continue;
+                }
                 const bool w = use_writable(r.kind);
                 const uint64_t need = std::max<uint64_t>(256, (r.min_size + 255) & ~uint64_t{255});
                 wgpu::BindGroupEntry& en = entries[r.entry];
@@ -1058,8 +1077,7 @@ bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
                                                   return entries[t.entry].textureView.Get() != t.meta.view.Get();
                                               }),
                                ni->texs.end());
-                if (bg_infos.size() >= 16384) bg_infos.clear();
-                bg_infos[subst[g].Get()] = std::move(ni);
+                e.subst_bg_infos[subst[g].Get()] = std::move(ni);
             }
             subst_dyn[g] = std::move(dyn);
         }

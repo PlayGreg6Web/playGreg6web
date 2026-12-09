@@ -199,8 +199,8 @@ struct ExecutorOptions {
     // read side, a compute read of a buffer range the dispatch does not write): at most `cap` bytes each and
     // `budget` bytes per command encoder. A conflict left after that skips the draw / dispatch (counted by
     // reason, skip_usage_*) instead of recording it: Dawn would reject the whole command buffer. 0 cap: none.
-    uint64_t usage_snapshot_cap = 4ull << 20;
-    uint64_t usage_snapshot_budget = 64ull << 20;
+    uint64_t usage_snapshot_cap = 32ull << 20;
+    uint64_t usage_snapshot_budget = 2048ull << 20;
     // Device-loss recovery (docs/NATIVE_EXECUTOR_DESIGN.md "Device loss"): the executor journals the packets
     // that create resources and fill them so a lost device can be rebuilt and the resources re-created
     // with their uploaded contents. Buffer writes are folded into one image per buffer (64 KiB pages, a

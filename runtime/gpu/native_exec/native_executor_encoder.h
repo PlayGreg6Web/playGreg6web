@@ -81,6 +81,9 @@ struct NativeExecutor::Impl::Encoder {
     // what is left is what Dawn sees at the draw / dispatch (scope_violation).
     std::array<std::vector<uint32_t>, kBindSlots> repl;
     std::vector<std::pair<uint32_t, size_t>> alias_swapped;  // (group, entry)
+    // Transient BgInfo entries for pg-subst groups created inside this encoder (freed on encoder end,
+    // never polluting the persistent `bg_infos` cache or triggering a clear of live stream bind groups).
+    std::unordered_map<const void*, std::shared_ptr<BgInfo>> subst_bg_infos;
     uint64_t snap_budget_used = 0;  // small snapshot bytes copied in this encoder (usage_snapshot_budget)
     // What a continuation of a split pass replays: the attachments with load ops, and the pass state.
     std::array<wgpu::RenderPassColorAttachment, kGpuMaxColorAttachments> cont_colors{};

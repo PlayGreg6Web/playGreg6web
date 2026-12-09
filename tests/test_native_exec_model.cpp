@@ -2017,8 +2017,12 @@ void test_view_alias_model() {
     CHECK(p.copy.size() == 1 && p.copy[0] == 1 && p.unfixable == 0);
     p = plan_alias_copies({bind(1, 0, 0, 0, 64, false), bind(1, 1, 0, 32, 64, true)});  // across groups, order swapped
     CHECK(p.copy.size() == 1 && p.copy[0] == 0 && p.unfixable == 0);
+    // Disjoint read-only + writable on the same buffer still violate WebGPU's whole-buffer usage scope:
+    // the read-only side is copied (or the writer is twinned when much smaller).
     p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(1, 1, 0, 64, 64, false)});  // adjacent, no overlap
-    CHECK(p.copy.empty() && p.unfixable == 0);
+    CHECK(p.copy.size() == 1 && p.copy[0] == 1 && p.unfixable == 0);
+    p = plan_alias_copies({bind(1, 0, 0, 0, 1 << 20, false), bind(1, 0, 1, 2 << 20, 32, true)});  // disjoint big reader, tiny writer
+    CHECK(p.copy.empty() && p.twin.size() == 1 && p.twin[0] == 1);
     p = plan_alias_copies({bind(1, 0, 0, 0, 64, true), bind(2, 1, 0, 0, 64, false)});  // other buffer
     CHECK(p.copy.empty());
     p = plan_alias_copies({bind(1, 0, 0, 0, 64, false), bind(1, 1, 0, 0, 64, false)});  // read-only twice is fine

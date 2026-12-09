@@ -340,6 +340,8 @@ struct BgSnapSrc {  // parallel to BgUses::uses
     uint32_t width = 1, height = 1, depth = 1;  // the texture's mip 0 size (depth: 3D only)
     uint8_t view_dim = 2;  // resolved view dimension code
     bool copyable = true;  // colour, single-sampled, not block-compressed
+    bool has_dummy_entry = false;
+    LayoutEntry dummy_entry{};  // exact layout entry for unreferenced-texture dummy replacement
 };
 // A bind group's recorded descriptor (`bindGroupDescriptors`): the real (non-dummy) resources with
 // the facts the layout:'auto' remap matches on, and the handles to bind.

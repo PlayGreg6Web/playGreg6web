@@ -1078,7 +1078,7 @@ void NativeExecutor::Impl::note_float_depth_storage_writes(const Encoder& e) {
 // Remembers the subresource range a view covers (storage-texture aliasing needs it at dispatch time).
 void NativeExecutor::Impl::record_view_meta(const wgpu::TextureView& v, const wgpu::Texture& t, const wgpu::TextureViewDescriptor* vd) {
     if (!v || !t) return;
-    if (view_meta.size() >= 8192) view_meta.clear();  // only costs a missed fix for views still live
+    if (view_meta.size() >= 65536) view_meta.clear();  // purge_retired cleans destroyed views every frame
     TexViewMeta m;
     m.view = v;
     m.tex = t;

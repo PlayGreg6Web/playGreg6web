@@ -511,6 +511,10 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
             rs.view_dim = r.view_dim;
             rs.copyable = !format_is_depth(t.geom.format) && !format_is_bc(t.geom.format) && t.sample_count == 1 &&
                           !t.bc3d_fallback && !(view_fmt && format_is_depth(view_fmt));
+            if (le && (le->kind == 2 || le->kind == 3)) {
+                rs.has_dummy_entry = true;
+                rs.dummy_entry = *le;
+            }
         };
         pe.resource_id = e.resource_id;
         auto mark_zero_dyn = [&](const LayoutEntry& l) {
@@ -682,11 +686,30 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                             ++stats.view_dim_unfixable_kinds[kind];
                     }
                 }
+                bool range_unfixable = false;
+                if (!kind_mismatch && !dim_unfixable && le && (le->kind == 2 || le->kind == 3)) {
+                    uint8_t rdim = ev.dimension;
+                    uint32_t rbm = ev.base_mip_level, rmc = ev.mip_level_count;
+                    uint32_t rbl = ev.base_array_layer, rlc = ev.array_layer_count;
+                    if (rdim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) {
+                        rdim = 2;
+                        rbl = 0;
+                        rlc = 1;
+                        if (t.promoted_1d || t.geom.mips == 1) { rbm = 0; rmc = 1; }
+                    }
+                    if (fit_view_range(t.geom.dimension, t.geom.depth_or_layers, t.geom.mips, rdim, rbm, rmc, rbl, rlc)
+                            .fit == RangeFit::Unfixable) {
+                        ++stats.view_range_unfixable;
+                        range_unfixable = true;
+                    }
+                }
                 uint8_t tex_format = ev.format ? ev.format : t.geom.format;
                 uint8_t rec_format = 0;  // the descriptor's textureFormat (0 = unknown)
                 if (ev.format && t.bc3d_fallback && format_is_bc(ev.format)) tex_format = t.geom.format;
                 rec_format = tex_format;
-                if (!kind_mismatch && !dim_unfixable && le && le->kind == 3 && tex_format) {
+                if (range_unfixable) {
+                    use_dummy(*le);
+                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 3 && tex_format) {
                     const StorageResolution sr = resolve_storage_format(tex_format, features);
                     if (!sr.supported || !sr.storage_format) {
                         use_dummy(*le);
@@ -1261,6 +1284,19 @@ RemapResult NativeExecutor::Impl::get_remapped(Encoder& e, bool compute, uint32_
                     // counted writable either way
                     ru->kind = b.kind == WgslBindingKind::StorageTexture ? UseKind::StorageTexWrite : UseKind::Sampled;
                     rs = hnd.tex_src;
+                    const SynthLayoutEntry se = synth_layout_entry(b);
+                    LayoutEntry dle;
+                    dle.binding = se.binding;
+                    dle.kind = se.kind;
+                    dle.subtype = se.subtype;
+                    dle.view_dim = se.view_dim;
+                    dle.storage_format = se.storage_format;
+                    dle.multisampled = se.multisampled;
+                    dle.min_binding_size = se.min_binding_size;
+                    for (const LayoutEntry& x : meta.by_binding_entries)
+                        if (x.binding == b.binding) dle = x;
+                    rs.has_dummy_entry = true;
+                    rs.dummy_entry = dle;
                 }
                 if (ru) {
                     if (!usage) usage = std::make_shared<BgUsage>();

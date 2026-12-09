@@ -1103,7 +1103,7 @@ struct NativeExecutor::Impl {
         }
         info->dummies = std::move(dummies);
         if (info->bufs.empty() && info->texs.empty() && info->dummies.empty()) return;
-        if (bg_infos.size() >= 16384) bg_infos.clear();  // only costs a missed fix for groups still live
+        if (bg_infos.size() >= 131072) bg_infos.clear();  // matches bind_group_budget; purge_retired cleans destroyed groups
         bg_infos[g.Get()] = std::move(info);
     }
     wgpu::Buffer static_min_twin(const wgpu::Buffer& src, uint64_t offset, uint64_t data, uint64_t size);
