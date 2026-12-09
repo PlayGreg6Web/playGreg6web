@@ -342,11 +342,8 @@ fn negative_invalid_masks_unmasked_unaligned_and_system_sgpr_do_not_emit_stride_
             .iter()
             .find(|b| b.kind == "texture_2d")
             .expect("expected texture_2d binding");
-        assert_eq!(
-            tex.source, None,
-            "mask {bad_mask:#010x} must NOT falsely emit stride=1"
-        );
-        assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+        // The lattice keeps no shape for it; the per-draw index chain carries it (#2419 N4).
+        assert!(matches!(tex.source, Some(crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_))), "{tex:?}");
     }
 
     // 2. Unaligned constant add (+2) after `s_and_b32 s11, -4` must NOT emit stride=1.
@@ -371,8 +368,8 @@ fn negative_invalid_masks_unmasked_unaligned_and_system_sgpr_do_not_emit_stride_
             .iter()
             .find(|b| b.kind == "texture_2d")
             .expect("expected texture_2d binding");
-        assert_eq!(tex.source, None);
-        assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+        // The lattice keeps no shape for it; the per-draw index chain carries it (#2419 N4).
+        assert!(matches!(tex.source, Some(crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_))), "{tex:?}");
     }
 
     // 3. System SGPR (`s2`, below pixel user-data base s8) masked with -4 must NOT emit stride=1.
@@ -396,7 +393,7 @@ fn negative_invalid_masks_unmasked_unaligned_and_system_sgpr_do_not_emit_stride_
             .iter()
             .find(|b| b.kind == "texture_2d")
             .expect("expected texture_2d binding");
-        assert_eq!(tex.source, None);
+        assert_eq!(tex.source, None, "{tex:?}");
         assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
     }
 }

@@ -592,6 +592,8 @@ pub(super) enum ResourceKey {
         cbv_index_stride: u32,
     },
     RawSlot(u8),
+    /// `dynamic_offset_unbounded` T# / S# with a draw-uniform heap offset chain (`index_chain.rs`).
+    IndexChain(&'static str),
 }
 
 impl ResourceKey {
@@ -676,6 +678,7 @@ impl ResourceKey {
                 cbv_index_stride,
             }),
             Self::RawSlot(_) => None,
+            Self::IndexChain(json) => Some(WgslBindingSource::IndexChain(json)),
         }
     }
 }

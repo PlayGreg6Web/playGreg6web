@@ -806,6 +806,8 @@ pub enum WgslBindingSource {
     RoPack,
     /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
     StSpill,
+    /// `{"index_chain": ...}` JSON of a per-draw heap offset chain (`index_chain.rs`, #2419 N4).
+    IndexChain(&'static str),
 }
 
 /// Reflected vertex input attribute fetched by a vertex stage (`stage_reflection.h`).
@@ -1131,6 +1133,7 @@ pub(crate) fn write_wgsl_bindings_json(
                 WgslBindingSource::StSpill => {
                     out.push_str("{\"st_spill\": true}");
                 }
+                WgslBindingSource::IndexChain(json) => out.push_str(json),
             }
         } else if let Some(reason) = b.unresolved_reason
             && !reason.is_empty()

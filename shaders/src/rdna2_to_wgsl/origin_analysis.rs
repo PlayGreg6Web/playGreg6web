@@ -20,6 +20,7 @@ use super::unresolved_reason::UnresolvedReason;
 #[path = "origin_analysis_guard.rs"]
 mod origin_analysis_guard;
 use origin_analysis_guard::{GuardFacts, inst_preserves_scc};
+pub(in crate::rdna2_to_wgsl) use origin_analysis_guard::inst_written_sgpr_mask;
 
 #[path = "origin_analysis_lane.rs"]
 mod origin_analysis_lane;

@@ -1519,6 +1519,23 @@ void test_concurrent_lazy_lookups() {
     std::remove(path.c_str());
 }
 
+// An index_chain source (#2419): unresolved for the executor (the bridge evaluates the chain), texture / sampler only.
+void test_index_chain_source() {
+    const std::string chain =
+        R"({"index_chain":{"version":1,"heap":"resource","cbvs":[{"user_sgpr":8,"table_byte_offset":64}],"ops":[["const",16],["cbv",0],["const",5],"shl"]}})";
+    for (const char* kind : {"texture", "sampler"}) {
+        ReflectionRegistry r;
+        CHECK(r.load(sidecar(3, std::string(R"("0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":")") +
+                                    kind + R"(","source":)" + chain + "}]}")).empty());
+        CHECK(r.shader_count() == 1);
+    }
+    for (const auto& [version, kind] : {std::pair<int, const char*>{2, "texture"}, {3, "storage"}}) {
+        ReflectionRegistry r;
+        CHECK(!r.load(sidecar(version, std::string(R"("0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":")") +
+                                           kind + R"(","source":)" + chain + "}]}")).empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1540,6 +1557,7 @@ int main() {
     test_compact_layout_entry_and_storage_format();
     test_lazy_file_sidecar_indexing();
     test_concurrent_lazy_lookups();
+    test_index_chain_source();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

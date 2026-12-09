@@ -153,6 +153,7 @@ _VALIDATED_SOURCE_KEYS: frozenset[str] = frozenset(
         "ro_pack",
         "st_spill",
         "unresolved",
+        "index_chain",
         "root_descriptor",
         "sampler_heap",
         "resource_heap",
@@ -493,7 +494,19 @@ def _stages_require_v2(stages: dict[str, Any]) -> bool:
 
 
 def is_unresolved_source(source: Any) -> bool:
-    return isinstance(source, dict) and "unresolved" in source
+    """{unresolved: ...}, or {index_chain: ...}: unresolved, with the per-draw heap offset chain (v3, #2419)."""
+    return isinstance(source, dict) and ("unresolved" in source or "index_chain" in source)
+
+
+def index_chain_source_ok(source: dict[str, Any], kind: Any) -> bool | None:
+    """None: not an index_chain source; else whether it stands alone on a texture / sampler with a v1 chain."""
+    if "index_chain" not in source:
+        return None
+    chain = source["index_chain"]
+    mapped_kind = KIND_MAP.get(kind) if type(kind) is str else None
+    return (len(source) == 1 and mapped_kind in ("texture", "sampler", "comparison_sampler")
+            and isinstance(chain, dict) and chain.get("version") == 1
+            and chain.get("heap") in ("resource", "sampler") and isinstance(chain.get("ops"), list))
 
 
 def unresolved_source_ok(source: dict[str, Any], kind: Any) -> bool | None:
@@ -641,6 +654,10 @@ def _validate_binding_source(
             if sidecar_version is not None and sidecar_version < VERSION_UNRESOLVED:
                 return "malformed unresolved source"
             return ""
+    if "index_chain" in source:
+        if not index_chain_source_ok(source, kind) or (sidecar_version or VERSION_UNRESOLVED) < VERSION_UNRESOLVED:
+            return "malformed index_chain source"
+        return ""
     if "root_descriptor" in source and root_descriptor_source_ok(source) is False:
         if sidecar_version is not None:
             return f"malformed v{sidecar_version} root_descriptor source"
@@ -2138,7 +2155,7 @@ def _stage_version_flags(stage_obj: dict[str, Any]) -> tuple[bool, bool, int]:
     has_v2 = False
     unres = 0
     for src in _iter_stage_entry_sources(stage_obj):
-        if "unresolved" in src:
+        if is_unresolved_source(src):
             unres += 1
         elif not has_v2 and src.get("root_descriptor") is True and "table_byte_offset" in src:
             has_v2 = True

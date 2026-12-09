@@ -23,6 +23,7 @@ mod dpp;
 mod exec_dataflow;
 mod exec_predication;
 mod frag_inputs;
+mod index_chain;
 mod ir_helpers;
 mod ir_state;
 mod isa_helpers;
@@ -72,6 +73,8 @@ mod tests_subgroup_exec;
 mod tests_tint_robust;
 #[cfg(test)]
 mod tests_wgsl_parse_errors;
+#[cfg(test)]
+mod tests_index_chain;
 
 pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};
 pub use crate::wave_emul::WaveEmulMode;

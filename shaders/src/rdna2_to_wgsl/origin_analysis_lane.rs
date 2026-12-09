@@ -1602,8 +1602,8 @@ mod tests {
                 .iter()
                 .find(|b| b.kind == "texture_2d")
                 .expect("expected texture_2d binding");
-            assert_eq!(tex.source, None);
-            assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+            // The lattice keeps no shape for it; the per-draw index chain carries it (#2419 N4).
+            assert!(matches!(tex.source, Some(crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_))), "{tex:?}");
             assert_naga_roundtrip(&out.wgsl);
         }
     }
@@ -2059,7 +2059,7 @@ mod tests {
                 .iter()
                 .find(|b| b.kind == "texture_2d")
                 .expect("expected texture_2d");
-            assert_eq!(tex.source, None);
+            assert_eq!(tex.source, None, "{tex:?}");
             assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
             assert_naga_roundtrip(&out.wgsl);
         }

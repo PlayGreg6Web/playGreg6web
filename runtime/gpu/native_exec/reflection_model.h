@@ -1058,6 +1058,12 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
         if (!(v->t == Json::T::Bool && v->b)) fail("st_spill source must be true", path + ".st_spill");
         return {K::StSpill};
     }
+    if (has(src, "index_chain")) {  // unresolved plus a per-draw heap offset chain the bridge evaluates (#2419)
+        if (src.o.size() != 1 || version < kStageReflectionVersionUnresolved ||
+            (binding_kind != "texture" && binding_kind != "sampler" && binding_kind != "comparison_sampler"))
+            fail("an index_chain source stands alone, on a texture or sampler, version >= 3", path + ".index_chain");
+        return {K::Unresolved};
+    }
     if (unresolved) {
         if (static_s || user_sgpr || table_off || root_c || root_d)
             fail("unresolved source cannot be combined with other binding source fields", path);

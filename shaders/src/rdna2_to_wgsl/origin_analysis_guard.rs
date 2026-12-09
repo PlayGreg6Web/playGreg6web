@@ -605,7 +605,7 @@ fn inst_preserves_exec(inst: &Rdna2Instruction) -> bool {
 }
 
 /// Returns the 128-bit mask of tracked SGPRs overwritten by `inst` (conservative over-approximation).
-fn inst_written_sgpr_mask(inst: &Rdna2Instruction) -> u128 {
+pub(in crate::rdna2_to_wgsl) fn inst_written_sgpr_mask(inst: &Rdna2Instruction) -> u128 {
     match &inst.detail {
         Rdna2Detail::Sop1 { op, sdst, .. } => {
             let is_pair = matches!(

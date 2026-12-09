@@ -35,6 +35,7 @@
 //                        (<report>.guest-profile.<from>-<to>ms.collapsed.txt, the last one <from>-endms), split at these run
 //                        times in ms since launch (window = [from, to); the first starts at --profile-start-ms; at most 64 points)
 //   --no-present-pacing  presents do not wait for the 60 Hz vblank (benchmarks; gpu/present_pacing.h)
+//   --dynamic-descriptors  boot option `dynamic_descriptors`: per-draw index chains / dyn_heap view (#2419, N4)
 //   --flush-full         CPU-visible buffer flush compares every buffer / uniform range at every
 //                        submission (the pre-#1963 behaviour; A/B runs)
 //   --flush-crosscheck [n]  compare every one and count any the write-tracking index would have
@@ -398,6 +399,7 @@ struct Options {
     bool test_stall = false;  // --test-stall: test seam, the boot thread hangs once the boot is active
     bool test_stall_report = false;  // --test-stall-report: also hang the report path (exit backstop, 2 s)
     bool present_pacing = true;  // O36: --no-present-pacing turns it off (benchmarks)
+    bool dynamic_descriptors = false;  // --dynamic-descriptors: BootConfig::dynamic_descriptors (default off)
     bool browser_profile = false;  // --browser-profile / PG6_BROWSER_PROFILE=1: browser-fitting values for the knobs in guest/browser_profile.h
     std::vector<std::string> flags_seen;  // every option as given, so the profile can tell an explicit flag from a default
 };
@@ -424,7 +426,7 @@ void usage() {
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
                  "                     [--profile-guest[=hz]] [--profile-start-ms N] [--profile-split-ms <ms>[,<ms>]]\n"
-                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
+                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--dynamic-descriptors] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
@@ -733,6 +735,8 @@ bool parse(int argc, char** argv, Options& o) {
             }
         } else if (a == "--no-present-pacing") {
             o.present_pacing = false;
+        } else if (a == "--dynamic-descriptors") {
+            o.dynamic_descriptors = true;
         } else if (a == "--flush-full") {
             playgta6::gpu::d3d12_guest::set_flush_mode(playgta6::gpu::d3d12_guest::FlushMode::Full);
         } else if (a == "--flush-crosscheck") {
@@ -2671,6 +2675,7 @@ void run_boot_thread() {
     cfg.max_wall_ms = g_options.max_ms;
     cfg.present_pacing = g_options.present_pacing;
     cfg.present_honor_interval = g_options.present_honor_interval;
+    cfg.dynamic_descriptors = g_options.dynamic_descriptors;
     cfg.fence_publish_lag = g_options.fence_lag;  // run_boot applies it to the device options
     cfg.run_tls_callbacks = g_options.tls_callbacks;
     cfg.call_entry = g_options.entry;

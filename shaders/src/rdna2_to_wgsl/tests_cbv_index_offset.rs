@@ -90,8 +90,8 @@ fn cbv_at_root_constant_plus_k_reused_as_scratch_stays_unresolved() {
     );
     assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
     let tex = heap_texture(&out);
-    assert_eq!(tex.source, None, "{tex:?}");
-    assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"), "{tex:?}");
+    // The lattice keeps no shape for it; the per-draw index chain carries it (#2419 N4).
+    assert!(matches!(tex.source, Some(crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_))), "{tex:?}");
 }
 
 #[test]
@@ -170,8 +170,8 @@ fn cbv_at_alignment_masked_root_constant_stays_unresolved() {
     );
     assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
     let tex = heap_texture(&out);
-    assert_eq!(tex.source, None, "{tex:?}");
-    assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"), "{tex:?}");
+    // The lattice keeps no shape for it; the per-draw index chain carries it (#2419 N4).
+    assert!(matches!(tex.source, Some(crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_))), "{tex:?}");
 }
 
 #[test]
@@ -184,8 +184,8 @@ fn cbv_at_overwritten_user_sgpr_stays_unresolved() {
     );
     assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
     let tex = heap_texture(&out);
-    assert_eq!(tex.source, None, "{tex:?}");
-    assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"), "{tex:?}");
+    // The lattice keeps no shape for it; the per-draw index chain carries it (#2419 N4).
+    assert!(matches!(tex.source, Some(crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_))), "{tex:?}");
 }
 
 #[test]
@@ -194,6 +194,6 @@ fn cbv_at_root_constant_plus_unaligned_k_stays_unresolved() {
     let out = heap_texture_from_cbv_index(&[enc_sop2(0x02, 20, 8, 128 + 2)], 5);
     assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
     let tex = heap_texture(&out);
-    assert_eq!(tex.source, None, "{tex:?}");
-    assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"), "{tex:?}");
+    // The lattice keeps no shape for it; the per-draw index chain carries it (#2419 N4).
+    assert!(matches!(tex.source, Some(crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_))), "{tex:?}");
 }

@@ -287,6 +287,8 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             },
             WgslBindingSource::RoPack => Self::RoPack,
             WgslBindingSource::StSpill => Self::StSpill,
+            // The pack's reflection carries the chain (tools/stage_reflection_sidecar.py); here unresolved.
+            WgslBindingSource::IndexChain(_) => Self::Unresolved { reason: Some("dynamic_offset_unbounded".into()) },
         }
     }
 }

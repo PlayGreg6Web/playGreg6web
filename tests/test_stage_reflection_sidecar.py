@@ -2118,6 +2118,22 @@ class SidecarTests(unittest.TestCase):
             doc, skipped = sidecar.build([bad])
             self.assertEqual(skipped, {"malformed unresolved source": 1})
 
+    def test_index_chain_source_from_translator_is_validated(self):
+        chain = {"version": 1, "heap": "resource", "cbvs": [{"user_sgpr": 8, "table_byte_offset": 64}],
+                 "ops": [["const", 16], ["cbv", 0], ["const", 5], "shl"]}
+        ok = self._sourceless_fragment("0x00000000000000f6", [])
+        ok["bindings"].append({"group": 0, "binding": 1, "kind": "texture_2d", "source": {"index_chain": chain}})
+        doc, skipped = sidecar.build([ok])
+        self.assertEqual((doc["version"], skipped), (3, {}))
+        self.assertIn({"index_chain": chain}, [b["source"] for b in doc["stages"]["0x00000000000000f6"]["bindings"]])
+        for bad_source, kind in (({"index_chain": chain}, "storage"), ({"index_chain": chain, "x": 1}, "texture_2d"),
+                                 ({"index_chain": {**chain, "version": 2}}, "texture_2d"),
+                                 ({"index_chain": {**chain, "heap": "x"}}, "sampler")):
+            bad = self._sourceless_fragment("0x00000000000000f7", [])
+            bad["bindings"].append({"group": 0, "binding": 1, "kind": kind, "source": bad_source})
+            doc, skipped = sidecar.build([bad])
+            self.assertEqual(skipped, {"malformed index_chain source": 1})
+
     def test_unresolved_reason_on_sourceless_binding_becomes_the_sidecar_label(self):
         # The translator tags a source-less binding with why it could not trace it; a bare `true` loses that.
         entry = self._sourceless_fragment("0x00000000000000f7", ["texture_2d", "texture_2d", "texture_2d"])

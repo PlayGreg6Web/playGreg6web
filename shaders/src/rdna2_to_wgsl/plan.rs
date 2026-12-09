@@ -630,6 +630,7 @@ pub(super) fn plan_program(
             );
         }
     }
+    super::index_chain::attach_index_chains(active, stage, is_mesh, &mut desc_analysis);
     let vsharp_fetch_insts = desc_analysis.vsharp_fetch_insts;
     let rodata_smem_const_loads = desc_analysis.rodata_smem_const_loads;
     let mut rodata_pools: Vec<RodataPoolPlan> = Vec::new();

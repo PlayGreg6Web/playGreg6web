@@ -590,7 +590,8 @@ fn classify_binding_source_sgprs(
         WgslBindingSource::StaticSampler { .. }
         | WgslBindingSource::InlineSampler { .. }
         | WgslBindingSource::RoPack
-        | WgslBindingSource::StSpill => {}
+        | WgslBindingSource::StSpill
+        | WgslBindingSource::IndexChain(_) => {}
     }
 }
 
