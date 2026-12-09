@@ -49,9 +49,9 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
     e.end_active();
     if (!options.dump_targets_at.empty()) dump_note_run_end(e.enc);
     refresh_depth_twins(e.enc, &e, &e);
-    for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
+    for (uint32_t i = 0; i < b.color_count; ++i) {  // a twinned color target (norm16, float -> depth): its twin goes stale
         auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
-        if (cit != textures.end() && cit->second.norm_twin.tex) ++cit->second.depth_gen;
+        if (cit != textures.end() && (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex)) ++cit->second.depth_gen;
     }
     if (b.has_ds && !b.ds.depth_read_only && b.ds.depth_load_op != 0) {
         auto wit = textures.find(b.ds.texture_id);
@@ -377,6 +377,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             note_dispatch_dummies(e);
             ++sub_indirect;
             note_sub_dispatch(e.active_compute, 0, true);
+            note_float_depth_storage_writes(e);
             if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
             if (!options.dump_targets_at.empty()) dump_note_work(e, true);
             alias_post_dispatch(e);
@@ -455,6 +456,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         ++sub_direct;
         note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
         note_dispatch_dummies(e);
+        note_float_depth_storage_writes(e);
         if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
         if (!options.dump_targets_at.empty()) dump_note_work(e, true);
         note_sub_dispatch(e.active_compute, uint64_t{x} * y * z, false);

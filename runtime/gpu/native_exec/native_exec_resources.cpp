@@ -126,6 +126,7 @@ void NativeExecutor::Impl::retire_texture(const TextureEntry& t) {
     retired_tex.add(t.texture, tex_bytes(t.texture));
     for (const TwinSlot& s : t.twins) retired_tex.add(s.tex, tex_bytes(s.tex));
     retired_tex.add(t.norm_twin.tex, tex_bytes(t.norm_twin.tex));
+    retired_tex.add(t.float_depth_twin.tex, tex_bytes(t.float_depth_twin.tex));
 }
 
 // Drops the view_meta / bg_infos entries of destroyed objects. Only between frames (no recorded pass
@@ -690,6 +691,7 @@ void NativeExecutor::Impl::refresh_depth_twins(wgpu::CommandEncoder& enc, const 
         }
     }
     refresh_norm_twins(enc, timer);
+    refresh_float_depth_twins(enc, timer);
 }
 
 wgpu::TextureFormat NativeExecutor::Impl::norm_twin_format(uint32_t comps) const {
@@ -822,6 +824,121 @@ void NativeExecutor::Impl::refresh_norm_twins(wgpu::CommandEncoder& enc, Encoder
         }
         t.norm_twin.gen = t.depth_gen;
         ++stats.norm16_twin_copies;
+    }
+}
+
+// The depth32float twin of float colour texture `id` (created on first need; float_depth_twin_wanted).
+wgpu::Texture NativeExecutor::Impl::float_depth_twin(uint32_t id, TextureEntry& t) {
+    if (t.float_depth_twin.tex) return t.float_depth_twin.tex;
+    wgpu::TextureDescriptor td{};
+    td.dimension = wgpu::TextureDimension::e2D;
+    td.size = {t.geom.width, t.geom.height, t.geom.depth_or_layers};
+    td.format = wgpu::TextureFormat::Depth32Float;
+    td.mipLevelCount = t.geom.mips;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment;
+    t.float_depth_twin.tex = device.CreateTexture(&td);
+    if (t.float_depth_twin.tex) {
+        float_depth_twin_sources.insert(id);
+        t.float_depth_twin.gen = 0;
+        ++stats.float_depth_twins_created;
+    }
+    return t.float_depth_twin.tex;
+}
+
+// Before every pass begins (no pass open): re-copy each stale float -> depth twin, one depth-only pass per
+// mip / layer whose fragment depth is the source texel (float_depth_twin_wgsl).
+void NativeExecutor::Impl::refresh_float_depth_twins(wgpu::CommandEncoder& enc, Encoder* timer) {
+    for (auto sit = float_depth_twin_sources.begin(); sit != float_depth_twin_sources.end();) {
+        auto tit = textures.find(*sit);
+        if (tit == textures.end()) { sit = float_depth_twin_sources.erase(sit); continue; }
+        ++sit;
+        TextureEntry& t = tit->second;
+        if (!t.float_depth_twin.tex || t.float_depth_twin.gen == t.depth_gen) continue;
+        if (!float_depth_copy_pipeline) {
+            wgpu::ShaderSourceWGSL wgsl{};
+            wgsl.code = float_depth_twin_wgsl();
+            wgpu::ShaderModuleDescriptor md{};
+            md.nextInChain = &wgsl;
+            wgpu::ShaderModule mod = device.CreateShaderModule(&md);
+            wgpu::BindGroupLayoutEntry le{};
+            le.binding = 0;
+            le.visibility = wgpu::ShaderStage::Fragment;
+            le.texture.sampleType = wgpu::TextureSampleType::UnfilterableFloat;
+            le.texture.viewDimension = wgpu::TextureViewDimension::e2D;
+            wgpu::BindGroupLayoutDescriptor bgld{};
+            bgld.entryCount = 1;
+            bgld.entries = &le;
+            wgpu::BindGroupLayout bgl = make_bgl(bgld);
+            wgpu::PipelineLayoutDescriptor pld{};
+            pld.bindGroupLayoutCount = 1;
+            pld.bindGroupLayouts = &bgl;
+            wgpu::DepthStencilState ds{};
+            ds.format = wgpu::TextureFormat::Depth32Float;
+            ds.depthWriteEnabled = wgpu::OptionalBool::True;
+            ds.depthCompare = wgpu::CompareFunction::Always;
+            wgpu::FragmentState fs{};
+            fs.module = mod;
+            fs.entryPoint = "fs";
+            wgpu::RenderPipelineDescriptor pd{};
+            pd.layout = make_pl(pld);
+            pd.vertex.module = mod;
+            pd.vertex.entryPoint = "vs";
+            pd.fragment = &fs;
+            pd.depthStencil = &ds;
+            float_depth_copy_pipeline = device.CreateRenderPipeline(&pd);
+            if (!float_depth_copy_pipeline) return;
+        }
+        const wgpu::BindGroupLayout bgl = float_depth_copy_pipeline.GetBindGroupLayout(0);
+        for (uint32_t m = 0; m < t.geom.mips; ++m) {
+            for (uint32_t l = 0; l < t.geom.depth_or_layers; ++l) {
+                wgpu::TextureViewDescriptor sv{};
+                sv.dimension = wgpu::TextureViewDimension::e2D;
+                sv.baseMipLevel = m; sv.mipLevelCount = 1;
+                sv.baseArrayLayer = l; sv.arrayLayerCount = 1;
+                wgpu::TextureViewDescriptor dv = sv;
+                dv.format = wgpu::TextureFormat::Depth32Float;
+                wgpu::BindGroupEntry be{};
+                be.binding = 0;
+                be.textureView = t.texture.CreateView(&sv);
+                wgpu::BindGroupDescriptor bd{};
+                bd.layout = bgl;
+                bd.entryCount = 1;
+                bd.entries = &be;
+                wgpu::RenderPassDepthStencilAttachment da{};
+                da.view = t.float_depth_twin.tex.CreateView(&dv);
+                da.depthLoadOp = wgpu::LoadOp::Clear;
+                da.depthStoreOp = wgpu::StoreOp::Store;
+                da.depthClearValue = 1.0f;
+                wgpu::RenderPassDescriptor rp{};
+                rp.depthStencilAttachment = &da;
+                wgpu::PassTimestampWrites tw{};
+                if (helper_pass(timer, d3d12_guest::GpuHelper::DepthTwin, d3d12_guest::GpuPassKind::Render, &tw))
+                    rp.timestampWrites = &tw;
+                wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
+                pass.SetPipeline(float_depth_copy_pipeline);
+                pass.SetBindGroup(0, device.CreateBindGroup(&bd));
+                pass.Draw(3);
+                pass.End();
+            }
+        }
+        t.float_depth_twin.gen = t.depth_gen;
+        ++stats.float_depth_twin_copies;
+    }
+}
+
+// After a dispatch: a storage write to a texture with a float -> depth twin makes the twin stale (render
+// target writes are counted at their pass, copies and uploads where they land).
+void NativeExecutor::Impl::note_float_depth_storage_writes(const Encoder& e) {
+    if (float_depth_twin_sources.empty()) return;
+    for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
+        if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
+        for (const ResUse& u : e.want[g].usage->m.uses) {
+            if (!u.texture || u.kind != UseKind::StorageTexWrite) continue;
+            for (const uint32_t id : float_depth_twin_sources) {
+                auto tit = textures.find(id);
+                if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
+            }
+        }
     }
 }
 

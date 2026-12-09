@@ -777,6 +777,25 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                         ++stats.bind_group_depth_layout_dummies;
                         use_dummy(*le);
                     }
+                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format == t.geom.format &&
+                           !t.promoted_1d &&
+                           float_depth_twin_wanted(le->subtype, le->multisampled, tex_format, t.sample_count,
+                                                   t.geom.dimension)) {
+                    // a float texture read as depth (a shadow map kept as r32float): its depth32float twin
+                    if (float_depth_twin(e.resource_id, t)) {
+                        wgpu::TextureViewDescriptor vd2 =
+                            twin_view_desc(t, wgpu::TextureFormat::Depth32Float, ev, "float depth twin view");
+                        pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 1u, t.float_depth_twin.tex, vd2);
+                        have = static_cast<bool>(pe.view);
+                        if (have) {
+                            ++stats.float_depth_twin_binds;
+                            desc->read_texs.push_back(e.resource_id);
+                        }
+                    }
+                    if (!have) {
+                        ++stats.bind_group_depth_layout_dummies;
+                        use_dummy(*le);
+                    }
                 } else {
                     pe.view = texture_view(t, vd);
                     if (pe.view) {

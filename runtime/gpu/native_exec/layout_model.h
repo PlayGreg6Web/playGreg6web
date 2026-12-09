@@ -808,6 +808,31 @@ inline std::string depth_twin_wgsl(DepthRead kind, uint8_t src_format) {
            out_ty + " {\n  let d = textureLoad(src, vec2i(pos.xy), 0);\n  return " + expr + ";\n}\n";
 }
 
+// The reverse of a depth twin: a depth layout entry (texture_depth_*, sampled with a comparison sampler)
+// meets a single-sample 2d colour texture that holds depth values as floats. D3D12 SampleCmp reads any
+// float SRV (a shadow map kept in R32_FLOAT), WebGPU only a depth view, so Dawn rejects the bind group
+// ("None of the supported sample types (Float|UnfilterableFloat) ... match the expected sample types
+// (Depth)") and every draw / dispatch with it is skipped. Such a texture is read through a depth32float
+// copy of its first channel (float_depth_twin_wgsl). layout_sample_type: 0 float, 1 unfilterable-float,
+// 2 depth, 3 sint, 4 uint; dimension: the texture's (1 = 2d).
+inline bool float_depth_twin_wanted(uint8_t layout_sample_type, bool layout_multisampled, uint8_t format,
+                                    uint32_t sample_count, uint8_t dimension) {
+    if (layout_sample_type != 2 || layout_multisampled || sample_count != 1 || dimension != 1) return false;
+    return format_valid(format) && !format_is_depth_or_stencil(format) && !format_is_integer(format) &&
+           !format_is_bc(format);
+}
+
+// The float -> depth twin copy shader: one fullscreen triangle per mip / layer whose fragment depth is the
+// source texel's first channel (clamped to the depth range a depth32float attachment stores).
+inline const char* float_depth_twin_wgsl() {
+    return "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+           "  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n"
+           "  return vec4f(p[i], 0.0, 1.0);\n}\n"
+           "@group(0) @binding(0) var src: texture_2d<f32>;\n"
+           "@fragment fn fs(@builtin(position) pos: vec4f) -> @builtin(frag_depth) f32 {\n"
+           "  return clamp(textureLoad(src, vec2i(pos.xy), 0).x, 0.0, 1.0);\n}\n";
+}
+
 struct PickResult {
     enum class Kind : uint8_t { Resource, FallbackSampler, Dummy } kind = Kind::Dummy;
     size_t index = 0;          // Resource: index into the available list

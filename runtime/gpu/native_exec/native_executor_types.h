@@ -608,7 +608,7 @@ struct TextureEntry {
     std::vector<std::pair<uint64_t, wgpu::TextureView>> views;  // by texture_view key, oldest first (at most 64)
     // Views of the depth / norm16 twins as bind groups bind them (twin_view): by twin slot and descriptor.
     struct TwinView {
-        uint32_t slot = 0;  // DepthRead index, or kDepthReadCount for the norm16 twin
+        uint32_t slot = 0;  // DepthRead index, kDepthReadCount for the norm16 twin, + 1 for the float -> depth twin
         wgpu::TextureViewDescriptor desc;
         wgpu::TextureView view;
     };
@@ -616,10 +616,13 @@ struct TextureEntry {
     // Depth twins (color copies of the depth plane bound where a layout entry cannot take a depth
     // view, see depth_twin below): each refreshed when depth_gen moved past its slot's gen.
     std::array<TwinSlot, kDepthReadCount> twins;  // indexed by DepthRead (Twin* kinds only)
-    uint64_t depth_gen = 1;  // bumps on every write to the texture (depth plane, or a norm16 texture's contents)
+    uint64_t depth_gen = 1;  // bumps on every write to the texture (depth plane, or a twinned colour texture's contents)
     // A 16-bit normalized texture (r16unorm & co.) is unfilterable-float to Dawn: a float (filterable) layout
     // entry reads this float copy instead (norm16_twin below), refreshed when depth_gen moved past its gen.
     TwinSlot norm_twin;
+    // A float colour texture bound where a layout entry wants a depth view (a shadow map kept as r32float):
+    // that entry reads this depth32float copy (float_depth_twin below), refreshed when depth_gen moved past its gen.
+    TwinSlot float_depth_twin;
     // refresh_depth_twins' look-ahead found no read of the twins in [from, until) of encoder `enc` at depth_gen
     // `gen`: a later pass boundary of that encoder before `until` skips the scan.
     struct TwinLook {

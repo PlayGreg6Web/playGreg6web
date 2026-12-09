@@ -917,6 +917,16 @@ void test_layout_remap() {
     CHECK(pick_depth_read(4, false, 48, 2, 1, 1, true) == DepthRead::Dummy);  // depth32float has no stencil plane
     CHECK(pick_depth_read(0, false, 22, 0, 1, 1, true) == DepthRead::Dummy &&
           pick_depth_read(0, false, 48, 0, 1, 2, true) == DepthRead::Dummy);
+    // float_depth_twin_wanted(layout type, layout ms, format, samples, dim): a depth entry meets a float colour texture
+    CHECK(float_depth_twin_wanted(2, false, 16, 1, 1) && float_depth_twin_wanted(2, false, 9, 1, 1) &&
+          float_depth_twin_wanted(2, false, 5, 1, 1));  // r32float, r16float, r16unorm
+    CHECK(!float_depth_twin_wanted(0, false, 16, 1, 1) && !float_depth_twin_wanted(1, false, 16, 1, 1));  // float entries
+    CHECK(!float_depth_twin_wanted(2, false, 48, 1, 1) && !float_depth_twin_wanted(2, false, 14, 1, 1) &&
+          !float_depth_twin_wanted(2, false, 50, 1, 1));  // depth32float (direct), r32uint, bc1
+    CHECK(!float_depth_twin_wanted(2, true, 16, 4, 1) && !float_depth_twin_wanted(2, false, 16, 4, 1) &&
+          !float_depth_twin_wanted(2, false, 16, 1, 2) && !float_depth_twin_wanted(2, false, 0, 1, 1));
+    CHECK(std::string(float_depth_twin_wgsl()).find("@builtin(frag_depth) f32") != std::string::npos &&
+          std::string(float_depth_twin_wgsl()).find("texture_2d<f32>") != std::string::npos);
     CHECK(depth_twin_wgsl(DepthRead::TwinU32, 48).find("bitcast<u32>(d)") != std::string::npos);
     CHECK(depth_twin_wgsl(DepthRead::TwinU32, 45).find("65535.0") != std::string::npos);
     CHECK(depth_twin_wgsl(DepthRead::TwinS32, 47).find("@location(0) i32") != std::string::npos &&
