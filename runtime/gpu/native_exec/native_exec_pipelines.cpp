@@ -456,7 +456,15 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
             // Mark actively-requested deferred pipelines hot so pump_deferred builds them before
             // cold pre-created pipelines as soon as a compile slot opens (#3380).
             auto& m = slot.deferred_compute ? deferred_compute : deferred_render;
-            if (auto it = m.find(slot.deferred_id); it != m.end()) it->second.hot = true;
+            if (auto it = m.find(slot.deferred_id); it != m.end()) {
+                it->second.hot = true;
+                // Its shaders go to a worker now, as settle() would: kick_deferred_shaders counts the
+                // ready shaders of every gated pipeline as backlog, so it queues none while the gate is full.
+                if (use_shader_workers) {
+                    if (it->second.a && it->second.a->pending) shader_on_worker(it->second.a);
+                    if (it->second.b && it->second.b->pending) shader_on_worker(it->second.b);
+                }
+            }
             return false;
         }
     }
