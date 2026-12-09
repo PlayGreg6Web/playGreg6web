@@ -18,8 +18,14 @@ DumpCounters NativeExecutor::Impl::dump_counters_now() const {
 }
 
 bool NativeExecutor::Impl::dump_wanted_now() const {
-    return !options.dump_targets_at.empty() &&
-           std::binary_search(options.dump_targets_at.begin(), options.dump_targets_at.end(), frame_count);
+    if (options.dump_targets_at.empty()) return false;
+    if (std::binary_search(options.dump_targets_at.begin(), options.dump_targets_at.end(), frame_count)) return true;
+    if (scene_entered) {
+        const uint64_t next_scene_key = kSceneFrameBit | (scene_frames_seen + 1u);
+        if (std::binary_search(options.dump_targets_at.begin(), options.dump_targets_at.end(), next_scene_key))
+            return true;
+    }
+    return false;
 }
 
 void NativeExecutor::Impl::dump_note_pass(const BeginPassCmd& b) {

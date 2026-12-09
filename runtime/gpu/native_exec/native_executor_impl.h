@@ -28,6 +28,9 @@ struct NativeExecutor::Impl {
     layout_limits::OverLimitTable layout_over_limit;  // pipelines over a limit, by shader hash (note_layout_fit)
     uint64_t fit_dummy_owner = 0;
     uint64_t frame_count = 0;
+    uint64_t scene_frames_seen = 0;        // 1-based frames after first frame with >= kSceneEntryDrawThreshold draws
+    uint64_t scene_frame_draws_start = 0;  // stats.draws at start of current frame
+    bool scene_entered = false;
     std::atomic<bool> lost{false};  // set by Dawn's device-lost callback (any thread)
     bool blob_cache_opened = false;
 

@@ -1772,11 +1772,7 @@ mod tests {
             Some(StageRoPack {
                 group: RO_PACK_BIND_GROUP, binding: RO_PACK_BINDING, direct: Vec::new(), entries: Vec::new(),
             }),
-            Some(StageStSpill {
-                group: ST_SPILL_BIND_GROUP,
-                binding: ST_SPILL_BINDING,
-                entries: Vec::new(),
-            }),
+            Some(StageStSpill { group: ST_SPILL_BIND_GROUP, binding: ST_SPILL_BINDING, entries: Vec::new() }),
             false,
         );
         with_empty.bindings.clear();

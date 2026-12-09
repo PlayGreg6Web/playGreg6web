@@ -172,7 +172,11 @@ inline std::vector<uint8_t> shot_to_rgb8(const uint8_t* src, size_t padded_row, 
 
 // ---- --screenshot-at, paths ----
 
-// "10,50,300" -> sorted unique present indices (0-based, counting presents like the digest). False on junk.
+inline constexpr uint64_t kSceneFrameBit = uint64_t{1} << 62;
+inline constexpr uint64_t kSceneEntryDrawThreshold = 50;
+
+// "10,50,300" or "scene:1,scene:3" -> sorted unique present indices (0-based; `scene:N` encodes
+// `kSceneFrameBit | N` and matches the N-th frame after entering the 3D scene). False on junk.
 inline bool parse_screenshot_at(const std::string& text, std::vector<uint64_t>* out, std::string* error) {
     std::vector<uint64_t> res;
     size_t pos = 0;
@@ -182,13 +186,15 @@ inline bool parse_screenshot_at(const std::string& text, std::vector<uint64_t>* 
         const std::string item = text.substr(pos, end - pos);
         pos = end + 1;
         if (item.empty()) continue;
+        const bool is_scene = item.size() > 6 && item.compare(0, 6, "scene:") == 0;
+        const std::string num = is_scene ? item.substr(6) : item;
         char* tail = nullptr;
-        const unsigned long long v = std::strtoull(item.c_str(), &tail, 10);
-        if (item[0] == '-' || *tail != '\0') {
+        const unsigned long long v = std::strtoull(num.c_str(), &tail, 10);
+        if (num.empty() || num[0] == '-' || *tail != '\0' || (is_scene && (v == 0 || (v & kSceneFrameBit) != 0))) {
             if (error) *error = "--screenshot-at: bad present index '" + item + "'";
             return false;
         }
-        res.push_back(v);
+        res.push_back(is_scene ? (kSceneFrameBit | v) : v);
     }
     std::sort(res.begin(), res.end());
     res.erase(std::unique(res.begin(), res.end()), res.end());

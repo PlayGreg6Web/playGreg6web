@@ -61,6 +61,10 @@ int main() {
     std::vector<uint64_t> v;
     std::string err;
     CHECK(parse_screenshot_at("30,5,5,,100", &v, &err) && v == std::vector<uint64_t>({5, 30, 100}));
+    CHECK(parse_screenshot_at("10,scene:3,scene:1,scene:3", &v, &err) &&
+          v == std::vector<uint64_t>({10, kSceneFrameBit | 1ull, kSceneFrameBit | 3ull}));
+    CHECK(!parse_screenshot_at("scene:", &v, &err) && !err.empty());
+    CHECK(!parse_screenshot_at("scene:0", &v, &err) && !err.empty());
     CHECK(!parse_screenshot_at("5,x", &v, &err) && !err.empty());
     CHECK(!parse_screenshot_at("-1", &v, &err));
 

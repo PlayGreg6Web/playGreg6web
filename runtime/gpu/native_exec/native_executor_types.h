@@ -579,6 +579,7 @@ struct RenderPipelineEntry : AsyncSlot {
 
 struct ComputePipelineEntry : AsyncSlot {
     mutable wgpu::ComputePipeline pipeline;
+    wgpu::BindGroupLayout expected_g0_bgl;  // explicit pipeline layout's group 0 BGL (when not remapped/auto)
     FitDummies fit;
     std::shared_ptr<const ShaderBindingAccess> access;
 };
@@ -858,6 +859,7 @@ struct DeferredPipe {
     ShaderRef a, b;  // vertex + fragment, or compute
     bool replay = false;  // queued by a device-loss recovery's replay: its build counts as a recompile
     bool gated = false;   // held back by the compile cap (not by its shaders)
+    bool hot = false;     // requested by a live draw/dispatch while gated: build before cold pipelines (#3380)
 };
 struct ReflectedLayout {
     wgpu::PipelineLayout pipeline_layout;

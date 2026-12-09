@@ -875,6 +875,10 @@ void NativeExecutor::Impl::present() {
     if (dump) dump_collect(dump);
     if (digest_buf) write_frame_digest(digest_buf, digest_padded_row, digest_w, digest_h, digest_format);
     if (probe_buf) run_probe(probe_buf, probe_row, probe_w, probe_h, probe_rect, target.blit);
+    const uint64_t frame_draws = stats.draws >= scene_frame_draws_start ? stats.draws - scene_frame_draws_start : 0;
+    if (!scene_entered && frame_draws >= kSceneEntryDrawThreshold) scene_entered = true;
+    if (scene_entered) ++scene_frames_seen;
+    scene_frame_draws_start = stats.draws;
     ++frame_count;
     ++stats.frames_submitted;
     {
@@ -915,9 +919,17 @@ ShotFormat NativeExecutor::Impl::shot_format_of(wgpu::TextureFormat f) {
 // last present, or a --screenshot-at index. Consumes the request.
 bool NativeExecutor::Impl::shot_wanted() {
     bool want = window && window->take_screenshot_request();
-    while (shot_next < options.screenshot_at.size() && options.screenshot_at[shot_next] <= frame_count) {
+    while (shot_next < options.screenshot_at.size() && (options.screenshot_at[shot_next] & kSceneFrameBit) == 0 &&
+           options.screenshot_at[shot_next] <= frame_count) {
         if (options.screenshot_at[shot_next] == frame_count) want = true;
         ++shot_next;
+    }
+    const uint64_t frame_draws = stats.draws >= scene_frame_draws_start ? stats.draws - scene_frame_draws_start : 0;
+    if (scene_entered || frame_draws >= kSceneEntryDrawThreshold) {
+        const uint64_t cur_scene_key = kSceneFrameBit | (scene_frames_seen + 1u);
+        if (std::binary_search(options.screenshot_at.begin(), options.screenshot_at.end(), cur_scene_key)) {
+            want = true;
+        }
     }
     return want;
 }

@@ -956,12 +956,30 @@ void NativeExecutor::Impl::watch_dispatch_call(Encoder& e, const wgpu::Buffer* i
 bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
     remap_before_dispatch(e);
     if (invalid_binds_block(e, true)) return false;
+    // Guard against stale group-0 bind groups whose layout does not match the active explicit
+    // compute pipeline layout (Dawn invalidates the entire command buffer on BGL mismatch, #3380).
+    if (e.active_compute && (e.want_mask & 1u) && e.want[0].bg) {
+        if (auto pit = compute_pipelines.find(*e.active_compute);
+            pit != compute_pipelines.end() && pit->second.expected_g0_bgl) {
+            if (const auto& g0 = e.want[0].bg; g0.Get() != nullptr) {
+                auto bit = bg_desc.find(e.want[0].bg_id);
+                if (bit != bg_desc.end() && bit->second && bit->second->layout &&
+                    bit->second->layout.Get() != pit->second.expected_g0_bgl.Get()) {
+                    ++stats.dispatches_skipped;
+                    return false;
+                }
+            }
+        }
+    }
     e.ensure_compute();
     compute_pass_split_before(e);
     time_split_before(e, true);
     restore_compute_pipeline(e);
     bind_compute_fit_dummies(e);
-    flush_binds(e);
+    if (!flush_binds(e)) {
+        ++stats.dispatches_skipped;
+        return false;
+    }
     resolve_buffer_aliases(e);
     if (compute_scope_blocked(e)) {
         alias_post_dispatch(e);

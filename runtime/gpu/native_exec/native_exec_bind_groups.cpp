@@ -796,6 +796,13 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                         ++stats.bind_group_depth_layout_dummies;
                         use_dummy(*le);
                     }
+                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
+                           le->subtype == 2 && !format_is_depth(tex_format)) {
+                    // Non-depth texture not eligible for float_depth_twin (e.g. RGBA8/R8/1D placeholder)
+                    // bound to TextureSampleType::Depth: bind a valid Depth32Float dummy so Dawn does
+                    // not invalidate the entire bind group (#3380).
+                    ++stats.bind_group_depth_layout_dummies;
+                    use_dummy(*le);
                 } else {
                     pe.view = texture_view(t, vd);
                     if (pe.view) {

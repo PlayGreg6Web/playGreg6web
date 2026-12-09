@@ -165,7 +165,8 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
     ResolvedFragmentStage fs_resolved;
     if (fs) {
         ensure_shader(*fs);
-        const bool allow_dual_source = features.dual_source_blending && target_count <= 1;
+        const bool fs_has_blend_src1 = fs->code.find("blend_src(1)") != std::string::npos;
+        const bool allow_dual_source = features.dual_source_blending && target_count <= 1 && fs_has_blend_src1;
         for (uint32_t i = 0; i < target_count; ++i) {
             const GpuColorTargetKey& t = key.color_targets[i];
             if (tcode[i] == 0 || i >= key_target_count || t.format == 0 || !t.blend_enabled) continue;
@@ -451,7 +452,13 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
     const uint64_t allow = pipe_budget.allowance(slot.fullscreen);
     if (allow == 0 && g_gate.cap() && g_gate.full()) {
         if (instance) instance.ProcessEvents();
-        if (g_gate.full()) return false;
+        if (g_gate.full()) {
+            // Mark actively-requested deferred pipelines hot so pump_deferred builds them before
+            // cold pre-created pipelines as soon as a compile slot opens (#3380).
+            auto& m = slot.deferred_compute ? deferred_compute : deferred_render;
+            if (auto it = m.find(slot.deferred_id); it != m.end()) it->second.hot = true;
+            return false;
+        }
     }
     const uint64_t t0 = now_ns();
     const bool built = settle(slot, allow);
@@ -518,7 +525,7 @@ void NativeExecutor::Impl::pump_deferred() {
     drain_worker_errors();
     if (drain_completed_worker_shaders() > 0) evict_cold_shader_modules();
     if (deferred_render.empty() && deferred_compute.empty()) return;
-    if (g_gate.cap() && g_gate.full()) {  // the finished compiles' callbacks arrive on ProcessEvents
+    if (instance) {  // prompt delivery of finished async pipeline callbacks frees g_gate slots
         const uint64_t t = now_ns();
         if (t - gate_events_ns >= 2000000ull) {
             gate_events_ns = t;
@@ -527,24 +534,34 @@ void NativeExecutor::Impl::pump_deferred() {
     }
     const uint64_t done = shader_workers.completed();
     const uint64_t ended = g_gate.ended();
+    if (done == deferred_seen_completed && ended == deferred_seen_ended && g_gate.full()) {
+        return;
+    }
     if (done == deferred_seen_completed && ended == deferred_seen_ended) {
         if (use_shader_workers && deferred_has_pending_shaders && !g_gate.full() &&
             shader_jobs_inflight.load(std::memory_order_relaxed) < kMaxShaderWorkerBacklog) {
             kick_deferred_shaders();
         }
-        return;
+        if (g_gate.full()) return;
     }
     deferred_seen_completed = done;
     deferred_seen_ended = ended;
     std::vector<uint32_t> ids;
-    for (int pass = 0; pass < 2; ++pass) {
-        const bool compute = pass == 1;
-        ids.clear();
-        for (const auto& [id, d] : compute ? deferred_compute : deferred_render)
-            if (shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b)) ids.push_back(id);
-        for (uint32_t id : ids) {
-            if (g_gate.full()) break;  // the rest is retried when a compile ends
-            build_deferred(compute, id);
+    // Build hot (actively-drawn/dispatched) deferred pipelines first across both compute and render
+    // so live 3D lighting/post passes never starve behind cold pre-created pipelines (#3380).
+    for (int prio = 0; prio < 2; ++prio) {
+        const bool want_hot = (prio == 0);
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool compute = want_hot ? (pass == 0) : (pass == 1);
+            ids.clear();
+            for (const auto& [id, d] : compute ? deferred_compute : deferred_render)
+                if (d.hot == want_hot && shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b))
+                    ids.push_back(id);
+            for (uint32_t id : ids) {
+                if (g_gate.full()) break;  // the rest is retried when a compile ends
+                build_deferred(compute, id);
+            }
+            if (g_gate.full()) break;
         }
         if (g_gate.full()) break;
     }
@@ -828,6 +845,9 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
     ComputePipelineEntry ce;
     ce.vs_hash = cs.hash;  // the compute stage's hash (the failure summary groups by it)
     ce.vs_g0_shift = cs.group0_binding_shift;
+    if (!fitted_pl && !reflected_pl && !auto_layout && !auto_meta.remap && pl && !pl->bgls.empty()) {
+        ce.expected_g0_bgl = pl->bgls[0];
+    }
     ce.fit = std::move(fit);
     ce.access = pipeline_access(cs, nullptr);
     if (layout_invalid) {
