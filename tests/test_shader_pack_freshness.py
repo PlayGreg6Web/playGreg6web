@@ -146,6 +146,22 @@ class FreshnessTests(unittest.TestCase):
         other_info = spf.check_pack(other_part, self.d, requirements=REQS, is_ancestor=ancestry({NEW: True}))
         self.assertEqual((other_info["status"], other_info["stale"]), ("unknown", False))
 
+    def test_merged_pack_is_stale_when_an_inherited_source_lacks_a_fix(self):
+        Path(f"{self.pack}.stamp.json").write_text(
+            json.dumps({"schema_version": 1, "git_head": NEW, "source_git_heads": [NEW, OLD]}), encoding="utf-8")
+        info = self.check({NEW: True, OLD: False})
+        self.assertEqual((info["status"], info["stale"], info["missing"]), ("stale", True, ["#1 loop cap"]))
+        self.assertEqual((info["translator_commit"], info["source_commits"], info["stale_commit"]), (NEW, [OLD], OLD))
+        line = spf.warning_line(info)
+        self.assertIn("holds entries built by translator " + OLD[:12], line)
+
+    def test_merged_pack_with_current_sources_is_fresh(self):
+        Path(f"{self.pack}.stamp.json").write_text(
+            json.dumps({"schema_version": 1, "git_head": NEW, "source_git_heads": [OLD]}), encoding="utf-8")
+        self.assertEqual(self.check({NEW: True, OLD: True})["status"], "fresh")
+        # A source commit this checkout lacks makes the verdict unknown, not stale.
+        self.assertEqual(self.check({NEW: True, OLD: None})["status"], "unknown")
+
     def test_stamp_without_git_head_falls_back_to_build_info(self):
         Path(f"{self.pack}.stamp.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
         self.build_info(commit=NEW, final=str(self.pack))

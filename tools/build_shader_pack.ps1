@@ -201,7 +201,7 @@ try {
         if ($MergeWith.Count -gt 0) {
             $dryMerged = Join-Path $OutDir "merged.wgsl.pack"
             Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
-            Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
+            Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage --merged-from $pack $($MergeWith -join ' ')$stampFlag"
         }
         $dryLists = @($resolvedPrewarmLists)
         for ($i = 0; $i -lt $resolvedPrewarmProfiles.Count; $i++) {
@@ -240,7 +240,8 @@ try {
         $final = Join-Path $OutDir "merged.wgsl.pack"
         & python tools/merge_wgsl_packs.py $pack @MergeWith --out $final --prefer-first --verify
         if ($LASTEXITCODE -ne 0) { throw "merge_wgsl_packs failed (exit $LASTEXITCODE)" }
-        $mergedStampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $final, "--repo", $repo, "--emit-interstage")
+        $mergedStampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $final, "--repo", $repo, "--emit-interstage",
+                             "--merged-from", $pack) + $MergeWith
         if ($Manifest) { $mergedStampArgs += "--manifest-used" }
         & python @mergedStampArgs
         if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }

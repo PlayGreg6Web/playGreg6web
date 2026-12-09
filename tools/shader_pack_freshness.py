@@ -2,11 +2,12 @@
 """Detects shader packs built by a translator older than the fixes the boot tools need.
 
 A pack records the commit of the translator that built it (`<pack>.stamp.json` `git_head`, written by
-tools/build_shader_pack.ps1; `build-info.json` `commit` next to the pack as a fallback). The pack itself carries no
-feature marker, so a pack is current when that commit descends from every commit in `REQUIRED_FIXES`
-(`git merge-base --is-ancestor <fix> <pack commit>`). A pack built before such a fix can hang the GPU
-(`gpu_device_lost`), so the boot tools warn about it, record `shader_pack.stale` in the boot report, and
-tools/boot_ab.py refuses perf pairs on it unless `--allow-stale-pack`.
+tools/build_shader_pack.ps1; `build-info.json` `commit` next to the pack as a fallback). A merged (delta) pack also
+records `source_git_heads`: the translator commits of the packs merged into it, since it keeps their entries for every
+stage the delta did not rebuild. The pack itself carries no feature marker, so a pack is current when each of those
+commits descends from every commit in `REQUIRED_FIXES` (`git merge-base --is-ancestor <fix> <pack commit>`). A pack
+built before such a fix can hang the GPU (`gpu_device_lost`) or render wrong, so the boot tools warn about it, record
+`shader_pack.stale` in the boot report, and tools/boot_ab.py refuses perf pairs on it unless `--allow-stale-pack`.
 
 Statuses: `fresh`; `stale` (the translator commit is known and lacks a required fix); `unknown` (no stamp, no
 commit, or a commit this checkout does not have: not stale, only noted).
@@ -33,6 +34,9 @@ REPO = Path(__file__).resolve().parent.parent
 REQUIRED_FIXES: tuple[tuple[str, str], ...] = (
     ("fd3576a7cd9415577740d7a783925e125b7aba49",
      "#2651 shared nested-loop step budget (older packs can hang the GPU: gpu_device_lost)"),
+    ("21ac50d5890dbdd957840f86ffff425222f84f6d",
+     "#3130 EXEC-mask predication (older packs run inactive-lane writes on every lane: the deferred lighting"
+     " vertex shaders cull all their tiles, so the lit target stays black)"),
 )
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -107,6 +111,13 @@ def translator_commit(pack: Path) -> tuple[str | None, str | None]:
     return None, None
 
 
+def source_commits(pack: Path) -> list[str]:
+    """Translator commits of the packs merged into `pack` (its stamp's `source_git_heads`)."""
+    stamp = _read_json(Path(f"{pack}.stamp.json")) or _read_json(Path(pack).with_suffix(".stamp.json")) or {}
+    heads = stamp.get("source_git_heads")
+    return [sha for sha in (_sha(h) for h in heads) if sha] if isinstance(heads, list) else []
+
+
 def git_is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool | None:
     """True/False from `git merge-base --is-ancestor`; None when git or one of the commits is unavailable."""
     repo_str = str(Path(repo))
@@ -144,7 +155,16 @@ def check_pack(pack: Path, repo: Path = REPO, *, allow_stale: bool = False,
     if commit is None:
         info["reason"] = "no stamp or build-info with the translator commit"
         return info
-    verdicts = [(label, is_ancestor(repo, fix, commit)) for fix, label in requirements]
+    commits = [commit] + [c for c in source_commits(pack) if c != commit]
+    if len(commits) > 1:
+        info["source_commits"] = commits[1:]
+    verdicts = []
+    for fix, label in requirements:
+        oks = [(c, is_ancestor(repo, fix, c)) for c in commits]
+        lacking = [c for c, ok in oks if ok is False]
+        if lacking and "stale_commit" not in info:
+            info["stale_commit"] = lacking[0]
+        verdicts.append((label, False if lacking else None if any(ok is None for _, ok in oks) else True))
     info["missing"] = [label for label, ok in verdicts if ok is False]
     if info["missing"]:
         info["status"], info["stale"] = "stale", True
@@ -159,9 +179,10 @@ def warning_line(info: dict[str, Any] | None, prefix: str = "[pack]") -> str | N
     """One line for the console / digest; None for a fresh pack."""
     if not info or info.get("status") == "fresh":
         return None
-    name, commit = info.get("name"), (info.get("translator_commit") or "")[:12]
+    name, commit = info.get("name"), (info.get("stale_commit") or info.get("translator_commit") or "")[:12]
     if info.get("stale"):
-        text = (f"{prefix} WARNING: shader pack {name} was built by translator {commit} without "
+        built = "holds entries built by" if info.get("stale_commit") != info.get("translator_commit") else "was built by"
+        text = (f"{prefix} WARNING: shader pack {name} {built} translator {commit} without "
                 + "; ".join(info["missing"]) + ". Rebuild it (tools\\build_shader_pack.ps1)")
         return text + (" (--allow-stale-pack: accepted)." if info.get("allow_stale") else
                        " or pass --allow-stale-pack to accept it.")

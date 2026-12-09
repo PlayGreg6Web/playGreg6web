@@ -518,6 +518,37 @@ class TestArtifactStamps(unittest.TestCase):
         self.assertEqual(rep_corrupt["stage"].get("stampError"), "corrupt stamp JSON")
         self.assertIn("corrupt stamp JSON", rep_corrupt["warning"] or "")
 
+    def test_merged_pack_stamp_records_the_source_packs_translator_commits(self) -> None:
+        repo = _init_temp_git_repo(self.base / "repo")
+        packs = repo / "work" / "packs"
+        packs.mkdir(parents=True)
+        old, older, unstamped = "1" * 40, "2" * 40, packs / "plain.wgsl.pack"
+        base = packs / "base.wgsl.pack"
+        base.write_bytes(b"WGPK")
+        Path(f"{base}.stamp.json").write_text(
+            json.dumps({"schema_version": 1, "git_head": old, "source_git_heads": [older, old, "garbage"]}),
+            encoding="utf-8",
+        )
+        unstamped.write_bytes(b"WGPK")
+        part = packs / "std.wgsl.pack"
+        part.write_bytes(b"WGPK")
+        artifact_stamps.write_shader_pack_stamp(part, repo_root=repo, manifest_used=True)
+        head = json.loads(Path(f"{part}.stamp.json").read_text(encoding="utf-8"))["git_head"]
+
+        merged = packs / "merged.wgsl.pack"
+        merged.write_bytes(b"WGPK")
+        rc = artifact_stamps.main(["write-shader-stamp", "--pack", str(merged), "--repo", str(repo),
+                                   "--merged-from", str(part), str(base), str(unstamped), "--manifest-used"])
+        self.assertEqual(rc, 0)
+        doc = json.loads(Path(f"{merged}.stamp.json").read_text(encoding="utf-8"))
+        # Every input commit once, inherited ones included; unstamped inputs and garbage are skipped.
+        self.assertEqual(doc["source_git_heads"], [head, old, older])
+        self.assertTrue(doc["manifest_used"])
+        self._assert_no_host_paths(doc, repo)
+
+        # A plain (unmerged) pack records none.
+        self.assertNotIn("source_git_heads", json.loads(Path(f"{part}.stamp.json").read_text(encoding="utf-8")))
+
 
 @unittest.skipUnless(
     sys.platform == "win32" and shutil.which("powershell") is not None,

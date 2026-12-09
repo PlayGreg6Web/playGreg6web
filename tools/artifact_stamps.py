@@ -486,6 +486,22 @@ def write_interstage_sidecar_if_present(pack_path: Path) -> Path | None:
     return out_path
 
 
+def merged_source_git_heads(sources: Sequence[Path]) -> list[str]:
+    """Translator commits of every entry a merged pack can hold: each source pack's stamp `git_head` and the
+    `source_git_heads` it inherited (a delta merged onto an older merge keeps that older merge's entries)."""
+    heads: list[str] = []
+    for source in sources:
+        stamp, _err = _read_stamp_json(shader_pack_stamp_path(Path(source)))
+        if not stamp:
+            continue
+        inherited = stamp.get("source_git_heads")
+        for head in [stamp.get("git_head"), *(inherited if isinstance(inherited, list) else [])]:
+            sha = _clean_sha(head)
+            if sha and sha not in heads:
+                heads.append(sha)
+    return heads
+
+
 def write_shader_pack_stamp(
     pack_path: Path,
     repo_root: Path | None = None,
@@ -494,10 +510,12 @@ def write_shader_pack_stamp(
     allow_no_manifest: bool = False,
     delta_pack: bool | None = None,
     merged: bool | None = None,
+    merged_from: Sequence[Path] = (),
     built_at: str | None = None,
     git_runner: GitRunner | None = None,
 ) -> Path:
-    """Write `<pack>.stamp.json` next to a built `.wgsl.pack` file."""
+    """Write `<pack>.stamp.json` next to a built `.wgsl.pack` file. `merged_from`: the packs merged into it, whose
+    translator commits are recorded as `source_git_heads` (tools/shader_pack_freshness.py checks each)."""
     effective_repo = repo_root if repo_root is not None else DEFAULT_REPO_ROOT
     stamp_file = shader_pack_stamp_path(pack_path)
     git_state = get_git_tree_state(effective_repo, stages=("shaders",), git_runner=git_runner)
@@ -519,6 +537,9 @@ def write_shader_pack_stamp(
         payload["delta_pack"] = True
     if effective_merged:
         payload["merged"] = True
+    source_heads = merged_source_git_heads(merged_from)
+    if source_heads:
+        payload["source_git_heads"] = source_heads
     if git_state["dirty_digests"]["shaders"] is not None:
         payload["shaders_dirty_digest"] = git_state["dirty_digests"]["shaders"]
     return _atomic_write_json(stamp_file, payload)
@@ -1292,6 +1313,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Record that the pack was built via a delta allowlist (-FromReport / --only-hashes-file).",
     )
     p_shader.add_argument(
+        "--merged-from",
+        type=Path,
+        nargs="+",
+        default=[],
+        help="Packs merged into --pack: their translator commits are recorded as source_git_heads.",
+    )
+    p_shader.add_argument(
         "--emit-interstage",
         action="store_true",
         help="Also generate <pack>.interstage.json from <pack>.reflect.json when present.",
@@ -1354,6 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest_used=bool(args.manifest_used),
             allow_no_manifest=bool(args.allow_no_manifest),
             delta_pack=args.delta_pack,
+            merged_from=args.merged_from,
         )
         print(f"[stamp] wrote {out.name}")
         if args.emit_interstage:
