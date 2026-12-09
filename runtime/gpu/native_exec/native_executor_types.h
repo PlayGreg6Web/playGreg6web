@@ -534,6 +534,9 @@ struct AsyncSlot {
     // pipelines it rebuilds by it (recovery_replay_model.h).
     mutable uint64_t use_last = 0;
     mutable uint64_t use_count = 0;
+    // A mesh stage dispatch (compute: writes the mesh output) or a mesh draw (render: reads it);
+    // mesh_output_model.h.
+    bool mesh_output = false;
 };
 
 // Attachment formats (format codes) and sample count of the render pass a draw goes into. A render

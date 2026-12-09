@@ -1,5 +1,6 @@
 #pragma once
 // Private definition of NativeExecutor::Impl shared by native_exec_*.cpp translation units.
+#include "gpu/native_exec/mesh_output_model.h"
 #include "gpu/native_exec/native_executor_types.h"
 
 namespace playgta6::gpu::native_exec {
@@ -1241,6 +1242,9 @@ struct NativeExecutor::Impl {
     void remap_before_dispatch(Encoder& e);
     void note_pipeline_outcome(const Encoder& e, PipelineDrawTable::Outcome outcome, bool dispatch);
     bool dispatch_pipeline_skipped(Encoder& e);
+    // Feeds the mesh output gate (mesh_output_model.h) with a dispatch that ran or was dropped.
+    void note_mesh_output_dispatch(const Encoder& e, bool ran);
+    MeshOutputGate mesh_output_gate;
     std::unordered_map<uint64_t, uint64_t> watch_calls;       // compute hash -> dispatches seen
     std::unordered_map<std::string, uint64_t> watch_digests;  // "<hash> <binding label>" -> last read-back digest
     uint32_t watch_buffer_id(const wgpu::Buffer& b) const;
