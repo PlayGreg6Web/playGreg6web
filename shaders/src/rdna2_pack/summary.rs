@@ -190,6 +190,10 @@ fn write_entry_json(out: &mut String, entry: &Rdna2PackEntrySummary, trailing_co
         out.push_str(",\n      \"st_spill\": ");
         sp.write_json(out, "      ");
     }
+    if let Some(ref dh) = entry.dyn_heap {
+        out.push_str(",\n      \"dyn_heap\": ");
+        dh.write_json(out);
+    }
     out.push('\n');
     if trailing_comma {
         out.push_str("    },\n");

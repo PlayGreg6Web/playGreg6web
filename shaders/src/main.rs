@@ -101,8 +101,9 @@ enum Command {
         wave_mode: WaveEmulMode,
         best_effort: bool,
         strict_barriers: bool,
-        tint_robust_indexing: bool,
         bisect: ShaderBisectOptions,
+        /// `--target`: Some(true) browser, Some(false) native, None not given.
+        browser_target: Option<bool>,
         max_wgsl_bytes: Option<usize>,
         max_pack_bytes: Option<u64>,
         budget_order: BudgetOrder,
@@ -498,8 +499,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut wave_mode = WaveEmulMode::WorkgroupLds;
             let mut best_effort = false;
             let mut strict_barriers = false;
-            let mut tint_robust_indexing = false;
             let mut bisect = ShaderBisectOptions::default();
+            let mut browser_target = None;
             let mut max_wgsl_bytes: Option<usize> = None;
             let mut max_pack_bytes: Option<u64> = None;
             let mut budget_order = BudgetOrder::HashOrder;
@@ -549,9 +550,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     "--strict-barriers" => strict_barriers = true,
                     "--target" => {
                         i += 1;
-                        tint_robust_indexing = match args.get(i).map(String::as_str) {
-                            Some("browser") => true,
-                            Some("native") => false,
+                        browser_target = match args.get(i).map(String::as_str) {
+                            Some("browser") => Some(true),
+                            Some("native") => Some(false),
                             v => return Err(format!("--target expects browser|native, got {v:?}")),
                         };
                     }
@@ -688,7 +689,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 wave_mode,
                 best_effort,
                 strict_barriers,
-                tint_robust_indexing, bisect,
+                bisect,
+                browser_target,
                 max_wgsl_bytes,
                 max_pack_bytes,
                 budget_order,
@@ -1607,7 +1609,8 @@ fn main() -> ExitCode {
             wave_mode,
             best_effort,
             strict_barriers,
-            tint_robust_indexing, bisect,
+            bisect,
+            browser_target,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -1676,7 +1679,8 @@ fn main() -> ExitCode {
             };
             options.translate.wave_emul_mode = wave_mode;
             options.translate.strict_barrier_uniformity = strict_barriers;
-            options.translate.tint_robust_indexing = tint_robust_indexing;
+            options.translate.tint_robust_indexing = browser_target == Some(true);
+            options.translate.dyn_heap = browser_target == Some(false);  // only the native runtime has the dyn_heap view
             options.translate.bisect = bisect;
             match run_pack_rdna2(
                 input_dir.as_deref(),
@@ -2501,7 +2505,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2532,7 +2537,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2579,7 +2585,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: true,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: Some(262_144),
                 max_pack_bytes: Some(536_870_912),
                 budget_order: BudgetOrder::SmallestFirst,
@@ -2614,7 +2621,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::ManifestOrder,
@@ -2647,7 +2655,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2681,7 +2690,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2714,7 +2724,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2748,7 +2759,8 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                tint_robust_indexing: false, bisect: ShaderBisectOptions::default(),
+                bisect: ShaderBisectOptions::default(),
+                browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -3751,7 +3763,8 @@ use playgta6_shaders::pack::{
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            tint_robust_indexing: _, bisect: _,
+            bisect,
+            browser_target: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -3883,7 +3896,8 @@ use playgta6_shaders::pack::{
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            tint_robust_indexing: _, bisect: _,
+            bisect,
+            browser_target: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -4042,7 +4056,8 @@ use playgta6_shaders::pack::{
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            tint_robust_indexing: _, bisect: _,
+            bisect,
+            browser_target: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -4161,7 +4176,8 @@ use playgta6_shaders::pack::{
                 wave_mode: _,
                 best_effort,
                 strict_barriers: _,
-                tint_robust_indexing: _, bisect: _,
+                bisect,
+                browser_target: _,
                 max_wgsl_bytes,
                 max_pack_bytes,
                 budget_order,
