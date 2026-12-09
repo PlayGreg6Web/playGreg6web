@@ -1045,3 +1045,37 @@ fn manifest_missing_varying_lists_all_pairs_in_strict_and_records_each_vs_in_bes
         assert_eq!(failed, want);
     }
 }
+
+#[test]
+fn infers_compressed_mrt_uint_and_sint_from_v_cvt_pk_u16_u32_and_i16_i32() {
+    let enc_vop3 = |op: u16, vdst: u8, src0: u16, src1: u16| -> [u32; 2] {
+        let w0 = (0b110101u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(vdst);
+        let w1 = u32::from(src0 & 0x1FF) | (u32::from(src1 & 0x1FF) << 9);
+        [w0, w1]
+    };
+
+    // Fragment shader without DXBC OSGN metadata:
+    //   mrt0: uncompressed f32 (stays vec4<f32>)
+    //   mrt1: compressed v_cvt_pk_u16_u32 (0x36A) -> statically inferred vec4<u32>
+    //   mrt2: compressed v_cvt_pk_i16_i32 (0x36B) -> statically inferred vec4<i32>
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_vop1_mov_imm(5, 0x3F80_0000)); // v5 = 1.0f
+    words.extend_from_slice(&enc_vop1_mov_imm(7, 42));          // v7 = 42u
+    words.extend_from_slice(&enc_vop1_mov_imm(8, (-7i32) as u32)); // v8 = -7i
+    words.extend_from_slice(&enc_vop3(0x36A, 9, 256 + 7, 128)); // v_cvt_pk_u16_u32 v9, v7, 0
+    words.extend_from_slice(&enc_vop3(0x36B, 10, 256 + 8, 128)); // v_cvt_pk_i16_i32 v10, v8, 0
+    words.extend_from_slice(&enc_exp(0, 0x1, false, false, false, [5, 0, 0, 0]));
+    words.extend_from_slice(&enc_exp(1, 0x3, true, false, false, [9, 0, 0, 0]));
+    words.extend_from_slice(&enc_exp(2, 0x3, true, true, true, [10, 0, 0, 0]));
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Pixel,
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts).expect("translate");
+    assert_wgsl_valid(&out.wgsl);
+    assert!(out.wgsl.contains("@location(0) mrt_0_: vec4<f32>"), "{}", out.wgsl);
+    assert!(out.wgsl.contains("@location(1) mrt_1_: vec4<u32>"), "{}", out.wgsl);
+    assert!(out.wgsl.contains("@location(2) mrt_2_: vec4<i32>"), "{}", out.wgsl);
+}

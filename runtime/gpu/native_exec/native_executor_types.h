@@ -123,7 +123,12 @@ extern PurgeAwareGate g_gate;
 extern std::atomic<bool> g_shader_jobs_stop;
 extern std::atomic<uint64_t> g_slot_timeouts;
 extern std::atomic<uint32_t> g_huge_compiles_inflight;
+// Dawn's default AsyncWorkerThreadPool has 2 worker threads: keep at most 1 >=128 KiB DXC
+// compile in flight so Dawn's 2nd worker thread always stays free for fast / blob-cached shaders.
 constexpr uint64_t kHugeShaderBytes = 128u * 1024u;
+// Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
+// busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
+constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;
 constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
 constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
 extern CompileBudget g_budget;

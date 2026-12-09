@@ -1235,3 +1235,47 @@ fn record_vop2_like_evidence(
     }
     add_sgpr_src[usize::from(vdst)] = next_add_src;
 }
+
+/// Statically infers `MrtOutputType::Uint` / `Sint` for compressed `exp mrtN ... compr` exports
+/// lacking DXBC OSGN metadata when every enabled VGPR is unambiguously packed by
+/// `v_cvt_pk_u16_u32` (VOP3 `0x36A`) or `v_cvt_pk_i16_i32` (VOP3 `0x36B`).
+pub(super) fn infer_compr_mrt_types(
+    active: &[Rdna2Instruction],
+    ps_mrt_types: &mut std::collections::BTreeMap<u8, super::MrtOutputType>,
+) {
+    use crate::rdna2::Rdna2ExportTarget;
+    use super::MrtOutputType;
+
+    // 0 = none, 1 = uint, 2 = sint, 3 = conflict
+    let mut mrt_vote = [0u8; 8];
+    for (idx, inst) in active.iter().enumerate() {
+        let Rdna2Detail::Exp { target: Rdna2ExportTarget::Mrt(n), en, compr, vsrc, .. } = &inst.detail else { continue };
+        if *n >= 8 || ps_mrt_types.contains_key(n) { continue; }
+        let slot = usize::from(*n);
+        if !*compr { mrt_vote[slot] = 3; continue; }
+        let mut regs = [None::<u8>; 2];
+        if (*en & 0b0001) != 0 { regs[0] = Some(vsrc[0]); }
+        if (*en & 0b0100) != 0 { regs[1] = Some(vsrc[1]); }
+        for reg in regs.into_iter().flatten() {
+            let mut found = 3u8;
+            for j in (idx.saturating_sub(32)..idx).rev() {
+                let prev = &active[j].detail;
+                if matches!(prev, Rdna2Detail::Sopp { op: 0x02..=0x09 | 0x17..=0x1A, .. }) { break; }
+                let (vdst, kind) = match prev {
+                    Rdna2Detail::Vop3 { op: 0x36A, vdst, .. } => (Some(*vdst), 1u8),
+                    Rdna2Detail::Vop3 { op: 0x36B, vdst, .. } => (Some(*vdst), 2u8),
+                    Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop2 { vdst, .. }
+                    | Rdna2Detail::Vop3 { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. }
+                    | Rdna2Detail::Ds { vdst, .. } | Rdna2Detail::Flat { vdst, .. } => (Some(*vdst), 3u8),
+                    _ => (None, 0u8),
+                };
+                if vdst == Some(reg) { found = kind; break; }
+            }
+            mrt_vote[slot] = match (mrt_vote[slot], found) { (0, k) => k, (a, b) if a == b => a, _ => 3 };
+        }
+    }
+    for (n, &vote) in mrt_vote.iter().enumerate() {
+        if vote == 1 { ps_mrt_types.insert(n as u8, MrtOutputType::Uint); }
+        else if vote == 2 { ps_mrt_types.insert(n as u8, MrtOutputType::Sint); }
+    }
+}

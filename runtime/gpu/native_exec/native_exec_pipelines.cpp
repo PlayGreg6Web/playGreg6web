@@ -32,20 +32,30 @@ bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
         return s->worker_code_bytes ? s->worker_code_bytes : s->code.size();
     };
     const bool synthetic = vs && vs->hash == 0 && (!fs || fs->hash == 0);
-    const bool huge_busy = options.async_pipelines && !replaying &&
-                           (stage_bytes(vs) + stage_bytes(fs) >= kHugeShaderBytes) &&
+    const uint64_t total_bytes = stage_bytes(vs) + stage_bytes(fs);
+    const bool async_queue_busy =
+        g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
+        g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
+    const bool fast_sync = options.async_pipelines && !replaying && async_queue_busy &&
+                           (synthetic || total_bytes <= kTinySyncShaderBytes);
+    const bool huge_busy = options.async_pipelines && !replaying && (total_bytes >= kHugeShaderBytes) &&
                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u;
-    const bool gated = !synthetic && !vs_inflight && !fs_inflight && (compile_gated() || huge_busy);
+    const bool gated = !synthetic && !fast_sync && !vs_inflight && !fs_inflight && (compile_gated() || huge_busy);
     bool vs_away = vs_inflight;
     bool fs_away = fs_inflight;
-    if (!gated && !backlog_full) {
+    if (fast_sync) {
+        if (vs_inflight) shader_here_now(vs);
+        if (fs_inflight) shader_here_now(fs);
+        vs_away = false;
+        fs_away = false;
+    } else if (!gated && !backlog_full) {
         vs_away = shader_on_worker(vs);
         fs_away = shader_on_worker(fs);
     } else {
         if (!vs_pending && !vs_inflight) shader_on_worker(vs);
         if (!fs_pending && !fs_inflight) shader_on_worker(fs);
     }
-    if (vs_away || fs_away || gated || backlog_full) {
+    if (!fast_sync && (vs_away || fs_away || gated || backlog_full)) {
         // Built once both shaders are ready and a compile slot is free (pump_deferred / a draw that needs it
         // within budget).
         RenderPipelineEntry e;
@@ -330,7 +340,16 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
         e.failed = true;  // never created; draws using it are skipped (pipeline_failed_skips)
         e.pipeline = error_render_placeholder();
         ++stats.invalid_pipelines;
-    } else if (options.async_pipelines) {
+    } else if (options.async_pipelines && [&] {
+                   const uint64_t total_bytes =
+                       (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
+                       (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
+                   const bool synthetic = vs.hash == 0 && (!fs || fs->hash == 0);
+                   const bool async_queue_busy =
+                       g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
+                       g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
+                   return !(async_queue_busy && (synthetic || total_bytes <= kTinySyncShaderBytes));
+               }()) {
         const uint64_t total_bytes = (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
                                      (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
         create_render_async(rd, &e, total_bytes >= kHugeShaderBytes);
@@ -837,16 +856,24 @@ bool NativeExecutor::Impl::create_compute_pipeline2(const Packet& p) {
         cs_pending && shader_jobs_inflight.load(std::memory_order_relaxed) >= kMaxShaderWorkerBacklog;
     const uint64_t cs_bytes = cs ? (cs->worker_code_bytes ? cs->worker_code_bytes : cs->code.size()) : 0u;
     const bool synthetic = cs && cs->hash == 0;
+    const bool async_queue_busy =
+        g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
+        g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
+    const bool fast_sync = options.async_pipelines && !replaying && async_queue_busy &&
+                           (synthetic || cs_bytes <= kTinySyncShaderBytes);
     const bool huge_busy = options.async_pipelines && !replaying && cs_bytes >= kHugeShaderBytes &&
                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u;
-    const bool gated = !synthetic && !cs_inflight && (compile_gated() || huge_busy);
+    const bool gated = !synthetic && !fast_sync && !cs_inflight && (compile_gated() || huge_busy);
     bool cs_away = cs_inflight;
-    if (!gated && !backlog_full) {
+    if (fast_sync) {
+        if (cs_inflight) shader_here_now(cs);
+        cs_away = false;
+    } else if (!gated && !backlog_full) {
         cs_away = shader_on_worker(cs);
     } else if (!cs_pending && !cs_inflight) {
         shader_on_worker(cs);
     }
-    if (cs_away || gated || backlog_full) {
+    if (!fast_sync && (cs_away || gated || backlog_full)) {
         ComputePipelineEntry ce;
         ce.pending = std::make_shared<PendingPipe>();
         ce.deferred = true;
@@ -920,7 +947,13 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
         ce.failed = true;  // never created; dispatches using it are skipped
         ce.pipeline = error_compute_placeholder();
         ++stats.invalid_pipelines;
-    } else if (options.async_pipelines) {
+    } else if (options.async_pipelines && [&] {
+                   const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
+                   const bool async_queue_busy =
+                       g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
+                       g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
+                   return !(async_queue_busy && (cs.hash == 0 || cs_bytes <= kTinySyncShaderBytes));
+               }()) {
         const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
         create_compute_async(cd, &ce, cs_bytes >= kHugeShaderBytes);
     } else if (!created_valid([&] {

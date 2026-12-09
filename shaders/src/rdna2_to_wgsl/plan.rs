@@ -2710,16 +2710,14 @@ pub(super) fn plan_program(
             vs_param_set.insert(MAX_INTER_STAGE_LOCATIONS);
         }
     }
-    let ps_mrt_types: BTreeMap<u8, MrtOutputType> = if stage == ShaderStage::Fragment {
-        options
-            .ps_mrt_types
-            .iter()
-            .filter(|&(&mrt, _)| mrt < MAX_WEBGPU_MRTS)
-            .map(|(&mrt, &ty)| (mrt, ty))
-            .collect()
+    let mut ps_mrt_types: BTreeMap<u8, MrtOutputType> = if stage == ShaderStage::Fragment {
+        options.ps_mrt_types.iter().filter(|&(&mrt, _)| mrt < MAX_WEBGPU_MRTS).map(|(&m, &t)| (m, t)).collect()
     } else {
         BTreeMap::new()
     };
+    if stage == ShaderStage::Fragment {
+        super::frag_inputs::infer_compr_mrt_types(active, &mut ps_mrt_types);
+    }
 
     // Canonicalize duplicate/aliased descriptor keys before finalizing resource slot plans:
     // - Power-of-two `stride == 1 << shift` vs `stride == 0` in CBV/lane-indexed heaps

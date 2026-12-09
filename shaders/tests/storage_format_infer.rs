@@ -633,3 +633,37 @@ fn clean_integer_arithmetic_on_1ch_d32_still_infers_r32uint() {
         &enc_vop3(0x365, 8, 193, 128, 0),
     );
 }
+
+#[test]
+fn splatted_4ch_int_store_infers_r32_while_float_splat_stays_rgba8unorm() {
+    // 1) AMD DXC lowers `RWTexture2D<uint>` stores as `v_mov_b32 v9..v11, v8; image_store v[8:11], ..., dmask:0xf`.
+    let mut u32_splat = uav_preamble();
+    u32_splat.push(enc_vop2(0x25, 8, 128 + 5, 0)); // v_add_nc_u32 v8, 5, v0
+    u32_splat.push(enc_vop1(0x01, 9, 256 + 8));    // v_mov_b32 v9, v8
+    u32_splat.push(enc_vop1(0x01, 10, 256 + 8));   // v_mov_b32 v10, v8
+    u32_splat.push(enc_vop1(0x01, 11, 256 + 8));   // v_mov_b32 v11, v8
+    u32_splat.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    u32_splat.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&u32_splat, BTreeMap::new(), StorageFormat::R32Uint, "r32uint");
+
+    // 2) Signed integer splat (`v_cvt_i32_f32` -> splatted v8..v11) infers `r32sint`.
+    let mut i32_splat = uav_preamble();
+    i32_splat.push(enc_vop1(0x06, 6, 256));        // v_cvt_f32_u32 v6, v0
+    i32_splat.push(enc_vop1(0x08, 8, 256 + 6));    // v_cvt_i32_f32 v8, v6
+    i32_splat.push(enc_vop1(0x01, 9, 256 + 8));
+    i32_splat.push(enc_vop1(0x01, 10, 256 + 8));
+    i32_splat.push(enc_vop1(0x01, 11, 256 + 8));
+    i32_splat.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    i32_splat.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&i32_splat, BTreeMap::new(), StorageFormat::R32Sint, "r32sint");
+
+    // 3) Float splat (`v_cvt_f32_u32` -> splatted v8..v11) must stay `rgba8unorm` (never forced R32*).
+    let mut f32_splat = uav_preamble();
+    f32_splat.push(enc_vop1(0x06, 8, 256));        // v_cvt_f32_u32 v8, v0
+    f32_splat.push(enc_vop1(0x01, 9, 256 + 8));
+    f32_splat.push(enc_vop1(0x01, 10, 256 + 8));
+    f32_splat.push(enc_vop1(0x01, 11, 256 + 8));
+    f32_splat.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    f32_splat.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&f32_splat, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+}

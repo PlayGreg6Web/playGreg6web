@@ -1020,8 +1020,25 @@ bool NativeExecutor::Impl::set_bind_group2(const Packet& p) {
     if (auto uit = bg_usage.find(h.bind_group_id); uit != bg_usage.end()) c.usage = uit->second;
     const uint32_t zero_mask = c.desc ? c.desc->zero_dyn_mask : 0u;
     for (uint32_t i = 0; i < h.dynamic_offset_count; ++i) {
-        const uint32_t off = read_payload<uint32_t>(p, 16 + size_t{i} * 4);
-        c.offsets.push_back((i < 32 && (zero_mask & (uint32_t{1} << i)) != 0) ? 0u : off);
+        uint32_t off = read_payload<uint32_t>(p, 16 + size_t{i} * 4);
+        if (i < 32 && (zero_mask & (uint32_t{1} << i)) != 0) {
+            off = 0u;
+        } else if (c.desc) {
+            // Clamp OOB dynamic offsets to the buffer's valid 256-byte-aligned range so a single
+            // stale/wrapped root offset cannot invalidate the entire Dawn command buffer.
+            for (const RemapResource& r : c.desc->model) {
+                if (!r.has_dynamic_offset || r.dynamic_offset_index != i || r.is_dummy || r.buffer_total == 0) continue;
+                const uint64_t end = r.buffer_offset + static_cast<uint64_t>(off) + r.buffer_size;
+                if (end > r.buffer_total) {
+                    const uint64_t need = r.buffer_offset + r.buffer_size;
+                    const uint64_t max_off = r.buffer_total > need ? ((r.buffer_total - need) & ~uint64_t{255}) : 0u;
+                    off = static_cast<uint32_t>(std::min<uint64_t>(max_off, UINT32_MAX));
+                    ++stats.remap_dynamic_clamps;
+                }
+                break;
+            }
+        }
+        c.offsets.push_back(off);
     }
     pass_cmds.emplace_back(std::move(c));
     return true;

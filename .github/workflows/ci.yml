@@ -112,6 +112,28 @@ jobs:
           python-version: "3.12"
       - run: python tools/check_stale_revert.py --base origin/${{ github.base_ref }} --head HEAD
 
+  pr-coordination:
+    name: PR Coordination & Stacking Guard
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Enforce <= 2 unstacked open PRs targeting main per author (AGENTS.md §2)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          COUNT=$(gh pr list --repo "${{ github.repository }}" --state open --base main --author "$PR_AUTHOR" --json number --jq 'length')
+          echo "Author @$PR_AUTHOR currently has $COUNT open PR(s) targeting main directly."
+          if [ "$COUNT" -gt 2 ]; then
+            echo "::error::AGENTS.md §2 violation: @$PR_AUTHOR has $COUNT open unstacked PRs targeting 'main' (limit: 2). Bundle coupled fixes into one PR or stack dependent milestones via '--base <prev-branch>'."
+            gh pr list --repo "${{ github.repository }}" --state open --base main --author "$PR_AUTHOR" --json number,title,isDraft --jq '.[] | "  #\(.number) (draft=\(.isDraft)): \(.title)"'
+            exit 1
+          fi
+
   rust:
     name: Rust Pipelines (recomp, shaders, tools)
     needs: changes

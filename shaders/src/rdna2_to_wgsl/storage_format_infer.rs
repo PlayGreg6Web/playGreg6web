@@ -884,6 +884,7 @@ struct SlotEvidence {
     union_dmask: u8,
     store_count: u32,
     d16_count: u32,
+    splatted_1ch_count: u32,
     float_votes: u32,
     uint_votes: u32,
     sint_votes: u32,
@@ -924,58 +925,81 @@ enum ResolvedScalar {
 }
 
 fn resolve_slot_format(ev: &SlotEvidence) -> Option<StorageFormat> {
-    if ev.store_count == 0 || ev.union_dmask == 0 {
-        return None;
-    }
-    let all_d16 = ev.d16_count == ev.store_count;
-    let any_d16 = ev.d16_count > 0;
+    if ev.store_count == 0 || ev.union_dmask == 0 { return None; }
+    let (all_d16, any_d16) = (ev.d16_count == ev.store_count, ev.d16_count > 0);
     let total_int = ev.total_int_votes();
-    let is_wide = (ev.union_dmask & 0xC) != 0;
 
-    // 3/4-channel stores (`dmask & 0xC != 0`): ONLY infer `Rgba16Float` when every store is
-    // `d16=true` and unambiguously `Float`. NEVER statically infer `Rgba32Uint`, `Rgba32Sint`,
-    // `Rgba16Uint`, or `Rgba16Sint` (leave at `Rgba8Unorm` unless explicitly hinted so float HDR
-    // `storage_redirect` is never broken by a cross-kind Uint/Sint declaration).
-    if is_wide {
+    // 3/4-channel stores (`dmask & 0xC != 0`): infer `Rgba16Float` when all stores are `d16` Float,
+    // or `R32Uint`/`R32Sint` when every store is a provable 32-bit 4-channel integer splat
+    // (AMD DXC `RWTexture2D<uint>` -> `v_mov_b32 v[d+1..d+3], v[d]; image_store ..., dmask:0xf`).
+    if (ev.union_dmask & 0xC) != 0 {
         if all_d16 && ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0 {
             return Some(StorageFormat::Rgba16Float);
         }
-        return None;
-    }
-
-    // 1/2-channel stores (`union_dmask` 0x1 or 0x3): never infer 32-bit `R32*`/`Rg32*` when any
-    // store uses 16-bit `d16=true` packing (which targets `rgba16float`/`rg16float`/`rgba8unorm`).
-    if any_d16 || !matches!(ev.union_dmask, 0x1 | 0x3) {
-        return None;
-    }
-
-    // Require ZERO float and ZERO conflict votes to infer `Uint`/`Sint`; float may still win
-    // by strict dominance.
-    let resolved = if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
-        if ev.sint_votes > 0 && ev.uint_votes == 0 {
-            ResolvedScalar::Sint
-        } else {
-            ResolvedScalar::Uint
+        if !any_d16 && ev.splatted_1ch_count == ev.store_count && ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
+            return Some(if ev.sint_votes > 0 && ev.uint_votes == 0 { StorageFormat::R32Sint } else { StorageFormat::R32Uint });
         }
+        return None;
+    }
+
+    // 1/2-channel stores (`union_dmask` 0x1 or 0x3): never infer 32-bit `R32*`/`Rg32*` when `d16`.
+    if any_d16 || !matches!(ev.union_dmask, 0x1 | 0x3) { return None; }
+    let resolved = if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
+        if ev.sint_votes > 0 && ev.uint_votes == 0 { ResolvedScalar::Sint } else { ResolvedScalar::Uint }
     } else if ev.float_votes > total_int.saturating_add(ev.conflict_votes) {
         ResolvedScalar::Float
     } else {
         return None;
     };
+    Some(match (ev.union_dmask == 0x1, resolved) {
+        (true, ResolvedScalar::Uint) => StorageFormat::R32Uint,
+        (true, ResolvedScalar::Sint) => StorageFormat::R32Sint,
+        (true, ResolvedScalar::Float) => StorageFormat::R32Float,
+        (false, ResolvedScalar::Uint) => StorageFormat::Rg32Uint,
+        (false, ResolvedScalar::Sint) => StorageFormat::Rg32Sint,
+        (false, ResolvedScalar::Float) => StorageFormat::Rg32Float,
+    })
+}
 
-    if ev.union_dmask == 0x1 {
-        match resolved {
-            ResolvedScalar::Uint => Some(StorageFormat::R32Uint),
-            ResolvedScalar::Sint => Some(StorageFormat::R32Sint),
-            ResolvedScalar::Float => Some(StorageFormat::R32Float),
+/// Returns true when a `dmask:0xf` `image_store` writes 4 provably identical copies of the same
+/// 32-bit value (e.g. AMD DXC `v_mov_b32 v[d+1..d+3], v[d]` for `RWTexture2D<uint>`).
+fn is_splatted_1ch_store(active: &[Rdna2Instruction], block_start: usize, inst_idx: usize, vdata: u8) -> bool {
+    if vdata > 252 { return false; }
+    let (mut copy_src, mut clobbered) = ([None::<u16>; 4], [false; 4]);
+    for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
+        let Some(inst) = active.get(i) else { continue };
+        let mov = match &inst.detail {
+            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal: None } => Some((*vdst, *src0)),
+            Rdna2Detail::Vop3 { op: 0x181, vdst, src0, abs: 0, neg: 0, omod: 0, clamp: false, literal: None, .. } => Some((*vdst, *src0)),
+            _ => None,
+        };
+        if let Some((vdst, src0)) = mov {
+            if vdst >= vdata && vdst < vdata + 4 {
+                let ch = usize::from(vdst - vdata);
+                if !clobbered[ch] && copy_src[ch].is_none() { copy_src[ch] = Some(src0); }
+            } else if copy_src.iter().any(|&s| s == Some(256u16 + u16::from(vdst))) {
+                break;
+            }
+            continue;
         }
-    } else {
-        match resolved {
-            ResolvedScalar::Uint => Some(StorageFormat::Rg32Uint),
-            ResolvedScalar::Sint => Some(StorageFormat::Rg32Sint),
-            ResolvedScalar::Float => Some(StorageFormat::Rg32Float),
+        let dst = match &inst.detail {
+            Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vop3 { vdst, .. }
+            | Rdna2Detail::Vop3P { vdst, .. } | Rdna2Detail::Ds { vdst, .. } | Rdna2Detail::Flat { vdst, .. } => Some(*vdst),
+            _ => None,
+        };
+        if let Some(d) = dst {
+            if d >= vdata && d < vdata + 4 {
+                let ch = usize::from(d - vdata);
+                if copy_src[ch].is_none() { clobbered[ch] = true; }
+                if ch == 0 { break; }
+            } else if copy_src.iter().any(|&s| s == Some(256u16 + u16::from(d))) {
+                break;
+            }
         }
     }
+    let v0 = 256u16 + u16::from(vdata);
+    (copy_src[1] == Some(v0) && copy_src[2] == Some(v0) && copy_src[3] == Some(v0))
+        || matches!(copy_src[0], Some(s) if copy_src[1] == Some(s) && copy_src[2] == Some(s) && copy_src[3] == Some(s))
 }
 
 #[inline]
@@ -1390,6 +1414,9 @@ pub(super) fn resolve_storage_tex_formats(
                 let comp_cnt = eff_mask.count_ones();
                 let data_vgprs = if *d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
                 if layout.is_store {
+                    let splatted_1ch = eff_mask == 0xF
+                        && !*d16
+                        && is_splatted_1ch_store(active, block.instr_range.start, inst_idx, *vdata);
                     for_each_rsrc_target(
                         inst_idx,
                         *srsrc,
@@ -1404,6 +1431,9 @@ pub(super) fn resolve_storage_tex_formats(
                             ev.store_count = ev.store_count.saturating_add(1);
                             if *d16 {
                                 ev.d16_count = ev.d16_count.saturating_add(1);
+                            }
+                            if splatted_1ch {
+                                ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1);
                             }
                             for d in 0..data_vgprs {
                                 if let Some(reg) = checked_vgpr_reg(*vdata, d) {
