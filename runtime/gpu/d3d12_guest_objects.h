@@ -1024,24 +1024,23 @@ public:
     size_t relocated_uniform_count() const;
     // O36: textures known only by a view at an address (bounded; least recently used dropped).
     static constexpr size_t kMaxAddressTextures = 2048;
-    // At the cap, this many least recently used are dropped in one pass (one victim scan, one
-    // bind-group invalidation pass): a title whose working set exceeds the cap otherwise paid both
-    // per new texture, seconds per frame in the 3D scene.
+    // At the cap, this many least recently used are dropped in one pass (one victim scan, one bind-group
+    // invalidation pass): a working set over the cap otherwise paid both per new texture (seconds per frame).
     static constexpr size_t kAddressTextureEvictBatch = 64;
     size_t address_texture_count() const;
-    // Storage buffer views at unaligned offsets or address-only GPU VAs (G51): the bytes at
-    // [va, va + size) (readable guest/alias memory only) get a 256-byte aligned home (or a
-    // dedicated offset-0 buffer when `require_zero_offset` is true, e.g. element stride does not
-    // divide 256) in runtime-owned Storage|CopyDst buffers registered with the state bridge,
-    // uploaded immediately and refreshed on flush_cpu_buffers when guest bytes change.
+    // Storage buffer views at unaligned offsets or address-only GPU VAs (G51): the bytes at [va, va + size)
+    // (readable guest/alias memory only) get a 256-byte aligned home (or a dedicated offset-0 buffer when
+    // `require_zero_offset` is true, e.g. element stride does not divide 256) in runtime-owned buffers
+    // registered with the state bridge, uploaded at once and refreshed on flush_cpu_buffers when changed.
     bool relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id, uint64_t* offset,
                                  bool require_zero_offset = false);
     size_t relocated_storage_count() const;
-    // Storage relocation cache bounds (effective soft bounds live in gpu/reloc_eviction_policy.h).
-    // Past the hard bounds the least recently used home is evicted even if recent (#663 / #2419).
+    // Storage relocation cache bounds (soft: gpu/reloc_eviction_policy.h; past the hard bounds the least
+    // recently used home goes even if recent, #663 / #2419). Wide raw root homes (N2) have their own budget.
     static constexpr size_t kStorageRelocationSoftEntries = 512;
     static constexpr size_t kStorageRelocationHardEntries = 65536;
-    static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{4} << 30;  // was 1 GiB: 64 MiB mesh windows thrashed it (N2)
+    static constexpr uint64_t kRawRootWideBudgetBytes = uint64_t{1} << 30;
+    static constexpr uint64_t kStorageRelocationHardBytes = (uint64_t{1} << 30) + kRawRootWideBudgetBytes;
     reloc_policy::RelocPolicyStatsSnapshot reloc_policy_stats() const noexcept { return reloc_policy_stats_.snapshot(); }
     void reset_reloc_policy_stats() noexcept { reloc_policy_stats_.reset(); }
     // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
@@ -1544,10 +1543,10 @@ private:
     mutable std::shared_mutex storage_home_ids_mutex_;
     std::unordered_set<uint32_t> storage_home_ids_;
     void note_storage_home_buffer(uint32_t buffer_id, bool live);
-    // Slots of evicted small (non-dedicated) homes inside the shared chunks, by capacity: a new small
-    // home takes one (capacity in [need, 2 * need]) before the chunk bump pointer advances, so evicting
-    // and re-creating relocations does not grow the chunks without bound (#2093).
+    // Slots of evicted small (non-dedicated) homes inside the shared chunks, by capacity: a new small home
+    // takes one (capacity in [need, 2 * need]) before the chunk grows, so they stay bounded (#2093).
     std::multimap<uint64_t, std::pair<uint32_t, uint64_t>> storage_relocation_free_;
+    std::vector<RelocatedStorageKey> storage_wide_keys_;  // wide raw root homes (pruned when looked at)
     std::map<uint32_t, uint32_t> storage_relocation_chunk_live_;  // shared chunk -> live homes; 0 = destroyed
     uint32_t storage_relocation_buffer_ = 0;
     uint64_t storage_relocation_used_ = 0;
@@ -2311,6 +2310,7 @@ enum class Work : size_t {
     // nodes their indexed reuse lookups looked at (gpu/storage_reuse_lru.h).
     StorageRelocationMisses,
     StorageReuseScanSteps,
+    StorageWideRefused,  // wide raw root regions refused (kRawRootWideBudgetBytes full of regions in use)
     FlushIaCompared,       // relocated IA (vertex / index) ranges looked at / skipped by an indexed flush
     FlushIaSkipped,
     FlushCrosscheckLate,

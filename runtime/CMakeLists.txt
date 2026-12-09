@@ -101,6 +101,7 @@ add_library(playgta6_core STATIC
     gpu/d3d12_guest_objects.cpp
     gpu/d3d12_xs_exports.cpp
     gpu/d3d12_guest_resources.cpp
+    gpu/d3d12_storage_homes.cpp
     gpu/flush_page_index.cpp
     gpu/promoted_copy_convert.cpp
     gpu/d3d12_guest_command_list.cpp
