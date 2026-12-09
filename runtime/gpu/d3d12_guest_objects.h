@@ -90,6 +90,7 @@
 #include "gpu/flush_page_index.h"
 #include "gpu/log_rate_limiter.h"
 #include "gpu/msaa_resolve_helpers.h"
+#include "gpu/storage_sparse_flush.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
 #include "gpu/reloc_eviction_policy.h"
@@ -1040,7 +1041,7 @@ public:
     // Past the hard bounds the least recently used home is evicted even if recent (#663 / #2419).
     static constexpr size_t kStorageRelocationSoftEntries = 512;
     static constexpr size_t kStorageRelocationHardEntries = 65536;
-    static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{1} << 30;
+    static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{4} << 30;  // was 1 GiB: 64 MiB mesh windows thrashed it (N2)
     reloc_policy::RelocPolicyStatsSnapshot reloc_policy_stats() const noexcept { return reloc_policy_stats_.snapshot(); }
     void reset_reloc_policy_stats() noexcept { reloc_policy_stats_.reset(); }
     // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
@@ -1695,7 +1696,7 @@ private:
     size_t flush_storage_job_count_ = 0;
     std::vector<RelocatedIa*> flush_ia_candidates_;
     std::vector<uint8_t> flush_bytes_scratch_;
-    std::vector<uint8_t> flush_unmapped_bytes_;  // StorageHashJob: bytes read from a range not mapped in one piece
+    storage_sparse_sync::FlushState<os::WriteCursor> flush_sparse_;  // StorageHashJob: ranges not mapped in one piece
     mutable std::shared_mutex tracked_textures_mutex_;
     TrackedTexturePresenceIndex tracked_texture_index_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
