@@ -2350,6 +2350,8 @@ enum class Work : size_t {
     HomeWritebacks,
     HomeWritebackBytes,
     HomeWritebackSkipped,
+    // A stage's compute bind groups looked up again after helper dispatches (BridgeStats::compute_groups_rebuilt).
+    ComputeGroupsRebuilt,
     Count
 };
 // #1963: how flush_cpu_buffers picks what to compare on native builds. Index (default): only the

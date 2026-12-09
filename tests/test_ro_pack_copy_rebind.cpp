@@ -14,6 +14,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/state_bridge.h"
+#include "gpu/state_bridge_mesh_indirect.h"
 
 namespace {
 
@@ -275,11 +276,34 @@ void test_copy_dispatches_still_rebind() {
     }
 }
 
+// After helper dispatches the stage's groups are set again from their records. A record dropped meanwhile
+// (bind group retired) leaves the helper's group in that slot, so the stage's groups are looked up again;
+// runtime-owned groups (bound by the caller) never ask for that.
+void test_dropped_record_needs_rebuild() {
+    struct Bound {
+        uint32_t bind_group_id = 0;
+    };
+    struct Layout {
+        bool runtime_owned = false;
+    };
+    Layout user, runtime;
+    runtime.runtime_owned = true;
+    const std::vector<const Layout*> three = {&user, &user, &user};
+    const std::vector<const Layout*> with_runtime = {&user, &user, &user, &runtime};
+    CHECK(!bridge::compute_groups_need_rebuild(std::vector<Bound>{{7}, {8}, {9}}, three));
+    CHECK(bridge::compute_groups_need_rebuild(std::vector<Bound>{{0}, {8}, {9}}, three));  // group 0 dropped
+    CHECK(bridge::compute_groups_need_rebuild(std::vector<Bound>{{7}, {0}, {9}}, three));
+    CHECK(bridge::compute_groups_need_rebuild(std::vector<Bound>{{7}, {8}}, three));  // never recorded
+    CHECK(!bridge::compute_groups_need_rebuild(std::vector<Bound>{{7}, {8}, {9}, {0}}, with_runtime));
+    CHECK(!bridge::compute_groups_need_rebuild(std::vector<Bound>{{7}, {8}, {9}}, with_runtime));
+}
+
 }  // namespace
 
 int main() {
     test_packet_copies_keep_pass_state();
     test_copy_dispatches_still_rebind();
+    test_dropped_record_needs_rebuild();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
