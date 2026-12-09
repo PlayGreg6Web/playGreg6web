@@ -3,6 +3,20 @@
 
 namespace playgta6::gpu::native_exec {
 
+// Synthetic (`hash == 0`) helpers compile synchronously whenever the async compile queue is busy
+// so StorageRedirect copy-outs and depth/stencil twins never stall behind game shaders. Tiny game
+// shaders (`<= kTinySyncShaderBytes`) only take the fast-sync path while a huge (`>= 128 KiB`)
+// DXC compile is actively occupying Dawn's worker pool, preserving async pipeline-replay joining
+// during normal startup.
+static bool should_fast_sync_pipeline(bool synthetic, uint64_t total_bytes) {
+    const bool huge_active = g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0;
+    if (synthetic) {
+        return huge_active ||
+               g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
+    }
+    return huge_active && total_bytes <= kTinySyncShaderBytes;
+}
+
 bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
     const auto h = read_payload<GpuCreateRenderPipeline2Payload>(p);
     const PlEntry* pl = nullptr;
@@ -33,11 +47,8 @@ bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
     };
     const bool synthetic = vs && vs->hash == 0 && (!fs || fs->hash == 0);
     const uint64_t total_bytes = stage_bytes(vs) + stage_bytes(fs);
-    const bool async_queue_busy =
-        g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
-        g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
-    const bool fast_sync = options.async_pipelines && !replaying && async_queue_busy &&
-                           (synthetic || total_bytes <= kTinySyncShaderBytes);
+    const bool fast_sync =
+        options.async_pipelines && !replaying && should_fast_sync_pipeline(synthetic, total_bytes);
     const bool huge_busy = options.async_pipelines && !replaying && (total_bytes >= kHugeShaderBytes) &&
                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u;
     const bool gated = !synthetic && !fast_sync && !vs_inflight && !fs_inflight && (compile_gated() || huge_busy);
@@ -345,10 +356,7 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
                        (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
                        (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
                    const bool synthetic = vs.hash == 0 && (!fs || fs->hash == 0);
-                   const bool async_queue_busy =
-                       g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
-                       g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
-                   return !(async_queue_busy && (synthetic || total_bytes <= kTinySyncShaderBytes));
+                   return !(!replaying && should_fast_sync_pipeline(synthetic, total_bytes));
                }()) {
         const uint64_t total_bytes = (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
                                      (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
@@ -856,11 +864,8 @@ bool NativeExecutor::Impl::create_compute_pipeline2(const Packet& p) {
         cs_pending && shader_jobs_inflight.load(std::memory_order_relaxed) >= kMaxShaderWorkerBacklog;
     const uint64_t cs_bytes = cs ? (cs->worker_code_bytes ? cs->worker_code_bytes : cs->code.size()) : 0u;
     const bool synthetic = cs && cs->hash == 0;
-    const bool async_queue_busy =
-        g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
-        g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
-    const bool fast_sync = options.async_pipelines && !replaying && async_queue_busy &&
-                           (synthetic || cs_bytes <= kTinySyncShaderBytes);
+    const bool fast_sync =
+        options.async_pipelines && !replaying && should_fast_sync_pipeline(synthetic, cs_bytes);
     const bool huge_busy = options.async_pipelines && !replaying && cs_bytes >= kHugeShaderBytes &&
                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u;
     const bool gated = !synthetic && !fast_sync && !cs_inflight && (compile_gated() || huge_busy);
@@ -949,10 +954,7 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
         ++stats.invalid_pipelines;
     } else if (options.async_pipelines && [&] {
                    const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
-                   const bool async_queue_busy =
-                       g_huge_compiles_inflight.load(std::memory_order_relaxed) > 0 ||
-                       g_gate.inflight() >= std::max<int64_t>(2, static_cast<int64_t>(g_gate.cap()) / 2);
-                   return !(async_queue_busy && (cs.hash == 0 || cs_bytes <= kTinySyncShaderBytes));
+                   return !(!replaying && should_fast_sync_pipeline(cs.hash == 0, cs_bytes));
                }()) {
         const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
         create_compute_async(cd, &ce, cs_bytes >= kHugeShaderBytes);
