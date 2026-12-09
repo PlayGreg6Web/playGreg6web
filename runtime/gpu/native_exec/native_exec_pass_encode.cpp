@@ -956,19 +956,22 @@ void NativeExecutor::Impl::watch_dispatch_call(Encoder& e, const wgpu::Buffer* i
 bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
     remap_before_dispatch(e);
     if (invalid_binds_block(e, true)) return false;
-    // Guard against stale group-0 bind groups whose layout does not match the active explicit
-    // compute pipeline layout (Dawn invalidates the entire command buffer on BGL mismatch, #3380).
-    if (e.active_compute && (e.want_mask & 1u) && e.want[0].bg) {
-        if (auto pit = compute_pipelines.find(*e.active_compute);
-            pit != compute_pipelines.end() && pit->second.expected_g0_bgl) {
-            if (const auto& g0 = e.want[0].bg; g0.Get() != nullptr) {
-                auto bit = bg_desc.find(e.want[0].bg_id);
-                if (bit != bg_desc.end() && bit->second && bit->second->layout &&
-                    bit->second->layout.Get() != pit->second.expected_g0_bgl.Get()) {
-                    ++stats.dispatches_skipped;
-                    return false;
-                }
+    // Guard against a stale group-0 bind group whose BGL differs from the compute pipeline's
+    // explicit pipeline layout: letting Dawn encode it invalidates the entire CommandBuffer (#3380).
+    if (e.active_compute && e.compute_valid && (e.want_mask & 1u) != 0 && e.want[0].usage &&
+        e.want[0].usage->layout) {
+        auto cit = compute_pipelines.find(*e.active_compute);
+        if (cit != compute_pipelines.end() && cit->second.expected_g0_bgl &&
+            cit->second.expected_g0_bgl.Get() != e.want[0].usage->layout.Get()) {
+            static uint32_t logged = 0;
+            if (logged < 8) {
+                ++logged;
+                std::fprintf(stderr,
+                             "[native-exec] skipped compute dispatch with group-0 BGL mismatch (cs=0x%016llx)\n",
+                             static_cast<unsigned long long>(cit->second.vs_hash));
             }
+            ++stats.dispatches_skipped;
+            return false;
         }
     }
     e.ensure_compute();
