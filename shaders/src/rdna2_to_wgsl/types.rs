@@ -547,8 +547,7 @@ pub struct Rdna2TranslateOptions {
     /// Browser packs: drop runtime-array index clamps Tint's robustness repeats (`ir_opt::tint_robust_clamps`).
     pub tint_robust_indexing: bool,
     pub bisect: crate::ir_opt::ShaderBisectOptions,
-    /// Native packs: lower read-only buffer loads through a `dynamic_offset_unbounded` V# to the
-    /// runtime's dynamic descriptor heap view (`@group(3)` bindings 24-26, `dyn_heap.rs`, #2419).
+    /// Native packs: `dynamic_offset_unbounded` V# buffer loads read the runtime's dyn_heap view (`dyn_heap.rs`).
     pub dyn_heap: bool,
 }
 
@@ -1146,9 +1145,7 @@ pub(crate) fn write_wgsl_bindings_json(
                     out.push_str("{\"st_spill\": true}");
                 }
                 WgslBindingSource::IndexChain(json) => out.push_str(json),
-                WgslBindingSource::DynHeap(part) => {
-                    let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str());
-                }
+                WgslBindingSource::DynHeap(part) => { let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str()); }
             }
         } else if let Some(reason) = b.unresolved_reason
             && !reason.is_empty()
@@ -1275,8 +1272,7 @@ pub struct Rdna2WgslOutput {
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
     pub st_spill: Option<crate::reflect::StageStSpill>,
-    /// Optional dynamic descriptor heap view block (`@group(3)` bindings 24-26, #2419).
-    pub dyn_heap: Option<StageDynHeap>,
+    pub dyn_heap: Option<StageDynHeap>, // dynamic descriptor heap view block (`@group(3)` bindings 24-26, #2419)
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,
     pub raw_address: bool,

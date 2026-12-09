@@ -388,6 +388,7 @@ fn mesh_prologue_zeroes_ms_out_indices_per_lane_before_body() {
             max_vertices: 4,
             max_primitives: 4,
             vertex_words: 4,
+            root_len_phase: false,
         }
     );
     assert_eq!(layout.index_base_words(), 20);
@@ -455,6 +456,7 @@ fn mesh_param15_does_not_overwrite_param0_or_wrap_in_plan() {
             max_vertices: 3,
             max_primitives: 1,
             vertex_words: 8, // Pos(0) + Param(0) only
+            root_len_phase: false,
         })
     );
     assert_eq!(out_a.binding_summary.output_locations, vec![0]);
@@ -506,6 +508,7 @@ fn mesh_param15_does_not_overwrite_param0_or_wrap_in_plan() {
             max_vertices: 3,
             max_primitives: 1,
             vertex_words: 4, // Pos(0) only; Param(15) must NOT allocate Param(0)
+            root_len_phase: false,
         })
     );
     assert!(
@@ -558,6 +561,7 @@ fn mesh_param15_does_not_overwrite_param0_or_wrap_in_plan() {
             max_vertices: 3,
             max_primitives: 1,
             vertex_words: 64, // 4 + 4 * 15
+            root_len_phase: false,
         })
     );
     assert_eq!(out_c.binding_summary.output_locations, vec![0, 14]);
@@ -617,6 +621,7 @@ fn mesh_dynamic_workgroup_size_defaults_to_128_when_reading_s3_or_v5() {
             max_vertices: MAX_MESH_VERTICES,
             max_primitives: MAX_MESH_PRIMITIVES,
             vertex_words: 4,
+            root_len_phase: false,
         })
     );
     assert!(
@@ -743,6 +748,7 @@ fn mesh_dynamic_honors_fssm_ms_num_threads_and_output_limits() {
             max_vertices: 128,
             max_primitives: 128,
             vertex_words: 4,
+            root_len_phase: false,
         })
     );
     assert!(
@@ -781,6 +787,7 @@ fn mesh_dynamic_honors_fssm_ms_num_threads_and_output_limits() {
             max_vertices: 64,
             max_primitives: 126,
             vertex_words: 4,
+            root_len_phase: false,
         })
     );
     assert!(
@@ -818,6 +825,7 @@ fn mesh_dynamic_honors_fssm_ms_num_threads_and_output_limits() {
             max_vertices: 128,
             max_primitives: 128,
             vertex_words: 4,
+            root_len_phase: false,
         })
     );
     assert_wgsl_roundtrip_valid(&out_override.wgsl);

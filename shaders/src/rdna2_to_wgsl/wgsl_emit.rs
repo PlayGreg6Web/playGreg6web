@@ -865,11 +865,7 @@ pub fn translate_rdna2_to_wgsl(
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
     let mut plan = plan_program(bytes, &summary, &instructions, options);
-    let dyn_plan = if options.dyn_heap {
-        super::dyn_heap::plan_dyn_heap(&plan)
-    } else {
-        None
-    };
+    let dyn_plan = if options.dyn_heap { super::dyn_heap::plan_dyn_heap(&plan) } else { None };
     if dyn_plan.is_some() {
         let active = &instructions[..plan.active_inst_count];
         super::dyn_heap::reserve_dyn_sgprs(&mut plan, active);

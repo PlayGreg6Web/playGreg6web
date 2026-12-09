@@ -1656,6 +1656,7 @@ fn pack_summary_json_emits_address_sources_and_round_trips_sidecar() {
             rect_list_expanded: false,
             ro_pack: None,
             st_spill: None,
+            dyn_heap: None,
             binding_pack: Default::default(),
         }],
         ..Rdna2PackSummary::default()
