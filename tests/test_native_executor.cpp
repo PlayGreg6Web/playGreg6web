@@ -424,6 +424,10 @@ void test_invalid_bind_group_skipped(NativeExecutor& ex) {
     sp.max_anisotropy = 1;
     sp.lod_max_clamp = 32.0f;
     emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    GpuCreateSampler2Payload cmp_sp = sp;
+    cmp_sp.id = 911;
+    cmp_sp.compare = 2;  // comparison sampler: invalid against a filtering-sampler binding (904)
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(cmp_sp));
     setup.create_shader_module(902, GpuShaderStage::Vertex, kTexturedTriangle);
     setup.create_shader_module(903, GpuShaderStage::Fragment, kTexturedTriangle);
     create_layouts(setup, 904, 905,
@@ -431,10 +435,11 @@ void test_invalid_bind_group_skipped(NativeExecutor& ex) {
                     layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
     emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(906, 902, 903, 905)));
     create_bind_group(setup, 907, 904, {bg_entry(0, GpuBindResourceType::TextureView, 900), bg_entry(1, GpuBindResourceType::Sampler, 901)});
+    create_bind_group(setup, 908, 904, {bg_entry(0, GpuBindResourceType::TextureView, 900), bg_entry(1, GpuBindResourceType::Sampler, 911)});  // invalid: comparison sampler on filtering entry
     auto bad_view = bg_entry(0, GpuBindResourceType::TextureView, 900);
-    bad_view.view.base_mip_level = 5;  // the texture has one mip: an invalid view, an invalid group
+    bad_view.view.base_mip_level = 5;  // past the one mip: dummied safely without poisoning the bind group
     bad_view.view.mip_level_count = 1;
-    create_bind_group(setup, 908, 904, {bad_view, bg_entry(1, GpuBindResourceType::Sampler, 901)});
+    create_bind_group(setup, 910, 904, {bad_view, bg_entry(1, GpuBindResourceType::Sampler, 901)});
     auto long_view = bg_entry(0, GpuBindResourceType::TextureView, 900);
     long_view.view.mip_level_count = 4;  // past the one mip: clamped, a valid group
     create_bind_group(setup, 909, 904, {long_view, bg_entry(1, GpuBindResourceType::Sampler, 901)});
@@ -444,6 +449,7 @@ void test_invalid_bind_group_skipped(NativeExecutor& ex) {
     const ExecutorStats mid = ex.stats();
     CHECK(mid.invalid_bind_groups == before.invalid_bind_groups + 1);  // 908 only
     CHECK(mid.device_errors == before.device_errors + 1);               // its creation error, counted once
+    CHECK(mid.view_range_unfixable == before.view_range_unfixable + 1);  // 910 dummied without error
 
     gpu::CommandEncoder frame;
     frame.begin_frame();
@@ -1353,13 +1359,13 @@ const char* kTwoTexWriters = R"(
 )";
 
 // Conflicts nothing cheap can fix are skipped instead of recorded (Dawn would reject the whole command buffer
-// and the frame would be lost): a render draw reading 5 MiB of a buffer as read-only storage while writing
+// and the frame would be lost): a render draw reading 33 MiB of a buffer as read-only storage while writing
 // another range of it (a snapshot over usage_snapshot_cap), and a dispatch writing one texture mip through two
 // storage bindings (writable storage texture aliasing). The other draws / dispatches of the frame run, and
 // no device error is raised.
 void test_usage_scope_skips(NativeExecutor& ex) {
     const ExecutorStats before = ex.stats();
-    const uint64_t big = 5ull << 20;
+    const uint64_t big = 33ull << 20;
     gpu::CommandEncoder setup;
     setup.create_buffer(3200, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, big + 256);
     setup.create_shader_module(3201, GpuShaderStage::Vertex, kFragReadWriteBig);
