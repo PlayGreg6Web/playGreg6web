@@ -305,6 +305,7 @@ fn s75_mesh_s16_table_indirect_chain_and_extended_user_sgprs_join_cleanly() {
             max_vertices: 64,
             max_primitives: 32,
             vertex_words: 8,
+            root_len_phase: false,
         })
     );
 
@@ -522,6 +523,7 @@ fn s75_mesh_culled_zero_prim_early_exit_and_cfg_const_alloc_counts() {
             max_vertices: 128,
             max_primitives: 126,
             vertex_words: 16, // 4 (pos) + 3 * 4 (param0..2)
+            root_len_phase: false,
         }),
         "zero-prim cull early exit must not erase static (128, 126) alloc counts"
     );
@@ -675,6 +677,7 @@ fn s75_pack_rdna2_auto_mesh_blobs_streaming_and_manifest_roundtrip() {
             max_vertices: 3,
             max_primitives: 1,
             vertex_words: 8,
+            root_len_phase: false,
         })
     );
     assert_eq!(
