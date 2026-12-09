@@ -1536,6 +1536,30 @@ void test_index_chain_source() {
     }
 }
 
+// The dyn_heap view bindings (#2419): runtime-owned group 3 buffers 24 (meta), 25 (arena), 26 (ctx).
+void test_dyn_heap_source() {
+    const auto stage = [](const std::string& bindings) {
+        return sidecar(3, R"("0x1":{"stage":"compute","dyn_heap":{"version":1,"bases":[{"user_sgpr":7}],"words":true,"buffers":true},"bindings":[)" +
+                              bindings + "]}");
+    };
+    const auto b = [](int binding, const char* kind, const char* part) {
+        return std::string(R"({"group":3,"binding":)") + std::to_string(binding) + R"(,"kind":")" + kind +
+               R"(","source":{"dyn_heap":")" + part + R"("}})";
+    };
+    {
+        ReflectionRegistry r;
+        CHECK(r.load(stage(b(24, "read_only_storage", "meta") + "," + b(25, "read_only_storage", "arena") + "," +
+                           b(26, "uniform", "ctx")))
+                  .empty());
+        CHECK(r.shader_count() == 1);
+    }
+    for (const std::string& bad : {b(25, "read_only_storage", "meta"), b(26, "read_only_storage", "ctx"),
+                                   b(24, "read_only_storage", "heap")}) {
+        ReflectionRegistry r;
+        CHECK(!r.load(stage(bad)).empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1558,6 +1582,7 @@ int main() {
     test_lazy_file_sidecar_indexing();
     test_concurrent_lazy_lookups();
     test_index_chain_source();
+    test_dyn_heap_source();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

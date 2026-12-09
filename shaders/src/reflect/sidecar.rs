@@ -289,6 +289,8 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             WgslBindingSource::StSpill => Self::StSpill,
             // The pack's reflection carries the chain (tools/stage_reflection_sidecar.py); here unresolved.
             WgslBindingSource::IndexChain(_) => Self::Unresolved { reason: Some("dynamic_offset_unbounded".into()) },
+            // Runtime-owned group 3 view; the pack reflection (stage_reflection_sidecar.py) carries it, not this writer.
+            WgslBindingSource::DynHeap(_) => Self::Unresolved { reason: Some("dyn_heap".into()) },
         }
     }
 }

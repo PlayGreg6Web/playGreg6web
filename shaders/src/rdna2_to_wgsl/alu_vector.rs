@@ -3010,7 +3010,18 @@ impl IrEmitter {
                     self.emit_bin(BinaryOperator::And, sg_lane, mask63)
                 } else {
                     let local_idx = self.emit_compute_local_index();
-                    self.emit_bin(BinaryOperator::And, local_idx, mask63)
+                    let lane = self.emit_bin(BinaryOperator::And, local_idx, mask63);
+                    if self.subgroups_active() || use_workgroup_lane {
+                        lane
+                    } else {
+                        // Without subgroups a lane mask (`v_cmp`, ballot) is this lane's own bit at
+                        // bit 0: every lane is lane 0 of a one-lane wave, so it counts no lanes below
+                        // it (wave compaction `s_bcnt1` + atomic + `v_mbcnt`, the `ds_append`
+                        // fallback). A wider mask value keeps the workgroup lane.
+                        let two = self.lit_u32(2);
+                        let own_bit = self.emit_bin(BinaryOperator::Less, a, two);
+                        self.emit_select(own_bit, zero, lane)
+                    }
                 };
                 let in_hi = self.emit_bin(BinaryOperator::GreaterEqual, lane, c32);
                 let bit_mask = if op == 0x365 {
