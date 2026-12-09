@@ -36,6 +36,15 @@ inline uint64_t root_phase_view_size(uint64_t avail, uint64_t phase) noexcept {
     return ((cap - phase) & ~(kRootPhaseAlign - 1u)) + phase;
 }
 
+// A mesh stage reads its raw root SRVs (vertex pools of the streamed geometry arena) at the root VA
+// plus a per-draw offset of up to 32 MiB, far past a 512 KiB slab: reads past the view were clamped to
+// its last word, collapsing most of a meshlet's vertices onto one point. A phase-encoded binding (only
+// mesh stages have them) gets a 32 MiB-aligned 64 MiB region instead, so every VA in the region reaches
+// at least 32 MiB and all of them share one home: one copy of each guest byte, kept in sync page by
+// page (gpu/storage_sparse_sync.h).
+inline constexpr uint64_t kRawRootWideAlign = uint64_t{32u} << 20;
+inline constexpr uint64_t kRawRootWideBytes = uint64_t{64u} << 20;
+
 struct RawRootStorageBinding {
     uint32_t buffer_id = 0;
     uint64_t bind_offset = 0;
@@ -47,7 +56,7 @@ struct RawRootStorageBinding {
 };
 
 // `len_phase`: the binding is read past its word phase (root_phase_view_size), so a VA that is only
-// 4-byte aligned can share the slab too.
+// 4-byte aligned can share the slab too, and the slab is a wide region (kRawRootWideBytes).
 inline bool try_relocate_raw_root_storage(uint64_t raw_va,
                                           const BridgeOptions& options,
                                           RawRootStorageBinding* out,
@@ -57,16 +66,18 @@ inline bool try_relocate_raw_root_storage(uint64_t raw_va,
     }
     const uint64_t phase = len_phase && (raw_va & 3u) == 0 ? raw_va & (kRootPhaseAlign - 1u) : 0;
     if (((raw_va - phase) & (kUniformOffsetAlignment - 1u)) == 0) {
-        const uint64_t slab_base = raw_va & ~(kRawRootSlabAlign - 1u);
+        const uint64_t align = len_phase ? kRawRootWideAlign : kRawRootSlabAlign;
+        const uint64_t bytes = len_phase ? kRawRootWideBytes : kRawRootSlabBytes;
+        const uint64_t slab_base = raw_va & ~(align - 1u);
         const uint64_t rel = raw_va - phase - slab_base;
         uint32_t id = 0;
         uint64_t slab_off = 0;
-        if (options.relocate_storage(slab_base, kRawRootSlabBytes, &id, &slab_off)) {
+        if (options.relocate_storage(slab_base, bytes, &id, &slab_off)) {
             out->buffer_id = id;
             out->bind_offset = slab_off + rel;
-            out->bind_size = phase != 0 ? root_phase_view_size(kRawRootSlabBytes - rel, phase) : kRawRootSlabBytes - rel;
+            out->bind_size = len_phase ? root_phase_view_size(bytes - rel, phase) : bytes - rel;
             out->reloc_va = slab_base;
-            out->reloc_size = kRawRootSlabBytes;
+            out->reloc_size = bytes;
             out->reloc_offset = slab_off;
             out->used_slab = true;
             return true;

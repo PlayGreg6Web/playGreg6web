@@ -172,7 +172,7 @@ void test_len_phase_raw_root_storage_shares_the_slab_from_the_aligned_address() 
         *out_offset = 2048;
         return true;
     };
-    // Two 16-byte aligned VAs in one 256 KiB window: one slab, each bound from the 256-byte
+    // Two 16-byte aligned VAs in one 32 MiB window: one wide region, each bound from the 256-byte
     // aligned address below it, with the phase in the size.
     const uint64_t va1 = 0x4'0004'0210ULL;  // view 0x200, phase 0x10
     const uint64_t va2 = 0x4'0004'1FF0ULL;  // view 0x1F00, phase 0xF0
@@ -181,12 +181,12 @@ void test_len_phase_raw_root_storage_shares_the_slab_from_the_aligned_address() 
     assert(try_relocate_raw_root_storage(va1, opts, &b1, /*len_phase=*/true));
     assert(try_relocate_raw_root_storage(va2, opts, &b2, /*len_phase=*/true));
     assert(calls.size() == 2 && calls[0] == calls[1]);
-    assert(calls[0].first == 0x4'0004'0000ULL && calls[0].second == kRawRootSlabBytes);
+    assert(calls[0].first == 0x4'0000'0000ULL && calls[0].second == kRawRootWideBytes);
     assert(b1.used_slab && b2.used_slab);
-    assert(b1.bind_offset == 2048 + 0x200 && b1.bind_offset % kRootPhaseAlign == 0);
+    assert(b1.bind_offset == 2048 + 0x40200 && b1.bind_offset % kRootPhaseAlign == 0);
     assert(b1.bind_size % kRootPhaseAlign == 0x10);
-    assert(b1.bind_size <= kRawRootSlabBytes - 0x200);
-    assert(b2.bind_offset == 2048 + 0x1F00);
+    assert(b1.bind_size <= kRawRootWideBytes - 0x40200 && b1.bind_size >= kRawRootWideAlign);
+    assert(b2.bind_offset == 2048 + 0x41F00);
     assert(b2.bind_size % kRootPhaseAlign == 0xF0);
     // The word the shader reads first (phase words in) is the VA's.
     assert(b1.reloc_va + (b1.bind_offset - b1.reloc_offset) + b1.bind_size % kRootPhaseAlign == va1);
