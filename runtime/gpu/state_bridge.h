@@ -1904,6 +1904,12 @@ public:
     // GPU-ordered compute copy & UAV buffer clear passes (#2419).
     bool CopyBuffer(uint32_t dst_id, uint64_t dst_offset, uint32_t src_id, uint64_t src_offset, uint64_t bytes);
     bool ClearBuffer(uint32_t dst_id, uint64_t dst_offset, uint64_t bytes, const uint32_t values[4], uint32_t stride_words = 1);
+    // Flushes pending clears/batches and resets cached pass state before an external GPU pass writes to encoder_.
+    void prepare_external_pass() {
+        ring_coalescer_.flush(encoder_); clamp_batch_.close(); dispatch_clamp_batch_.close();
+        tracker_.flush_pending_clears(); tracker_.end_render_pass(); drain_events();
+        compute_pipeline_bound_ = 0; compute_groups_.clear(); compute_pass_valid_ = false;
+    }
 
     // Emits a WriteTexture packet into this command list's encoder stream (G49b).
     void WriteTexture(uint32_t texture_id, uint32_t mip_level, uint32_t origin_x, uint32_t origin_y,

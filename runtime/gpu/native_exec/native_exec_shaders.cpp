@@ -102,6 +102,7 @@ void NativeExecutor::Impl::create_shader_module(const Packet& p) {
             e->stage = h.stage;
             e->hash = shader_hash;
             e->reflect_hash = shader_hash;
+            e->worker_code_bytes = pack->entry_length(shader_hash);
             e->pending = true;
             shaders[h.id] = std::move(e);
             ++stats.shader_modules;
@@ -121,6 +122,7 @@ void NativeExecutor::Impl::create_shader_module(const Packet& p) {
             // Not the pack hash: a reflection document for the pack shader numbers its bindings as packed.
             e->reflect_hash = text_hash;
             e->group0_binding_shift = shifted->group0_binding_shift;
+            e->worker_code_bytes = pack->entry_length(shader_hash);
             e->pending = true;
             shaders[h.id] = std::move(e);
             ++stats.shader_modules;
@@ -483,24 +485,32 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
         }
     }
     bool any_pending_left = false;
-    for (int pass = 0; pass < 2; ++pass) {
-        const auto& m = pass == 0 ? deferred_render : deferred_compute;
-        for (const auto& [id, d] : m) {
-            const bool a_pend = d.a && d.a->pending;
-            const bool b_pend = d.b && d.b->pending;
-            if (!a_pend && !b_pend) continue;
-            const bool half_kicked = (a_pend != b_pend) && d.a && d.b;
-            if (!half_kicked && budgeted >= kMaxShaderWorkerBacklog) {
-                any_pending_left = true;
-                continue;
-            }
-            if (a_pend) {
-                shader_on_worker(d.a);
-                ++budgeted;
-            }
-            if (b_pend) {
-                shader_on_worker(d.b);
-                ++budgeted;
+    // Kick hot (actively-used) deferred pipelines before cold ones; hot pipelines check actual
+    // in-flight worker jobs so cold ready shaders waiting on g_gate can never starve them (#3380).
+    for (int prio = 0; prio < 2; ++prio) {
+        const bool want_hot = (prio == 0);
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto& m = pass == 0 ? deferred_render : deferred_compute;
+            for (const auto& [id, d] : m) {
+                if (d.hot != want_hot) continue;
+                const bool a_pend = d.a && d.a->pending;
+                const bool b_pend = d.b && d.b->pending;
+                if (!a_pend && !b_pend) continue;
+                const bool half_kicked = (a_pend != b_pend) && d.a && d.b;
+                const size_t active_limit =
+                    want_hot ? static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed)) : budgeted;
+                if (!half_kicked && active_limit >= kMaxShaderWorkerBacklog) {
+                    any_pending_left = true;
+                    continue;
+                }
+                if (a_pend) {
+                    shader_on_worker(d.a);
+                    ++budgeted;
+                }
+                if (b_pend) {
+                    shader_on_worker(d.b);
+                    ++budgeted;
+                }
             }
         }
     }

@@ -16,6 +16,7 @@
 
 #include "gpu/bind_group_trace.h"
 #include "gpu/depth_twin_helpers.h"
+#include "gpu/ffx_upscale_bridge.h"
 #include "gpu/device_generation.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/gpu_va_watch.h"
@@ -502,6 +503,7 @@ void Device::publish_fences() {
 }
 
 Device::~Device() {
+    ffx_upscale::forget_device(this);
     queue_wait_gate_.reset();  // stops the watchdog; held queue work is dropped
     readback_gate_.reset();  // stops the poller; held signals are dropped
     {

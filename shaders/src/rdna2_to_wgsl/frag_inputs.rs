@@ -652,7 +652,12 @@ pub(super) fn resolve_fragment_inputs(
     }
 
     // Path 1: Explicit FSSM `SPI_PS_INPUT_ENA` hardware register mask.
-    if let Some(mask) = ps_input_ena {
+    // Note: when a manifest pairs a PSO-specialized native PS binary (e.g., lowered to
+    // `POS_FIXED_PT` in `v1` via `image_load ... a16`) with an unspecialized pre-PSO DXBC
+    // `FSSM` blob (e.g., `0x0302` expecting `v2`/`v3` float `PosX`/`PosY`), Path 1 may leave
+    // live-in non-barycentric VGPRs unseeded. In that case we run Path 2 static analysis and
+    // either fall back to it (if Path 1 seeded nothing) or fill in the unseeded live-in VGPRs.
+    let fssm_plan: Option<FragInputPlan> = ps_input_ena.map(|mask| {
         let mut raw_seeds = Vec::new();
         let mut next_vgpr: u32 = 0;
         // Bits 0..=6: perspective & linear barycentrics (+2 each, except PERSP_PULL_MODEL bit 3 = +3)
@@ -684,8 +689,8 @@ pub(super) fn resolve_fragment_inputs(
                 next_vgpr += 1;
             }
         }
-        return FragInputPlan::from_filtered_seeds(raw_seeds, live_in_mask);
-    }
+        FragInputPlan::from_filtered_seeds(raw_seeds, live_in_mask)
+    });
 
     // Path 2: Static RDNA2 instruction analysis on reachable instructions (`v0..=v7`).
     let mut bary_vgprs: BTreeSet<u8> = BTreeSet::new();
@@ -1042,7 +1047,34 @@ pub(super) fn resolve_fragment_inputs(
         }
     }
 
-    FragInputPlan::from_filtered_seeds(seeds, live_in_mask)
+    let static_plan = FragInputPlan::from_filtered_seeds(seeds, live_in_mask);
+    if let Some(plan) = fssm_plan {
+        let mut fssm_seeded_mask: u32 = 0;
+        for &(v, _) in &plan.seeds {
+            if v < 32 {
+                fssm_seeded_mask |= 1u32 << v;
+            }
+        }
+        let mut bary_mask: u32 = 0;
+        for &b in &bary_vgprs {
+            bary_mask |= 1u32 << b;
+        }
+        let unseeded_live = (live_in_mask & 0xFF) & !fssm_seeded_mask & !bary_mask;
+        if unseeded_live == 0 || static_plan.seeds.is_empty() {
+            return plan;
+        }
+        if plan.seeds.is_empty() {
+            return static_plan;
+        }
+        let mut merged = plan.seeds;
+        for &(v, kind) in &static_plan.seeds {
+            if v < 32 && (unseeded_live & (1u32 << v)) != 0 {
+                merged.push((v, kind));
+            }
+        }
+        return FragInputPlan::from_filtered_seeds(merged, live_in_mask);
+    }
+    static_plan
 }
 
 fn record_float_cmp_evidence(s0: u16, s1: u16, written: u32, ev: &mut [VgprEvidence; 8]) {

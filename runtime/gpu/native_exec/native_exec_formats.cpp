@@ -45,6 +45,7 @@ std::atomic<int64_t> g_compile_pending{0};
 PurgeAwareGate g_gate;
 std::atomic<bool> g_shader_jobs_stop{false};  // a shader job waiting for a compile slot gives up when set
 std::atomic<uint64_t> g_slot_timeouts{0};     // shader jobs that started past the cap (no slot freed in time)
+std::atomic<uint32_t> g_huge_compiles_inflight{0};  // concurrent >=128 KiB WGSL async pipeline compiles (max 1)
 // Slots are freed when the executor thread delivers a pipeline's callback (ProcessEvents).
 CompileBudget g_budget;
 std::atomic<uint64_t> g_budget_fixed_bytes{0};        // PG6_COMPILE_BUDGET_MB: 0 = the headroom rule

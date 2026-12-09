@@ -11,6 +11,7 @@
 #include "os/guest_heap.h"
 #include "os/win32_loader.h"
 #include "os/xasync_provider.h"
+#include "gpu/ffx_upscale_bridge.h"
 #include "os/xbox_middleware.h"
 #include "os/xgameruntime.h"
 
@@ -702,6 +703,37 @@ void test_ffx_bvh_mf() {
         query.render_width = 1920;
         query.out_phase_count = nullptr;
         CHECK(pg6_mw_ffx_query(&ffx, &query.header) == kFfxReturnErrorParameter);
+    }
+    // Additional pure-function FidelityFX Upscale queries.
+    {
+        float ratio = -1.0f;
+        playgta6::gpu::ffx_upscale::FfxQueryDescUpscaleGetUpscaleRatioFromQualityMode rq{};
+        rq.header.type = playgta6::gpu::ffx_upscale::kQueryDescTypeGetUpscaleRatioFromQualityMode;
+        rq.quality_mode = 1u;  // QUALITY = 1.5x
+        rq.out_upscale_ratio = &ratio;
+        CHECK(pg6_mw_ffx_query(&ffx, reinterpret_cast<Pg6FfxApiHeader*>(&rq.header)) == kFfxReturnOk);
+        CHECK(ratio > 1.49f && ratio < 1.51f);
+
+        uint32_t rw = 0, rh = 0;
+        playgta6::gpu::ffx_upscale::FfxQueryDescUpscaleGetRenderResolutionFromQualityMode rrq{};
+        rrq.header.type = playgta6::gpu::ffx_upscale::kQueryDescTypeGetRenderResolutionFromQualityMode;
+        rrq.display_width = 1920;
+        rrq.display_height = 1080;
+        rrq.quality_mode = 1u;
+        rrq.out_render_width = &rw;
+        rrq.out_render_height = &rh;
+        CHECK(pg6_mw_ffx_query(&ffx, reinterpret_cast<Pg6FfxApiHeader*>(&rrq.header)) == kFfxReturnOk);
+        CHECK(rw == 1280u && rh == 720u);
+
+        float jx = 99.0f, jy = 99.0f;
+        playgta6::gpu::ffx_upscale::FfxQueryDescUpscaleGetJitterOffset jq{};
+        jq.header.type = playgta6::gpu::ffx_upscale::kQueryDescTypeGetJitterOffset;
+        jq.index = 0;
+        jq.phase_count = 18;
+        jq.out_x = &jx;
+        jq.out_y = &jy;
+        CHECK(pg6_mw_ffx_query(&ffx, reinterpret_cast<Pg6FfxApiHeader*>(&jq.header)) == kFfxReturnOk);
+        CHECK(jx >= -0.5f && jx <= 0.5f && jy >= -0.5f && jy <= 0.5f);
     }
     CHECK(pg6_mw_ffx_dispatch(&ffx, &desc) == kFfxReturnOk);
     CHECK(pg6_mw_ffx_destroy_context(&ffx, nullptr) == kFfxReturnOk);

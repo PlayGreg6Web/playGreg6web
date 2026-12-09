@@ -512,3 +512,57 @@ fn wave32_vop3_cmp_and_readlane_targeting_vcc_hi() {
     );
     validate_wgsl_roundtrip(&out.wgsl, BASELINE_WEBGPU_CAPABILITIES);
 }
+
+#[test]
+fn wave32_vcmp_does_not_clobber_adjacent_sgpr() {
+    // Regression: in Wave32 mode, `v_cmp_*` writes a single 32-bit lane-mask SGPR (`s[N]`)
+    // and MUST NOT zero `s[N + 1]`. Previously `store_lane_mask` unconditionally stored `0u`
+    // into `sd7 + 1`, turning `s_and_b32 s16, s17, s18` into `... & 0u` whenever `v_cmp_* s17`
+    // followed `v_cmp_* s18`.
+    let mut words = Vec::new();
+    // 0: s_mov_b32 s2, exec_lo (Wave32 signal)
+    words.push(enc_sop1(0x03, 2, 126));
+    // 1-2: v_cmp_le_i32_e64 s18, 0, v0 (VOP3 0x083, vdst=18, src0=0, src1=v0)
+    words.extend_from_slice(&enc_vop3(0x83, 18, 128, 256 + 0, 0));
+    // 3-4: v_cmp_lt_u32_e64 s17, v0, 16 (VOP3 0x0C1, vdst=17, src0=v0, src1=16)
+    //      Must NOT clobber s18!
+    words.extend_from_slice(&enc_vop3(0xC1, 17, 256 + 0, 128 + 16, 0));
+    // 5: s_and_b32 s16, s17, s18
+    words.push(enc_sop2(0x0E, 16, 17, 18));
+    // 6-7: v_cndmask_b32_e64 v2, 10, 20, s16
+    words.extend_from_slice(&enc_vop3(0x100, 2, 128 + 10, 128 + 20, 16));
+    // 8-9: buffer_store_dword v2, v0, s[4:7], 0 offen
+    words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 2, 1, 128));
+    words.push(enc_sopp(0x01, 0));
+
+    let bytes = words_to_bytes(&words);
+    for wave_mode in [WaveEmulMode::WorkgroupLds, WaveEmulMode::Subgroups] {
+        let out = translate_rdna2_to_wgsl(
+            &bytes,
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Compute,
+                wave_emul_mode: wave_mode,
+                ..Default::default()
+            },
+        )
+        .expect("Wave32 adjacent v_cmp test must translate");
+        assert!(out.naga_validated, "mode={wave_mode:?}:\n{}", out.wgsl);
+        assert_eq!(out.unsupported_op_count, 0, "mode={wave_mode:?}:\n{}", out.wgsl);
+        assert!(
+            !out.wgsl.contains("& 0u") && !out.wgsl.contains("0u &"),
+            "Wave32 v_cmp to s17 must not clobber adjacent s18 to 0u (mode={wave_mode:?}):\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.wgsl.contains("10u") && out.wgsl.contains("20u"),
+            "s17 & s18 predicate must remain live (mode={wave_mode:?}):\n{}",
+            out.wgsl
+        );
+        let caps = if out.uses_subgroups {
+            BASELINE_WEBGPU_CAPABILITIES | Capabilities::SUBGROUP
+        } else {
+            BASELINE_WEBGPU_CAPABILITIES
+        };
+        validate_wgsl_roundtrip(&out.wgsl, caps);
+    }
+}

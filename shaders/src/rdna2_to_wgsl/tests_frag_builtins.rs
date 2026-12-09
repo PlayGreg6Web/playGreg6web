@@ -722,3 +722,43 @@ fn sdwa_sgpr_source_flags_s0_and_s1_validate() {
     assert_eq!(out.unsupported_op_count, 0);
     assert_naga_wgsl_valid(&out.wgsl);
 }
+
+#[test]
+fn stale_fssm_ps_input_ena_falls_back_to_static_pos_fixed_pt_when_live_vgpr_unseeded() {
+    // Regression: PSO-specialized native PS reads packed integer coords from `v1` via
+    // `image_load v0, v1, s[8:15] dmask:0x7 dim:1 unorm a16`, while paired pre-PSO DXBC FSSM
+    // reports `SPI_PS_INPUT_ENA = 0x0302` (PERSP_CENTER v0/v1 + POS_X_FLOAT v2 + POS_Y_FLOAT v3).
+    // Path 1 must not leave live-in non-barycentric `v1` unseeded (`0u`).
+    let mut words = Vec::new();
+    // s_load_dwordx8 s[8:15], s[8:9], 0x40
+    words.extend_from_slice(&[0xF40C_0204, 0xFA00_0040]);
+    // image_load v0, v1, s[8:15] dmask:0x7 dim:1 unorm a16
+    words.extend_from_slice(&[0xF000_1708, 0x4002_0001]);
+    // exp mrt0 v0, v1, v2, v2 done vm
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [0, 1, 2, 2]));
+    words.push(enc_sopp(0x01, 0));
+
+    let fssm_blob = build_ps_fssm_blob(&[], 0x0302);
+    let fssm_meta = parse_fssm_stage_metadata(&fssm_blob).expect("FSSM blob must parse");
+    assert_eq!(fssm_meta.ps_input_ena, Some(0x0302));
+
+    let out = translate_rdna2_to_wgsl(
+        &words_to_bytes(&words),
+        &Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Pixel,
+            fssm_meta: Some(fssm_meta),
+            ..Rdna2TranslateOptions::default()
+        },
+    )
+    .expect("PSO-specialized a16 PS with stale FSSM must translate");
+
+    assert_eq!(out.unsupported_op_count, 0);
+    assert!(
+        out.wgsl.contains("@builtin(position) frag_pos: vec4<f32>")
+            && out.wgsl.contains("frag_pos.x")
+            && out.wgsl.contains("frag_pos.y"),
+        "must fall back to static PosFixedPt seeding for live-in v1:\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}

@@ -484,6 +484,12 @@ public:
     void append_submission(CommandEncoder& out, std::vector<d3d::StateDiagnostic>* state_diagnostics);
     const bridge::CommandListBridge& bridge_state() const { return bridge_; }
     const CommandEncoder& encoder() const { return encoder_; }
+    Device* owner_device() const { return device_.get(); }
+    CommandEncoder& mutable_encoder() { return encoder_; }
+    bridge::CommandListBridge& mutable_bridge() { return bridge_; }
+    void pin_object(com::ComObject* obj) {
+        if (obj != nullptr) pinned_.push_back(com::Ref<com::ComObject>::share(obj));
+    }
     uint64_t diagnostics_count() const { return diag_count_; }
 
     // Reset with a host PSO (initial state at creation).

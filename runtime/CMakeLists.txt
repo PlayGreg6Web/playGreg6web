@@ -92,6 +92,7 @@ add_library(playgta6_core STATIC
     gpu/state_bridge_prune.cpp
     gpu/depth_twin_helpers.cpp
     gpu/msaa_resolve_helpers.cpp
+    gpu/ffx_upscale_bridge.cpp
     gpu/uav_clear_bridge.cpp
     gpu/storage_home_reloc.cpp
     gpu/state_bridge_ro_reuse.cpp
@@ -758,6 +759,10 @@ else()
     add_executable(test_depth_twin_and_msaa_resolve ../tests/test_depth_twin_and_msaa_resolve.cpp)
     target_link_libraries(test_depth_twin_and_msaa_resolve PRIVATE playgta6_core)
     add_test(NAME test_depth_twin_and_msaa_resolve COMMAND test_depth_twin_and_msaa_resolve)
+
+    add_executable(test_ffx_upscale_bridge ../tests/test_ffx_upscale_bridge.cpp)
+    target_link_libraries(test_ffx_upscale_bridge PRIVATE playgta6_core)
+    add_test(NAME test_ffx_upscale_bridge COMMAND test_ffx_upscale_bridge)
 
     add_executable(test_int_storage_redirect ../tests/test_int_storage_redirect.cpp)
     target_link_libraries(test_int_storage_redirect PRIVATE playgta6_core)

@@ -122,6 +122,8 @@ struct PurgeAwareGate : CompileGate {
 extern PurgeAwareGate g_gate;
 extern std::atomic<bool> g_shader_jobs_stop;
 extern std::atomic<uint64_t> g_slot_timeouts;
+extern std::atomic<uint32_t> g_huge_compiles_inflight;
+constexpr uint64_t kHugeShaderBytes = 128u * 1024u;
 constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
 constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
 extern CompileBudget g_budget;

@@ -115,6 +115,10 @@ public:
     bool loaded() const { return file_ != nullptr; }
     size_t size() const { return entries_.size(); }
     bool has(uint64_t hash) const { return entries_.count(hash) != 0; }
+    uint32_t entry_length(uint64_t hash) const {
+        auto it = entries_.find(hash);
+        return it != entries_.end() ? it->second.length : 0u;
+    }
     uint64_t identity() const { return identity_; }
 
     // Thread-safe (the shader workers read concurrently): one seek + read at a time.

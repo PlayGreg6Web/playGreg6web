@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/ffx_upscale_bridge.h"
 #include "gpu/rt_bvh_builder_bridge.h"
 #include "os/guest_heap.h"
 #include "os/os_shim.h"
@@ -561,6 +562,12 @@ uint64_t from_xdsp_handle(Pg6XDspHandle handle) {
 struct FfxContextState {
     uint64_t desc_type = 0;
     uint64_t dispatch_count = 0;
+    bool is_upscale = false;
+    uint32_t upscale_flags = 0;
+    uint32_t max_render_width = 0;
+    uint32_t max_render_height = 0;
+    uint32_t max_upscale_width = 0;
+    uint32_t max_upscale_height = 0;
 };
 
 struct FfxGlobals {
@@ -2404,6 +2411,19 @@ uint32_t pg6_mw_ffx_create_context(Pg6FfxContext* context,
     mw::FfxContextState state{};
     if (desc != nullptr) {
         state.desc_type = desc->type;
+        const Pg6FfxApiHeader* cur = desc;
+        for (int hops = 0; cur != nullptr && hops < 32; ++hops, cur = cur->p_next) {
+            if (cur->type == playgta6::gpu::ffx_upscale::kCreateContextDescTypeUpscale) {
+                const auto* up = reinterpret_cast<const playgta6::gpu::ffx_upscale::FfxCreateContextDescUpscale*>(cur);
+                state.is_upscale = true;
+                state.upscale_flags = up->flags;
+                state.max_render_width = up->max_render_size.width;
+                state.max_render_height = up->max_render_size.height;
+                state.max_upscale_width = up->max_upscale_size.width;
+                state.max_upscale_height = up->max_upscale_size.height;
+                break;
+            }
+        }
     }
     g.contexts.emplace(id, state);
     *context = mw::to_ffx_handle(id);
@@ -2429,21 +2449,34 @@ uint32_t pg6_mw_ffx_dispatch(Pg6FfxContext* context, const Pg6FfxApiHeader* desc
     if (context == nullptr || *context == nullptr || desc == nullptr) {
         return mw::kFfxReturnErrorParameter;
     }
-    auto& g = mw::ffx_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
-    auto it = g.contexts.find(mw::from_ffx_handle(*context));
-    if (it == g.contexts.end()) {
-        return mw::kFfxReturnErrorParameter;
+    mw::FfxContextState snapshot{};
+    {
+        auto& g = mw::ffx_globals();
+        std::lock_guard<std::mutex> lock(g.mutex);
+        auto it = g.contexts.find(mw::from_ffx_handle(*context));
+        if (it == g.contexts.end()) {
+            return mw::kFfxReturnErrorParameter;
+        }
+        ++it->second.dispatch_count;
+        snapshot = it->second;
     }
-    ++it->second.dispatch_count;
+    if (snapshot.is_upscale) {
+        const Pg6FfxApiHeader* cur = desc;
+        for (int hops = 0; cur != nullptr && hops < 32; ++hops, cur = cur->p_next) {
+            if (cur->type == playgta6::gpu::ffx_upscale::kDispatchDescTypeUpscale) {
+                const auto* up = reinterpret_cast<const playgta6::gpu::ffx_upscale::FfxDispatchDescUpscale*>(cur);
+                playgta6::gpu::ffx_upscale::dispatch_upscale(
+                    *up, snapshot.upscale_flags, snapshot.max_upscale_width, snapshot.max_upscale_height);
+                break;
+            }
+        }
+    }
     return mw::kFfxReturnOk;
 }
 
-// ffxQuery answers only the queries whose result is a pure function of the descriptor; every
-// other query type fails (kFfxReturnError) and writes nothing, so no caller reads an output that
-// was never produced.
-//   0x00010004 upscale GetJitterPhaseCount {header; uint32 renderWidth; uint32 displayWidth;
-//              int32* pOutPhaseCount}: the FSR rule int(8 * (displayWidth / renderWidth)^2).
+// ffxQuery answers the FidelityFX Upscale pure-function queries (upscale ratio, render resolution,
+// jitter phase count, Halton(2,3) jitter offset, GPU memory usage); every unknown query type fails
+// (kFfxReturnError) and writes nothing.
 uint32_t pg6_mw_ffx_query(Pg6FfxContext* context, Pg6FfxApiHeader* desc) {
     if (desc == nullptr) {
         return mw::kFfxReturnErrorParameter;
@@ -2455,16 +2488,62 @@ uint32_t pg6_mw_ffx_query(Pg6FfxContext* context, Pg6FfxApiHeader* desc) {
             return mw::kFfxReturnErrorParameter;
         }
     }
-    if (desc->type == kFfxQueryUpscaleGetJitterPhaseCount) {
-        auto* query = reinterpret_cast<Pg6FfxQueryJitterPhaseCount*>(desc);
-        if (query->render_width == 0 || query->out_phase_count == nullptr) {
-            return mw::kFfxReturnErrorParameter;
+    namespace ffx = playgta6::gpu::ffx_upscale;
+    switch (desc->type) {
+        case ffx::kQueryDescTypeGetUpscaleRatioFromQualityMode: {
+            auto* q = reinterpret_cast<ffx::FfxQueryDescUpscaleGetUpscaleRatioFromQualityMode*>(desc);
+            const float ratio = ffx::upscale_ratio_for_quality_mode(q->quality_mode);
+            if (ratio <= 0.0f || q->out_upscale_ratio == nullptr) {
+                return mw::kFfxReturnErrorParameter;
+            }
+            *q->out_upscale_ratio = ratio;
+            return mw::kFfxReturnOk;
         }
-        const float ratio = static_cast<float>(query->display_width) / static_cast<float>(query->render_width);
-        *query->out_phase_count = static_cast<int32_t>(8.0f * ratio * ratio);
-        return mw::kFfxReturnOk;
+        case ffx::kQueryDescTypeGetRenderResolutionFromQualityMode: {
+            auto* q = reinterpret_cast<ffx::FfxQueryDescUpscaleGetRenderResolutionFromQualityMode*>(desc);
+            const float ratio = ffx::upscale_ratio_for_quality_mode(q->quality_mode);
+            if (ratio <= 0.0f || q->out_render_width == nullptr || q->out_render_height == nullptr) {
+                return mw::kFfxReturnErrorParameter;
+            }
+            *q->out_render_width = static_cast<uint32_t>(static_cast<float>(q->display_width) / ratio);
+            *q->out_render_height = static_cast<uint32_t>(static_cast<float>(q->display_height) / ratio);
+            return mw::kFfxReturnOk;
+        }
+        case kFfxQueryUpscaleGetJitterPhaseCount: {
+            auto* query = reinterpret_cast<Pg6FfxQueryJitterPhaseCount*>(desc);
+            if (query->render_width == 0 || query->out_phase_count == nullptr) {
+                return mw::kFfxReturnErrorParameter;
+            }
+            const float ratio = static_cast<float>(query->display_width) / static_cast<float>(query->render_width);
+            *query->out_phase_count = static_cast<int32_t>(8.0f * ratio * ratio);
+            return mw::kFfxReturnOk;
+        }
+        case ffx::kQueryDescTypeGetJitterOffset: {
+            auto* q = reinterpret_cast<ffx::FfxQueryDescUpscaleGetJitterOffset*>(desc);
+            if (q->phase_count <= 0 || q->out_x == nullptr || q->out_y == nullptr) {
+                return mw::kFfxReturnErrorParameter;
+            }
+            int32_t idx = q->index % q->phase_count;
+            if (idx < 0) idx += q->phase_count;
+            *q->out_x = ffx::halton_value(idx + 1, 2) - 0.5f;
+            *q->out_y = ffx::halton_value(idx + 1, 3) - 0.5f;
+            return mw::kFfxReturnOk;
+        }
+        case ffx::kQueryDescTypeGetGpuMemoryUsage: {
+            auto* q = reinterpret_cast<ffx::FfxQueryDescUpscaleGetGpuMemoryUsage*>(desc);
+            if (q->gpu_memory_usage_upscaler == nullptr) return mw::kFfxReturnErrorParameter;
+            *q->gpu_memory_usage_upscaler = ffx::FfxEffectMemoryUsage{0u, 0u};
+            return mw::kFfxReturnOk;
+        }
+        case ffx::kQueryDescTypeGetGpuMemoryUsageV2: {
+            auto* q = reinterpret_cast<ffx::FfxQueryDescUpscaleGetGpuMemoryUsageV2*>(desc);
+            if (q->gpu_memory_usage_upscaler == nullptr) return mw::kFfxReturnErrorParameter;
+            *q->gpu_memory_usage_upscaler = ffx::FfxEffectMemoryUsage{0u, 0u};
+            return mw::kFfxReturnOk;
+        }
+        default:
+            return mw::kFfxReturnError;
     }
-    return mw::kFfxReturnError;
 }
 
 // ---------------------------------------------------------------------------

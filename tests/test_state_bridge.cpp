@@ -4460,23 +4460,21 @@ void test_storage_texture_format_conversion() {
         CHECK(bound.resource_id == intermediate &&
               bound.view.format == static_cast<uint8_t>(pso::WgpuTextureFormat::Rgba8Unorm));
         CHECK(list.stats().storage_views_converted == 1);
-        // One conversion out per dispatch, plus one in per dispatch for read-write access.
-        const bool rw = c.access == GpuStorageTextureAccess::ReadWrite;
-        const uint32_t per_dispatch = rw ? 2u : 1u;
+        // Every writable redirected storage texture copies in before and out after each dispatch so
+        // unwritten texels survive sparse, conditional, or pipeline-pending dispatches.
+        const uint32_t per_dispatch = 2u;
         CHECK(list.stats().storage_conversions == 2 * per_dispatch);
         CHECK(conversion_modules == per_dispatch);  // one pipeline per (target format, dimension)
         CHECK(dispatches.size() == 2 * (1 + per_dispatch));
         if (dispatches.size() == 2 * (1 + per_dispatch)) {
             for (size_t d = 0; d < 2; ++d) {
                 const size_t base = d * (1 + per_dispatch);
-                const size_t game = base + (rw ? 1 : 0);
+                const size_t game = base + 1;
+                CHECK(dispatches[base].first != cpso->pipeline_id());      // copied in before it
                 CHECK(dispatches[game].first == cpso->pipeline_id());
                 CHECK(dispatches[game + 1].first != cpso->pipeline_id());  // converted after it
                 // 3D: 4x4x4 groups over 32x16x8; 2D: 8x8 groups over 32x16.
                 CHECK(dispatches[game + 1].second == (c.volume ? 8u : 4u));
-                if (rw) {
-                    CHECK(dispatches[base].first != cpso->pipeline_id());  // copied in before it
-                }
             }
         }
         // The conversion out binds the intermediate (sampled) and the real texture (storage, its format).
@@ -8477,7 +8475,7 @@ void test_srgb_uav_hdr_storage_and_cpu_wideners() {
         CHECK(list.stats().dispatches_dropped_null_storage == 0);
         CHECK(list.stats().storage_views_without_usage == 0);
         CHECK(list.stats().storage_views_converted == 1);
-        CHECK(list.stats().storage_conversions == 1);
+        CHECK(list.stats().storage_conversions == 2);  // copy-in compute + fullscreen render copy-out
         bool saw_hdr_inter = false;
         bool saw_render_copy_out = false;
         for (const Packet& pk : decode(enc)) {

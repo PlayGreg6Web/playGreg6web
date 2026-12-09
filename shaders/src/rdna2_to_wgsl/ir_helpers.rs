@@ -2801,14 +2801,11 @@ impl IrEmitter {
                         index: 1,
                     });
                     self.store_sgpr_u32(sd7 + 1, hi);
-                } else if sd7 <= 104 {
-                    let zero = self.lit_u32(0);
-                    self.store_sgpr_u32(sd7 + 1, zero);
                 }
             } else {
                 let mask_u = self.bool_to_u32(cond);
                 self.store_sgpr_u32(sd7, mask_u);
-                if sd7 <= 104 {
+                if sd7 <= 104 && !self.is_wave32 {
                     let zero = self.lit_u32(0);
                     self.store_sgpr_u32(sd7 + 1, zero);
                 }

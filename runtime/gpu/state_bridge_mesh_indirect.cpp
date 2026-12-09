@@ -738,7 +738,7 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
     }
     ComputePipelineState* stage = mesh_pso_->stage_.get();
     std::vector<StorageRedirect> active;
-    mesh_compute_prologue(stage, /*copy_in_write_only=*/false, &active);
+    mesh_compute_prologue(stage, /*copy_in_write_only=*/true, &active);
     encoder_.dispatch_compute(x, y, z);
     ++stats_.dispatches;
     mesh_compute_epilogue(stage, &active);

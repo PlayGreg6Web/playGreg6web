@@ -15,6 +15,7 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     g_gate.clear();
     g_shader_jobs_stop.store(false, std::memory_order_relaxed);
     g_slot_timeouts.store(0, std::memory_order_relaxed);
+    g_huge_compiles_inflight.store(0, std::memory_order_relaxed);
     {
         // The compile memory budget: PG6_COMPILE_BUDGET_MB, else what is left under the browser's private-RAM ceiling.
         const CompileBudgetPolicy bp = resolve_compile_budget(std::getenv("PG6_COMPILE_BUDGET_MB"));

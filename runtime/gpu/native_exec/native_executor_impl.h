@@ -950,8 +950,8 @@ struct NativeExecutor::Impl {
                       const ShaderRef& fs);
 
     // ---- async pipeline creation (live mode) ----
-    void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e);
-    void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e);
+    void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e, bool is_huge = false);
+    void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e, bool is_huge = false);
 
     // ---- pipeline descriptor replay (pipeline_replay_model.h, pipeline_replay_dawn.h) ----
     //

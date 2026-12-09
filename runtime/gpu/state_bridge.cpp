@@ -8763,9 +8763,7 @@ bool CommandListBridge::prepare_render_draw() {
                                    [&](const StorageRedirect& o) { return o.same_target(r); });
             };
             for (const StorageRedirect& r : active) {
-                need_redirect_in |= !tracked(r) &&
-                                    (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) ||
-                                     is_int_format(r.format));
+                need_redirect_in |= !tracked(r);
             }
         }
         if ((!need_redirect_in && !need_home_in) || attempt == 1) {
@@ -8785,9 +8783,7 @@ bool CommandListBridge::prepare_render_draw() {
         tracker_.end_render_pass();
         drain_events();  // converts out what the pass wrote so far (redirects + home writebacks)
         for (const StorageRedirect& r : active) {
-            if (r.access != static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly) || is_int_format(r.format)) {
-                emit_storage_conversion(r, true);  // real texture -> intermediate
-            }
+            emit_storage_conversion(r, true);  // real texture -> intermediate (preserves unwritten texels)
         }
         if (!active_homes.empty()) {
             emit_home_copies_list(active_homes, /*in=*/true, /*record_writeback=*/false);
@@ -9313,7 +9309,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
     note_redirects_used(active);
     bool copied_in = emit_compute_redirects_in(
         active,
-        /*copy_in_write_only=*/false,
+        /*copy_in_write_only=*/true,
         [this](const StorageRedirect& r) { return emit_stencil_twin_in(r); },
         [this](const StorageRedirect& r) { return emit_depth_twin_in(r); },
         [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
