@@ -161,7 +161,7 @@ fn prelude_vsharp_size_saturates_without_a_division() {
     };
     for stride in [1u32, 2, 3, 12, 16, 0x3fff] {
         let limit = u32::MAX / stride;
-        for records in [0u32, 1, 0xffff, 0x10000, 0x12345, limit - 1, limit, limit + 1, u32::MAX] {
+        for records in [0u32, 1, 0xffff, 0x10000, 0x12345, limit - 1, limit, limit.saturating_add(1), u32::MAX] {
             let want = u32::try_from(u64::from(records) * u64::from(stride)).unwrap_or(u32::MAX);
             assert_eq!(prelude(records, stride), want, "records {records:#x} stride {stride:#x}");
         }
