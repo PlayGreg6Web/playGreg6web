@@ -299,6 +299,8 @@ pub struct Rdna2PackEntrySummary {
     pub rt_arena: bool,
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     pub st_spill: Option<crate::reflect::StageStSpill>,
+    /// Dynamic descriptor heap view block (#2419, native packs).
+    pub dyn_heap: Option<crate::rdna2_to_wgsl::StageDynHeap>,
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,
     pub raw_address: bool,
