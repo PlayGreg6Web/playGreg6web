@@ -638,6 +638,7 @@ std::string NativeExecutor::stats_json() const {
     num("replay_threads_requested", st.replay_threads_requested);
     num("async_pipeline_wait_ns", st.async_pipeline_wait_ns);
     num("pipeline_pending_skips", st.pipeline_pending_skips);
+    num("mesh_draws_stale_skips", st.mesh_draws_stale_skips);
     num("remap_reflected_layouts", st.remap_reflected_layouts);
     num("remap_layouts_over_limits", st.remap_layouts_over_limits);
     num("remap_over_limit_skips", st.remap_over_limit_skips);

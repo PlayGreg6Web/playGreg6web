@@ -746,6 +746,9 @@ struct ExecutorStats {
     uint64_t replay_threads_requested = 0;  // replay builders asked for; the ones started are the requested count clamped to the cap
     uint64_t async_pipeline_wait_ns = 0;
     uint64_t pipeline_pending_skips = 0;   // draws / dispatches skipped: the pipeline was still compiling past the budget
+    // Mesh draws skipped because the mesh stage dispatch before them was skipped (pending, failed,
+    // quarantined): the draw would read the records another mesh dispatch left in the shared output.
+    uint64_t mesh_draws_stale_skips = 0;
     // Pipeline layouts fitted to the WGSL (fit_pipeline_layout): the title's layout lacked a group the
     // WGSL binds, or was over the device's per-stage limits.
     uint64_t layout_fit_pipelines = 0;      // pipelines built with a fitted layout

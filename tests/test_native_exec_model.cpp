@@ -32,6 +32,7 @@
 #include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
+#include "gpu/native_exec/mesh_output_model.h"
 #include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
 #include "gpu/native_exec/pipeline_join_model.h"
@@ -4661,8 +4662,38 @@ void test_alias_scratch_urgent_trim() {
     CHECK(pool.live_bytes() == 0);
 }
 
+// G66 mesh pipelines: a draw after a dropped mesh stage dispatch reads another pipeline's records.
+void test_mesh_output_gate() {
+    struct Entry {
+        uint32_t binding = 0;
+        uint8_t kind = 0, subtype = 0;
+    };
+    constexpr uint8_t kStorage = 1, kReadOnly = 2;
+    const std::vector<std::vector<Entry>> mesh_stage = {{{0, 0, 0}}, {}, {}, {{0, 0, kStorage}, {24, 0, kReadOnly}}};
+    const std::vector<std::vector<Entry>> mesh_draw = {{}, {}, {}, {{0, 0, kReadOnly}}};
+    const std::vector<std::vector<Entry>> ro_pack_only = {{}, {}, {}, {{5, 0, kReadOnly}}};
+    const std::vector<std::vector<Entry>> three_groups = {{{0, 0, kStorage}}, {}, {}};
+    CHECK(binds_mesh_output(mesh_stage, kStorage) && !binds_mesh_output(mesh_stage, kReadOnly));
+    CHECK(binds_mesh_output(mesh_draw, kReadOnly) && !binds_mesh_output(mesh_draw, kStorage));
+    CHECK(!binds_mesh_output(ro_pack_only, kReadOnly) && !binds_mesh_output(three_groups, kStorage));
+    const std::vector<std::vector<Entry>> texture_at_0 = {{}, {}, {}, {{0, 2, kReadOnly}}};
+    CHECK(!binds_mesh_output(texture_at_0, kReadOnly));
+
+    MeshOutputGate gate;
+    CHECK(!gate.draw_blocked(true) && !gate.draw_blocked(false));
+    gate.dispatch(true, false);  // the mesh stage's pipeline is still compiling: dropped
+    CHECK(gate.draw_blocked(true) && !gate.draw_blocked(false));
+    gate.dispatch(false, true);  // other compute work does not touch the mesh output
+    CHECK(gate.draw_blocked(true));
+    gate.dispatch(true, true);  // the next mesh dispatch ran: its draw reads its own records
+    CHECK(!gate.draw_blocked(true));
+    gate.dispatch(false, false);
+    CHECK(!gate.draw_blocked(true));
+}
+
 int main() {
     test_memory_model();
+    test_mesh_output_gate();
     test_present_model();
     test_shader_payloads();
     test_pack();

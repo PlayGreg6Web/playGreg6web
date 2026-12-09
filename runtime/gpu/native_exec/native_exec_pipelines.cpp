@@ -47,6 +47,7 @@ bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
         e.fullscreen = std::min<uint32_t>(h.key.vertex_buffer_count, 8) == 0;
         e.vs_hash = vs->hash;
         e.fs_hash = fs ? fs->hash : 0;
+        e.mesh_output = pl && binds_mesh_output(pl->entry_groups, static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
         e.auto_meta.gen = ++pipeline_gen_counter;
         e.perf_hash = fs && fs->hash ? fs->hash : vs->hash;
         e.quarantined_hash = quarantined_stage(fs ? fs->hash : 0, vs->hash);
@@ -314,6 +315,7 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
     e.fullscreen = vbs.empty();
     e.vs_hash = vs.hash;
     e.fs_hash = fs ? fs->hash : 0;
+    e.mesh_output = pl && binds_mesh_output(pl->entry_groups, static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
     e.vs_g0_shift = vs.group0_binding_shift;
     e.fs_g0_shift = fs ? fs->group0_binding_shift : 0;
     if (layout_invalid) {
@@ -789,6 +791,7 @@ bool NativeExecutor::Impl::create_compute_pipeline2(const Packet& p) {
         ce.deferred_id = h.id;
         ce.deferred_compute = true;
         ce.vs_hash = cs->hash;
+        ce.mesh_output = pl && binds_mesh_output(pl->entry_groups, static_cast<uint8_t>(GpuBufferBindingType::Storage));
         compute_pipelines[h.id] = std::move(ce);
         compute_meta.erase(h.id);  // known once built (the remap needs the WGSL's group 0 bindings)
         note_compute_hash(h.id, *cs);
@@ -844,6 +847,7 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
     cd.compute.entryPoint = {ep.data(), ep.size()};
     ComputePipelineEntry ce;
     ce.vs_hash = cs.hash;  // the compute stage's hash (the failure summary groups by it)
+    ce.mesh_output = pl && binds_mesh_output(pl->entry_groups, static_cast<uint8_t>(GpuBufferBindingType::Storage));
     ce.vs_g0_shift = cs.group0_binding_shift;
     if (!fitted_pl && !reflected_pl && !auto_layout && !auto_meta.remap && pl && !pl->bgls.empty()) {
         ce.expected_g0_bgl = pl->bgls[0];

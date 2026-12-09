@@ -370,8 +370,12 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         if (in->kind == 2) {
             if (dispatch_pipeline_skipped(e)) return;
             if (!options.watch_dispatch.empty()) watch_dispatch_call(e, &it->second.buffer, in->offset, nullptr, nullptr);
-            if (!prepare_dispatch(e)) return;
+            if (!prepare_dispatch(e)) {
+                note_mesh_output_dispatch(e, false);
+                return;
+            }
             e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
+            note_mesh_output_dispatch(e, true);
             ++stats.dispatches;
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
             note_dispatch_dummies(e);
@@ -450,8 +454,12 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             const uint32_t want[3] = {dc->x, dc->y, dc->z}, got[3] = {x, y, z};
             watch_dispatch_call(e, nullptr, 0, want, got);
         }
-        if (!prepare_dispatch(e)) return;
+        if (!prepare_dispatch(e)) {
+            note_mesh_output_dispatch(e, false);
+            return;
+        }
         e.cpass.DispatchWorkgroups(x, y, z);
+        note_mesh_output_dispatch(e, true);
         ++stats.dispatches;
         ++sub_direct;
         note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
@@ -829,10 +837,12 @@ bool NativeExecutor::Impl::dispatch_pipeline_skipped(Encoder& e) {
     if (e.had_explicit_compute && e.compute_quarantined_hash) {
         note_quarantined(e.compute_quarantined_hash, true);
         note_pipeline_outcome(e, PipelineDrawTable::Outcome::Quarantined, true);
+        note_mesh_output_dispatch(e, false);
         return true;
     }
     if (e.had_explicit_compute && !e.compute_valid) {
         ++stats.dispatches_skipped;
+        note_mesh_output_dispatch(e, false);
         if (e.compute_failed) {
             note_pipeline_failed(e.compute_pending_hash, true);
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelineFailed, true);
@@ -843,6 +853,13 @@ bool NativeExecutor::Impl::dispatch_pipeline_skipped(Encoder& e) {
         return true;
     }
     return false;
+}
+
+// G66: a draw after a dropped mesh stage dispatch is dropped too (mesh_output_model.h).
+void NativeExecutor::Impl::note_mesh_output_dispatch(const Encoder& e, bool ran) {
+    if (!e.active_compute) return;
+    auto it = compute_pipelines.find(*e.active_compute);
+    if (it != compute_pipelines.end()) mesh_output_gate.dispatch(it->second.mesh_output, ran);
 }
 
 // Dispatch watch (dispatch_watch_model.h): logs a watched compute shader's dispatch with its arguments and
@@ -1217,6 +1234,11 @@ bool NativeExecutor::Impl::draw_allowed(Encoder& e) {
             ++stats.draws_skipped;
             note_pipeline_pending(it->second.perf_hash, false);
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelinePending, false);
+            return false;
+        }
+        if (mesh_output_gate.draw_blocked(it->second.mesh_output)) {
+            ++stats.draws_skipped;
+            ++stats.mesh_draws_stale_skips;
             return false;
         }
         if (it->second.expects_group0 && !e.group0_bound) {
