@@ -232,6 +232,31 @@ void test_int_format_classification_and_compatibility() {
     CHECK(bridge::recommended_storage_hint_format(D::R8_SINT, u8(F::R8Sint), false, false) == u8(F::R32Sint));
     CHECK(bridge::recommended_storage_hint_format(D::R16_SINT, u8(F::R16Sint), false, false) == u8(F::R32Sint));
     CHECK(bridge::recommended_storage_hint_format(D::R16G16_SINT, u8(F::Rg16Sint), false, false) == u8(F::Rg32Sint));
+
+    // Lossless HDR / wide-float / signed storage-redirect classification and hint recommendations.
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::Rgba16Float), u8(F::Rgba8Unorm)));
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::Rg11b10Ufloat), u8(F::Rgba8Unorm)));
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::R16Float), u8(F::Rgba8Unorm)));
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::Rg16Float), u8(F::Rgba8Unorm)));
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::Rgb10a2Unorm), u8(F::Rgba8Unorm)));
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::R32Float), u8(F::Rgba8Unorm)));
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::Rgba32Float), u8(F::Rgba16Float)));
+    CHECK(bridge::is_lossy_float_storage_redirect(u8(F::Rgba8Snorm), u8(F::Rgba8Unorm)));
+    CHECK(!bridge::is_lossy_float_storage_redirect(u8(F::Rgba16Float), u8(F::Rgba16Float)));
+    CHECK(!bridge::is_lossy_float_storage_redirect(u8(F::Rg11b10Ufloat), u8(F::Rgba16Float)));
+    CHECK(!bridge::is_lossy_float_storage_redirect(u8(F::R32Float), u8(F::R32Float)));
+    CHECK(!bridge::is_lossy_float_storage_redirect(u8(F::Rgba8Unorm), u8(F::Rgba8Unorm)));
+    CHECK(bridge::preferred_storage_intermediate_format(u8(F::Rg11b10Ufloat)) == u8(F::Rgba16Float));
+    CHECK(bridge::preferred_storage_intermediate_format(u8(F::R16Float)) == u8(F::Rgba16Float));
+    CHECK(bridge::preferred_storage_intermediate_format(u8(F::Rgb10a2Unorm)) == u8(F::Rgba16Float));
+    CHECK(bridge::preferred_storage_intermediate_format(u8(F::Rgba32Float)) == u8(F::Rgba32Float));
+    CHECK(bridge::recommended_storage_hint_format(D::R11G11B10_FLOAT, u8(F::Rg11b10Ufloat), false, false) ==
+          u8(F::Rgba16Float));
+    CHECK(bridge::recommended_storage_hint_format(D::R16_FLOAT, u8(F::R16Float), false, false) == u8(F::Rgba16Float));
+    CHECK(bridge::recommended_storage_hint_format(D::R16G16_FLOAT, u8(F::Rg16Float), false, false) ==
+          u8(F::Rgba16Float));
+    CHECK(bridge::recommended_storage_hint_format(D::R10G10B10A2_UNORM, u8(F::Rgb10a2Unorm), false, false) ==
+          u8(F::Rgba16Float));
 }
 
 // 2. WGSL generation for 2D / 2DArray / 3D copy-in and 1ch / 2ch / 4ch uint / sint / float render-out.

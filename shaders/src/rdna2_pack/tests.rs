@@ -1359,6 +1359,7 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
                 ps_inputs: Vec::new(),
                 mesh_output: None,
                 rt_arena: false,
+                address_sources: Vec::new(),
                 ro_pack: Some(ro_pack.clone()),
                 st_spill: Some(st_spill.clone()),
                 rt_prelude_version: None,
@@ -1385,6 +1386,7 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
                 ps_inputs: Vec::new(),
                 mesh_output: None,
                 rt_arena: false,
+                address_sources: Vec::new(),
                 ro_pack: None,
                 st_spill: None,
                 rt_prelude_version: None,
@@ -1411,6 +1413,7 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
                 ps_inputs: Vec::new(),
                 mesh_output: None,
                 rt_arena: false,
+                address_sources: Vec::new(),
                 ro_pack: Some(StageRoPack {
                     group: RO_PACK_BIND_GROUP,
                     binding: RO_PACK_BINDING,
@@ -1599,6 +1602,83 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
         e0.get("st_spill"),
         sidecar_cs.get("st_spill"),
         "pack.json st_spill shape must match sidecar render_json() identically"
+    );
+}
+
+#[test]
+fn pack_summary_json_emits_address_sources_and_round_trips_sidecar() {
+    use crate::reflect::{
+        RtAddressSource, RtAddressSourceKind, SidecarBuildOptions, StageReflectionSidecar,
+    };
+
+    let sources = vec![
+        RtAddressSource {
+            kind: RtAddressSourceKind::RootConstants,
+            index: 2,
+            dword: 4,
+            extent: 65536,
+            bvh_root: false,
+        },
+        RtAddressSource {
+            kind: RtAddressSourceKind::UserData,
+            index: 8,
+            dword: 0,
+            extent: 4096,
+            bvh_root: true,
+        },
+    ];
+    let summary = Rdna2PackSummary {
+        entries: vec![Rdna2PackEntrySummary {
+            hash_fnv1a64: 0xAAAA_BBBB_CCCC_DDDD,
+            stage: ShaderStage::Compute,
+            entry_point: "cs_main".into(),
+            naga_validated: true,
+            translated_op_count: 42,
+            unsupported_op_count: 0,
+            wgsl_byte_len: 512,
+            bindings: Vec::new(),
+            vertex_input_mode: "none".into(),
+            vertex_inputs: Vec::new(),
+            vs_outputs: Vec::new(),
+            ps_inputs: Vec::new(),
+            mesh_output: None,
+            barriers_split: 0,
+            barriers_dropped: 0,
+            rt_arena: true,
+            address_sources: sources.clone(),
+            rt_prelude_version: Some(1),
+            bvh_ops: 2,
+            raw_address: true,
+            atomic64: false,
+            rect_list_expanded: false,
+            ro_pack: None,
+            st_spill: None,
+            binding_pack: Default::default(),
+        }],
+        ..Rdna2PackSummary::default()
+    };
+
+    let json_text = summary.to_json();
+    assert!(
+        json_text.contains("\"address_sources\""),
+        "pack summary JSON must emit address_sources:\n{json_text}"
+    );
+    let sidecar = summary.to_stage_reflection_sidecar(&SidecarBuildOptions::default());
+    assert!(
+        sidecar.validate().is_empty(),
+        "sidecar validation errors: {:?}",
+        sidecar.validate()
+    );
+    let reparsed = StageReflectionSidecar::parse_json(&sidecar.render_json())
+        .expect("sidecar JSON must round-trip cleanly");
+    let stage = reparsed
+        .stages
+        .get(&0xAAAA_BBBB_CCCC_DDDD)
+        .expect("RT stage must exist in sidecar");
+    assert!(stage.rt_arena);
+    assert_eq!(
+        reparsed.address_sources.get(&0xAAAA_BBBB_CCCC_DDDD),
+        Some(&sources)
     );
 }
 

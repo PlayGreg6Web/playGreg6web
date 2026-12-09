@@ -160,6 +160,8 @@ struct NativeExecutor::Impl {
     std::unordered_map<uint32_t, wgpu::RenderPipeline> norm_copy_pipelines;  // source format * 2 + (f32 target)
     std::set<uint32_t> float_depth_twin_sources;  // texture ids that own a float -> depth twin
     wgpu::RenderPipeline float_depth_copy_pipeline;
+    std::set<uint32_t> rgb9e5_twin_sources;       // texture ids that own an R32Uint -> rgba16float (RGB9E5) twin
+    wgpu::RenderPipeline rgb9e5_copy_pipelines[2];  // [0]=2D, [1]=3D
     std::unordered_map<uint32_t, wgpu::RenderPipeline> depth_copy_pipelines;  // DepthRead * 256 + source format
     wgpu::BindGroupLayout empty_layout;
     wgpu::ShaderModule empty_fragment;
@@ -923,6 +925,9 @@ struct NativeExecutor::Impl {
     void refresh_norm_twins(wgpu::CommandEncoder& enc, Encoder* timer = nullptr);
     wgpu::Texture float_depth_twin(uint32_t id, TextureEntry& t);
     void refresh_float_depth_twins(wgpu::CommandEncoder& enc, Encoder* timer = nullptr);
+    wgpu::Texture rgb9e5_twin(uint32_t id, TextureEntry& t);
+    wgpu::RenderPipeline rgb9e5_copy_pipeline_for(bool vol);
+    void refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encoder* timer = nullptr);
     void note_float_depth_storage_writes(const Encoder& e);
     void record_view_meta(const wgpu::TextureView& v, const wgpu::Texture& t, const wgpu::TextureViewDescriptor* vd);
     wgpu::TextureView texture_view(TextureEntry& t, const GpuTextureViewDesc* d);

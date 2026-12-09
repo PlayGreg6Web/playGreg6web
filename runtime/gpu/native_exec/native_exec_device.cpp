@@ -798,6 +798,9 @@ void NativeExecutor::Impl::release_device_objects() {
     norm_copy_pipelines.clear();
     float_depth_twin_sources.clear();
     float_depth_copy_pipeline = nullptr;
+    rgb9e5_twin_sources.clear();
+    rgb9e5_copy_pipelines[0] = nullptr;
+    rgb9e5_copy_pipelines[1] = nullptr;
     empty_layout = nullptr;
     empty_fragment = nullptr;
     interstage_fs_cache.clear();

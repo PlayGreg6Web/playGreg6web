@@ -116,6 +116,8 @@ void test_texture_srv_word3_swizzles_and_roundtrips() {
     reg2d(5, 0x0000'2000'0005'0000ull, pso::DxgiFormat::R8_TYPELESS);
     reg2d(6, 0x0000'2000'0006'0000ull, pso::DxgiFormat::R16G16B16A16_TYPELESS);
     reg2d(7, 0x0000'2000'0007'0000ull, pso::DxgiFormat::R8G8B8A8_TYPELESS);
+    reg2d(8, 0x0000'2000'0008'0000ull, pso::DxgiFormat::R32_UINT);
+    reg2d(9, 0x0000'2000'0009'0000ull, pso::DxgiFormat::R32_TYPELESS);
 
     uint32_t w[8] = {};
     d3d::ViewDescriptor back{};
@@ -173,6 +175,11 @@ void test_texture_srv_word3_swizzles_and_roundtrips() {
     encode_and_check(5, 61, kRRR1, hw::Sel::X, hw::Sel::X, hw::Sel::X, hw::Sel::One, 61, kRRR1);
     encode_and_check(6, 10, kBGR1, hw::Sel::Z, hw::Sel::Y, hw::Sel::X, hw::Sel::One, 10, kBGR1);
     encode_and_check(7, 30, kABGR, hw::Sel::W, hw::Sel::Z, hw::Sel::Y, hw::Sel::X, 30, kABGR);
+
+    // R32_UINT (42) and R32_TYPELESS (39) reinterpreted as R9G9B9E5_SHAREDEXP (67) must preserve
+    // DXGI format 67 so native_exec unpacks HDR sky/volumetric textures through the lossless twin.
+    encode_and_check(8, 67, kDefault, hw::Sel::X, hw::Sel::Y, hw::Sel::Z, hw::Sel::One, 67, kDefault);
+    encode_and_check(9, 67, kDefault, hw::Sel::X, hw::Sel::Y, hw::Sel::Z, hw::Sel::One, 67, kDefault);
 }
 
 void test_address_image_and_typed_buffer_swizzles() {

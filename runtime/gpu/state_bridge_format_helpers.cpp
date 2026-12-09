@@ -341,6 +341,14 @@ ResolvedViewFormat resolve_sampled_view_format(pso::DxgiFormat texture_dxgi,
         out.srgb_aliased = true;
         return out;
     }
+    // Xbox R32_UINT / R32_TYPELESS texture sampled as R9G9B9E5_SHAREDEXP: preserve Rgb9e5Ufloat on
+    // the view descriptor so the executor can maintain a lossless rgba16float reinterpret twin.
+    if ((texture_dxgi == D::R32_UINT || texture_dxgi == D::R32_TYPELESS) &&
+        view_dxgi == D::R9G9B9E5_SHAREDEXP) {
+        out.format = F::Rgb9e5Ufloat;
+        out.aspect = A::All;
+        return out;
+    }
     // WebGPU rejects cross-type view format reinterpretation (e.g. rgba8unorm texture viewed as
     // rgba8uint): fall back cleanly to the texture's base format.
     out.format = tex_map.format;

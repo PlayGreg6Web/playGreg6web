@@ -442,6 +442,12 @@ uint32_t resolve_view_format(uint32_t own, uint32_t hw_fmt, uint32_t decoded_dxg
     if (hw::hardware_format(own, &own_hw) && own_hw.format == hw_fmt) {
         return own;
     }
+    // Xbox R9G9B9E5_SHAREDEXP (67, hw_fmt=132) SRV aliasing a 32-bit R32_UINT (42) or R32_TYPELESS (39)
+    // texture (e.g. 128x128x6 sky/ambient cubemap, 128x128x8 volumetric 3D texture): preserve DXGI 67
+    // so native_exec unpacks it losslessly into an rgba16float reinterpret twin instead of binding a dummy.
+    if ((own == 42u || own == 39u) && hw_fmt == 132u && decoded_dxgi == 67u) {
+        return 67u;
+    }
     return 0u;
 }
 

@@ -297,6 +297,7 @@ pub struct Rdna2PackEntrySummary {
     pub ps_inputs: Vec<WgslStageParamInfo>,
     pub mesh_output: Option<MeshOutputLayout>,
     pub rt_arena: bool,
+    pub address_sources: Vec<crate::reflect::RtAddressSource>,
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     pub st_spill: Option<crate::reflect::StageStSpill>,
     pub rt_prelude_version: Option<u32>,

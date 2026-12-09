@@ -222,6 +222,45 @@ inline uint8_t preferred_storage_intermediate_format(uint8_t own_format) noexcep
     }
 }
 
+// True when redirecting a float/normalized `target_format` through `inter_format` would clamp
+// dynamic range (HDR > 1.0 or signed < 0.0) or quantize channel precision (e.g. Rgba16Float /
+// Rg11b10Ufloat / R16Float / R32Float / Rgb10a2Unorm / *Snorm through Rgba8Unorm, or *32Float
+// through Rgba16Float).
+inline bool is_lossy_float_storage_redirect(uint8_t target_format, uint8_t inter_format) noexcept {
+    if (target_format == 0 || inter_format == 0 || target_format == inter_format ||
+        is_int_format(target_format) || is_int_format(inter_format)) {
+        return false;
+    }
+    using F = pso::WgpuTextureFormat;
+    const F tf = static_cast<F>(target_format);
+    const F inf = static_cast<F>(inter_format);
+    if (tf == F::R32Float || tf == F::Rg32Float || tf == F::Rgba32Float) {
+        return inf != F::R32Float && inf != F::Rg32Float && inf != F::Rgba32Float;
+    }
+    if (inf == F::Rgba8Unorm || inf == F::Bgra8Unorm || inf == F::R8Unorm || inf == F::Rg8Unorm) {
+        switch (tf) {
+            case F::Rgba16Float:
+            case F::R16Float:
+            case F::Rg16Float:
+            case F::Rg11b10Ufloat:
+            case F::Rgb10a2Unorm:
+            case F::R16Unorm:
+            case F::R16Snorm:
+            case F::Rg16Unorm:
+            case F::Rg16Snorm:
+            case F::Rgba16Unorm:
+            case F::Rgba16Snorm:
+            case F::Rgba8Snorm:
+            case F::R8Snorm:
+            case F::Rg8Snorm:
+                return true;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
 // True when redirecting `target_format` through an `inter_format` storage intermediate is 100%
 // lossless for integer values: matching signedness, `inter_format` is storage-capable under
 // `features`, and every channel/bit of `target_format` fits without truncation.

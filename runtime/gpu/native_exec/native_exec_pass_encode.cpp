@@ -51,7 +51,9 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
     refresh_depth_twins(e.enc, &e, &e);
     for (uint32_t i = 0; i < b.color_count; ++i) {  // a twinned color target (norm16, float -> depth): its twin goes stale
         auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
-        if (cit != textures.end() && (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex)) ++cit->second.depth_gen;
+        if (cit != textures.end() &&
+            (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex || cit->second.rgb9e5_twin.tex))
+            ++cit->second.depth_gen;
     }
     if (b.has_ds && !b.ds.depth_read_only && b.ds.depth_load_op != 0) {
         auto wit = textures.find(b.ds.texture_id);

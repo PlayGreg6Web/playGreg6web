@@ -639,9 +639,12 @@ inline uint8_t wgsl_texture_sample_code(const std::vector<WgslBinding>& wgsl, ui
 // The part of an explicit @group(0) layout entry the compatibility check reads.
 struct Group0LayoutEntry {
     uint32_t binding = 0;
-    uint8_t kind = 0;     // 0 buffer, 1 sampler, 2 texture, 3 storage texture (LayoutEntry::kind)
-    uint8_t subtype = 0;  // buffer: 0 uniform, 1 storage, 2 read-only-storage; texture: sample type code
+    uint8_t kind = 0;            // 0 buffer, 1 sampler, 2 texture, 3 storage texture (LayoutEntry::kind)
+    uint8_t subtype = 0;         // buffer: 0 uniform, 1 storage, 2 read-only-storage; texture: sample type code
+    uint8_t storage_format = 0;  // storage texture: WgpuTextureFormat code (0 = unchecked)
 };
+
+inline uint8_t format_code_by_name(std::string_view name);
 
 // isExplicitLayoutCompatibleWithWgsl. `entries == nullptr` (manifest layout, no group 0) is compatible.
 inline bool explicit_layout_compatible(const std::vector<Group0LayoutEntry>* entries,
@@ -676,6 +679,10 @@ inline bool explicit_layout_compatible(const std::vector<Group0LayoutEntry>* ent
                 break;
             case WgslBindingKind::StorageTexture:
                 if (e->kind != 3) return false;
+                if (e->storage_format != 0 && !b.storage_format.empty()) {
+                    const uint8_t wgsl_fmt = format_code_by_name(b.storage_format);
+                    if (wgsl_fmt != 0 && wgsl_fmt != e->storage_format) return false;
+                }
                 break;
             case WgslBindingKind::Sampler:
                 if (e->kind != 1) return false;

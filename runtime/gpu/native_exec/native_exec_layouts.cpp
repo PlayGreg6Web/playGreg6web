@@ -538,7 +538,10 @@ bool NativeExecutor::Impl::create_pipeline_layout(const Packet& p) {
         if (!rec || rec->entries_known) {
             fg.entries.emplace();
             if (rec) {
-                for (const LayoutEntry& le : rec->entries) fg.entries->push_back({le.binding, le.kind, le.subtype});
+                for (const LayoutEntry& le : rec->entries)
+                    fg.entries->push_back(
+                        {le.binding, le.kind, le.subtype,
+                         le.kind == 3 ? (le.storage_format ? le.storage_format : uint8_t{22}) : uint8_t{0}});
                 eg = rec->entries;
             }
         }
@@ -573,7 +576,9 @@ bool NativeExecutor::Impl::create_pipeline_layout(const Packet& p) {
     e.group0_has_entries = group0 && (!group0->entries_known || !group0->entries.empty());
     if (group0 && group0->entries_known) {
         std::vector<Group0LayoutEntry> g0;
-        for (const LayoutEntry& le : group0->entries) g0.push_back({le.binding, le.kind, le.subtype});
+        for (const LayoutEntry& le : group0->entries)
+            g0.push_back({le.binding, le.kind, le.subtype,
+                          le.kind == 3 ? (le.storage_format ? le.storage_format : uint8_t{22}) : uint8_t{0}});
         e.group0_entries = std::move(g0);
     }
     pipeline_layouts[h.id] = std::move(e);

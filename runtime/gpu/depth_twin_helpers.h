@@ -442,7 +442,20 @@ inline uint8_t recommended_storage_hint_format(pso::DxgiFormat guest_dxgi,
     if (const uint8_t int_twin = preferred_int_storage_intermediate_format(wgpu_format); int_twin != 0) {
         return int_twin;
     }
-    return wgpu_format;
+    // Keep core WebGPU float storage formats verbatim; map non-core HDR/wide/snorm float formats
+    // (Rg11b10Ufloat, R16Float, Rg16Float, Rgb10a2Unorm, Bgra8Unorm, *Snorm, *16Unorm) to their
+    // lossless core WebGPU storage format (e.g. Rgba16Float / Rgba8Snorm / Rgba8Unorm).
+    switch (wf) {
+        case F::Rgba8Unorm:
+        case F::Rgba8Snorm:
+        case F::Rgba16Float:
+        case F::R32Float:
+        case F::Rg32Float:
+        case F::Rgba32Float:
+            return wgpu_format;
+        default:
+            return preferred_storage_intermediate_format(wgpu_format);
+    }
 }
 
 inline uint64_t resolve_stage_shader_hash(uint32_t visibility,
@@ -483,6 +496,20 @@ inline void record_storage_format_hint(StorageFormatHintKind kind,
     h.kind = kind;
     h.hits = 1;
     note_storage_format_hint(h);
+}
+
+inline void maybe_record_lossy_float_storage_hint(uint64_t shader_hash,
+                                                  uint32_t stage_visibility,
+                                                  uint32_t group_index,
+                                                  uint32_t binding,
+                                                  pso::DxgiFormat guest_dxgi,
+                                                  uint8_t target_format,
+                                                  uint8_t inter_format) {
+    if (!is_lossy_float_storage_redirect(target_format, inter_format)) {
+        return;
+    }
+    record_storage_format_hint(StorageFormatHintKind::FormatMismatch, shader_hash, stage_visibility, group_index,
+                               binding, guest_dxgi, target_format, inter_format, false, false);
 }
 
 }  // namespace playgta6::gpu::bridge

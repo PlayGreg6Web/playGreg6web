@@ -127,6 +127,7 @@ void NativeExecutor::Impl::retire_texture(const TextureEntry& t) {
     for (const TwinSlot& s : t.twins) retired_tex.add(s.tex, tex_bytes(s.tex));
     retired_tex.add(t.norm_twin.tex, tex_bytes(t.norm_twin.tex));
     retired_tex.add(t.float_depth_twin.tex, tex_bytes(t.float_depth_twin.tex));
+    retired_tex.add(t.rgb9e5_twin.tex, tex_bytes(t.rgb9e5_twin.tex));
 }
 
 // Drops the view_meta / bg_infos entries of destroyed objects. Only between frames (no recorded pass
@@ -692,6 +693,7 @@ void NativeExecutor::Impl::refresh_depth_twins(wgpu::CommandEncoder& enc, const 
     }
     refresh_norm_twins(enc, timer);
     refresh_float_depth_twins(enc, timer);
+    refresh_rgb9e5_twins(enc, timer);
 }
 
 wgpu::TextureFormat NativeExecutor::Impl::norm_twin_format(uint32_t comps) const {
@@ -926,15 +928,145 @@ void NativeExecutor::Impl::refresh_float_depth_twins(wgpu::CommandEncoder& enc, 
     }
 }
 
-// After a dispatch: a storage write to a texture with a float -> depth twin makes the twin stale (render
-// target writes are counted at their pass, copies and uploads where they land).
+// Lossless R32Uint -> RGBA16Float reinterpret twin for Xbox R9G9B9E5_SHAREDEXP sky cubemaps and
+// 3D volumetric textures whose backing resource is R32_UINT (for compute UAV writes).
+wgpu::Texture NativeExecutor::Impl::rgb9e5_twin(uint32_t id, TextureEntry& t) {
+    if (t.rgb9e5_twin.tex) return t.rgb9e5_twin.tex;
+    if (t.geom.format != 14u || t.sample_count != 1 || t.geom.dimension == 0 || t.promoted_1d) return nullptr;
+    wgpu::TextureDescriptor td{};
+    td.dimension = t.geom.dimension == 2 ? wgpu::TextureDimension::e3D : wgpu::TextureDimension::e2D;
+    td.size = {t.geom.width, t.geom.height, t.geom.depth_or_layers};
+    td.format = wgpu::TextureFormat::RGBA16Float;
+    td.mipLevelCount = t.geom.mips;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment;
+    t.rgb9e5_twin.tex = device.CreateTexture(&td);
+    if (t.rgb9e5_twin.tex) {
+        rgb9e5_twin_sources.insert(id);
+        t.rgb9e5_twin.gen = 0;
+        ++stats.rgb9e5_twins_created;
+    }
+    return t.rgb9e5_twin.tex;
+}
+
+wgpu::RenderPipeline NativeExecutor::Impl::rgb9e5_copy_pipeline_for(bool vol) {
+    wgpu::RenderPipeline& slot = rgb9e5_copy_pipelines[vol ? 1 : 0];
+    if (slot) return slot;
+    static const char* const kCode3d =
+        "struct VO { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) slice: u32 };\n"
+        "@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) s: u32) -> VO {\n"
+        "  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n"
+        "  var o: VO; o.pos = vec4f(p[i], 0.0, 1.0); o.slice = s; return o;\n}\n"
+        "@group(0) @binding(0) var src: texture_3d<u32>;\n"
+        "@fragment fn fs(v: VO) -> @location(0) vec4f {\n"
+        "  let b = textureLoad(src, vec3i(vec2i(v.pos.xy), i32(v.slice)), 0).x;\n"
+        "  let s = ldexp(1.0, i32((b >> 27u) & 31u) - 24);\n"
+        "  return vec4f(f32(b & 511u) * s, f32((b >> 9u) & 511u) * s, f32((b >> 18u) & 511u) * s, 1.0);\n}\n";
+    static const char* const kCode2d =
+        "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+        "  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n"
+        "  return vec4f(p[i], 0.0, 1.0);\n}\n"
+        "@group(0) @binding(0) var src: texture_2d<u32>;\n"
+        "@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec4f {\n"
+        "  let b = textureLoad(src, vec2i(pos.xy), 0).x;\n"
+        "  let s = ldexp(1.0, i32((b >> 27u) & 31u) - 24);\n"
+        "  return vec4f(f32(b & 511u) * s, f32((b >> 9u) & 511u) * s, f32((b >> 18u) & 511u) * s, 1.0);\n}\n";
+    wgpu::ShaderSourceWGSL wgsl{};
+    wgsl.code = vol ? kCode3d : kCode2d;
+    wgpu::ShaderModuleDescriptor md{};
+    md.nextInChain = &wgsl;
+    wgpu::ShaderModule mod = device.CreateShaderModule(&md);
+    wgpu::BindGroupLayoutEntry le{};
+    le.binding = 0;
+    le.visibility = wgpu::ShaderStage::Fragment;
+    le.texture.sampleType = wgpu::TextureSampleType::Uint;
+    le.texture.viewDimension = vol ? wgpu::TextureViewDimension::e3D : wgpu::TextureViewDimension::e2D;
+    wgpu::BindGroupLayoutDescriptor bgld{};
+    bgld.entryCount = 1;
+    bgld.entries = &le;
+    wgpu::BindGroupLayout bgl = make_bgl(bgld);
+    wgpu::PipelineLayoutDescriptor pld{};
+    pld.bindGroupLayoutCount = 1;
+    pld.bindGroupLayouts = &bgl;
+    wgpu::ColorTargetState ct{};
+    ct.format = wgpu::TextureFormat::RGBA16Float;
+    wgpu::FragmentState fs{};
+    fs.module = mod;
+    fs.entryPoint = "fs";
+    fs.targetCount = 1;
+    fs.targets = &ct;
+    wgpu::RenderPipelineDescriptor pd{};
+    pd.layout = make_pl(pld);
+    pd.vertex.module = mod;
+    pd.vertex.entryPoint = "vs";
+    pd.fragment = &fs;
+    slot = device.CreateRenderPipeline(&pd);
+    return slot;
+}
+
+void NativeExecutor::Impl::refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encoder* timer) {
+    for (auto sit = rgb9e5_twin_sources.begin(); sit != rgb9e5_twin_sources.end();) {
+        auto tit = textures.find(*sit);
+        if (tit == textures.end()) { sit = rgb9e5_twin_sources.erase(sit); continue; }
+        ++sit;
+        TextureEntry& t = tit->second;
+        if (!t.rgb9e5_twin.tex || t.rgb9e5_twin.gen == t.depth_gen) continue;
+        const bool vol = t.geom.dimension == 2;
+        wgpu::RenderPipeline pipe = rgb9e5_copy_pipeline_for(vol);
+        if (!pipe) continue;
+        const wgpu::BindGroupLayout bgl = pipe.GetBindGroupLayout(0);
+        for (uint32_t m = 0; m < t.geom.mips; ++m) {
+            const uint32_t slices = vol ? std::max(1u, t.geom.depth_or_layers >> m) : t.geom.depth_or_layers;
+            for (uint32_t l = 0; l < slices; ++l) {
+                wgpu::TextureViewDescriptor sv{};
+                sv.dimension = vol ? wgpu::TextureViewDimension::e3D : wgpu::TextureViewDimension::e2D;
+                sv.format = wgpu::TextureFormat::R32Uint;
+                sv.baseMipLevel = m; sv.mipLevelCount = 1;
+                if (!vol) { sv.baseArrayLayer = l; sv.arrayLayerCount = 1; }
+                wgpu::TextureViewDescriptor dv = sv;
+                dv.format = wgpu::TextureFormat::RGBA16Float;
+                wgpu::BindGroupEntry be{};
+                be.binding = 0;
+                be.textureView = t.texture.CreateView(&sv);
+                wgpu::BindGroupDescriptor bd{};
+                bd.layout = bgl;
+                bd.entryCount = 1;
+                bd.entries = &be;
+                wgpu::RenderPassColorAttachment ca{};
+                ca.view = t.rgb9e5_twin.tex.CreateView(&dv);
+                ca.loadOp = wgpu::LoadOp::Clear;
+                ca.storeOp = wgpu::StoreOp::Store;
+                if (vol) ca.depthSlice = l;
+                wgpu::RenderPassDescriptor rp{};
+                rp.colorAttachmentCount = 1;
+                rp.colorAttachments = &ca;
+                wgpu::PassTimestampWrites tw{};
+                if (helper_pass(timer, d3d12_guest::GpuHelper::NormTwin, d3d12_guest::GpuPassKind::Render, &tw))
+                    rp.timestampWrites = &tw;
+                wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
+                pass.SetPipeline(pipe);
+                pass.SetBindGroup(0, device.CreateBindGroup(&bd));
+                pass.Draw(3, 1, 0, vol ? l : 0);
+                pass.End();
+            }
+        }
+        t.rgb9e5_twin.gen = t.depth_gen;
+        ++stats.rgb9e5_twin_copies;
+    }
+}
+
+// After a dispatch: a storage write to a texture with a float -> depth or rgb9e5 twin makes the twin
+// stale (render target writes are counted at their pass, copies and uploads where they land).
 void NativeExecutor::Impl::note_float_depth_storage_writes(const Encoder& e) {
-    if (float_depth_twin_sources.empty()) return;
+    if (float_depth_twin_sources.empty() && rgb9e5_twin_sources.empty()) return;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
         if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
         for (const ResUse& u : e.want[g].usage->m.uses) {
             if (!u.texture || u.kind != UseKind::StorageTexWrite) continue;
             for (const uint32_t id : float_depth_twin_sources) {
+                auto tit = textures.find(id);
+                if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
+            }
+            for (const uint32_t id : rgb9e5_twin_sources) {
                 auto tit = textures.find(id);
                 if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
             }
@@ -976,6 +1108,7 @@ wgpu::TextureView NativeExecutor::Impl::texture_view(TextureEntry& t, const GpuT
     uint32_t base_mip = d ? d->base_mip_level : 0, mip_count = d ? d->mip_level_count : 0;
     uint32_t base_layer = d ? d->base_array_layer : 0, layer_count = d ? d->array_layer_count : 0;
     if (fmt && t.bc3d_fallback && format_is_bc(fmt)) fmt = t.geom.format;
+    if (fmt == 29u && t.geom.format == 14u) fmt = t.geom.format;
     if (dim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) {  // explicit 1d view of a 2d / promoted texture
         dim = 2;
         base_layer = 0;

@@ -596,6 +596,9 @@ struct ExecutorStats {
     uint64_t float_depth_twins_created = 0;  // depth32float copies of float textures (depth entry meets a colour view)
     uint64_t float_depth_twin_copies = 0;    // ... refreshes
     uint64_t float_depth_twin_binds = 0;     // ... bind-group entries that read a twin (the group was invalid before)
+    uint64_t rgb9e5_twins_created = 0;       // rgba16float unpacked copies of R32Uint textures viewed as R9G9B9E5_SHAREDEXP
+    uint64_t rgb9e5_twin_copies = 0;         // ... refreshes
+    uint64_t rgb9e5_twin_binds = 0;          // ... bind-group entries that read an rgb9e5 twin (sky/GI/volumetric)
     uint64_t unfilterable_dummy_not_norm16 = 0;   // ... of the dummies: not a norm16 format (f32 without float32-filterable)
     uint64_t unfilterable_dummy_view_format = 0;  // ... norm16 view whose format differs from the texture's
     uint64_t unfilterable_dummy_no_twin = 0;      // ... norm16 but the texture cannot have a twin (msaa, non-2d, promoted 1d, create failed)

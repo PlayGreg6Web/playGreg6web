@@ -5765,6 +5765,7 @@ GpuTextureViewDesc CommandListBridge::texture_view_desc(const d3d::ViewDescripto
                     fmt = guest_fmt;
                 }
             } else if (host_fmt != pso::WgpuTextureFormat::Undefined &&
+                       !(host_fmt == pso::WgpuTextureFormat::R32Uint && fmt == pso::WgpuTextureFormat::Rgb9e5Ufloat) &&
                        !is_compatible_view_format(host_fmt, fmt)) {
                 fmt = host_fmt;
             }
@@ -7282,6 +7283,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                     out.view.base_array_layer = r.base_layer;
                     out.view.array_layer_count = r.layer_count;
                     pending_redirects_.push_back(r);
+                    maybe_record_lossy_float_storage_hint(shader_hash != 0 ? shader_hash : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility), layout.visibility, group_index, layout.binding, info.format, r.format, r.storage_format);
                 } else if (e.resource_id != 0 && (!known || !info.storage)) {
                     if (known && !format_ok && is_int_format(own) && layout.storage_format != 0 &&
                         layout.storage_format != preferred_int_storage_intermediate_format(own)) {
@@ -7313,6 +7315,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                     out.view.base_array_layer = r.base_layer;
                     out.view.array_layer_count = r.layer_count;
                     pending_redirects_.push_back(r);
+                    maybe_record_lossy_float_storage_hint(shader_hash != 0 ? shader_hash : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility), layout.visibility, group_index, layout.binding, info.format, r.format, r.storage_format);
                 } else if (e.resource_id != 0 && !format_ok) {
                     // WebGPU requires the storage format to be the texture's: another format
                     // invalidates the bind group and the whole command buffer. Bound null instead.
@@ -8430,9 +8433,8 @@ bool CommandListBridge::prepare_st_spill(d3d::BindPoint bind_point,
             }
             if (renderable_color_storage_fallback(target_format, features)) {
                 uint8_t inter_format = le.storage_format;
-                if (inter_format == 0 ||
-                    !storage_redirect_formats_compatible(target_format, inter_format, features,
-                                                         /*allow_render_copy_out=*/true)) {
+                if (inter_format == 0 || is_lossy_float_storage_redirect(target_format, inter_format) ||
+                    !storage_redirect_formats_compatible(target_format, inter_format, features, true)) {
                     inter_format = preferred_storage_intermediate_format(target_format);
                 }
                 if (storage_redirect_formats_compatible(target_format, inter_format, features,

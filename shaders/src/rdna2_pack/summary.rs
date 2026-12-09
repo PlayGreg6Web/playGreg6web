@@ -159,6 +159,10 @@ fn write_entry_json(out: &mut String, entry: &Rdna2PackEntrySummary, trailing_co
     if entry.rt_arena {
         out.push_str(",\n      \"rt_arena\": true");
     }
+    if !entry.address_sources.is_empty() {
+        out.push_str(",\n      \"address_sources\": ");
+        crate::reflect::write_address_sources_json(out, &entry.address_sources, "      ");
+    }
     if let Some(ver) = entry.rt_prelude_version {
         let _ = write!(out, ",\n      \"rt_prelude_version\": {ver}");
     }
@@ -420,7 +424,13 @@ impl Rdna2PackSummary {
                 st_spill: e.st_spill.as_ref(),
             })
             .collect();
-        StageReflectionSidecar::build(&inputs, options)
+        let address_sources: std::collections::BTreeMap<u64, Vec<crate::reflect::RtAddressSource>> =
+            self.entries
+                .iter()
+                .filter(|e| !e.address_sources.is_empty())
+                .map(|e| (e.hash_fnv1a64, e.address_sources.clone()))
+                .collect();
+        StageReflectionSidecar::build_with_address_sources(&inputs, &address_sources, options)
     }
 
     /// Render the `playgta6-stage-reflection` v1/v2/v3 sidecar JSON for this pack summary.

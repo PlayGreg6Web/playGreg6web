@@ -667,3 +667,34 @@ fn splatted_4ch_int_store_infers_r32_while_float_splat_stays_rgba8unorm() {
     f32_splat.push(enc_sopp(0x01, 0));
     translate_and_expect_uav(&f32_splat, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
 }
+
+#[test]
+fn hdr_rgb_dmask_0x7_and_3d_float_stores_infer_rgba16float() {
+    // 1) 3-channel RGB float store (`dmask:0x7`, `d16:false` — e.g. HDR `rg11b10ufloat` bloom/sky)
+    // must infer `rgba16float` instead of clamping HDR values > 1.0 to 8-bit `rgba8unorm`.
+    let mut rgb_f32 = uav_preamble();
+    rgb_f32.push(enc_vop1(0x06, 8, 256)); // v_cvt_f32_u32 v8, v0
+    rgb_f32.push(enc_vop1(0x06, 9, 257)); // v_cvt_f32_u32 v9, v1
+    rgb_f32.push(enc_vop1(0x06, 10, 258)); // v_cvt_f32_u32 v10, v2
+    rgb_f32.extend_from_slice(&enc_mimg(0x08, 0x7, 1, 0, 8, 8, 0, false));
+    rgb_f32.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&rgb_f32, BTreeMap::new(), StorageFormat::Rgba16Float, "rgba16float");
+
+    // 2) 3D float volume store (`dim:2` = 3D, `dmask:0xf`, `d16:false` — e.g. 33x33x33 3D LUT /
+    // volumetric clouds) must infer `rgba16float` to preserve full HDR range.
+    let mut vol_f32 = uav_preamble();
+    vol_f32.push(enc_vop1(0x06, 8, 256));
+    vol_f32.push(enc_vop1(0x06, 9, 257));
+    vol_f32.push(enc_vop1(0x06, 10, 258));
+    vol_f32.push(enc_vop1(0x06, 11, 256));
+    vol_f32.extend_from_slice(&enc_mimg(0x08, 0xF, 2, 0, 8, 8, 0, false));
+    vol_f32.push(enc_sopp(0x01, 0));
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&vol_f32), &Rdna2TranslateOptions::default())
+        .expect("3D float UAV should translate");
+    assert!(
+        out.wgsl.contains("texture_storage_3d<rgba16float,write>")
+            || out.wgsl.contains("texture_storage_3d<rgba16float, write>"),
+        "expected 3D rgba16float storage texture:\n{}",
+        out.wgsl
+    );
+}

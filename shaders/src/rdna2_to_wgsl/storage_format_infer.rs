@@ -924,16 +924,19 @@ enum ResolvedScalar {
     Sint,
 }
 
-fn resolve_slot_format(ev: &SlotEvidence) -> Option<StorageFormat> {
+fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<StorageFormat> {
     if ev.store_count == 0 || ev.union_dmask == 0 { return None; }
     let (all_d16, any_d16) = (ev.d16_count == ev.store_count, ev.d16_count > 0);
     let total_int = ev.total_int_votes();
 
-    // 3/4-channel stores (`dmask & 0xC != 0`): infer `Rgba16Float` when all stores are `d16` Float,
-    // or `R32Uint`/`R32Sint` when every store is a provable 32-bit 4-channel integer splat
-    // (AMD DXC `RWTexture2D<uint>` -> `v_mov_b32 v[d+1..d+3], v[d]; image_store ..., dmask:0xf`).
+    // 3/4-channel stores (`dmask & 0xC != 0`): infer `Rgba16Float` for `d16` float stores, 3-ch
+    // RGB float stores (`dmask == 0x7`, e.g. HDR `rg11b10ufloat` bloom/sky/lighting), or 3D float
+    // volumes (`TexDim::D3`, e.g. 3D tonemap LUT / volumetric clouds); infer `R32Uint`/`R32Sint`
+    // for provable 32-bit 4-ch integer splats (AMD DXC `RWTexture2D<uint>`).
     if (ev.union_dmask & 0xC) != 0 {
-        if all_d16 && ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0 {
+        if ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0
+            && (all_d16 || ev.union_dmask == 0x7 || dim == TexDim::D3)
+        {
             return Some(StorageFormat::Rgba16Float);
         }
         if !any_d16 && ev.splatted_1ch_count == ev.store_count && ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
@@ -1483,7 +1486,8 @@ pub(super) fn resolve_storage_tex_formats(
     }
 
     for (&key, ev) in &evidence {
-        if let Some(fmt) = resolve_slot_format(ev) && fmt != StorageFormat::Rgba8Unorm {
+        let dim = storage_tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
+        if let Some(fmt) = resolve_slot_format(ev, dim) && fmt != StorageFormat::Rgba8Unorm {
             result.insert(key, fmt);
         }
     }

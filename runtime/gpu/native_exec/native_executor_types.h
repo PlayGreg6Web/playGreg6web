@@ -126,6 +126,10 @@ extern std::atomic<uint32_t> g_huge_compiles_inflight;
 // Dawn's default AsyncWorkerThreadPool has 2 worker threads: keep at most 1 >=128 KiB DXC
 // compile in flight so Dawn's 2nd worker thread always stays free for fast / blob-cached shaders.
 constexpr uint64_t kHugeShaderBytes = 128u * 1024u;
+// Cold >=256 KiB shaders are always deferred at Create*Pipeline2 so pump_deferred's global
+// hot-first shortest-job-first scheduler compiles actively-used 139-360 KiB pipelines before
+// any cold 600+ KiB monster can occupy Dawn's single huge compile slot (#3380).
+constexpr uint64_t kColdDeferHugeBytes = 256u * 1024u;
 // Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
 // busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
 constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;
@@ -634,6 +638,9 @@ struct TextureEntry {
     // A float colour texture bound where a layout entry wants a depth view (a shadow map kept as r32float):
     // that entry reads this depth32float copy (float_depth_twin below), refreshed when depth_gen moved past its gen.
     TwinSlot float_depth_twin;
+    // An R32Uint texture sampled as Xbox R9G9B9E5_SHAREDEXP (sky cubemap / volumetric 3D texture):
+    // unpacked losslessly into an rgba16float copy (rgb9e5_twin below), refreshed when depth_gen moves.
+    TwinSlot rgb9e5_twin;
     // refresh_depth_twins' look-ahead found no read of the twins in [from, until) of encoder `enc` at depth_gen
     // `gen`: a later pass boundary of that encoder before `until` skips the scan.
     struct TwinLook {

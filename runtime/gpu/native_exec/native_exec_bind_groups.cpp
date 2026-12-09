@@ -708,9 +708,31 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                     if (have && rec_real)
                         tex_use(t, e.view, true, le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite,
                                 rec_format);
+                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && le->subtype <= 1 &&
+                           t.geom.format == 14u && ev.format == 29u && rgb9e5_twin(e.resource_id, t)) {
+                    // Xbox R32_UINT texture sampled as R9G9B9E5_SHAREDEXP (sky cubemap / volumetric 3D):
+                    // read the lossless rgba16float unpacked twin instead of a zero dummy (#3380).
+                    const wgpu::TextureViewDescriptor vd2 =
+                        twin_view_desc(t, wgpu::TextureFormat::RGBA16Float, ev, "rgb9e5 twin view");
+                    pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 2u, t.rgb9e5_twin.tex, vd2);
+                    have = static_cast<bool>(pe.view);
+                    if (have) {
+                        rec_real = true;
+                        rec_format = 40u;  // Rgba16Float (filterable float)
+                        rh.view = pe.view;
+                        ++stats.rgb9e5_twin_binds;
+                        desc->read_texs.push_back(e.resource_id);
+                    } else {
+                        use_dummy(*le);
+                    }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                            integer_sample_type_mismatch(le->subtype, tex_format)) {
                     ++stats.bind_group_sample_type_dummies;
+                    if (stats.bind_group_sample_type_dummies <= 60 && std::getenv("PG6_LOG_SAMPLE_TYPE_DUMMIES"))
+                        std::fprintf(stderr, "sample_type_dummy tex=%u texfmt=%u viewfmt=%u lsub=%u dim=%u vdim=%u %ux%ux%u b=%u\n",
+                                     e.resource_id, (unsigned)t.geom.format, (unsigned)e.view.format, (unsigned)le->subtype,
+                                     (unsigned)t.geom.dimension, (unsigned)e.view.dimension, t.geom.width, t.geom.height,
+                                     t.geom.depth_or_layers, e.binding);
                     st_dummies.push_back(SampleTypeDummy{e.binding, tex_format});
                     // The view is still recorded for the remap: an auto-layout group 0 binds it where the WGSL
                     // declares the slot integer, and records the hint where it does not (get_remapped).

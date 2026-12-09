@@ -892,6 +892,17 @@ void test_layout_remap() {
         tl[0].subtype = 0;
         CHECK(!explicit_layout_compatible(&tl, tex));
     }
+    {
+        // storage texture formats: an explicit RGBA8Unorm layout must NOT serve an RGBA16Float shader
+        std::vector<WgslBinding> st(1);
+        st[0].binding = 9;
+        st[0].kind = WgslBindingKind::StorageTexture;
+        st[0].storage_format = "rgba16float";
+        std::vector<Group0LayoutEntry> sl = {{9, 3, 0, /*storage_format=*/22}};  // Rgba8Unorm
+        CHECK(!explicit_layout_compatible(&sl, st));
+        sl[0].storage_format = 40;  // Rgba16Float
+        CHECK(explicit_layout_compatible(&sl, st));
+    }
 
     // texture sample types
     CHECK(texture_sample_type(22, true) == WgslSampleType::Float);
