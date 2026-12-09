@@ -442,19 +442,25 @@ inline uint8_t recommended_storage_hint_format(pso::DxgiFormat guest_dxgi,
     if (const uint8_t int_twin = preferred_int_storage_intermediate_format(wgpu_format); int_twin != 0) {
         return int_twin;
     }
-    // Keep core WebGPU float storage formats verbatim; map non-core HDR/wide/snorm float formats
-    // (Rg11b10Ufloat, R16Float, Rg16Float, Rgb10a2Unorm, Bgra8Unorm, *Snorm, *16Unorm) to their
-    // lossless core WebGPU storage format (e.g. Rgba16Float / Rgba8Snorm / Rgba8Unorm).
+    // Map non-core HDR / wide / snorm float formats to their lossless core WebGPU storage format
+    // (Rgba16Float / Rgba8Snorm); keep core formats and Bgra8Unorm verbatim.
     switch (wf) {
-        case F::Rgba8Unorm:
-        case F::Rgba8Snorm:
-        case F::Rgba16Float:
-        case F::R32Float:
-        case F::Rg32Float:
-        case F::Rgba32Float:
-            return wgpu_format;
+        case F::Rg11b10Ufloat:
+        case F::R16Float:
+        case F::Rg16Float:
+        case F::Rgb10a2Unorm:
+        case F::R16Unorm:
+        case F::Rg16Unorm:
+        case F::Rgba16Unorm:
+        case F::R16Snorm:
+        case F::Rg16Snorm:
+        case F::Rgba16Snorm:
+            return static_cast<uint8_t>(F::Rgba16Float);
+        case F::R8Snorm:
+        case F::Rg8Snorm:
+            return static_cast<uint8_t>(F::Rgba8Snorm);
         default:
-            return preferred_storage_intermediate_format(wgpu_format);
+            return wgpu_format;
     }
 }
 
