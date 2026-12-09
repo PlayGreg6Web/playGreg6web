@@ -6998,6 +6998,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             diagnostics_ |= BridgeDiag::NullBinding;
             continue;
         }
+        if (bind_root_phase_entry(group, i, e, &out)) continue;  // a mesh stage's raw root SRV (ROADMAP N2)
         switch (e.kind) {
         case d3d::BindResourceKind::Buffer: {
             out.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);

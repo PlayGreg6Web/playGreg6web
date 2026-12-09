@@ -150,12 +150,62 @@ void test_raw_root_descriptor_relocates_uniform_and_storage_layouts() {
                                              [](bool, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t) {}));
 }
 
+void test_root_phase_view_size_carries_the_phase_in_the_low_bits() {
+    // Size == phase (mod 256), as large as fits, with at least 256 bytes past the phase.
+    assert(root_phase_view_size(4096, 0) == 4096);
+    assert(root_phase_view_size(4096, 0x40) == 0xF40);
+    assert(root_phase_view_size(4095, 0x40) == 0xE40);
+    assert((root_phase_view_size(1u << 20, 0xF0) / 4u & 63u) == 0xF0 / 4u);
+    assert(root_phase_view_size(0x13F, 0x40) == 0);  // nothing past the phase
+    assert(root_phase_view_size(4096, 0x42) == 0);   // not a whole word
+    assert(root_phase_view_size(4096, 0x100) == 0);  // not a phase
+    const uint64_t big = root_phase_view_size(uint64_t{1} << 30, 0x10);
+    assert(big <= kMaxRootPhaseViewBytes && big % kRootPhaseAlign == 0x10);
+}
+
+void test_len_phase_raw_root_storage_shares_the_slab_from_the_aligned_address() {
+    std::vector<std::pair<uint64_t, uint64_t>> calls;
+    BridgeOptions opts{};
+    opts.relocate_storage = [&](uint64_t va, uint64_t size, uint32_t* out_id, uint64_t* out_offset) -> bool {
+        calls.emplace_back(va, size);
+        *out_id = 99;
+        *out_offset = 2048;
+        return true;
+    };
+    // Two 16-byte aligned VAs in one 256 KiB window: one slab, each bound from the 256-byte
+    // aligned address below it, with the phase in the size.
+    const uint64_t va1 = 0x4'0004'0210ULL;  // view 0x200, phase 0x10
+    const uint64_t va2 = 0x4'0004'1FF0ULL;  // view 0x1F00, phase 0xF0
+    RawRootStorageBinding b1{};
+    RawRootStorageBinding b2{};
+    assert(try_relocate_raw_root_storage(va1, opts, &b1, /*len_phase=*/true));
+    assert(try_relocate_raw_root_storage(va2, opts, &b2, /*len_phase=*/true));
+    assert(calls.size() == 2 && calls[0] == calls[1]);
+    assert(calls[0].first == 0x4'0004'0000ULL && calls[0].second == kRawRootSlabBytes);
+    assert(b1.used_slab && b2.used_slab);
+    assert(b1.bind_offset == 2048 + 0x200 && b1.bind_offset % kRootPhaseAlign == 0);
+    assert(b1.bind_size % kRootPhaseAlign == 0x10);
+    assert(b1.bind_size <= kRawRootSlabBytes - 0x200);
+    assert(b2.bind_offset == 2048 + 0x1F00);
+    assert(b2.bind_size % kRootPhaseAlign == 0xF0);
+    // The word the shader reads first (phase words in) is the VA's.
+    assert(b1.reloc_va + (b1.bind_offset - b1.reloc_offset) + b1.bind_size % kRootPhaseAlign == va1);
+    assert(b2.reloc_va + (b2.bind_offset - b2.reloc_offset) + b2.bind_size % kRootPhaseAlign == va2);
+
+    // Not word aligned: no phase can express it, so it keeps the narrow copy at the VA (phase 0).
+    RawRootStorageBinding b3{};
+    assert(try_relocate_raw_root_storage(0x4'0004'0212ULL, opts, &b3, /*len_phase=*/true));
+    assert(!b3.used_slab && b3.bind_size % kRootPhaseAlign == 0);
+}
+
 }  // namespace
 
 int main() {
     test_aligned_raw_root_storage_uses_shared_512k_slab();
     test_unaligned_raw_root_storage_falls_back_to_256k_direct_reloc();
     test_raw_root_descriptor_relocates_uniform_and_storage_layouts();
+    test_root_phase_view_size_carries_the_phase_in_the_low_bits();
+    test_len_phase_raw_root_storage_shares_the_slab_from_the_aligned_address();
     std::printf("test_root_descriptor_reloc: OK\n");
     return 0;
 }

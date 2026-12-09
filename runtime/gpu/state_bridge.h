@@ -2056,6 +2056,9 @@ private:
                          const StateBridgeDevice::SharedBindGroupPlans& plans,
                          size_t plan_index);
     // The CreateBindGroup2 entries for `cached` (samplers are interned through `side`).
+    // ROADMAP N2 (#3380): binds entry i when its join reads a raw root SRV past the view's word phase.
+    bool bind_root_phase_entry(const StateBridgeDevice::GroupLayoutRecord& group, size_t i, const d3d::BindGroupEntry& e,
+                               GpuBindGroupEntry2* out);
     void gpu_entries(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached,
                      CommandEncoder& side, std::vector<GpuBindGroupEntry2>* out,
                      uint64_t shader_hash = 0, uint32_t group_index = 0);

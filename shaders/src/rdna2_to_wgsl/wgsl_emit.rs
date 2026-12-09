@@ -984,6 +984,14 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
     validate_emitted_bindings(&bindings, plan.stage)?;
 
+    // ROADMAP N2 (#3380): a mesh stage reads its raw root SRVs far past mostly 16-byte aligned root
+    // VAs; reading past the view's word phase lets the runtime bind them 256-byte aligned and share
+    // one window between VAs (`decode_root_view_phase`).
+    let mut mesh_output = plan.mesh_output;
+    if let Some(mo) = mesh_output.as_mut() {
+        mo.root_len_phase = crate::binding_pack::decode_root_view_phase(&mut module, &bindings);
+    }
+
     // Naga does not enforce WGSL's barrier uniformity rule (Tint does, at pipeline creation).
     // Retry paired branch barrier hoisting in case `ir_opt` dead-branch folding unlocked a pair,
     // then prove the rest uniform.
@@ -1439,7 +1447,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         vertex_inputs,
         vs_outputs,
         ps_inputs,
-        mesh_output: plan.mesh_output,
+        mesh_output,
         rt_arena: plan.rt_arena,
         address_sources,
         ro_pack,

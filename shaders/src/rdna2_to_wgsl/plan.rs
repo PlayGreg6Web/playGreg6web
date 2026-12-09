@@ -2648,6 +2648,7 @@ pub(super) fn plan_program(
             max_vertices: max_vertices.clamp(1, MAX_MESH_VERTICES),
             max_primitives: max_primitives.clamp(1, MAX_MESH_PRIMITIVES),
             vertex_words,
+            root_len_phase: false,
         };
         let needed = layout.max_vertices.max(layout.max_primitives);
         if static_counts.is_some() && workgroup_size[0] < needed {
