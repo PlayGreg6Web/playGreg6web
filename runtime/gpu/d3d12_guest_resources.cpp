@@ -71,7 +71,6 @@ TextureProbe& texture_probe() {
 
 constexpr uint64_t kShadowPage = 4096;
 
-
 constexpr uint64_t kMaxWriteChunk = 1u << 20;
 constexpr uint64_t kMaxShaderBytes = 64u << 20;
 constexpr uint32_t kMaxInputElements = 32;
@@ -3778,7 +3777,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             job.marks_vouch = marks_vouch;
             job.ever_uploaded = r.ever_uploaded;
             job.last_hash = r.last_hash;
-            job.prev_blocks = r.block_hashes;
+            job.prev_blocks.swap(r.block_hashes);  // given back when the job is applied (large ranges)
             job.tracked_written = false;
             job.buffer_id = r.buffer_id;
             job.offset = r.offset;
@@ -3973,7 +3972,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 // The bytes of a range that is not mapped in one piece go through one scratch for the whole
                 // flush (a job's bytes are encoded straight away). A buffer per job slot kept every slot's
                 // high-water size for the life of the device (~0.2 GiB untagged, #2419).
-                std::vector<uint8_t>& unmapped_bytes = flush_unmapped_bytes_;
+                std::vector<uint8_t>& unmapped_bytes = flush_sparse_.unmapped_bytes;
                 for (size_t i = 0; i < flush_storage_job_count_;) {
                     const uint64_t lo = flush_storage_jobs_[i].cpu;
                     uint64_t hi = lo + flush_storage_jobs_[i].size;
@@ -4015,7 +4014,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                                 hash_job(job, view.data());
                             }
                         }
-                        if (job.host == 0 && guest_byte_readable(job.cpu)) {
+                        if (job.host == 0 && !flush_sparse_job(flush_sparse_, encoder, job, seq, kMaxWriteChunk) &&
+                            guest_byte_readable(job.cpu)) {
                             unmapped_bytes.resize(static_cast<size_t>(job.size));
                             job.read_ok = read_guest_best_effort(job.cpu, unmapped_bytes.data(), unmapped_bytes.size());
                             if (job.read_ok) {
@@ -4051,9 +4051,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     if (job.tracked_written && job.read_ok) {
                         count_work(job.changed ? Work::FlushStorageTrackedChanged : Work::FlushStorageTrackedIdentical);
                     }
+                    r.block_hashes.swap(job.changed ? job.blocks : job.prev_blocks);
                     if (job.changed) {
                         r.last_hash = job.hash;
-                        r.block_hashes.swap(job.blocks);
                         r.ever_uploaded = true;
                         job.upload = true;
                     }
@@ -4285,7 +4285,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     if (flush_bytes_scratch_.capacity() > (uint64_t{1u} << 20)) {
         std::vector<uint8_t>().swap(flush_bytes_scratch_);
     }
-    // R13 Task 4 (#2419): trim inactive flush_storage_jobs_ vectors and large flush_unmapped_bytes_.
+    // R13 Task 4 (#2419): trim inactive flush_storage_jobs_ vectors and large flush_sparse_.unmapped_bytes.
     constexpr size_t kMaxRetainedBlockHashes = 4096;
     for (size_t i = flush_storage_job_count_; i < flush_storage_jobs_.size(); ++i) {
         std::vector<uint64_t>().swap(flush_storage_jobs_[i].prev_blocks);
@@ -4308,10 +4308,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
         flush_storage_jobs_.shrink_to_fit();
     }
     flush_storage_job_count_ = 0;
-    if (flush_unmapped_bytes_.capacity() > (size_t{1u} << 20)) {
-        std::vector<uint8_t>().swap(flush_unmapped_bytes_);
+    if (flush_sparse_.unmapped_bytes.capacity() > (size_t{1u} << 20)) {
+        std::vector<uint8_t>().swap(flush_sparse_.unmapped_bytes);
     } else {
-        flush_unmapped_bytes_.clear();
+        flush_sparse_.unmapped_bytes.clear();
     }
 }
 
@@ -4394,7 +4394,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                                      bool require_zero_offset) {
     constexpr uint64_t kStorageOffsetAlignment = 256;
     constexpr uint64_t kChunk = uint64_t{4u} << 20;
-    constexpr uint64_t kMaxBytes = uint64_t{16u} << 20;
+    constexpr uint64_t kMaxBytes = uint64_t{64u} << 20;  // bridge::kRawRootWideBytes, the widest raw root window
     // A home is only handed to another range once the presents since its last use guarantee that
     // every submission that bound it is behind a Present in the packet stream (#663): the browser
     // worker applies a frame's buffer writes before that frame's draws, and a title recording one
@@ -4410,7 +4410,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     }
     const uint64_t cpu_va = cpu_address_for_gpu(va);
     uint8_t probe = 0;
-    if (!com::read_guest(cpu_va, &probe, 1)) {
+    if (size != kMaxBytes && !com::read_guest(cpu_va, &probe, 1)) {  // a wide raw root window: read_sparse_range
         return false;  // unmapped / GPU-only memory: no bytes to copy
     }
 
@@ -4449,7 +4449,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // then marked hash_next_flush.
     const uint64_t flush_epoch_before = flush_epoch_.load(std::memory_order_acquire);
     std::vector<uint8_t> bytes(static_cast<size_t>(size), 0);
-    if (!read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
+    if (!(size == kMaxBytes && storage_sparse_sync::read_sparse_range(cpu_va, size, bytes.data())) && !read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
         return false;
     }
     std::vector<uint64_t> init_blocks;

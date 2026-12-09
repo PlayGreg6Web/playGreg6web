@@ -1011,6 +1011,10 @@ else()
     target_link_libraries(test_root_descriptor_reloc PRIVATE playgta6_core)
     add_test(NAME playgta6_root_descriptor_reloc_tests COMMAND test_root_descriptor_reloc)
 
+    add_executable(test_storage_sparse_sync ../tests/test_storage_sparse_sync.cpp)
+    target_link_libraries(test_storage_sparse_sync PRIVATE playgta6_core)
+    add_test(NAME playgta6_storage_sparse_sync_tests COMMAND test_storage_sparse_sync)
+
     add_executable(test_gpu_copy_ropack_ring ../tests/test_gpu_copy_ropack_ring.cpp)
     target_link_libraries(test_gpu_copy_ropack_ring PRIVATE playgta6_core)
     add_test(NAME playgta6_gpu_copy_ropack_ring_tests COMMAND test_gpu_copy_ropack_ring)
