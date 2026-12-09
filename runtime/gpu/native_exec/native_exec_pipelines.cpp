@@ -51,7 +51,7 @@ bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
         options.async_pipelines && !replaying && should_fast_sync_pipeline(synthetic, total_bytes);
     const bool huge_busy = options.async_pipelines && !replaying && (total_bytes >= kHugeShaderBytes) &&
                            (total_bytes >= kColdDeferHugeBytes ||
-                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u);
+                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= kMaxHugeCompilesInflight);
     const bool gated = !synthetic && !fast_sync && !vs_inflight && !fs_inflight && (compile_gated() || huge_busy);
     bool vs_away = vs_inflight;
     bool fs_away = fs_inflight;
@@ -557,6 +557,7 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
             // opens (never deadlocked behind cold ready shaders in kick_deferred_shaders, #3380).
             if (dit != dm.end()) {
                 dit->second.hot = true;
+                ++dit->second.hot_hits;
                 if (use_shader_workers &&
                     shader_jobs_inflight.load(std::memory_order_relaxed) < kMaxShaderWorkerBacklog) {
                     if (dit->second.a && dit->second.a->pending) shader_on_worker(dit->second.a);
@@ -659,12 +660,13 @@ void NativeExecutor::Impl::pump_deferred() {
         };
         return sz(d.a) + sz(d.b);
     };
-    // Build hot (actively-drawn/dispatched) deferred pipelines first across BOTH render and compute
-    // globally sorted ascending by WGSL bytes (shortest-job-first), so smaller render/compute
-    // pipelines (e.g. 139-204 KiB fragment shaders) never starve behind giant 360-582 KiB compute
-    // compiles (#3380).
+    // Build hot (actively-drawn/dispatched) deferred pipelines first across BOTH render and compute:
+    //   1. Fast (<256 KiB) hot pipelines sorted ascending by WGSL bytes (shortest-job-first),
+    //   2. Heavy (>=256 KiB) hot pipelines sorted descending by `hot_hits` (so per-frame deferred
+    //      lighting ubershaders with 70-200+ dropped dispatches never starve behind 1-hit giants).
     struct DeferredCand {
         uint64_t bytes;
+        uint32_t hot_hits;
         bool compute;
         uint32_t id;
     };
@@ -674,19 +676,24 @@ void NativeExecutor::Impl::pump_deferred() {
         cands.clear();
         for (const auto& [id, d] : deferred_render)
             if (d.hot == want_hot && shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b))
-                cands.push_back({deferred_bytes(d), false, id});
+                cands.push_back({deferred_bytes(d), d.hot_hits, false, id});
         for (const auto& [id, d] : deferred_compute)
             if (d.hot == want_hot && shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b))
-                cands.push_back({deferred_bytes(d), true, id});
-        std::sort(cands.begin(), cands.end(), [](const DeferredCand& a, const DeferredCand& b) {
+                cands.push_back({deferred_bytes(d), d.hot_hits, true, id});
+        std::sort(cands.begin(), cands.end(), [want_hot](const DeferredCand& a, const DeferredCand& b) {
+            const bool ah = a.bytes >= kColdDeferHugeBytes;
+            const bool bh = b.bytes >= kColdDeferHugeBytes;
+            if (ah != bh) return !ah;  // <256 KiB always ahead of >=256 KiB
+            if (want_hot && ah && a.hot_hits != b.hot_hits) return a.hot_hits > b.hot_hits;
             if (a.bytes != b.bytes) return a.bytes < b.bytes;
             if (a.compute != b.compute) return a.compute < b.compute;
             return a.id < b.id;
         });
         for (const auto& c : cands) {
             if (g_gate.full()) break;  // the rest is retried when a compile ends
-            if (c.bytes >= kHugeShaderBytes && g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u) {
-                break;  // sorted ascending: keep at most 1 >=128 KiB compile in flight so fast shaders never starve
+            if (c.bytes >= kHugeShaderBytes &&
+                g_huge_compiles_inflight.load(std::memory_order_relaxed) >= kMaxHugeCompilesInflight) {
+                continue;  // keep smaller <128 KiB pipelines flowing while huge slots are occupied
             }
             build_deferred(c.compute, c.id);
         }
@@ -916,7 +923,7 @@ bool NativeExecutor::Impl::create_compute_pipeline2(const Packet& p) {
         options.async_pipelines && !replaying && should_fast_sync_pipeline(synthetic, cs_bytes);
     const bool huge_busy = options.async_pipelines && !replaying && cs_bytes >= kHugeShaderBytes &&
                            (cs_bytes >= kColdDeferHugeBytes ||
-                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= 1u);
+                            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= kMaxHugeCompilesInflight);
     const bool gated = !synthetic && !fast_sync && !cs_inflight && (compile_gated() || huge_busy);
     bool cs_away = cs_inflight;
     if (fast_sync) {

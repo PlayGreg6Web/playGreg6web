@@ -1425,17 +1425,33 @@ pub(super) fn pack_over_limit_readonly_buffers(
     }
 
     // Disqualify any candidate whose pointer is used in an unsupported way (helper call arg,
-    // whole-struct load, unexpected expression, etc.).
+    // whole-struct load, unexpected expression, etc.) and count load sites per global so
+    // high-load compute shaders keep their hottest read-only buffers unpacked instead of routing
+    // hundreds of loads through a 15-way `pg6_ro_direct_*` switch (which blows up DXC compile
+    // time and memory, #3380).
     let mut disqualified = vec![false; num_globals];
+    let mut load_counts = vec![0usize; num_globals];
+    let mut count_loads = |func: &Function, chains: &[Option<RoChain>]| {
+        for (_, expr) in func.expressions.iter() {
+            if let Expression::Load { pointer } = expr
+                && let Some(chain) = chains.get(pointer.index()).and_then(|c| *c)
+            {
+                load_counts[chain.global().index()] += 1;
+            }
+        }
+    };
     for ep in &module.entry_points {
-        let _ = classify_ro_pack_chains_in_function(
+        let chains = classify_ro_pack_chains_in_function(
             &ep.function,
             &candidate_shapes,
             &mut disqualified,
         );
+        count_loads(&ep.function, &chains);
     }
     for (_, func) in module.functions.iter() {
-        let _ = classify_ro_pack_chains_in_function(func, &candidate_shapes, &mut disqualified);
+        let chains =
+            classify_ro_pack_chains_in_function(func, &candidate_shapes, &mut disqualified);
+        count_loads(func, &chains);
     }
 
     let mut ub_cands: Vec<RoPackCandidate> = Vec::new();
@@ -1458,16 +1474,42 @@ pub(super) fn pack_over_limit_readonly_buffers(
         .storage_buffers
         .saturating_add(1)
         .saturating_sub(limits.max_storage_buffers);
-    // A compute stage over the storage limit packs every read-only storage candidate: Step 10
-    // (`binding_pack_ro_direct`) turns the slots this frees into direct alternates, and the runtime
-    // then picks per dispatch which views to bind directly (the largest) and which to copy.
+    // A compute stage over the storage limit packs read-only storage candidates so Step 10
+    // (`binding_pack_ro_direct`) can bind large views directly without copies. On high-load
+    // compute stages (>64 RO-SB loads, e.g. deferred lighting ubershaders with 300-700+ loads),
+    // inlining a 13-15-way switch at every call site causes DXC to take 180s+ and >8 GiB RAM;
+    // keeping the hottest `(avail_slots - 3)` RO-SBs statically direct and reserving 3 dynamic
+    // `pg6_ro_direct_*` alternates for the remaining cold packed slots cuts DXC compile time >40x
+    // while still binding giant cold views without copy/truncation (#3380).
+    const RO_PACK_HOT_DIRECT_LOAD_THRESHOLD: usize = 64;
+    const RO_PACK_HOT_DIRECT_DYN_SLOTS: usize = 3;
     let all_sb = need_sb_pack > 0
         && !rt_arena
         && !has_mesh_output
         && module.entry_points.len() == 1
         && module.entry_points[0].stage == naga::ShaderStage::Compute;
+    let total_sb_loads: usize = sb_cands
+        .iter()
+        .map(|c| load_counts[c.handle.index()])
+        .sum();
+    let non_packed_sb = counts.storage_buffers.saturating_sub(sb_cands.len());
+    let avail_slots = limits
+        .max_storage_buffers
+        .saturating_sub(non_packed_sb.saturating_add(1));
+    let keep_hot_direct = if all_sb
+        && total_sb_loads > RO_PACK_HOT_DIRECT_LOAD_THRESHOLD
+        && avail_slots > RO_PACK_HOT_DIRECT_DYN_SLOTS
+    {
+        avail_slots - RO_PACK_HOT_DIRECT_DYN_SLOTS
+    } else {
+        0
+    };
     let k_sb = if all_sb {
-        sb_cands.len()
+        sb_cands
+            .len()
+            .saturating_sub(keep_hot_direct)
+            .max(need_sb_pack)
+            .min(sb_cands.len())
     } else {
         need_sb_pack.min(sb_cands.len())
     };
@@ -1500,8 +1542,10 @@ pub(super) fn pack_over_limit_readonly_buffers(
         );
         (is_lane, c.min_binding_size_bytes, Reverse(c.slot_key))
     });
-    // For RO-SBs, prefer single-descriptor bindings before lane-indexed heap windows,
-    // `Rdna2Cbv` structs before raw `array<u32>`, then smallest known size, then highest slot.
+    // For RO-SBs, when `keep_hot_direct > 0`, pack the coldest buffers (fewest load sites) first
+    // so the hottest buffers remain zero-overhead direct bindings; otherwise prefer single-descriptor
+    // bindings before lane-indexed heap windows, `Rdna2Cbv` structs before raw `array<u32>`, then
+    // smallest known size, then highest slot.
     sb_cands.sort_unstable_by_key(|c| {
         let is_lane = matches!(
             bindings[c.b_idx].source,
@@ -1511,7 +1555,18 @@ pub(super) fn pack_over_limit_readonly_buffers(
             )
         );
         let is_not_cbv = !matches!(c.shape, PackedBufShape::CbvVec4Struct(_));
-        (is_lane, is_not_cbv, c.min_binding_size_bytes, Reverse(c.slot_key))
+        let hot_key = if keep_hot_direct > 0 {
+            load_counts[c.handle.index()]
+        } else {
+            0
+        };
+        (
+            hot_key,
+            is_lane,
+            is_not_cbv,
+            c.min_binding_size_bytes,
+            Reverse(c.slot_key),
+        )
     });
 
     let mut chosen: Vec<RoPackCandidate> = Vec::with_capacity(k_ub + k_sb);

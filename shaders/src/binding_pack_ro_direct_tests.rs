@@ -312,3 +312,58 @@ fn sidecar_carries_direct_bindings_and_round_trips() {
             .is_empty()
     );
 }
+
+#[test]
+fn high_load_compute_keeps_hottest_ro_buffers_direct_and_caps_dynamic_switch_to_3() {
+    // 20 read-only storage buffers + 2 RW storage buffers (total 22 > 16).
+    // Give the first 10 RO buffers 10 loads each (100 loads > threshold 64) and the remaining 10
+    // RO buffers 1 load each (10 loads). With 2 RW + 1 pg6_ro_pack + 3 dynamic alternates = 6,
+    // exactly 10 hottest RO buffers stay statically direct and only 10 cold buffers pack into
+    // `pg6_ro_pack` with 3 dynamic alternates (`[40, 41, 42]`).
+    let mut wgsl = String::new();
+    let mut bindings = Vec::new();
+    for i in 0..20u32 {
+        wgsl.push_str(&format!(
+            "@group(0) @binding({i}) var<storage, read> ro{i}: array<u32>;\n"
+        ));
+        bindings.push(sb(i, false, format!("ro{i}")));
+    }
+    for i in 0..2u32 {
+        let b = 20 + i;
+        wgsl.push_str(&format!(
+            "@group(0) @binding({b}) var<storage, read_write> rw{i}: array<u32>;\n"
+        ));
+        bindings.push(sb(b, true, format!("rw{i}")));
+    }
+    wgsl.push_str("@compute @workgroup_size(1) fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n");
+    wgsl.push_str("  var acc: u32 = 0u;\n");
+    for i in 0..10u32 {
+        for k in 0..10u32 {
+            wgsl.push_str(&format!("  acc = acc + ro{i}[id.x + {k}u];\n"));
+        }
+    }
+    for i in 10..20u32 {
+        wgsl.push_str(&format!("  acc = acc + ro{i}[id.x];\n"));
+    }
+    wgsl.push_str("  rw0[0] = acc; rw1[0] = acc;\n}\n");
+
+    let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse");
+    let rp = pack(&mut module, &mut bindings).expect("ro_pack fires");
+    assert_eq!(rp.entries.len(), 10, "only the 10 cold RO buffers should pack");
+    assert_eq!(rp.direct, vec![40, 41, 42], "dynamic switch capped to 3 alternates");
+    assert_eq!(
+        StageBindingCounts::from_naga_module(&module).storage_buffers,
+        16,
+        "2 RW + 10 hot direct + 1 pg6_ro_pack + 3 dynamic alternates = 16"
+    );
+    // Verify the 10 hottest buffers (bindings 0..10) stayed unpacked as direct bindings.
+    for i in 0..10u32 {
+        assert!(
+            bindings.iter().any(|b| b.group == 0 && b.binding == i),
+            "hot RO buffer binding {i} must stay direct"
+        );
+    }
+    let out_wgsl = roundtrip(&module);
+    assert!(out_wgsl.contains("pg6_ro_direct_2"));
+    assert!(!out_wgsl.contains("pg6_ro_direct_3"));
+}

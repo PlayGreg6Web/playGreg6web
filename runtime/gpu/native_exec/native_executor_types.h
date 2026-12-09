@@ -127,9 +127,10 @@ extern std::atomic<uint32_t> g_huge_compiles_inflight;
 // compile in flight so Dawn's 2nd worker thread always stays free for fast / blob-cached shaders.
 constexpr uint64_t kHugeShaderBytes = 128u * 1024u;
 // Cold >=256 KiB shaders are always deferred at Create*Pipeline2 so pump_deferred's global
-// hot-first shortest-job-first scheduler compiles actively-used 139-360 KiB pipelines before
-// any cold 600+ KiB monster can occupy Dawn's single huge compile slot (#3380).
+// hot-first scheduler compiles fast <256 KiB pipelines first and then highest-drop >=256 KiB
+// deferred lighting shaders ahead of cold one-shot giants (#3380).
 constexpr uint64_t kColdDeferHugeBytes = 256u * 1024u;
+constexpr uint32_t kMaxHugeCompilesInflight = 2u;
 // Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
 // busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
 constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;
@@ -877,6 +878,7 @@ struct DeferredPipe {
     bool replay = false;  // queued by a device-loss recovery's replay: its build counts as a recompile
     bool gated = false;   // held back by the compile cap (not by its shaders)
     bool hot = false;     // requested by a live draw/dispatch while gated: build before cold pipelines (#3380)
+    uint32_t hot_hits = 0;  // live draw/dispatch requests while deferred (prioritizes high-impact >=256 KiB shaders)
 };
 struct ReflectedLayout {
     wgpu::PipelineLayout pipeline_layout;
