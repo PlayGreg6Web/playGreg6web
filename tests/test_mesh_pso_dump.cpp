@@ -606,6 +606,102 @@ void test_mesh_and_as_dump_with_pack_and_reflection() {
     std::filesystem::remove_all(dir, ec);
 }
 
+// 5. Two mesh PSOs from one DXIL mesh shader: the first resolves the container-embedded native stage, the
+// second (created after the joined native stage carrying the container's digest is indexed) the joined one.
+// Each keeps its own translation: its own mesh_output layout and its own compute pipeline. Under the shared
+// DXIL identity both got the first PSO's compute pipeline, so the second one's draw read records of
+// another layout (#3380).
+void test_mesh_psos_sharing_a_dxil_mesh_shader_keep_their_translations() {
+    GuestArenaScope ga;
+    CHECK(ga.ok);
+    if (!ga.ok) {
+        return;
+    }
+    const Bytes ms_fssm = make_single_stage_fssm(0x48, 0x41414141u, 0xBF810000u);
+    const Bytes ms_dxbc = make_dxbc_container(13, 0x47u, ms_fssm);
+    const uint32_t embedded_words[2] = {0x41414141u, 0xBF810000u};
+    const uint32_t joined_words[2] = {0x42424242u, 0xBF810000u};
+    const uint64_t embedded_key = bridge::mesh_compute_pack_key(dg::shader_identity(embedded_words, sizeof(embedded_words)));
+    const uint64_t joined_key = bridge::mesh_compute_pack_key(dg::shader_identity(joined_words, sizeof(joined_words)));
+    Bytes joined_meta(152, 0);
+    std::memset(joined_meta.data() + joined_meta.size() - 28, 0x47, 16);  // the container's HASH digest
+
+    auto pack = std::make_shared<gpu::ShaderPackIndex>();
+    pack->emplace(embedded_key, gpu::PackStage::Compute);
+    pack->emplace(joined_key, gpu::PackStage::Compute);
+    auto refl = std::make_shared<gpu::StageReflectionIndex>();
+    gpu::StageReflection embedded_refl{};
+    embedded_refl.has_mesh_output = true;
+    embedded_refl.mesh_output = bridge::MeshOutputLayout{64, 64, 8};
+    gpu::StageReflection joined_refl = embedded_refl;
+    joined_refl.mesh_output = bridge::MeshOutputLayout{128, 128, 12};
+    refl->emplace(embedded_key, embedded_refl);
+    refl->emplace(joined_key, joined_refl);
+
+    dg::DeviceOptions opts;
+    opts.shader_pack = pack;
+    opts.stage_reflection = refl;
+    opts.sink = [](const uint8_t*, size_t) {};
+    auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+    CHECK(device);
+    device->initialize_guest_payload();
+    auto rs_obj = std::make_unique<d3d::RootSignature>();
+    CHECK(d3d::RootSignature::build(d3d::RootSignatureDesc{}, rs_obj.get()).ok());
+    auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                    dg::device_ref(device.get()), std::move(rs_obj));
+    CHECK(rs);
+
+    dg::GuestGraphicsPipelineStateDesc g{};
+    g.pRootSignature = rs->identity();
+    g.DSVFormat = 40;  // D32_FLOAT (depth-only mesh pass: no pixel shader)
+    g.SampleMask = 0xFFFFFFFFu;
+    g.SampleCount = 1;
+    const dg::GuestShaderBytecode ms_bc{ga.alloc(ms_dxbc.data(), ms_dxbc.size()), ms_dxbc.size()};
+    const uint64_t out_slot = ga.put<uint64_t>(0);
+    const auto create = [&]() -> dg::PipelineState* {
+        CHECK(device->create_mesh_pso(g, ms_bc, /*amplification=*/false, dg::IID_ID3D12PipelineState,
+                                      com::OutPtr{out_slot}) == dg::kSOk);
+        uint64_t ptr = 0;
+        com::detail::Resolved res{};
+        CHECK(com::read_guest(out_slot, ptr) && ptr != 0 && com::detail::lookup_interface(ptr, &res));
+        return static_cast<dg::PipelineState*>(res.object.get());
+    };
+    const auto materialize = [&](dg::PipelineState* pso) {
+        auto alloc = com::create_object<dg::CommandAllocator>(com::implements(dg::kID3D12CommandAllocator),
+                                                              dg::device_ref(device.get()), 0u);
+        auto list = com::create_object<dg::CommandList>(com::implements(dg::kID3D12GraphicsCommandList),
+                                                        dg::device_ref(device.get()), 0u);
+        CHECK(alloc && list);
+        CHECK(list->Reset(dg::InterfaceArg<dg::ICommandAllocatorHost>::resolve(alloc->identity()),
+                          dg::InterfaceArg<dg::IPipelineStateHost>::resolve(pso->identity())) == dg::kSOk);
+        list->SetGraphicsRootSignature(dg::InterfaceArg<dg::IRootSignatureHost>::resolve(rs->identity()));
+        list->DispatchMesh(1, 1, 1);
+        CHECK(list->Close() == dg::kSOk);
+    };
+
+    dg::PipelineState* first = create();
+    CHECK(first->resolved() && first->mesh() != nullptr && first->mesh()->output().max_vertices == 64);
+
+    xb::NativeStage joined{};
+    joined.code = {ga.alloc(joined_words, sizeof(joined_words)), sizeof(joined_words)};
+    joined.metadata = {ga.alloc(joined_meta.data(), joined_meta.size()), joined_meta.size()};
+    dg::Device::NativeStageRecord record{};
+    CHECK(device->read_native_stage(joined, /*index=*/true, &record));
+
+    dg::PipelineState* second = create();
+    CHECK(second->resolved() && second->mesh() != nullptr && second->mesh()->output().max_vertices == 128);
+
+    materialize(first);
+    materialize(second);
+    const bridge::ComputePipelineState* first_stage = first->mesh()->stage();
+    const bridge::ComputePipelineState* second_stage = second->mesh()->stage();
+    CHECK(first_stage != nullptr && second_stage != nullptr);
+    if (first_stage != nullptr && second_stage != nullptr) {
+        CHECK(first_stage->pipeline_id() != 0 && second_stage->pipeline_id() != 0);
+        CHECK(first_stage->pipeline_id() != second_stage->pipeline_id());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -613,6 +709,7 @@ int main() {
     test_embedded_native_amplification_stage();
     test_mesh_and_as_dump_without_pack();
     test_mesh_and_as_dump_with_pack_and_reflection();
+    test_mesh_psos_sharing_a_dxil_mesh_shader_keep_their_translations();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_mesh_pso_dump: %d failure(s)\n", g_failures);
         return 1;
