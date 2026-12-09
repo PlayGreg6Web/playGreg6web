@@ -1884,6 +1884,7 @@ class SidecarTests(unittest.TestCase):
             ("0x4d53435300000001", {"max_vertices": 1, "max_primitives": 1, "vertex_words": 4}),
             ("0x4d53435300000002", {"max_vertices": 64, "max_primitives": 128, "vertex_words": 8}),
             ("0x4d53435300000003", {"max_vertices": 256, "max_primitives": 256, "vertex_words": 64}),
+            ("0x4d53435300000004", {"max_vertices": 128, "max_primitives": 128, "vertex_words": 8, "root_len_phase": True}),
         ]
         entries = [
             {
@@ -1917,8 +1918,8 @@ class SidecarTests(unittest.TestCase):
         self.assertNotIn("mesh_output", doc["stages"]["0x00000000000000c9"])
 
         summary = sidecar.summarize_stages(doc["stages"])
-        self.assertEqual(summary["by_stage"], {"vertex": 0, "fragment": 0, "compute": 4})
-        self.assertEqual(summary["mesh_output_stages"], 3)
+        self.assertEqual(summary["by_stage"], {"vertex": 0, "fragment": 0, "compute": 5})
+        self.assertEqual(summary["mesh_output_stages"], 4)
 
     def test_mesh_output_invalid_bounds_and_non_compute_rejected(self):
         bad_mesh_outputs = [

@@ -16,6 +16,26 @@ inline constexpr uint64_t kRawRootSlabAlign = uint64_t{256u} << 10;
 inline constexpr uint64_t kRawRootSlabBytes = uint64_t{512u} << 10;
 inline constexpr uint64_t kMaxRootStorageRelocBytes = uint64_t{256u} << 10;
 
+// ROADMAP N2 (#3380): a mesh stage reads its raw root SRVs (d3d::ShaderBinding::root_len_phase) past
+// the view's word phase, which it takes from the low 6 bits of the bound word count
+// (shaders/src/binding_pack_root_phase.rs). Such a view is bound from the 256-byte aligned address
+// below the VA, with a byte size that is the phase (mod 256), so VAs that are only 4-byte aligned
+// share a window instead of each getting a copy. A view bound with a multiple of 256 bytes has
+// phase 0 and reads as before.
+inline constexpr uint64_t kRootPhaseAlign = 256;
+inline constexpr uint64_t kMaxRootPhaseViewBytes = uint64_t{128u} << 20;  // WebGPU maxStorageBufferBindingSize
+
+// Byte size of a phase-encoded view over `avail` bytes from the aligned address: the largest size
+// <= min(avail, kMaxRootPhaseViewBytes) that is `phase` (mod 256) and leaves at least 256 bytes past
+// the phase; 0 when there is no such size or the phase is not a whole number of words.
+inline uint64_t root_phase_view_size(uint64_t avail, uint64_t phase) noexcept {
+    const uint64_t cap = std::min(avail, kMaxRootPhaseViewBytes);
+    if (phase >= kRootPhaseAlign || (phase & 3u) != 0 || cap < phase + kRootPhaseAlign) {
+        return 0;
+    }
+    return ((cap - phase) & ~(kRootPhaseAlign - 1u)) + phase;
+}
+
 struct RawRootStorageBinding {
     uint32_t buffer_id = 0;
     uint64_t bind_offset = 0;
@@ -26,21 +46,25 @@ struct RawRootStorageBinding {
     bool used_slab = false;
 };
 
+// `len_phase`: the binding is read past its word phase (root_phase_view_size), so a VA that is only
+// 4-byte aligned can share the slab too.
 inline bool try_relocate_raw_root_storage(uint64_t raw_va,
                                           const BridgeOptions& options,
-                                          RawRootStorageBinding* out) {
+                                          RawRootStorageBinding* out,
+                                          bool len_phase = false) {
     if (raw_va == 0 || out == nullptr || !options.relocate_storage) {
         return false;
     }
-    if ((raw_va & (kUniformOffsetAlignment - 1u)) == 0) {
+    const uint64_t phase = len_phase && (raw_va & 3u) == 0 ? raw_va & (kRootPhaseAlign - 1u) : 0;
+    if (((raw_va - phase) & (kUniformOffsetAlignment - 1u)) == 0) {
         const uint64_t slab_base = raw_va & ~(kRawRootSlabAlign - 1u);
-        const uint64_t rel = raw_va - slab_base;
+        const uint64_t rel = raw_va - phase - slab_base;
         uint32_t id = 0;
         uint64_t slab_off = 0;
         if (options.relocate_storage(slab_base, kRawRootSlabBytes, &id, &slab_off)) {
             out->buffer_id = id;
             out->bind_offset = slab_off + rel;
-            out->bind_size = kRawRootSlabBytes - rel;
+            out->bind_size = phase != 0 ? root_phase_view_size(kRawRootSlabBytes - rel, phase) : kRawRootSlabBytes - rel;
             out->reloc_va = slab_base;
             out->reloc_size = kRawRootSlabBytes;
             out->reloc_offset = slab_off;

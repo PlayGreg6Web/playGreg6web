@@ -48,6 +48,8 @@ mod ro_coalesce;
 mod ro_direct;
 #[path = "binding_pack_ro_pack.rs"]
 mod ro_pack;
+#[path = "binding_pack_root_phase.rs"]
+mod root_phase;
 #[path = "binding_pack_st_spill.rs"]
 mod st_spill;
 #[path = "binding_pack_trim_st.rs"]
@@ -102,6 +104,7 @@ use self::limits::RUNTIME_OWNED_GROUP;
 pub use self::ro_coalesce::coalesce_readonly_storage_buffers_with_offsets;
 use self::ro_coalesce::coalesce_root_constant_readonly_storage_buffers;
 pub use self::ro_direct::{RO_DIRECT_FLAG, RO_DIRECT_GLOBAL_PREFIX};
+pub use self::root_phase::{ROOT_PHASE_WORD_MASK, decode_root_view_phase};
 pub use self::ro_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4, RO_PACK_GLOBAL_NAME};
 pub use self::st_spill::{
     ST_SPILL_FN_DIMS_2D, ST_SPILL_FN_DIMS_3D, ST_SPILL_FN_STORE_RAW, ST_SPILL_GLOBAL_NAME,

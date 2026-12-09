@@ -2,6 +2,7 @@
 // helpers declared in runtime/gpu/state_bridge.h.
 // Extracted from state_bridge.cpp to keep state_bridge.cpp within its file line budget.
 
+#include "gpu/root_descriptor_reloc.h"
 #include "gpu/state_bridge.h"
 #include "gpu/state_bridge_mesh_indirect.h"
 
@@ -764,6 +765,67 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
     encoder_.draw(static_cast<uint32_t>(groups) * mesh_pso_->output_.max_primitives * 3u, 1, 0, 0);
     ++stats_.draws;
     ++stats_.mesh_dispatches;
+    return true;
+}
+
+// ROADMAP N2 (#3380): a mesh stage reads its raw root SRVs (d3d::ShaderBinding::root_len_phase) past
+// the view's word phase, carried in the binding size (root_phase_view_size). Such a view is bound from
+// the 256-byte aligned address below it: raw VAs share a relocated window (try_relocate_raw_root_storage),
+// a view inside a buffer needs no copy. False leaves the entry to the plain path (null, retired, no home).
+bool CommandListBridge::bind_root_phase_entry(const StateBridgeDevice::GroupLayoutRecord& group, size_t i,
+                                              const d3d::BindGroupEntry& e, GpuBindGroupEntry2* out) {
+    const GpuBindGroupLayoutEntry& layout = group.entries[i];
+    if (i >= group.joins.size() || !group.joins[i].root_len_phase ||
+        layout.type != static_cast<uint8_t>(GpuBindingLayoutType::Buffer) ||
+        layout.binding_type != static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage)) {
+        return false;
+    }
+    uint32_t id = 0;
+    uint64_t va = 0, size = 0, home = 0;
+    if (e.kind == d3d::BindResourceKind::Null) {
+        RawRootStorageBinding sb{};
+        if (e.offset == 0 || !try_relocate_raw_root_storage(e.offset, device_.options(), &sb, /*len_phase=*/true)) {
+            return false;
+        }
+        pending_relocations_.push_back({static_cast<uint32_t>(i), true, sb.reloc_va, sb.reloc_size, 0, sb.buffer_id,
+                                        sb.reloc_offset});
+        id = sb.buffer_id;
+        home = sb.bind_offset;
+        size = sb.bind_size;
+    } else if (e.kind == d3d::BindResourceKind::Buffer && e.resource_id != 0 && !device_.retired(e.resource_id)) {
+        const uint64_t aligned = e.offset & ~(kRootPhaseAlign - 1u);
+        const uint64_t allocated = device_.buffer_allocated_size(e.resource_id);
+        uint64_t avail = allocated > aligned ? allocated - aligned : 0;
+        if (e.size != 0) {
+            avail = std::min(avail, e.offset - aligned + e.size);
+        }
+        id = e.resource_id;
+        home = aligned;
+        size = root_phase_view_size(avail, e.offset - aligned);
+        if (size == 0) {
+            // Too little past the view for a phase-encoded size: a copy of whole 256-byte blocks from the
+            // view's first byte (phase 0), as the plain path copies an unaligned view.
+            const uint64_t room = allocated > e.offset ? allocated - e.offset : 0;
+            const uint64_t base = device_.buffer_gpu_va(e.resource_id);
+            va = base + e.offset;
+            size = (std::min(e.size != 0 ? e.size : room, kMaxRootStorageRelocBytes) + kRootPhaseAlign - 1u) & ~(kRootPhaseAlign - 1u);
+            if (base == 0 || size == 0 || !device_.options().relocate_storage ||
+                !device_.options().relocate_storage(va, size, &id, &home)) {
+                return false;
+            }
+            pending_relocations_.push_back({static_cast<uint32_t>(i), true, va, size, 0, id, home});
+        }
+    } else {
+        return false;
+    }
+    out->resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+    out->resource_id = id;
+    out->offset = home;
+    out->size = size;
+    note_recorded_resource(id);
+    if (e.kind == d3d::BindResourceKind::Null || va != 0) {
+        ++stats_.storage_relocated;
+    }
     return true;
 }
 

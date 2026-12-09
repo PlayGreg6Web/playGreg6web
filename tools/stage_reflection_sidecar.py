@@ -1024,6 +1024,8 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             "max_primitives": mesh_output["max_primitives"],
             "vertex_words": mesh_output["vertex_words"],
         }
+        if mesh_output.get("root_len_phase") is True:  # raw root SRVs read past the view's word phase (ROADMAP N2)
+            out["mesh_output"]["root_len_phase"] = True
     if "vs_outputs" in entry and entry["vs_outputs"] is not None:
         vs_outputs = _normalize_stage_params(entry["vs_outputs"])
         if vs_outputs is None or (vs_outputs and stage != "vertex"):

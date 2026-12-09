@@ -97,6 +97,7 @@ pub struct MeshOutputLayout {
     pub max_vertices: u32,
     pub max_primitives: u32,
     pub vertex_words: u32,
+    pub root_len_phase: bool, // `binding_pack::decode_root_view_phase`; JSON only when true
 }
 
 impl MeshOutputLayout {
@@ -137,9 +138,10 @@ impl MeshOutputLayout {
 
 /// Write a `MeshOutputLayout` as compact JSON matching `stage_reflection.cpp` `"mesh_output"`.
 pub(crate) fn write_mesh_output_json(out: &mut String, layout: MeshOutputLayout) {
+    let phase = if layout.root_len_phase { ", \"root_len_phase\": true" } else { "" };
     let _ = write!(
         out,
-        "{{\"max_vertices\": {}, \"max_primitives\": {}, \"vertex_words\": {}}}",
+        "{{\"max_vertices\": {}, \"max_primitives\": {}, \"vertex_words\": {}{phase}}}",
         layout.max_vertices, layout.max_primitives, layout.vertex_words
     );
 }

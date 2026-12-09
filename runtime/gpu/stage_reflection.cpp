@@ -1888,33 +1888,23 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                     }
                     bridge::MeshOutputLayout& m = out->mesh_output;
                     uint32_t mseen = 0;
-                    bool mv_ok = false, mp_ok = false, vw_ok = false;
+                    bool mv_ok = false, mp_ok = false, vw_ok = false, root_len_phase = false;
                     if (!rd.for_each_object_member(
                             depth + 1,
                             [&](std::string_view mkey, bool* s2) -> bool {
-                                if (mkey == "max_vertices" && (mseen & 1u) == 0) {
-                                    mseen |= 1u;
-                                    if (!rd.read_u32_field(depth + 2, &m.max_vertices, &mv_ok)) {
-                                        *s2 = true;
-                                        return false;
-                                    }
-                                    return true;
-                                }
-                                if (mkey == "max_primitives" && (mseen & 2u) == 0) {
-                                    mseen |= 2u;
-                                    if (!rd.read_u32_field(depth + 2, &m.max_primitives, &mp_ok)) {
-                                        *s2 = true;
-                                        return false;
-                                    }
-                                    return true;
-                                }
-                                if (mkey == "vertex_words" && (mseen & 4u) == 0) {
-                                    mseen |= 4u;
-                                    if (!rd.read_u32_field(depth + 2, &m.vertex_words, &vw_ok)) {
-                                        *s2 = true;
-                                        return false;
-                                    }
-                                    return true;
+                                // Each field once; root_len_phase (ROADMAP N2) is optional.
+                                const uint32_t bit = mkey == "max_vertices"     ? 1u
+                                                     : mkey == "max_primitives" ? 2u
+                                                     : mkey == "vertex_words"   ? 4u
+                                                     : mkey == "root_len_phase" ? 8u
+                                                                                : 0u;
+                                if (bit != 0 && (mseen & bit) == 0) {
+                                    mseen |= bit;
+                                    uint32_t* field = bit == 1u ? &m.max_vertices : bit == 2u ? &m.max_primitives : &m.vertex_words;
+                                    bool* ok = bit == 1u ? &mv_ok : bit == 2u ? &mp_ok : &vw_ok;
+                                    *s2 = !(bit == 8u ? rd.read_bool_field(depth + 2, &root_len_phase)
+                                                      : rd.read_u32_field(depth + 2, field, ok));
+                                    return !*s2;
                                 }
                                 if (!rd.skip_value(depth + 2)) {
                                     *s2 = true;
@@ -1930,6 +1920,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                 std::to_string(bridge::kMaxMeshAttributes) + ")");
                     } else {
                         out->has_mesh_output = true;
+                        out->mesh_root_len_phase = root_len_phase;
                     }
                     return true;
                 }
@@ -4205,6 +4196,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             const auto pname = [pi]() { return "root parameter " + std::to_string(pi); };
             ReflectedSource source = b.source;
             uint32_t table_byte_offset = b_table_byte_offset;
+            lb.join.root_len_phase = options.root_len_phase && source == ReflectedSource::RootDescriptor &&
+                                     b.kind == ReflectedBindingKind::ReadOnlyStorage && !b.root_table_offset_given;
             if (source == ReflectedSource::RootDescriptor &&
                 p.parameter_type == d3d::RootParameterType::DescriptorTable) {
                 // The stage builds its buffer from the SGPR that holds the table pointer (#482):
@@ -4392,7 +4385,9 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                             bool* had_uncovered_user_sgpr, uint64_t* root_table_coercions) {
     const std::span<const ReflectedBinding> main_bindings(st.reflection->bindings.data(),
                                                           st.reflection->bindings.size());
-    bool ok = resolve_binding_list(rs, compute, main_bindings, st.visibility, stage_base, options, out_bindings,
+    JoinOptions main_options = options;
+    main_options.root_len_phase = st.reflection->has_mesh_output && st.reflection->mesh_root_len_phase;
+    bool ok = resolve_binding_list(rs, compute, main_bindings, st.visibility, stage_base, main_options, out_bindings,
                                    stage_report, had_uncovered_user_sgpr, root_table_coercions);
     const std::span<const ReflectedBinding> ro_entries = st.reflection->ro_pack_entries();
     if (!ro_entries.empty()) {
