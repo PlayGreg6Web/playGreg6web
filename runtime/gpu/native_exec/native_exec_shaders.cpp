@@ -484,6 +484,13 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
             if (d.b && d.b->queued && d.b->ready.load(std::memory_order_acquire)) ++budgeted;
         }
     }
+    const auto deferred_bytes = [](const DeferredPipe& d) -> uint64_t {
+        auto sz = [](const ShaderRef& s) -> uint64_t {
+            if (!s) return 0;
+            return s->worker_code_bytes ? s->worker_code_bytes : s->code.size();
+        };
+        return sz(d.a) + sz(d.b);
+    };
     bool any_pending_left = false;
     // Kick hot (actively-used) deferred pipelines before cold ones; hot pipelines check actual
     // in-flight worker jobs so cold ready shaders waiting on g_gate can never starve them (#3380).
@@ -493,6 +500,9 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
             const auto& m = pass == 0 ? deferred_render : deferred_compute;
             for (const auto& [id, d] : m) {
                 if (d.hot != want_hot) continue;
+                // Skip cold >=256 KiB pipelines until a real draw/dispatch marks them hot, avoiding
+                // wasted WGSL module parses & RAM for unused giant shaders (#3380).
+                if (!want_hot && deferred_bytes(d) >= kColdDeferHugeBytes) continue;
                 const bool a_pend = d.a && d.a->pending;
                 const bool b_pend = d.b && d.b->pending;
                 if (!a_pend && !b_pend) continue;

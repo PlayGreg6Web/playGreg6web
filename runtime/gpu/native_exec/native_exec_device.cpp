@@ -787,6 +787,7 @@ void NativeExecutor::Impl::release_device_objects() {
     deferred_compute.clear();
     g_gate.reset();  // the lost device's compiles never call back
     g_huge_compiles_inflight.store(0, std::memory_order_relaxed);
+    g_giant_compiles_inflight.store(0, std::memory_order_relaxed);
     bind_groups.clear();
     dummy_buffers.clear();
     dummy_samplers.clear();

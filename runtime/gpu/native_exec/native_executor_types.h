@@ -123,14 +123,20 @@ extern PurgeAwareGate g_gate;
 extern std::atomic<bool> g_shader_jobs_stop;
 extern std::atomic<uint64_t> g_slot_timeouts;
 extern std::atomic<uint32_t> g_huge_compiles_inflight;
-// Dawn's default AsyncWorkerThreadPool has 2 worker threads: keep at most 1 >=128 KiB DXC
-// compile in flight so Dawn's 2nd worker thread always stays free for fast / blob-cached shaders.
+extern std::atomic<uint32_t> g_giant_compiles_inflight;
+// Dawn's default AsyncWorkerThreadPool has 2 worker threads:
+//   - >= 512 KiB ("giant") DXC compiles are capped at 1 in flight (`kMaxGiantCompilesInflight`) so
+//     Dawn's 2nd worker thread ALWAYS stays free for hot 128..512 KiB deferred-lighting shaders and
+//     fast/blob-cached pipelines (#3380).
+//   - >= 256 KiB (`kColdDeferHugeBytes`) cold pipelines are never speculatively compiled (or kicked
+//     on shader workers) until a real draw/dispatch marks them hot.
+//   - >= 128 KiB (`kHugeShaderBytes`) hot compiles allow up to 2 in flight (`kMaxHugeCompilesInflight`),
+//     while cold 128..256 KiB compiles only start when `g_huge_compiles_inflight == 0`.
 constexpr uint64_t kHugeShaderBytes = 128u * 1024u;
-// Cold >=256 KiB shaders are always deferred at Create*Pipeline2 so pump_deferred's global
-// hot-first scheduler compiles fast <256 KiB pipelines first and then highest-drop >=256 KiB
-// deferred lighting shaders ahead of cold one-shot giants (#3380).
 constexpr uint64_t kColdDeferHugeBytes = 256u * 1024u;
+constexpr uint64_t kGiantShaderBytes = 512u * 1024u;
 constexpr uint32_t kMaxHugeCompilesInflight = 2u;
+constexpr uint32_t kMaxGiantCompilesInflight = 1u;
 // Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
 // busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
 constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;

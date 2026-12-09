@@ -8877,6 +8877,109 @@ void test_dawn_slack_trim_d3d12_drain() {
     CHECK(j.find("\"dawn_trim_freed_mb\": " + std::to_string(s.dawn_trim_freed_mb)) != std::string::npos);
 }
 
+// Cold >=256 KiB (kColdDeferHugeBytes) pipelines must stay deferred without being speculatively
+// compiled by pump_deferred (preventing unused giant shaders from jamming Dawn's async worker
+// pool), then compile and execute cleanly as soon as a real dispatch promotes them to hot (#3380).
+static void test_cold_heavy_deferred_skips_speculative_compile() {
+    const std::string pack_path = (std::filesystem::temp_directory_path() / "pg6_test_cold_heavy_defer.wgsl.pack").string();
+    const uint64_t kHash = 0x00c0ffee99000001ull;
+    {
+        std::string heavy_wgsl =
+            "@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;\n"
+            "@compute @workgroup_size(1)\n"
+            "fn cs_main() { out_buf[0] = 0x13572468u; }\n";
+        const std::string pad(1024, ' ');
+        while (heavy_wgsl.size() < 270u * 1024u) {
+            heavy_wgsl += "//";
+            heavy_wgsl += pad;
+            heavy_wgsl += '\n';
+        }
+        std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0};
+        append(pack, uint32_t{1});
+        append(pack, uint32_t{0});
+        const uint32_t offset = 16u + 20u;
+        append(pack, kHash);
+        pack.push_back(3);  // compute
+        pack.insert(pack.end(), 3, 0);
+        append(pack, offset);
+        append(pack, static_cast<uint32_t>(heavy_wgsl.size()));
+        pack.insert(pack.end(), heavy_wgsl.begin(), heavy_wgsl.end());
+        FILE* f = std::fopen(pack_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(std::fwrite(pack.data(), 1, pack.size(), f) == pack.size());
+            std::fclose(f);
+        }
+    }
+    struct Cleanup {
+        std::string p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{pack_path};
+
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.async_pipelines = true;
+    set_env("PG6_PIPELINE_WAIT_MS", "10000");
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    set_env("PG6_PIPELINE_WAIT_MS", "");
+    if (!ex) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    CHECK(ex->load_wgsl_pack(pack_path, &error));
+
+    gpu::CommandEncoder setup;
+    setup.create_buffer(10, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    create_layouts(setup, 11, 12, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    create_bind_group(setup, 13, 11, {bg_entry(0, GpuBindResourceType::Buffer, 10)});
+    setup.create_shader_module(100, GpuShaderStage::Compute, "0x00c0ffee99000001");
+    GpuCreateComputePipeline2Payload cp{};
+    cp.id = 200;
+    cp.cs_module_id = 100;
+    cp.pipeline_layout_id = 12;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    run(*ex, setup);
+
+    // Pump several idle frames: the cold >=256 KiB pipeline must stay deferred & unbuilt.
+    for (int i = 0; i < 6; ++i) {
+        gpu::CommandEncoder idle;
+        idle.begin_frame();
+        idle.present();
+        run(*ex, idle);
+        ex->poll();
+    }
+    const ExecutorStats cold = ex->stats();
+    CHECK(cold.pipelines_deferred >= 1);
+    CHECK(cold.pipelines_deferred_built == 0);
+    CHECK(cold.shader_materialized == 0);
+    CHECK(cold.device_errors == 0);
+
+    // Dispatching promotes the pipeline to hot and compiles + executes it cleanly.
+    gpu::CommandEncoder disp;
+    disp.begin_frame();
+    disp.set_compute_pipeline(200);
+    set_bind_group2(disp, 0, 13);
+    disp.dispatch_compute(1, 1, 1);
+    disp.present();
+    run(*ex, disp);
+    ex->wait_idle();
+    ex->poll();
+
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex->read_buffer(10, 0, 16, &out, &err));
+    uint32_t got = 0;
+    if (out.size() >= 4) std::memcpy(&got, out.data(), 4);
+    CHECK(got == 0x13572468u);
+    const ExecutorStats hot = ex->stats();
+    CHECK(hot.pipelines_deferred_built == 1);
+    CHECK(hot.device_errors == 0);
+    CHECK(hot.async_pipeline_failures == 0);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -8992,6 +9095,7 @@ int main() {
     test_pending_worker_shader_accounting_and_lru_eviction();
     test_over_limit_bgl_and_pl_prefilter_zero_device_errors();
     test_dawn_slack_trim_d3d12_drain();
+    test_cold_heavy_deferred_skips_speculative_compile();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
