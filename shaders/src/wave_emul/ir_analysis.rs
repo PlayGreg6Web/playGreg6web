@@ -154,6 +154,7 @@ pub(super) struct UniformityOracle<'a> {
     pub(super) is_entry: bool,
     pub(super) memo: HashMap<Handle<Expression>, bool>,
     pub(super) allow_readonly_storage: bool,
+    pub(super) allow_workgroup_loads: bool,
     pub(super) uniform_locals: BTreeSet<Handle<naga::LocalVariable>>,
 }
 
@@ -207,6 +208,20 @@ impl UniformityOracle<'_> {
                         _ => true,
                     }
             }
+            Expression::ImageLoad {
+                image,
+                coordinate,
+                array_index,
+                sample,
+                level,
+            } => {
+                self.is_uniform_readonly_image_expr(image)
+                    && self.is_uniform(coordinate)
+                    && [array_index, sample, level]
+                        .into_iter()
+                        .flatten()
+                        .all(|h| self.is_uniform(h))
+            }
             Expression::WorkGroupUniformLoadResult { .. } => true,
             Expression::Load { pointer } => self.is_uniform_pointer(pointer),
             Expression::FunctionArgument(index) => {
@@ -236,6 +251,7 @@ impl UniformityOracle<'_> {
                     AddressSpace::Storage { access } => {
                         self.allow_readonly_storage && access == naga::StorageAccess::LOAD
                     }
+                    AddressSpace::WorkGroup => self.allow_workgroup_loads,
                     _ => false,
                 }
             }
@@ -269,6 +285,42 @@ impl UniformityOracle<'_> {
             Expression::AccessIndex { base, .. } => self.is_uniform_handle_expr(base),
             Expression::Access { base, index } => {
                 self.is_uniform_handle_expr(base) && self.is_uniform(index)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_uniform_readonly_image_expr(&mut self, expr: Handle<Expression>) -> bool {
+        match self.function.expressions[expr] {
+            Expression::GlobalVariable(global) => {
+                let gv = &self.module.global_variables[global];
+                if gv.space != AddressSpace::Handle {
+                    return false;
+                }
+                match self.module.types[gv.ty].inner {
+                    naga::TypeInner::Image {
+                        class: naga::ImageClass::Storage { access, .. },
+                        ..
+                    } => !access.contains(naga::StorageAccess::STORE),
+                    naga::TypeInner::Image { .. } => true,
+                    _ => false,
+                }
+            }
+            Expression::AccessIndex { base, .. } => self.is_uniform_readonly_image_expr(base),
+            Expression::Access { base, index } => {
+                self.is_uniform_readonly_image_expr(base) && self.is_uniform(index)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_workgroup_pointer(&self, pointer: Handle<Expression>) -> bool {
+        match self.function.expressions[pointer] {
+            Expression::GlobalVariable(global) => {
+                self.module.global_variables[global].space == AddressSpace::WorkGroup
+            }
+            Expression::AccessIndex { base, .. } | Expression::Access { base, .. } => {
+                self.is_workgroup_pointer(base)
             }
             _ => false,
         }
@@ -379,6 +431,7 @@ pub(super) fn scan_function(module: &Module, function: &Function, is_entry: bool
             is_entry,
             memo: HashMap::new(),
             allow_readonly_storage: true,
+            allow_workgroup_loads: false,
             uniform_locals: BTreeSet::new(),
         },
         scan: FunctionScan {
@@ -529,6 +582,109 @@ fn block_has_return_or_kill(block: &Block) -> bool {
     })
 }
 
+fn callee_is_uniform_preserving(
+    module: &Module,
+    fn_handle: Handle<Function>,
+    allow_readonly_storage: bool,
+    visited: &mut BTreeSet<Handle<Function>>,
+) -> bool {
+    if !visited.insert(fn_handle) {
+        return false;
+    }
+    let func = &module.functions[fn_handle];
+    for arg in &func.arguments {
+        if matches!(module.types[arg.ty].inner, naga::TypeInner::Pointer { .. }) {
+            return false;
+        }
+    }
+    for (_, expr) in func.expressions.iter() {
+        let ok = match *expr {
+            Expression::Literal(_)
+            | Expression::Constant(_)
+            | Expression::Override(_)
+            | Expression::ZeroValue(_)
+            | Expression::Compose { .. }
+            | Expression::Access { .. }
+            | Expression::AccessIndex { .. }
+            | Expression::Splat { .. }
+            | Expression::Swizzle { .. }
+            | Expression::FunctionArgument(_)
+            | Expression::LocalVariable(_)
+            | Expression::Load { .. }
+            | Expression::Unary { .. }
+            | Expression::Binary { .. }
+            | Expression::Select { .. }
+            | Expression::Relational { .. }
+            | Expression::Math { .. }
+            | Expression::As { .. }
+            | Expression::CallResult(_)
+            | Expression::ArrayLength(_)
+            | Expression::ImageQuery { .. }
+            | Expression::ImageLoad { .. } => true,
+            Expression::GlobalVariable(g) => match module.global_variables[g].space {
+                AddressSpace::Uniform | AddressSpace::Immediate => true,
+                AddressSpace::Storage { access } => {
+                    allow_readonly_storage && access == naga::StorageAccess::LOAD
+                }
+                AddressSpace::Handle => !matches!(
+                    module.types[module.global_variables[g].ty].inner,
+                    naga::TypeInner::Image {
+                        class: naga::ImageClass::Storage { .. },
+                        ..
+                    }
+                ),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    fn block_ok(
+        module: &Module,
+        func: &Function,
+        block: &Block,
+        allow_readonly_storage: bool,
+        visited: &mut BTreeSet<Handle<Function>>,
+    ) -> bool {
+        block.iter().all(|stmt| match *stmt {
+            Statement::Emit(_)
+            | Statement::Break
+            | Statement::Continue
+            | Statement::Return { .. } => true,
+            Statement::Store { pointer, .. } => root_local(func, pointer).is_some(),
+            Statement::Block(ref inner) => {
+                block_ok(module, func, inner, allow_readonly_storage, visited)
+            }
+            Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => {
+                block_ok(module, func, accept, allow_readonly_storage, visited)
+                    && block_ok(module, func, reject, allow_readonly_storage, visited)
+            }
+            Statement::Switch { ref cases, .. } => cases
+                .iter()
+                .all(|c| block_ok(module, func, &c.body, allow_readonly_storage, visited)),
+            Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => {
+                block_ok(module, func, body, allow_readonly_storage, visited)
+                    && block_ok(module, func, continuing, allow_readonly_storage, visited)
+            }
+            Statement::Call { function, .. } => {
+                callee_is_uniform_preserving(module, function, allow_readonly_storage, visited)
+            }
+            _ => false,
+        })
+    }
+    block_ok(module, func, &func.body, allow_readonly_storage, visited)
+}
+
 #[derive(Clone, Copy, Default)]
 struct WalkOutcome {
     /// Non-uniform `return` or `kill` occurred.
@@ -555,6 +711,10 @@ struct BarrierWalker<'a> {
     oracle: UniformityOracle<'a>,
     /// One entry per barrier, in the DFS order of [`retain_barriers`].
     proven: Vec<bool>,
+    /// Set when any `WorkGroupUniformLoad` executes in non-uniform control flow (Tint rejects this).
+    wul_nonuniform: bool,
+    /// Per-`Statement::If` `(cf_uniform, cond_uniform)` in DFS order (when recording).
+    if_states: Vec<(bool, bool)>,
     /// Per-enclosing-breakable-construct (`switch` or `loop`) intersection of `uniform_locals` at
     /// every `break` targeting that construct. Stored on the heap to keep recursion frames small.
     break_locals_stack: Vec<Option<BTreeSet<Handle<naga::LocalVariable>>>>,
@@ -567,7 +727,12 @@ impl<'a> BarrierWalker<'a> {
     const MAX_LOOP_ITERS: usize = 32;
     const MAX_LOOP_DEPTH: usize = 4;
 
-    fn run(module: &'a Module, function: &'a Function, is_entry: bool) -> Vec<bool> {
+    fn run_full(
+        module: &'a Module,
+        function: &'a Function,
+        is_entry: bool,
+        allow_workgroup_loads: bool,
+    ) -> (Vec<bool>, bool, Vec<(bool, bool)>) {
         let mut walker = BarrierWalker {
             oracle: UniformityOracle {
                 module,
@@ -575,9 +740,12 @@ impl<'a> BarrierWalker<'a> {
                 is_entry,
                 memo: HashMap::new(),
                 allow_readonly_storage: true,
+                allow_workgroup_loads,
                 uniform_locals: BTreeSet::new(),
             },
             proven: Vec::new(),
+            wul_nonuniform: false,
+            if_states: Vec::new(),
             break_locals_stack: Vec::new(),
             continue_locals_stack: Vec::new(),
         };
@@ -598,7 +766,11 @@ impl<'a> BarrierWalker<'a> {
         }
         // Barrier-bearing helpers need a call-context proof; treat them as unproven for now.
         walker.walk(&function.body, is_entry, true, 0);
-        walker.proven
+        (walker.proven, walker.wul_nonuniform, walker.if_states)
+    }
+
+    fn run(module: &'a Module, function: &'a Function, is_entry: bool) -> Vec<bool> {
+        Self::run_full(module, function, is_entry, false).0
     }
 
     fn record_break_locals(&mut self) {
@@ -639,9 +811,9 @@ impl<'a> BarrierWalker<'a> {
                     }
                 }
                 Statement::Call {
+                    function,
                     ref arguments,
                     result,
-                    ..
                 } => {
                     if !out.terminated {
                         for &arg in arguments {
@@ -651,7 +823,17 @@ impl<'a> BarrierWalker<'a> {
                         }
                     }
                     if let Some(res) = result {
-                        self.oracle.memo.insert(res, false);
+                        let args_uniform = !out.terminated
+                            && uniform
+                            && arguments.iter().all(|&a| self.oracle.is_uniform(a));
+                        let res_uniform = args_uniform
+                            && callee_is_uniform_preserving(
+                                self.oracle.module,
+                                function,
+                                self.oracle.allow_readonly_storage,
+                                &mut BTreeSet::new(),
+                            );
+                        self.oracle.memo.insert(res, res_uniform);
                     }
                 }
                 Statement::Atomic {
@@ -663,10 +845,15 @@ impl<'a> BarrierWalker<'a> {
                         self.oracle.uniform_locals.remove(&local);
                     }
                     if let Some(res) = result {
-                        self.oracle.memo.insert(res, false);
+                        let wg_ok = self.oracle.allow_workgroup_loads
+                            && self.oracle.is_workgroup_pointer(pointer);
+                        self.oracle.memo.insert(res, wg_ok);
                     }
                 }
                 Statement::WorkGroupUniformLoad { result, .. } => {
+                    if record && !uniform {
+                        self.wul_nonuniform = true;
+                    }
                     self.oracle.memo.insert(result, true);
                 }
                 Statement::SubgroupBallot { result, .. }
@@ -819,7 +1006,11 @@ impl<'a> BarrierWalker<'a> {
         record: bool,
         loop_depth: usize,
     ) -> WalkOutcome {
-        let branch = uniform && self.oracle.is_uniform(condition);
+        let cond_uniform = self.oracle.is_uniform(condition);
+        if record {
+            self.if_states.push((uniform, cond_uniform));
+        }
+        let branch = uniform && cond_uniform;
         let pre_locals = self.oracle.uniform_locals.clone();
         let o1 = self.walk(accept, branch, record, loop_depth);
         let post_accept = std::mem::replace(&mut self.oracle.uniform_locals, pre_locals);
@@ -931,6 +1122,36 @@ impl<'a> BarrierWalker<'a> {
         )> = None;
 
         if uniform && !outer_terminated && loop_depth < Self::MAX_LOOP_DEPTH {
+            // Single-iteration ("one-shot") loop with zero reachable back-edges (`break` at end,
+            // no `continue` targeting this loop, no non-uniform `return`): per WGSL §15.1 / Tint,
+            // the loop header has no back-edge, so a non-uniform `break` only makes *subsequent*
+            // statements in `body` non-uniform, never earlier barriers in the same single pass.
+            if !block_has_direct_continue(body) {
+                self.oracle.uniform_locals = pre_loop_locals.clone();
+                self.break_locals_stack.push(None);
+                self.continue_locals_stack.push(None);
+                let ob_once = self.walk(body, true, false, loop_depth + 1);
+                let exit_once = self.break_locals_stack.pop().flatten();
+                let cont_once = self.continue_locals_stack.pop().flatten();
+                if ob_once.terminated && !ob_once.left_function && cont_once.is_none() {
+                    if record {
+                        self.oracle.uniform_locals = pre_loop_locals.clone();
+                        self.break_locals_stack.push(None);
+                        self.continue_locals_stack.push(None);
+                        let _ = self.walk(body, true, true, loop_depth + 1);
+                        let _ = self.break_locals_stack.pop();
+                        let _ = self.continue_locals_stack.pop();
+                    }
+                    if ob_once.left_break {
+                        let mut post = pre_loop_locals;
+                        invalidate_mutated_locals(self.oracle.function, body, &mut post);
+                        self.oracle.uniform_locals = post;
+                    } else {
+                        self.oracle.uniform_locals = exit_once.unwrap_or(pre_loop_locals);
+                    }
+                    return WalkOutcome::default();
+                }
+            }
             let mut header_locals = pre_loop_locals.clone();
             for _ in 0..Self::MAX_LOOP_ITERS {
                 self.oracle.uniform_locals = header_locals.clone();
@@ -1071,12 +1292,12 @@ fn retain_barriers(block: &mut Block, keep: &mut dyn FnMut(naga::Barrier) -> boo
     }
 }
 
-/// `true` when every barrier in the module is proven to sit in workgroup-uniform control flow.
+/// `true` when every barrier and `workgroupUniformLoad` in the module is proven to sit in
+/// workgroup-uniform control flow.
 pub(crate) fn barriers_are_workgroup_uniform(module: &Module) -> bool {
     let all_proven = |function, is_entry| {
-        BarrierWalker::run(module, function, is_entry)
-            .iter()
-            .all(|&proven| proven)
+        let (proven, wul_nonuniform, _) = BarrierWalker::run_full(module, function, is_entry, false);
+        !wul_nonuniform && proven.iter().all(|&p| p)
     };
     module
         .functions
@@ -1086,6 +1307,47 @@ pub(crate) fn barriers_are_workgroup_uniform(module: &Module) -> bool {
             .entry_points
             .iter()
             .all(|entry| all_proven(&entry.function, true))
+}
+
+/// Per-`Statement::If` `(cf_uniform, cond_uniform)` states in DFS order for `barrier_uniformize`.
+pub(super) fn run_if_uniformity(
+    module: &Module,
+    function: &Function,
+    is_entry: bool,
+    allow_workgroup_loads: bool,
+) -> Vec<(bool, bool)> {
+    BarrierWalker::run_full(module, function, is_entry, allow_workgroup_loads).2
+}
+
+/// Whether `block` contains a `Statement::Continue` targeting the directly enclosing loop.
+fn block_has_direct_continue(block: &Block) -> bool {
+    for stmt in block.iter() {
+        match *stmt {
+            Statement::Continue => return true,
+            Statement::Block(ref inner) => {
+                if block_has_direct_continue(inner) {
+                    return true;
+                }
+            }
+            Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => {
+                if block_has_direct_continue(accept) || block_has_direct_continue(reject) {
+                    return true;
+                }
+            }
+            Statement::Switch { ref cases, .. } => {
+                if cases.iter().any(|c| block_has_direct_continue(&c.body)) {
+                    return true;
+                }
+            }
+            Statement::Loop { .. } => {}
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Remove entry-point barriers carrying `flags` (the RDNA2 `s_barrier` lowering marks its
@@ -1108,198 +1370,6 @@ pub(crate) fn drop_unproven_barriers(module: &mut Module, flags: naga::Barrier) 
         );
     }
     dropped
-}
-
-/// Hoist barriers out of two-armed branches whose arms each contain the same number of top-level
-/// barriers and no other barrier:
-///
-/// `if c { A0; barrier; A1 } else { B0; barrier; B1 }` becomes
-/// `if c { A0 } else { B0 }; barrier; if c { A1 } else { B1 }`.
-///
-/// RDNA2 NGG / mesh code uses this shape for wave-split LDS hand-offs (wave 0 writes, every wave
-/// meets at `s_barrier`, the others read). A scalar branch is wave-uniform and `s_barrier` counts
-/// waves, so on hardware every wave arrives at the k-th barrier of whichever arm it took; the
-/// split form has every invocation meet at one shared barrier at the same point, which keeps
-/// that ordering while moving the barrier out of the divergent branch. The condition expression
-/// is evaluated once, before the original branch, so reusing it is exact. Arms whose pre-barrier
-/// segments can leave the construct (`return`, `kill`, `break`, `continue`) are left alone.
-///
-/// An expression emitted before a barrier and used after it in the same arm would fall out of
-/// scope, so callers must validate the result and keep the original module if validation fails.
-pub(crate) fn split_paired_branch_barriers(module: &mut Module) -> usize {
-    let mut split = 0;
-    for (_, function) in module.functions.iter_mut() {
-        split += split_block(&mut function.body);
-    }
-    for entry in &mut module.entry_points {
-        split += split_block(&mut entry.function.body);
-    }
-    split
-}
-
-fn split_block(block: &mut Block) -> usize {
-    let mut split = 0;
-    let old = std::mem::take(block);
-    for (mut statement, span) in old.span_into_iter() {
-        match statement {
-            Statement::Block(ref mut inner) => split += split_block(inner),
-            Statement::If {
-                ref mut accept,
-                ref mut reject,
-                ..
-            } => {
-                split += split_block(accept);
-                split += split_block(reject);
-            }
-            Statement::Switch { ref mut cases, .. } => {
-                for case in cases {
-                    split += split_block(&mut case.body);
-                }
-            }
-            Statement::Loop {
-                ref mut body,
-                ref mut continuing,
-                ..
-            } => {
-                split += split_block(body);
-                split += split_block(continuing);
-            }
-            _ => {}
-        }
-        let Statement::If {
-            condition,
-            accept,
-            reject,
-        } = statement
-        else {
-            block.push(statement, span);
-            continue;
-        };
-        let (accept_cuts, reject_cuts) = match (barrier_cuts(&accept), barrier_cuts(&reject)) {
-            (Some(a), Some(r)) if !a.is_empty() && a.len() == r.len() => (a, r),
-            _ => {
-                block.push(
-                    Statement::If {
-                        condition,
-                        accept,
-                        reject,
-                    },
-                    span,
-                );
-                continue;
-            }
-        };
-        split += 1;
-        let flags: Vec<naga::Barrier> = accept_cuts
-            .iter()
-            .zip(&reject_cuts)
-            .map(|(&a, &r)| barrier_flags(&accept[a]) | barrier_flags(&reject[r]))
-            .collect();
-        let accept_segments = cut_segments(accept, &accept_cuts);
-        let reject_segments = cut_segments(reject, &reject_cuts);
-        for (k, (a, r)) in accept_segments.into_iter().zip(reject_segments).enumerate() {
-            if k > 0 {
-                block.push(Statement::ControlBarrier(flags[k - 1]), span);
-            }
-            if !a.is_empty() || !r.is_empty() {
-                block.push(
-                    Statement::If {
-                        condition,
-                        accept: a,
-                        reject: r,
-                    },
-                    span,
-                );
-            }
-        }
-    }
-    split
-}
-
-fn barrier_flags(statement: &Statement) -> naga::Barrier {
-    match *statement {
-        Statement::ControlBarrier(flags) => flags,
-        _ => naga::Barrier::empty(),
-    }
-}
-
-/// Indices of `block`'s top-level barriers, or `None` when a barrier is nested deeper or a
-/// pre-barrier segment can leave the construct.
-fn barrier_cuts(block: &Block) -> Option<Vec<usize>> {
-    let mut cuts = Vec::new();
-    let mut segment_exits = false;
-    for (index, statement) in block.iter().enumerate() {
-        if let Statement::ControlBarrier(_) = *statement {
-            if segment_exits {
-                return None;
-            }
-            cuts.push(index);
-            continue;
-        }
-        let (has_barrier, exits) = barrier_and_exit(statement, false);
-        if has_barrier {
-            return None;
-        }
-        segment_exits |= exits;
-    }
-    Some(cuts)
-}
-
-/// Whether `statement` contains a barrier, and whether it can leave the enclosing construct
-/// (`break` / `continue` count only outside nested loops and switches).
-fn barrier_and_exit(statement: &Statement, in_breakable: bool) -> (bool, bool) {
-    let block = |body: &Block, breakable: bool| {
-        body.iter().fold((false, false), |(barrier, exit), s| {
-            let (b, e) = barrier_and_exit(s, breakable);
-            (barrier | b, exit | e)
-        })
-    };
-    match *statement {
-        Statement::ControlBarrier(_) => (true, false),
-        Statement::Return { .. } | Statement::Kill => (false, true),
-        Statement::Break | Statement::Continue => (false, !in_breakable),
-        Statement::Block(ref inner) => block(inner, in_breakable),
-        Statement::If {
-            ref accept,
-            ref reject,
-            ..
-        } => {
-            let (b1, e1) = block(accept, in_breakable);
-            let (b2, e2) = block(reject, in_breakable);
-            (b1 | b2, e1 | e2)
-        }
-        Statement::Switch { ref cases, .. } => {
-            cases.iter().fold((false, false), |(barrier, exit), case| {
-                let (b, e) = block(&case.body, true);
-                (barrier | b, exit | e)
-            })
-        }
-        Statement::Loop {
-            ref body,
-            ref continuing,
-            ..
-        } => {
-            let (b1, e1) = block(body, true);
-            let (b2, e2) = block(continuing, true);
-            (b1 | b2, e1 | e2)
-        }
-        _ => (false, false),
-    }
-}
-
-/// Split `block` at the top-level statement indices in `cuts`, dropping the statements there.
-fn cut_segments(block: Block, cuts: &[usize]) -> Vec<Block> {
-    let mut segments = vec![Block::new()];
-    let mut next_cut = cuts.iter().copied().peekable();
-    for (index, (statement, span)) in block.span_into_iter().enumerate() {
-        if next_cut.peek() == Some(&index) {
-            next_cut.next();
-            segments.push(Block::new());
-        } else {
-            segments.last_mut().unwrap().push(statement, span);
-        }
-    }
-    segments
 }
 
 /// Per-function call context: reaching entry points and uniform entry.
@@ -1359,9 +1429,9 @@ pub(super) fn compute_call_contexts(
 
 #[cfg(test)]
 mod barrier_tests {
+    use super::super::barrier_uniformize::split_paired_branch_barriers;
     use super::{
         BarrierWalker, barriers_are_workgroup_uniform, drop_unproven_barriers, retain_barriers,
-        split_paired_branch_barriers,
     };
 
     #[test]

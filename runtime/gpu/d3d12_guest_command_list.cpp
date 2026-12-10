@@ -161,6 +161,7 @@ const char* work_name(Work w) {
     case Work::FlushStorageTrackedChanged: return "flush_storage_tracked_changed";
     case Work::StorageRelocationMisses: return "storage_relocation_misses";
     case Work::StorageReuseScanSteps: return "storage_reuse_scan_steps";
+    case Work::StorageWideRefused: return "storage_wide_refused";
     case Work::FlushIaCompared: return "flush_ia_compared";
     case Work::FlushIaSkipped: return "flush_ia_skipped";
     case Work::FlushCrosscheckLate: return "flush_crosscheck_late";

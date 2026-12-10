@@ -301,3 +301,33 @@ fn mesh_workgroup_size_expands_for_static_counts_above_64() {
         out.wgsl
     );
 }
+
+#[test]
+fn lds_mode_mbcnt_of_a_lane_mask_counts_no_lower_lanes() {
+    // Without subgroups `v_cmp` stores this lane's own bit at bit 0, so `v_mbcnt` of that mask is
+    // the accumulator alone (each lane is lane 0 of a one-lane wave); with the real lane index the
+    // GPU-cull compaction wrote lanes 1..63 one slot past the slot their atomic claimed.
+    // The thread-ID idiom (`v_mbcnt_lo v, -1, 0`) keeps the workgroup lane.
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_vop3_cmp_lt_u32(14, 256, 128 + 10)); // s[14:15] = v0 < 10
+    words.extend_from_slice(&enc_vop3(0x365, 1, 14, 128, 0, false, 0, 0, 0)); // v1 = v_mbcnt_lo(s14, 0)
+    words.extend_from_slice(&enc_vop3(0x365, 2, 193, 128, 0, false, 0, 0, 0)); // v2 = v_mbcnt_lo(-1, 0)
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0));
+    words.extend_from_slice(&enc_ds(0x0D, 4, 0, 0, 2, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let opts = Rdna2TranslateOptions {
+        wave_emul_mode: WaveEmulMode::WorkgroupLds,
+        ..subgroups_compute_opts()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts).expect("mbcnt shader must translate");
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("sg_lane"), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("lds[((local_id.x >> 2u) & 4095u)] = 0u;"), "lane-mask v_mbcnt is 0:\n{}", out.wgsl);
+    assert!(
+        out.wgsl.contains("countOneBits(select(((1u << (local_id.x & 31u)) - 1u)"),
+        "the thread-ID idiom keeps the lane:\n{}",
+        out.wgsl
+    );
+}

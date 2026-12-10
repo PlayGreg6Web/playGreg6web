@@ -1884,6 +1884,7 @@ class SidecarTests(unittest.TestCase):
             ("0x4d53435300000001", {"max_vertices": 1, "max_primitives": 1, "vertex_words": 4}),
             ("0x4d53435300000002", {"max_vertices": 64, "max_primitives": 128, "vertex_words": 8}),
             ("0x4d53435300000003", {"max_vertices": 256, "max_primitives": 256, "vertex_words": 64}),
+            ("0x4d53435300000004", {"max_vertices": 128, "max_primitives": 128, "vertex_words": 8, "root_len_phase": True}),
         ]
         entries = [
             {
@@ -1917,8 +1918,8 @@ class SidecarTests(unittest.TestCase):
         self.assertNotIn("mesh_output", doc["stages"]["0x00000000000000c9"])
 
         summary = sidecar.summarize_stages(doc["stages"])
-        self.assertEqual(summary["by_stage"], {"vertex": 0, "fragment": 0, "compute": 4})
-        self.assertEqual(summary["mesh_output_stages"], 3)
+        self.assertEqual(summary["by_stage"], {"vertex": 0, "fragment": 0, "compute": 5})
+        self.assertEqual(summary["mesh_output_stages"], 4)
 
     def test_mesh_output_invalid_bounds_and_non_compute_rejected(self):
         bad_mesh_outputs = [
@@ -2133,6 +2134,23 @@ class SidecarTests(unittest.TestCase):
             bad["bindings"].append({"group": 0, "binding": 1, "kind": kind, "source": bad_source})
             doc, skipped = sidecar.build([bad])
             self.assertEqual(skipped, {"malformed index_chain source": 1})
+
+    def test_dyn_heap_stage_block_is_kept_and_checked(self):
+        # #2419: a stage whose dynamic_offset_unbounded buffer loads read the dyn_heap view (bindings 24-26).
+        block = {"version": 1, "bases": [{"user_sgpr": 7}], "words": True, "buffers": True}
+        ok = self._sourceless_fragment("0x00000000000000f8", [])
+        ok["stage"] = "compute"
+        ok["dyn_heap"] = block
+        for binding, kind, part in ((24, "read_only_storage", "meta"), (25, "read_only_storage", "arena"),
+                                    (26, "uniform", "ctx")):
+            ok["bindings"].append({"group": 3, "binding": binding, "kind": kind, "source": {"dyn_heap": part}})
+        doc, skipped = sidecar.build([ok])
+        self.assertEqual(skipped, {})
+        self.assertEqual(doc["stages"]["0x00000000000000f8"]["dyn_heap"], block)
+        for bad_block in ({**block, "version": 2}, {**block, "bases": [{"user_sgpr": -1}]}, {**block, "words": 1}):
+            bad = dict(ok, hash_fnv1a64="0x00000000000000f9", dyn_heap=bad_block)
+            doc, skipped = sidecar.build([bad])
+            self.assertEqual(skipped, {"malformed dyn_heap": 1})
 
     def test_unresolved_reason_on_sourceless_binding_becomes_the_sidecar_label(self):
         # The translator tags a source-less binding with why it could not trace it; a bare `true` loses that.

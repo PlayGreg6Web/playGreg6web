@@ -101,6 +101,7 @@ add_library(playgta6_core STATIC
     gpu/d3d12_guest_objects.cpp
     gpu/d3d12_xs_exports.cpp
     gpu/d3d12_guest_resources.cpp
+    gpu/d3d12_storage_homes.cpp
     gpu/flush_page_index.cpp
     gpu/promoted_copy_convert.cpp
     gpu/d3d12_guest_command_list.cpp
@@ -1010,6 +1011,10 @@ else()
     add_executable(test_root_descriptor_reloc ../tests/test_root_descriptor_reloc.cpp)
     target_link_libraries(test_root_descriptor_reloc PRIVATE playgta6_core)
     add_test(NAME playgta6_root_descriptor_reloc_tests COMMAND test_root_descriptor_reloc)
+
+    add_executable(test_storage_sparse_sync ../tests/test_storage_sparse_sync.cpp)
+    target_link_libraries(test_storage_sparse_sync PRIVATE playgta6_core)
+    add_test(NAME playgta6_storage_sparse_sync_tests COMMAND test_storage_sparse_sync)
 
     add_executable(test_gpu_copy_ropack_ring ../tests/test_gpu_copy_ropack_ring.cpp)
     target_link_libraries(test_gpu_copy_ropack_ring PRIVATE playgta6_core)

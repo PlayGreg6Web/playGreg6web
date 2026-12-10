@@ -769,6 +769,11 @@ pub(super) const BASELINE_WEBGPU_CAPABILITIES: Capabilities = Capabilities::SHAD
 /// and rewrite `pg6_load32_stub(` call sites to `pg6_load32(`.
 pub(super) fn strip_rt_prelude_stubs(wgsl: &str) -> String {
     const STUB_PREFIXES: &[&str] = &["fn pg6_load32_stub(", "fn pg6_bvh_intersect("];
+    strip_stub_definitions(wgsl, STUB_PREFIXES).replace("pg6_load32_stub(", "pg6_load32(")
+}
+
+/// Remove module-scope `fn` definitions starting with one of `stub_prefixes` (comments kept).
+pub(super) fn strip_stub_definitions(wgsl: &str, stub_prefixes: &[&str]) -> String {
     let bytes = wgsl.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -812,7 +817,7 @@ pub(super) fn strip_rt_prelude_stubs(wgsl: &str) -> String {
         if brace_depth == 0
             && (i == 0
                 || matches!(bytes[i - 1], b'\n' | b'\r' | b' ' | b'\t'))
-            && STUB_PREFIXES.iter().any(|p| wgsl[i..].starts_with(p))
+            && stub_prefixes.iter().any(|p| wgsl[i..].starts_with(p))
         {
             let mut j = i;
             while j < len && bytes[j] != b'{' {
@@ -846,7 +851,7 @@ pub(super) fn strip_rt_prelude_stubs(wgsl: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out.replace("pg6_load32_stub(", "pg6_load32(")
+    out
 }
 
 /// Translate a raw little-endian AMD RDNA2 (GFX10.3 / Scarlett) shader binary into
@@ -860,6 +865,11 @@ pub fn translate_rdna2_to_wgsl(
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
     let mut plan = plan_program(bytes, &summary, &instructions, options);
+    let dyn_plan = if options.dyn_heap { super::dyn_heap::plan_dyn_heap(&plan) } else { None };
+    if dyn_plan.is_some() {
+        let active = &instructions[..plan.active_inst_count];
+        super::dyn_heap::reserve_dyn_sgprs(&mut plan, active);
+    }
     let active = &instructions[..plan.active_inst_count];
     if plan.stage == ShaderStage::Compute
         && plan.uses_lds
@@ -881,6 +891,7 @@ pub fn translate_rdna2_to_wgsl(
         super::rodata_pool::prepare_dynamic_rodata_const_luts(bytes, active, &cfg, &mut plan);
 
     let mut emitter = IrEmitter::new(&plan);
+    emitter.dyn_heap = dyn_plan;
     let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));
     let real_block_count = cfg.blocks.iter().filter(|b| !b.synthetic_exit).count();
     let has_branch = active.iter().any(|inst| {
@@ -900,6 +911,7 @@ pub fn translate_rdna2_to_wgsl(
     }
 
     let entry_point = plan.entry_point.clone();
+    let dyn_plan = emitter.dyn_heap.take();
     let (
         mut module,
         translated_op_count,
@@ -983,10 +995,24 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.cbv_merged_into_storage += cbv_merged_into_storage;
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
     validate_emitted_bindings(&bindings, plan.stage)?;
+    let dyn_heap = dyn_plan.as_ref().and_then(|d| d.stage_block());
+    if dyn_heap.is_some() {
+        if !super::dyn_heap::fits_limits(&bindings, limits) {
+            let fallback = Rdna2TranslateOptions { dyn_heap: false, ..options.clone() };
+            return translate_rdna2_to_wgsl(bytes, &fallback);
+        }
+        bindings.extend(super::dyn_heap::dyn_heap_bindings());
+    }
+
+    // ROADMAP N2 (#3380): a mesh stage reads its raw root SRVs far past mostly 16-byte aligned root
+    // VAs; reading past the view's word phase lets the runtime bind them 256-byte aligned and share
+    // one window between VAs (`decode_root_view_phase`).
+    let mut mesh_output = plan.mesh_output;
+    if let Some(mo) = mesh_output.as_mut() {
+        mo.root_len_phase = crate::binding_pack::decode_root_view_phase(&mut module, &bindings);
+    }
 
     // Naga does not enforce WGSL's barrier uniformity rule (Tint does, at pipeline creation).
-    // Retry paired branch barrier hoisting in case `ir_opt` dead-branch folding unlocked a pair,
-    // then prove the rest uniform.
     if has_compute_s_barrier {
         let mut candidate = module.clone();
         let split = crate::wave_emul::split_paired_branch_barriers(&mut candidate);
@@ -995,13 +1021,14 @@ pub fn translate_rdna2_to_wgsl(
             barriers_split += split;
         }
         if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
+            barriers_split += crate::wave_emul::uniformize_and_split_barriers(&mut module);
+        }
+        if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
             if options.strict_barrier_uniformity {
                 return Err(Rdna2TranslateError::NagaValidation(
                     "s_barrier is in control flow not proven workgroup-uniform".into(),
                 ));
             }
-            // Default: keep main's behaviour for the unproven `s_barrier`s (drop them so the
-            // WGSL still passes Tint's uniformity analysis) and report the count.
             barriers_dropped =
                 crate::wave_emul::drop_unproven_barriers(&mut module, naga::Barrier::STORAGE);
             if barriers_dropped > 0 {
@@ -1062,6 +1089,11 @@ pub fn translate_rdna2_to_wgsl(
         strip_rt_prelude_stubs(&raw_wgsl_body)
     } else {
         raw_wgsl_body
+    };
+    let wgsl_body = if dyn_heap.is_some() {
+        super::dyn_heap::finish_dyn_heap_wgsl(&wgsl_body)
+    } else {
+        wgsl_body
     };
 
     // Prepend strictly sanitized WGSL header & graceful fallback opcode comments.
@@ -1439,11 +1471,12 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         vertex_inputs,
         vs_outputs,
         ps_inputs,
-        mesh_output: plan.mesh_output,
+        mesh_output,
         rt_arena: plan.rt_arena,
         address_sources,
         ro_pack,
         st_spill,
+        dyn_heap,
         rt_prelude_version: if plan.rt_arena {
             Some(RT_PRELUDE_VERSION)
         } else {

@@ -445,6 +445,29 @@ void test_destroy_waits_for_unexecuted_lists() {
     CHECK(!destroyed(f5, kBound));  // one DestroyResource per id
 }
 
+// A large scene/scratch buffer (> budget/4, <= budget/2) is accepted into the arena rather than
+// skipped as oversized, while one > budget/2 is still rejected.
+void test_large_resource_up_to_half_budget_selected() {
+    dh::configure(dh::Options{true, 32ull << 20});
+    Heap h(4);
+    std::vector<uint32_t> words(4 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x10000000ull, 12u << 20);  // 37.5% of 32 MiB budget -> fits (<= budget/2)
+    put_buffer(words, 1, 0x20000000ull, 20u << 20);  // 62.5% of 32 MiB budget -> oversized (> budget/2)
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    dev.resources = {{10, 0x10000000ull, 12u << 20, 0}, {11, 0x20000000ull, 20u << 20, 0}};
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    state.note_gpu_write(10);
+    state.note_gpu_write(11);
+    const dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(b.valid() && copies.size() == 1 && copies[0].resource_id == 10 && copies[0].bytes == (12u << 20));
+    const std::string r = state.report_json();
+    CHECK(contains(r, "\"selected\": 1") && contains(r, "\"oversized\": 1") && contains(r, "\"resident_resources\": 1"));
+    dh::configure(dh::Options{});
+}
+
 }  // namespace
 
 int main() {
@@ -455,6 +478,7 @@ int main() {
     test_copies_only_on_change();
     test_bounded_placements_and_growth();
     test_destroy_waits_for_unexecuted_lists();
+    test_large_resource_up_to_half_budget_selected();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

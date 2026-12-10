@@ -16,6 +16,37 @@ inline constexpr uint64_t kRawRootSlabAlign = uint64_t{256u} << 10;
 inline constexpr uint64_t kRawRootSlabBytes = uint64_t{512u} << 10;
 inline constexpr uint64_t kMaxRootStorageRelocBytes = uint64_t{256u} << 10;
 
+// ROADMAP N2 (#3380): a mesh stage reads its raw root SRVs (d3d::ShaderBinding::root_len_phase) past
+// the view's word phase, which it takes from the low 6 bits of the bound word count
+// (shaders/src/binding_pack_root_phase.rs). Such a view is bound from the 256-byte aligned address
+// below the VA, with a byte size that is the phase (mod 256), so VAs that are only 4-byte aligned
+// share a window instead of each getting a copy. A view bound with a multiple of 256 bytes has
+// phase 0 and reads as before.
+inline constexpr uint64_t kRootPhaseAlign = 256;
+inline constexpr uint64_t kMaxRootPhaseViewBytes = uint64_t{128u} << 20;  // WebGPU maxStorageBufferBindingSize
+
+// Byte size of a phase-encoded view over `avail` bytes from the aligned address: the largest size
+// <= min(avail, kMaxRootPhaseViewBytes) that is `phase` (mod 256) and leaves at least 256 bytes past
+// the phase; 0 when there is no such size or the phase is not a whole number of words.
+inline uint64_t root_phase_view_size(uint64_t avail, uint64_t phase) noexcept {
+    const uint64_t cap = std::min(avail, kMaxRootPhaseViewBytes);
+    if (phase >= kRootPhaseAlign || (phase & 3u) != 0 || cap < phase + kRootPhaseAlign) {
+        return 0;
+    }
+    return ((cap - phase) & ~(kRootPhaseAlign - 1u)) + phase;
+}
+
+// A mesh stage reads its raw root SRVs (vertex pools of the streamed geometry arena) at the root VA
+// plus a per-draw offset, far past a 512 KiB slab: reads past the view were clamped to its last word,
+// collapsing most of a meshlet's vertices onto one point. A phase-encoded binding (only mesh stages have
+// them) gets a 16 MiB-aligned 32 MiB region instead, so every VA in the region reaches at least 16 MiB
+// and all of them share one home, kept in sync page by page (gpu/storage_sparse_sync.h). The device
+// keeps at most Device::kRawRootWideBudgetBytes of such regions and refuses a new one while all of them
+// are in use; the binding then takes a 512 KiB slab as before (a 3D frame touches ~100 regions of the
+// streamed geometry arena, more than fit in VRAM: evicting in-use regions re-uploaded GBs per frame).
+inline constexpr uint64_t kRawRootWideAlign = uint64_t{16u} << 20;
+inline constexpr uint64_t kRawRootWideBytes = uint64_t{32u} << 20;
+
 struct RawRootStorageBinding {
     uint32_t buffer_id = 0;
     uint64_t bind_offset = 0;
@@ -26,26 +57,37 @@ struct RawRootStorageBinding {
     bool used_slab = false;
 };
 
+// `len_phase`: the binding is read past its word phase (root_phase_view_size), so a VA that is only
+// 4-byte aligned can share the slab too, and the slab is a wide region (kRawRootWideBytes) while the
+// device's wide budget has room.
 inline bool try_relocate_raw_root_storage(uint64_t raw_va,
                                           const BridgeOptions& options,
-                                          RawRootStorageBinding* out) {
+                                          RawRootStorageBinding* out,
+                                          bool len_phase = false) {
     if (raw_va == 0 || out == nullptr || !options.relocate_storage) {
         return false;
     }
-    if ((raw_va & (kUniformOffsetAlignment - 1u)) == 0) {
-        const uint64_t slab_base = raw_va & ~(kRawRootSlabAlign - 1u);
-        const uint64_t rel = raw_va - slab_base;
-        uint32_t id = 0;
-        uint64_t slab_off = 0;
-        if (options.relocate_storage(slab_base, kRawRootSlabBytes, &id, &slab_off)) {
-            out->buffer_id = id;
-            out->bind_offset = slab_off + rel;
-            out->bind_size = kRawRootSlabBytes - rel;
-            out->reloc_va = slab_base;
-            out->reloc_size = kRawRootSlabBytes;
-            out->reloc_offset = slab_off;
-            out->used_slab = true;
-            return true;
+    const uint64_t phase = len_phase && (raw_va & 3u) == 0 ? raw_va & (kRootPhaseAlign - 1u) : 0;
+    if (((raw_va - phase) & (kUniformOffsetAlignment - 1u)) == 0) {
+        // A phase-encoded binding tries the wide region first, then the slab (wide budget full).
+        for (int wide = len_phase ? 1 : 0; wide >= 0; --wide) {
+            const uint64_t align = wide ? kRawRootWideAlign : kRawRootSlabAlign;
+            const uint64_t bytes = wide ? kRawRootWideBytes : kRawRootSlabBytes;
+            const uint64_t slab_base = raw_va & ~(align - 1u);
+            const uint64_t rel = raw_va - phase - slab_base;
+            uint32_t id = 0;
+            uint64_t slab_off = 0;
+            const uint64_t bind_size = len_phase ? root_phase_view_size(bytes - rel, phase) : bytes - rel;
+            if (bind_size != 0 && options.relocate_storage(slab_base, bytes, &id, &slab_off)) {
+                out->buffer_id = id;
+                out->bind_offset = slab_off + rel;
+                out->bind_size = bind_size;
+                out->reloc_va = slab_base;
+                out->reloc_size = bytes;
+                out->reloc_offset = slab_off;
+                out->used_slab = true;
+                return true;
+            }
         }
     }
     uint32_t id = 0;

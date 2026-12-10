@@ -249,6 +249,7 @@ fn mesh_dynamic_m0_honors_cs_num_threads_and_defaults_to_256_counts() {
             max_vertices: MAX_MESH_VERTICES,
             max_primitives: MAX_MESH_PRIMITIVES,
             vertex_words: 8,
+            root_len_phase: false,
         })
     );
     assert!(
@@ -284,6 +285,7 @@ fn mesh_dynamic_m0_honors_cs_num_threads_and_defaults_to_256_counts() {
             max_vertices: 256,
             max_primitives: 256,
             vertex_words: 8,
+            root_len_phase: false,
         })
     );
     assert_wgsl_valid(&out_2d.wgsl);
@@ -304,6 +306,7 @@ fn mesh_dynamic_m0_honors_cs_num_threads_and_defaults_to_256_counts() {
             max_vertices: 256,
             max_primitives: 256,
             vertex_words: 8,
+            root_len_phase: false,
         })
     );
     assert_wgsl_valid(&out_default.wgsl);

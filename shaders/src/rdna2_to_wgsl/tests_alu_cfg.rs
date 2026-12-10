@@ -1067,13 +1067,25 @@ fn unproven_barriers_are_skipped_with_warning_by_default_and_rejected_in_strict_
         strict_barrier_uniformity: true,
         ..default_opts.clone()
     };
-    // The VCC condition varies across local invocation IDs.
+    // A divergent early return before `s_barrier` cannot be hoisted out of control flow.
     let divergent = [
+        enc_vopc(0xC1, 128 + 1, 0),
+        enc_sopp(0x06, branch_simm(4, 12)),
+        enc_sopp(0x01, 0),
+        enc_sopp(0x0A, 0),
+        enc_sopp(0x01, 0),
+    ];
+    // A one-armed divergent `if` without early exits IS hoisted cleanly so `s_barrier` survives.
+    let one_armed_hoistable = [
         enc_vopc(0xC1, 128 + 1, 0),
         enc_sopp(0x06, branch_simm(4, 12)),
         enc_sopp(0x0A, 0),
         enc_sopp(0x01, 0),
     ];
+    let hoisted = translate_rdna2_to_wgsl(&words_to_bytes(&one_armed_hoistable), &strict_opts).unwrap();
+    assert_eq!(hoisted.barriers_dropped, 0, "WGSL:\n{}", hoisted.wgsl);
+    assert!(hoisted.wgsl.contains("workgroupBarrier()"), "WGSL:\n{}", hoisted.wgsl);
+    assert_naga_wgsl_valid(&hoisted.wgsl);
     // A uniform-looking scalar loop still needs a loop-count uniformity proof.
     let looped = [
         enc_sop1(0x03, 0, 128),

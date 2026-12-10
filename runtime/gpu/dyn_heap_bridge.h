@@ -64,7 +64,7 @@ namespace playgta6::gpu::dyn_heap {
 
 struct Options {
     bool enabled = false;
-    uint64_t arena_bytes = 256ull << 20;  // budget: the arena grows up to this
+    uint64_t arena_bytes = 512ull << 20;  // budget: matches WebGPU/Dawn 512 MiB storage binding cap
 };
 // Boot option `dynamic_descriptors` (and `dynamic_descriptors_mb`), process-wide.
 void configure(const Options& options);

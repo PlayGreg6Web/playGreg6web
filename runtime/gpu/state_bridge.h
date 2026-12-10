@@ -618,6 +618,8 @@ public:
     void unregister_resources(std::span<const uint32_t> resource_ids);
     // CPU upload into buffer `resource_id` at `offset`: updates dyn_heap write log & arena mirror (off: 1 relaxed load).
     void note_buffer_upload(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes, CommandEncoder& encoder);
+    // GPU-side write (CopyBufferRegion / CopyResource / home write-back) into `resource_id` for dyn_heap.
+    void note_dyn_heap_gpu_write(uint32_t resource_id);
     // Shader identity (D3D12GraphicsPsoDesc::vs/ps/cs) -> CreateShaderModule id.
     void register_shader_module(uint64_t shader_identity, uint32_t module_id);
     // Layout for a shader combination: (vs, ps) for graphics, (cs, 0) for compute.
@@ -2059,6 +2061,9 @@ private:
                          const StateBridgeDevice::SharedBindGroupPlans& plans,
                          size_t plan_index);
     // The CreateBindGroup2 entries for `cached` (samplers are interned through `side`).
+    // ROADMAP N2 (#3380): binds entry i when its join reads a raw root SRV past the view's word phase.
+    bool bind_root_phase_entry(const StateBridgeDevice::GroupLayoutRecord& group, size_t i, const d3d::BindGroupEntry& e,
+                               GpuBindGroupEntry2* out);
     void gpu_entries(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached,
                      CommandEncoder& side, std::vector<GpuBindGroupEntry2>* out,
                      uint64_t shader_hash = 0, uint32_t group_index = 0);

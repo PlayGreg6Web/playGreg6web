@@ -741,6 +741,17 @@ def _validate_pack_entry_source(
     return bad_source_err
 
 
+def _normalize_dyn_heap(raw: Any) -> dict[str, Any] | None:
+    """Stage-level `dyn_heap` block (#2419: the runtime's group 3 view 24-26), or None when malformed."""
+    bases = raw.get("bases") if isinstance(raw, dict) and raw.get("version") == 1 else None
+    if (not isinstance(bases, list) or len(bases) > 8 or not isinstance(raw.get("words"), bool)
+            or not isinstance(raw.get("buffers"), bool)
+            or not all(isinstance(b, dict) and _u32(b.get("user_sgpr")) for b in bases)):
+        return None
+    return {"version": 1, "bases": [{"user_sgpr": b["user_sgpr"]} for b in bases], "words": raw["words"],
+            "buffers": raw["buffers"]}
+
+
 def _normalize_ro_pack(
     raw_ro_pack: Any,
     *,
@@ -911,6 +922,10 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             if stage != "vertex":
                 return key, None, "malformed rect_list_expanded flag"
             out["rect_list_expanded"] = True
+    if entry.get("dyn_heap") is not None:
+        if (norm_dh := _normalize_dyn_heap(entry["dyn_heap"])) is None:
+            return key, None, "malformed dyn_heap"
+        out["dyn_heap"] = norm_dh
     raw_bindings = entry.get("bindings", [])
     if not isinstance(raw_bindings, list):
         return key, None, "malformed binding"
@@ -1009,6 +1024,8 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             "max_primitives": mesh_output["max_primitives"],
             "vertex_words": mesh_output["vertex_words"],
         }
+        if mesh_output.get("root_len_phase") is True:  # raw root SRVs read past the view's word phase (ROADMAP N2)
+            out["mesh_output"]["root_len_phase"] = True
     if "vs_outputs" in entry and entry["vs_outputs"] is not None:
         vs_outputs = _normalize_stage_params(entry["vs_outputs"])
         if vs_outputs is None or (vs_outputs and stage != "vertex"):

@@ -2014,6 +2014,7 @@ fn translates_mesh_shader_to_compute_matching_runtime_contract() {
         max_vertices: 3,
         max_primitives: 1,
         vertex_words: 8,
+        root_len_phase: false,
     };
     assert_eq!(out.mesh_output, Some(expected_layout));
     assert!(expected_layout.is_valid());
@@ -2061,6 +2062,7 @@ fn translates_mesh_shader_to_compute_matching_runtime_contract() {
             max_vertices: 256,
             max_primitives: 256,
             vertex_words: 16, // 4 + 4 * 3 (param2 -> locations 0..2)
+            root_len_phase: false,
         })
     );
     assert_naga_wgsl_valid(&dyn_out.wgsl);
@@ -2902,6 +2904,7 @@ fn divergent_branch_sampler_desc_loads_do_not_leak_root_descriptor_in_mesh_compu
             max_vertices: 3,
             max_primitives: 1,
             vertex_words: 4,
+            root_len_phase: false,
         })
     );
     assert!(
