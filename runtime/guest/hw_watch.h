@@ -143,6 +143,12 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
                     std::function<uint64_t()> elapsed_ms,
                     uint64_t line_budget = 200000,
                     HwWatchTestHooks test_hooks = {});
+// #3404 debug: points slot `slot` at `addr` from now on (0 = back to its spec's chain); the re-arm
+// thread picks it up within a millisecond. Lets runtime code aim a started watch at live memory.
+void hw_watch_retarget(size_t slot, uint64_t addr) noexcept;
+// #3404 debug: committed readable non-image memory in [lo, hi) holding the 8-byte-aligned qword
+// `value`; writes up to `max` addresses to `out` and returns how many (0 off Windows).
+size_t hw_watch_find_qword(uint64_t value, uint64_t lo, uint64_t hi, uint64_t* out, size_t max);
 // Disarms every thread, flushes and closes the log. Safe to call when not started.
 void stop_hw_watch();
 

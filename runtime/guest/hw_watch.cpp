@@ -140,7 +140,12 @@ uint64_t hw_watch_dr7(uint64_t dr7, unsigned slot, uint8_t len) {
 
 namespace {
 HwWatchBounds g_bounds;
+std::array<std::atomic<uint64_t>, kHwWatchSlots> g_retarget{};  // nonzero: replaces the slot's chain
 }  // namespace
+
+void hw_watch_retarget(size_t slot, uint64_t addr) noexcept {
+    if (slot < kHwWatchSlots) g_retarget[slot].store(addr, std::memory_order_relaxed);
+}
 
 bool hw_watch_active() noexcept {
     return g_bounds.is_active();
@@ -163,6 +168,7 @@ struct Hit {
     uint64_t gen = 0;
     std::array<uint64_t, kHwWatchSlots> addr{};
     uint8_t bytes[16] = {};
+    std::array<uint64_t, 6> ret{};  // stack words inside the boot module (likely return addresses)
 };
 
 constexpr size_t kRing = 1u << 16;
@@ -225,6 +231,7 @@ struct State {
     std::vector<DWORD> scan_tids;
     std::vector<DWORD> scan_live;
     std::string write_buf;
+    uint64_t exe_lo = 0, exe_hi = 0;
 };
 
 std::atomic<State*> g_state{nullptr};
@@ -344,6 +351,11 @@ LONG CALLBACK trap_handler(PEXCEPTION_POINTERS ep) {
     h.addr = {c->Dr0, c->Dr1, c->Dr2, c->Dr3};
     // The slot was just written by this thread, so its 16-byte line is mapped.
     std::memcpy(h.bytes, reinterpret_cast<const void*>(h.addr[first] & ~uint64_t{15}), 16);
+    h.ret = {};
+    const uint64_t* sp = reinterpret_cast<const uint64_t*>(c->Rsp);
+    for (unsigned i = 0, k = 0; i < 160 && k < h.ret.size(); ++i) {
+        if (sp[i] >= s->exe_lo && sp[i] < s->exe_hi) h.ret[k++] = sp[i] - s->exe_lo;
+    }
     h.seq.store(idx + 1, std::memory_order_release);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -475,6 +487,10 @@ void drain(State& s) {
                      ",\"addr\":\"0x%" PRIx64 "\",\"line16\":\"",
                      h.rip, mod, off, h.gen, h.addr[first]);
         line.append_hex16(h.bytes);
+        line.append_str("\",\"ret\":\"", 9);
+        for (uint64_t r : h.ret) {
+            if (r != 0) line.appendf("0x%" PRIx64 " ", r);
+        }
         line.append_str("\"}", 2);
         emit_len(s, line.data, line.len, true);
         h.seq.store(0, std::memory_order_relaxed);
@@ -797,7 +813,8 @@ void worker(State& s) {
     while (!s.stop.load(std::memory_order_relaxed)) {
         bool moved = false;
         for (size_t i = 0; i < s.specs.size(); ++i) {
-            const uint64_t a = resolve_hw_watch(s.specs[i], s.read);
+            const uint64_t rt = g_retarget[i].load(std::memory_order_relaxed);
+            const uint64_t a = rt != 0 ? rt & ~uint64_t{s.specs[i].len - 1u} : resolve_hw_watch(s.specs[i], s.read);
             resolved[i] = a;
             if (a != s.addr[i].load(std::memory_order_relaxed)) {
                 s.addr[i].store(a, std::memory_order_relaxed);
@@ -874,6 +891,24 @@ std::mutex g_mutex;
 
 }  // namespace
 
+size_t hw_watch_find_qword(uint64_t value, uint64_t lo, uint64_t hi, uint64_t* out, size_t max) {
+    size_t n = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    for (uint64_t a = lo; a < hi && n < max && VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof mbi) != 0;
+         a = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize) {
+        const DWORD prot = mbi.Protect & 0xff;
+        if (mbi.State != MEM_COMMIT || mbi.Type == MEM_IMAGE || (mbi.Protect & PAGE_GUARD) != 0 ||
+            !(prot == PAGE_READWRITE || prot == PAGE_READONLY || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_WRITECOPY))
+            continue;
+        const auto* p = reinterpret_cast<const uint64_t*>(mbi.BaseAddress);
+        const size_t words = mbi.RegionSize / 8;
+        for (size_t i = 0; i < words && n < max; ++i) {
+            if (p[i] == value) out[n++] = reinterpret_cast<uint64_t>(p + i);
+        }
+    }
+    return n;
+}
+
 bool start_hw_watch(std::vector<HwWatchSpec> specs,
                     const std::string& out_path,
                     std::function<bool(uint64_t, void*, size_t)> read,
@@ -894,6 +929,12 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
     }
     auto* s = new State();
     s->specs = std::move(specs);
+    if (const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr))) {
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+            base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        s->exe_lo = reinterpret_cast<uint64_t>(base);
+        s->exe_hi = s->exe_lo + nt->OptionalHeader.SizeOfImage;
+    }
     for (size_t i = 0; i < s->specs.size(); ++i) {
         s->spec_lens[i] = s->specs[i].len;
     }
@@ -959,6 +1000,7 @@ bool start_hw_watch(std::vector<HwWatchSpec>, const std::string&, std::function<
     return false;
 }
 void stop_hw_watch() {}
+size_t hw_watch_find_qword(uint64_t, uint64_t, uint64_t, uint64_t*, size_t) { return 0; }
 
 #endif
 

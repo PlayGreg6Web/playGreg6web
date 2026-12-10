@@ -21,6 +21,7 @@
 #include "gpu/binding_fallbacks.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
+#include "guest/hw_watch.h"
 #include "gpu/promoted_copy_convert.h"
 #include "gpu/readback_scratch_guard.h"
 #include "gpu/state_bridge_prune.h"
@@ -2964,7 +2965,8 @@ static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3
     report_cs_probes(&pending);
     if (std::find(hashes.begin(), hashes.end(), shader) == hashes.end()) return;
     const uint32_t n = seen[shader]++;
-    if (!(n < 2 || (n % 40 == 0 && n <= 400))) return;
+    static const bool retarget = std::getenv("PG6_CS_HW_RETARGET") != nullptr;
+    if (!(n < 2 || (n % 40 == 0 && n <= 400) || (retarget && n % 8 == 0))) return;
     char buf[256];
     std::string s;
     const d3d::RootSignatureDesc& rd = rs->desc();
@@ -3036,6 +3038,120 @@ static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3
     std::snprintf(buf, sizeof buf, "[csprobe] dispatch %u table records %u hdr +%u entries +%u count %u lod +%u", n,
                   tw[2], hdr_off, s28 & ~3u, s29, s36 & ~3u);
     os::log(buf);
+    if (retarget && std::getenv("PG6_CS_HW_RETARGET")[0] == '3' && (n == 8 || n == 80 || n == 200)) {
+        // Replays the title's per-model "attach indirect-entry provider" pass read-only (guest link VAs of
+        // its globals) and counts where each model stops, plus whether the attach ever ran (#3404).
+        const auto u8 = [](uint64_t va) { uint8_t v = 0; com::read_guest(va, &v, 1); return v; };
+        const auto u16 = [](uint64_t va) { uint16_t v = 0; com::read_guest(va, &v, 2); return v; };
+        const auto u32 = [](uint64_t va) { uint32_t v = 0; com::read_guest(va, &v, 4); return v; };
+        const auto u64 = [](uint64_t va) { uint64_t v = 0; com::read_guest(va, &v, 8); return v; };
+        const uint64_t pools = 0x14ABBE7C0ull, bits = 0x14AB75FB0ull;
+        const uint32_t gen = u32(0x1477AE494ull);
+        uint64_t node = u64(0x14AB4E8F8ull);
+        uint32_t c[10] = {};  // nodes, skip(flag/count), no lookup, no asset, asset +8 null, gen mismatch, +0x14 neg, bit clear, flag45 clear, pass
+        for (uint64_t r = node; r != 0; r = u64(r + 0x10)) node = r;
+        for (uint32_t guard = 0; node != 0 && guard < 400000; ++guard) {
+            ++c[0];
+            const uint64_t m = node;
+            if ((u8(m + 0x2ea) & 2) == 0 && static_cast<int32_t>(u32(m + 0x250)) > 0) {
+                ++c[1];
+            } else {
+                const uint32_t h = u32(m + 0x270), lo = h & 0x1ffff;
+                const uint64_t pool = lo == 0x1ffff ? 0 : u64(pools + 8ull * ((h >> 17) & 31));
+                uint64_t obj = 0;
+                if (pool != 0) {
+                    const uint32_t w = u32(u64(pool + 0x28) + 4ull * lo), r10 = u32(pool + 0x30);
+                    if (((w & r10) ^ r10) == 0 && ((h >> 22) ^ ((w >> 17) & 0x3ff)) == 0)
+                        obj = u64(pool) + uint64_t{lo} * u32(pool + 8);
+                }
+                const uint64_t asset = obj != 0 ? u64(obj + 0x28) : 0;
+                if (obj == 0) ++c[2];
+                else if (asset == 0) ++c[3];
+                else if (u64(asset + 8) == 0) ++c[4];
+                else if (u32(asset + 0x10) != gen) ++c[5];
+                else if (static_cast<int16_t>(u16(asset + 0x14)) < 0) ++c[6];
+                else {
+                    const uint8_t pi = u8(obj + 0x30);
+                    const uint64_t pd = u64(pools + 8ull * pi);
+                    const uint32_t stride = u32(pd + 8);
+                    const uint32_t e = stride != 0 ? static_cast<uint32_t>((obj - u64(pd)) / stride) << 2 : 0;
+                    if (((u32(u64(bits + 16ull * pi) + 4ull * (e >> 5)) >> (e & 31)) & 1) == 0) ++c[7];
+                    else if ((u64(asset + 0x28) & 0x200000000000ull) == 0) ++c[8];
+                    else ++c[9];
+                }
+            }
+            const uint64_t right = u64(m + 8) & ~1ull;
+            if (right != 0) {
+                node = right;
+                for (uint64_t r = u64(node + 0x10); r != 0; r = u64(r + 0x10)) node = r;
+                continue;
+            }
+            uint64_t cur = m;
+            node = 0;
+            for (uint64_t up = u64(cur + 0x18); up != 0; cur = up, up = u64(cur + 0x18)) {
+                if ((u64(up + 8) & ~1ull) != cur) { node = up; break; }
+            }
+        }
+        std::snprintf(buf, sizeof buf,
+                      "[csattach] dispatch %u ran %u enabled %d nodes %u skip %u nolookup %u noasset %u asset8 %u gen %u neg %u "
+                      "bit %u flag45 %u pass %u (gen %u)",
+                      n, u8(0x1491653F4ull), u64(0x14AB56210ull) != 0, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], gen);
+        os::log(buf);
+    }
+    if (retarget && guest::hw_watch_active()) {  // aim --hw-watch slots 0..3 at one group's header +48/+64/+76/+8
+        const uint32_t g = (n / 8) % std::max<uint32_t>(tw[2], 1);
+        const uint64_t h = device.cpu_address_for_gpu(data + (cpu_dword(table + 4ull * g) & ~3u));
+        const uint32_t offs[4] = {48, 64, 76, 8};
+        const bool objects = std::getenv("PG6_CS_HW_RETARGET")[0] == '2';
+        for (size_t k = 0; k < 4 && !objects; ++k) guest::hw_watch_retarget(k, h + offs[k]);
+        std::snprintf(buf, sizeof buf, "[cshw] dispatch %u group %u header cpu 0x%" PRIx64 " +48 %08x", n, g, h,
+                      cpu_dword(data + (cpu_dword(table + 4ull * g) & ~3u) + 48));
+        os::log(buf);
+        static int scans = 0;
+        if (n >= 8 && scans < 12 && objects) {  // the batch objects holding h at +0x60
+            ++scans;
+            uint64_t hits[8] = {};
+            const size_t found = guest::hw_watch_find_qword(h, 0x100000000ull, 0x1000000000ull, hits, 8);
+            uint32_t slot = 0;
+            for (size_t i = 0; i < found; ++i) {
+                const uint64_t obj = hits[i] - 0x60;
+                uint64_t q[16] = {}, p = 0, pv = 0;
+                com::read_guest(obj, q, sizeof q);
+                p = q[3];
+                const bool pr = p != 0 && com::read_guest(p, &pv, 8);
+                std::snprintf(buf, sizeof buf, "[csobj] dispatch %u ref 0x%" PRIx64 " obj:", n, hits[i]);
+                std::string line = buf;
+                for (uint64_t v : q) {
+                    std::snprintf(buf, sizeof buf, " %016" PRIx64, v);
+                    line += buf;
+                }
+                std::snprintf(buf, sizeof buf, " | *(+0x18) %s %016" PRIx64, pr ? "ok" : "unreadable", pv);
+                os::log(line + buf);
+                // The entity behind the object (obj+8 = entity+0x2c4): its indirect-entry provider at +0x300.
+                const uint64_t ent = q[1] - 0x2c4;
+                uint64_t prov = 0, pw[10] = {}, ef[2] = {};
+                uint16_t e14 = 0;
+                com::read_guest(ent + 0x300, &prov, 8);
+                com::read_guest(ent + 0x338, ef, sizeof ef);
+                com::read_guest(ent + 0x14, &e14, 2);
+                const bool pok = prov != 0 && com::read_guest(prov, pw, sizeof pw);
+                std::snprintf(buf, sizeof buf, "[csent] entity 0x%" PRIx64 " +0x14 %04x +0x338 %016" PRIx64 " %016" PRIx64
+                              " provider 0x%" PRIx64 " %s:", ent, e14, ef[0], ef[1], prov, pok ? "ok" : "-");
+                line = buf;
+                for (uint64_t v : pw) {
+                    std::snprintf(buf, sizeof buf, " %016" PRIx64, v);
+                    line += buf;
+                }
+                os::log(line);
+                if (slot + 1 < 4) {
+                    guest::hw_watch_retarget(slot++, obj + 0x18);
+                    guest::hw_watch_retarget(slot++, p != 0 ? p : obj + 0x60);
+                }
+            }
+            std::snprintf(buf, sizeof buf, "[csobj] dispatch %u header 0x%" PRIx64 " refs %zu", n, h, found);
+            os::log(buf);
+        }
+    }
     // Every group's header (guest CPU view): its LOD-0 entry index (+48), entry count (+80), the LOD start
     // table (+0x6c of the LOD block at +8) and the entry's indirect-work flag (dword 0 of the 12-byte record).
     uint32_t groups = 0, items = 0, idx_none = 0, idx_valid = 0, flag_set = 0, lod_multi = 0, items_flag = 0;
