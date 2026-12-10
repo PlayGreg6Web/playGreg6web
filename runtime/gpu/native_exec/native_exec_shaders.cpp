@@ -2,6 +2,7 @@
 #include "gpu/native_exec/native_executor_impl.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 
@@ -176,6 +177,7 @@ std::optional<std::string> NativeExecutor::Impl::pack_text(const std::shared_ptr
         maybe_inject_rt_bvh_prelude(*hit, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &*hit);
         hiz_force_stores(e.hash, &*hit);
         frustum_force_gates(e.hash, &*hit);
+        meshlet_clear_flags(e.hash, &*hit);
     }
     return hit;
 }
@@ -254,6 +256,42 @@ void NativeExecutor::Impl::frustum_force_gates(uint64_t hash, std::string* code)
         }
     }
     std::fprintf(stderr, "[frustum-force] cs %016llx: %zu gate(s) off\n", static_cast<unsigned long long>(hash), n);
+}
+
+// #3404 debug (opt-in A/B): PG6_MESHLET_CLEAR = <mask> with PG6_MESHLET_CS = "hex[,hex]" clears those bits of the
+// per-meshlet flags word in the mesh-record writers (bit 24 backface test, 25 clip-box test, 26 HiZ test), so a
+// cleared test keeps every meshlet it would reject. The flags word is the variable those shaders test bit 26 of.
+void NativeExecutor::Impl::meshlet_clear_flags(uint64_t hash, std::string* code) {
+    static const uint32_t mask = [] {
+        const char* v = std::getenv("PG6_MESHLET_CLEAR");
+        return v && *v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0u;
+    }();
+    static const std::vector<uint64_t> hashes = [] {
+        std::vector<uint64_t> out;
+        const char* v = std::getenv("PG6_MESHLET_CS");
+        for (const char* at = v ? v : ""; *at;) {
+            char* end = nullptr;
+            const uint64_t h = std::strtoull(at, &end, 16);
+            if (end == at) break;
+            out.push_back(h);
+            at = *end == ',' ? end + 1 : end;
+        }
+        return out;
+    }();
+    if (mask == 0 || std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) return;
+    const size_t at = code->find(" & 67108864u)");
+    size_t b = at;
+    while (b != std::string::npos && b > 0 && (std::isalnum(static_cast<unsigned char>((*code)[b - 1])) || (*code)[b - 1] == '_')) --b;
+    const std::string def = at == std::string::npos ? std::string() : "let " + code->substr(b, at - b) + " = ";
+    const size_t d = def.empty() ? std::string::npos : code->find(def);
+    const size_t semi = d == std::string::npos ? std::string::npos : code->find(';', d);
+    if (semi == std::string::npos || semi > code->find('\n', d)) {
+        std::fprintf(stderr, "[meshlet-clear] cs %016llx: flags word not found\n", static_cast<unsigned long long>(hash));
+        return;
+    }
+    const size_t e0 = d + def.size();
+    code->replace(e0, semi - e0, "((" + code->substr(e0, semi - e0) + ") & " + std::to_string(~mask) + "u)");
+    std::fprintf(stderr, "[meshlet-clear] cs %016llx: flags & ~0x%08x\n", static_cast<unsigned long long>(hash), mask);
 }
 
 void NativeExecutor::Impl::materialize_on_worker(const wgpu::Device& device, const std::shared_ptr<WgslPack>& pk, ShaderEntry& e) {
