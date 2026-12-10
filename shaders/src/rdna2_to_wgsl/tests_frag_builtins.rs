@@ -762,3 +762,61 @@ fn stale_fssm_ps_input_ena_falls_back_to_static_pos_fixed_pt_when_live_vgpr_unse
     );
     assert_naga_wgsl_valid(&out.wgsl);
 }
+
+#[test]
+fn stale_fssm_pos_xy_float_overridden_when_binary_unpacks_pos_fixed_pt_and_pos_z() {
+    // Regression (#3380): pre-PSO DXBC FSSM reports `SPI_PS_INPUT_ENA = 0x0302`
+    // (PERSP_CENTER v0/v1, POS_X_FLOAT v2, POS_Y_FLOAT v3), while the actual PSO-specialized
+    // native RDNA2 binary receives `v2 = POS_Z_FLOAT` and `v3 = POS_FIXED_PT` (unpacked via
+    // SDWA WORD_0 / WORD_1). Previously `unseeded_live == 0` kept the stale FSSM seeds,
+    // turning pixel coords into `bitcast<u32>(frag_pos.y)` (~16k-32k garbage) and depth
+    // comparisons into `frag_pos.x` (0..1280).
+    let mut words = Vec::new();
+    // v_interp_p1_f32 v4, v0, attr0.x; v_interp_p2_f32 v4, v1, attr0.x (barycentrics in v0,v1)
+    words.push(enc_vintrp(0, 4, 0, 0, 0));
+    words.push(enc_vintrp(1, 4, 0, 0, 1));
+    // v_cvt_f32_u32 v5, v3 sdwa(src0_sel=WORD_0=4) -> x = f32(v3 & 0xFFFF)
+    words.push(enc_vop1(0x06, 5, 0xF9));
+    words.push(3u32 | (4u32 << 16));
+    // v_cvt_f32_u32 v6, v3 sdwa(src0_sel=WORD_1=5) -> y = f32(v3 >> 16)
+    words.push(enc_vop1(0x06, 6, 0xF9));
+    words.push(3u32 | (5u32 << 16));
+    // v_add_f32 v2, v2, 0 clamp -> depth clamp on v2 (POS_Z_FLOAT)
+    words.extend_from_slice(&enc_vop3(0x103, 2, 256 + 2, 128, 0, true, 0, 0, 0));
+    // exp mrt0 v5, v6, v2, v4 done vm
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [5, 6, 2, 4]));
+    words.push(enc_sopp(0x01, 0));
+
+    let fssm_blob = build_ps_fssm_blob(&[(0, 0x1, 0)], 0x0302);
+    let fssm_meta = parse_fssm_stage_metadata(&fssm_blob).expect("FSSM blob must parse");
+    assert_eq!(fssm_meta.ps_input_ena, Some(0x0302));
+
+    let out = translate_rdna2_to_wgsl(
+        &words_to_bytes(&words),
+        &Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Pixel,
+            fssm_meta: Some(fssm_meta),
+            ..Rdna2TranslateOptions::default()
+        },
+    )
+    .expect("PSO-specialized PosZ+PosFixedPt PS with stale FSSM must translate");
+
+    assert_eq!(out.unsupported_op_count, 0);
+    assert!(
+        !out.wgsl.contains("bitcast<u32>(frag_pos.x)")
+            && !out.wgsl.contains("bitcast<u32>(frag_pos.y)"),
+        "must NEVER bitcast float frag_pos.x/y as packed POS_FIXED_PT:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("frag_pos.z"),
+        "v2 must be seeded as frag_pos.z (POS_Z_FLOAT), not frag_pos.x:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("<< 16u") && out.wgsl.contains("& 65535u"),
+        "v3 must be seeded as packed POS_FIXED_PT ((u16(x) | (u16(y) << 16u))):\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}

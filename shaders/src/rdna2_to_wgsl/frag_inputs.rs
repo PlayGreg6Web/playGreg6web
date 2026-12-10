@@ -879,7 +879,7 @@ pub(super) fn resolve_fragment_inputs(
                         // v_bfe_u32
                         0x148 => {
                             if let Some(v) = live_vgpr_0_7(*src0, written) {
-                                if *src1 == 128 && *src2 == 144 {
+                                if (*src1 == 128 || *src1 == 144) && *src2 == 144 {
                                     ev[v].pos_fixed_pt = true;
                                 } else if *src1 == 136 && *src2 == 132 {
                                     ev[v].ancillary = true;
@@ -1049,6 +1049,28 @@ pub(super) fn resolve_fragment_inputs(
 
     let static_plan = FragInputPlan::from_filtered_seeds(seeds, live_in_mask);
     if let Some(plan) = fssm_plan {
+        // Detect stale pre-PSO FSSM `SPI_PS_INPUT_ENA` directly contradicting the compiled
+        // RDNA2 binary: e.g. FSSM reports `0x0302` (float `POS_X_FLOAT` in `v2`, `POS_Y_FLOAT`
+        // in `v3`) while the PSO-specialized native binary unpacks `v2` or `v3` as packed 16-bit
+        // integer `POS_FIXED_PT` (`SDWA WORD_0/WORD_1`, `a16 MIMG`, `bfe(0|16, 16)`, or
+        // `shr16 + &0xFFFF`) or `ANCILLARY` (`bfe(8, 4)`). When such a contradiction exists,
+        // the FSSM slot layout is shifted and invalid for the whole stage (e.g. `PosZ` in `v2`
+        // + `PosFixedPt` in `v3` were wrongly seeded as `PosX`/`PosY`); use `static_plan`.
+        let fssm_contradicts_binary = (0..8usize).any(|v| {
+            if !is_live_in(v) {
+                return false;
+            }
+            let fssm_kind = plan
+                .seeds
+                .iter()
+                .find(|&&(reg, _)| reg == v as u32)
+                .map(|&(_, k)| k);
+            (ev[v].is_pos_fixed_pt() && fssm_kind != Some(FragInputSeedKind::PosFixedPt))
+                || (ev[v].ancillary && fssm_kind != Some(FragInputSeedKind::Ancillary))
+        });
+        if fssm_contradicts_binary && !static_plan.seeds.is_empty() {
+            return static_plan;
+        }
         let mut fssm_seeded_mask: u32 = 0;
         for &(v, _) in &plan.seeds {
             if v < 32 {

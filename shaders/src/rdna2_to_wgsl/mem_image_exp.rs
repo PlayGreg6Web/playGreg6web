@@ -148,7 +148,7 @@ impl IrEmitter {
         }
     }
 
-    fn emit_math(
+    pub(super) fn emit_math(
         &mut self,
         fun: MathFunction,
         arg: Handle<Expression>,
@@ -165,7 +165,7 @@ impl IrEmitter {
     }
 
     /// `floor(coord)` clamped to `[0, max_texel]` per component, as `vecN<i32>` texel coords.
-    fn clamp_texel_coord(
+    pub(super) fn clamp_texel_coord(
         &mut self,
         coord_f: Handle<Expression>,
         max_texel: Handle<Expression>,
@@ -1724,6 +1724,24 @@ impl IrEmitter {
             let allow_implicit_deriv =
                 emitter.stage == ShaderStage::Fragment && !emitter.in_nonuniform_cf();
             let hw_depth_compare = layout.compare_off.is_some() && tex_is_depth && samp_is_cmp;
+
+            if tex_is_depth
+                && !hw_depth_compare
+                && matches!(tex_dim, TexDim::D2 | TexDim::D2Array)
+            {
+                let lod = explicit_lod.filter(|_| layout.lod_off.is_some() && !layout.is_zero_lod);
+                let gather = layout.is_gather4.then(|| gather_component_from_dmask(dmask));
+                let cmp_z_ref = layout.compare_off.map(|off| load_addr_f32(emitter, off, 0));
+                return emitter.depth_tex_load_sample(
+                    tex_global,
+                    image,
+                    coord,
+                    array_index,
+                    lod,
+                    gather,
+                    cmp_z_ref,
+                );
+            }
 
             if layout.is_gather4 {
                 let gather_comp = gather_component_from_dmask(dmask);
