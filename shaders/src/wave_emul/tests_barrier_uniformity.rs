@@ -1,6 +1,9 @@
 //! Unit tests for WGSL/Tint-sound compute barrier uniformity analysis in [`super::BarrierWalker`].
 
-use super::{BarrierWalker, barriers_are_workgroup_uniform, drop_unproven_barriers};
+use super::{
+    BarrierWalker, barriers_are_workgroup_uniform, drop_unproven_barriers,
+    uniformize_fresh_workgroup_loads, unproven_barrier_count,
+};
 
 fn parse_and_validate(wgsl: &str) -> naga::Module {
     let module = naga::front::wgsl::parse_str(wgsl)
@@ -791,5 +794,228 @@ fn non_uniform_loop_soundness_strips_in_loop_returning_and_mutated_local_barrier
         );
         assert!(barriers_are_workgroup_uniform(&module), "{label}");
         assert_valid_after_drop(&module);
+    }
+}
+
+#[test]
+fn lds_broadcast_after_barrier_becomes_workgroup_uniform_load() {
+    for (label, wgsl, expected_rewrites) in [
+        (
+            "constant index broadcast guards a barrier",
+            "
+            var<workgroup> lds: array<atomic<u32>, 64>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                if (lid.x == 0u) { atomicStore(&lds[0], 1u); }
+                storageBarrier();
+                workgroupBarrier();
+                let v = atomicLoad(&lds[0]);
+                if ((v & 1u) != 0u) {
+                    storageBarrier();
+                    workgroupBarrier();
+                }
+            }",
+            1,
+        ),
+        (
+            "index from a local reset to zero after a lane-guarded store",
+            "
+            var<workgroup> lds: array<atomic<u32>, 4096>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                var v1: u32;
+                if (lid.x == 0u) { v1 = 0u; atomicStore(&lds[0], 0u); }
+                storageBarrier();
+                workgroupBarrier();
+                let _o = atomicOr(&lds[0], select(0u, 1u, lid.x < 7u));
+                storageBarrier();
+                workgroupBarrier();
+                v1 = 0u;
+                let a = v1;
+                let w = atomicLoad(&lds[(a >> 2u) & 4095u]);
+                v1 = w;
+                if ((w & 1u) != 0u) {
+                    storageBarrier();
+                    workgroupBarrier();
+                }
+            }",
+            1,
+        ),
+        (
+            "broadcast nested under a broadcast branch is found on the next round",
+            "
+            var<workgroup> lds: array<atomic<u32>, 64>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                storageBarrier();
+                workgroupBarrier();
+                let v = atomicLoad(&lds[0]);
+                if (v != 0u) {
+                    if (lid.x == 0u) { atomicStore(&lds[1], 3u); }
+                    storageBarrier();
+                    workgroupBarrier();
+                    let w = atomicLoad(&lds[1]);
+                    if (w == 3u) {
+                        storageBarrier();
+                        workgroupBarrier();
+                    }
+                }
+            }",
+            2,
+        ),
+    ] {
+        let mut module = parse_and_validate(wgsl);
+        assert!(
+            unproven_barrier_count(&module, naga::Barrier::STORAGE) > 0,
+            "{label}"
+        );
+        assert_eq!(
+            uniformize_fresh_workgroup_loads(&mut module),
+            expected_rewrites,
+            "{label}"
+        );
+        assert_valid_after_drop(&module);
+        assert!(barriers_are_workgroup_uniform(&module), "{label}");
+        let out = naga::back::wgsl::write_string(
+            &module,
+            &naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap(),
+            naga::back::wgsl::WriterFlags::empty(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.matches("workgroupUniformLoad(").count(),
+            expected_rewrites,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn lds_loads_that_may_differ_per_invocation_stay_plain() {
+    for (label, wgsl) in [
+        (
+            "lane-dependent index",
+            "
+            var<workgroup> lds: array<atomic<u32>, 128>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                storageBarrier();
+                workgroupBarrier();
+                let v = atomicLoad(&lds[lid.x]);
+                if (v != 0u) { storageBarrier(); workgroupBarrier(); }
+            }",
+        ),
+        (
+            "workgroup write between the barrier and the load",
+            "
+            var<workgroup> lds: array<atomic<u32>, 128>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                storageBarrier();
+                workgroupBarrier();
+                atomicStore(&lds[lid.x], lid.x);
+                let v = atomicLoad(&lds[0]);
+                if (v != 0u) { storageBarrier(); workgroupBarrier(); }
+            }",
+        ),
+        (
+            "no barrier before the load",
+            "
+            var<workgroup> lds: array<atomic<u32>, 128>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                let v = atomicLoad(&lds[0]);
+                if (v != 0u) { storageBarrier(); workgroupBarrier(); }
+            }",
+        ),
+        (
+            "load in lane-divergent control flow",
+            "
+            var<workgroup> lds: array<atomic<u32>, 128>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                if (lid.x < 64u) {
+                    storageBarrier();
+                    workgroupBarrier();
+                    let v = atomicLoad(&lds[0]);
+                    if (v != 0u) { storageBarrier(); workgroupBarrier(); }
+                }
+            }",
+        ),
+    ] {
+        let mut module = parse_and_validate(wgsl);
+        assert_eq!(uniformize_fresh_workgroup_loads(&mut module), 0, "{label}");
+        assert!(!barriers_are_workgroup_uniform(&module), "{label}");
+    }
+}
+
+#[test]
+fn one_shot_loops_pure_helpers_and_sampled_texels_match_tint() {
+    for (label, wgsl, expected_proven) in [
+        (
+            "barrier before a non-uniform break in a loop without back-edge is kept",
+            "
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                loop {
+                    storageBarrier();
+                    if (lane < 7u) { break; }
+                    storageBarrier();
+                    break;
+                }
+                storageBarrier();
+            }",
+            vec![true, false, true],
+        ),
+        (
+            "a continue makes the loop iterate, so the barrier stays unproven",
+            "
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                var i: u32 = 0u;
+                loop {
+                    storageBarrier();
+                    if (i < lane) { i = i + 1u; continue; }
+                    break;
+                }
+            }",
+            vec![false],
+        ),
+        (
+            "pure helper call on uniform arguments is uniform",
+            "
+            fn to_int(f: f32) -> i32 { return select(i32(f), 0i, f != f); }
+            @group(0) @binding(0) var<uniform> u: vec4<f32>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                if (to_int(u.x) > 2i) { storageBarrier(); }
+                if (to_int(f32(lane)) > 2i) { storageBarrier(); }
+            }",
+            vec![true, false],
+        ),
+        (
+            "sampled texel at a uniform coordinate is uniform",
+            "
+            @group(0) @binding(0) var t: texture_2d<f32>;
+            @group(0) @binding(1) var<uniform> u: vec4<i32>;
+            @compute @workgroup_size(128)
+            fn main(@builtin(local_invocation_index) lane: u32) {
+                if (textureLoad(t, u.xy, 0).x > 0.5) { storageBarrier(); }
+                if (textureLoad(t, vec2<i32>(i32(lane), 0), 0).x > 0.5) { storageBarrier(); }
+            }",
+            vec![true, false],
+        ),
+    ] {
+        let module = parse_and_validate(wgsl);
+        assert_eq!(
+            BarrierWalker::run(&module, &module.entry_points[0].function, true),
+            expected_proven,
+            "{label}"
+        );
     }
 }

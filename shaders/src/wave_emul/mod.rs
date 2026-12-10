@@ -158,6 +158,7 @@
 mod ir_analysis;
 pub(crate) use ir_analysis::{
     barriers_are_workgroup_uniform, drop_unproven_barriers, split_paired_branch_barriers,
+    uniformize_fresh_workgroup_loads, unproven_barrier_count,
 };
 mod ir_helpers;
 mod ir_materialize;

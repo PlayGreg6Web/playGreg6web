@@ -1022,6 +1022,18 @@ pub fn translate_rdna2_to_wgsl(
             module = candidate;
             barriers_split += split;
         }
+        // A branch on an LDS word broadcast after a barrier is uniform once that word is read
+        // with `workgroupUniformLoad`; keep the rewrite only when it proves more barriers.
+        if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
+            let mut candidate = module.clone();
+            if crate::wave_emul::uniformize_fresh_workgroup_loads(&mut candidate) > 0
+                && crate::wave_emul::unproven_barrier_count(&candidate, naga::Barrier::STORAGE)
+                    < crate::wave_emul::unproven_barrier_count(&module, naga::Barrier::STORAGE)
+                && naga_module_validates(&candidate)
+            {
+                module = candidate;
+            }
+        }
         if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
             if options.strict_barrier_uniformity {
                 return Err(Rdna2TranslateError::NagaValidation(

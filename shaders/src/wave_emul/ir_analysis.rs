@@ -208,6 +208,50 @@ impl UniformityOracle<'_> {
                     }
             }
             Expression::WorkGroupUniformLoadResult { .. } => true,
+            // Sampled-texture builtins put no uniformity restriction on their result in Tint:
+            // uniform operands give a uniform texel.
+            Expression::ImageSample {
+                image,
+                sampler,
+                coordinate,
+                array_index,
+                offset,
+                level,
+                depth_ref,
+                ..
+            } => {
+                let level_uniform = match level {
+                    naga::SampleLevel::Zero => true,
+                    naga::SampleLevel::Exact(h) => self.is_uniform(h),
+                    naga::SampleLevel::Gradient { x, y } => {
+                        self.is_uniform(x) && self.is_uniform(y)
+                    }
+                    naga::SampleLevel::Auto | naga::SampleLevel::Bias(_) => false,
+                };
+                level_uniform
+                    && self.is_uniform_handle_expr(image)
+                    && self.is_uniform_handle_expr(sampler)
+                    && self.is_uniform(coordinate)
+                    && [array_index, offset, depth_ref]
+                        .into_iter()
+                        .flatten()
+                        .all(|h| self.is_uniform(h))
+            }
+            Expression::ImageLoad {
+                image,
+                coordinate,
+                array_index,
+                sample,
+                level,
+            } => {
+                self.is_sampled_image(image)
+                    && self.is_uniform_handle_expr(image)
+                    && self.is_uniform(coordinate)
+                    && [array_index, sample, level]
+                        .into_iter()
+                        .flatten()
+                        .all(|h| self.is_uniform(h))
+            }
             Expression::Load { pointer } => self.is_uniform_pointer(pointer),
             Expression::FunctionArgument(index) => {
                 self.is_entry
@@ -259,6 +303,31 @@ impl UniformityOracle<'_> {
             }
             _ => false,
         }
+    }
+
+    /// `true` for a sampled or depth texture (not a storage texture a shader may write).
+    fn is_sampled_image(&self, expr: Handle<Expression>) -> bool {
+        let global = match self.function.expressions[expr] {
+            Expression::GlobalVariable(global) => global,
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                match self.function.expressions[base] {
+                    Expression::GlobalVariable(global) => global,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let mut ty = &self.module.types[self.module.global_variables[global].ty].inner;
+        if let TypeInner::BindingArray { base, .. } = *ty {
+            ty = &self.module.types[base].inner;
+        }
+        matches!(
+            *ty,
+            TypeInner::Image {
+                class: naga::ImageClass::Sampled { .. } | naga::ImageClass::Depth { .. },
+                ..
+            }
+        )
     }
 
     fn is_uniform_handle_expr(&mut self, expr: Handle<Expression>) -> bool {
@@ -561,6 +630,11 @@ struct BarrierWalker<'a> {
     /// Per-enclosing-`loop` intersection of `uniform_locals` at every `continue` targeting that
     /// loop.
     continue_locals_stack: Vec<Option<BTreeSet<Handle<naga::LocalVariable>>>>,
+    /// Collect [`Self::fresh_loads`] (see [`uniformize_fresh_workgroup_loads`]).
+    collect_fresh: bool,
+    /// Workgroup loads at a uniform address, in uniform control flow, with only function-local
+    /// stores between them and the preceding workgroup barrier of their block.
+    fresh_loads: Vec<Handle<Expression>>,
 }
 
 impl<'a> BarrierWalker<'a> {
@@ -568,6 +642,15 @@ impl<'a> BarrierWalker<'a> {
     const MAX_LOOP_DEPTH: usize = 4;
 
     fn run(module: &'a Module, function: &'a Function, is_entry: bool) -> Vec<bool> {
+        Self::run_with(module, function, is_entry, false).0
+    }
+
+    fn run_with(
+        module: &'a Module,
+        function: &'a Function,
+        is_entry: bool,
+        collect_fresh: bool,
+    ) -> (Vec<bool>, Vec<Handle<Expression>>) {
         let mut walker = BarrierWalker {
             oracle: UniformityOracle {
                 module,
@@ -580,6 +663,8 @@ impl<'a> BarrierWalker<'a> {
             proven: Vec::new(),
             break_locals_stack: Vec::new(),
             continue_locals_stack: Vec::new(),
+            collect_fresh,
+            fresh_loads: Vec::new(),
         };
         if is_entry {
             // In WGSL, function-scope `var`s without an initializer are zero-initialized (uniform);
@@ -598,7 +683,21 @@ impl<'a> BarrierWalker<'a> {
         }
         // Barrier-bearing helpers need a call-context proof; treat them as unproven for now.
         walker.walk(&function.body, is_entry, true, 0);
-        walker.proven
+        (walker.proven, walker.fresh_loads)
+    }
+
+    /// `true` when `handle` loads a scalar from a `var<workgroup>` (or one element of a
+    /// workgroup array) at a uniform address.
+    fn is_uniform_workgroup_load(&mut self, handle: Handle<Expression>) -> bool {
+        let Expression::Load { pointer } = self.oracle.function.expressions[handle] else {
+            return false;
+        };
+        let index = match self.oracle.function.expressions[pointer] {
+            Expression::Access { index, .. } => Some(index),
+            _ => None,
+        };
+        workgroup_load_scalar(self.oracle.module, self.oracle.function, pointer).is_some()
+            && index.is_none_or(|index| self.oracle.is_uniform(index))
     }
 
     fn record_break_locals(&mut self) {
@@ -621,8 +720,16 @@ impl<'a> BarrierWalker<'a> {
         loop_depth: usize,
     ) -> WalkOutcome {
         let mut out = WalkOutcome::default();
+        // No workgroup write since this block's last workgroup barrier.
+        let mut fresh = false;
 
         for statement in block.iter() {
+            match *statement {
+                Statement::Emit(_) | Statement::ControlBarrier(_) => {}
+                Statement::Store { pointer, .. }
+                    if root_local(self.oracle.function, pointer).is_some() => {}
+                _ => fresh = false,
+            }
             match *statement {
                 Statement::Emit(ref range) => {
                     // Evaluate and freeze each emitted SSA expression at its exact program point
@@ -631,6 +738,15 @@ impl<'a> BarrierWalker<'a> {
                     for handle in range.clone() {
                         self.oracle.memo.remove(&handle);
                         let _ = self.oracle.is_uniform(handle);
+                        if self.collect_fresh
+                            && fresh
+                            && record
+                            && uniform
+                            && !out.terminated
+                            && self.is_uniform_workgroup_load(handle)
+                        {
+                            self.fresh_loads.push(handle);
+                        }
                     }
                 }
                 Statement::Store { pointer, value } => {
@@ -639,19 +755,24 @@ impl<'a> BarrierWalker<'a> {
                     }
                 }
                 Statement::Call {
+                    function,
                     ref arguments,
                     result,
-                    ..
                 } => {
+                    if let Some(res) = result {
+                        // A pure helper's result depends only on its arguments (as in Tint).
+                        let uniform = is_pure_value_function(
+                            self.oracle.module,
+                            &self.oracle.module.functions[function],
+                        ) && arguments.iter().all(|&arg| self.oracle.is_uniform(arg));
+                        self.oracle.memo.insert(res, uniform);
+                    }
                     if !out.terminated {
                         for &arg in arguments {
                             if let Some(local) = root_local(self.oracle.function, arg) {
                                 self.oracle.uniform_locals.remove(&local);
                             }
                         }
-                    }
-                    if let Some(res) = result {
-                        self.oracle.memo.insert(res, false);
                     }
                 }
                 Statement::Atomic {
@@ -681,9 +802,12 @@ impl<'a> BarrierWalker<'a> {
                         self.oracle.uniform_locals.remove(&local);
                     }
                 }
-                Statement::ControlBarrier(_) => {
+                Statement::ControlBarrier(flags) => {
                     if record {
                         self.proven.push(uniform);
+                    }
+                    if flags.contains(naga::Barrier::WORK_GROUP) {
+                        fresh = true;
                     }
                 }
                 Statement::Block(ref inner) => {
@@ -924,6 +1048,23 @@ impl<'a> BarrierWalker<'a> {
         loop_depth: usize,
     ) -> WalkOutcome {
         let pre_loop_locals = self.oracle.uniform_locals.clone();
+        if uniform && !outer_terminated && is_one_shot_loop(body, continuing, break_if) {
+            // No back-edge: the body runs at most once in the loop's own uniformity, like a
+            // forward jump (Tint agrees). A non-uniform `break` only makes the rest of the body
+            // non-uniform; every invocation reconverges after the loop.
+            self.break_locals_stack.push(None);
+            self.continue_locals_stack.push(None);
+            let ob = self.walk(body, true, record, loop_depth + 1);
+            let _ = self.break_locals_stack.pop();
+            let _ = self.continue_locals_stack.pop();
+            let mut post_locals = pre_loop_locals;
+            invalidate_mutated_locals(self.oracle.function, body, &mut post_locals);
+            self.oracle.uniform_locals = post_locals;
+            return WalkOutcome {
+                left_function: ob.left_function,
+                ..WalkOutcome::default()
+            };
+        }
         let mut converged: Option<(
             BTreeSet<Handle<naga::LocalVariable>>,
             Option<BTreeSet<Handle<naga::LocalVariable>>>,
@@ -1032,6 +1173,227 @@ impl<'a> BarrierWalker<'a> {
     }
 }
 
+/// The scalar loaded through `pointer` when it addresses a scalar or atomic `var<workgroup>`, or
+/// one element of a workgroup array of them.
+fn workgroup_load_scalar(
+    module: &Module,
+    function: &Function,
+    pointer: Handle<Expression>,
+) -> Option<naga::Scalar> {
+    let (global, element) = match function.expressions[pointer] {
+        Expression::GlobalVariable(global) => (global, false),
+        Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+            match function.expressions[base] {
+                Expression::GlobalVariable(global) => (global, true),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let var = &module.global_variables[global];
+    if var.space != AddressSpace::WorkGroup {
+        return None;
+    }
+    let pointee = match module.types[var.ty].inner {
+        TypeInner::Array { base, .. } if element => &module.types[base].inner,
+        ref inner if !element => inner,
+        _ => return None,
+    };
+    match *pointee {
+        TypeInner::Scalar(scalar) | TypeInner::Atomic(scalar) => Some(scalar),
+        _ => None,
+    }
+}
+
+/// Turn workgroup loads that every invocation performs at the same address right after a
+/// workgroup barrier into `workgroupUniformLoad`, and return how many were rewritten.
+///
+/// RDNA2 broadcasts a workgroup-wide result as `s_barrier; ds_read v, <const addr>;
+/// v_readfirstlane s, v; s_cbranch ...` and then runs more `s_barrier`s under that branch. The
+/// branch is workgroup-uniform on hardware (every wave reads the same LDS word after the
+/// barrier), but a plain load is non-uniform to WGSL, so those barriers could not be proven and
+/// were skipped. `workgroupUniformLoad` returns the same word with a uniform result; its extra
+/// barriers are only placed where every invocation already is (uniform control flow).
+/// Rewriting can make more code uniform, so this repeats until nothing new is found.
+pub(crate) fn uniformize_fresh_workgroup_loads(module: &mut Module) -> usize {
+    let mut rewritten = 0;
+    for index in 0..module.entry_points.len() {
+        if module.entry_points[index].stage != naga::ShaderStage::Compute {
+            continue;
+        }
+        for _ in 0..8 {
+            let (_, loads) =
+                BarrierWalker::run_with(module, &module.entry_points[index].function, true, true);
+            if loads.is_empty() {
+                break;
+            }
+            let mut results = Vec::with_capacity(loads.len());
+            for load in loads {
+                let function = &module.entry_points[index].function;
+                let Expression::Load { pointer } = function.expressions[load] else {
+                    continue;
+                };
+                let Some(scalar) = workgroup_load_scalar(module, function, pointer) else {
+                    continue;
+                };
+                let ty = module.types.insert(
+                    Type {
+                        name: None,
+                        inner: TypeInner::Scalar(scalar),
+                    },
+                    naga::Span::UNDEFINED,
+                );
+                module.entry_points[index].function.expressions[load] =
+                    Expression::WorkGroupUniformLoadResult { ty };
+                results.push((load, pointer));
+            }
+            rewritten += results.len();
+            let results: HashMap<_, _> = results.into_iter().collect();
+            emit_uniform_loads(&mut module.entry_points[index].function.body, &results);
+        }
+    }
+    rewritten
+}
+
+/// Split every `Emit` that covers a key of `results` and emit that expression through a
+/// `WorkGroupUniformLoad` of its pointer instead.
+fn emit_uniform_loads(
+    block: &mut Block,
+    results: &HashMap<Handle<Expression>, Handle<Expression>>,
+) {
+    let old = std::mem::take(block);
+    for (mut statement, span) in old.span_into_iter() {
+        match statement {
+            Statement::Emit(ref range) if range.clone().any(|h| results.contains_key(&h)) => {
+                let mut first = None;
+                for handle in range.clone() {
+                    if let Some(&pointer) = results.get(&handle) {
+                        if let Some((a, b)) = first.take() {
+                            block.push(Statement::Emit(naga::Range::new_from_bounds(a, b)), span);
+                        }
+                        block.push(
+                            Statement::WorkGroupUniformLoad {
+                                pointer,
+                                result: handle,
+                            },
+                            span,
+                        );
+                    } else {
+                        first = Some((first.map_or(handle, |(a, _)| a), handle));
+                    }
+                }
+                if let Some((a, b)) = first {
+                    block.push(Statement::Emit(naga::Range::new_from_bounds(a, b)), span);
+                }
+                continue;
+            }
+            Statement::Block(ref mut inner) => emit_uniform_loads(inner, results),
+            Statement::If {
+                ref mut accept,
+                ref mut reject,
+                ..
+            } => {
+                emit_uniform_loads(accept, results);
+                emit_uniform_loads(reject, results);
+            }
+            Statement::Switch { ref mut cases, .. } => {
+                for case in cases {
+                    emit_uniform_loads(&mut case.body, results);
+                }
+            }
+            Statement::Loop {
+                ref mut body,
+                ref mut continuing,
+                ..
+            } => {
+                emit_uniform_loads(body, results);
+                emit_uniform_loads(continuing, results);
+            }
+            _ => {}
+        }
+        block.push(statement, span);
+    }
+}
+
+/// `true` for a helper that only computes a value from its value arguments: no pointer
+/// arguments, no globals, calls, atomics, barriers, or other side effects.
+fn is_pure_value_function(module: &Module, function: &Function) -> bool {
+    fn pure_block(block: &Block) -> bool {
+        block.iter().all(|statement| match *statement {
+            Statement::Emit(_)
+            | Statement::Return { .. }
+            | Statement::Break
+            | Statement::Continue => true,
+            Statement::Store { .. } => true,
+            Statement::Block(ref inner) => pure_block(inner),
+            Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => pure_block(accept) && pure_block(reject),
+            Statement::Switch { ref cases, .. } => cases.iter().all(|c| pure_block(&c.body)),
+            Statement::Loop {
+                ref body,
+                ref continuing,
+                ..
+            } => pure_block(body) && pure_block(continuing),
+            _ => false,
+        })
+    }
+    function.arguments.iter().all(|arg| {
+        arg.binding.is_none() && !matches!(module.types[arg.ty].inner, TypeInner::Pointer { .. })
+    }) && function.expressions.iter().all(|(_, expression)| {
+        matches!(
+            *expression,
+            Expression::Literal(_)
+                | Expression::Constant(_)
+                | Expression::ZeroValue(_)
+                | Expression::FunctionArgument(_)
+                | Expression::LocalVariable(_)
+                | Expression::Compose { .. }
+                | Expression::Splat { .. }
+                | Expression::Swizzle { .. }
+                | Expression::Access { .. }
+                | Expression::AccessIndex { .. }
+                | Expression::Load { .. }
+                | Expression::Unary { .. }
+                | Expression::Binary { .. }
+                | Expression::Select { .. }
+                | Expression::Relational { .. }
+                | Expression::Math { .. }
+                | Expression::As { .. }
+        )
+    }) && pure_block(&function.body)
+}
+
+/// A `loop` without a back-edge: its body ends in `break`/`return` and never `continue`s.
+fn is_one_shot_loop(
+    body: &Block,
+    continuing: &Block,
+    break_if: Option<Handle<Expression>>,
+) -> bool {
+    fn continues(block: &Block) -> bool {
+        block.iter().any(|statement| match *statement {
+            Statement::Continue => true,
+            Statement::Block(ref inner) => continues(inner),
+            Statement::If {
+                ref accept,
+                ref reject,
+                ..
+            } => continues(accept) || continues(reject),
+            Statement::Switch { ref cases, .. } => cases.iter().any(|c| continues(&c.body)),
+            _ => false,
+        })
+    }
+    continuing.is_empty()
+        && break_if.is_none()
+        && matches!(
+            body.last(),
+            Some(Statement::Break | Statement::Return { .. } | Statement::Kill)
+        )
+        && !continues(body)
+}
+
 /// Visit every `ControlBarrier` in the same DFS order as [`BarrierWalker`]; returning `false`
 /// from `keep` removes that barrier.
 fn retain_barriers(block: &mut Block, keep: &mut dyn FnMut(naga::Barrier) -> bool) {
@@ -1086,6 +1448,12 @@ pub(crate) fn barriers_are_workgroup_uniform(module: &Module) -> bool {
             .entry_points
             .iter()
             .all(|entry| all_proven(&entry.function, true))
+}
+
+/// Number of entry-point barriers carrying `flags` that [`drop_unproven_barriers`] would remove.
+pub(crate) fn unproven_barrier_count(module: &Module, flags: naga::Barrier) -> usize {
+    let mut module = module.clone();
+    drop_unproven_barriers(&mut module, flags)
 }
 
 /// Remove entry-point barriers carrying `flags` (the RDNA2 `s_barrier` lowering marks its
