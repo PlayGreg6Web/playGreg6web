@@ -6,6 +6,10 @@ namespace playgta6::gpu::native_exec {
 // After a device was made: its D3D12 objects and a new fence (D3D12 backend only); starts the watcher.
 void NativeExecutor::Impl::stall_attach() {
 #ifdef _WIN32
+    if (const char* v = std::getenv("PG6_HANG_LOCATE"); v && *v && *v != '0' && !locate_on) {
+        locate_on = true;
+        std::fprintf(stderr, "[native_exec] hang locate: on (per-submit op log, printed at a GPU stall)\n");
+    }
     if (!stall_configured) {
         gpu_stall_threshold = options.gpu_stall_ms >= 0 ? static_cast<uint64_t>(options.gpu_stall_ms) * 1000000ull
                                                         : gpu_stall_threshold_ns(std::getenv("PG6_GPU_STALL_MS"));
@@ -22,6 +26,10 @@ void NativeExecutor::Impl::stall_attach() {
         stall_queue = std::move(cq);
         stall_fence = std::move(fence);
         stall_signaled = 0;
+        if (locate_on) {
+            std::lock_guard<std::mutex> l(locate_mu);
+            locate_submits.clear();  // their fence values were the old fence's
+        }
         if (!stall_configured) {
             stall_configured = true;
             stall_mon = GpuStallMonitor(gpu_stall_threshold, gpu_stall_action);
@@ -80,9 +88,14 @@ void NativeExecutor::Impl::stall_loop() {
     playgta6::os::name_this_thread(L"pg6-gpu-stall");
     std::unique_lock<std::mutex> lock(stall_mu);
     uint64_t next_step = 0;
+    // Hang locate: the fence is sampled every 10 ms; at the device's removal, how long it had not moved and
+    // the ops of the first submit it had not passed.
+    const ID3D12Fence* loc_fence = nullptr;
+    uint64_t loc_completed = 0, loc_progress_ns = 0;
+    bool loc_printed = false;
     while (!stall_stop) {
         // Also the off-thread journal's drain (journal_queue_model.h): this thread is idle otherwise.
-        stall_cv.wait_for(lock, std::chrono::milliseconds(250), [&] { return stall_stop || journal_q.ready(); });
+        stall_cv.wait_for(lock, std::chrono::milliseconds(locate_on ? 10 : 250), [&] { return stall_stop || journal_q.ready(); });
         if (journal_q.ready()) {
             lock.unlock();  // stall_signal must not wait for the copies
             journal_drain();
@@ -90,6 +103,30 @@ void NativeExecutor::Impl::stall_loop() {
         }
         if (stall_stop || !stall_fence) continue;
         const uint64_t now = now_ns();
+        if (locate_on) {
+            const uint64_t c = stall_fence->GetCompletedValue();
+            if (loc_fence != stall_fence.Get()) {
+                loc_fence = stall_fence.Get();
+                loc_completed = 0, loc_progress_ns = now, loc_printed = false;
+            }
+            if (c == UINT64_MAX) {
+                if (!loc_printed) {
+                    loc_printed = true;
+                    const uint64_t signaled = stall_signaled;
+                    std::fprintf(stderr,
+                                 "[native_exec] hang locate: device removed; the fence had not moved for %llu ms (at %llu, "
+                                 "%llu signaled)\n",
+                                 static_cast<unsigned long long>((now - loc_progress_ns) / 1000000ull),
+                                 static_cast<unsigned long long>(loc_completed), static_cast<unsigned long long>(signaled));
+                    lock.unlock();
+                    locate_print(loc_completed);
+                    lock.lock();
+                }
+            } else if (c != loc_completed || c >= stall_signaled) {
+                loc_completed = c;
+                loc_progress_ns = now;
+            }
+        }
         if (now < next_step) continue;  // journal wake-ups: the watch keeps its ~250 ms sample cadence
         next_step = now + 200ull * 1000000ull;
         const uint64_t completed = stall_fence->GetCompletedValue();
@@ -254,10 +291,85 @@ void NativeExecutor::Impl::note_sub_dispatch(const std::optional<uint32_t>& acti
 
 // A pass of the open submit ended (before the encoder is cut): its table entry.
 void NativeExecutor::Impl::breadcrumb_pass_end(bool compute, uint64_t key) {
+    locate_note(LocateKind::PassEnd, 0, key, compute ? 1 : 0, 0, 0);
     if (!options.breadcrumbs) return;
     bc_log.end_pass(compute, key, static_cast<uint32_t>(std::min<uint64_t>(stats.draws - bc_draws0, 0xffffffffu)));
     bc_draws0 = stats.draws;
     ++stats.breadcrumb_passes;
+}
+
+void NativeExecutor::Impl::locate_note(LocateKind kind, uint32_t pipeline, uint64_t key, uint32_t a, uint32_t b, uint32_t c,
+                                       uint64_t offset) {
+    if (!locate_on) return;
+    if (locate_open.ops.size() >= kLocateOps) {
+        ++locate_open.dropped;
+        return;
+    }
+    LocateOp op;
+    op.kind = kind;
+    op.pipeline = pipeline;
+    op.key = key;
+    op.a = a, op.b = b, op.c = c;
+    op.offset = offset;
+    locate_open.ops.push_back(op);
+}
+
+void NativeExecutor::Impl::locate_note_compute(LocateKind kind, const std::optional<uint32_t>& active, uint32_t a, uint32_t b,
+                                               uint32_t c, uint64_t offset) {
+    if (!locate_on) return;
+    const SubPipeKey k = sub_pipe_key(active);
+    locate_note(kind, active.value_or(0), k.hash ? k.hash : k.inline_hash, a, b, c, offset);
+}
+
+void NativeExecutor::Impl::locate_seal(uint64_t seq, uint64_t frame, uint64_t fence) {
+    locate_open.seq = seq;
+    locate_open.frame = frame;
+    locate_open.fence = fence;
+    locate_open.t_ns = now_ns();
+    std::lock_guard<std::mutex> lock(locate_mu);
+    if (locate_submits.size() >= kLocateSubmits) locate_submits.pop_front();
+    locate_submits.push_back(std::move(locate_open));
+    locate_open = LocateSubmit{};
+}
+
+// On the stall thread: the ops of the first submit the stall fence has not passed (it holds the op that does
+// not end), then a one-line summary of the next few.
+void NativeExecutor::Impl::locate_print(uint64_t completed) {
+    static const char* const kNames[] = {"dispatch", "dispatch_indirect", "helper_dispatch", "draw",
+                                         "draw_indexed", "draw_indirect", "draw_indexed_indirect", "pass_end"};
+    std::lock_guard<std::mutex> lock(locate_mu);
+    size_t at = 0;
+    while (at < locate_submits.size() && locate_submits[at].fence <= completed) ++at;
+    if (at == locate_submits.size()) {
+        std::fprintf(stderr, "[native_exec] hang locate: no kept submit past fence %llu (%zu kept)\n",
+                     static_cast<unsigned long long>(completed), locate_submits.size());
+        return;
+    }
+    const uint64_t now = now_ns();
+    for (size_t s = at; s < std::min(locate_submits.size(), at + 4); ++s) {
+        const LocateSubmit& sub = locate_submits[s];
+        std::map<std::string, uint32_t> kinds;
+        for (const LocateOp& op : sub.ops) ++kinds[kNames[static_cast<int>(op.kind)]];
+        std::string line;
+        for (const auto& [k, v] : kinds) line += " " + k + "=" + std::to_string(v);
+        std::fprintf(stderr, "[native_exec] hang locate: %s submit %llu fence %llu frame %llu age %llu ms, %zu ops%s%s\n",
+                     s == at ? "STUCK" : "after", static_cast<unsigned long long>(sub.seq),
+                     static_cast<unsigned long long>(sub.fence), static_cast<unsigned long long>(sub.frame),
+                     static_cast<unsigned long long>((now - sub.t_ns) / 1000000ull), sub.ops.size(), line.c_str(),
+                     sub.dropped ? (" (+" + std::to_string(sub.dropped) + " not kept)").c_str() : "");
+        if (s != at) continue;
+        for (size_t i = 0; i < sub.ops.size(); ++i) {
+            if (sub.ops.size() > 96 && i == 48) {
+                std::fprintf(stderr, "[native_exec] hang locate:   ... %zu ops ...\n", sub.ops.size() - 96);
+                i = sub.ops.size() - 48;
+            }
+            const LocateOp& op = sub.ops[i];
+            std::fprintf(stderr, "[native_exec] hang locate:   op %zu %s%s pipeline %u key %s args %u %u %u off %llu\n", i,
+                         kNames[static_cast<int>(op.kind)], op.kind == LocateKind::PassEnd ? (op.a ? "(compute)" : "(render)") : "",
+                         op.pipeline, inflight_hash_hex(op.key).c_str(), op.a, op.b, op.c,
+                         static_cast<unsigned long long>(op.offset));
+        }
+    }
 }
 
 // At a loss: the oldest incomplete submits' pass tables (stats.device_lost_breadcrumb).
@@ -329,6 +441,7 @@ void NativeExecutor::Impl::track_submit(size_t command_buffers) {
     }
     ++stats.submits_tracked;
     stall_signal();
+    if (locate_on) locate_seal(f.seq, f.frame, stall_signaled);
     struct Done {
         Impl* self;
         uint64_t epoch;

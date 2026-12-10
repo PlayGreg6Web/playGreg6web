@@ -343,6 +343,7 @@ void NativeExecutor::Impl::alias_run_kernel(Encoder& e, const wgpu::ComputePipel
     const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(groups, max_workgroups_per_dim));
     const uint32_t gy = static_cast<uint32_t>((groups + gx - 1) / gx);
     e.cpass.DispatchWorkgroups(gx, std::max<uint32_t>(gy, 1), 1);
+    locate_note(LocateKind::Helper, 0, 0, gx, std::max<uint32_t>(gy, 1), 1, words);
     if (e.seg_open && e.seg_hash != seg_prev) e.seg_switch(seg_prev, d3d12_guest::GpuPassKind::Compute);
     ++stats.storage_alias_copy_dispatches;
 }
@@ -464,6 +465,8 @@ void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
                     const uint32_t d = tex3d ? std::max<uint32_t>(1, tm.dst.GetDepthOrArrayLayers() >> mip) : layers;
                     if (kind == 0) e.cpass.DispatchWorkgroups((w + 63) / 64, 1, 1);
                     else e.cpass.DispatchWorkgroups((w + 7) / 8, (h + 7) / 8, d);
+                    locate_note(LocateKind::Helper, 0, 1, kind == 0 ? (w + 63) / 64 : (w + 7) / 8,
+                                kind == 0 ? 1 : (h + 7) / 8, kind == 0 ? 1 : d);
                     ++stats.storage_alias_copy_dispatches;
                 }
                 if (e.seg_open && e.seg_hash != seg_prev)

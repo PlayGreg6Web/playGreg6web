@@ -611,6 +611,35 @@ struct NativeExecutor::Impl {
         bool stopped_on_indirect = false;
     };
     void dred_name_culprit(const std::vector<DredList>& open);
+    // ---- hang locate (PG6_HANG_LOCATE=1, diagnosis only, #3380) ----
+    //
+    // Every dispatch, draw and pass end of the last kLocateSubmits submits, with its counts, tagged with the
+    // stall fence value signaled right after its submit. The stall watch (run with a threshold under the
+    // ~2 s TDR) prints the ops of the first submit its fence has not passed: with one pass per submit
+    // (--breadcrumbs) and short compute passes (--compute-pass-max-dispatches), that is the op that never ends.
+    enum class LocateKind : uint8_t { Dispatch, DispatchIndirect, Helper, Draw, DrawIndexed, DrawIndirect, DrawIndexedIndirect, PassEnd };
+    struct LocateOp {
+        LocateKind kind = LocateKind::Dispatch;
+        uint32_t pipeline = 0;    // executor pipeline id (compute or render); Helper: 0
+        uint64_t key = 0;         // compute: pack hash, or the inline module's hash; render: the pass timing key
+        uint32_t a = 0, b = 0, c = 0;  // groups x/y/z; draw: count, instances, first; indirect: args buffer id; PassEnd: 1 compute
+        uint64_t offset = 0;      // indirect: args offset; helper: words
+    };
+    struct LocateSubmit {
+        uint64_t seq = 0, frame = 0, fence = 0, t_ns = 0;
+        std::vector<LocateOp> ops;
+        uint32_t dropped = 0;
+    };
+    static constexpr size_t kLocateSubmits = 512, kLocateOps = 4096;
+    bool locate_on = false;
+    std::mutex locate_mu;  // locate_submits: the stall thread prints it
+    LocateSubmit locate_open;
+    std::deque<LocateSubmit> locate_submits;  // oldest first
+    void locate_note(LocateKind kind, uint32_t pipeline, uint64_t key, uint32_t a, uint32_t b, uint32_t c, uint64_t offset = 0);
+    void locate_note_compute(LocateKind kind, const std::optional<uint32_t>& active, uint32_t a, uint32_t b, uint32_t c,
+                             uint64_t offset = 0);
+    void locate_seal(uint64_t seq, uint64_t frame, uint64_t fence);
+    void locate_print(uint64_t completed);
     InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;

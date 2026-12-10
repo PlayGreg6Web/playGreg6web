@@ -336,6 +336,8 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                              d->first_vertex, d->first_instance);
             };
             draw();
+            locate_note(LocateKind::Draw, e.active_pipeline.value_or(0), e.pass_key, d->vertex_count, d->instance_count,
+                        d->first_vertex);
             if (probe >= 0) probe_end(e, probe, draw);
             if (!options.dump_inputs.empty())
                 inputs_note(e, "draw", d->vertex_count, d->instance_count, d->first_vertex, 0, d->first_instance, nullptr, 0);
@@ -356,6 +358,8 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                                     di->first_index, di->base_vertex, di->first_instance);
             };
             draw();
+            locate_note(LocateKind::DrawIndexed, e.active_pipeline.value_or(0), e.pass_key, di->index_count,
+                        di->instance_count, di->first_index);
             if (probe >= 0) probe_end(e, probe, draw);
             if (!options.dump_inputs.empty())
                 inputs_note(e, "indexed", di->index_count, di->instance_count, di->first_index, di->base_vertex,
@@ -407,6 +411,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             } else if (zero_args) e.cpass.DispatchWorkgroupsIndirect(zero_args_buffer, 0);
             else e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
             if (dred_on && !skip_indirect) dred_note_indirect(true, e.active_compute.value_or(0), in->id, in->offset);
+            locate_note_compute(LocateKind::DispatchIndirect, e.active_compute, in->id, 0, 0, in->offset);
             note_mesh_output_dispatch(e, true);
             ++stats.dispatches;
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
@@ -426,6 +431,8 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             };
             draw();
             if (dred_on) dred_note_indirect(false, 0, in->id, in->offset);
+            locate_note(in->kind == 1 ? LocateKind::DrawIndexedIndirect : LocateKind::DrawIndirect,
+                        e.active_pipeline.value_or(0), e.pass_key, in->id, 0, 0, in->offset);
             if (probe >= 0) probe_end(e, probe, draw);
             if (!options.dump_inputs.empty())
                 inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
@@ -492,6 +499,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             return;
         }
         e.cpass.DispatchWorkgroups(x, y, z);
+        locate_note_compute(LocateKind::Dispatch, e.active_compute, x, y, z);
         note_mesh_output_dispatch(e, true);
         ++stats.dispatches;
         ++sub_direct;
