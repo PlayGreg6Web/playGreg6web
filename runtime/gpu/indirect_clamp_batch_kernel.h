@@ -305,6 +305,14 @@ inline void apply_indirect_group_cap(std::string* wgsl, uint32_t kind) {
     if (at == std::string::npos) return;
     const size_t end = wgsl->find(';', at);
     wgsl->replace(at, end - at, key + std::to_string(n) + "u");
+    // MAX_GROUPS only cuts y and z (x stays at group_limit, 65535): cut x to it too.
+    if (kind != 2u) return;
+    for (const char* x : {"var x = min(rx, e.group_limit);", "var x = min(rx, p.group_limit);"}) {
+        const size_t xa = wgsl->find(x);
+        if (xa == std::string::npos) continue;
+        const std::string lim = x[sizeof("var x = min(rx, ") - 1] == 'e' ? "e.group_limit" : "p.group_limit";
+        wgsl->replace(xa, std::strlen(x), "var x = min(rx, min(" + lim + ", MAX_GROUPS));");
+    }
 }
 
 // Generic batched indirect clamp compute WGSL (EXPECT_KIND = 0xFFFFFFFFu, accepts any kind).

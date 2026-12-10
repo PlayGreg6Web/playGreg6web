@@ -556,6 +556,24 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
         toggles.disabledToggleCount = 1;
         toggles.disabledToggles = kDisabledToggles;
     }
+    // PG6_DAWN_TOGGLES=a,-b (diagnosis only, #3380): enable toggle a, disable b. The strings outlive RequestDevice.
+    static std::vector<std::string> env_toggles;
+    std::vector<const char*> disabled_toggles(toggles.disabledToggles, toggles.disabledToggles + toggles.disabledToggleCount);
+    if (const char* v = std::getenv("PG6_DAWN_TOGGLES")) {
+        env_toggles.clear();
+        for (std::string_view s(v); !s.empty();) {
+            const size_t comma = std::min(s.find(','), s.size());
+            if (comma) env_toggles.emplace_back(s.substr(0, comma));
+            s.remove_prefix(std::min(comma + 1, s.size()));
+        }
+        for (const std::string& t : env_toggles) {
+            if (t[0] == '-') disabled_toggles.push_back(t.c_str() + 1);
+            else enabled_toggles.push_back(t.c_str());
+            std::fprintf(stderr, "[native_exec] dawn toggle %s\n", t.c_str());
+        }
+        toggles.disabledToggleCount = disabled_toggles.size();
+        toggles.disabledToggles = disabled_toggles.data();
+    }
     if (!enabled_toggles.empty()) {
         toggles.enabledToggleCount = enabled_toggles.size();
         toggles.enabledToggles = enabled_toggles.data();
@@ -620,7 +638,7 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
         if (attempt == kFeaturesAndLimits && !have_limits) continue;
         wgpu::DeviceDescriptor ddesc{};
         const bool with_features = attempt != kBare;
-        if ((with_features && want_timing) || options.gpu_validation) ddesc.nextInChain = &toggles;
+        if ((with_features && want_timing) || options.gpu_validation || !env_toggles.empty()) ddesc.nextInChain = &toggles;
         if (have_cache) {
             cache_desc.chain.next = const_cast<WGPUChainedStruct*>(reinterpret_cast<const WGPUChainedStruct*>(ddesc.nextInChain));
             ddesc.nextInChain = reinterpret_cast<const wgpu::ChainedStruct*>(&cache_desc.chain);
