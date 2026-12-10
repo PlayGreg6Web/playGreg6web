@@ -235,21 +235,38 @@ fn source_base_sgpr(source: &WgslBindingSource) -> Option<u32> {
 }
 
 /// Picks the loads to redirect, or `None` when the stage has no read-only buffer access through a
-/// `dynamic_offset_unbounded` V# (nothing changes for it).
+/// `dynamic_offset_unbounded` or `lane_indexed_resource_heap` V# (nothing changes for it).
 pub(super) fn plan_dyn_heap(plan: &ProgramPlan) -> Option<DynHeapPlan> {
-    // The runtime joins a dyn_heap stage only as a compute pipeline that owns group 3 alone
-    // (`stage_reflection.cpp`): no mesh output, no rt_arena. Those keep their dummies.
-    if plan.stage != crate::convert::ShaderStage::Compute || plan.mesh_output.is_some() || plan.rt_arena {
+    // The runtime joins a dyn_heap stage as a compute or mesh-compute pipeline without rt_arena
+    // (`stage_reflection.cpp`, `state_bridge_mesh_indirect.cpp`).
+    if plan.stage != crate::convert::ShaderStage::Compute || plan.rt_arena {
         return None;
     }
     let is_dyn = |r: Option<&UnresolvedReason>| r == Some(&UnresolvedReason::DynamicOffsetUnbounded);
+    let is_lane_res_key = |k: &ResourceKey| {
+        matches!(
+            k,
+            ResourceKey::LaneIndexedResourceHeap(_)
+                | ResourceKey::LaneIndexedResourceHeapWithCbvOffset { .. }
+        )
+    };
+    let is_lane_res_src = |s: Option<&WgslBindingSource>| {
+        matches!(
+            s,
+            Some(
+                WgslBindingSource::LaneIndexedResourceHeap(_)
+                    | WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset { .. }
+            )
+        )
+    };
     let buf_storage_keys: BTreeSet<ResourceKey> = plan
         .storage_buf_slots
         .iter()
         .filter(|s| {
             !s.writable
-                && s.key.to_source().is_none()
-                && is_dyn(plan.storage_buf_unresolved_reasons.get(&s.key))
+                && ((s.key.to_source().is_none()
+                    && is_dyn(plan.storage_buf_unresolved_reasons.get(&s.key)))
+                    || is_lane_res_key(&s.key))
         })
         .map(|s| s.key)
         .collect();
@@ -257,8 +274,9 @@ pub(super) fn plan_dyn_heap(plan: &ProgramPlan) -> Option<DynHeapPlan> {
         .cbv_slots
         .iter()
         .filter(|s| {
-            !plan.cbv_sources.contains_key(&s.key)
-                && is_dyn(plan.cbv_unresolved_reasons.get(&s.key))
+            (!plan.cbv_sources.contains_key(&s.key)
+                && is_dyn(plan.cbv_unresolved_reasons.get(&s.key)))
+                || is_lane_res_src(plan.cbv_sources.get(&s.key))
         })
         .map(|s| s.key)
         .collect();
@@ -294,10 +312,20 @@ pub(super) fn plan_dyn_heap(plan: &ProgramPlan) -> Option<DynHeapPlan> {
             _ => None,
         }))
         .collect();
-    let fetch_base = (heap_bases.len() == 1).then(|| {
+    let has_lane_heap = buf_storage_keys.iter().any(is_lane_res_key)
+        || buf_cbv_keys
+            .iter()
+            .any(|k| is_lane_res_src(plan.cbv_sources.get(k)));
+    let fetch_base = if heap_bases.len() == 1 {
         bases.push(*heap_bases.first().unwrap_or(&0));
-        0u32
-    });
+        Some(0u32)
+    } else if heap_bases.is_empty() && has_lane_heap {
+        // SM 6.6 implicit CBV/SRV/UAV ResourceDescriptorHeap starts at byte offset 0 in pg6_dyn_meta.
+        bases.push(0u32);
+        Some(0u32)
+    } else {
+        None
+    };
     for (key, source) in &plan.cbv_sources {
         let WgslBindingSource::RootDescriptor {
             user_sgpr,
@@ -394,14 +422,34 @@ pub(super) fn dyn_heap_bindings() -> Vec<WgslBindingInfo> {
     .collect()
 }
 
-/// `true` when the stage still fits `limits` once the three bindings are added (doc rule 4).
-pub(super) fn fits_limits(bindings: &[WgslBindingInfo], limits: StageBindingLimits) -> bool {
+/// Reserves `dyn_heap`'s 2 storage + 1 uniform slots before binding compaction so `ro_pack`,
+/// `ro_pack.direct`, and UB promotion leave headroom for group 3 without overflowing or falling back.
+pub(super) const fn compact_limits(limits: StageBindingLimits, active: bool) -> StageBindingLimits {
+    if !active {
+        return limits;
+    }
+    StageBindingLimits {
+        max_storage_buffers: limits.max_storage_buffers.saturating_sub(2),
+        max_uniform_buffers: limits.max_uniform_buffers.saturating_sub(1),
+        ..limits
+    }
+}
+
+/// `true` when the stage still fits `limits` once the three bindings (plus `ms_out` when mesh and
+/// any `ro_pack.direct` alternates emitted outside `bindings`) are added.
+pub(super) fn fits_limits(
+    bindings: &[WgslBindingInfo],
+    ro_pack_direct_count: usize,
+    limits: StageBindingLimits,
+    has_mesh_output: bool,
+) -> bool {
     let storage = bindings
         .iter()
         .filter(|b| b.kind.contains("storage") && !b.kind.contains("texture"))
         .count();
     let uniform = bindings.iter().filter(|b| b.kind == "uniform").count();
-    storage + 2 <= limits.max_storage_buffers && uniform < limits.max_uniform_buffers
+    storage + ro_pack_direct_count + 2 + usize::from(has_mesh_output) <= limits.max_storage_buffers
+        && uniform < limits.max_uniform_buffers
 }
 
 /// Strips the `pg6_dyn_*_stub` definitions, points the calls at the prelude and inlines it.

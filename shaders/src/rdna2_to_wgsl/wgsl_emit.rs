@@ -965,13 +965,15 @@ pub fn translate_rdna2_to_wgsl(
     // spillover using any freed storage-buffer headroom, and trim excess speculative
     // `BoundedIndexed` storage-texture dispatch arms only if live storage textures still > 8.
     let limits = StageBindingLimits::webgpu_d3d12();
+    let dyn_heap = dyn_plan.as_ref().and_then(|d| d.stage_block());
+    let compact_limits = super::dyn_heap::compact_limits(limits, dyn_heap.is_some());
     let (mut binding_pack, ro_pack, st_spill) = compact_module_bindings_with_packs(
         &mut module,
         &mut bindings,
         plan.rt_arena,
         plan.mesh_output.is_some(),
         &atomic_only_slots,
-        limits,
+        compact_limits,
     );
     // #3378: `ro_pack.direct` encodes `RO_DIRECT_FLAG` in the MSB of `hdr[2*s+1]` and routes
     // direct slots through `pg6_ro_direct_*`; `ro_hoist`/`ro_opt` assume flat `pg6_ro_pack`
@@ -995,9 +997,9 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.cbv_merged_into_storage += cbv_merged_into_storage;
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
     validate_emitted_bindings(&bindings, plan.stage)?;
-    let dyn_heap = dyn_plan.as_ref().and_then(|d| d.stage_block());
     if dyn_heap.is_some() {
-        if !super::dyn_heap::fits_limits(&bindings, limits) {
+        let ro_direct = ro_pack.as_ref().map_or(0, |rp| rp.direct.len());
+        if !super::dyn_heap::fits_limits(&bindings, ro_direct, limits, plan.mesh_output.is_some()) {
             let fallback = Rdna2TranslateOptions { dyn_heap: false, ..options.clone() };
             return translate_rdna2_to_wgsl(bytes, &fallback);
         }
