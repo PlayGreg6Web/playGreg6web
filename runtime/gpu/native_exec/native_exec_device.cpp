@@ -788,9 +788,16 @@ void NativeExecutor::Impl::setup_timers(bool adapter_has_feature) {
         time_table->set_support(d3d12_guest::GpuTimeTable::Support::Unavailable, "adapter lacks timestamp-query");
         return;
     }
-    const size_t timer_max_passes = options.gpu_time_per_dispatch ? kTimerMaxPassesPerDispatch : kTimerMaxPasses;
-    time_ring = std::make_unique<d3d12_guest::GpuTimeRing>(kTimerSlots, timer_max_passes);
-    for (size_t i = 0; i < kTimerSlots; ++i) {
+    // PG6_GPU_TIME_FULL=1 (diagnosis only, #3380): time every pass of a heavy frame. The default ring (4 submits in
+    // flight, 256 passes each) leaves most of an in-game frame (15+ submits of up to 512 passes) untimed.
+    const char* full_env = std::getenv("PG6_GPU_TIME_FULL");
+    const bool full = full_env && *full_env == '1';
+    const size_t timer_max_passes =
+        options.gpu_time_per_dispatch || full ? kTimerMaxPassesPerDispatch : kTimerMaxPasses;
+    const size_t timer_slots_n = full ? 64 : kTimerSlots;
+    if (full) std::fprintf(stderr, "[native] gpu timing: full (%zu submits x %zu passes)\n", timer_slots_n, timer_max_passes);
+    time_ring = std::make_unique<d3d12_guest::GpuTimeRing>(timer_slots_n, timer_max_passes);
+    for (size_t i = 0; i < timer_slots_n; ++i) {
         TimerSlot slot;
         wgpu::QuerySetDescriptor qd{};
         qd.type = wgpu::QueryType::Timestamp;
