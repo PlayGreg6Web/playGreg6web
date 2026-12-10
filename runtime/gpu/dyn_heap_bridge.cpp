@@ -184,22 +184,57 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
     wanted_.clear();
     // Leave 12.5% free-list slack on large arenas so fragmentation does not cause arena_full skips.
     const uint64_t select_cap = budget >= (16ull << 20) ? (budget - budget / 8u) : budget;
+    // On large arenas (>= 64 MiB), reserve up to half of select_cap for small/medium tables
+    // (<= 4 MiB: meshlet descriptors, instance/material/bone/light tables) first so a handful of
+    // giant 64–182 MiB pools cannot starve hundreds of small buffers out of residency.
+    constexpr uint64_t kSmallBufferBytes = 4ull << 20;
     uint64_t total = 0;
-    for (const Pick& p : picks) {
-        const uint64_t alloc = align_up(p.r->bytes, kArenaAlign);
+    uint64_t over_budget_bytes = 0;
+    uint64_t over_budget_small = 0;
+    std::vector<uint8_t> chosen(picks.size(), 0u);
+    if (budget >= (64ull << 20)) {
+        const uint64_t small_cap = select_cap / 2u;
+        for (size_t i = 0; i < picks.size(); ++i) {
+            const uint64_t alloc = align_up(picks[i].r->bytes, kArenaAlign);
+            if (alloc > kSmallBufferBytes || total + alloc > small_cap) {
+                continue;
+            }
+            chosen[i] = 1u;
+            total += alloc;
+            wanted_.push_back(*picks[i].r);
+        }
+    }
+    for (size_t i = 0; i < picks.size(); ++i) {
+        if (chosen[i]) {
+            continue;
+        }
+        const uint64_t alloc = align_up(picks[i].r->bytes, kArenaAlign);
         if (total + alloc > select_cap) {
             ++over_budget;
+            over_budget_bytes += alloc;
+            if (alloc <= kSmallBufferBytes) {
+                ++over_budget_small;
+            }
             continue;
         }
         total += alloc;
-        wanted_.push_back(*p.r);
+        wanted_.push_back(*picks[i].r);
+    }
+    // On large arenas (>= 64 MiB), place largest buffers first (e.g. 174 MiB scene buffer at
+    // offset 0) so small tables pack cleanly into the remaining arena without fragmenting it.
+    if (budget >= (64ull << 20)) {
+        std::stable_sort(wanted_.begin(), wanted_.end(),
+                         [](const Resource& a, const Resource& b) { return a.bytes > b.bytes; });
     }
     counters_.selected = wanted_.size();
     counters_.selected_bytes = total;
     counters_.unwritten = unwritten;
     counters_.oversized = oversized;
     counters_.over_budget = over_budget;
+    counters_.over_budget_bytes = over_budget_bytes;
+    counters_.over_budget_small = over_budget_small;
     selection_dirty_ = false;
+    defragged_for_selection_ = false;
     plan_dirty_ = true;
     // Size the arena to the selection (a quarter of slack for fragmentation), never shrinking it.
     uint64_t want = kMinArenaBytes;
@@ -289,6 +324,17 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
         }
         arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, kMaxPlacementsPerDispatch,
                     kMaxPlacementBytesPerDispatch);
+        // One-shot defragment if free-list fragmentation blocked a large selected buffer even
+        // though the entire selection fits inside the arena capacity.
+        if (plan_.skipped[static_cast<size_t>(Skip::ArenaFull)] != 0u && !defragged_for_selection_ &&
+            counters_.selected_bytes <= arena_.capacity()) {
+            defragged_for_selection_ = true;
+            arena_.reset();
+            sync_mirror_locked();
+            arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, kMaxPlacementsPerDispatch,
+                        kMaxPlacementBytesPerDispatch);
+            ranges_dirty_ = true;
+        }
         copies->assign(plan_.copies.begin(), plan_.copies.end());
         ranges_changed = plan_.ranges_changed;
         plan_dirty_ = plan_.skipped[static_cast<size_t>(Skip::Deferred)] != 0;
@@ -426,7 +472,8 @@ std::string DeviceState::report_json() const {
       << ", \"cpu_writes_noted\": " << c.cpu_writes_noted << ", \"selections\": " << c.selections
       << ", \"selected\": " << c.selected << ", \"selected_bytes\": " << c.selected_bytes
       << ", \"unwritten\": " << c.unwritten << ", \"oversized\": " << c.oversized
-      << ", \"over_budget\": " << c.over_budget << ", \"arena_grows\": " << c.arena_grows
+      << ", \"over_budget\": " << c.over_budget << ", \"over_budget_bytes\": " << c.over_budget_bytes
+      << ", \"over_budget_small\": " << c.over_budget_small << ", \"arena_grows\": " << c.arena_grows
       << ", \"mirror_writes\": " << c.mirror_writes << ", \"mirror_bytes\": " << c.mirror_bytes
       << ", \"copies_dropped\": " << c.copies_dropped << ", \"table_bases\": " << c.table_bases
       << ", \"device_recoveries\": " << c.device_recoveries << "}";

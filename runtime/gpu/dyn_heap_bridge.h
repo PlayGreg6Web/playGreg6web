@@ -105,6 +105,7 @@ struct Counters {
     uint64_t gpu_writes_noted = 0, cpu_writes_noted = 0, table_bases = 0, device_recoveries = 0;
     // Selection (the last one, and how often it ran) and arena sizing.
     uint64_t selections = 0, selected = 0, selected_bytes = 0, unwritten = 0, oversized = 0, over_budget = 0;
+    uint64_t over_budget_bytes = 0, over_budget_small = 0;
     uint64_t arena_grows = 0;
     // CPU uploads mirrored into the arena, copies dropped because their resource went away.
     uint64_t mirror_writes = 0, mirror_bytes = 0, copies_dropped = 0;
@@ -168,6 +169,7 @@ private:
     bool ranges_dirty_ = true;
     uint32_t device_generation_ = 0;  // device_generation::current() the buffers' contents belong to
     bool selection_dirty_ = true;     // candidates or the written set changed since the last selection
+    bool defragged_for_selection_ = false;
     bool plan_dirty_ = false;         // the arena has work: new selection, deferred placements, stale copies
     uint64_t selection_list_ = 0;
     Plan plan_{};
