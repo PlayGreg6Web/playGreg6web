@@ -1045,6 +1045,8 @@ struct StageReflection {
     uint8_t ro_pack_direct = 0;  // `ro_pack.direct` alternates @group(3) @binding(40..) (ro_pack_direct.h)
     ReflectedStage stage = ReflectedStage::Vertex;
     bool has_mesh_output : 1 = false;
+    // mesh_output.root_len_phase: the stage reads its raw root SRVs past the view's word phase (JoinOptions).
+    bool mesh_root_len_phase : 1 = false;
     // Phase 1 lossless over-limit read-only buffer mega-packing (`ro_pack`, @group(3) @binding(5),
     // #2419, #663): set by a binding {"group": 3, "binding": 5, "kind": "read_only_storage",
     // "source": {"ro_pack": true}} and/or stage-level "ro_pack": {"group": 3, "binding": 5,
@@ -1329,6 +1331,9 @@ struct JoinOptions {
     bool binding_arrays = false;
     // First root parameter's user SGPR (0: the graphics / compute default); kMeshUserDataBase for a mesh stage.
     uint32_t user_data_base = 0;
+    // ROADMAP N2 (#3380): set from StageReflection::mesh_root_len_phase; its read-only raw root SRV
+    // joins get d3d::ShaderBinding::root_len_phase.
+    bool root_len_phase = false;
 };
 bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const std::vector<ReflectedStageRef>& stages,
                           bridge::PipelineLayoutDesc* out, std::string* report, JoinStats* stats = nullptr,

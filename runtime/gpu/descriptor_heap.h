@@ -1046,6 +1046,9 @@ struct ShaderBinding {
     // Heap-indexed through a joined index chain (gpu/dyn_index_join.h, #2419): the heap byte offset
     // is the chain's result under the draw's root arguments; the other index fields are unused. 0 = none.
     uint32_t index_chain = 0;
+    // ROADMAP N2 (#3380): a raw root SRV the stage reads past the view's word phase, carried in the
+    // low 6 bits of the bound word count (mesh_output.root_len_phase, bridge::root_phase_view_size).
+    bool root_len_phase = false;
     SamplerDesc sampler{};
 };
 
@@ -1077,7 +1080,7 @@ inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {
            a.array_index == b.array_index && a.table_parameter == b.table_parameter &&
            a.table_slot == b.table_slot && a.inline_sampler == b.inline_sampler &&
            a.unresolved_reason == b.unresolved_reason && a.index_chain == b.index_chain &&
-           std::memcmp(&a.sampler, &b.sampler, sizeof(a.sampler)) == 0;
+           std::memcmp(&a.sampler, &b.sampler, sizeof(a.sampler)) == 0 && a.root_len_phase == b.root_len_phase;
 }
 
 enum class PlanSource : uint32_t {

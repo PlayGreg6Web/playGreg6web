@@ -22,6 +22,7 @@ mod control_flow;
 mod dpp;
 mod exec_dataflow;
 mod exec_predication;
+mod dyn_heap;
 mod frag_inputs;
 mod index_chain;
 mod ir_helpers;
@@ -75,12 +76,14 @@ mod tests_tint_robust;
 mod tests_wgsl_parse_errors;
 #[cfg(test)]
 mod tests_index_chain;
+#[cfg(test)]
+mod tests_dyn_heap;
 
 pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};
 pub use crate::wave_emul::WaveEmulMode;
 
 pub use self::types::{
-    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset,
+    CbvDwordSource, CbvIndexedHeapSource, DynHeapBinding, CbvRefSource, CbvRootIndexOffset,
     DEFAULT_COMPUTE_WORKGROUP_SIZE,
     DEFAULT_DYNAMIC_CBV_VEC4_COUNT, DEFAULT_LANE_INDEXED_WINDOW, DEFAULT_MIN_CBV_VEC4_COUNT,
     FssmStageMetadata, FssmVertexInput, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT,
@@ -95,6 +98,7 @@ pub(crate) use self::types::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
     write_wgsl_vertex_inputs_json,
 };
+pub use self::dyn_heap::{DYN_HEAP_PRELUDE_WGSL, DYN_HEAP_VERSION, StageDynHeap};
 pub use self::rectlist_expand::expand_rectlist_vertex_shader;
 pub use self::srv_swizzle::{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, SrvChannel, SrvComponentMapping, SrvSwizzleOverrides};
 pub use self::wgsl_compact::compact_wgsl_temp_names;

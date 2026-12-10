@@ -467,6 +467,8 @@ inline constexpr uint32_t kRtArenaGroup = 3, kRtArenaFirstBinding = 16, kRtArena
 inline constexpr uint32_t kRtArenaFullMask = 0x3f;
 // Runtime-owned compaction buffers (reflection_parser.js RO_PACK_* / ST_SPILL_*; the guest fills them, ro_pack_bridge.h).
 inline constexpr uint32_t kRoPackGroup = 3, kRoPackBinding = 5, kStSpillGroup = 3, kStSpillBinding = 6;
+// Runtime-owned dynamic descriptor heap view (gpu/dyn_heap_bridge.h, #2419): meta 24, arena 25, ctx 26.
+inline constexpr uint32_t kDynHeapGroup = 3, kDynHeapFirstBinding = 24;
 inline constexpr uint32_t kInlineSamplerSdwords = 4;
 inline constexpr uint32_t kVisVertex = 1, kVisFragment = 2, kVisCompute = 4, kValidVisibilityMask = 7;
 
@@ -954,8 +956,9 @@ struct SourceInfo {
     enum class Kind : uint8_t {
         Table, RootConstants, RootDescriptor, StaticSampler, SamplerHeap, ResourceHeap, InlineSampler,
         CbvIndexedSamplerHeap, CbvIndexedResourceHeap, LaneIndexedSamplerHeap, LaneIndexedResourceHeap,
-        Unresolved, RtArena, RoPack, StSpill
+        Unresolved, RtArena, RoPack, StSpill, DynHeap
     } kind = Kind::Table;
+    uint32_t dyn_heap_part = 0;  // DynHeap: 0 meta, 1 arena, 2 ctx
 };
 
 inline SourceInfo parse_binding_source(const Json& src, const std::string& path, uint32_t version, const std::string& binding_kind) {
@@ -1057,6 +1060,15 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
         const Json* v = src.get("st_spill");
         if (!(v->t == Json::T::Bool && v->b)) fail("st_spill source must be true", path + ".st_spill");
         return {K::StSpill};
+    }
+    if (has(src, "dyn_heap")) {
+        const Json* v = src.get("dyn_heap");
+        if (src.o.size() != 1) fail("dyn_heap source cannot be combined with other binding source fields", path);
+        const int part = !is_str(v) ? -1 : v->s == "meta" ? 0 : v->s == "arena" ? 1 : v->s == "ctx" ? 2 : -1;
+        if (part < 0) fail("dyn_heap source must be \"meta\", \"arena\" or \"ctx\"", path + ".dyn_heap");
+        SourceInfo si{K::DynHeap};
+        si.dyn_heap_part = static_cast<uint32_t>(part);
+        return si;
     }
     if (has(src, "index_chain")) {  // unresolved plus a per-draw heap offset chain the bridge evaluates (#2419)
         if (src.o.size() != 1 || version < kStageReflectionVersionUnresolved ||
@@ -1354,6 +1366,11 @@ inline void parse_single_sidecar_stage_into(
         } else if (si.kind == SourceInfo::Kind::StSpill) {
             if (group != kStSpillGroup || binding != kStSpillBinding) fail("an st_spill binding must be group 3, binding 6", bp);
             if (sb.kind != "storage") fail("an st_spill binding must have kind \"storage\"", bp + ".kind");
+        } else if (si.kind == SourceInfo::Kind::DynHeap) {
+            if (group != kDynHeapGroup || binding != kDynHeapFirstBinding + si.dyn_heap_part)
+                fail("a dyn_heap binding must be group 3, binding 24 (meta), 25 (arena) or 26 (ctx)", bp);
+            if (sb.kind != (si.dyn_heap_part == 2 ? "uniform" : "read_only_storage"))
+                fail("a dyn_heap meta / arena binding is read_only_storage, ctx is uniform", bp + ".kind");
         }
 
         const Json* mbs = first_defined(b.get("min_binding_size_bytes"), b.get("minBindingSizeBytes"));

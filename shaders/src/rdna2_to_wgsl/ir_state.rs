@@ -134,6 +134,8 @@ pub(super) struct IrEmitter {
     pub(super) helper_rt_vec2_f32: Option<Handle<Function>>,
     pub(super) helper_pg6_load32: Option<Handle<Function>>,
     pub(super) helper_pg6_bvh_intersect: Option<Handle<Function>>,
+    /// Dynamic descriptor heap view redirects (`dyn_heap.rs`, #2419; `None` unless enabled).
+    pub(super) dyn_heap: Option<super::dyn_heap::DynHeapPlan>,
     pub(super) vgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     pub(super) sgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     /// Dedicated per-`(vgpr, lane)` `u32` locals for lossless `v_writelane_b32`/`v_readlane_b32` SGPR spills.
@@ -1886,6 +1888,7 @@ impl IrEmitter {
             helper_rt_vec2_f32: None,
             helper_pg6_load32: None,
             helper_pg6_bvh_intersect: None,
+            dyn_heap: None,
             vgpr_locals,
             sgpr_locals,
             lane_spill_locals,

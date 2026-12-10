@@ -789,6 +789,7 @@ fn parses_mesh_filename_hints_and_packs_mesh_blobs_and_manifest_with_salted_key(
                 max_vertices: 3,
                 max_primitives: 1,
                 vertex_words: 8,
+                root_len_phase: false,
             })
         );
     }

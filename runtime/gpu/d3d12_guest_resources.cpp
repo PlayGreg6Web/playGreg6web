@@ -7,6 +7,7 @@
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/reloc_eviction_policy.h"
+#include "gpu/root_descriptor_reloc.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_block_diff.h"
 #include "gpu/streamed_texture_residency.h"
@@ -70,7 +71,6 @@ TextureProbe& texture_probe() {
 }
 
 constexpr uint64_t kShadowPage = 4096;
-
 
 constexpr uint64_t kMaxWriteChunk = 1u << 20;
 constexpr uint64_t kMaxShaderBytes = 64u << 20;
@@ -3778,7 +3778,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             job.marks_vouch = marks_vouch;
             job.ever_uploaded = r.ever_uploaded;
             job.last_hash = r.last_hash;
-            job.prev_blocks = r.block_hashes;
+            job.prev_blocks.swap(r.block_hashes);  // given back when the job is applied (large ranges)
             job.tracked_written = false;
             job.buffer_id = r.buffer_id;
             job.offset = r.offset;
@@ -3973,7 +3973,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 // The bytes of a range that is not mapped in one piece go through one scratch for the whole
                 // flush (a job's bytes are encoded straight away). A buffer per job slot kept every slot's
                 // high-water size for the life of the device (~0.2 GiB untagged, #2419).
-                std::vector<uint8_t>& unmapped_bytes = flush_unmapped_bytes_;
+                std::vector<uint8_t>& unmapped_bytes = flush_sparse_.unmapped_bytes;
                 for (size_t i = 0; i < flush_storage_job_count_;) {
                     const uint64_t lo = flush_storage_jobs_[i].cpu;
                     uint64_t hi = lo + flush_storage_jobs_[i].size;
@@ -4015,7 +4015,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                                 hash_job(job, view.data());
                             }
                         }
-                        if (job.host == 0 && guest_byte_readable(job.cpu)) {
+                        if (job.host == 0 && !flush_sparse_job(flush_sparse_, encoder, job, seq, kMaxWriteChunk) &&
+                            guest_byte_readable(job.cpu)) {
                             unmapped_bytes.resize(static_cast<size_t>(job.size));
                             job.read_ok = read_guest_best_effort(job.cpu, unmapped_bytes.data(), unmapped_bytes.size());
                             if (job.read_ok) {
@@ -4051,9 +4052,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     if (job.tracked_written && job.read_ok) {
                         count_work(job.changed ? Work::FlushStorageTrackedChanged : Work::FlushStorageTrackedIdentical);
                     }
+                    r.block_hashes.swap(job.changed ? job.blocks : job.prev_blocks);
                     if (job.changed) {
                         r.last_hash = job.hash;
-                        r.block_hashes.swap(job.blocks);
                         r.ever_uploaded = true;
                         job.upload = true;
                     }
@@ -4285,7 +4286,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     if (flush_bytes_scratch_.capacity() > (uint64_t{1u} << 20)) {
         std::vector<uint8_t>().swap(flush_bytes_scratch_);
     }
-    // R13 Task 4 (#2419): trim inactive flush_storage_jobs_ vectors and large flush_unmapped_bytes_.
+    // R13 Task 4 (#2419): trim inactive flush_storage_jobs_ vectors and large flush_sparse_.unmapped_bytes.
     constexpr size_t kMaxRetainedBlockHashes = 4096;
     for (size_t i = flush_storage_job_count_; i < flush_storage_jobs_.size(); ++i) {
         std::vector<uint64_t>().swap(flush_storage_jobs_[i].prev_blocks);
@@ -4308,10 +4309,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
         flush_storage_jobs_.shrink_to_fit();
     }
     flush_storage_job_count_ = 0;
-    if (flush_unmapped_bytes_.capacity() > (size_t{1u} << 20)) {
-        std::vector<uint8_t>().swap(flush_unmapped_bytes_);
+    if (flush_sparse_.unmapped_bytes.capacity() > (size_t{1u} << 20)) {
+        std::vector<uint8_t>().swap(flush_sparse_.unmapped_bytes);
     } else {
-        flush_unmapped_bytes_.clear();
+        flush_sparse_.unmapped_bytes.clear();
     }
 }
 
@@ -4394,7 +4395,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                                      bool require_zero_offset) {
     constexpr uint64_t kStorageOffsetAlignment = 256;
     constexpr uint64_t kChunk = uint64_t{4u} << 20;
-    constexpr uint64_t kMaxBytes = uint64_t{16u} << 20;
+    constexpr uint64_t kMaxBytes = bridge::kRawRootWideBytes;  // the widest raw root window
     // A home is only handed to another range once the presents since its last use guarantee that
     // every submission that bound it is behind a Present in the packet stream (#663): the browser
     // worker applies a frame's buffer writes before that frame's draws, and a title recording one
@@ -4410,7 +4411,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     }
     const uint64_t cpu_va = cpu_address_for_gpu(va);
     uint8_t probe = 0;
-    if (!com::read_guest(cpu_va, &probe, 1)) {
+    if (size != kMaxBytes && !com::read_guest(cpu_va, &probe, 1)) {  // a wide raw root window: read_sparse_range
         return false;  // unmapped / GPU-only memory: no bytes to copy
     }
 
@@ -4435,10 +4436,40 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                    [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset,
                    require_zero_offset) && reloc_home_stats::global().note_hit();
     };
+    // A wide raw root region fits kRawRootWideBudgetBytes or replaces the least recently used one that is
+    // settled (unused for kReuseAfterPresents); otherwise it is refused before any read and the binding
+    // takes a slab. Evicting regions still in use thrashed: a 3D frame touches more than fit (N2).
+    const bool wide = size == kMaxBytes;
+    const auto wide_plan = [&](bool* allowed) {
+        uint64_t bytes = 0;
+        auto victim = storage_relocations_.end();
+        for (size_t i = 0; i < storage_wide_keys_.size();) {
+            const auto it = storage_relocations_.find(storage_wide_keys_[i]);
+            if (it == storage_relocations_.end()) {
+                storage_wide_keys_[i] = storage_wide_keys_.back();
+                storage_wide_keys_.pop_back();
+                continue;
+            }
+            bytes += it->second.slot_capacity;
+            const uint64_t used = it->second.lru_node.last_used_present;
+            if (present >= used + kReuseAfterPresents &&
+                (victim == storage_relocations_.end() || used < victim->second.lru_node.last_used_present)) {
+                victim = it;
+            }
+            ++i;
+        }
+        *allowed = bytes + need <= kRawRootWideBudgetBytes || victim != storage_relocations_.end();
+        return bytes + need <= kRawRootWideBudgetBytes ? storage_relocations_.end() : victim;
+    };
     {
         std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
         if (take_hit()) {
             return true;
+        }
+        bool allowed = true;
+        if (wide && (wide_plan(&allowed), !allowed)) {
+            count_work(Work::StorageWideRefused);
+            return false;
         }
     }
 
@@ -4449,7 +4480,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // then marked hash_next_flush.
     const uint64_t flush_epoch_before = flush_epoch_.load(std::memory_order_acquire);
     std::vector<uint8_t> bytes(static_cast<size_t>(size), 0);
-    if (!read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
+    if (!(size == kMaxBytes && storage_sparse_sync::read_sparse_range(cpu_va, size, bytes.data())) && !read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
         return false;
     }
     std::vector<uint64_t> init_blocks;
@@ -4464,6 +4495,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
     if (take_hit()) {
         return true;  // another thread placed the same range meanwhile
+    }
+    bool wide_allowed = true;
+    const auto wide_victim = wide ? wide_plan(&wide_allowed) : storage_relocations_.end();
+    if (!wide_allowed) {
+        count_work(Work::StorageWideRefused);
+        return false;
     }
     count_work(Work::StorageRelocationMisses);
     reloc_policy_stats_.note_miss(
@@ -4518,8 +4555,15 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         return reloc_policy::over_hard_bound(storage_relocations_.size(), storage_relocation_bytes_, need,
                                              kHardMaxEntries, kHardMaxBytes);
     };
-    if (reloc_policy::over_soft_bound(storage_relocations_.size(), storage_relocation_bytes_, need) ||
-        over_hard_bound()) {
+    if (wide_victim != storage_relocations_.end()) {
+        // The settled wide region's buffer (same capacity) is handed to the new one.
+        target_buf = wide_victim->second.buffer_id;
+        target_off = wide_victim->second.offset;
+        target_cap = wide_victim->second.slot_capacity;
+        prior_dirty_end = dirty_tracker.lookup_dirty_end(this, target_buf, target_off, target_cap);
+        erase_entry(wide_victim, reloc_policy::EvictReason::SoftBytes);
+    } else if (reloc_policy::over_soft_bound(storage_relocations_.size(), storage_relocation_bytes_, need) ||
+               over_hard_bound()) {
         const bool forced = over_hard_bound();
         const auto settled = [&](const StorageLru::Node& n) {
             return forced || present >= n.last_used_present + kReuseAfterPresents;
@@ -4648,6 +4692,9 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     storage_relocation_lru_.push_back(&placed->second.lru_node, &placed->second, present, target_cap, dedicated);
     storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
     storage_relocation_bytes_ += target_cap;
+    if (wide) {
+        storage_wide_keys_.push_back(key);
+    }
     reloc_home_stats::global().note_miss(storage_relocations_, placed, uploaded_bytes, storage_relocation_bytes_);
     if (!dedicated) {
         ++storage_relocation_chunk_live_[target_buf];
@@ -4711,155 +4758,6 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     *buffer_id = target_buf;
     *offset = target_off;
     return true;
-}
-
-size_t Device::relocated_storage_count() const {
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    return storage_relocations_.size();
-}
-
-uint64_t Device::relocated_storage_bytes() const {
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    return storage_relocation_bytes_;
-}
-
-uint64_t Device::relocated_storage_dedicated_bytes() const {
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    return storage_relocation_lru_.dedicated_bytes();
-}
-
-size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& out) {
-    if (cur_present < kStorageColdIdlePresents ||
-        storage_dedicated_bytes_.load(std::memory_order_relaxed) <= kStorageColdSoftBudgetBytes) {
-        return 0;
-    }
-
-    bridge_->advance_present_frame(presents(), out);
-
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    if (storage_relocation_lru_.dedicated_bytes() <= kStorageColdSoftBudgetBytes) {
-        storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
-        return 0;
-    }
-
-    std::array<StorageLru::Node*, kStorageColdMaxVictimsPerPresent> victims{};
-    const size_t victim_count = storage_relocation_lru_.select_cold_dedicated(
-        cur_present, kStorageColdIdlePresents, kStorageColdSoftBudgetBytes, kStorageColdTargetBudgetBytes,
-        victims.data(), victims.size(),
-        [this](const StorageLru::Node& n) {
-            const uint32_t id = n.entry->buffer_id;
-            return !bridge_->is_resource_used_in_frame(id) && !bridge_->is_resource_recorded(id);
-        });
-    if (victim_count == 0) {
-        return 0;
-    }
-
-    std::array<uint32_t, kStorageColdMaxVictimsPerPresent> victim_ids{};
-    size_t erased_count = 0;
-    for (size_t i = 0; i < victim_count; ++i) {
-        RelocatedStorage* entry = victims[i]->entry;
-        const auto it = storage_relocations_.find(RelocatedStorageKey{entry->va, entry->size, entry->dedicated});
-        if (it == storage_relocations_.end() || !it->second.dedicated) {
-            continue;
-        }
-        const uint32_t old_id = it->second.buffer_id;
-        victim_ids[erased_count++] = old_id;
-        storage_relocation_lru_.erase(&it->second.lru_node);
-        storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
-        const uint64_t hkey = storage_home_key(old_id, it->second.offset);
-        storage_home_index_.erase(hkey);
-        storage_home_spans_.erase(hkey);
-        storage_page_index_.remove(&it->second);
-        crosscheck_storage_.erase(&it->second);
-        storage_unprimed_.erase(&it->second);
-        storage_slot_tracker_.erase(&it->second);
-        reloc_policy_stats_.note_eviction(it->second.va, reloc_policy::EvictReason::ColdReclaim);
-        reloc_home_stats::global().note_evict(it->first.va, it->first.size, true, reloc_policy::EvictReason::ColdReclaim);
-        storage_relocations_.erase(it);
-        relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
-    }
-    storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
-    if (erased_count == 0) {
-        return 0;
-    }
-
-    const std::span<const uint32_t> ids(victim_ids.data(), erased_count);
-    storage_relocation_buffers_.erase(
-        std::remove_if(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(),
-                       [ids](uint32_t id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); }),
-        storage_relocation_buffers_.end());
-    {
-        std::unique_lock<std::shared_mutex> id_lock(storage_home_ids_mutex_);
-        for (const uint32_t id : ids) {
-            storage_home_ids_.erase(id);
-        }
-    }
-    bridge_->unregister_resources(ids);
-    for (const uint32_t id : ids) {
-        bridge_->destroy_or_defer_resource(id, out);
-        reloc_policy::global_slot_dirty_tracker().clear_buffer(this, id);
-    }
-    return erased_count;
-}
-
-size_t Device::relocated_storage_chunk_count() const {
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    const size_t dedicated = storage_relocation_lru_.dedicated_size();
-    return storage_relocation_buffers_.size() >= dedicated ? storage_relocation_buffers_.size() - dedicated : 0;
-}
-
-bool Device::storage_relocation_home(uint32_t buffer_id) const {
-    std::shared_lock<std::shared_mutex> lock(storage_home_ids_mutex_);
-    return storage_home_ids_.count(buffer_id) != 0;
-}
-
-void Device::note_storage_home_buffer(uint32_t buffer_id, bool live) {
-    std::unique_lock<std::shared_mutex> lock(storage_home_ids_mutex_);
-    if (live) {
-        storage_home_ids_.insert(buffer_id);
-    } else {
-        storage_home_ids_.erase(buffer_id);
-    }
-}
-
-bool Device::storage_homes_unmoved(const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch) {
-    if (count == 0) {
-        return true;
-    }
-    const uint64_t present = present_epoch();
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    const auto find_home = [&](uint32_t buf_id, uint64_t off) -> RelocatedStorage* {
-        const uint64_t key = storage_home_key(buf_id, off);
-        if (const auto exact = storage_home_index_.find(key); exact != storage_home_index_.end()) {
-            return &exact->second->second;
-        }
-        auto it = storage_home_spans_.upper_bound(key);
-        if (it != storage_home_spans_.begin()) {
-            --it;
-            RelocatedStorage& rs = it->second->second;
-            if (rs.buffer_id == buf_id && off >= rs.offset && off - rs.offset < rs.size) {
-                return &rs;
-            }
-        }
-        return nullptr;
-    };
-    for (size_t i = 0; i < count; ++i) {
-        const RelocatedStorage* rs = find_home(homes[i].first, homes[i].second);
-        if (rs == nullptr || rs->created_epoch > since_epoch) {
-            return false;  // evicted, or handed to another range since: resolve again
-        }
-    }
-    // Same LRU bookkeeping as a hit in relocate_storage_buffer (the #663 reuse guard counts it).
-    for (size_t i = 0; i < count; ++i) {
-        if (RelocatedStorage* rs = find_home(homes[i].first, homes[i].second)) {
-            touch_storage_lru(*rs, present);
-        }
-    }
-    return true;
-}
-
-void Device::touch_storage_lru(RelocatedStorage& r, uint64_t present) {
-    storage_relocation_lru_.touch(&r.lru_node, present);
 }
 
 bool Device::relocate_ia_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id, uint64_t* offset) {

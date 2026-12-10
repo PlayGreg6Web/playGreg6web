@@ -3637,6 +3637,7 @@ mod tests_mesh_export_and_mimg {
                 max_vertices: 1,
                 max_primitives: 1,
                 vertex_words: 4,
+                root_len_phase: false,
             }
         );
         let record_words = layout.group_record_words() as usize;

@@ -289,6 +289,7 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             WgslBindingSource::StSpill => Self::StSpill,
             // The pack's reflection carries the chain (tools/stage_reflection_sidecar.py); here unresolved.
             WgslBindingSource::IndexChain(_) => Self::Unresolved { reason: Some("dynamic_offset_unbounded".into()) },
+            WgslBindingSource::DynHeap(_) => Self::Unresolved { reason: Some("dyn_heap".into()) }, // pack reflection carries it
         }
     }
 }
@@ -3452,5 +3453,6 @@ fn parse_sidecar_mesh_output(val: &SidecarJson) -> Result<MeshOutputLayout, Stri
         max_vertices,
         max_primitives,
         vertex_words,
+        root_len_phase: matches!(val.get("root_len_phase"), Some(SidecarJson::Bool(true))),
     })
 }
