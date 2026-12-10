@@ -456,12 +456,15 @@ void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescr
                                                 uint64_t total_bytes, bool fast_sync) {
     auto state = std::make_shared<PendingPipe>();
     std::shared_ptr<ReplayCapture> cap = replay_capture(nullptr, &cd);
-    if (join_replay(cap, state)) {
+    // Diagnosis (#3380, NVIDIA hang at a compute pipeline's first indirect dispatch): PG6_SYNC_COMPUTE_PIPES=1
+    // creates every compute pipeline synchronously, never through a replayed or asynchronous creation.
+    static const bool force_sync = std::getenv("PG6_SYNC_COMPUTE_PIPES") != nullptr;
+    if (!force_sync && join_replay(cap, state)) {
         e->pending = std::move(state);
         ++stats.async_pipelines;
         return;
     }
-    if (fast_sync) {
+    if (fast_sync || force_sync) {
         if (!created_valid([&] {
                 SyncCompileScope compiling;
                 e->pipeline = device.CreateComputePipeline(&cd);

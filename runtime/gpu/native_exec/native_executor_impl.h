@@ -600,6 +600,8 @@ struct NativeExecutor::Impl {
     };
     static constexpr size_t kDredSubmits = 256;
     bool dred_on = false;
+    wgpu::Buffer zero_args_buffer;  // PG6_INDIRECT_ZERO_ARGS (diagnosis): {0, 0, 0} for every indirect dispatch
+    WGPUDevice zero_args_device = nullptr;
     std::vector<DredIndirect> dred_open;
     std::vector<DredSubmit> dred_submits;  // oldest first
     void dred_note_indirect(bool compute, uint32_t pipeline, uint32_t buffer, uint64_t offset);

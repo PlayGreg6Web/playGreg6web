@@ -1,5 +1,7 @@
 // NativeExecutor::Impl translation unit: native_exec_pass_encode.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include <cstdlib>
+#include <cstring>
 
 namespace playgta6::gpu::native_exec {
 
@@ -372,12 +374,39 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         if (in->kind == 2) {
             if (dispatch_pipeline_skipped(e)) return;
             if (!options.watch_dispatch.empty()) watch_dispatch_call(e, &it->second.buffer, in->offset, nullptr, nullptr);
+            // Diagnosis (#3380): PG6_INDIRECT_OWN_PASS=1 begins a new compute pass for each indirect dispatch, so
+            // the clamp kernel's write of its arguments and the ExecuteIndirect read are in different passes.
+            static const bool own_pass = std::getenv("PG6_INDIRECT_OWN_PASS") != nullptr;
+            if (own_pass && e.cpass) {
+                e.splitting_compute = true;
+                e.end_segment();
+                e.splitting_compute = false;
+                e.resume_compute(true, e.cpass_key);
+            }
             if (!prepare_dispatch(e)) {
                 note_mesh_output_dispatch(e, false);
                 return;
             }
-            e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
-            if (dred_on) dred_note_indirect(true, e.active_compute.value_or(0), in->id, in->offset);
+            // Diagnosis (#3380): PG6_INDIRECT_ZERO_ARGS=1 points every indirect dispatch at a constant {0, 0, 0}
+            // the GPU never writes, instead of the clamp kernel's output.
+            static const bool zero_args = std::getenv("PG6_INDIRECT_ZERO_ARGS") != nullptr;
+            if (zero_args && zero_args_device != device.Get()) {  // (again after a device loss)
+                zero_args_device = device.Get();
+                wgpu::BufferDescriptor zd{};
+                zd.size = 16;
+                zd.usage = wgpu::BufferUsage::Indirect | wgpu::BufferUsage::CopyDst;
+                zd.mappedAtCreation = true;
+                zero_args_buffer = device.CreateBuffer(&zd);
+                std::memset(zero_args_buffer.GetMappedRange(), 0, 16);
+                zero_args_buffer.Unmap();
+            }
+            // PG6_INDIRECT_SKIP=1: no ExecuteIndirect at all (the same work as zero args, without the command).
+            static const bool skip_indirect = std::getenv("PG6_INDIRECT_SKIP") != nullptr;
+            if (skip_indirect) {
+                // nothing
+            } else if (zero_args) e.cpass.DispatchWorkgroupsIndirect(zero_args_buffer, 0);
+            else e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
+            if (dred_on && !skip_indirect) dred_note_indirect(true, e.active_compute.value_or(0), in->id, in->offset);
             note_mesh_output_dispatch(e, true);
             ++stats.dispatches;
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
