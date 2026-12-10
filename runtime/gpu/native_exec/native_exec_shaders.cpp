@@ -1,6 +1,10 @@
 // NativeExecutor::Impl translation unit: native_exec_shaders.cpp
 #include "gpu/native_exec/native_executor_impl.h"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
 namespace playgta6::gpu::native_exec {
 
 void NativeExecutor::Impl::note_compute_hash(uint32_t id, const ShaderEntry& cs) {
@@ -170,8 +174,50 @@ std::optional<std::string> NativeExecutor::Impl::pack_text(const std::shared_ptr
             *hit = shift_wgsl_group0_bindings(*hit, e.group0_binding_shift);
         }
         maybe_inject_rt_bvh_prelude(*hit, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &*hit);
+        hiz_force_stores(e.hash, &*hit);
     }
     return hit;
+}
+
+// #3404 debug (opt-in A/B): PG6_HIZ_FORCE = <float> with PG6_HIZ_CS = "hex[,hex]" makes every textureStore of
+// those compute shaders (the HiZ pyramid builders) write that constant, e.g. the "never occluded" depth.
+void NativeExecutor::Impl::hiz_force_stores(uint64_t hash, std::string* code) {
+    static const std::string value = [] {
+        const char* v = std::getenv("PG6_HIZ_FORCE");
+        return v && *v ? std::to_string(std::strtod(v, nullptr)) + "f" : std::string();
+    }();
+    static const std::vector<uint64_t> hashes = [] {
+        std::vector<uint64_t> out;
+        const char* v = std::getenv("PG6_HIZ_CS");
+        for (const char* at = v ? v : ""; *at;) {
+            char* end = nullptr;
+            const uint64_t h = std::strtoull(at, &end, 16);
+            if (end == at) break;
+            out.push_back(h);
+            at = *end == ',' ? end + 1 : end;
+        }
+        return out;
+    }();
+    if (value.empty() || std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) return;
+    std::string out;
+    size_t at = 0, n = 0;
+    while (at < code->size()) {
+        size_t eol = code->find('\n', at);
+        if (eol == std::string::npos) eol = code->size();
+        std::string line = code->substr(at, eol - at);
+        const size_t ts = line.find("textureStore(");
+        const size_t v4 = line.rfind(", vec4<f32>(");
+        if (ts != std::string::npos && v4 != std::string::npos && v4 > ts) {
+            line = line.substr(0, v4) + ", vec4<f32>(" + value + "));";
+            ++n;
+        }
+        out += line;
+        if (eol < code->size()) out += '\n';
+        at = eol + 1;
+    }
+    std::fprintf(stderr, "[hiz-force] cs %016llx: %zu store(s) -> %s\n", static_cast<unsigned long long>(hash), n,
+                 value.c_str());
+    *code = std::move(out);
 }
 
 void NativeExecutor::Impl::materialize_on_worker(const wgpu::Device& device, const std::shared_ptr<WgslPack>& pk, ShaderEntry& e) {

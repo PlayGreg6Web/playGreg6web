@@ -1,6 +1,9 @@
 // NativeExecutor::Impl translation unit: native_exec_dump_probe.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
 
+#include <algorithm>
+#include <cstdlib>
+
 namespace playgta6::gpu::native_exec {
 
 DumpCounters NativeExecutor::Impl::dump_counters_now() const {
@@ -77,8 +80,42 @@ void NativeExecutor::Impl::dump_note_run_end(wgpu::CommandEncoder& enc) {
     dump_run_storage.clear();
 }
 
+bool NativeExecutor::Impl::dump_cs_wanted(bool dispatch, uint64_t hash) {
+    if (!dump_cs_filter_read) {
+        dump_cs_filter_read = true;
+        if (const char* v = std::getenv("PG6_DUMP_CS")) {
+            for (const char* at = v; *at;) {
+                char* end = nullptr;
+                const uint64_t h = std::strtoull(at, &end, 16);
+                if (end == at) break;
+                dump_cs_filter.push_back(h);
+                at = *end == ',' ? end + 1 : end;
+            }
+        }
+    }
+    if (dump_cs_filter.empty()) return true;
+    return dispatch && std::find(dump_cs_filter.begin(), dump_cs_filter.end(), hash) != dump_cs_filter.end();
+}
+
+std::string NativeExecutor::Impl::dump_twin_label(const void* view) {
+    for (const auto& [id, t] : textures) {
+        for (const TextureEntry::TwinView& tv : t.twin_views) {
+            if (tv.view.Get() != view) continue;
+            const uint32_t k = tv.slot;
+            const TwinSlot* slot = k < kDepthReadCount                 ? &t.twins[k]
+                                   : k == uint32_t{kDepthReadCount}      ? &t.norm_twin
+                                   : k == uint32_t{kDepthReadCount} + 1u ? &t.float_depth_twin
+                                                                         : &t.rgb9e5_twin;
+            return "(twin" + std::to_string(id) + "k" + std::to_string(k) + "m" + std::to_string(tv.desc.baseMipLevel) +
+                   "+" + std::to_string(tv.desc.mipLevelCount) + (slot->gen != t.depth_gen ? " STALE" : "") + ")";
+        }
+    }
+    return {};
+}
+
 void NativeExecutor::Impl::dump_note_dispatch(const Encoder& e) {
     if (!dump_wanted_now()) return;
+    if (!dump_cs_wanted(true, e.active_compute ? compute_hash_of(*e.active_compute) : 0)) return;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
         if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
         for (const ResUse& u : e.want[g].usage->m.uses) {

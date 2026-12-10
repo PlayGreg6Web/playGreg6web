@@ -393,6 +393,13 @@ struct NativeExecutor::Impl {
     std::vector<std::pair<TargetRef, uint32_t>> dump_sampled;  // textures the frame's work bound (first use: passes begun)
     std::unordered_map<const void*, uint32_t> dump_tex_ids;  // texture handle -> stream id (rebuilt on a miss)
     uint32_t dump_tex_id(const void* h);
+    // #3404 debug (opt-in): PG6_DUMP_CS = "hex[,hex]" limits a dumped frame's storage / bound texture copies to the
+    // dispatches of those compute shaders (the HiZ pyramid and the cull stages reading it).
+    std::vector<uint64_t> dump_cs_filter;
+    bool dump_cs_filter_read = false;
+    bool dump_cs_wanted(bool dispatch, uint64_t hash);
+    // " twin of <id> slot <k>" (+ " STALE" when its depth moved on) for a view of a depth / norm16 twin.
+    std::string dump_twin_label(const void* view);
     template <class Enc>
     void dump_note_work(const Enc& e, bool dispatch, const std::string& args = {}) {
         if (!dump_wanted_now() || dump_work.size() >= 4000) return;
@@ -427,7 +434,10 @@ struct NativeExecutor::Impl {
                     const void* th = mit != view_meta.end() ? mit->second.tex.Get() : nullptr;
                     const uint32_t id = th ? dump_tex_id(th) : 0;
                     item = "b" + std::to_string(be.binding) + "=tex" + (id ? std::to_string(id) : std::string("?"));
-                    if (id && mit != view_meta.end()) {
+                    if (id && mit != view_meta.end() && (mit->second.base_mip || mit->second.mip_count != 1))
+                        item += "m" + std::to_string(mit->second.base_mip) + "+" + std::to_string(mit->second.mip_count);
+                    if (!id) item += dump_twin_label(be.textureView.Get());
+                    if (id && mit != view_meta.end() && dump_cs_wanted(dispatch, hash)) {
                         const TargetRef r{id, false, mit->second.base_mip, mit->second.base_layer};
                         bool seen = false;
                         for (const auto& [sr, sa] : dump_sampled) seen = seen || (sr.id == r.id && sr.mip == r.mip && sr.layer == r.layer);
@@ -831,6 +841,7 @@ struct NativeExecutor::Impl {
     static const char* stage_name_of(uint32_t stage);
     static std::string dawn_wgsl(std::string_view text);
     static std::optional<std::string> pack_text(const std::shared_ptr<WgslPack>& pk, const ShaderEntry& e);
+    static void hiz_force_stores(uint64_t hash, std::string* code);  // PG6_HIZ_FORCE (#3404 debug)
     static void materialize_on_worker(const wgpu::Device& device, const std::shared_ptr<WgslPack>& pk, ShaderEntry& e);
     bool shader_on_worker(const ShaderRef& e);
     // Waits on `shader_workers` while pumping Dawn `ProcessEvents()` in short slices so finished
