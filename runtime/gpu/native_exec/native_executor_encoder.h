@@ -228,6 +228,10 @@ struct NativeExecutor::Impl::Encoder {
     uint32_t cpass_dispatches = 0;
     uint64_t cpass_key = 0;  // its timing key: every part of it is timed under this key (estimate = parts x average part)
     bool splitting_compute = false;
+    // spill_isolate: the open compute pass was begun by a spill split and holds no dispatch yet (any other pass
+    // end clears it); the last dispatch was spill-heavy and so is the next one (no split between them).
+    bool spill_fresh = false;
+    bool spill_heavy_run = false;
     void note_pass_timing(bool timed, uint64_t key);
     // gpu_time_split: the open per-pipeline segment of the active pass (its end query, key and kind).
     bool seg_open = false;

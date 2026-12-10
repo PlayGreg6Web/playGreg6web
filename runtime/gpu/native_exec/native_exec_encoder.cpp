@@ -267,6 +267,7 @@ void NativeExecutor::Impl::Encoder::set_continuation(const wgpu::RenderPassColor
 }
 
 void NativeExecutor::Impl::Encoder::end_segment() {
+    spill_fresh = false;
     seg_close();
     occ_seg_close();
     const bool was_compute = static_cast<bool>(cpass);
