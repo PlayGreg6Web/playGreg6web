@@ -310,6 +310,7 @@ struct DStorageStats {
     uint64_t physical_page_requests = 0;  // requests with DestinationIsPhysicalPages (option bit 21)
     uint64_t bcpack_requests = 0;  // BCPack requests (option bits 1-4)
     uint64_t bcpack_decoded = 0;   // ... unpacked into their destination (needs the user's tables)
+    uint64_t bcpack_placeholder = 0;  // ... filled with placeholder blocks instead (PG6_BCPACK_PLACEHOLDER, no tables)
 };
 
 DStorageStats dstorage_stats();

@@ -48,6 +48,7 @@
 #include "gpu/indirect_writer_trace.h"
 #include "os/host_memory.h"
 #include "os/host_sleep.h"
+#include "os/io_timeline.h"
 #include "os/runtime_thread_counter.h"
 #include "guest/fault_context.h"
 #include "os/thread_name.h"
@@ -3821,6 +3822,22 @@ std::string build_report() {
          (g_parity_hard_stop.load(std::memory_order_relaxed) ? "true" : "false") +
          ", \"peaks\": " + g_parity_peaks.json() + "},\n";
     o += "  \"budget_series\": " + g_budget_series.json() + ",\n";
+    {
+        // DirectStorage totals and the per-second I/O timeline (os/io_timeline.h), as the browser report has them:
+        // whether the title's streaming keeps going and which requests fail.
+        const os::scarlett::guest_api::DStorageStats ds = os::scarlett::guest_api::dstorage_stats();
+        o += "  \"dstorage\": {\"requests_submitted\": " + std::to_string(ds.requests_submitted) +
+             ", \"requests_completed\": " + std::to_string(ds.requests_completed) +
+             ", \"requests_failed\": " + std::to_string(ds.requests_failed) +
+             ", \"requests_cancelled\": " + std::to_string(ds.requests_cancelled) +
+             ", \"bytes_delivered\": " + std::to_string(ds.bytes_delivered) +
+             ", \"file_reads\": " + std::to_string(ds.file_reads) +
+             ", \"decompressed_requests\": " + std::to_string(ds.decompressed_requests) +
+             ", \"bcpack_requests\": " + std::to_string(ds.bcpack_requests) +
+             ", \"bcpack_decoded\": " + std::to_string(ds.bcpack_decoded) +
+             ", \"bcpack_placeholder\": " + std::to_string(ds.bcpack_placeholder) + "},\n";
+        o += "  \"io_timeline\": " + os::io_timeline::json() + ",\n";
+    }
     o += "  \"wasm_threads\": " + g_wasm_thread_peaks.json() + ",\n";
     if (os::win32::park_probe_min_timeout_ms() != 0) {
         o += "  \"park_probe\": " + g_park_probe.json() + ",\n";
@@ -4363,6 +4380,7 @@ private:
             const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage, exact_wasm);
             g_parity_peaks.observe(sample, elapsed_ms(), current_milestone_name());
             observe_budget_series(mem);
+            os::io_timeline::maybe_sample();  // a quiet second still gets its row
             const BrowserParityBreach breach = check_browser_parity_limits(sample, hard_stop_);
             if (breach.exceeded && !hard_stop_) {
                 // Report only: one log line per metric; the peaks record the first crossing.

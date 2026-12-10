@@ -34,8 +34,8 @@ struct Totals {
     uint64_t file_inflight_peak = 0;  // peak reads in flight since the previous sample (not a running total)
 };
 
-// Rows past this many are dropped (a 10 minute boot is 600; the early rows are the ones a load analysis needs).
-constexpr size_t kMaxRows = 600;
+// Rows past this many are dropped (a 20 minute boot is 1200; the early rows are the ones a load analysis needs).
+constexpr size_t kMaxRows = 1200;
 constexpr int64_t kIntervalMs = 1000;
 
 class Series {

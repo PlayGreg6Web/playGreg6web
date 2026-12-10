@@ -10,6 +10,7 @@
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -238,6 +239,7 @@ struct Counters {
     std::atomic<uint64_t> physical_page_requests{0};
     std::atomic<uint64_t> bcpack_requests{0};  // all BCPack requests (option bits 1-4)
     std::atomic<uint64_t> bcpack_decoded{0};   // ... of which unpacked into their destination
+    std::atomic<uint64_t> bcpack_placeholder{0};  // ... of which filled with placeholder blocks (no tables)
     std::atomic<uint64_t> stale_window_writes{0};  // direct writes the window no longer showed (#2419)
 
     std::atomic<uint32_t> worker_threads{1};
@@ -256,6 +258,35 @@ struct Counters {
 Counters& counters() {
     static Counters c;
     return c;
+}
+
+// Opt-in (PG6_BCPACK_PLACEHOLDER=1), diagnostics only: without BCPack tables, complete BCPack requests with S_OK
+// and a destination of uniform mid-grey blocks instead of failing them E_NOTIMPL, to see what the title streams
+// when its texture loads succeed. The blocks are all the same, so any tiling of the destination shows the same.
+bool bcpack_placeholder_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("PG6_BCPACK_PLACEHOLDER");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+
+// One mid-grey block of BCPack mode `bc` (1 BC1, 3 BC3, 4 BC4, 5 BC5, 6 BC6H, 7 BC7); 0 bytes for other modes.
+size_t bcpack_placeholder_block(uint32_t bc, uint8_t out[16]) {
+    static constexpr uint8_t kBc1[8] = {0x10, 0x84, 0x10, 0x84, 0, 0, 0, 0};  // both endpoints 0x8410, index 0
+    static constexpr uint8_t kBc4[8] = {0x80, 0x80, 0, 0, 0, 0, 0, 0};        // both endpoints 128, index 0
+    // Mode 6, colour endpoints 64 (128 with p-bit 0), alpha endpoints 127 (254), all indices 0.
+    static constexpr uint8_t kBc7[16] = {0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0xff, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::memset(out, 0, 16);
+    switch (bc) {
+        case 1: std::memcpy(out, kBc1, 8); return 8;
+        case 3: out[0] = 0xff; out[1] = 0xff; std::memcpy(out + 8, kBc1, 8); return 16;  // opaque alpha block
+        case 4: std::memcpy(out, kBc4, 8); return 8;
+        case 5: std::memcpy(out, kBc4, 8); std::memcpy(out + 8, kBc4, 8); return 16;
+        case 6: return 16;  // mode 1 with zero endpoints: black
+        case 7: std::memcpy(out, kBc7, 16); return 16;
+        default: return 0;
+    }
 }
 
 // How a delivery wrote its destination (xmem_ring DsBegin / DsEnd `d`).
@@ -3026,6 +3057,24 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items) {
                          std::to_string(r.destination_size) + " bytes, request '" + name + "'); " + why +
                          ", failing with E_NOTIMPL (BCPack request " + std::to_string(n) + ")");
                 }
+                if (tables == nullptr && bcpack_placeholder_enabled()) {
+                    uint8_t block[16];
+                    const size_t bb = bcpack_placeholder_block(opts.bcpack_mode, block);
+                    if (bb != 0 && r.destination_size != 0 && r.destination_size % bb == 0) {
+                        reader.scratch.resize(r.destination_size);
+                        uint8_t* fill = reader.scratch.data();
+                        for (size_t off = 0; off < r.destination_size; off += bb) {
+                            std::memcpy(fill + off, block, bb);
+                        }
+                        const HResult hr = write_destination(r, fill, r.destination_size);
+                        if (!gdk::failed(hr)) {
+                            counters().bcpack_placeholder.fetch_add(1, std::memory_order_relaxed);
+                            counters().bytes_delivered.fetch_add(r.destination_size, std::memory_order_relaxed);
+                        }
+                        tracker_.mark_completed_upfront(i, hr);
+                        continue;
+                    }
+                }
                 tracker_.mark_completed_upfront(i, com::E_NOTIMPL_HR);
                 continue;
             }
@@ -3671,6 +3720,7 @@ DStorageStats dstorage_stats() {
     s.physical_page_requests = c.physical_page_requests.load();
     s.bcpack_requests = c.bcpack_requests.load();
     s.bcpack_decoded = c.bcpack_decoded.load();
+    s.bcpack_placeholder = c.bcpack_placeholder.load();
     return s;
 }
 
@@ -3804,6 +3854,7 @@ void reset_xbox_scarlett_guest() {
     c.physical_page_requests = 0;
     c.bcpack_requests = 0;
     c.bcpack_decoded = 0;
+    c.bcpack_placeholder = 0;
     c.worker_threads = 1;
     c.burst_worker_limit = kDefaultBurstWorkerLimit;
     c.read_batch_depth = kDefaultReadBatchDepth;
