@@ -2130,17 +2130,6 @@ void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const
     }
 }
 
-bool Device::storage_home_range(uint32_t buffer_id, uint64_t offset, uint64_t* va, uint64_t* size) const {
-    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    const auto found = storage_home_index_.find(storage_home_key(buffer_id, offset));
-    if (found == storage_home_index_.end()) {
-        return false;
-    }
-    *va = found->second->second.va;
-    *size = found->second->second.size;
-    return true;
-}
-
 bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
     return gpu_address != 0 && com::read_guest(device_.cpu_address_for_gpu(gpu_address), out, bytes);
 }

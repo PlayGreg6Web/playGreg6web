@@ -191,6 +191,7 @@ bool CommandListBridge::emit_home_copies_list(std::span<const storage_home_reloc
             freshness.note_copy_out();
             freshness.invalidate_real_except(c.real_id, c.home_id, c.home_offset, c.real_offset, c.bytes);
             freshness.mark_fresh(c.home_id, c.home_offset, c.real_id, c.real_offset, c.bytes);
+            device_.note_dyn_heap_gpu_write(c.real_id);
         }
         if (record_writeback) {
             ++stats_.home_writebacks;
@@ -376,6 +377,7 @@ bool CommandListBridge::CopyBuffer(uint32_t dst_id, uint64_t dst_offset, uint32_
     }
     const uint32_t pins[4] = {params_ring, src_id, dst_id, copy_bg};
     note_recorded_resources(std::span<const uint32_t>(pins, 4));
+    device_.note_dyn_heap_gpu_write(dst_id);
     return true;
 }
 

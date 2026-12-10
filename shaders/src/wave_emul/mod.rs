@@ -155,10 +155,12 @@
 //! wgsl::write_string -> prepend WaveLoweringReport::wgsl_preamble`. Blockers convert into the
 //! existing [`CompatAudit`] report via `to_compat_audit`.
 
-mod ir_analysis;
-pub(crate) use ir_analysis::{
-    barriers_are_workgroup_uniform, drop_unproven_barriers, split_paired_branch_barriers,
+mod barrier_uniformize;
+pub(crate) use barrier_uniformize::{
+    split_paired_branch_barriers, uniformize_and_split_barriers,
 };
+mod ir_analysis;
+pub(crate) use ir_analysis::{barriers_are_workgroup_uniform, drop_unproven_barriers};
 mod ir_helpers;
 mod ir_materialize;
 mod ir_plan;

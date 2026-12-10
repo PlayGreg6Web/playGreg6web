@@ -618,6 +618,8 @@ public:
     void unregister_resources(std::span<const uint32_t> resource_ids);
     // CPU upload into buffer `resource_id` at `offset`: updates dyn_heap write log & arena mirror (off: 1 relaxed load).
     void note_buffer_upload(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes, CommandEncoder& encoder);
+    // GPU-side write (CopyBufferRegion / CopyResource / home write-back) into `resource_id` for dyn_heap.
+    void note_dyn_heap_gpu_write(uint32_t resource_id);
     // Shader identity (D3D12GraphicsPsoDesc::vs/ps/cs) -> CreateShaderModule id.
     void register_shader_module(uint64_t shader_identity, uint32_t module_id);
     // Layout for a shader combination: (vs, ps) for graphics, (cs, 0) for compute.

@@ -152,6 +152,28 @@ bool Device::storage_homes_unmoved(const std::pair<uint32_t, uint64_t>* homes, s
     return true;
 }
 
+bool Device::storage_home_range(uint32_t buffer_id, uint64_t offset, uint64_t* va, uint64_t* size) const {
+    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    const uint64_t key = storage_home_key(buffer_id, offset);
+    if (const auto found = storage_home_index_.find(key); found != storage_home_index_.end()) {
+        *va = found->second->second.va;
+        *size = found->second->second.size;
+        return true;
+    }
+    auto it = storage_home_spans_.upper_bound(key);
+    if (it != storage_home_spans_.begin()) {
+        --it;
+        const RelocatedStorage& rs = it->second->second;
+        if (rs.buffer_id == buffer_id && offset >= rs.offset && offset - rs.offset < rs.size) {
+            const uint64_t delta = offset - rs.offset;
+            *va = rs.va + delta;
+            *size = rs.size - delta;
+            return true;
+        }
+    }
+    return false;
+}
+
 void Device::touch_storage_lru(RelocatedStorage& r, uint64_t present) {
     storage_relocation_lru_.touch(&r.lru_node, present);
 }

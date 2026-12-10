@@ -173,7 +173,7 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
             ++unwritten;  // nothing wrote it: it reads 0 resident or not
             continue;
         }
-        if (align_up(c.bytes, kArenaAlign) > budget / 4u) {
+        if (align_up(c.bytes, kArenaAlign) > budget / 2u) {
             ++oversized;
             continue;
         }
@@ -182,10 +182,12 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
     // Most recently written first (the per-frame inputs a cull reads); slot order breaks ties.
     std::stable_sort(picks.begin(), picks.end(), [](const Pick& a, const Pick& b) { return a.written > b.written; });
     wanted_.clear();
+    // Leave 12.5% free-list slack on large arenas so fragmentation does not cause arena_full skips.
+    const uint64_t select_cap = budget >= (16ull << 20) ? (budget - budget / 8u) : budget;
     uint64_t total = 0;
     for (const Pick& p : picks) {
         const uint64_t alloc = align_up(p.r->bytes, kArenaAlign);
-        if (total + alloc > budget) {
+        if (total + alloc > select_cap) {
             ++over_budget;
             continue;
         }

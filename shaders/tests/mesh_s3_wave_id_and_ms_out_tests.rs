@@ -332,14 +332,16 @@ fn mesh_s3_wave0_branch_with_lds_and_workgroup_barrier_preserves_uniformity() {
         &words_to_bytes(&div_words),
         &Rdna2TranslateOptions {
             stage: Rdna2StageOverride::Mesh,
+            strict_barrier_uniformity: true,
             ..Rdna2TranslateOptions::default()
         },
     )
-    .expect("divergent s3-gated s_barrier must fall back cleanly for Tint uniformity");
+    .expect("one-armed s3-gated s_barrier must be hoisted to uniform control flow");
     assert!(out_div.naga_validated);
+    assert_eq!(out_div.barriers_dropped, 0, "WGSL:\n{}", out_div.wgsl);
     assert!(
-        out_div.barriers_dropped >= 1,
-        "non-uniform s3-gated s_barrier must be dropped to preserve Tint uniformity:\n{}",
+        out_div.barriers_split >= 1 && out_div.wgsl.contains("workgroupBarrier()"),
+        "one-armed s3-gated s_barrier must be hoisted cleanly:\n{}",
         out_div.wgsl
     );
     assert_wgsl_roundtrip_valid(&out_div.wgsl);

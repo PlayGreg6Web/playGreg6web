@@ -1013,8 +1013,6 @@ pub fn translate_rdna2_to_wgsl(
     }
 
     // Naga does not enforce WGSL's barrier uniformity rule (Tint does, at pipeline creation).
-    // Retry paired branch barrier hoisting in case `ir_opt` dead-branch folding unlocked a pair,
-    // then prove the rest uniform.
     if has_compute_s_barrier {
         let mut candidate = module.clone();
         let split = crate::wave_emul::split_paired_branch_barriers(&mut candidate);
@@ -1023,13 +1021,14 @@ pub fn translate_rdna2_to_wgsl(
             barriers_split += split;
         }
         if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
+            barriers_split += crate::wave_emul::uniformize_and_split_barriers(&mut module);
+        }
+        if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
             if options.strict_barrier_uniformity {
                 return Err(Rdna2TranslateError::NagaValidation(
                     "s_barrier is in control flow not proven workgroup-uniform".into(),
                 ));
             }
-            // Default: keep main's behaviour for the unproven `s_barrier`s (drop them so the
-            // WGSL still passes Tint's uniformity analysis) and report the count.
             barriers_dropped =
                 crate::wave_emul::drop_unproven_barriers(&mut module, naga::Barrier::STORAGE);
             if barriers_dropped > 0 {
