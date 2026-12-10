@@ -2164,6 +2164,7 @@ private:
     // G66 mesh pipelines: the mesh stage's compute pipeline and bindings (output group included),
     // and the draw's render pass and bindings. False when they cannot be prepared.
     bool prepare_mesh_stage();
+    void log_mesh_indirect_heap(const IndirectExecution& e);  // PG6_EI_HEAP_LOG (#3404 diag)
     bool prepare_mesh_draw();
     bool is_rect_list_expanded_draw() const noexcept;
     // G66: emits the clamp pass for `e` (count commands) and returns the ring offset of its output.

@@ -457,6 +457,9 @@ public:
     // Xbox slots (d3d12_xs_xbox.cpp).
     void SetPipelineStateX(com::CallContext& ctx) override;
     void ExecuteIndirect(com::CallContext& ctx) override;
+    void probe_mesh_root_views();  // PG6_MESH_PROBE (#3404 diag)
+    void probe_cpu_indirect_args(Resource* args, uint64_t args_offset, uint32_t stride, uint32_t max_count, Resource* count,
+                                 uint64_t count_offset);
     void OMSetDepthBounds(float min_depth, float max_depth) override;
     void RSSetShadingRate(uint32_t rate, uint64_t combiners) override;
     void RSSetShadingRateImage(InterfaceArg<IResourceHost> image) override;

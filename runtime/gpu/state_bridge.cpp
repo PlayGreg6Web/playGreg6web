@@ -9637,6 +9637,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                                      : 0u;
     emit_indirect_clamp(e, count, &ring, &base, rect_list_expand, split_slots);
     if (e.kind == IndirectKind::DispatchMesh) {
+        if (constants) log_mesh_indirect_heap(e);
         auto& overrides = root_override_[static_cast<uint32_t>(d3d::BindPoint::Graphics) & 1u];
         const uint32_t first_slot = constants ? 4u * indirect_constants_first_slot_word(e.constant_count) : 0u;
         std::vector<StorageRedirect> active_mesh_redirects;

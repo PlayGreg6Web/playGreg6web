@@ -16,6 +16,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -29,6 +32,7 @@
 #include "gpu/indirect_writer_trace.h"
 #include "gpu/present_pacing.h"
 #include "gpu/presentx_color_wgsl.h"
+#include "gpu/root_descriptor_reloc.h"
 #include "gpu/rt_tlas_descriptor.h"
 #include "guest/boot.h"
 #include "os/os_shim.h"
@@ -2576,6 +2580,184 @@ bool has_per_vertex_input_layout(const PipelineState* pso) {
 
 }  // namespace
 
+
+// #3404 debug (opt-in): PG6_MESH_PROBE = "hex[,hex]" (mesh pipeline shader identities). After a few mesh
+// ExecuteIndirect executions of those pipelines, each root SRV's words (the per-object geometry blob: stream
+// descriptors, dequant constants, then vertex data) are compared between the guest CPU view and the GPU view of
+// the buffer the bridge bound (its relocation home, read back in stream order): "[meshprobe]".
+namespace {
+struct MeshProbe {
+    std::string label;
+    uint64_t cpu_va = 0;
+    uint32_t words = 0;
+    alignas(16) uint32_t cpu[64] = {};
+    alignas(16) uint32_t gpu[64] = {};
+    alignas(16) std::atomic<uint32_t> done[4] = {0, 0, 0, 0};
+};
+std::mutex g_mesh_probe_mu;
+std::vector<std::unique_ptr<MeshProbe>> g_mesh_probes;
+
+void report_mesh_probes() {
+    for (auto it = g_mesh_probes.begin(); it != g_mesh_probes.end();) {
+        MeshProbe& q = **it;
+        if (q.done[0].load(std::memory_order_acquire) == 0) { ++it; continue; }
+        uint32_t now[64] = {};
+        com::read_guest(q.cpu_va, now, q.words * 4);
+        uint32_t diff = 0, diff_now = 0, nz_cpu = 0, nz_gpu = 0;
+        for (uint32_t i = 0; i < q.words; ++i) {
+            diff += q.cpu[i] != q.gpu[i];
+            diff_now += now[i] != q.gpu[i];
+            nz_cpu += q.cpu[i] != 0;
+            nz_gpu += q.gpu[i] != 0;
+        }
+        std::string s = "[meshprobe] " + q.label + " words " + std::to_string(q.words) + " nonzero cpu " +
+                        std::to_string(nz_cpu) + " gpu " + std::to_string(nz_gpu) + " differ " + std::to_string(diff) +
+                        " (cpu now " + std::to_string(diff_now) + ")";
+        char b[16];
+        const uint32_t* rows[3] = {q.cpu, q.gpu, now};
+        const char* names[3] = {"\n  cpu", "\n  gpu", "\n  now"};
+        for (int r = 0; r < 3; ++r) {
+            s += names[r];
+            for (uint32_t i = 0; i < q.words; ++i) { std::snprintf(b, sizeof b, " %08x", rows[r][i]); s += b; }
+        }
+        os::log(s);
+        it = g_mesh_probes.erase(it);
+    }
+}
+}  // namespace
+
+void CommandList::probe_mesh_root_views() {
+    static const std::vector<uint64_t> wanted = [] {
+        std::vector<uint64_t> v;
+        for (const char* c = std::getenv("PG6_MESH_PROBE"); c != nullptr && *c != '\0';) {
+            char* end = nullptr;
+            v.push_back(std::strtoull(c, &end, 16));
+            c = (end != nullptr && *end == ',') ? end + 1 : nullptr;
+        }
+        return v;
+    }();
+    if (wanted.empty() || graphics_pso_ == nullptr) return;
+    std::lock_guard<std::mutex> lock(g_mesh_probe_mu);
+    report_mesh_probes();
+    bool hit = false;
+    for (uint64_t id : graphics_pso_->shader_identities()) hit = hit || std::find(wanted.begin(), wanted.end(), id) != wanted.end();
+    if (!hit) return;
+    static uint32_t n = 0;
+    const uint32_t k = n++;
+    if (!(k < 3 || (k % 200 == 0 && k <= 2000))) return;
+    bridge::StateBridgeDevice& sb = device_->state_bridge();
+    for (size_t p = 0; p < graphics_root_args_.size(); ++p) {
+        const RootArgRecord& a = graphics_root_args_[p];
+        if (a.kind != 4 || a.value == 0) continue;
+        const uint64_t va = a.value;
+        const uint64_t cpu_va = device_->cpu_address_for_gpu(va);
+        uint32_t hdr[32] = {};
+        com::read_guest(cpu_va, hdr, sizeof hdr);
+        bridge::RawRootStorageBinding rb{};
+        d3d::GpuVaResolution res{};
+        const bool resolved = sb.resolve_gpu_va(va, &res);
+        const bool homed = bridge::try_relocate_raw_root_storage(va, sb.options(), &rb);
+        char b[320];
+        std::snprintf(b, sizeof b,
+                      "[meshprobe] exec %u p%zu va %" PRIx64 " (va&255 %u) resolved %d (res %u +%llu size %llu) home %d "
+                      "(buf %u +%llu size %llu slab %d) stream0 %08x stride %u off %u",
+                      k, p, va, static_cast<unsigned>(va & 255u), resolved, res.resource_id,
+                      static_cast<unsigned long long>(res.offset), static_cast<unsigned long long>(res.resource_size),
+                      homed, rb.buffer_id, static_cast<unsigned long long>(rb.bind_offset),
+                      static_cast<unsigned long long>(rb.bind_size), rb.used_slab, hdr[0], (hdr[0] >> 3) & 60u,
+                      (hdr[0] >> 7) & 0x01fffffcu);
+        os::log(b);
+        const auto take = [&](const char* what, uint64_t rel, uint32_t words, uint32_t buffer, uint64_t offset) {
+            auto q = std::make_unique<MeshProbe>();
+            q->label = "exec " + std::to_string(k) + " p" + std::to_string(p) + " " + what + " +" + std::to_string(rel);
+            q->cpu_va = cpu_va + rel;
+            q->words = words;
+            com::read_guest(q->cpu_va, q->cpu, words * 4);
+            GpuReadbackBufferPayload r{};
+            r.seq = 1;
+            r.buffer_id = buffer;
+            r.src_offset = offset + rel;
+            r.size = words * 4u;
+            r.dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->gpu));
+            r.done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&q->done[0]));
+            bridge_.Readback(GpuOpcode::ReadbackBuffer, &r, sizeof(r), buffer);
+            g_mesh_probes.push_back(std::move(q));
+        };
+        const uint64_t data_off = (hdr[0] >> 7) & 0x01fffffcu;
+        if (homed) {
+            take("home hdr", 0, 32, rb.buffer_id, rb.bind_offset);
+            if (data_off + 64 <= rb.bind_size) take("home data", data_off, 16, rb.buffer_id, rb.bind_offset);
+        }
+        if (resolved && res.resource_id != 0) {
+            take("res hdr", 0, 32, res.resource_id, res.offset);
+            if (res.offset + data_off + 64 <= res.resource_size) take("res data", data_off, 16, res.resource_id, res.offset);
+        }
+    }
+}
+
+
+// PG6_MESH_PROBE also checks CPU-expanded ExecuteIndirect argument buffers (per-command root views): the guest
+// CPU record the expansion parses vs the GPU copy of the same bytes, plus the resource flags (#3404 debug).
+void CommandList::probe_cpu_indirect_args(Resource* args, uint64_t args_offset, uint32_t stride, uint32_t max_count,
+                                          Resource* count, uint64_t count_offset) {
+    static const bool on = std::getenv("PG6_MESH_PROBE") != nullptr;
+    if (!on || graphics_pso_ == nullptr || args == nullptr) return;
+    static const std::vector<uint64_t> wanted = [] {
+        std::vector<uint64_t> v;
+        for (const char* c = std::getenv("PG6_MESH_PROBE"); c != nullptr && *c != '\0';) {
+            char* end = nullptr;
+            v.push_back(std::strtoull(c, &end, 16));
+            c = (end != nullptr && *end == ',') ? end + 1 : nullptr;
+        }
+        return v;
+    }();
+    std::lock_guard<std::mutex> lock(g_mesh_probe_mu);
+    static uint64_t total = 0, uav = 0, wanted_n = 0;
+    ++total;
+    const bool is_uav = (args->desc().Flags & ResourceFlags::AllowUnorderedAccess) != 0;
+    uav += is_uav;
+    if (total % 4000 == 1) {
+        char h[200];
+        std::snprintf(h, sizeof h, "[meshargs] cpu-expanded EIs %llu, uav args %llu, gpu_written args %d; this pso:",
+                      static_cast<unsigned long long>(total), static_cast<unsigned long long>(uav), args->gpu_written());
+        std::string line = h;
+        for (uint64_t id : graphics_pso_->shader_identities()) { std::snprintf(h, sizeof h, " %016llx", static_cast<unsigned long long>(id)); line += h; }
+        os::log(line);
+    }
+    bool hit = false;
+    for (uint64_t id : graphics_pso_->shader_identities()) hit = hit || std::find(wanted.begin(), wanted.end(), id) != wanted.end();
+    if (!hit) return;
+    const uint64_t k = wanted_n++;
+    if (!(k < 3 || (k % 300 == 0 && k <= 3000))) return;
+    uint32_t cnt = 0;
+    if (count != nullptr && count->cpu_address() != 0) com::read_guest(count->cpu_address() + count_offset, &cnt, 4);
+    char b[320];
+    std::snprintf(b, sizeof b,
+                  "[meshargs] cpu-expanded EI %llu (all %llu, uav args %llu): args res %u uav %d upload %d gpu_written %d "
+                  "cpu %d offset %llu stride %u max %u count res %u gpu_written %d cpu count %u",
+                  static_cast<unsigned long long>(k), static_cast<unsigned long long>(total),
+                  static_cast<unsigned long long>(uav), args->id(), is_uav, args->is_upload_heap(), args->gpu_written(),
+                  args->cpu_address() != 0, static_cast<unsigned long long>(args_offset), stride, max_count,
+                  count != nullptr ? count->id() : 0u, count != nullptr && count->gpu_written(), cnt);
+    os::log(b);
+    if (args->cpu_address() == 0) return;
+    const uint32_t words = std::min<uint32_t>(64u, (stride / 4u) * std::max<uint32_t>(std::min<uint32_t>(max_count, 4u), 1u));
+    auto q = std::make_unique<MeshProbe>();
+    q->label = "args EI " + std::to_string(k) + " res " + std::to_string(args->id()) + " +" + std::to_string(args_offset);
+    q->cpu_va = args->cpu_address() + args_offset;
+    q->words = words;
+    com::read_guest(q->cpu_va, q->cpu, words * 4);
+    GpuReadbackBufferPayload r{};
+    r.seq = 1;
+    r.buffer_id = args->id();
+    r.src_offset = args_offset;
+    r.size = words * 4u;
+    r.dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->gpu));
+    r.done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&q->done[0]));
+    bridge_.Readback(GpuOpcode::ReadbackBuffer, &r, sizeof(r), args->id());
+    g_mesh_probes.push_back(std::move(q));
+}
+
 void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     // (signature, max command count, argument buffer, argument offset, count buffer, count offset)
     if (!usable()) {
@@ -2736,10 +2918,12 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         }
         if (cls.needs_cpu_view_expansion()) {
             const uint32_t max_count = static_cast<uint32_t>(ctx.int_arg(2));
+            probe_cpu_indirect_args(args, args_offset, signature->byte_stride(), max_count, count, count_offset);
             const auto out = indirect_view_args::execute_cpu_view_indirect(
                 {*this, cls, sig_args, e.kind, signature->byte_stride(), max_count, args, args_offset, count_pointer,
                  count, count_offset, pso, rect_list_unsupported,
                  [this](const indirect_view_args::DispatchArgs& d) { (void)bridge_.DispatchMesh(d.x, d.y, d.z); }});
+            if (e.kind == bridge::IndirectKind::DispatchMesh) probe_mesh_root_views();  // PG6_MESH_PROBE (#3404)
             if (out.status == indirect_view_args::CpuIndirectOutcome::Status::ZeroCount) {
                 device_->count(xbox::Counter::IndirectZeroCount);
                 return;
@@ -2827,6 +3011,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         executed = bridge_.ExecuteIndirect(e);
     }
     count_object_reuse(reuse_before, bridge_.stats());
+    if (executed && e.kind == bridge::IndirectKind::DispatchMesh) probe_mesh_root_views();  // PG6_MESH_PROBE (#3404)
     if (!executed) {
         skip(e.kind == bridge::IndirectKind::DispatchMesh ? xbox::Counter::IndirectMeshSkipped
              : signature->work_type() == CommandSignature::kIndirectArgXbox105 ? xbox::Counter::IndirectType105Skipped

@@ -6,6 +6,9 @@
 #include "gpu/state_bridge_mesh_indirect.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -765,6 +768,92 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
     ++stats_.draws;
     ++stats_.mesh_dispatches;
     return true;
+}
+
+
+// #3404 debug (opt-in): PG6_EI_HEAP_LOG=1 logs, for a few mesh ExecuteIndirect executions with per-command root
+// constants, the heap-indexed bindings of the mesh stage / draw whose heap index is read from one of those
+// constants (the bridge resolves them once from the CPU's root constants), the CPU value it used, and a GPU
+// read-back of the first commands' constant words ("[eiheap]").
+namespace {
+struct EiHeapProbe {
+    std::string head;
+    uint32_t words = 0;
+    alignas(16) uint32_t gpu[64] = {};
+    alignas(16) std::atomic<uint32_t> done[4] = {0, 0, 0, 0};
+};
+}  // namespace
+
+void CommandListBridge::log_mesh_indirect_heap(const IndirectExecution& e) {
+    static const bool on = [] { const char* v = std::getenv("PG6_EI_HEAP_LOG"); return v != nullptr && *v != '\0' && *v != '0'; }();
+    if (!on) return;
+    static std::mutex mu;
+    static std::vector<std::unique_ptr<EiHeapProbe>> pending;
+    static uint64_t calls = 0, hit_calls = 0, logged = 0;
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto it = pending.begin(); it != pending.end();) {
+        if ((*it)->done[0].load(std::memory_order_acquire) == 0) { ++it; continue; }
+        std::string s = (*it)->head + "\n  gpu";
+        char b[16];
+        for (uint32_t i = 0; i < (*it)->words; ++i) { std::snprintf(b, sizeof b, " %08x", (*it)->gpu[i]); s += b; }
+        std::fprintf(stderr, "%s\n", s.c_str());
+        it = pending.erase(it);
+    }
+    ++calls;
+    device_.ensure_mesh_pipeline_materialized(mesh_pso_);
+    if (mesh_pso_ == nullptr) return;
+    std::string found;
+    uint32_t hits = 0;
+    const auto scan = [&](const char* what, const std::vector<d3d::BindGroupPlan>* plans) {
+        if (plans == nullptr) return;
+        for (size_t g = 0; g < plans->size(); ++g) {
+            for (const d3d::PlanEntry& pe : (*plans)[g].entries()) {
+                if (pe.source != d3d::PlanSource::HeapIndexed) continue;
+                for (uint32_t j = 0; j < e.constant_count; ++j) {
+                    if (pe.root_parameter_index != e.constants[j].root_parameter) continue;
+                    ++hits;
+                    const auto cpu = root_args_.root_constants(d3d::BindPoint::Graphics, pe.root_parameter_index);
+                    const uint32_t dw = pe.heap_index_source == d3d::HeapIndexSource::RootConstantIndex ? pe.heap_dword
+                                                                                                         : pe.cb_byte_offset / 4u;
+                    char b[200];
+                    std::snprintf(b, sizeof b, " %s g%zu b%u src %u p%u dw%u mask %x shift %u cpu %08x;", what, g, pe.binding,
+                                  static_cast<unsigned>(pe.heap_index_source), pe.root_parameter_index, dw, pe.cb_mask,
+                                  pe.heap_shift, dw < cpu.size() ? cpu[dw] : 0xdeadbeefu);
+                    found += b;
+                }
+            }
+        }
+    };
+    if (mesh_pso_->stage_) scan("ms", mesh_pso_->stage_->bind_group_plans());
+    if (mesh_pso_->draw_) scan("ps", mesh_pso_->draw_->bind_group_plans());
+    if (hits != 0) ++hit_calls;
+    if (hits == 0 || logged >= 24 || !(logged < 8 || hit_calls % 500 == 0)) return;
+    ++logged;
+    char b[256];
+    std::snprintf(b, sizeof b, "[eiheap] call %llu (with per-command index %llu) max %u stride %u constants %u:",
+                  static_cast<unsigned long long>(calls), static_cast<unsigned long long>(hit_calls), e.max_count,
+                  e.stride, e.constant_count);
+    std::string head = b;
+    for (uint32_t j = 0; j < e.constant_count; ++j) {
+        std::snprintf(b, sizeof b, " [p%u dest %u n %u word %u]", e.constants[j].root_parameter, e.constants[j].dest_word,
+                      e.constants[j].num_words, e.constants[j].record_word);
+        head += b;
+    }
+    head += found;
+    auto q = std::make_unique<EiHeapProbe>();
+    q->head = head;
+    q->words = std::min<uint32_t>(64u, (e.stride / 4u) * std::min<uint32_t>(e.max_count, 8u));
+    std::fprintf(stderr, "%s\n", head.c_str());
+    if (q->words == 0 || e.args_buffer == 0) return;
+    GpuReadbackBufferPayload rb{};
+    rb.seq = 1;
+    rb.buffer_id = e.args_buffer;
+    rb.src_offset = e.args_offset;
+    rb.size = q->words * 4u;
+    rb.dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->gpu));
+    rb.done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&q->done[0]));
+    Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), e.args_buffer);
+    pending.push_back(std::move(q));
 }
 
 }  // namespace playgta6::gpu::bridge
