@@ -400,6 +400,8 @@ struct ExecutorStats {
     uint64_t breadcrumb_passes = 0;           // passes entered in the breadcrumb log (breadcrumbs)
     uint64_t compute_pass_splits = 0;         // compute passes ended early after compute_pass_max_dispatches dispatches
     uint64_t compute_pass_split_submits = 0;  // submit_budget_splits + submit_worst_splits that cut at such a boundary
+    uint64_t spill_heavy_pipelines = 0;       // compute pipelines created with spill_heavy set (spill_isolate on)
+    uint64_t spill_isolated_dispatches = 0;   // their dispatches, each encoded apart from all other work
     uint64_t compute_pass_max_dispatches = 0; // the most dispatches the title put into one compute pass (before any split)
     uint64_t submit_est_max_ns = 0;           // the largest estimated GPU time of one submit
     uint64_t submit_est_worst_max_ns = 0;     // the largest recent-worst-case estimate of one submit

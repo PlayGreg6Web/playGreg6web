@@ -1043,12 +1043,14 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
     }
     ce.fit = std::move(fit);
     ce.access = pipeline_access(cs, nullptr);
+    const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
+    ce.spill_heavy = spill_isolate != SpillIsolate::Off && cs.hash != 0 && cs_bytes >= spill_heavy_bytes;
+    if (ce.spill_heavy) ++stats.spill_heavy_pipelines;
     if (layout_invalid) {
         ce.failed = true;  // never created; dispatches using it are skipped
         ce.pipeline = error_compute_placeholder();
         ++stats.invalid_pipelines;
     } else if (options.async_pipelines) {
-        const uint64_t cs_bytes = cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size();
         const bool fast_sync = !replaying && should_fast_sync_pipeline(cs.hash == 0, cs_bytes);
         create_compute_async(cd, &ce, cs_bytes, fast_sync);
     } else if (!created_valid([&] {

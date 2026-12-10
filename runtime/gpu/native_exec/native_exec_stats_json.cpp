@@ -281,6 +281,10 @@ std::string NativeExecutor::stats_json() const {
     num("compute_pass_dispatch_limit", impl_->options.compute_pass_max_dispatches);
     num("compute_pass_splits", st.compute_pass_splits);
     num("compute_pass_split_submits", st.compute_pass_split_submits);
+    num("spill_isolate", static_cast<uint64_t>(impl_->spill_isolate));
+    num("spill_heavy_bytes", impl_->spill_heavy_bytes);
+    num("spill_heavy_pipelines", st.spill_heavy_pipelines);
+    num("spill_isolated_dispatches", st.spill_isolated_dispatches);
     num("compute_pass_max_dispatches", st.compute_pass_max_dispatches);
     num("submit_est_worst_max_ms", st.submit_est_worst_max_ns / 1000000ull);
     num("submits_over_1s", impl_->submit_gpu_times.slow());
