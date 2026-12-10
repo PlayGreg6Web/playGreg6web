@@ -749,6 +749,11 @@ struct SetBindGroup1Cmd {
 struct ReadbackCmd {
     ReadbackRequest req;
 };
+// CopyBuffer (kGpuOpcodeCopyBuffer, 57): a buffer-to-buffer DMA copy, in stream order like CopyTexture.
+struct CopyBufferCmd {
+    GpuCopyBufferPayload copy;
+    BufferEntry dst, src;  // resolved at packet time (survives DestroyResource before submit)
+};
 // CopyTexture (kGpuOpcodeCopyTexture): a texture-to-texture copy, in stream order like a read-back.
 struct CopyTextureCmd {
     GpuCopyTexturePayload copy;
@@ -795,7 +800,7 @@ using BeginPassBox = std::unique_ptr<const BeginPassCmd>;
 using PassCmd = std::variant<BeginPassBox, EndPassCmd, SetPipelineCmd, SetVertexBufferCmd, SetIndexBufferCmd,
                              DrawCmd, DrawIndexedCmd, IndirectCmd, SetComputePipelineCmd, DispatchCmd, ViewportCmd,
                              ScissorCmd, BlendConstantCmd, StencilRefCmd, SetBindGroup2Cmd, SetBindGroup1Cmd,
-                             ReadbackCmd, CopyTextureCmd, QueryCmd, ResolveQueryCmd>;
+                             ReadbackCmd, CopyTextureCmd, QueryCmd, ResolveQueryCmd, CopyBufferCmd>;
 static_assert(sizeof(PassCmd) <= 128, "keep large pass commands out of line (see BeginPassBox)");
 static_assert(std::variant_size_v<PassCmd> == kPassCmdKinds, "kPassCmdKinds counts the PassCmd alternatives");
 // stats_json's pass_cmd_ns keys, in PassCmd order.
@@ -803,7 +808,8 @@ constexpr const char* kPassCmdNames[kPassCmdKinds] = {
     "begin_pass",     "end_pass",    "set_pipeline",    "set_vertex_buffer", "set_index_buffer",
     "draw",           "draw_indexed", "indirect",       "set_compute_pipeline", "dispatch",
     "viewport",       "scissor",     "blend_constant",  "stencil_ref",       "set_bind_group2",
-    "set_bind_group1", "readback",   "copy_texture",    "query",             "resolve_query"};
+    "set_bind_group1", "readback",   "copy_texture",    "query",             "resolve_query",
+    "copy_buffer"};
 
 // The occlusion pool: every render pass the stream opens carries it, and each run of an active guest
 // occlusion query's draws inside one pass segment takes the next slot. Slots restart at 0 with every

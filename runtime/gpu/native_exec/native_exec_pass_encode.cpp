@@ -571,6 +571,10 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         e.end_for_copy();
         HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::TitleCopy);
         record_texture_copy(e.enc, *ct);
+    } else if (const auto* cb = std::get_if<CopyBufferCmd>(&cmd)) {
+        e.end_for_copy();
+        HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::TitleCopy);
+        record_buffer_copy(e.enc, *cb);
     } else if (const auto* qc = std::get_if<QueryCmd>(&cmd)) {
         run_query(e, *qc);
     } else if (const auto* rq = std::get_if<ResolveQueryCmd>(&cmd)) {
@@ -1036,7 +1040,7 @@ uint64_t NativeExecutor::Impl::lookahead_hash(const Encoder& e, size_t from, boo
     for (size_t j = from; j < cmds.size(); ++j) {
         const PassCmd& c = cmds[j];
         if (std::get_if<BeginPassBox>(&c) || std::get_if<EndPassCmd>(&c) || std::get_if<ReadbackCmd>(&c) ||
-            std::get_if<CopyTextureCmd>(&c) || std::get_if<ResolveQueryCmd>(&c))
+            std::get_if<CopyTextureCmd>(&c) || std::get_if<CopyBufferCmd>(&c) || std::get_if<ResolveQueryCmd>(&c))
             break;
         const auto* ind = std::get_if<IndirectCmd>(&c);
         const bool compute_op = std::get_if<SetComputePipelineCmd>(&c) || std::get_if<DispatchCmd>(&c) ||

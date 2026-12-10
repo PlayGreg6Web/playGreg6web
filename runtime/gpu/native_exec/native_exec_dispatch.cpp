@@ -313,6 +313,24 @@ bool NativeExecutor::Impl::dispatch_op(const Packet& p) {
                 ++stats.op_errors;
             }
             break;
+        case kGpuOpcodeCopyBuffer:
+            if (n >= sizeof(GpuCopyBufferPayload)) {
+                CopyBufferCmd cb{read_payload<GpuCopyBufferPayload>(p), {}, {}};
+                const auto di = buffers.find(cb.copy.dst_id);
+                const auto si = buffers.find(cb.copy.src_id);
+                if (di == buffers.end() || si == buffers.end() || !di->second.buffer || !si->second.buffer) {
+                    packet_error(op, std::string("CopyBuffer: unknown ") +
+                                         (di != buffers.end() && di->second.buffer ? "source" : "destination") +
+                                         " buffer at packet time");
+                } else {
+                    cb.dst = di->second;
+                    cb.src = si->second;
+                    pass_cmds.emplace_back(std::move(cb));
+                }
+            } else {
+                packet_error(op, "CopyBuffer: payload too short");
+            }
+            break;
         case kGpuOpcodeCopyTexture:
             if (n >= sizeof(GpuCopyTexturePayload)) {
                 CopyTextureCmd ct{read_payload<GpuCopyTexturePayload>(p), nullptr, nullptr};

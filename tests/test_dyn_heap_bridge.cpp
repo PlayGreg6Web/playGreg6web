@@ -468,6 +468,44 @@ void test_large_resource_up_to_half_budget_selected() {
     dh::configure(dh::Options{});
 }
 
+// On >= 64 MiB arenas, small/medium buffers (<= 4 MiB) are protected up to half of select_cap so
+// newer large buffers cannot starve them out, and selected buffers are placed largest-first.
+void test_small_buffers_protected_and_largest_placed_first() {
+    dh::configure(dh::Options{true, 64ull << 20});  // select_cap = 56 MiB, small_cap = 28 MiB
+    Heap h(8);
+    std::vector<uint32_t> words(8 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x10000000ull, 1u << 20);   // small (older write)
+    put_buffer(words, 1, 0x20000000ull, 2u << 20);   // small (older write)
+    put_buffer(words, 2, 0x30000000ull, 30u << 20);  // large (newer write)
+    put_buffer(words, 3, 0x40000000ull, 30u << 20);  // large (newest write -> over_budget if small protected)
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    dev.resources = {
+        {10, 0x10000000ull, 1u << 20, 0},
+        {11, 0x20000000ull, 2u << 20, 0},
+        {12, 0x30000000ull, 30u << 20, 0},
+        {13, 0x40000000ull, 30u << 20, 0},
+    };
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    // Older small writes, followed by two newer 30 MiB writes (60 MiB > 56 MiB select_cap).
+    state.note_gpu_write(10);
+    state.note_gpu_write(11);
+    state.note_gpu_write(12);
+    state.note_gpu_write(13);
+    const dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(b.valid());
+    // Largest selected buffer (id 13, 30 MiB) is placed first at offset 0.
+    CHECK(!copies.empty() && copies[0].resource_id == 13 && copies[0].arena_offset == 0);
+    // Drive a second prepare so deferred small buffers finish placing too.
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    const std::string r = state.report_json();
+    CHECK(contains(r, "\"selected\": 3") && contains(r, "\"over_budget\": 1") &&
+          contains(r, "\"over_budget_small\": 0") && contains(r, "\"resident_resources\": 3"));
+    dh::configure(dh::Options{});
+}
+
 }  // namespace
 
 int main() {
@@ -479,6 +517,7 @@ int main() {
     test_bounded_placements_and_growth();
     test_destroy_waits_for_unexecuted_lists();
     test_large_resource_up_to_half_budget_selected();
+    test_small_buffers_protected_and_largest_placed_first();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

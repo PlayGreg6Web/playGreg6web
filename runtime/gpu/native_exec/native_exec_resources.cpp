@@ -8,8 +8,8 @@ void NativeExecutor::Impl::create_buffer(const GpuCreateBufferPayload& c) {
     wgpu::BufferDescriptor bd{};
     bd.size = c.byte_size;
     bd.usage = static_cast<wgpu::BufferUsage>(c.usage_flags);
-    // A storage buffer can be copied (an aliasing read-only binding is bound through a copy).
-    if (c.usage_flags & 0x80u) bd.usage |= wgpu::BufferUsage::CopySrc;
+    // A storage or uniform buffer can be copied (aliasing read-only view, ro_pack, dyn_heap, CopyBuffer).
+    if ((c.usage_flags & 0xC0u) && !(bd.usage & wgpu::BufferUsage::MapRead)) bd.usage |= wgpu::BufferUsage::CopySrc;
     // --dump-inputs copies whatever a dumped draw binds (a mappable-for-read buffer may not be a copy source).
     if (!options.dump_inputs.empty() && !(bd.usage & wgpu::BufferUsage::MapRead)) bd.usage |= wgpu::BufferUsage::CopySrc;
     // ... and it can be read as a uniform: D3D12 root CBVs address any buffer, and a bind group layout
@@ -1332,6 +1332,24 @@ void NativeExecutor::Impl::record_texture_copy(wgpu::CommandEncoder& enc, const 
     dt.dirty_by |= kDirtyCopy;
     ++dt.depth_gen;
     ++stats.texture_copies;
+}
+
+// CopyBuffer (opcode 57): validated against packet-time buffer snapshots, then recorded as CopyBufferToBuffer.
+void NativeExecutor::Impl::record_buffer_copy(wgpu::CommandEncoder& enc, const CopyBufferCmd& cmd) {
+    const GpuCopyBufferPayload& c = cmd.copy;
+    const uint16_t op = static_cast<uint16_t>(kGpuOpcodeCopyBuffer);
+    auto bad = [&](const char* why) { packet_error(op, std::string("CopyBuffer: ") + why); };
+    if (c.size == 0u) return;
+    if (!cmd.dst.buffer || !cmd.src.buffer) return bad("missing buffer handle");
+    if (c.dst_id == c.src_id || cmd.dst.buffer.Get() == cmd.src.buffer.Get()) return bad("same source and destination");
+    if (((c.src_offset | c.dst_offset | c.size) & 3u) != 0u) return bad("offset or size is not 4-byte aligned");
+    if (c.src_offset > cmd.src.size || c.size > cmd.src.size - c.src_offset) return bad("source range out of bounds");
+    if (c.dst_offset > cmd.dst.size || c.size > cmd.dst.size - c.dst_offset) return bad("destination range out of bounds");
+    // create_buffer grants CopySrc to non-MapRead Uniform/Storage buffers as well as explicit CopySrc.
+    const bool src_ok = ((cmd.src.usage & (0x04u | 0xC0u)) != 0u) && ((cmd.src.usage & 0x01u) == 0u);
+    const bool dst_ok = (cmd.dst.usage & 0x08u) != 0u;
+    if (!src_ok || !dst_ok) return bad("buffer missing CopySrc or CopyDst usage");
+    enc.CopyBufferToBuffer(cmd.src.buffer, c.src_offset, cmd.dst.buffer, c.dst_offset, c.size);
 }
 
 }  // namespace playgta6::gpu::native_exec

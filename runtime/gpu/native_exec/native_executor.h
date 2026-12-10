@@ -287,7 +287,7 @@ struct ExecutorOptions {
 
 inline constexpr size_t kOpcodeSlots = 64;
 // Recorded pass-command kinds (the executor's PassCmd alternatives; ExecutorStats::pass_cmd_ns).
-inline constexpr size_t kPassCmdKinds = 20;
+inline constexpr size_t kPassCmdKinds = 21;
 
 // A direct dispatch's workgroups in all are cut to kMaxDispatchGroups (z first, then y, then x), as the
 // ExecuteIndirect clamp pass cuts indirect ones (state_bridge indirect_clamp_wgsl MAX_GROUPS, 2^18): a garbage

@@ -878,7 +878,8 @@ void NativeExecutor::Impl::reorder_cmd(const PassCmd& c) {
     } else if (std::get_if<QueryCmd>(&c)) {
         if (reorder_mode == ReorderMode::Render) reorder_each([](ReorderWindow& m) { m.pin(); });
         else reorder_each([](ReorderWindow& m) { m.barrier(); });
-    } else if (std::get_if<ReadbackCmd>(&c) || std::get_if<CopyTextureCmd>(&c) || std::get_if<ResolveQueryCmd>(&c)) {
+    } else if (std::get_if<ReadbackCmd>(&c) || std::get_if<CopyTextureCmd>(&c) || std::get_if<CopyBufferCmd>(&c) ||
+               std::get_if<ResolveQueryCmd>(&c)) {
         reorder_each([](ReorderWindow& m) { m.barrier(); });  // the title's bindings survive (end_for_copy)
     }
 }

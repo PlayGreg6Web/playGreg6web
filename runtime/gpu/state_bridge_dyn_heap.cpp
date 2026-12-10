@@ -97,38 +97,57 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
         dyn.confirm_copies(&dyn_copies_scratch_);
     }
     if (!dyn_copies_scratch_.empty()) {
-        // Arena refreshes run as copy dispatches before the stage's (same compute pass: each dispatch
-        // is its own usage scope, so the stage sees the copied bytes).
-        const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
-        const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
-        ro_pack_pin_scratch_.push_back(params_ring);
-        bool copy_dispatched = false;
-        constexpr uint64_t kMaxDynCopyChunkBytes = 16000000ull;  // <= 62,500 workgroups (< 65,535 limit)
-        for (const dyn_heap::CopyOp& c : dyn_copies_scratch_) {
-            const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, c.resource_id,
-                                                                out->arena, encoder_);
-            add_recorded_resource(copy_bg);  // at once: another recorder's LRU touch may evict it
-            for (uint64_t copied = 0; copied < c.bytes; copied += kMaxDynCopyChunkBytes) {
-                const uint64_t chunk = std::min(c.bytes - copied, kMaxDynCopyChunkBytes);
-                ro_pack::CopyOp op{};
-                op.src_buffer_id = c.resource_id;
-                op.src_byte_offset = copied;
-                op.dst_buffer_id = out->arena;
-                op.dst_byte_offset = c.arena_offset + copied;
-                op.word_len = static_cast<uint32_t>(chunk / 4u);
-                copy_dispatched |= copy_params_.emit(
-                    encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, copy_bg,
-                    params_ring, op);
+        if (ro_pack::copy_buffer_packet()) {
+            // Hardware DMA CopyBuffer packets (opcode 57): one packet per resident resource, no
+            // 16 MiB compute-copy chunking, no params-ring pressure, and open compute pass state
+            // survives across the copy run (the executor ends/reopens the pass around copies).
+            for (const dyn_heap::CopyOp& c : dyn_copies_scratch_) {
+                if (c.bytes == 0u || c.resource_id == out->arena) {
+                    continue;
+                }
+                GpuCopyBufferPayload cp{};
+                cp.dst_id = out->arena;
+                cp.src_id = c.resource_id;
+                cp.dst_offset = c.arena_offset;
+                cp.src_offset = 0u;
+                cp.size = c.bytes;
+                encoder_.emit_packet(kGpuOpcodeCopyBuffer, &cp, sizeof(cp));
+                ro_pack_pin_scratch_.push_back(c.resource_id);
             }
-            ro_pack_pin_scratch_.push_back(c.resource_id);
-            ro_pack_pin_scratch_.push_back(copy_bg);
-        }
-        // CopyBuffer packets leave an open compute pass's pipeline and groups to the consumer's reopen
-        // (see prepare_ro_pack); a copy dispatch replaced them.
-        if (copy_dispatched || !compute_pass_valid_) {
-            compute_pipeline_bound_ = 0;
-            compute_groups_.clear();
-            compute_pass_valid_ = false;
+        } else {
+            // Arena refreshes run as copy dispatches before the stage's (same compute pass: each dispatch
+            // is its own usage scope, so the stage sees the copied bytes).
+            const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
+            const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
+            ro_pack_pin_scratch_.push_back(params_ring);
+            bool copy_dispatched = false;
+            constexpr uint64_t kMaxDynCopyChunkBytes = 16000000ull;  // <= 62,500 workgroups (< 65,535 limit)
+            for (const dyn_heap::CopyOp& c : dyn_copies_scratch_) {
+                const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, c.resource_id,
+                                                                    out->arena, encoder_);
+                add_recorded_resource(copy_bg);  // at once: another recorder's LRU touch may evict it
+                for (uint64_t copied = 0; copied < c.bytes; copied += kMaxDynCopyChunkBytes) {
+                    const uint64_t chunk = std::min(c.bytes - copied, kMaxDynCopyChunkBytes);
+                    ro_pack::CopyOp op{};
+                    op.src_buffer_id = c.resource_id;
+                    op.src_byte_offset = copied;
+                    op.dst_buffer_id = out->arena;
+                    op.dst_byte_offset = c.arena_offset + copied;
+                    op.word_len = static_cast<uint32_t>(chunk / 4u);
+                    copy_dispatched |= copy_params_.emit(
+                        encoder_, [this](uint32_t bytes) { return allocate_ring(bytes); }, copy_pass.pipeline, copy_bg,
+                        params_ring, op);
+                }
+                ro_pack_pin_scratch_.push_back(c.resource_id);
+                ro_pack_pin_scratch_.push_back(copy_bg);
+            }
+            // CopyBuffer packets leave an open compute pass's pipeline and groups to the consumer's reopen
+            // (see prepare_ro_pack); a copy dispatch replaced them.
+            if (copy_dispatched || !compute_pass_valid_) {
+                compute_pipeline_bound_ = 0;
+                compute_groups_.clear();
+                compute_pass_valid_ = false;
+            }
         }
     }
     note_recorded_resources(ro_pack_pin_scratch_);

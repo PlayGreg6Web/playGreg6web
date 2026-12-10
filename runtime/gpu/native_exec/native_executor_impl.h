@@ -1306,6 +1306,7 @@ struct NativeExecutor::Impl {
     void record_texture_transcode_copy(wgpu::CommandEncoder& enc, const GpuCopyTexturePayload& c, TextureEntry& dt,
                                        const TextureEntry& st, Bad&& bad);
     void record_texture_copy(wgpu::CommandEncoder& enc, const CopyTextureCmd& cmd);
+    void record_buffer_copy(wgpu::CommandEncoder& enc, const CopyBufferCmd& cmd);
     void record_readback_copy(wgpu::CommandEncoder& enc, const ReadbackRequest& req);
     void finish_readback(const Impl_ReadbackEntry& e, const uint8_t* mapped, size_t len);
     void start_recorded_readbacks(bool submitted);

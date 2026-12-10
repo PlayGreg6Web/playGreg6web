@@ -156,6 +156,7 @@
 #include "gpu/d3d12_guest_resources.h"
 #include "os/host_alloc_tags.h"
 #include "gpu/dyn_heap_bridge.h"
+#include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/descriptor_heap.h"
@@ -3228,6 +3229,7 @@ int main(int argc, char** argv) {
         if (!start_live_window()) {
             return kExitUsage;
         }
+        playgta6::gpu::ro_pack::set_copy_buffer_packet(true);
 #else
         std::fprintf(stderr, "[harness] --window / --live-executor needs a build with -DPLAYGTA6_NATIVE_EXECUTOR=ON\n");
         return kExitUsage;
