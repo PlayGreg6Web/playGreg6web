@@ -61,6 +61,23 @@ void rebind_compute_pipeline_and_groups(CommandEncoder& encoder,
     }
 }
 
+// After rebind_compute_pipeline_and_groups: true when a group of the stage's layout that the bridge binds
+// (not runtime-owned) has no bound record (its bind group was retired while the helper dispatches were
+// recorded, which drops the record). The rebind left that slot as the helpers set it (group 0 is
+// theirs), so the stage's groups have to be applied again.
+template <typename BoundGroups, typename LayoutGroups>
+bool compute_groups_need_rebuild(const BoundGroups& compute_groups, const LayoutGroups& layout_groups) {
+    for (size_t g = 0; g < layout_groups.size(); ++g) {
+        if (layout_groups[g] != nullptr && layout_groups[g]->runtime_owned) {
+            continue;
+        }
+        if (g >= compute_groups.size() || compute_groups[g].bind_group_id == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 template <typename BoundGroups, typename WrittenVec>
 void record_compute_written_textures(const BoundGroups& compute_groups, WrittenVec* dispatch_written) {
     for (const auto& b : compute_groups) {

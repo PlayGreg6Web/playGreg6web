@@ -1714,6 +1714,9 @@ struct BridgeStats {
     uint64_t home_writebacks = 0;
     uint64_t home_writeback_bytes = 0;
     uint64_t home_writeback_skipped = 0;
+    // Helper dispatches in a stage's compute pass after which the stage's bind groups had to be looked
+    // up again (a bound record was dropped meanwhile; rebind_compute_stage).
+    uint64_t compute_groups_rebuilt = 0;
     // Storage-texture bindings of a texture created without STORAGE_BINDING usage, bound as null
     // (a storage view of it would invalidate the bind group and the whole command buffer).
     uint64_t storage_views_without_usage = 0;
@@ -2201,6 +2204,8 @@ private:
                           uint8_t own_format, const GpuTextureViewDesc& view, CommandEncoder& side,
                           bool allow_render_copy_out, StorageRedirect* out);
     void mesh_compute_prologue(ComputePipelineState* stage, bool copy_in_write_only, std::vector<StorageRedirect>* active);
+    // Sets the stage's pipeline and bind groups again after helper dispatches in its compute pass.
+    void rebind_compute_stage(ComputePipelineState* state, d3d::BindPoint bind_point);
     void mesh_compute_epilogue(ComputePipelineState* stage, std::vector<StorageRedirect>* active);
     // The census's idle count (StateBridgeDevice::note_intermediates_used): `active` is bound now.
     void note_redirects_used(const std::vector<StorageRedirect>& active);

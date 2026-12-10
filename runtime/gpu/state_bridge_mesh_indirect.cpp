@@ -674,8 +674,23 @@ void CommandListBridge::mesh_compute_prologue(ComputePipelineState* stage,
         [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
     copied_in = emit_home_copies(true) || copied_in;
     if (copied_in && stage != nullptr) {
-        rebind_compute_pipeline_and_groups(encoder_, stage->pipeline_id_, compute_groups_);
+        rebind_compute_stage(stage, d3d::BindPoint::Graphics);  // the mesh stage reads graphics root arguments
     }
+}
+
+void CommandListBridge::rebind_compute_stage(ComputePipelineState* state, d3d::BindPoint bind_point) {
+    rebind_compute_pipeline_and_groups(encoder_, state->pipeline_id_, compute_groups_);
+    // A group whose bound record was dropped while the helpers were recorded (its bind group retired)
+    // was not set again above, so the slot still holds the helper's group: Dawn rejects the stage's
+    // dispatch with a bind group layout mismatch and the whole command buffer is lost. Look the stage's
+    // groups up again; apply_bind_groups sets only what differs from the records.
+    if (state->layout_ == nullptr || state->plans_ == nullptr ||
+        state->plans_->size() != state->layout_->groups.size() ||
+        !compute_groups_need_rebuild(compute_groups_, state->layout_->groups)) {
+        return;
+    }
+    ++stats_.compute_groups_rebuilt;
+    apply_bind_groups(bind_point, state->layout_, state->plans_, &compute_groups_, false);
 }
 
 void CommandListBridge::mesh_compute_epilogue(ComputePipelineState* stage,

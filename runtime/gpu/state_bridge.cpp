@@ -9317,7 +9317,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
         [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
     copied_in = emit_home_copies(true) || copied_in;
     if (copied_in) {  // the stage's pipeline and bind groups again
-        rebind_compute_pipeline_and_groups(encoder_, state->pipeline_id_, compute_groups_);
+        rebind_compute_stage(state, d3d::BindPoint::Compute);
     }
     encoder_.dispatch_compute(thread_group_count_x, thread_group_count_y, thread_group_count_z);
     ++stats_.dispatches;
@@ -9701,7 +9701,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                 [this](const StorageRedirect& r) { return emit_depth_twin_in(r); },
                 [this](const StorageRedirect& r) { emit_storage_conversion(r, true); });
             if (emit_home_copies(true) || copied_in) {
-                rebind_compute_pipeline_and_groups(encoder_, prepared_compute_state->pipeline_id_, compute_groups_);
+                rebind_compute_stage(prepared_compute_state, bind_point);
             }
             if (dispatch_clamp_batch_.open()) {
                 if (prepared_compute_state->layout_ == nullptr || prepared_compute_state->layout_->dyn_heap) {
