@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <type_traits>
@@ -291,6 +292,20 @@ private:
     std::array<BatchedClampEntry, kMaxBatchedClampEntries> entries_{};
     BatchedClampAccumulatorStats stats_{};
 };
+
+// PG6_INDIRECT_MAX_GROUPS=<n> (diagnosis only): an indirect dispatch's clamp (kind 2, and kind 5 splits) cuts it
+// to n workgroups in all instead of MAX_GROUPS / MAX_SPLIT_GROUPS. Unset: the WGSL is unchanged.
+inline void apply_indirect_group_cap(std::string* wgsl, uint32_t kind) {
+    if (kind != 2u && kind != 5u) return;
+    const char* v = std::getenv("PG6_INDIRECT_MAX_GROUPS");
+    const unsigned long n = v ? std::strtoul(v, nullptr, 10) : 0;
+    if (n == 0 || n > 0xFFFFFFFFul) return;
+    const char* key = kind == 2u ? "const MAX_GROUPS: u32 = " : "const MAX_SPLIT_GROUPS: u32 = ";
+    const size_t at = wgsl->find(key);
+    if (at == std::string::npos) return;
+    const size_t end = wgsl->find(';', at);
+    wgsl->replace(at, end - at, key + std::to_string(n) + "u");
+}
 
 // Generic batched indirect clamp compute WGSL (EXPECT_KIND = 0xFFFFFFFFu, accepts any kind).
 const char* indirect_clamp_batched_wgsl() noexcept;

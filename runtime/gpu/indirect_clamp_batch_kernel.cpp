@@ -266,6 +266,7 @@ std::string indirect_clamp_batched_wgsl_for_kind(uint32_t kind) {
     if (at != std::string::npos) {
         wgsl.replace(at, sizeof(kAny) - 1, "const EXPECT_KIND: u32 = " + std::to_string(kind) + "u;");
     }
+    apply_indirect_group_cap(&wgsl, kind);
     return wgsl;
 }
 

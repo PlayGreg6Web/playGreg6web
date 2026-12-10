@@ -307,6 +307,7 @@ void NativeExecutor::Impl::track_submit(size_t command_buffers) {
     stats.submit_indirect_max = std::max(stats.submit_indirect_max, sub_indirect);
     stats.submit_dispatches_max = std::max(stats.submit_dispatches_max, sub_direct);
     if (options.breadcrumbs) bc_log.seal(f.seq);
+    if (dred_on) dred_seal(f.seq, f.dispatches, f.draws);
     f.est_ns = sub_est_ns;
     f.est_max_ns = sub_est_max_ns;
     f.top_hash = sub_top_hash;

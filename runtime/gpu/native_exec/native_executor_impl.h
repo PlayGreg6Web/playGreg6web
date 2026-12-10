@@ -582,6 +582,33 @@ struct NativeExecutor::Impl {
     uint64_t bc_draws0 = 0;
     void breadcrumb_pass_end(bool compute, uint64_t key);
     void breadcrumb_at_loss();
+    // ---- DRED culprit (PG6_DRED=1, native_exec_device.cpp) ----
+    //
+    // The ExecuteIndirect ops of the last kDredSubmits submits, in order (Dawn's D3D12 backend records each
+    // indirect dispatch or draw as one ExecuteIndirect, and each queue.Submit as one command list). DRED names
+    // the first op of the hung list the GPU did not finish; when it is the Nth ExecuteIndirect of a list with
+    // M of them, counting back from the newest submitted indirect op names its pipeline and argument buffer.
+    struct DredIndirect {
+        SubPipeKey key;  // compute: pack hash / inline hash; draw: {0, 0}
+        uint32_t pipeline = 0, buffer = 0;
+        uint64_t offset = 0;
+        bool compute = false;
+    };
+    struct DredSubmit {
+        uint64_t seq = 0, dispatches = 0, draws = 0;
+        std::vector<DredIndirect> ops;
+    };
+    static constexpr size_t kDredSubmits = 256;
+    bool dred_on = false;
+    std::vector<DredIndirect> dred_open;
+    std::vector<DredSubmit> dred_submits;  // oldest first
+    void dred_note_indirect(bool compute, uint32_t pipeline, uint32_t buffer, uint64_t offset);
+    void dred_seal(uint64_t seq, uint64_t dispatches, uint64_t draws);
+    struct DredList {  // an unfinished D3D12 command list: its ExecuteIndirect ops, how many finished
+        uint32_t indirect = 0, indirect_done = 0;
+        bool stopped_on_indirect = false;
+    };
+    void dred_name_culprit(const std::vector<DredList>& open);
     InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;

@@ -377,6 +377,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                 return;
             }
             e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
+            if (dred_on) dred_note_indirect(true, e.active_compute.value_or(0), in->id, in->offset);
             note_mesh_output_dispatch(e, true);
             ++stats.dispatches;
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
@@ -395,6 +396,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                 else e.rpass.DrawIndirect(it->second.buffer, in->offset);
             };
             draw();
+            if (dred_on) dred_note_indirect(false, 0, in->id, in->offset);
             if (probe >= 0) probe_end(e, probe, draw);
             if (!options.dump_inputs.empty())
                 inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,

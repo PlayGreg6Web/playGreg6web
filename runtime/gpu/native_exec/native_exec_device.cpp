@@ -174,8 +174,10 @@ static std::string dred_op_name(D3D12_AUTO_BREADCRUMB_OP op) {
 }
 
 // One line per command list the GPU had not finished (the ops around the last finished one, and the op
-// counts before / after it), then the page fault, if there was one.
-static void dred_report(const wgpu::Device& device) {
+// counts before / after it), then the page fault, if there was one. A list stopped on an ExecuteIndirect
+// The unfinished lists' ExecuteIndirect counts go to `culprit`.
+using DredCulprit = std::function<void(const std::vector<NativeExecutor::Impl::DredList>&)>;
+static void dred_report(const wgpu::Device& device, const DredCulprit& culprit) {
     Microsoft::WRL::ComPtr<ID3D12Device> d3d = dawn::native::d3d12::GetD3D12Device(device.Get());
     Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
     if (!d3d || FAILED(d3d.As(&dred))) {
@@ -185,6 +187,7 @@ static void dred_report(const wgpu::Device& device) {
     D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
     if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) {
         int lists = 0, open = 0;
+        std::vector<NativeExecutor::Impl::DredList> open_lists;
         for (const D3D12_AUTO_BREADCRUMB_NODE* n = bc.pHeadAutoBreadcrumbNode; n; n = n->pNext, ++lists) {
             const uint32_t count = n->BreadcrumbCount;
             const uint32_t last = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
@@ -201,8 +204,16 @@ static void dred_report(const wgpu::Device& device) {
             line += " | not done:";
             for (const auto& [k, v] : todo) line += " " + k + "=" + std::to_string(v);
             std::fprintf(stderr, "%s\n", line.c_str());
+            NativeExecutor::Impl::DredList l;
+            for (uint32_t i = 0; i < count; ++i) {
+                const D3D12_AUTO_BREADCRUMB_OP op = n->pCommandHistory[i];
+                if (op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT) ++l.indirect, l.indirect_done += i < last;
+            }
+            l.stopped_on_indirect = n->pCommandHistory[last] == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT;
+            open_lists.push_back(l);
         }
         std::fprintf(stderr, "[native_exec] dred: %d command list(s), %d not finished\n", lists, open);
+        culprit(open_lists);
     }
     D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
     if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf))) {
@@ -215,12 +226,67 @@ static void dred_report(const wgpu::Device& device) {
 }
 #endif
 
+void NativeExecutor::Impl::dred_note_indirect(bool compute, uint32_t pipeline, uint32_t buffer, uint64_t offset) {
+    DredIndirect d;
+    if (compute) d.key = sub_pipe_key(pipeline);
+    d.pipeline = pipeline;
+    d.buffer = buffer;
+    d.offset = offset;
+    d.compute = compute;
+    dred_open.push_back(d);
+}
+
+void NativeExecutor::Impl::dred_seal(uint64_t seq, uint64_t dispatches, uint64_t draws) {
+    if (dred_submits.size() >= kDredSubmits) dred_submits.erase(dred_submits.begin());
+    dred_submits.push_back({seq, dispatches, draws, std::move(dred_open)});
+    dred_open.clear();
+}
+
+// The unfinished lists run in submission order and the last one holds the newest submitted indirect ops
+// (Dawn's D3D12 backend can record several queue.Submit into one list): counting back from the newest
+// sealed indirect op over the lists after the stopped one and its unfinished ops names the op it stopped on.
+void NativeExecutor::Impl::dred_name_culprit(const std::vector<DredList>& open) {
+    std::vector<std::pair<uint64_t, const DredIndirect*>> ops;  // (submit seq, op), oldest first
+    for (const DredSubmit& s : dred_submits)
+        for (const DredIndirect& d : s.ops) ops.emplace_back(s.seq, &d);
+    for (size_t i = 0; i < open.size(); ++i) {
+        if (!open[i].stopped_on_indirect) continue;
+        uint64_t back = open[i].indirect - open[i].indirect_done;  // the stopped op and the ones after it
+        for (size_t j = i + 1; j < open.size(); ++j) back += open[j].indirect;
+        if (back > ops.size()) {
+            std::fprintf(stderr, "[native_exec] dred: list %zu: the stopped op is %llu indirect ops back, %zu kept\n", i,
+                         static_cast<unsigned long long>(back), ops.size());
+            continue;
+        }
+        const size_t at = ops.size() - back;
+        const uint64_t seq = ops[at].first;
+        const DredIndirect& d = *ops[at].second;
+        uint64_t size = 0;
+        if (auto b = buffers.find(d.buffer); b != buffers.end() && b->second.buffer) size = b->second.buffer.GetSize();
+        uint32_t same = 0, nth = 0;  // kept indirect ops with the same pipeline; this one's index among them
+        for (size_t k = 0; k < ops.size(); ++k)
+            if (ops[k].second->compute == d.compute && ops[k].second->pipeline == d.pipeline) nth += k < at, ++same;
+        std::fprintf(stderr,
+                     "[native_exec] dred: culprit: list %zu stopped on indirect op %u of %u = submit %llu, a %s, pipeline "
+                     "%u hash %s inline %s, args buffer %u (%llu bytes) offset %llu; use %u of %u kept of this pipeline\n",
+                     i, open[i].indirect_done, open[i].indirect, static_cast<unsigned long long>(seq),
+                     d.compute ? "dispatch" : "draw", d.pipeline, inflight_hash_hex(d.key.hash).c_str(),
+                     inflight_hash_hex(d.key.inline_hash).c_str(), d.buffer, static_cast<unsigned long long>(size),
+                     static_cast<unsigned long long>(d.offset), nth, same);
+        for (size_t k = at > 3 ? at - 3 : 0; k < std::min(ops.size(), at + 4); ++k)
+            std::fprintf(stderr, "[native_exec] dred:   %s indirect op %zu: submit %llu %s pipeline %u hash %s\n",
+                         k == at ? ">>" : "  ", k, static_cast<unsigned long long>(ops[k].first),
+                         ops[k].second->compute ? "dispatch" : "draw", ops[k].second->pipeline,
+                         inflight_hash_hex(ops[k].second->key.hash).c_str());
+    }
+}
+
 // The WebGPU instance (Dawn's physical devices). A device-loss recovery that finds the adapter removed
 // makes a new one: Dawn's D3D12 physical device keeps the removed ID3D12Device, and D3D12 hands that same
 // (removed) device to every later D3D12CreateDevice on the adapter until all its references are gone.
 bool NativeExecutor::Impl::create_instance(CreateStatus* status, std::string* error) {
 #ifdef _WIN32
-    dred_enabled();  // before the first D3D12 device
+    dred_on = dred_enabled();  // before the first D3D12 device
 #endif
     static const wgpu::InstanceFeatureName kFeatures[] = {wgpu::InstanceFeatureName::TimedWaitAny};
     wgpu::InstanceDescriptor idesc{};
@@ -1084,7 +1150,8 @@ bool NativeExecutor::Impl::recover() {
         return fail_fatal("the resource creations outgrew the journal budget (" + std::to_string(journal_budget) +
                           " bytes): resources cannot be rebuilt");
 #ifdef _WIN32
-    if (dred_enabled() && device && adapter.backend == "d3d12") dred_report(device);
+    if (dred_enabled() && device && adapter.backend == "d3d12")
+        dred_report(device, [this](const std::vector<DredList>& open) { dred_name_culprit(open); });
 #endif
     std::fprintf(stderr, "[native_exec] GPU device lost (%s: %s): recovering; in flight: %s\n",
                  stats.device_lost_reason.c_str(), stats.device_lost_message.c_str(),
