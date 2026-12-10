@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "gpu/indirect_writer_trace.h"
@@ -2888,6 +2889,185 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
     if (bridge_.stats().draws_skipped != dropped) { describe_dropped_draw("DrawIndexedInstanced", indices, instances); }
 }
 
+// #3404 debug (opt-in): PG6_CS_VIEW_LOG = "hex[,hex]" logs, for a few dispatches of those compute shaders,
+// the raw V# (stride, records) and the decoded view of descriptor-table slots PG6_CS_VIEW_LOG_SLOTS (default
+// 0-3). PG6_CS_INPUT_PROBE = "p,slot,p,slot" (a group -> offset table V#, then the data buffer V#) also
+// snapshots the root cull compute's inputs: the guest CPU words at recording and the GPU words read back in
+// stream order right before the dispatch, logged as "[csprobe]" once the read-back lands.
+struct CsProbe {
+    std::string label;
+    uint64_t va = 0;
+    uint32_t words = 0;
+    uint32_t dispatch = 0;
+    alignas(16) uint32_t cpu[64] = {};
+    alignas(16) uint32_t gpu[64] = {};
+    alignas(16) std::atomic<uint32_t> done[4] = {0, 0, 0, 0};
+};
+
+static void report_cs_probes(std::vector<std::unique_ptr<CsProbe>>* pending) {
+    for (auto it = pending->begin(); it != pending->end();) {
+        CsProbe& q = **it;
+        if (q.done[0].load(std::memory_order_acquire) == 0) {
+            ++it;
+            continue;
+        }
+        uint32_t late[64] = {};
+        com::read_guest(q.va, late, q.words * 4);
+        uint32_t nz_cpu = 0, nz_gpu = 0, diff = 0, diff_late = 0;
+        for (uint32_t i = 0; i < q.words; ++i) {
+            nz_cpu += q.cpu[i] != 0;
+            nz_gpu += q.gpu[i] != 0;
+            diff += q.cpu[i] != q.gpu[i];
+            diff_late += late[i] != q.gpu[i];
+        }
+        std::string s = "[csprobe] dispatch " + std::to_string(q.dispatch) + " " + q.label + " words " +
+                        std::to_string(q.words) + " nonzero cpu " + std::to_string(nz_cpu) + " gpu " +
+                        std::to_string(nz_gpu) + " differ " + std::to_string(diff) + " (cpu now: " +
+                        std::to_string(diff_late) + ")";
+        char b[16];
+        const uint32_t* rows[3] = {q.cpu, q.gpu, late};
+        const char* names[3] = {"\n  cpu", "\n  gpu", "\n  now"};
+        for (int r = 0; r < 3; ++r) {
+            s += names[r];
+            for (uint32_t i = 0; i < q.words; ++i) {
+                std::snprintf(b, sizeof b, " %08x", rows[r][i]);
+                s += b;
+            }
+        }
+        os::log(s);
+        it = pending->erase(it);
+    }
+}
+
+static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3d::RootSignature* rs,
+                         const CommandListAux& aux, uint64_t shader) {
+    static const auto wanted = [] {
+        std::array<std::vector<uint64_t>, 3> v;  // hashes, slots, probe
+        const char* names[3] = {"PG6_CS_VIEW_LOG", "PG6_CS_VIEW_LOG_SLOTS", "PG6_CS_INPUT_PROBE"};
+        for (int k = 0; k < 3; ++k) {
+            for (const char* c = std::getenv(names[k]); c != nullptr && *c != '\0';) {
+                char* end = nullptr;
+                v[k].push_back(std::strtoull(c, &end, k == 0 ? 16 : 10));
+                c = (end != nullptr && *end == ',') ? end + 1 : nullptr;
+            }
+        }
+        if (v[1].empty()) v[1] = {0, 1, 2, 3};
+        return v;
+    }();
+    const std::vector<uint64_t>& hashes = wanted[0];
+    const std::vector<uint64_t>& probe = wanted[2];
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, uint32_t> seen;
+    static std::vector<std::unique_ptr<CsProbe>> pending;
+    if (hashes.empty() || rs == nullptr) return;
+    std::lock_guard<std::mutex> lock(mu);
+    report_cs_probes(&pending);
+    if (std::find(hashes.begin(), hashes.end(), shader) == hashes.end()) return;
+    const uint32_t n = seen[shader]++;
+    if (!(n < 2 || (n % 40 == 0 && n <= 400))) return;
+    char buf[256];
+    std::string s;
+    const d3d::RootSignatureDesc& rd = rs->desc();
+    // V# words of table parameter p, slot k (false: unreadable); the view the heap holds there.
+    const auto vsharp = [&](size_t p, uint64_t k, uint32_t w[8], const d3d::ViewDescriptor** view) {
+        d3d::ResolvedDescriptor res;
+        if (p >= rd.parameters.size() || p >= aux.compute_root_args.size() ||
+            rd.parameters[p].parameter_type != d3d::RootParameterType::DescriptorTable ||
+            aux.compute_root_args[p].kind != 1 ||
+            device.heaps().resolve_gpu(d3d::GpuDescriptorHandle{aux.compute_root_args[p].value}, &res) != d3d::Status::Ok)
+            return false;
+        const uint32_t i = res.index + static_cast<uint32_t>(k);
+        if (i >= res.heap->capacity()) return false;
+        if (view != nullptr) *view = res.heap->view(i);
+        return res.heap->desc().cpu_address != 0 &&
+               com::read_guest(res.heap->desc().cpu_address + uint64_t{i} * res.heap->increment(), w, 32);
+    };
+    for (size_t p = 0; p < rd.parameters.size(); ++p) {
+        for (uint64_t slot : wanted[1]) {
+            uint32_t w[8] = {};
+            const d3d::ViewDescriptor* v = nullptr;
+            if (!vsharp(p, slot, w, &v)) continue;
+            std::snprintf(buf, sizeof buf, "\n  p%zu slot %llu: vsharp stride %u records %u | view %s stride %u fmt %u flags %u n %u",
+                          p, static_cast<unsigned long long>(slot), (w[1] >> 16) & 0x3fffu, w[2],
+                          v != nullptr ? descriptor_kind_name(v->kind) : "-",
+                          v != nullptr ? v->structure_byte_stride : 0u, v != nullptr ? v->format : 0u,
+                          v != nullptr ? static_cast<uint32_t>(v->flags) : 0u, v != nullptr ? v->num_elements_or_size : 0u);
+            s += buf;
+        }
+    }
+    std::snprintf(buf, sizeof buf, "[csview] cs %016" PRIx64 " dispatch %u:", shader, n);
+    os::log(buf + s);
+    uint32_t tw[8] = {}, dw[8] = {};
+    if (probe.size() < 4 || !vsharp(probe[0], probe[1], tw, nullptr) || !vsharp(probe[2], probe[3], dw, nullptr)) return;
+    const auto va_of = [](const uint32_t w[8]) { return uint64_t{w[0]} | (uint64_t{w[1] & 0xffffu} << 32); };
+    const uint64_t table = va_of(tw), data = va_of(dw);
+    const auto cpu_dword = [&](uint64_t gva) {
+        uint32_t v = 0;
+        com::read_guest(device.cpu_address_for_gpu(gva), &v, 4);
+        return v;
+    };
+    const auto take = [&](const char* label, uint64_t gva, uint32_t words) {
+        if (words == 0) return;
+        auto q = std::make_unique<CsProbe>();
+        q->label = label;
+        q->va = device.cpu_address_for_gpu(gva);
+        q->words = std::min<uint32_t>(words, 64);
+        q->dispatch = n;
+        com::read_guest(q->va, q->cpu, q->words * 4);
+        d3d::GpuVaResolution r{};
+        if (!device.state_bridge().resolve_gpu_va(gva, &r) || r.offset + q->words * 4 > r.resource_size) {
+            os::log(std::string("[csprobe] ") + label + ": GPU address not in a known buffer");
+            return;
+        }
+        GpuReadbackBufferPayload rb{};
+        rb.seq = 1;
+        rb.buffer_id = r.resource_id;
+        rb.src_offset = r.offset;
+        rb.size = q->words * 4;
+        rb.dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(q->gpu));
+        rb.done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&q->done[0]));
+        br.Readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), r.resource_id);
+        pending.push_back(std::move(q));
+    };
+    // The group -> header table, group 0's header, its per-entry record table (12 B each) and LOD ranges.
+    const uint32_t hdr_off = cpu_dword(table) & ~3u;
+    const uint64_t hdr = data + hdr_off;
+    const uint32_t s28 = cpu_dword(hdr + 76), s29 = cpu_dword(hdr + 80), s36 = cpu_dword(hdr + 8);
+    std::snprintf(buf, sizeof buf, "[csprobe] dispatch %u table records %u hdr +%u entries +%u count %u lod +%u", n,
+                  tw[2], hdr_off, s28 & ~3u, s29, s36 & ~3u);
+    os::log(buf);
+    // Every group's header (guest CPU view): its LOD-0 entry index (+48), entry count (+80), the LOD start
+    // table (+0x6c of the LOD block at +8) and the entry's indirect-work flag (dword 0 of the 12-byte record).
+    uint32_t groups = 0, items = 0, idx_none = 0, idx_valid = 0, flag_set = 0, lod_multi = 0, items_flag = 0;
+    for (uint32_t g = 0; g < std::min<uint32_t>(tw[2], 1024); ++g) {
+        const uint64_t h = data + (cpu_dword(table + 4ull * g) & ~3u);
+        const uint32_t cnt = cpu_dword(h + 64), e0 = cpu_dword(h + 48), ec = cpu_dword(h + 80);
+        const uint64_t lod = data + (cpu_dword(h + 8) & ~3u);
+        const uint32_t l0 = cpu_dword(lod + 0x6c), l1 = cpu_dword(lod + 0x70);
+        ++groups;
+        items += cnt;
+        idx_none += e0 == 0xffffffffu;
+        lod_multi += l0 < l1;
+        bool any = false;
+        for (uint32_t k = 0; k < 4; ++k) {  // LOD k's entry: e0 for 0, l(k-1) + e0 for k > 0
+            const uint32_t idx = k == 0 ? e0 : cpu_dword(lod + 0x6c + 4ull * (k - 1)) + e0;
+            if (idx >= ec) continue;
+            idx_valid += k == 0;
+            any = any || cpu_dword(data + (cpu_dword(h + 76) & ~3u) + 12ull * idx) != 0;
+        }
+        flag_set += any;
+        items_flag += any ? cnt : 0;
+    }
+    std::snprintf(buf, sizeof buf,
+                  "[csscan] dispatch %u groups %u items %u lod0-index none %u valid %u multi-lod %u entry-flag set %u (items %u)",
+                  n, groups, items, idx_none, idx_valid, lod_multi, flag_set, items_flag);
+    os::log(buf);
+    take("table", table, 16);
+    take("header", hdr, 64);
+    take("entries", data + (s28 & ~3u), std::min<uint32_t>(s29, 5) * 3);
+    take("lod", data + (s36 & ~3u) + 0x60, 16);
+}
+
 void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     if (!usable()) {
         return;
@@ -2913,6 +3093,8 @@ void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
             : ((compute_pso_ != nullptr && compute_pso_->compute() != nullptr)
                    ? compute_pso_->compute()->root_signature()
                    : nullptr);
+    if (compute_pso_ != nullptr && !compute_pso_->shader_identities().empty())
+        log_cs_views(*device_, bridge_, active_cs_rs, aux, compute_pso_->shader_identities().front());
     sync_depth_srvs_for_tables(*device_, aux, aux.compute_srv_sync, active_cs_rs, [&](size_t p) -> uint64_t {
         return p < aux.compute_root_args.size() && aux.compute_root_args[p].kind == 1
                    ? aux.compute_root_args[p].value
