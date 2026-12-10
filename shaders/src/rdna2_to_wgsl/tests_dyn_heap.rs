@@ -167,3 +167,89 @@ fn prelude_vsharp_size_saturates_without_a_division() {
         }
     }
 }
+
+#[test]
+fn fits_limits_accounts_for_ro_pack_direct_and_mesh_output() {
+    use super::dyn_heap::fits_limits;
+    use super::types::WgslBindingInfo;
+    use crate::binding_pack::StageBindingLimits;
+
+    let limits = StageBindingLimits::webgpu_d3d12(); // 16 storage, 12 uniform
+    let mk_sb = |i: u32| WgslBindingInfo {
+        group: 0,
+        binding: i,
+        kind: "read-only-storage",
+        name: format!("sbuf{i}_"),
+        view_dimension: None,
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: None,
+        unresolved_reason: None,
+        sample_type: None,
+    };
+    let s13: Vec<_> = (0..13).map(mk_sb).collect();
+    // 13 storage + 1 ro_pack.direct + 2 dyn_heap = 16 -> fits for compute, overflows for mesh (+1 ms_out = 17).
+    assert!(fits_limits(&s13, 1, limits, false));
+    assert!(!fits_limits(&s13, 1, limits, true));
+    // 13 storage + 3 ro_pack.direct + 2 dyn_heap = 18 -> must reject (prevents layout_over_limit).
+    assert!(!fits_limits(&s13, 3, limits, false));
+    // 13 storage + 0 ro_pack.direct + 2 dyn_heap + 1 ms_out = 16 -> fits for mesh.
+    assert!(fits_limits(&s13, 0, limits, true));
+}
+
+#[test]
+fn lane_indexed_resource_heap_lowers_to_dyn_heap() {
+    // SM 6.6 lane-indexed ResourceDescriptorHeap pattern:
+    //   v_readfirstlane_b32 s33, v0       (VOP1 op=0x02, vdst=33, src0=256+0)
+    //   s_lshl_b32 s33, s33, 5
+    //   s_load_dwordx4 s[36:39], s[18:19], s33   (s[18:19] is implicit SM 6.6 heap base)
+    //   buffer_load_dword v4, v0, s[36:39], 0 offen
+    //   store v4 to descriptor-table UAV at s4+96 so the load stays live.
+    let mut w = Vec::new();
+    w.push(enc_sop1(0x03, 18, 0x80)); // s_mov_b32 s18, 0 (or non-table base)
+    w.push(enc_sop1(0x03, 19, 0x80)); // s_mov_b32 s19, 0
+    // VOP1: [31:25]=0b0111111, [24:17]=vdst(33), [16:9]=op(0x02=v_readfirstlane_b32), [8:0]=src0(256=v0)
+    w.push((0b0111_111u32 << 25) | (33u32 << 17) | (0x02u32 << 9) | 256u32);
+    w.push(enc_sop2(0x1E, 33, 33, 128 + 5)); // s_lshl_b32 s33, s33, 5
+    w.extend_from_slice(&enc_smem(0x02, 36, 9, 33, 0)); // s_load_dwordx4 s[36:39], s[18:19], s33
+    w.extend_from_slice(&enc_mubuf(0x0C, true, 0, 4, 9, 0x80)); // buffer_load_dword v4, v0, s[36:39], 0 offen
+    w.push(enc_sop1(0x03, 20, 4)); // s_mov_b32 s20, s4
+    w.push(enc_sop1(0x03, 21, 0x80)); // s_mov_b32 s21, 0
+    w.extend_from_slice(&enc_smem(0x02, 48, 10, 0x7D, 96)); // s_load_dwordx4 s[48:51], s[20:21], 96
+    w.extend_from_slice(&enc_mubuf(0x1C, true, 0, 4, 12, 0x80)); // buffer_store_dword v4, v0, s[48:51], 0 offen
+    w.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let without = translate(&w, false);
+    assert!(without.dyn_heap.is_none());
+    assert!(
+        without.bindings.iter().any(|b| matches!(
+            b.source,
+            Some(WgslBindingSource::LaneIndexedResourceHeap(_))
+        )),
+        "expected LaneIndexedResourceHeap without dyn_heap, got {:?}",
+        without.bindings
+    );
+
+    let with = translate(&w, true);
+    assert_eq!(
+        with.dyn_heap,
+        Some(StageDynHeap {
+            bases: vec![0],
+            words: true,
+            buffers: true,
+        })
+    );
+    assert!(
+        with.bindings.iter().all(|b| !matches!(
+            b.source,
+            Some(WgslBindingSource::LaneIndexedResourceHeap(_))
+        )),
+        "lane-indexed read-only buffer binding should be pruned once redirected to dyn_heap: {:?}",
+        with.bindings
+    );
+    assert!(with.wgsl.contains("pg6_dyn_word(0u, "), "WGSL:\n{}", with.wgsl);
+    assert!(with.wgsl.contains("pg6_dyn_resolve("), "WGSL:\n{}", with.wgsl);
+    assert!(with.wgsl.contains("pg6_dyn_load32("), "WGSL:\n{}", with.wgsl);
+    assert_naga_roundtrip(&with.wgsl);
+}

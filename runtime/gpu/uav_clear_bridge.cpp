@@ -158,6 +158,7 @@ bool CommandListBridge::ClearBuffer(uint32_t dst_id, uint64_t dst_offset, uint64
     compute_pass_valid_ = false;
     const uint32_t pins[3] = {params_ring, dst_id, clear_bg};
     note_recorded_resources(std::span<const uint32_t>(pins, 3));
+    device_.note_dyn_heap_gpu_write(dst_id);
     return true;
 }
 
