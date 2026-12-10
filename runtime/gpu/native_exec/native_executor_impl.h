@@ -582,6 +582,20 @@ struct NativeExecutor::Impl {
     uint64_t bc_draws0 = 0;
     void breadcrumb_pass_end(bool compute, uint64_t key);
     void breadcrumb_at_loss();
+    // ---- spill isolation (#3380) ----
+    //
+    // NVIDIA's D3D12 driver can refuse a compute dispatch whose shader needs more per-thread local memory
+    // (register spill) than its command list was set up with ("SKEDCHECK05_LOCAL_MEMORY_TOTAL_SIZE"; D3D12
+    // reports it as a hung device). The translated title shaders that spill are the very large ones, so a
+    // dispatch of a compute pipeline whose WGSL is at least spill_heavy_bytes is encoded in a compute pass
+    // and a submit (one D3D12 command list) of its own (Submit), or only in a compute pass of its own (Pass).
+    // Default: Submit on D3D12 with an NVIDIA adapter, Off elsewhere; PG6_SPILL_ISOLATE=0|pass|submit and
+    // PG6_SPILL_ISOLATE_KB override it.
+    enum class SpillIsolate : uint8_t { Off, Pass, Submit };
+    SpillIsolate spill_isolate = SpillIsolate::Off;
+    uint64_t spill_heavy_bytes = 300u * 1024u;
+    void spill_isolate_choose(const AdapterIdentity& a);
+    void spill_isolate_split(Encoder& e);
     InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
@@ -1276,6 +1290,9 @@ struct NativeExecutor::Impl {
     uint64_t lookahead_hash(const Encoder& e, size_t from, bool compute,
                             const std::optional<uint32_t>& carried = std::nullopt) const;
     void compute_pass_split_before(Encoder& e);
+    void spill_isolate_before(Encoder& e);
+    void spill_isolate_after(Encoder& e);
+    bool spill_next_heavy(const Encoder& e) const;
     void time_split_before(Encoder& e, bool compute);
     bool timer_pass(Encoder& e, d3d12_guest::GpuPassKind kind, uint64_t hash, wgpu::PassTimestampWrites* out);
     bool helper_timing_on() const;

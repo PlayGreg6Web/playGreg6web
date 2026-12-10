@@ -605,6 +605,7 @@ struct ComputePipelineEntry : AsyncSlot {
     wgpu::BindGroupLayout expected_g0_bgl;  // explicit pipeline layout's group 0 BGL (when not remapped/auto)
     FitDummies fit;
     std::shared_ptr<const ShaderBindingAccess> access;
+    bool spill_heavy = false;  // spill_isolate: its WGSL is at least spill_heavy_bytes (dispatched in its own submit)
 };
 
 struct BufferEntry {

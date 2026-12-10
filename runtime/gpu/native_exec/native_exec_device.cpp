@@ -292,6 +292,7 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
     const AdapterIdentity identity = identity_of(adapter_handle);
     if (!run_adapter) {
         run_adapter = identity;
+        spill_isolate_choose(identity);
     } else if (!same_adapter(*run_adapter, identity)) {
         // adapter_model.h: the run's adapter is not open yet (the lost device still lives, or the driver
         // is still resetting it); a device on another one (WARP) would run the title in software.
