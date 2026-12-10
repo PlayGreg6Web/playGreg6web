@@ -123,10 +123,105 @@ AdapterIdentity NativeExecutor::Impl::identity_of(const wgpu::Adapter& a) {
     return id;
 }
 
+// DRED (PG6_DRED=1, diagnosis only): D3D12 auto-breadcrumbs and page-fault tracking. A hung or faulted
+// device reports its fence as complete, so the in-flight record names work queued after the hang; DRED
+// still knows, per command list, the last operation the GPU finished. Enabled process-wide before the
+// first D3D12 device, read back at a device loss.
+#ifdef _WIN32
+static bool dred_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("PG6_DRED");
+        if (!v || !*v || *v == '0') return false;
+        HMODULE d3d12 = LoadLibraryA("d3d12.dll");
+        using GetDebugInterface = HRESULT(WINAPI*)(REFIID, void**);
+        auto get = d3d12 ? reinterpret_cast<GetDebugInterface>(GetProcAddress(d3d12, "D3D12GetDebugInterface")) : nullptr;
+        Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedDataSettings> settings;
+        if (!get || FAILED(get(IID_PPV_ARGS(&settings)))) {
+            std::fprintf(stderr, "[native_exec] dred: settings unavailable\n");
+            return false;
+        }
+        settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        std::fprintf(stderr, "[native_exec] dred: auto-breadcrumbs and page faults on\n");
+        return true;
+    }();
+    return on;
+}
+
+static std::string dred_op_name(D3D12_AUTO_BREADCRUMB_OP op) {
+    switch (op) {
+        case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "marker";
+        case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "begin_event";
+        case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "end_event";
+        case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "draw";
+        case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "draw_indexed";
+        case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "execute_indirect";
+        case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "dispatch";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "copy_buffer";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "copy_texture";
+        case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "copy_resource";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "resolve";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "clear_rtv";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "clear_uav";
+        case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "clear_dsv";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "barrier";
+        case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "present";
+        case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "resolve_query";
+        case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION: return "begin_submission";
+        case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION: return "end_submission";
+        default: return "op" + std::to_string(static_cast<int>(op));
+    }
+}
+
+// One line per command list the GPU had not finished (the ops around the last finished one, and the op
+// counts before / after it), then the page fault, if there was one.
+static void dred_report(const wgpu::Device& device) {
+    Microsoft::WRL::ComPtr<ID3D12Device> d3d = dawn::native::d3d12::GetD3D12Device(device.Get());
+    Microsoft::WRL::ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+    if (!d3d || FAILED(d3d.As(&dred))) {
+        std::fprintf(stderr, "[native_exec] dred: no data\n");
+        return;
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc{};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&bc))) {
+        int lists = 0, open = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE* n = bc.pHeadAutoBreadcrumbNode; n; n = n->pNext, ++lists) {
+            const uint32_t count = n->BreadcrumbCount;
+            const uint32_t last = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+            if (last >= count || !n->pCommandHistory) continue;  // finished
+            ++open;
+            std::string line = "[native_exec] dred: list " + std::to_string(lists) + " ops " + std::to_string(count) +
+                               " finished " + std::to_string(last) + ":";
+            std::map<std::string, uint32_t> done, todo;
+            for (uint32_t i = 0; i < count; ++i) ++(i < last ? done : todo)[dred_op_name(n->pCommandHistory[i])];
+            for (uint32_t i = last > 8 ? last - 8 : 0; i < std::min(count, last + 8); ++i)
+                line += (i == last ? " >>" : " ") + dred_op_name(n->pCommandHistory[i]);
+            line += " | done:";
+            for (const auto& [k, v] : done) line += " " + k + "=" + std::to_string(v);
+            line += " | not done:";
+            for (const auto& [k, v] : todo) line += " " + k + "=" + std::to_string(v);
+            std::fprintf(stderr, "%s\n", line.c_str());
+        }
+        std::fprintf(stderr, "[native_exec] dred: %d command list(s), %d not finished\n", lists, open);
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT pf{};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pf))) {
+        int existing = 0, freed = 0;
+        for (const D3D12_DRED_ALLOCATION_NODE* a = pf.pHeadExistingAllocationNode; a; a = a->pNext) ++existing;
+        for (const D3D12_DRED_ALLOCATION_NODE* a = pf.pHeadRecentFreedAllocationNode; a; a = a->pNext) ++freed;
+        std::fprintf(stderr, "[native_exec] dred: page fault va 0x%llx, allocations there %d, recently freed there %d\n",
+                     static_cast<unsigned long long>(pf.PageFaultVA), existing, freed);
+    }
+}
+#endif
+
 // The WebGPU instance (Dawn's physical devices). A device-loss recovery that finds the adapter removed
 // makes a new one: Dawn's D3D12 physical device keeps the removed ID3D12Device, and D3D12 hands that same
 // (removed) device to every later D3D12CreateDevice on the adapter until all its references are gone.
 bool NativeExecutor::Impl::create_instance(CreateStatus* status, std::string* error) {
+#ifdef _WIN32
+    dred_enabled();  // before the first D3D12 device
+#endif
     static const wgpu::InstanceFeatureName kFeatures[] = {wgpu::InstanceFeatureName::TimedWaitAny};
     wgpu::InstanceDescriptor idesc{};
     idesc.requiredFeatureCount = 1;
@@ -988,6 +1083,9 @@ bool NativeExecutor::Impl::recover() {
     if (journal_overflowed)
         return fail_fatal("the resource creations outgrew the journal budget (" + std::to_string(journal_budget) +
                           " bytes): resources cannot be rebuilt");
+#ifdef _WIN32
+    if (dred_enabled() && device && adapter.backend == "d3d12") dred_report(device);
+#endif
     std::fprintf(stderr, "[native_exec] GPU device lost (%s: %s): recovering; in flight: %s\n",
                  stats.device_lost_reason.c_str(), stats.device_lost_message.c_str(),
                  stats.device_lost_inflight.c_str());
