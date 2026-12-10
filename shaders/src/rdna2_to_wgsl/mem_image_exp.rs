@@ -183,6 +183,87 @@ impl IrEmitter {
         })
     }
 
+    /// An explicit float LOD as the `i32` mip level it selects: `floor(lod + 0.5)` clamped to the
+    /// view's `[0, textureNumLevels - 1]`.
+    fn explicit_lod_level(&mut self, image: Handle<Expression>, lod: Handle<Expression>) -> Handle<Expression> {
+        let num_levels = self.emit_expr(Expression::ImageQuery {
+            image,
+            query: ImageQuery::NumLevels,
+        });
+        let num_levels_f = self.emit_expr(Expression::As {
+            expr: num_levels,
+            kind: ScalarKind::Float,
+            convert: Some(4),
+        });
+        let one = self.lit_f32(1.0);
+        let max_level = self.emit_bin(BinaryOperator::Subtract, num_levels_f, one);
+        let half = self.lit_f32(0.5);
+        let biased = self.emit_bin(BinaryOperator::Add, lod, half);
+        let rounded = self.emit_math(MathFunction::Floor, biased, None, None);
+        let upper = self.emit_math(MathFunction::Min, rounded, Some(max_level), None);
+        let zero = self.lit_f32(0.0);
+        let clamped = self.emit_math(MathFunction::Max, upper, Some(zero), None);
+        self.emit_expr(Expression::As {
+            expr: clamped,
+            kind: ScalarKind::Sint,
+            convert: Some(4),
+        })
+    }
+
+    /// `image_gather4_l*` on a float 2D / 2D-array texture: WGSL `textureGather` has no level argument
+    /// (it always reads the view's base mip), so the four texels the gather footprint covers at `level`
+    /// are loaded instead (clamp-to-edge), channel `comp` of each, in `textureGather` tap order:
+    /// (i0, j1), (i1, j1), (i1, j0), (i0, j0).
+    pub(super) fn level_gather_2d(
+        &mut self,
+        image: Handle<Expression>,
+        coord: Handle<Expression>,
+        array_index: Option<Handle<Expression>>,
+        level: Handle<Expression>,
+        comp: SwizzleComponent,
+    ) -> Handle<Expression> {
+        let dims_u = self.emit_expr(Expression::ImageQuery {
+            image,
+            query: ImageQuery::Size { level: Some(level) },
+        });
+        let dims_f = self.emit_expr(Expression::As {
+            expr: dims_u,
+            kind: ScalarKind::Float,
+            convert: Some(4),
+        });
+        let one = self.lit_f32(1.0);
+        let one_vec = self.emit_expr(Expression::Splat { size: VectorSize::Bi, value: one });
+        let max_texel = self.emit_bin(BinaryOperator::Subtract, dims_f, one_vec);
+        let scaled = self.emit_bin(BinaryOperator::Multiply, coord, dims_f);
+        let half = self.lit_f32(0.5);
+        let half_vec = self.emit_expr(Expression::Splat { size: VectorSize::Bi, value: half });
+        let base = self.emit_bin(BinaryOperator::Subtract, scaled, half_vec);
+        let base = self.emit_math(MathFunction::Floor, base, None, None);
+        let ch_idx = swizzle_component_index(comp) as u32;
+        let mut taps = Vec::with_capacity(4);
+        for (dx, dy) in [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
+            let (dx, dy) = (self.lit_f32(dx), self.lit_f32(dy));
+            let off = self.emit_expr(Expression::Compose {
+                ty: self.types.vec2_f32_ty,
+                components: vec![dx, dy],
+            });
+            let tap = self.emit_bin(BinaryOperator::Add, base, off);
+            let texel = self.clamp_texel_coord(tap, max_texel, VectorSize::Bi);
+            let raw = self.emit_expr(Expression::ImageLoad {
+                image,
+                coordinate: texel,
+                array_index,
+                sample: None,
+                level: Some(level),
+            });
+            taps.push(self.emit_expr(Expression::AccessIndex { base: raw, index: ch_idx }));
+        }
+        self.emit_expr(Expression::Compose {
+            ty: self.types.vec4_f32_ty,
+            components: taps,
+        })
+    }
+
     /// WGSL cannot sample a `texture_*<u32|i32>`, so an `image_sample*` / `image_gather4*` of a
     /// hinted integer SRV becomes the `textureLoad`(s) of the texel(s) point filtering hits,
     /// applying any SRV component swizzle in native `vec4<u32|i32>` BEFORE bitcasting to `vec4<f32>`.
@@ -211,30 +292,7 @@ impl IrEmitter {
             (VectorSize::Bi, self.types.vec2_f32_ty)
         };
         let level = match explicit_lod.filter(|_| resolved_gather.is_none()) {
-            Some(lod) => {
-                let num_levels = self.emit_expr(Expression::ImageQuery {
-                    image,
-                    query: ImageQuery::NumLevels,
-                });
-                let num_levels_f = self.emit_expr(Expression::As {
-                    expr: num_levels,
-                    kind: ScalarKind::Float,
-                    convert: Some(4),
-                });
-                let one = self.lit_f32(1.0);
-                let max_level = self.emit_bin(BinaryOperator::Subtract, num_levels_f, one);
-                let half = self.lit_f32(0.5);
-                let biased = self.emit_bin(BinaryOperator::Add, lod, half);
-                let rounded = self.emit_math(MathFunction::Floor, biased, None, None);
-                let upper = self.emit_math(MathFunction::Min, rounded, Some(max_level), None);
-                let zero = self.lit_f32(0.0);
-                let clamped = self.emit_math(MathFunction::Max, upper, Some(zero), None);
-                self.emit_expr(Expression::As {
-                    expr: clamped,
-                    kind: ScalarKind::Sint,
-                    convert: Some(4),
-                })
-            }
+            Some(lod) => self.explicit_lod_level(image, lod),
             None => self.lit_i32(0),
         };
         let array_index = array_index.map(|arr| {
@@ -1629,6 +1687,21 @@ impl IrEmitter {
             // Apply GFX10.3 packed 6-bit signed texel offsets (`_o` variants) via texel-space UV shift
             // (`coord + vecN<f32>(dx, dy[, dz]) / max(vecN<f32>(textureDimensions(tex)), 1.0)`),
             // which handles both constant and dynamic VGPR offsets cleanly under baseline WGSL.
+            // `image_gather4_l*` on a float 2D / 2D-array texture reads the explicit level (level_gather_2d);
+            // its texel offset is in texels of that level.
+            let gather_level = match explicit_lod {
+                Some(lod)
+                    if layout.is_gather4
+                        && layout.lod_off.is_some()
+                        && !layout.is_zero_lod
+                        && !tex_is_depth
+                        && matches!(tex_dim, TexDim::D2 | TexDim::D2Array)
+                        && !emitter.int_tex_globals.contains(&tex_global) =>
+                {
+                    Some(emitter.explicit_lod_level(image, lod))
+                }
+                _ => None,
+            };
             if let Some(off_idx) = layout.offset_off
                 && tex_dim.supports_texel_offset()
             {
@@ -1654,7 +1727,7 @@ impl IrEmitter {
                 });
                 let dims_u = emitter.emit_expr(Expression::ImageQuery {
                     image,
-                    query: ImageQuery::Size { level: None },
+                    query: ImageQuery::Size { level: gather_level },
                 });
                 let dims_f = emitter.emit_expr(Expression::As {
                     expr: dims_u,
@@ -1753,6 +1826,7 @@ impl IrEmitter {
                             array_index,
                             tex_is_depth,
                             cmp_z_ref,
+                            gather_level,
                         )
                     } else {
                         emitter.emit_swizzled_gather_3d(
@@ -3435,6 +3509,49 @@ mod tests_cubemap_and_resinfo {
             out.wgsl
         );
         assert!(out.wgsl.contains("textureGather("), "WGSL:\n{}", out.wgsl);
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn gather4_l_reads_the_explicit_level_not_the_base_mip() {
+        // WGSL `textureGather` has no level argument (always the base mip): an explicit-LOD gather
+        // (HiZ occlusion tests) must load the 2x2 footprint at that level instead, and a `_o` texel
+        // offset must be scaled by that level's size.
+        //   - image_gather4_l (0x44) 2D: v2 = u, v3 = v, v4 = lod
+        //   - image_gather4_l_o (0x54) 2D: v5 = offset, v6 = u, v7 = v, v8 = lod
+        let mut words = Vec::new();
+        words.push(enc_vintrp(0, 2, 0, 0, 0));
+        words.push(enc_vintrp(0, 3, 0, 1, 0));
+        words.push(enc_vintrp(0, 4, 0, 2, 0));
+        words.push(enc_vop1(0x01, 5, 129)); // v_mov_b32 v5, 1 (dx = 1)
+        words.push(enc_vop1(0x01, 6, 256 + 2));
+        words.push(enc_vop1(0x01, 7, 256 + 3));
+        words.push(enc_vop1(0x01, 8, 256 + 4));
+        words.extend_from_slice(&enc_mimg(0x44, 0x1, 1, 2, 10, 2, 1));
+        words.extend_from_slice(&enc_mimg(0x54, 0x1, 1, 5, 14, 2, 1));
+        words.push(enc_vop2(0x03, 10, 256 + 10, 14));
+        words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [10, 11, 12, 13]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Pixel,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("explicit-LOD gather4 shader must translate");
+
+        assert!(out.naga_validated);
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        assert!(!out.wgsl.contains("textureGather("), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.contains("textureNumLevels("), "WGSL:\n{}", out.wgsl);
+        assert!(out.wgsl.matches("textureLoad(").count() >= 8, "WGSL:\n{}", out.wgsl);
+        assert!(
+            !out.wgsl.contains("textureDimensions(tex0_)"),
+            "the _o offset must use the gather level's size:\n{}",
+            out.wgsl
+        );
         assert_naga_wgsl_valid(&out.wgsl);
     }
 

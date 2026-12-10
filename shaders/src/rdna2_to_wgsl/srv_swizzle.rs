@@ -408,6 +408,7 @@ impl IrEmitter {
 
     /// Emit non-hardware-compare `textureGather` for 2D / 2DArray / Cube / CubeArray with
     /// D3D12 SRV component mapping swizzle and optional software depth compare.
+    /// `level` (an explicit `image_gather4_l*` level) gathers that mip with loads instead (level_gather_2d).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_swizzled_gather(
         &mut self,
@@ -419,12 +420,16 @@ impl IrEmitter {
         array_index: Option<Handle<Expression>>,
         is_depth: bool,
         software_cmp_z_ref: Option<Handle<Expression>>,
+        level: Option<Handle<Expression>>,
     ) -> Handle<Expression> {
         let emit_raw_gather = |s: &mut Self, comp: SwizzleComponent| -> Handle<Expression> {
-            s.emit_expr(Expression::ImageSample {
-                image, sampler, gather: Some(comp), coordinate: coord, array_index,
-                offset: None, level: SampleLevel::Zero, depth_ref: None, clamp_to_edge: false,
-            })
+            match level {
+                Some(level) => s.level_gather_2d(image, coord, array_index, level, comp),
+                None => s.emit_expr(Expression::ImageSample {
+                    image, sampler, gather: Some(comp), coordinate: coord, array_index,
+                    offset: None, level: SampleLevel::Zero, depth_ref: None, clamp_to_edge: false,
+                }),
+            }
         };
         let gathered = match self.tex_swizzles.get(&tex_global).copied() {
             Some(mapping) => {
