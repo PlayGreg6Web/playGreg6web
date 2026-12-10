@@ -466,6 +466,12 @@ struct NativeExecutor::Impl {
                 const uint8_t dfmt = e.pass_fmt.known && e.pass_fmt.depth_known ? e.pass_fmt.depth : k.depth_stencil.format;
                 s += draw_state_text(k, dfmt, e.viewport ? e.viewport->data() : nullptr,
                                      e.stencil_ref ? &*e.stencil_ref : nullptr);
+                if (e.scissor) {
+                    char sc[64];
+                    std::snprintf(sc, sizeof sc, " sc %u,%u %ux%u", (*e.scissor)[0], (*e.scissor)[1], (*e.scissor)[2],
+                                  (*e.scissor)[3]);
+                    s += sc;
+                }
             } else {
                 s += " | state unknown";
             }
