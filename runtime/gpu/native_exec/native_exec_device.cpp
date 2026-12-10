@@ -559,6 +559,15 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
     // PG6_DAWN_TOGGLES=a,-b (diagnosis only, #3380): enable toggle a, disable b. The strings outlive RequestDevice.
     static std::vector<std::string> env_toggles;
     std::vector<const char*> disabled_toggles(toggles.disabledToggles, toggles.disabledToggles + toggles.disabledToggleCount);
+    // D3D12 (#3380): Dawn zero-fills a resource on its first GPU use, inside the sync scope of the dispatch or
+    // draw that uses it (copies from its zero buffer, a barrier, then the command). On NVIDIA an ExecuteIndirect
+    // right after such clears hung the GPU (DEVICE_HUNG) within 48-125 s in every in-game boot; with the lazy
+    // clear off, a 311 s boot ran clean. The title never relied on zeroed resources (console memory is not
+    // cleared either). PG6_LAZY_CLEAR=1 keeps Dawn's lazy clear.
+    if (info.backendType == wgpu::BackendType::D3D12) {
+        const char* lc = std::getenv("PG6_LAZY_CLEAR");
+        if (!(lc && lc[0] == '1')) disabled_toggles.push_back("lazy_clear_resource_on_first_use");
+    }
     if (const char* v = std::getenv("PG6_DAWN_TOGGLES")) {
         env_toggles.clear();
         for (std::string_view s(v); !s.empty();) {
@@ -571,6 +580,8 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
             else enabled_toggles.push_back(t.c_str());
             std::fprintf(stderr, "[native_exec] dawn toggle %s\n", t.c_str());
         }
+    }
+    if (!disabled_toggles.empty()) {
         toggles.disabledToggleCount = disabled_toggles.size();
         toggles.disabledToggles = disabled_toggles.data();
     }
@@ -638,7 +649,8 @@ bool NativeExecutor::Impl::acquire_device(CreateStatus* status, std::string* err
         if (attempt == kFeaturesAndLimits && !have_limits) continue;
         wgpu::DeviceDescriptor ddesc{};
         const bool with_features = attempt != kBare;
-        if ((with_features && want_timing) || options.gpu_validation || !env_toggles.empty()) ddesc.nextInChain = &toggles;
+        if ((with_features && want_timing) || options.gpu_validation || !env_toggles.empty() ||
+            !disabled_toggles.empty()) ddesc.nextInChain = &toggles;
         if (have_cache) {
             cache_desc.chain.next = const_cast<WGPUChainedStruct*>(reinterpret_cast<const WGPUChainedStruct*>(ddesc.nextInChain));
             ddesc.nextInChain = reinterpret_cast<const wgpu::ChainedStruct*>(&cache_desc.chain);
