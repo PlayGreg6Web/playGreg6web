@@ -518,6 +518,7 @@ private:
 
     void note(const std::string& message);
     bool usable();
+    void log_indirect_cs_views();  // #3404 debug: PG6_CS_VIEW_LOG for ExecuteIndirect compute dispatches
     Resource* resource(const InterfaceArg<IResourceHost>& arg) const;
     void bind_pipeline(PipelineState* state);
 

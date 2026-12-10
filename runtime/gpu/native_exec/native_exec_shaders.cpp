@@ -175,6 +175,7 @@ std::optional<std::string> NativeExecutor::Impl::pack_text(const std::shared_ptr
         }
         maybe_inject_rt_bvh_prelude(*hit, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &*hit);
         hiz_force_stores(e.hash, &*hit);
+        frustum_force_gates(e.hash, &*hit);
     }
     return hit;
 }
@@ -218,6 +219,41 @@ void NativeExecutor::Impl::hiz_force_stores(uint64_t hash, std::string* code) {
     std::fprintf(stderr, "[hiz-force] cs %016llx: %zu store(s) -> %s\n", static_cast<unsigned long long>(hash), n,
                  value.c_str());
     *code = std::move(out);
+}
+
+// #3404 debug (opt-in A/B): PG6_FRUSTUM_FORCE = 1 turns the frustum-plane test of the cull compute shaders
+// PG6_FRUSTUM_CS = "hex[,hex]" off: every `if ((flags & mask) != 0u) {` gate whose mask is in PG6_FRUSTUM_GATES
+// (default: the two flag bits the known cull variants use for it) becomes `if (false) {`, so no item is
+// rejected by the planes.
+void NativeExecutor::Impl::frustum_force_gates(uint64_t hash, std::string* code) {
+    const auto list = [](const char* name, int base, std::vector<uint64_t> fallback) {
+        std::vector<uint64_t> out;
+        const char* v = std::getenv(name);
+        for (const char* at = v ? v : ""; *at;) {
+            char* end = nullptr;
+            const uint64_t h = std::strtoull(at, &end, base);
+            if (end == at) break;
+            out.push_back(h);
+            at = *end == ',' ? end + 1 : end;
+        }
+        return out.empty() ? fallback : out;
+    };
+    static const bool on = [] { const char* v = std::getenv("PG6_FRUSTUM_FORCE"); return v && *v && *v != '0'; }();
+    static const std::vector<uint64_t> hashes = list("PG6_FRUSTUM_CS", 16, {});
+    static const std::vector<uint64_t> masks = list("PG6_FRUSTUM_GATES", 10, {1u << 25, 1u << 22});
+    if (!on || std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) return;
+    size_t n = 0;
+    for (uint64_t m : masks) {
+        const std::string tail = " & " + std::to_string(m) + "u) != 0u) {";
+        for (size_t at = code->find(tail); at != std::string::npos; at = code->find(tail, at + 1)) {
+            const size_t open = code->rfind("if ((", at);
+            if (open == std::string::npos || code->find('\n', open) < at) continue;
+            code->replace(open, at + tail.size() - open, "if (false) {");
+            at = open;
+            ++n;
+        }
+    }
+    std::fprintf(stderr, "[frustum-force] cs %016llx: %zu gate(s) off\n", static_cast<unsigned long long>(hash), n);
 }
 
 void NativeExecutor::Impl::materialize_on_worker(const wgpu::Device& device, const std::shared_ptr<WgslPack>& pk, ShaderEntry& e) {

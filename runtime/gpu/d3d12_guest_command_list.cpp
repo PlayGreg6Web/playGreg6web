@@ -2894,7 +2894,8 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
 // the raw V# (stride, records) and the decoded view of descriptor-table slots PG6_CS_VIEW_LOG_SLOTS (default
 // 0-3). PG6_CS_INPUT_PROBE = "p,slot,p,slot" (a group -> offset table V#, then the data buffer V#) also
 // snapshots the root cull compute's inputs: the guest CPU words at recording and the GPU words read back in
-// stream order right before the dispatch, logged as "[csprobe]" once the read-back lands.
+// stream order right before the dispatch, logged as "[csprobe]" once the read-back lands. PG6_CS_CB_LOG adds
+// the constant words behind each root CBV / slot ("[cscb]").
 struct CsProbe {
     std::string label;
     uint64_t va = 0;
@@ -2966,7 +2967,7 @@ static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3
     if (std::find(hashes.begin(), hashes.end(), shader) == hashes.end()) return;
     const uint32_t n = seen[shader]++;
     static const bool retarget = std::getenv("PG6_CS_HW_RETARGET") != nullptr;
-    if (!(n < 2 || (n % 40 == 0 && n <= 400) || (retarget && n % 8 == 0))) return;
+    if (!(n < 2 || (n % 40 == 0 && n <= 4000) || (retarget && n % 8 == 0))) return;
     char buf[256];
     std::string s;
     const d3d::RootSignatureDesc& rd = rs->desc();
@@ -2999,7 +3000,30 @@ static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3
     }
     std::snprintf(buf, sizeof buf, "[csview] cs %016" PRIx64 " dispatch %u:", shader, n);
     os::log(buf + s);
+    // PG6_CS_CB_LOG: the first 64 guest CPU words behind every root CBV and every table slot's V# base (the
+    // cull stages' constants: view-projection, camera position, frustum planes).
+    static const bool cb_log = std::getenv("PG6_CS_CB_LOG") != nullptr;
+    for (size_t p = 0; cb_log && p < rd.parameters.size() && p < aux.compute_root_args.size(); ++p) {
+        const auto words = [&](const char* what, uint64_t slot, uint64_t gva) {
+            uint32_t w[64] = {};
+            if (gva == 0 || !com::read_guest(device.cpu_address_for_gpu(gva), w, sizeof w)) return;
+            std::snprintf(buf, sizeof buf, "[cscb] cs %016" PRIx64 " dispatch %u p%zu %s %llu va 0x%" PRIx64 ":", shader, n, p,
+                          what, static_cast<unsigned long long>(slot), gva);
+            std::string line = buf;
+            for (uint32_t x : w) {
+                std::snprintf(buf, sizeof buf, " %08x", x);
+                line += buf;
+            }
+            os::log(line);
+        };
+        if (aux.compute_root_args[p].kind == 3) words("cbv", 0, aux.compute_root_args[p].value);
+        for (uint64_t slot : wanted[1]) {
+            uint32_t w[8] = {};
+            if (vsharp(p, slot, w, nullptr)) words("slot", slot, uint64_t{w[0]} | (uint64_t{w[1] & 0xffffu} << 32));
+        }
+    }
     uint32_t tw[8] = {}, dw[8] = {};
+    if (shader != hashes.front()) return;  // the input probe decodes the first listed (root cull) shader only
     if (probe.size() < 4 || !vsharp(probe[0], probe[1], tw, nullptr) || !vsharp(probe[2], probe[3], dw, nullptr)) return;
     const auto va_of = [](const uint32_t w[8]) { return uint64_t{w[0]} | (uint64_t{w[1] & 0xffffu} << 32); };
     const uint64_t table = va_of(tw), data = va_of(dw);
@@ -3155,6 +3179,9 @@ static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3
     // Every group's header (guest CPU view): its LOD-0 entry index (+48), entry count (+80), the LOD start
     // table (+0x6c of the LOD block at +8) and the entry's indirect-work flag (dword 0 of the 12-byte record).
     uint32_t groups = 0, items = 0, idx_none = 0, idx_valid = 0, flag_set = 0, lod_multi = 0, items_flag = 0;
+    // What the root actually tests for LOD 0 (from its code): header +12 != -1 and LOD block +0x6c != 0, then the
+    // base entry index at LOD block +0x68 (not header +48) < entry count (+80).
+    uint32_t h12_none = 0, l6c_zero = 0, base_none = 0, base_valid = 0, base_items = 0, base_flag = 0;
     for (uint32_t g = 0; g < std::min<uint32_t>(tw[2], 1024); ++g) {
         const uint64_t h = data + (cpu_dword(table + 4ull * g) & ~3u);
         const uint32_t cnt = cpu_dword(h + 64), e0 = cpu_dword(h + 48), ec = cpu_dword(h + 80);
@@ -3173,7 +3200,23 @@ static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3
         }
         flag_set += any;
         items_flag += any ? cnt : 0;
+        const uint32_t base = cpu_dword(lod + 0x68);
+        const bool open = cpu_dword(h + 12) != 0xffffffffu && l0 != 0;
+        h12_none += cpu_dword(h + 12) == 0xffffffffu;
+        l6c_zero += l0 == 0;
+        base_none += base == 0xffffffffu;
+        if (open && base < ec) {
+            ++base_valid;
+            base_items += cnt;
+            base_flag += cpu_dword(data + (cpu_dword(h + 76) & ~3u) + 12ull * base) != 0;
+        }
     }
+    std::snprintf(buf, sizeof buf,
+                  "[csscan2] dispatch %u groups %u h12-none %u lod6c-zero %u base(lod+0x68)-none %u open+valid %u "
+                  "(items %u, entry-flag %u) group0 h12 %08x lod68 %08x lod6c %08x ec %u",
+                  n, groups, h12_none, l6c_zero, base_none, base_valid, base_items, base_flag, cpu_dword(hdr + 12),
+                  cpu_dword(data + (s36 & ~3u) + 0x68), cpu_dword(data + (s36 & ~3u) + 0x6c), s29);
+    os::log(buf);
     std::snprintf(buf, sizeof buf,
                   "[csscan] dispatch %u groups %u items %u lod0-index none %u valid %u multi-lod %u entry-flag set %u (items %u)",
                   n, groups, items, idx_none, idx_valid, lod_multi, flag_set, items_flag);
@@ -3182,6 +3225,15 @@ static void log_cs_views(Device& device, bridge::CommandListBridge& br, const d3
     take("header", hdr, 64);
     take("entries", data + (s28 & ~3u), std::min<uint32_t>(s29, 5) * 3);
     take("lod", data + (s36 & ~3u) + 0x60, 16);
+}
+
+void CommandList::log_indirect_cs_views() {
+    if (compute_pso_ == nullptr || compute_pso_->shader_identities().empty()) return;
+    CommandListAux& aux = aux_of(this);
+    const d3d::RootSignature* rs = aux.compute_root_signature != nullptr ? aux.compute_root_signature
+                                   : compute_pso_->compute() != nullptr ? compute_pso_->compute()->root_signature()
+                                                                        : nullptr;
+    log_cs_views(*device_, bridge_, rs, aux, compute_pso_->shader_identities().front());
 }
 
 void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {

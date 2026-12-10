@@ -842,6 +842,7 @@ struct NativeExecutor::Impl {
     static std::string dawn_wgsl(std::string_view text);
     static std::optional<std::string> pack_text(const std::shared_ptr<WgslPack>& pk, const ShaderEntry& e);
     static void hiz_force_stores(uint64_t hash, std::string* code);  // PG6_HIZ_FORCE (#3404 debug)
+    static void frustum_force_gates(uint64_t hash, std::string* code);  // PG6_FRUSTUM_FORCE (#3404 debug)
     static void materialize_on_worker(const wgpu::Device& device, const std::shared_ptr<WgslPack>& pk, ShaderEntry& e);
     bool shader_on_worker(const ShaderRef& e);
     // Waits on `shader_workers` while pumping Dawn `ProcessEvents()` in short slices so finished

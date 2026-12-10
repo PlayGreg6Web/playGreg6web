@@ -2819,6 +2819,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
             writer_trace::global().note_cpu_view(args->id(), record, words);
         }
     }
+    if (!graphics) log_indirect_cs_views();
     const bridge::BridgeStats reuse_before = bridge_.stats();
     bool executed = false;
     {
