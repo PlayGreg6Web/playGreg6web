@@ -80,6 +80,7 @@
 #include "gpu/state_bridge_lockfree_hot.h"
 #include "gpu/state_bridge_prune.h"
 #include "gpu/texture_va_lookup.h"
+#include "gpu/atomic_image_redirect.h"
 #include "gpu/uav_draw_target.h"
 
 namespace playgta6::gpu {
@@ -717,6 +718,8 @@ public:
     bool any_retired_resources(std::span<const uint32_t> resource_ids) const;
     uint64_t retire_epoch() const noexcept { return retire_epoch_.load(std::memory_order_acquire); }
     storage_home_reloc::Pool& storage_home_reloc() noexcept { return storage_home_reloc_; }
+    atomic_image_redirect::Cache& atomic_image_cache() noexcept { return atomic_image_cache_; }
+    uint32_t acquire_atomic_image_buffer(uint32_t texture_id, const atomic_image_redirect::Plan& plan, CommandEncoder& side);
 
     // ---- Native pipeline prewarm (pipeline_prewarm.h) ----
     // Pack key of a pack shader module id (0 = not a pack module); set by the Device. Needed to describe a
@@ -1391,6 +1394,7 @@ private:
     std::unordered_map<uint32_t, uint64_t> retired_resources_;  // id -> retired present; see retired()
     std::atomic<uint64_t> retire_epoch_{0};
     storage_home_reloc::Pool storage_home_reloc_;
+    atomic_image_redirect::Cache atomic_image_cache_;
     std::atomic<uint64_t> residency_epoch_{0};
     std::atomic<bool> has_mip_offset_or_floor_{false};
     std::unordered_map<uint64_t, uint32_t> shader_modules_;
@@ -2188,26 +2192,21 @@ private:
         uint8_t storage_format = 0;  // the stage's (and the intermediate's) format
         uint8_t dimension = 0;       // GpuTextureViewDimension: 2D, 2D array or 3D
         uint8_t access = 0;          // GpuStorageTextureAccess
-        uint32_t mip = 0;
-        uint32_t base_layer = 0;
-        uint32_t layer_count = 1;
+        uint32_t mip = 0; uint32_t base_layer = 0; uint32_t layer_count = 1;
         uint32_t extent[3] = {1, 1, 1};  // texels of the view (z: depth or layers)
-        bool depth_twin = false;     // backlog 35: `intermediate` is the colour twin of a depth plane
-        bool render_copy_out = false;  // target lacks STORAGE_BINDING: copy back via fullscreen render pass
-        uint8_t depth_format = 0;    // depth_twin: the depth texture's WebGPU format
-        bool stencil_twin = false;   // backlog 35: with depth_twin, `intermediate` twins the stencil plane
-        DepthTwinEncoding depth_encoding = static_cast<DepthTwinEncoding>(0);  // depth_twin numeric encoding
+        bool depth_twin = false; bool render_copy_out = false; bool atomic_image = false;
+        uint8_t depth_format = 0; bool stencil_twin = false;
+        DepthTwinEncoding depth_encoding = static_cast<DepthTwinEncoding>(0);
         bool same_target(const StorageRedirect& o) const noexcept {
-            return entry == o.entry && texture == o.texture && intermediate == o.intermediate &&
-                   format == o.format && storage_format == o.storage_format && dimension == o.dimension &&
-                   mip == o.mip && base_layer == o.base_layer && layer_count == o.layer_count &&
-                   stencil_twin == o.stencil_twin && depth_encoding == o.depth_encoding &&
-                   render_copy_out == o.render_copy_out;
+            return entry == o.entry && texture == o.texture && intermediate == o.intermediate && format == o.format &&
+                   storage_format == o.storage_format && dimension == o.dimension && mip == o.mip &&
+                   base_layer == o.base_layer && layer_count == o.layer_count && stencil_twin == o.stencil_twin &&
+                   depth_encoding == o.depth_encoding && render_copy_out == o.render_copy_out && atomic_image == o.atomic_image;
         }
     };
-    bool storage_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id, const TextureInfo& info,
-                          uint8_t own_format, const GpuTextureViewDesc& view, CommandEncoder& side,
-                          bool allow_render_copy_out, StorageRedirect* out);
+    bool storage_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id, const TextureInfo& info, uint8_t own_format, const GpuTextureViewDesc& view, CommandEncoder& side, bool allow_render_copy_out, StorageRedirect* out);
+    bool try_atomic_image_redirect(size_t entry_index, const GpuBindGroupLayoutEntry& layout, uint32_t resource_id, bool known, const TextureInfo& info, uint8_t own_format, const GpuTextureViewDesc& view, CommandEncoder& side, GpuBindGroupEntry2* out);
+    void emit_atomic_image_conversion(const StorageRedirect& r, bool into_buffer);
     void mesh_compute_prologue(ComputePipelineState* stage, bool copy_in_write_only, std::vector<StorageRedirect>* active);
     // Sets the stage's pipeline and bind groups again after helper dispatches in its compute pass.
     void rebind_compute_stage(ComputePipelineState* state, d3d::BindPoint bind_point);

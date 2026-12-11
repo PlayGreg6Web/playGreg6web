@@ -2466,6 +2466,7 @@ std::vector<uint32_t> StateBridgeDevice::retire_intermediates(std::span<const ui
                 ++it;
             }
         }
+        atomic_image_cache_.retire_textures(ids, &retired_intermediates, &to_defer);
     }
     if (conversion_retired != 0) {
         bind_group_budget_.record_copy_destroyed(conversion_retired);
@@ -6736,11 +6737,11 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                 const bool known = std::any_of(known_redirects.begin(), known_redirects.end(),
                                                [&](const StorageRedirect& o) { return o.same_target(r); });
                 if (!known && r.entry < entries.size()) {
-                    entries[r.entry].resource_id = 0;
+                    entries[r.entry].resource_id = 0; entries[r.entry].offset = 0; entries[r.entry].size = 0;
                     entries[r.entry].view = GpuTextureViewDesc{};
                     diagnostics_ |= BridgeDiag::StorageViewNoUsage;
                     ++stats_.storage_views_format_mismatch;
-                    if (r.entry < m.group->entries.size()) {
+                    if (!r.atomic_image && r.entry < m.group->entries.size()) {
                         TextureInfo tinfo{};
                         const bool has_t = device_.texture_info(r.texture, &tinfo);
                         const pso::DxgiFormat dxgi = has_t ? tinfo.format : pso::DxgiFormat::UNKNOWN;
@@ -6936,7 +6937,7 @@ static bool bind_entry_kind_mismatches_layout(const d3d::BindGroupEntry& e,
         }
         return true;
     case d3d::BindResourceKind::TextureView:
-        return lt != GpuBindingLayoutType::Texture && lt != GpuBindingLayoutType::StorageTexture;
+        return lt != GpuBindingLayoutType::Texture && lt != GpuBindingLayoutType::StorageTexture && !(lt == GpuBindingLayoutType::Buffer && layout.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage) && layout.view_dimension != 0);
     case d3d::BindResourceKind::Sampler:
         return lt != GpuBindingLayoutType::Sampler;
     case d3d::BindResourceKind::RootConstants:
@@ -7202,10 +7203,9 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             break;
         }
         case d3d::BindResourceKind::TextureView: {
-            out.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+            const bool atomic_img_slot = layout.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer) && layout.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage) && layout.view_dimension != 0;
+            out.resource_type = static_cast<uint32_t>(atomic_img_slot ? GpuBindResourceType::Buffer : GpuBindResourceType::TextureView);
             if (e.resource_id != 0 && any_retired && device_.retired(e.resource_id)) {
-                // G66 / G70 (#691): a stale descriptor of a destroyed texture (the title released it
-                // and left the slot): binding it would invalidate the whole submit. Bound null.
                 diagnostics_ |= BridgeDiag::UnknownTexture | BridgeDiag::NullBinding;
                 ++stats_.retired_resources_nulled;
                 break;
@@ -7214,8 +7214,11 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             out.view = texture_view_desc(e.view);
             TextureInfo info{};
             const bool known = e.resource_id != 0 && device_.texture_info(e.resource_id, &info);
-            if (e.resource_id != 0 && !known) {
-                pending_unknown_texture_ = true;
+            if (e.resource_id != 0 && !known) { pending_unknown_texture_ = true; }
+            if (atomic_img_slot) {
+                const uint8_t own = known ? static_cast<uint8_t>(host_texture_format(info, device_.options().features)) : 0u;
+                try_atomic_image_redirect(i, layout, e.resource_id, known, info, own, out.view, side, &out);
+                break;
             }
             if (layout.type == static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture)) {
                 // A storage view needs a texture created with STORAGE_BINDING; binding one of a
@@ -7710,6 +7713,7 @@ void CommandListBridge::note_redirects_used(const std::vector<StorageRedirect>& 
 }
 
 void CommandListBridge::emit_storage_conversion(const StorageRedirect& r, bool into_intermediate) {
+    if (r.atomic_image) { emit_atomic_image_conversion(r, into_intermediate); return; }
     if (!into_intermediate && r.render_copy_out) {
         emit_storage_render_out(r);
         return;

@@ -631,12 +631,13 @@ struct ReflectedBinding {
     // Unresolved (version >= 3, PR #2565): classified reason category.
     UnresolvedReasonKind unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
     bool multisampled : 1 = false;
+    bool has_view_dimension : 1 = false;
     // RootDescriptor: the sidecar gave table_byte_offset with it (version >= 2), used when the root
     // parameter at user_sgpr is a descriptor table; otherwise such a table joins at slot 0.
     bool root_table_offset_given : 1 = false;
     // Explicit zero-initialized padding bits so every byte of ReflectedBinding is deterministic
     // under std::memcmp and byte hashing (StagePackEntryList deduplication).
-    uint8_t reserved_bits_ : 6 = 0;
+    uint8_t reserved_bits_ : 5 = 0;
 
     // Single-lookup accessor for extended-source bindings (returns nullptr for inline/sampler kinds),
     // avoiding repeated atomic pool lookups when reading multiple extended fields of one binding.

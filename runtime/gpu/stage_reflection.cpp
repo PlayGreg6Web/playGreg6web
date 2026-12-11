@@ -2717,9 +2717,9 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                                 *s3 = true;
                                                 return false;
                                             }
-                                            if (!dim.empty() && !view_dimension_from_name(dim, &r.view_dimension)) {
-                                                bad_dim = true;
-                                                bad_dim_str.assign(dim);
+                                            if (!dim.empty()) {
+                                                if (!view_dimension_from_name(dim, &r.view_dimension)) { bad_dim = true; bad_dim_str.assign(dim); }
+                                                else { r.has_view_dimension = true; }
                                             }
                                             return true;
                                         }
@@ -4327,8 +4327,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             case ReflectedBindingKind::Storage:
                 lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
                 lb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::Storage);
-                lb.entry.min_binding_size = b.min_binding_size;
-                break;
+                if (b.has_view_dimension) lb.entry.view_dimension = static_cast<uint8_t>(b.view_dimension);
+                lb.entry.min_binding_size = b.min_binding_size; break;
             case ReflectedBindingKind::ReadOnlyStorage:
                 lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
                 lb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
