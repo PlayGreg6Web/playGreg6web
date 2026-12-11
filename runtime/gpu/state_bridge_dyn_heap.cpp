@@ -26,6 +26,7 @@ dyn_heap::DeviceState& StateBridgeDevice::dyn_heap_state() {
             *out = dyn_heap::Resource{res.resource_id, va - res.offset, res.resource_size, 0};
             return true;
         };
+        hooks.read_guest = options_.rt_page_reader;
         dyn_heap_ = std::make_unique<dyn_heap::DeviceState>(std::move(hooks));
         dyn_heap_ptr_.store(dyn_heap_.get(), std::memory_order_release);
     }

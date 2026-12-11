@@ -1012,7 +1012,6 @@ bool FaultTracker::consume(const uint32_t* words, size_t count, rt_arena::Arena&
     if (delta == 0 && words[1] == 0) return false;
 
     const uint32_t attempts = words[1];
-    const uint32_t logged = std::min(attempts, kFaultLogEntries);
     uint64_t seen[kFaultLogEntries];
     size_t seen_count = 0;
     uint64_t serviced = 0;
@@ -1021,7 +1020,9 @@ bool FaultTracker::consume(const uint32_t* words, size_t count, rt_arena::Arena&
     uint64_t null_pages = 0;
     uint64_t unlogged = 0;
 
-    for (uint32_t i = 0; i < logged; ++i) {
+    // Scan all kFaultLogEntries slots so both sequential logs and open-addressed hash-dedup logs
+    // written by pg6_fault() are harvested completely.
+    for (uint32_t i = 0; i < kFaultLogEntries; ++i) {
         const uint32_t v = words[2 + i];
         if (v == 0) continue;  // slot reserved but not yet visible
         const uint64_t page = static_cast<uint64_t>(v - 1);

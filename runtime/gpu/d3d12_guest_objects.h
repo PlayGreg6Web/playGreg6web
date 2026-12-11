@@ -1473,7 +1473,7 @@ private:
         // #1963 page index (under relocation_mutex_): primed = compared after a successful flush
         // take covering its host range, so only compared again when a take reports it written.
         bool primed = false;
-        uint64_t visit_seq = 0;
+        uint64_t visit_seq = 0, last_used_present = 0;
     };
     mutable std::mutex relocation_mutex_;
     // O36: homes of evicted entries, reused by the next entry of the same (size, home bytes) so the

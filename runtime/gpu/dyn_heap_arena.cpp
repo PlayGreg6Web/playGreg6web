@@ -24,6 +24,113 @@ uint32_t vsharp_bytes(const uint32_t vs[4]) {
     return vs[2];
 }
 
+// Clips raw V# spans against registered ID3D12Resource intervals and coalesces adjacent/overlapping
+// spans into disjoint [va, va + bytes) regions without ever crossing a registered resource.
+void coalesce_raw_spans(std::vector<RawSpan>* raw, const std::vector<Resource>& registered) {
+    if (raw == nullptr || raw->empty()) {
+        return;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> res_ranges;
+    res_ranges.reserve(registered.size());
+    for (const Resource& r : registered) {
+        const uint64_t va = r.va & kVaMask;
+        if (r.bytes == 0 || va >= kVaMask + 1ull) {
+            continue;
+        }
+        const uint64_t end = std::min<uint64_t>(va + r.bytes, kVaMask + 1ull);
+        if (end > va) {
+            res_ranges.emplace_back(va, end);
+        }
+    }
+    std::sort(res_ranges.begin(), res_ranges.end());
+    size_t merged_res = 0;
+    for (size_t i = 0; i < res_ranges.size(); ++i) {
+        if (merged_res != 0 && res_ranges[i].first <= res_ranges[merged_res - 1].second) {
+            res_ranges[merged_res - 1].second = std::max(res_ranges[merged_res - 1].second, res_ranges[i].second);
+        } else {
+            res_ranges[merged_res++] = res_ranges[i];
+        }
+    }
+    res_ranges.resize(merged_res);
+
+    std::sort(raw->begin(), raw->end(), [](const RawSpan& a, const RawSpan& b) {
+        return a.va != b.va ? a.va < b.va : a.bytes > b.bytes;
+    });
+
+    // Clip every raw span against registered resource intervals.
+    std::vector<RawSpan> clipped;
+    clipped.reserve(raw->size());
+    size_t res_cursor = 0;
+    for (const RawSpan& sp : *raw) {
+        uint64_t cur = sp.va;
+        const uint64_t end = sp.va + sp.bytes;
+        while (res_cursor < res_ranges.size() && res_ranges[res_cursor].second <= cur) {
+            ++res_cursor;
+        }
+        size_t r = res_cursor;
+        while (cur < end && r < res_ranges.size() && res_ranges[r].first < end) {
+            if (res_ranges[r].first > cur) {
+                const uint64_t seg_end = std::min(end, res_ranges[r].first);
+                if (seg_end - cur >= 4u) {
+                    clipped.push_back(RawSpan{cur, (seg_end - cur) & ~uint64_t{3}});
+                }
+            }
+            cur = std::max(cur, res_ranges[r].second);
+            ++r;
+        }
+        if (cur < end && end - cur >= 4u) {
+            clipped.push_back(RawSpan{cur, (end - cur) & ~uint64_t{3}});
+        }
+    }
+    if (clipped.empty()) {
+        raw->clear();
+        return;
+    }
+    std::sort(clipped.begin(), clipped.end(), [](const RawSpan& a, const RawSpan& b) {
+        return a.va != b.va ? a.va < b.va : a.bytes > b.bytes;
+    });
+
+    auto has_registered_between = [&](uint64_t a, uint64_t b) {
+        if (a >= b || res_ranges.empty()) {
+            return false;
+        }
+        const auto it = std::lower_bound(
+            res_ranges.begin(), res_ranges.end(), a,
+            [](const std::pair<uint64_t, uint64_t>& range, uint64_t val) { return range.second <= val; });
+        return it != res_ranges.end() && it->first < b;
+    };
+
+    std::vector<RawSpan> out;
+    out.reserve(clipped.size());
+    for (const RawSpan& sp : clipped) {
+        if (sp.bytes < 4u) {
+            continue;
+        }
+        if (!out.empty()) {
+            RawSpan& prev = out.back();
+            const uint64_t prev_end = prev.va + prev.bytes;
+            const uint64_t sp_end = sp.va + sp.bytes;
+            const uint64_t merged_end = std::max(prev_end, sp_end);
+            const bool close = sp.va <= prev_end || (sp.va - prev_end) <= kRawCoalesceGapBytes;
+            if (close && (merged_end - prev.va) <= kMaxRawCoalescedSpanBytes &&
+                !has_registered_between(prev_end, sp.va)) {
+                prev.bytes = merged_end - prev.va;
+                continue;
+            }
+            if (sp.va < prev_end) {
+                // Overlapping but exceeds max coalesced span size: trim start to remain disjoint.
+                if (sp_end <= prev_end || sp_end - prev_end < 4u) {
+                    continue;
+                }
+                out.push_back(RawSpan{prev_end, (sp_end - prev_end) & ~uint64_t{3}});
+                continue;
+            }
+        }
+        out.push_back(sp);
+    }
+    raw->swap(out);
+}
+
 }  // namespace
 
 const char* skip_name(Skip s) {
@@ -151,6 +258,37 @@ bool Arena::overlaps(uint64_t va, uint64_t bytes) const {
     return false;
 }
 
+bool Arena::evict_stale_overlaps(uint64_t va, uint64_t bytes, uint64_t epoch) {
+    const uint64_t end = va + bytes;
+    std::vector<uint32_t> stale;
+    auto it = by_va_.lower_bound(va);
+    if (it != by_va_.begin()) {
+        const auto prev = std::prev(it);
+        const Entry& e = by_id_.at(prev->second);
+        if (e.va + e.bytes > va) {
+            if (e.last_epoch >= epoch) {
+                return false;  // overlaps a resource actively wanted in this epoch
+            }
+            stale.push_back(prev->second);
+        }
+    }
+    for (; it != by_va_.end() && it->first < end; ++it) {
+        const Entry& e = by_id_.at(it->second);
+        if (e.last_epoch >= epoch) {
+            return false;
+        }
+        stale.push_back(it->second);
+    }
+    if (stale.empty()) {
+        return false;
+    }
+    for (const uint32_t id : stale) {
+        evict(id);
+        ++stats_.evictions;
+    }
+    return true;
+}
+
 void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out, uint32_t max_new,
                  uint64_t max_new_bytes) {
     out->clear();
@@ -206,8 +344,12 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
             continue;
         }
         if (overlaps(va, w.bytes)) {
-            skip(Skip::Overlap);
-            continue;
+            if (evict_stale_overlaps(va, w.bytes, epoch)) {
+                out->ranges_changed = true;
+            } else {
+                skip(Skip::Overlap);
+                continue;
+            }
         }
         if (placed_new >= max_new || (placed_new != 0 && placed_new_bytes + alloc > max_new_bytes)) {
             skip(Skip::Deferred);
@@ -302,8 +444,11 @@ bool Arena::resolve(uint64_t va, uint64_t* arena_offset, uint64_t* valid_bytes, 
 }
 
 void collect_heap_buffers(const uint32_t* heap_words, uint32_t slots, const LookupFn& lookup,
-                          std::vector<Resource>* out, ScanStats* stats) {
+                          std::vector<Resource>* out, ScanStats* stats, std::vector<RawSpan>* raw_out) {
     out->clear();
+    if (raw_out != nullptr) {
+        raw_out->clear();
+    }
     ScanStats s{};
     std::unordered_set<uint32_t> seen;
     for (uint32_t i = 0; i < slots; ++i) {
@@ -323,11 +468,27 @@ void collect_heap_buffers(const uint32_t* heap_words, uint32_t slots, const Look
         Resource r;
         if (!lookup || !lookup(b.base, &r)) {
             ++s.unmapped;
+            if (raw_out != nullptr) {
+                const uint64_t raw_len = vsharp_bytes(w);
+                const uint64_t va = b.base & kVaMask;
+                if (raw_len >= 4u && va != 0 && va <= kVaMask) {
+                    const uint64_t cap =
+                        raw_len >= 0x80000000ull ? kMaxRawSentinelVSharpBytes : kMaxRawVSharpBytes;
+                    uint64_t len = align_up(std::min<uint64_t>(raw_len, cap), 4u);
+                    len = std::min<uint64_t>(len, (kVaMask + 1ull) - va);
+                    if (len >= 4u) {
+                        raw_out->push_back(RawSpan{va, len});
+                    }
+                }
+            }
             continue;
         }
         if (seen.insert(r.id).second) {
             out->push_back(r);
         }
+    }
+    if (raw_out != nullptr && !raw_out->empty()) {
+        coalesce_raw_spans(raw_out, *out);
     }
     if (stats != nullptr) {
         *stats = s;
