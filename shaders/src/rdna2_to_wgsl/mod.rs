@@ -31,6 +31,7 @@ mod isa_helpers;
 mod lds_extended;
 mod mem_buffer_lds;
 mod mem_image_exp;
+mod mimg_atomic;
 mod origin_analysis;
 mod origin_analysis_cbv2;
 mod origin_lattice;

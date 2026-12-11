@@ -94,6 +94,7 @@ add_library(playgta6_core STATIC
     gpu/msaa_resolve_helpers.cpp
     gpu/ffx_upscale_bridge.cpp
     gpu/uav_clear_bridge.cpp
+    gpu/atomic_image_redirect.cpp
     gpu/storage_home_reloc.cpp
     gpu/state_bridge_ro_reuse.cpp
     gpu/storage_home_writeback.cpp
@@ -592,6 +593,10 @@ else()
     add_executable(test_indirect_dispatch_split tests/test_indirect_dispatch_split.cpp)
     target_link_libraries(test_indirect_dispatch_split PRIVATE playgta6_core)
     add_test(NAME test_indirect_dispatch_split COMMAND test_indirect_dispatch_split)
+
+    add_executable(test_atomic_image_redirect tests/test_atomic_image_redirect.cpp)
+    target_link_libraries(test_atomic_image_redirect PRIVATE playgta6_core)
+    add_test(NAME test_atomic_image_redirect COMMAND test_atomic_image_redirect)
 
     add_executable(test_draw_without_attachments ../tests/test_draw_without_attachments.cpp)
     target_link_libraries(test_draw_without_attachments PRIVATE playgta6_core)

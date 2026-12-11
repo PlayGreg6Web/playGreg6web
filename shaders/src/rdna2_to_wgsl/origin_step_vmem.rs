@@ -50,10 +50,11 @@ pub(super) fn step_vmem(
             vdata,
             dmask,
             d16,
+            glc,
             ..
         } => {
             if let Some(layout) = mimg_addr_layout(*op) {
-                if !layout.is_store {
+                if !layout.is_store || (layout.is_atomic && *glc) {
                     let eff_mask = if *dmask == 0 { 0xF } else { *dmask };
                     let comp_cnt = if layout.is_gather4 {
                         4

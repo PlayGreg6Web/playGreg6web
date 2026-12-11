@@ -397,7 +397,7 @@ impl IrEmitter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn unpack_mimg_int_coords(
+    pub(super) fn unpack_mimg_int_coords(
         &mut self,
         dim: u8,
         uv_off: u8,
@@ -963,9 +963,8 @@ impl IrEmitter {
         ssamp: u8,
     ) -> bool {
         if op == 0x0E {
-            return self.translate_image_get_resinfo(
-                inst_idx, dmask, dim, a16, d16, nsize, vaddr, nsa_vaddrs, vdata, srsrc,
-            );
+            return self.try_translate_atomic_image_resinfo(inst_idx, dmask, vdata, srsrc)
+                || self.translate_image_get_resinfo(inst_idx, dmask, dim, a16, d16, nsize, vaddr, nsa_vaddrs, vdata, srsrc);
         }
         let Some(layout) = mimg_addr_layout(op) else {
             return false;
@@ -1004,9 +1003,8 @@ impl IrEmitter {
         };
 
         if layout.is_store {
-            if self.stage == ShaderStage::Vertex {
-                return false;
-            }
+            if self.stage == ShaderStage::Vertex { return false; }
+            if self.try_translate_atomic_image_store(inst_idx, dim, layout.lod_off.is_some(), a16, nsize, vaddr, nsa_vaddrs, vdata, srsrc) { return true; }
             let first_key = match self.inst_storage_tex_dispatches.get(&inst_idx) {
                 Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
                 Some(StorageDispatch::BoundedIndexed { keys, .. }) => keys
@@ -1227,6 +1225,7 @@ impl IrEmitter {
             return true;
         }
 
+        if layout.is_load && self.try_translate_atomic_image_load(inst_idx, dmask, dim, layout.lod_off.is_some(), a16, nsize, vaddr, nsa_vaddrs, vdata, srsrc) { return true; }
         let two_way_ro_load = if layout.is_load {
             match self.inst_tex_dispatches.get(&inst_idx) {
                 Some(&StorageDispatch::TwoWayChoice { choice_id, keys })

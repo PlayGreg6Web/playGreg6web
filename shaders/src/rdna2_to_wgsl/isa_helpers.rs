@@ -926,6 +926,8 @@ pub(super) struct ProgramPlan {
     pub(super) samp_is_comparison: BTreeSet<ResourceKey>,
     pub(super) samp_compare_split: BTreeSet<ResourceKey>,
     pub(super) storage_tex_dims: BTreeMap<ResourceKey, TexDim>,
+    /// Storage-texture keys promoted to `array<atomic<u32>>` for `MIMG image_atomic_*`.
+    pub(super) atomic_storage_tex_keys: BTreeSet<ResourceKey>,
     /// Explicit storage-texture formats (from `storage_tex_formats`); absent keys default to `Rgba8Unorm`.
     pub(super) storage_tex_formats: BTreeMap<ResourceKey, StorageFormat>,
     pub(super) vertex_storage_buf_insts: BTreeSet<usize>,
@@ -1199,6 +1201,7 @@ pub(super) struct MimgAddrLayout {
     pub(super) is_gather4: bool,
     pub(super) is_load: bool,
     pub(super) is_store: bool,
+    pub(super) is_atomic: bool,
     pub(super) is_get_lod: bool,
 }
 
@@ -1272,6 +1275,7 @@ pub(super) fn build_mimg_sample_layout(
         is_gather4,
         is_load: false,
         is_store: false,
+        is_atomic: false,
         is_get_lod: false,
     }
 }
@@ -1291,6 +1295,7 @@ pub(super) fn mimg_addr_layout(op: u8) -> Option<MimgAddrLayout> {
         is_gather4: false,
         is_load: false,
         is_store: false,
+        is_atomic: false,
         is_get_lod: false,
     };
     match op {
@@ -1316,6 +1321,12 @@ pub(super) fn mimg_addr_layout(op: u8) -> Option<MimgAddrLayout> {
             total_vgprs: 3,
             lod_off: Some(2),
             is_store: true,
+            ..base
+        }),
+        // image_atomic_{swap,cmpswap,add,sub,smin,umin,smax,umax,and,or,xor,inc,dec}: (x, y [, z/layer])
+        0x0F..=0x12 | 0x14..=0x1C => Some(MimgAddrLayout {
+            is_store: true,
+            is_atomic: true,
             ..base
         }),
         // image_sample* (0x20..=0x3F): regular GFX10.3 bitfield
