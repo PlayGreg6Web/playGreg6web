@@ -577,7 +577,7 @@ void test_storage_format_hints_census() {
             CHECK(h.guest_dxgi == static_cast<uint32_t>(D::D16_UNORM_S8_UINT));
             CHECK(h.wgpu_format == static_cast<uint8_t>(F::Depth24PlusStencil8));
             CHECK(h.declared_storage_format == static_cast<uint8_t>(F::Rgba8Unorm));
-            CHECK(h.recommended_storage_format == static_cast<uint8_t>(F::R32Uint));
+            CHECK(h.recommended_storage_format == static_cast<uint8_t>(F::R32Float));
             CHECK(h.hits == 1u);
         } else if (h.shader_hash == kCsMismatch) {
             found_mismatch = true;
@@ -599,6 +599,7 @@ void test_storage_format_hints_census() {
     CHECK(hj.find("\"guest_dxgi\": 118") != std::string::npos);
     CHECK(hj.find("\"wgpu_format\": \"depth24plus-stencil8\"") != std::string::npos);
     CHECK(hj.find("\"declared_storage_format\": \"rgba8unorm\"") != std::string::npos);
+    CHECK(hj.find("\"recommended_storage_format\": \"r32float\"") != std::string::npos);
     CHECK(hj.find("\"recommended_storage_format\": \"r32uint\"") != std::string::npos);
     CHECK(hj.find("\"shader_hash\": \"0xcafe5678\"") != std::string::npos);
     CHECK(hj.find("\"wgpu_format\": \"r32uint\"") != std::string::npos);
@@ -773,6 +774,39 @@ void test_native_exec_blob_cache_cli_resolution() {
     CHECK(resolve_native_exec_blob_cache_root("off", false, true, false, def).empty());
 }
 
+// 7. Switching to a different depth twin intermediate ID forces a copy-in, and stencil hints stay R32Uint.
+void test_depth_twin_format_switch_and_stencil_hint() {
+    using D = pso::DxgiFormat;
+    using F = pso::WgpuTextureFormat;
+
+    // Depth plane recommends R32Float for D16_UNORM_S8_UINT / R16_UNORM_X8_TYPELESS; stencil stays R32Uint.
+    CHECK(bridge::recommended_storage_hint_format(D::D16_UNORM_S8_UINT,
+                                                  static_cast<uint8_t>(F::Depth24PlusStencil8), true, false) ==
+          static_cast<uint8_t>(F::R32Float));
+    CHECK(bridge::recommended_storage_hint_format(D::D16_UNORM_S8_UINT,
+                                                  static_cast<uint8_t>(F::Depth24PlusStencil8), true, true) ==
+          static_cast<uint8_t>(F::R32Uint));
+    CHECK(bridge::resolve_depth_twin_storage_format(0u, false, true) == static_cast<uint8_t>(F::R32Float));
+    CHECK(bridge::resolve_depth_twin_storage_format(0u, true, true) == static_cast<uint8_t>(F::R32Uint));
+
+    // DepthTwinTracker must trigger copy-in when a subsequent dispatch switches to a different twin ID.
+    bridge::DepthTwinTracker tracker;
+    constexpr uint32_t kDepth = 700;
+    constexpr uint32_t kTwinFloat = 701;
+    constexpr uint32_t kTwinUint = 702;
+    CHECK(tracker.needs_copy_in(kDepth, 0, 0, kTwinFloat));
+    tracker.note_copied_in(kDepth, 0, 0, kTwinFloat);
+    CHECK(!tracker.needs_copy_in(kDepth, 0, 0, kTwinFloat));
+    tracker.note_twin_written(kDepth, 0, 0);
+    tracker.note_copied_out(kDepth, 0, 0, kTwinFloat);
+    CHECK(!tracker.needs_copy_in(kDepth, 0, 0, kTwinFloat));
+    // A second dispatch targeting a different twin format/texture must copy-in from depth first.
+    CHECK(tracker.needs_copy_in(kDepth, 0, 0, kTwinUint));
+    tracker.note_copied_in(kDepth, 0, 0, kTwinUint);
+    CHECK(!tracker.needs_copy_in(kDepth, 0, 0, kTwinUint));
+    CHECK(tracker.needs_copy_in(kDepth, 0, 0, kTwinFloat));
+}
+
 }  // namespace
 
 int main() {
@@ -782,6 +816,7 @@ int main() {
     test_storage_format_hints_census();
     test_d16_r16_typeless_overdeclared_array_layers_depth_twin();
     test_native_exec_blob_cache_cli_resolution();
+    test_depth_twin_format_switch_and_stencil_hint();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

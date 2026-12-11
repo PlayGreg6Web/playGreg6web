@@ -96,14 +96,16 @@ inline bool twin_storage_format_ok(uint8_t code, uint32_t features = 0, bool ste
 
 // Resolves a declared storage format for a depth/stencil twin. When `declared_storage_format` is 0
 // (unset, e.g. conventional layouts or unreflected UAV bindings), defaults to the exact twin format:
-// `R32Uint` for stencil or 16-bit unorm depth planes, `R32Float` for float/24-bit depth planes.
+// `R32Uint` for stencil planes, `R32Float` for all depth planes (UNORM and FLOAT depth UAVs in
+// D3D12/RDNA2 are floating-point `RWTexture2D<unorm float>` / `RWTexture2D<float>`).
 inline uint8_t resolve_depth_twin_storage_format(uint8_t declared_storage_format, bool stencil,
                                                  bool depth_unorm16 = false) noexcept {
+    (void)depth_unorm16;
     if (declared_storage_format != 0u) {
         return declared_storage_format;
     }
-    return static_cast<uint8_t>((stencil || depth_unorm16) ? pso::WgpuTextureFormat::R32Uint
-                                                           : pso::WgpuTextureFormat::R32Float);
+    return static_cast<uint8_t>(stencil ? pso::WgpuTextureFormat::R32Uint
+                                        : pso::WgpuTextureFormat::R32Float);
 }
 
 inline const char* depth_twin_wgsl_storage_format(uint8_t twin_format) noexcept {
@@ -427,7 +429,7 @@ inline uint8_t recommended_storage_hint_format(pso::DxgiFormat guest_dxgi,
                                                bool stencil_aspect) noexcept {
     using F = pso::WgpuTextureFormat;
     if (depth_texture) {
-        if (stencil_aspect || is_unorm16_depth_format(guest_dxgi, wgpu_format)) {
+        if (stencil_aspect) {
             return static_cast<uint8_t>(F::R32Uint);
         }
         return static_cast<uint8_t>(F::R32Float);

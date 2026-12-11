@@ -69,9 +69,21 @@ public:
         const SubEntry* sub = find_sub(*tex, mip, layer);
         return (sub != nullptr && sub->has_side) ? sub->side : Side::Stale;
     }
-    // The depth plane's contents must be copied into the twin before a dispatch uses it.
-    bool needs_copy_in(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) const {
-        return side(texture, mip, layer) == Side::Stale;
+    // The depth plane's contents must be copied into `twin_id` before a dispatch uses it.
+    // When `twin_id` is non-zero and differs from the twin last synced for `(mip, layer)` (e.g.
+    // two dispatches bound different twin formats for the same depth texture), force a copy-in
+    // so the fresh twin never overwrites the depth plane with uninitialized zeros.
+    bool needs_copy_in(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0,
+                       uint32_t twin_id = 0) const {
+        const TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
+            return true;
+        }
+        const SubEntry* sub = find_sub(*tex, mip, layer);
+        if (sub == nullptr || !sub->has_side || sub->side == Side::Stale) {
+            return true;
+        }
+        return twin_id != 0u && sub->side == Side::Synced && sub->twin_id != twin_id;
     }
     // The twin was written and the depth plane not yet refreshed.
     bool needs_copy_out(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) const {
@@ -96,7 +108,8 @@ public:
         return srv_state(texture, mip, layer) != SrvState::Synced;
     }
 
-    void note_copied_in(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) {
+    void note_copied_in(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0,
+                        uint32_t twin_id = 0) {
         SubEntry& sub = get_or_create_sub(texture, mip, layer);
         if (!sub.has_side) {
             sub.has_side = true;
@@ -108,8 +121,10 @@ public:
         }
         sub.side = Side::Synced;
         sub.srv = SrvState::Synced;
+        sub.twin_id = twin_id;
     }
-    void note_copied_out(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) {
+    void note_copied_out(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0,
+                         uint32_t twin_id = 0) {
         SubEntry& sub = get_or_create_sub(texture, mip, layer);
         if (!sub.has_side) {
             sub.has_side = true;
@@ -121,6 +136,9 @@ public:
         }
         sub.side = Side::Synced;
         sub.srv = SrvState::Synced;
+        if (twin_id != 0u) {
+            sub.twin_id = twin_id;
+        }
     }
     // Marks the depth-as-SRV twin for (mip, layer) up to date with the depth plane.
     void note_srv_synced(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) {
@@ -382,6 +400,7 @@ private:
         SrvState srv = SrvState::Stale;
         bool has_side = false;
         bool has_srv = false;
+        uint32_t twin_id = 0;
         uint64_t gen = 0;
     };
     struct TextureEntry {

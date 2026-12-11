@@ -698,3 +698,20 @@ fn hdr_rgb_dmask_0x7_and_3d_float_stores_infer_rgba16float() {
         out.wgsl
     );
 }
+
+#[test]
+fn mixed_d16_and_f32_single_channel_float_stores_infer_r32float() {
+    // Mirrors RDNA2 visibility/material-ID depth UAVs (`R16_UNORM_X8_TYPELESS`) that write a
+    // `d16=1` sky sentinel (`f16(1.0)`) on one branch and a `d16=0` `f32` normalized material ID
+    // (`class_id * (1.0 / 65535.0)`) on another branch to the same `dmask=0x1` UAV slot.
+    let mut words = uav_preamble();
+    // Store 1: d16=1 single-channel store (v8 = 0x3c00)
+    words.push(enc_vop1(0x01, 8, 0xFF)); // v_mov_b32 v8, 0x3c00
+    words.push(0x0000_3C00);
+    words.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, true));
+    // Store 2: d16=0 single-channel float store (v9 = f32(v0))
+    words.push(enc_vop1(0x06, 9, 256)); // v_cvt_f32_u32 v9, v0
+    words.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 9, 8, 0, false));
+    words.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&words, BTreeMap::new(), StorageFormat::R32Float, "r32float");
+}
