@@ -175,6 +175,7 @@ struct ProgramModuleInfo {
     size_t forwarders = 0;
     uint64_t pdata_va = 0;  // exception directory, 0 when absent
     uint32_t pdata_size = 0;
+    size_t bink_imports_rebound = 0;  // B4 bink_skip: Bink2Scarlett.dll IAT slots bound to the shim
 };
 
 // The after_load step on its own: checks that every module is mapped at its base, registers the
