@@ -3,9 +3,11 @@
 // (test_cpp_fixture_bytes), so the Python writer and this reader agree on the layout.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -188,6 +190,80 @@ void test_concurrent_first_lookups() {
     CHECK(found.load() == 24 && index.lazy_loaded() == 3 && reads.calls->load() == 2 + 3);
 }
 
+// A slow record read (a ranged fetch) must not hold up the first lookup of another stage: the
+// title's PSO job threads all load reflection at once (B3 boot stall, #3423).
+void test_slow_load_does_not_block_other_stages() {
+    Reads reads{std::make_shared<std::vector<uint8_t>>(fixture())};
+    StageReflectionBinHeader h;
+    std::string error;
+    CHECK(parse_stage_reflection_bin_header(*reads.bytes, &h, &error));
+    const uint64_t first_record = h.records_offset;  // 0xa1's record comes first
+    auto other_loaded = std::make_shared<std::atomic<bool>>(false);
+    auto a_entered = std::make_shared<std::atomic<bool>>(false);
+    const StageReflectionRangeRead plain = reads.fn();
+    StageReflectionRangeRead slow = [plain, first_record, other_loaded, a_entered](uint64_t offset, void* dst,
+                                                                                   size_t len) {
+        if (offset == first_record) {
+            a_entered->store(true);
+            for (int i = 0; i < 2000 && !other_loaded->load(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        return plain(offset, dst, len);
+    };
+    StageReflectionIndex index;
+    CHECK(load_stage_reflection_bin(std::move(slow), &index, &error));
+    const StageReflectionIndex& shared = index;
+    bool a_found = false;
+    std::thread a([&] { a_found = shared.find(0xa1) != shared.end(); });
+    while (!a_entered->load()) {
+        std::this_thread::yield();
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const bool b_found = shared.find(0xb2) != shared.end();
+    other_loaded->store(true);
+    const auto waited = std::chrono::steady_clock::now() - start;
+    // A second lookup of the stage being loaded waits for it and sees the same result.
+    const bool a_again = shared.find(0xa1) != shared.end();
+    a.join();
+    CHECK(b_found && waited < std::chrono::milliseconds(1000));
+    CHECK(a_found && a_again && index.lazy_loaded() == 2 && reads.calls->load() == 2 + 2);
+}
+
+// The prefetch fills every stage not looked up yet from chunked reads; lookups then read nothing.
+void test_prefetch() {
+    for (size_t chunk : {size_t{1}, size_t{300}, kStageReflectionBinPrefetchChunkBytes}) {
+        Reads reads{std::make_shared<std::vector<uint8_t>>(fixture())};
+        StageReflectionIndex index;
+        std::string error;
+        std::function<size_t(size_t)> prefetch;
+        CHECK(load_stage_reflection_bin(reads.fn(), &index, &error, nullptr, {}, {}, &prefetch));
+        CHECK(prefetch && index.lazy_loaded() == 0);
+        CHECK(index.find(0xb2) != index.end() && reads.calls->load() == 3);  // looked up before the prefetch
+        const size_t chunk_reads = chunk == 1 ? 3 : chunk == 300 ? 2 : 1;  // records of 256, 149, 92 bytes
+        CHECK(prefetch(chunk) == 2 && index.lazy_loaded() == 3 && reads.calls->load() == 3 + int(chunk_reads));
+        const auto vs = index.find(0xa1);
+        CHECK(vs != index.end() && vs->second.vertex_inputs.size() == 1 && vs->second.vertex_inputs[0].byte_offset == 8);
+        const auto ms = index.find(0x4d535343000000d7ull);
+        CHECK(ms != index.end() && ms->second.mesh_output.vertex_words == 12);
+        CHECK(reads.calls->load() == 3 + int(chunk_reads) && prefetch(chunk) == 0);
+    }
+    // A record that fails to parse is absent and not retried by a lookup.
+    auto bytes = std::make_shared<std::vector<uint8_t>>(fixture());
+    StageReflectionBinHeader h;
+    std::string error;
+    CHECK(parse_stage_reflection_bin_header(*bytes, &h, &error));
+    (*bytes)[h.records_offset] = '[';
+    Reads reads{bytes};
+    StageReflectionIndex index;
+    std::vector<std::string> errors;
+    std::function<size_t(size_t)> prefetch;
+    CHECK(load_stage_reflection_bin(reads.fn(), &index, &error, nullptr,
+                                    [&](std::string_view m) { errors.emplace_back(m); }, {}, &prefetch));
+    CHECK(prefetch(kStageReflectionBinPrefetchChunkBytes) == 2 && index.lazy_failed() == 1 && errors.size() == 1);
+    CHECK(index.find(0xa1) == index.end() && index.find(0xb2) != index.end() && reads.calls->load() == 3);
+}
+
 void test_open_file() {
     auto bytes = std::make_shared<std::vector<uint8_t>>(fixture());
     int opens = 0;
@@ -237,6 +313,8 @@ int main() {
     test_lazy_index();
     test_failed_record_is_absent();
     test_concurrent_first_lookups();
+    test_slow_load_does_not_block_other_stages();
+    test_prefetch();
     test_open_file();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_stage_reflection_bin: %d failure(s)\n", g_failures);

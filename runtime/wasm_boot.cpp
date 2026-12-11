@@ -979,7 +979,8 @@ bool try_load_stage_reflection(const WasmBootConfig& cfg,
     gpu::StageReflectionBinFile io{[c](std::string_view p) { return open_path(*c, p); },
                                    [c](int32_t h, uint64_t o, void* d, size_t n) { return read_path(*c, h, o, d, n); },
                                    [c](int32_t h) { close_path(*c, h); }, [c](std::string_view p) { return stat_path(*c, p); },
-                                   [c](std::string_view m) { emit_boot_milestone(*c, "SHADER_PACK", std::string(m)); }};
+                                   [c](std::string_view m) { emit_boot_milestone(*c, "SHADER_PACK", std::string(m)); },
+                                   gpu::kStageReflectionBinPrefetchChunkBytes};
     if (gpu::open_stage_reflection_bin(io, pack_path, &out_reflection)) {
         return true;
     }

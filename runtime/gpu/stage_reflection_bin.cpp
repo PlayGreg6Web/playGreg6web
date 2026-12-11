@@ -1,9 +1,12 @@
 #include "gpu/stage_reflection_bin.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <utility>
 
 #include "os/host_memory.h"
@@ -23,6 +26,14 @@ uint64_t stage_heap_bytes(const StageReflection& r) {
            r.ps_inputs.heap_bytes() + r.address_sources.heap_bytes();
 }
 
+void report_record_error(const std::function<void(std::string_view)>& on_error, uint64_t key, const std::string& err) {
+    if (on_error) {
+        char key_text[24];
+        std::snprintf(key_text, sizeof(key_text), "0x%016" PRIx64, key);
+        on_error(std::string("stage ") + key_text + ": " + err);
+    }
+}
+
 }  // namespace
 
 void StageReflectionIndex::make_lazy(std::function<bool(size_t, uint64_t, StageReflection*)> load,
@@ -38,28 +49,55 @@ void StageReflectionIndex::make_lazy(std::function<bool(size_t, uint64_t, StageR
 }
 
 bool StageReflectionIndex::load_slot(size_t slot) const noexcept {
+    const StageReflectionLazyState& st = *lazy_;
+    const uint64_t key = entries_[slot].first;
+    return fill_slot(slot, [&](StageReflection* out) { return st.load && st.load(slot, key, out); }, /*wait=*/true);
+}
+
+bool StageReflectionIndex::prefill_slot(size_t slot,
+                                        const std::function<bool(StageReflection* out)>& parse) const noexcept {
+    return lazy_ != nullptr && slot < entries_.size() && fill_slot(slot, parse, /*wait=*/false);
+}
+
+bool StageReflectionIndex::fill_slot(size_t slot, const std::function<bool(StageReflection* out)>& parse,
+                                     bool wait) const noexcept {
     StageReflectionLazyState& st = *lazy_;
-    std::lock_guard<std::mutex> lock(st.mu);
-    const uint8_t cur = st.slot_state[slot].load(std::memory_order_acquire);
-    if (cur != 0u) {
+    std::atomic<uint8_t>& state = st.slot_state[slot];
+    uint8_t cur = 0u;
+    if (!state.compare_exchange_strong(cur, 3u, std::memory_order_acquire)) {
+        if (!wait) {
+            return false;
+        }
+        if (cur == 3u) {  // another thread is loading this stage
+            std::unique_lock<std::mutex> lock(st.mu);
+            st.loaded_cv.wait(lock, [&] { return state.load(std::memory_order_acquire) != 3u; });
+            cur = state.load(std::memory_order_acquire);
+        }
         return cur == 1u;
     }
-    // The slot is written only here, under the lock, before readers can see it as loaded; the
-    // index object itself is never const (it is created mutable and shared as const).
+    // This thread owns the slot until it publishes 1 or 2; the read and parse run without `mu`, so
+    // first lookups of other stages (the title's PSO job threads) load in parallel. The index
+    // object itself is never const (it is created mutable and shared as const).
     auto& entry = const_cast<value_type&>(entries_[slot]);
     StageReflection parsed;
-    const bool ok = st.load && st.load(slot, entry.first, &parsed);
+    const bool ok = parse(&parsed);
     if (ok) {
         entry.second = std::move(parsed);
-        st.resident_bytes += sizeof(value_type) + stage_heap_bytes(entry.second);
-        st.loaded.fetch_add(1, std::memory_order_relaxed);
-        if (st.on_resident) {
-            st.on_resident(st.resident_bytes);
-        }
-    } else {
-        st.failed.fetch_add(1, std::memory_order_relaxed);
     }
-    st.slot_state[slot].store(ok ? 1u : 2u, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        if (ok) {
+            st.resident_bytes += sizeof(value_type) + stage_heap_bytes(entry.second);
+            st.loaded.fetch_add(1, std::memory_order_relaxed);
+            if (st.on_resident) {
+                st.on_resident(st.resident_bytes);
+            }
+        } else {
+            st.failed.fetch_add(1, std::memory_order_relaxed);
+        }
+        state.store(ok ? 1u : 2u, std::memory_order_release);
+    }
+    st.loaded_cv.notify_all();
     return ok;
 }
 
@@ -155,7 +193,8 @@ bool parse_stage_reflection_record(uint64_t key, uint32_t schema_version, std::s
 
 bool load_stage_reflection_bin(StageReflectionRangeRead read, StageReflectionIndex* out, std::string* error,
                                StageReflectionBinHeader* header_out, std::function<void(std::string_view)> on_error,
-                               std::function<void(uint64_t)> on_resident) {
+                               std::function<void(uint64_t)> on_resident,
+                               std::function<size_t(size_t chunk_bytes)>* prefetch) {
     uint8_t head[kStageReflectionBinHeaderBytes];
     if (!read || !read(0, head, sizeof(head))) {
         *error = "cannot read the header";
@@ -186,6 +225,49 @@ bool load_stage_reflection_bin(StageReflectionRangeRead read, StageReflectionInd
     // Keys are strictly ascending, so slot i of the index is entry i.
     const uint64_t records_offset = header.records_offset;
     const uint32_t schema_version = header.schema_version;
+    if (prefetch != nullptr) {
+        *prefetch = [index = out, read, entries, records_offset, schema_version, on_error](size_t chunk_bytes) {
+            // Records in file order, read in chunks of about `chunk_bytes` and parsed from memory.
+            std::vector<uint32_t> order(entries->size());
+            for (uint32_t i = 0; i < order.size(); ++i) {
+                order[i] = i;
+            }
+            std::sort(order.begin(), order.end(),
+                      [&](uint32_t a, uint32_t b) { return (*entries)[a].offset < (*entries)[b].offset; });
+            std::vector<char> chunk;
+            size_t filled = 0;
+            for (size_t i = 0; i < order.size();) {
+                const uint64_t start = (*entries)[order[i]].offset;
+                uint64_t end = start + (*entries)[order[i]].size;
+                size_t j = i + 1;
+                for (; j < order.size(); ++j) {
+                    const StageReflectionBinEntry& e = (*entries)[order[j]];
+                    if (e.offset + e.size - start > chunk_bytes) {
+                        break;
+                    }
+                    end = std::max<uint64_t>(end, e.offset + e.size);
+                }
+                chunk.resize(static_cast<size_t>(end - start));
+                if (!read(records_offset + start, chunk.data(), chunk.size())) {
+                    return filled;  // the rest loads on first lookup
+                }
+                for (; i < j; ++i) {
+                    const StageReflectionBinEntry& e = (*entries)[order[i]];
+                    const std::string_view record(chunk.data() + (e.offset - start), e.size);
+                    const bool ok = index->prefill_slot(order[i], [&](StageReflection* dst) {
+                        std::string err;
+                        if (parse_stage_reflection_record(e.key, schema_version, record, dst, &err)) {
+                            return true;
+                        }
+                        report_record_error(on_error, e.key, err);
+                        return false;
+                    });
+                    filled += ok ? 1u : 0u;
+                }
+            }
+            return filled;
+        };
+    }
     out->make_lazy(
         [read = std::move(read), entries, records_offset, schema_version, on_error = std::move(on_error)](
             size_t slot, uint64_t key, StageReflection* dst) -> bool {
@@ -199,11 +281,7 @@ bool load_stage_reflection_bin(StageReflectionRangeRead read, StageReflectionInd
             } else if (parse_stage_reflection_record(key, schema_version, record, dst, &err)) {
                 return true;
             }
-            if (on_error) {
-                char key_text[24];
-                std::snprintf(key_text, sizeof(key_text), "0x%016" PRIx64, key);
-                on_error(std::string("stage ") + key_text + ": " + err);
-            }
+            report_record_error(on_error, key, err);
             return false;
         },
         std::move(on_resident));
@@ -247,6 +325,7 @@ bool open_stage_reflection_bin(const StageReflectionBinFile& io, const std::stri
     auto slot_bytes = std::make_shared<uint64_t>(0);
     StageReflectionBinHeader header;
     std::string error;
+    std::function<size_t(size_t)> prefetch;
     const bool ok = load_stage_reflection_bin(
         read, reflection.get(), &error, &header,
         [log_fn = io.log, bin_path](std::string_view m) {
@@ -256,7 +335,8 @@ bool open_stage_reflection_bin(const StageReflectionBinFile& io, const std::stri
         },
         [slot_bytes](uint64_t loaded) {
             os::host_memory_set_owner_bytes(os::HostOwner::kStageReflection, *slot_bytes + loaded);
-        });
+        },
+        io.prefetch_chunk_bytes != 0 ? &prefetch : nullptr);
     if (!ok) {
         log(bin_path + " invalid: " + error);
         return false;
@@ -270,6 +350,21 @@ bool open_stage_reflection_bin(const StageReflectionBinFile& io, const std::stri
                   uint64_t{header.stage_count} * sizeof(StageReflectionBinEntry);
     os::host_memory_set_owner_bytes(os::HostOwner::kStageReflection, *slot_bytes);
     log(bin_path + " indexed (" + std::to_string(reflection->size()) + " stage(s), each loaded on first use)");
+    if (prefetch) {
+        // One-by-one first-use loads cost a host round trip each, and the title creates thousands of
+        // PSOs while it loads; fill the index from bulk reads in the background instead.
+        std::thread([index = reflection, prefetch = std::move(prefetch), chunk = io.prefetch_chunk_bytes,
+                     log_fn = io.log, bin_path] {
+            const auto start = std::chrono::steady_clock::now();
+            const size_t filled = prefetch(chunk);
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+            if (log_fn) {
+                log_fn(bin_path + " prefetched " + std::to_string(filled) + " of " + std::to_string(index->size()) +
+                       " stage(s) in " + std::to_string(ms) + " ms");
+            }
+        }).detach();
+    }
     *out = std::move(reflection);
     return true;
 }

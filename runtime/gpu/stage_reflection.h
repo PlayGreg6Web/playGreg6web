@@ -100,6 +100,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1104,11 +1105,14 @@ static_assert(sizeof(StageReflection) <= 64, "StageReflection must fit in a sing
 
 // Lazy (ranged) index state (ROADMAP B3, gpu/stage_reflection_bin.h): `load` parses the stage in
 // `slot` into `out` on its first lookup; `on_resident` reports the loaded stages' heap bytes.
+// Different slots load concurrently (`load` runs outside `mu`, so a slow ranged read never blocks
+// the lookups of other stages); a second lookup of a slot being loaded waits on `loaded_cv`.
 struct StageReflectionLazyState {
     std::function<bool(size_t slot, uint64_t key, StageReflection* out)> load;
     std::function<void(uint64_t resident_bytes)> on_resident;
-    std::unique_ptr<std::atomic<uint8_t>[]> slot_state;  // 0 not loaded, 1 loaded, 2 failed
+    std::unique_ptr<std::atomic<uint8_t>[]> slot_state;  // 0 not loaded, 1 loaded, 2 failed, 3 loading
     std::mutex mu;
+    std::condition_variable loaded_cv;
     std::atomic<size_t> loaded{0};
     std::atomic<size_t> failed{0};
     uint64_t resident_bytes = 0;  // guarded by mu
@@ -1161,6 +1165,9 @@ public:
     void make_lazy(std::function<bool(size_t slot, uint64_t key, StageReflection* out)> load,
                    std::function<void(uint64_t resident_bytes)> on_resident = {});
     bool lazy() const noexcept { return lazy_ != nullptr; }
+    // Lazy index: parses `slot` with `parse` unless a lookup or another fill has claimed it (then
+    // false). The `.reflect.bin` prefetch fills stages from bulk reads with it.
+    bool prefill_slot(size_t slot, const std::function<bool(StageReflection* out)>& parse) const noexcept;
     size_t lazy_loaded() const noexcept { return lazy_ ? lazy_->loaded.load(std::memory_order_relaxed) : 0u; }
     size_t lazy_failed() const noexcept { return lazy_ ? lazy_->failed.load(std::memory_order_relaxed) : 0u; }
 
@@ -1256,9 +1263,10 @@ private:
             return true;
         }
         const uint8_t st = lazy_->slot_state[static_cast<size_t>(slot)].load(std::memory_order_acquire);
-        return st == 1u || (st == 0u && load_slot(static_cast<size_t>(slot)));
+        return st == 1u || (st != 2u && load_slot(static_cast<size_t>(slot)));
     }
     bool load_slot(size_t slot) const noexcept;
+    bool fill_slot(size_t slot, const std::function<bool(StageReflection* out)>& parse, bool wait) const noexcept;
 
     std::vector<value_type>::iterator lower_bound_mut(uint64_t key) noexcept {
         return std::lower_bound(entries_.begin(), entries_.end(), key,

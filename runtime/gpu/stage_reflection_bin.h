@@ -4,7 +4,10 @@
 // memory and parse all ~40k stages up front, although a boot looks up only the stages it draws
 // with. `.reflect.bin` (written by tools/reflect_bin.py, which documents the layout) carries the
 // same stages behind a sorted 24-byte-per-stage index: the loader reads the header and the index
-// once, and a stage's record is read by byte range and parsed on its first lookup.
+// once, and a stage's record is read by byte range and parsed on its first lookup. The browser boot
+// also prefetches all records in the background from a few large sequential reads (a lookup costs a
+// host round trip, and the title creates thousands of PSOs while it loads), never holding more than
+// one chunk of raw records.
 #pragma once
 
 #include <cstddef>
@@ -28,6 +31,7 @@ inline constexpr size_t kStageReflectionBinEntryBytes = 24;
 inline constexpr uint32_t kStageReflectionBinMeshOutput = 1u;  // index flag: the stage has "mesh_output"
 inline constexpr uint32_t kStageReflectionBinMaxStages = 1u << 22;
 inline constexpr uint32_t kStageReflectionBinMaxRecordBytes = 16u << 20;
+inline constexpr size_t kStageReflectionBinPrefetchChunkBytes = size_t{4} << 20;
 
 struct StageReflectionBinHeader {
     uint32_t schema_version = 0;
@@ -60,12 +64,15 @@ using StageReflectionRangeRead = std::function<bool(uint64_t offset, void* dst, 
 
 // Reads the header and index through `read` and fills `out` (empty) as a lazy index: every key is
 // present at once, and a stage's record is read through `read` (kept for the index's lifetime,
-// called under the index's load lock) and parsed on its first lookup. `on_error` gets a message
-// for each record that fails to load (that stage is then reported absent).
+// called concurrently for different stages) and parsed on its first lookup. `on_error` gets a
+// message for each record that fails to load (that stage is then reported absent). With
+// `prefetch`, it receives a function that loads every stage not looked up yet from reads of about
+// `chunk_bytes` and returns how many it loaded; `out` must outlive the call.
 bool load_stage_reflection_bin(StageReflectionRangeRead read, StageReflectionIndex* out, std::string* error,
                                StageReflectionBinHeader* header_out = nullptr,
                                std::function<void(std::string_view)> on_error = {},
-                               std::function<void(uint64_t resident_bytes)> on_resident = {});
+                               std::function<void(uint64_t resident_bytes)> on_resident = {},
+                               std::function<size_t(size_t chunk_bytes)>* prefetch = nullptr);
 
 // File access for open_stage_reflection_bin (the browser boot passes its HTTPFS callbacks).
 struct StageReflectionBinFile {
@@ -74,6 +81,7 @@ struct StageReflectionBinFile {
     std::function<void(int32_t handle)> close;
     std::function<int64_t(std::string_view path)> stat;  // < 0: missing or unknown
     std::function<void(std::string_view message)> log;
+    size_t prefetch_chunk_bytes = 0;  // > 0: prefetch all records on a background thread (logged)
 };
 
 // Opens `<pack_path>.reflect.bin` as a lazy index (above), keeping the file open for the index's
