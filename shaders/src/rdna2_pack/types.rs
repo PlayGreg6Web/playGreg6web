@@ -264,6 +264,9 @@ pub struct Rdna2PackOptions {
     /// SRV `Shader4ComponentMapping` swizzles the runtime recorded (`--swizzle-hints`, `#2419`):
     /// a hinted stage's sampled texture at that `(group, binding)` applies the exact swizzle.
     pub swizzle_hints: super::swizzle_hints::SrvSwizzleHints,
+    /// Per-shader disk cache (`--shader-cache <dir>`, ROADMAP B1): stages whose code, options and
+    /// hints match a cached translation from this translator build skip translation.
+    pub shader_cache: Option<std::sync::Arc<super::disk_cache::ShaderDiskCache>>,
 }
 
 impl Rdna2PackOptions {

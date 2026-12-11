@@ -36,6 +36,12 @@
                defaulting to `rgba8unorm`. When omitted, automatically uses `work/storage_format_hints.json` if present
                (pass `-NoStorageFormatHints` to skip).
   -NoStorageFormatHints  skip auto-discovering `work/storage_format_hints.json` when `-StorageFormatHints` is not set.
+  -ShaderCache  per-shader translation cache directory, passed to `pack-rdna2 --shader-cache` (ROADMAP B1). Default:
+               $env:PLAYGTA6_SHADER_CACHE, else work/shader_cache. A stage whose code, translate options and hints match a
+               cached result from the same translator sources is not translated again, so an unchanged full rebuild skips
+               nearly all translation. Any change under shaders/ (or Cargo.lock) starts a fresh cache and deletes the old
+               one. Holds WGSL derived from the game: keep it under work/ or outside the repository.
+  -NoShaderCache  translate every stage (no cache read or write).
   -Jobs        worker threads for `pack-rdna2 --jobs`. Default `0` uses all logical CPU cores (`[Environment]::ProcessorCount`).
   -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
                validates every module; counts by error class + sample hashes, no source) and write the report to
@@ -72,6 +78,8 @@ param(
     [switch]$NoSampleTypeHints,
     [string]$StorageFormatHints = "",
     [switch]$NoStorageFormatHints,
+    [string]$ShaderCache = "",
+    [switch]$NoShaderCache,
     [int]$Jobs = 0,
     [switch]$Verify,
     [string]$Tint = "",
@@ -140,6 +148,9 @@ $summary = Join-Path $parts "pack.json"
 $preferFirst = $MergeWith.Count -gt 0
 $effectiveJobs = if ($Jobs -gt 0) { $Jobs } else { [Math]::Max(1, [Environment]::ProcessorCount) }
 $jobArgs = @("--jobs", $effectiveJobs)
+if ($NoShaderCache) { $ShaderCache = "" }
+elseif (-not $ShaderCache) { $ShaderCache = if ($env:PLAYGTA6_SHADER_CACHE) { $env:PLAYGTA6_SHADER_CACHE } else { Join-Path $repo "work/shader_cache" } }
+$shaderCacheArgs = if ($ShaderCache) { @("--shader-cache", "`"$([IO.Path]::GetFullPath($ShaderCache))`"") } else { @() }
 $extractInputs = @()
 $resolvedOnlyHashesFile = ""
 if ($FromReport.Count -gt 0) {
@@ -170,7 +181,7 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
         from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_ -ErrorAction Stop; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); prewarm_list = [bool]($resolvedPrewarmLists.Count + $resolvedPrewarmProfiles.Count) }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); shader_cache = [bool]$ShaderCache; prewarm_list = [bool]($resolvedPrewarmLists.Count + $resolvedPrewarmProfiles.Count) }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
         wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
@@ -186,7 +197,7 @@ try {
     $deltaSuffix = if ($resolvedOnlyHashesFile) { ", delta=$resolvedOnlyHashesFile" } else { "" }
     Write-Host "[pack] translating $Dump -> $pack (jobs=$effectiveJobs$deltaSuffix)"
     # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $storageFormatArgs + $jobArgs + @("--target", $Target.ToLowerInvariant())
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $storageFormatArgs + $shaderCacheArgs + $jobArgs + @("--target", $Target.ToLowerInvariant())
     if ($DryRun) {
         Write-Host "[dry-run] build-info.json -> $buildInfo"
         Write-Host (Get-BuildInfo "dry-run" "")

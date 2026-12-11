@@ -5,6 +5,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod pack_rdna2_cli;
+
 use playgta6_shaders::compat::render_compat_audit_report_md;
 use playgta6_shaders::convert::{
     ConvertOptions, ConvertedShader, ShaderStage, audit_spirv_file,
@@ -29,10 +31,8 @@ use playgta6_shaders::rdna2::{
     analyze_instructions, decode_program, format_disasm_with_summary, to_json_with_disasm,
 };
 use playgta6_shaders::rdna2_pack::{
-    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, SampleTypeHints, SrvSwizzleHints,
-    StorageFormatHints, load_only_hashes_file, load_priority_hashes_file,
-    load_sample_type_hints_file, load_storage_format_hints_file, load_swizzle_hints_file,
-    pack_rdna2_sources_to_file,
+    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, load_only_hashes_file,
+    load_priority_hashes_file, pack_rdna2_sources_to_file,
 };
 use playgta6_shaders::rdna2_to_wgsl::{
     Rdna2StageOverride, Rdna2TranslateOptions, WaveEmulMode, parse_fssm_stage_metadata,
@@ -112,6 +112,7 @@ enum Command {
         sample_type_hints_path: Option<PathBuf>,
         storage_format_hints_path: Option<PathBuf>,
         swizzle_hints_path: Option<PathBuf>,
+        shader_cache_dir: Option<PathBuf>,
         jobs: Option<usize>,
         json: bool,
     },
@@ -137,7 +138,7 @@ fn print_usage() {
         "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--json]"
     );
     eprintln!(
-        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--target browser|native] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--jobs <N>] [--json]"
+        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--target browser|native] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--shader-cache <dir>] [--jobs <N>] [--json]"
     );
     eprintln!(
         "  --best-effort skips individual failed stages, including vertex shaders that lack outputs read by a paired fragment shader (recorded as failures); strict mode lists every such pair and fails."
@@ -509,6 +510,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut sample_type_hints_path: Option<PathBuf> = None;
             let mut storage_format_hints_path: Option<PathBuf> = None;
             let mut swizzle_hints_path: Option<PathBuf> = None;
+            let mut shader_cache_dir: Option<PathBuf> = None;
             let mut jobs: Option<usize> = None;
             let mut json = false;
 
@@ -640,6 +642,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         }
                         swizzle_hints_path = Some(PathBuf::from(val));
                     }
+                    "--shader-cache" => {
+                        i += 1;
+                        let val = args.get(i).ok_or_else(|| "missing value for --shader-cache".to_string())?;
+                        if shader_cache_dir.is_some() {
+                            return Err("duplicate option --shader-cache for pack-rdna2".to_string());
+                        }
+                        shader_cache_dir = Some(PathBuf::from(val));
+                    }
                     flag @ ("--jobs" | "-j") => {
                         i += 1;
                         let val = args
@@ -673,7 +683,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
             if input_dir.is_none() && manifest_path.is_none() {
                 return Err(
-                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--target browser|native] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--jobs <N>] [--json]"
+                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--target browser|native] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--shader-cache <dir>] [--jobs <N>] [--json]"
                         .to_string(),
                 );
             }
@@ -698,6 +708,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 sample_type_hints_path,
                 storage_format_hints_path,
                 swizzle_hints_path,
+                shader_cache_dir,
                 jobs,
                 json,
             })
@@ -1600,100 +1611,7 @@ fn main() -> ExitCode {
                 Err(err) => { eprintln!("error: {err}"); ExitCode::FAILURE }
             }
         }
-        Ok(Command::PackRdna2 {
-            input_dir,
-            manifest_path,
-            out_path,
-            pack_version,
-            wave_mode,
-            best_effort,
-            strict_barriers,
-            bisect, browser_target,
-            max_wgsl_bytes,
-            max_pack_bytes,
-            budget_order,
-            priority_hashes_path,
-            only_hashes_path,
-            sample_type_hints_path,
-            storage_format_hints_path,
-            swizzle_hints_path,
-            jobs,
-            json,
-        }) => {
-            let priority_hashes = match load_cli_priority_hashes(priority_hashes_path.as_deref()) {
-                Ok(hashes) => hashes,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let only_hashes = match load_cli_only_hashes(only_hashes_path.as_deref()) {
-                Ok(hashes) => hashes,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            let sample_type_hints = match sample_type_hints_path.as_deref() {
-                Some(p) => match load_sample_type_hints_file(p) {
-                    Ok(hints) => hints,
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => SampleTypeHints::default(),
-            };
-            let storage_format_hints = match storage_format_hints_path.as_deref() {
-                Some(p) => match load_storage_format_hints_file(p) {
-                    Ok(hints) => hints,
-                    Err(err) => {
-                        eprintln!("error: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => StorageFormatHints::default(),
-            };
-            let swizzle_hints = match swizzle_hints_path.as_deref() {
-                Some(p) => match load_swizzle_hints_file(p) {
-                    Ok(hints) => hints,
-                    Err(err) => { eprintln!("error: {err}"); return ExitCode::FAILURE; }
-                },
-                None => SrvSwizzleHints::default(),
-            };
-            let mut options = Rdna2PackOptions {
-                pack_version,
-                best_effort,
-                max_wgsl_bytes,
-                max_pack_bytes,
-                budget_order,
-                priority_hashes,
-                only_hashes,
-                jobs,
-                sample_type_hints,
-                storage_format_hints,
-                swizzle_hints,
-                ..Rdna2PackOptions::default()
-            };
-            options.translate.wave_emul_mode = wave_mode;
-            options.translate.strict_barrier_uniformity = strict_barriers;
-            options.translate.tint_robust_indexing = browser_target == Some(true);
-            options.translate.dyn_heap = browser_target == Some(false);  // only the native runtime has the dyn_heap view
-            options.translate.bisect = bisect;
-            match run_pack_rdna2(
-                input_dir.as_deref(),
-                manifest_path.as_deref(),
-                &out_path,
-                &options,
-                json,
-            ) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Ok(command @ Command::PackRdna2 { .. }) => pack_rdna2_cli::run_pack_rdna2_command(command),
         Err(err) => {
             eprintln!("error: {err}");
             eprintln!();
@@ -2512,6 +2430,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: None,
                 json: true,
             }
@@ -2543,6 +2462,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: None,
                 json: false,
             }
@@ -2590,6 +2510,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: Some(4),
                 json: true,
             }
@@ -2625,6 +2546,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: None,
                 json: false,
             }
@@ -2658,6 +2580,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: None,
                 json: false,
             }
@@ -2692,6 +2615,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: Some(1),
                 json: false,
             }
@@ -2725,6 +2649,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: Some(4),
                 json: false,
             }
@@ -2759,6 +2684,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: None,
                 storage_format_hints_path: None,
                 swizzle_hints_path: None,
+                shader_cache_dir: None,
                 jobs: None,
                 json: false,
             }
@@ -3762,6 +3688,7 @@ use playgta6_shaders::pack::{
             sample_type_hints_path: _,
             storage_format_hints_path: _,
             swizzle_hints_path: _,
+            shader_cache_dir: _,
             jobs,
             json,
         } = cmd
@@ -3894,6 +3821,7 @@ use playgta6_shaders::pack::{
             sample_type_hints_path: _,
             storage_format_hints_path: _,
             swizzle_hints_path: _,
+            shader_cache_dir: _,
             jobs,
             json,
         } = cmd
@@ -4053,6 +3981,7 @@ use playgta6_shaders::pack::{
             sample_type_hints_path: _,
             storage_format_hints_path: _,
             swizzle_hints_path: _,
+            shader_cache_dir: _,
             jobs,
             json,
         } = cmd
@@ -4172,6 +4101,7 @@ use playgta6_shaders::pack::{
                 sample_type_hints_path: _,
             storage_format_hints_path: _,
             swizzle_hints_path: _,
+            shader_cache_dir: _,
                 jobs,
                 json,
             } = cmd

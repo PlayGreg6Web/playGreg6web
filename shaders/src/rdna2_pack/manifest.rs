@@ -13,12 +13,12 @@ use crate::rdna2_to_wgsl::{
     mesh_compute_pack_key,
 };
 
-use super::batch::{TranslatedStageData, TranslatedStageOutcome};
+use super::batch::TranslatedStageOutcome;
 use super::fssm_link::{
     link_manifest_fssm_metadata, merge_duplicate_stage_metadata, resolve_stage_fssm_metadata,
 };
 use super::json::{JsonParser, JsonValue};
-use super::storage_format_hints::translate_with_all_hints;
+use super::disk_cache::{StageTranslation, translate_stage_cached};
 use super::scan::{
     parse_filename_hint, parse_manifest_hex_u64, parse_manifest_stage, stage_to_override,
     validate_manifest_relative_path,
@@ -1313,25 +1313,26 @@ pub(super) fn translate_manifest_stage(
             .flatten()
     });
 
-    match translate_with_all_hints(
+    match translate_stage_cached(
+        options.shader_cache.as_deref(),
         &bytes,
         &translate_opts,
         sample_hinted,
         storage_hinted,
         swizzle_hinted,
     ) {
-        Ok(out) if out.naga_validated => {
+        StageTranslation::Validated(data) => {
             if let Some(max_wgsl) = options.max_wgsl_bytes
-                && out.wgsl.len() > max_wgsl
+                && data.wgsl.len() > max_wgsl
             {
                 TranslatedStageOutcome::Oversize {
-                    is_mesh: effective_is_mesh || out.mesh_output.is_some(),
+                    is_mesh: effective_is_mesh || data.mesh_output.is_some(),
                 }
             } else {
-                TranslatedStageOutcome::Translated(Box::new(TranslatedStageData::from_output(out)))
+                TranslatedStageOutcome::Translated(data)
             }
         }
-        Ok(_) => make_shader_failure(
+        StageTranslation::NotValidated => make_shader_failure(
             effective_stage,
             if effective_is_mesh {
                 "translated mesh-compute WGSL did not pass Naga validation".to_string()
@@ -1339,7 +1340,7 @@ pub(super) fn translate_manifest_stage(
                 "translated WGSL did not pass Naga validation".to_string()
             },
         ),
-        Err(err) => make_shader_failure(
+        StageTranslation::Error(err) => make_shader_failure(
             effective_stage,
             if effective_is_mesh {
                 format!("RDNA2->WGSL mesh-compute translation failed: {err}")
