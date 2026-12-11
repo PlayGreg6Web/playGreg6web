@@ -129,11 +129,15 @@ fn dyn_heap_lowers_word_and_buffer_loads_and_reflects_the_view() {
 
 #[test]
 fn the_buffer_load_reads_through_the_vsharp_registers() {
-    // The MUBUF load resolves the V# in s[44:47] and adds the soffset register (s24) to v0.
+    // Both s_buffer_load and buffer_load read through the same V# in s[44:47], so CSE collapses the
+    // two identical pure `pg6_dyn_resolve(...)` lookups into one while both `pg6_dyn_load32` reads
+    // reuse the resolved (base, len) pair (#3380).
     let out = translate(&cull_like_program(), true);
     let body = &out.wgsl[out.wgsl.find("fn cs_main").expect("entry point")..];
     let resolves = body.matches("pg6_dyn_resolve(").count();
-    assert!(resolves >= 2, "one resolve per V# use (s_buffer_load, buffer_load):\n{body}");
+    assert_eq!(resolves, 1, "identical V# resolves should be CSE'd to one:\n{body}");
+    let loads = body.matches("pg6_dyn_load32(").count();
+    assert_eq!(loads, 2, "both buffer loads still read through the resolved V#:\n{body}");
 }
 
 #[test]

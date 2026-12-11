@@ -5,6 +5,7 @@
 
 #include "abi/playgta6_abi.h"
 #include "gpu/pipeline_draw_table.h"
+#include "gpu/pso_cache.h"
 #include "gpu/storage_texture_census.h"
 
 namespace {
@@ -131,6 +132,33 @@ void test_hints_report_pack_key() {
     CHECK(j.find("\"shader_hash\": \"0x1111\"") == std::string::npos);
     reset_storage_format_hints();
 }
+
+void test_hints_pack_json_padded_and_deduped() {
+    reset_storage_format_hints();
+    pipeline_draw_table().note_alias(0xabcd, 0x0c08839a8eaf88f2ull);
+    StorageFormatHint a;
+    a.shader_hash = 0xabcd;
+    a.stage = playgta6::GpuShaderStageBits::Compute;
+    a.group = 0;
+    a.binding = 39;
+    a.wgpu_format = static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint);
+    a.recommended_storage_format = static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint);
+    a.hits = 37;
+    note_storage_format_hint(a);
+    // Lower-hit conflict on the same (pack_key, group, binding) must lose to the higher-hit format.
+    StorageFormatHint b = a;
+    b.wgpu_format = static_cast<uint8_t>(pso::WgpuTextureFormat::Rgba16Float);
+    b.recommended_storage_format = static_cast<uint8_t>(pso::WgpuTextureFormat::Rgba16Float);
+    b.hits = 2;
+    note_storage_format_hint(b);
+    CHECK(storage_format_hint_count() == 2);
+    const std::string pack = storage_format_hints_pack_json();
+    CHECK(pack.find("\"version\":1") != std::string::npos);
+    CHECK(pack.find("\"hash\":\"0x0c08839a8eaf88f2\"") != std::string::npos);
+    CHECK(pack.find("\"stage\":\"compute\",\"group\":0,\"binding\":39,\"format\":\"r32uint\"") != std::string::npos);
+    CHECK(pack.find("rgba16float") == std::string::npos);
+    reset_storage_format_hints();
+}
 }  // namespace
 
 int main() {
@@ -140,6 +168,7 @@ int main() {
     test_intermediates();
     test_peak_keeps_largest();
     test_hints_report_pack_key();
+    test_hints_pack_json_padded_and_deduped();
     if (g_failures == 0) std::printf("test_storage_texture_census: all passed\n");
     return g_failures == 0 ? 0 : 1;
 }

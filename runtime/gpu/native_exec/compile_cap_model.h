@@ -218,4 +218,18 @@ private:
     std::atomic<uint64_t> ended_{0};
 };
 
+// Dawn's default AsyncWorkerThreadPool has 2 worker threads:
+//   - >= 512 KiB ("giant") DXC compiles are capped at 1 in flight (`kMaxGiantCompilesInflight`)
+//     while any hot < 512 KiB pipeline is waiting, so Dawn's 2nd worker thread stays free for
+//     hot sub-giant shaders and fast/blob-cached pipelines (#3380).
+//   - When zero hot < 512 KiB pipelines are waiting, let Dawn's 2nd worker thread help drain
+//     queued >= 512 KiB deferred-lighting shaders (`kMaxGiantCompilesWhenIdle`) instead of
+//     sitting idle (#3380).
+constexpr uint32_t kMaxHugeCompilesInflight = 2u;
+constexpr uint32_t kMaxGiantCompilesInflight = 1u;
+constexpr uint32_t kMaxGiantCompilesWhenIdle = 2u;
+inline constexpr uint32_t effective_giant_compile_cap(bool has_hot_sub_giant) noexcept {
+    return has_hot_sub_giant ? kMaxGiantCompilesInflight : kMaxGiantCompilesWhenIdle;
+}
+
 }  // namespace playgta6::gpu::native_exec

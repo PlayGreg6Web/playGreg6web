@@ -170,6 +170,7 @@
 #include "gpu/d3d12_xs_xbox.h"
 #include "gpu/frame_capture.h"
 #include "gpu/small_texture_pool.h"
+#include "gpu/storage_texture_census.h"
 #include "guest/browser_profile.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_callbacks.h"
@@ -1902,13 +1903,19 @@ void on_gpu_stall(const std::string& record) {
 // sample_type_hints.json next to the report (the run dir), rewritten when a new hint was recorded: the
 // integer views bound as a dummy on a texture_*<f32> slot, for `pack-rdna2 --sample-type-hints` (#663).
 void write_sample_type_hints(ne::NativeExecutor& exec) {
-    static uint64_t written = 0;
-    const uint64_t n = exec.stats().sample_type_hints;
-    if (n == written || g_options.report.empty()) return;
-    written = n;
+    if (g_options.report.empty()) return;
     const size_t cut = g_options.report.find_last_of("/\\");
     const std::string dir = cut == std::string::npos ? std::string() : g_options.report.substr(0, cut + 1);
-    write_text(dir + "sample_type_hints.json", exec.sample_type_hints_json());
+    static uint64_t written = 0;
+    if (const uint64_t n = exec.stats().sample_type_hints; n != written) {
+        written = n;
+        write_text(dir + "sample_type_hints.json", exec.sample_type_hints_json());
+    }
+    static size_t written_sfh = 0;
+    if (const size_t s = gpu::storage_format_hint_count(); s != written_sfh) {
+        written_sfh = s;
+        write_text(dir + "storage_format_hints.json", gpu::storage_format_hints_pack_json());
+    }
 }
 
 // Window title on the pump thread, about 4 times a second: fps, frames presented, draws per frame

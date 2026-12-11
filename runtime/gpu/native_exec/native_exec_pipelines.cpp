@@ -567,9 +567,19 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
             deferred_has_pending_shaders = true;
         }
     }
-    const auto compile_slots_busy = [](uint64_t bytes) -> bool {
+    const auto has_hot_sub_giant_deferred = [&]() -> bool {
+        for (const auto& [id, d] : deferred_render) {
+            if (d.hot && (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kGiantShaderBytes) return true;
+        }
+        for (const auto& [id, d] : deferred_compute) {
+            if (d.hot && (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kGiantShaderBytes) return true;
+        }
+        return false;
+    };
+    const uint32_t giant_cap = effective_giant_compile_cap(has_hot_sub_giant_deferred());
+    const auto compile_slots_busy = [giant_cap](uint64_t bytes) -> bool {
         if (bytes >= kGiantShaderBytes &&
-            g_giant_compiles_inflight.load(std::memory_order_relaxed) >= kMaxGiantCompilesInflight) {
+            g_giant_compiles_inflight.load(std::memory_order_relaxed) >= giant_cap) {
             return true;
         }
         if (bytes >= kHugeShaderBytes &&
@@ -720,11 +730,16 @@ void NativeExecutor::Impl::pump_deferred() {
             if (a.compute != b.compute) return a.compute < b.compute;
             return a.id < b.id;
         });
+        const bool has_hot_sub_giant =
+            want_hot && std::any_of(cands.begin(), cands.end(),
+                                    [](const DeferredCand& c) { return c.bytes < kGiantShaderBytes; });
+        const uint32_t giant_cap =
+            want_hot ? effective_giant_compile_cap(has_hot_sub_giant) : kMaxGiantCompilesInflight;
         for (const auto& c : cands) {
             if (g_gate.full()) break;  // the rest is retried when a compile ends
             if (c.bytes >= kGiantShaderBytes &&
-                g_giant_compiles_inflight.load(std::memory_order_relaxed) >= kMaxGiantCompilesInflight) {
-                continue;  // keep Dawn's 2nd worker thread open for hot <512 KiB shaders
+                g_giant_compiles_inflight.load(std::memory_order_relaxed) >= giant_cap) {
+                continue;  // keep Dawn's 2nd worker thread open while hot <512 KiB shaders wait
             }
             const uint32_t huge_cap = want_hot ? kMaxHugeCompilesInflight : 1u;
             if (c.bytes >= kHugeShaderBytes &&

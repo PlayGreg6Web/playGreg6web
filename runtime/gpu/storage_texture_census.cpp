@@ -203,6 +203,19 @@ std::string hex_u64(uint64_t v) {
     std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
     return std::string(buf);
 }
+
+std::string hex_u64_padded(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%016llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
+
+const char* pack_stage_name(uint8_t stage) noexcept {
+    if ((stage & GpuShaderStageBits::Compute) != 0) return "compute";
+    if ((stage & GpuShaderStageBits::Fragment) != 0) return "fragment";
+    if ((stage & GpuShaderStageBits::Vertex) != 0) return "vertex";
+    return "compute";
+}
 }  // namespace
 
 void note_storage_census(StorageTextureCensus census) {
@@ -298,6 +311,45 @@ std::string storage_format_hints_json() {
              "\", \"hits\": " + std::to_string(h.hits) + "}";
     }
     o += "]}";
+    return o;
+}
+
+size_t storage_format_hint_count() {
+    std::lock_guard<std::mutex> lock(g_hint_mutex);
+    return g_hints.size();
+}
+
+std::string storage_format_hints_pack_json() {
+    std::vector<StorageFormatHint> entries = snapshot_storage_format_hints();
+    struct PackSlot {
+        const char* stage = "compute";
+        const char* format = nullptr;
+        uint64_t hits = 0;
+    };
+    std::map<std::tuple<uint64_t, uint8_t, uint32_t>, PackSlot> dedup;
+    for (const StorageFormatHint& h : entries) {
+        const uint64_t key = pipeline_draw_table().pack_key_of(h.shader_hash);
+        if (key == 0) continue;
+        const uint8_t fmt_code = h.recommended_storage_format != 0 ? h.recommended_storage_format : h.wgpu_format;
+        const char* fmt = pso::texture_format_name(static_cast<pso::WgpuTextureFormat>(fmt_code));
+        if (fmt == nullptr || fmt[0] == '\0') continue;
+        const auto slot_key = std::make_tuple(key, h.group, h.binding);
+        auto it = dedup.find(slot_key);
+        if (it == dedup.end() || h.hits > it->second.hits) {
+            dedup[slot_key] = PackSlot{pack_stage_name(h.stage), fmt, h.hits};
+        }
+    }
+    std::string o = "{\"version\":1,\"hints\":[";
+    bool first = true;
+    for (const auto& [k, v] : dedup) {
+        if (!first) o += ',';
+        first = false;
+        o += "{\"hash\":\"" + hex_u64_padded(std::get<0>(k)) + "\",\"stage\":\"" + v.stage +
+             "\",\"group\":" + std::to_string(std::get<1>(k)) +
+             ",\"binding\":" + std::to_string(std::get<2>(k)) +
+             ",\"format\":\"" + v.format + "\"}";
+    }
+    o += "]}\n";
     return o;
 }
 

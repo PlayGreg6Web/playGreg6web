@@ -135,8 +135,6 @@ extern std::atomic<uint32_t> g_giant_compiles_inflight;
 constexpr uint64_t kHugeShaderBytes = 128u * 1024u;
 constexpr uint64_t kColdDeferHugeBytes = 256u * 1024u;
 constexpr uint64_t kGiantShaderBytes = 512u * 1024u;
-constexpr uint32_t kMaxHugeCompilesInflight = 2u;
-constexpr uint32_t kMaxGiantCompilesInflight = 1u;
 // Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
 // busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
 constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;

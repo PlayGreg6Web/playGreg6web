@@ -4035,6 +4035,11 @@ void test_compile_cap_model() {
     CHECK(c.cap == kCompileCapMax);
     CHECK(std::string(compile_cap_source_name(CompileCapSource::Ram)) == "ram");
     CHECK(std::string(compile_cap_source_name(CompileCapSource::Flag)) == "flag");
+    // Giant (>= 512 KiB) DXC cap: reserve Dawn's 2nd worker thread while hot sub-giant pipelines wait,
+    // and let both worker threads drain queued giant deferred-lighting shaders when idle (#3380).
+    CHECK(effective_giant_compile_cap(/*has_hot_sub_giant=*/true) == kMaxGiantCompilesInflight);
+    CHECK(effective_giant_compile_cap(/*has_hot_sub_giant=*/false) == kMaxGiantCompilesWhenIdle);
+    CHECK(kMaxGiantCompilesWhenIdle == kMaxHugeCompilesInflight);
 
     // Builder threads: clamped to the cap, untouched when not bounded.
     CHECK(clamp_to_compile_cap(6, 2) == 2);
