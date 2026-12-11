@@ -510,6 +510,60 @@ void test_small_buffers_protected_and_largest_placed_first() {
     dh::configure(dh::Options{});
 }
 
+void test_raw_va_and_unwritten_guest_recovery() {
+    dh::configure(dh::Options{true, 16ull << 20});
+    Heap h(8);
+    std::vector<uint32_t> words(8 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x10000000ull, 4096u);   // registered, unwritten, non-zero in guest RAM
+    put_buffer(words, 1, 0x20000000ull, 4096u);   // registered, unwritten, all-zero in guest RAM
+    put_buffer(words, 2, 0x30000000ull, 12288u);  // unmapped raw-VA, only first 8192 B mapped
+    put_buffer(words, 3, 0x40000000ull, 4096u);   // unmapped raw-VA, completely unreadable
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    dev.resources = {
+        {10, 0x10000000ull, 4096u, 0},
+        {11, 0x20000000ull, 4096u, 0},
+    };
+    std::vector<uint8_t> mem10(4096u, 0u);
+    mem10[64] = 0x5Au;
+    std::vector<uint8_t> mem11(4096u, 0u);
+    std::vector<uint8_t> mem_raw(8192u, 0x3Cu);
+    dh::DeviceHooks hooks = dev.hooks();
+    hooks.read_guest = [&](uint64_t va, void* dst, size_t bytes) -> bool {
+        if (va >= 0x10000000ull && va + bytes <= 0x10000000ull + mem10.size()) {
+            std::memcpy(dst, mem10.data() + (va - 0x10000000ull), bytes);
+            return true;
+        }
+        if (va >= 0x20000000ull && va + bytes <= 0x20000000ull + mem11.size()) {
+            std::memcpy(dst, mem11.data() + (va - 0x20000000ull), bytes);
+            return true;
+        }
+        if (va >= 0x30000000ull && va + bytes <= 0x30000000ull + mem_raw.size()) {
+            std::memcpy(dst, mem_raw.data() + (va - 0x30000000ull), bytes);
+            return true;
+        }
+        return false;
+    };
+    dh::DeviceState state(std::move(hooks));
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    const dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(b.valid());
+    // Both recovered unwritten ID3D12Resource (10) and raw-VA (0x30000000, trimmed to 8192 B) are
+    // uploaded directly via write_buffer, so no GPU CopyOp should be returned.
+    CHECK(copies.empty());
+    const std::string r = state.report_json();
+    CHECK(contains(r, "\"raw_va_candidates\": 1"));
+    CHECK(contains(r, "\"raw_va_bytes\": 8192"));
+    CHECK(contains(r, "\"raw_va_unreadable\": 1"));
+    CHECK(contains(r, "\"raw_va_selected\": 1"));
+    CHECK(contains(r, "\"raw_va_uploads\": 2"));
+    CHECK(contains(r, "\"unwritten_nonzero_guest\": 1"));
+    CHECK(contains(r, "\"unwritten\": 1"));
+    CHECK(contains(r, "\"resident_resources\": 2"));
+    dh::configure(dh::Options{});
+}
+
 }  // namespace
 
 int main() {
@@ -522,6 +576,7 @@ int main() {
     test_destroy_waits_for_unexecuted_lists();
     test_large_resource_up_to_half_budget_selected();
     test_small_buffers_protected_and_largest_placed_first();
+    test_raw_va_and_unwritten_guest_recovery();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

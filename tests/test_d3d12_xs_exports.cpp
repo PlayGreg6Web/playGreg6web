@@ -3792,12 +3792,13 @@ void test_xbox_unaligned_constant_buffers() {
         }
     }
     CHECK(small_writes == 1);
-    // O36: per-draw VAs (a ring of constants) must not grow the table; evicted homes are reused.
+    // O36 / #3380: per-draw VAs stay bounded at kHardMaxEntries (65536) without overwriting
+    // in-flight same-frame slots; once kReuseAfterPresents (3) presents pass, settled slots recycle at 32768.
     for (uint64_t sz = 1; sz <= 9500; ++sz) {
         uint32_t bid = 0;
         uint64_t boff = 0;
         CHECK(dev->relocate_uniform(scene.vb_va + 16, sz, sz, &bid, &boff));
-        CHECK(dev->relocated_uniform_count() <= 8192);
+        CHECK(dev->relocated_uniform_count() <= 65536);
     }
 
     CHECK(t_balanced);

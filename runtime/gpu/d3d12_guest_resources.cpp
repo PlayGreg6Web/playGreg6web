@@ -4332,24 +4332,36 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
             storage_relocations_, va, need, bridge::kUniformOffsetAlignment,
             [&](RelocatedStorage& rs) { touch_storage_lru(rs, present_epoch()); }, buffer_id, offset)) return true;
     std::lock_guard<std::mutex> lock(relocation_mutex_);
+    const uint64_t present = present_epoch();
     auto it = relocations_.find({va, size, need});
     if (it == relocations_.end()) {
-        constexpr size_t kMaxEntries = 8192;  // O36: per-draw VAs (ring-allocated constants) must not grow this forever
-        if (relocations_.size() >= kMaxEntries && !relocation_lru_.empty()) {
+        // Keep enough homes for a full 3D frame of unaligned/raw per-draw CBVs (~15k-30k) and never
+        // recycle an in-flight home's GPU memory before kReuseAfterPresents presents have passed
+        // (#3380: immediate reuse overwrote earlier draws' cb2_ vertex headers in the same frame).
+        constexpr size_t kSoftMaxEntries = 32768;
+        constexpr size_t kHardMaxEntries = 65536;
+        constexpr uint64_t kReuseAfterPresents = 3;
+        if (relocations_.size() >= kSoftMaxEntries && !relocation_lru_.empty()) {
             const auto lru = relocations_.find(relocation_lru_.front());
-            relocation_lru_.pop_front();
-            relocation_free_[{lru->second.size, std::get<2>(lru->first)}].emplace_back(lru->second.buffer_id,
-                                                                                         lru->second.offset);
-            uniform_page_index_.remove(&lru->second);
-            crosscheck_uniforms_.erase(&lru->second);
-            uniform_unprimed_.erase(&lru->second);
-            uniform_slot_tracker_.erase(&lru->second);
-            relocations_.erase(lru);
-            relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
+            const bool settled = present >= lru->second.last_used_present + kReuseAfterPresents;
+            if (settled || relocations_.size() >= kHardMaxEntries) {
+                relocation_lru_.pop_front();
+                if (settled) {
+                    relocation_free_[{lru->second.size, std::get<2>(lru->first)}].emplace_back(lru->second.buffer_id,
+                                                                                                 lru->second.offset);
+                }
+                uniform_page_index_.remove(&lru->second);
+                crosscheck_uniforms_.erase(&lru->second);
+                uniform_unprimed_.erase(&lru->second);
+                uniform_slot_tracker_.erase(&lru->second);
+                relocations_.erase(lru);
+                relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         RelocatedUniform r;
         r.va = va;
         r.size = size;
+        r.last_used_present = present;
         auto& free_homes = relocation_free_[{size, need}];
         if (!free_homes.empty()) {
             r.buffer_id = free_homes.back().first;
@@ -4374,6 +4386,7 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
         uniform_unprimed_.insert(&it->second);  // new: compared at the next flush
         uniform_slot_tracker_.note_new(&it->second);
     } else {
+        it->second.last_used_present = present;
         relocation_lru_.splice(relocation_lru_.end(), relocation_lru_, it->second.lru_pos);  // most recent
     }
     *buffer_id = it->second.buffer_id;

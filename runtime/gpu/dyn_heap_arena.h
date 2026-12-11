@@ -55,6 +55,11 @@ constexpr uint32_t kRangeDwords = 4;
 constexpr uint64_t kArenaAlign = 256;               // minStorageBufferOffsetAlignment
 constexpr uint64_t kMaxArenaBytes = kMaxSingleArenaBytes * kArenaCount;  // 2 x 512 MiB = 1 GiB
 constexpr uint64_t kVaMask = (1ull << 48) - 1;
+constexpr uint32_t kRawResourceIdBit = 0x80000000u;         // synthetic resource IDs for raw-VA spans
+constexpr uint64_t kMaxRawVSharpBytes = 32ull << 20;        // bounded raw V# span cap
+constexpr uint64_t kMaxRawSentinelVSharpBytes = 4ull << 20; // unbounded (0x80000000+) raw V# span cap
+constexpr uint64_t kMaxRawCoalescedSpanBytes = 32ull << 20; // coalesced raw span cap
+constexpr uint64_t kRawCoalesceGapBytes = 4096u;            // merge raw V# spans within one 4 KiB page
 
 // A buffer resource a heap descriptor points into. `version` changes whenever its content does
 // (CPU upload, GPU write); the arena copy is refreshed when it differs.
@@ -136,6 +141,7 @@ private:
     void release(uint32_t arena_index, uint64_t offset, uint64_t size);
     void evict(uint32_t id);
     bool overlaps(uint64_t va, uint64_t bytes) const;
+    bool evict_stale_overlaps(uint64_t va, uint64_t bytes, uint64_t epoch);
 
     uint64_t capacity_ = 0;
     uint64_t arena_cap_[kArenaCount] = {};
@@ -146,13 +152,20 @@ private:
 };
 
 // Which buffer resources the buffer descriptors of a heap (or table) reference. `lookup` maps a V#
-// base address to the resource holding it; each resource is listed once, in slot order.
+// base address to the resource holding it; each resource is listed once, in slot order. When
+// `raw_out` is non-null, unmapped V# descriptors (Xbox raw-VA allocations with no ID3D12Resource)
+// are collected, clipped against registered resources, and coalesced into disjoint spans.
+struct RawSpan {
+    uint64_t va = 0;
+    uint64_t bytes = 0;
+};
 struct ScanStats {
     uint32_t buffers = 0, images = 0, zero = 0, unknown = 0, unmapped = 0;
 };
 using LookupFn = std::function<bool(uint64_t va, Resource* out)>;
 void collect_heap_buffers(const uint32_t* heap_words, uint32_t slots, const LookupFn& lookup,
-                          std::vector<Resource>* out, ScanStats* stats);
+                          std::vector<Resource>* out, ScanStats* stats,
+                          std::vector<RawSpan>* raw_out = nullptr);
 
 // CPU twins of the prelude functions (same arithmetic, for tests and the boot-report probe).
 uint32_t twin_word(const std::vector<uint32_t>& meta, const uint32_t ctx_base_byte[kMaxBases], uint32_t base_id,

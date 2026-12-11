@@ -281,6 +281,47 @@ void test_two_arena_spill_and_twin_load() {
     CHECK(twin_load32(arena0, r, 0, &arena1) == 0xDEADBEEFu);
     (void)want;
 }
+void test_raw_span_collection_and_clipping() {
+    std::vector<uint32_t> heap(8 * kSlotDwords, 0u);
+    put_buffer(heap, 0, 0x100000, 0, 0x2000, 3);  // registered resource
+    put_buffer(heap, 1, 0x200000, 0, 0x1000, 3);  // raw A
+    put_buffer(heap, 2, 0x201800, 0, 0x1000, 3);  // raw B (within 4 KiB gap of A -> coalesces!)
+    put_buffer(heap, 3, 0x0FF000, 0, 0x4000, 3);  // raw straddling registered [0x100000, 0x102000) -> splits
+    put_buffer(heap, 4, 0x500000, 0, 0xFFFFFFFFu, 3);  // sentinel unbounded raw V# -> capped at 4 MiB
+    std::vector<Resource> out;
+    std::vector<RawSpan> raw;
+    ScanStats stats{};
+    auto lookup = [](uint64_t va, Resource* r) {
+        if (va >= 0x100000 && va < 0x102000) {
+            *r = Resource{42, 0x100000, 0x2000, 0};
+            return true;
+        }
+        return false;
+    };
+    collect_heap_buffers(heap.data(), 8, lookup, &out, &stats, &raw);
+    CHECK(out.size() == 1 && out[0].id == 42);
+    CHECK(stats.unmapped == 4);
+    // Expected raw spans: [0x0FF000, 0x100000), [0x102000, 0x103000), [0x200000, 0x202800), [0x500000, 0x500000 + 4 MiB)
+    CHECK(raw.size() == 4);
+    if (raw.size() == 4) {
+        CHECK(raw[0].va == 0x0FF000 && raw[0].bytes == 0x1000);
+        CHECK(raw[1].va == 0x102000 && raw[1].bytes == 0x1000);
+        CHECK(raw[2].va == 0x200000 && raw[2].bytes == 0x2800);
+        CHECK(raw[3].va == 0x500000 && raw[3].bytes == kMaxRawSentinelVSharpBytes);
+    }
+    // Stale overlap eviction: a resident range not wanted in the new epoch is evicted instead of
+    // blocking a newly placed overlapping resource with Skip::Overlap.
+    Arena a(8192);
+    Plan p;
+    const Resource old_raw[] = {{kRawResourceIdBit | 1u, 0x300000, 1024, 0}};
+    a.plan(old_raw, 1, 1, &p);
+    CHECK(p.resident == 1 && p.skipped[static_cast<size_t>(Skip::Overlap)] == 0);
+    const Resource new_res[] = {{77u, 0x300200, 512, 1}};
+    a.plan(new_res, 1, 2, &p);
+    CHECK(p.resident == 1 && p.skipped[static_cast<size_t>(Skip::Overlap)] == 0 && p.ranges_changed);
+    uint64_t off = 0, valid = 0;
+    CHECK(!a.resolve(0x300000, &off, &valid) && a.resolve(0x300200, &off, &valid) && valid == 512);
+}
 }  // namespace
 
 int main() {
@@ -290,6 +331,7 @@ int main() {
     test_synthetic_heap_end_to_end();
     test_prelude_contract();
     test_two_arena_spill_and_twin_load();
+    test_raw_span_collection_and_clipping();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

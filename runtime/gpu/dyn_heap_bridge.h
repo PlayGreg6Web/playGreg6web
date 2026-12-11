@@ -101,6 +101,8 @@ struct DeviceHooks {
     std::function<void(uint32_t id)> retire;
     // The buffer resource holding GPU address `va` (id, base VA, bytes); false when none.
     std::function<bool(uint64_t va, Resource* out)> lookup;
+    // Optional guest GPU-VA memory reader (Xbox UMA / raw-VA allocations & unwritten buffer probes).
+    std::function<bool(uint64_t va, void* dst, size_t bytes)> read_guest;
 };
 
 struct Counters {
@@ -114,6 +116,11 @@ struct Counters {
     uint64_t arena_grows = 0;
     // CPU uploads mirrored into the arena, copies dropped because their resource went away.
     uint64_t mirror_writes = 0, mirror_bytes = 0, copies_dropped = 0;
+    // Raw-VA (heap_unmapped) descriptors and unwritten ID3D12Resource guest-RAM recovery.
+    uint64_t raw_va_candidates = 0, raw_va_bytes = 0, raw_va_unreadable = 0;
+    uint64_t raw_va_selected = 0, raw_va_selected_bytes = 0;
+    uint64_t raw_va_uploads = 0, raw_va_upload_bytes = 0;
+    uint64_t unwritten_nonzero_guest = 0, unwritten_nonzero_bytes = 0;
 };
 
 class DeviceState {
@@ -153,6 +160,9 @@ private:
     void note_device_generation_locked();
     void drain_cpu_writes_locked();  // note_cpu_write's queue -> last_write_
     void sync_mirror_locked();       // arena residency -> the mirror's copy of it
+    uint64_t trim_readable_guest_span_locked(uint64_t va, uint64_t bytes) const;
+    bool probe_guest_nonzero_locked(uint64_t va, uint64_t bytes) const;
+    void upload_guest_backed_copy_locked(const CopyOp& c, CommandEncoder& encoder);
 
     DeviceHooks hooks_;
     mutable std::mutex mutex_;
@@ -182,6 +192,14 @@ private:
     std::vector<uint64_t> selected_top_bytes_;
     std::vector<uint64_t> over_budget_top_bytes_;
     std::vector<uint64_t> unwritten_top_bytes_;
+    std::vector<uint64_t> raw_va_top_bytes_;
+    std::vector<RawSpan> raw_spans_scratch_;
+    std::vector<uint8_t> raw_upload_scratch_;
+    uint32_t next_raw_id_ = 1;
+    std::unordered_map<uint64_t, uint32_t> raw_id_by_va_;
+    std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> guest_span_by_id_;
+    std::unordered_set<uint32_t> guest_backed_ids_;
+    std::unordered_set<uint32_t> probed_unwritten_;
     // note_cpu_write's state, under the leaf mirror_mutex_ (taken inside mutex_, never around it):
     // where each resident resource lives in the arena, and the resources written since the last drain.
     struct MirrorRange {
