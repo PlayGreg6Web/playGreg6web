@@ -57,20 +57,37 @@ fn cut_instances(per_instance: u32, instances: u32) -> u32 {
     return max(MAX_DRAW_WORK / per_instance, 1u);
 }
 
-fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32) {
+fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32, tag: u32) {
     if (x == 0u || y == 0u || z == 0u) {
         return;
     }
     if (x > MAX_DIM || y > MAX_DIM || z > MAX_DIM) {
         atomicAdd(&stats[0], 1u);
         atomicMax(&stats[1], x);
+        if (tag != 0u) {
+            for (var s = 0u; s < 16u; s = s + 1u) {
+                let idx = 4u + s * 2u;
+                let cur = atomicLoad(&stats[idx]);
+                if (cur == tag) {
+                    atomicMax(&stats[idx + 1u], x);
+                    break;
+                }
+                if (cur == 0u) {
+                    let r = atomicCompareExchangeWeak(&stats[idx], 0u, tag);
+                    if (r.exchanged || r.old_value == tag) {
+                        atomicMax(&stats[idx + 1u], x);
+                        break;
+                    }
+                }
+            }
+        }
     }
     if (gx < x || gy < y || gz < z) {
         atomicAdd(&stats[2], 1u);
     }
 }
 
-fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32) {
+fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32, tag: u32) {
     var x = min(rx, slots * MAX_DIM);
     var y = min(ry, MAX_DIM);
     var z = min(rz, MAX_DIM);
@@ -82,7 +99,7 @@ fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32) {
         if (x > MAX_SPLIT_GROUPS / (y * z)) {
             x = max(MAX_SPLIT_GROUPS / (y * z), 1u);
         }
-        note_dispatch(rx, ry, rz, x, y, z);
+        note_dispatch(rx, ry, rz, x, y, z, tag);
         if (x > MAX_DIM) {
             atomicAdd(&stats[3], 1u);
         }
@@ -141,7 +158,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let kind_ok = EXPECT_KIND == 0xFFFFFFFFu || kind == EXPECT_KIND;
-    let slots = clamp(e.index_limit, 1u, 32u);
+    let slots = clamp(e.index_limit & 0xFFu, 1u, 32u);
+    let shader_tag = e.index_limit >> 8u;
     let src_len = arrayLength(&src);
     let dst_len = arrayLength(&dst);
     for (var cmd = 0u; cmd < e.max_count; cmd = cmd + 1u) {
@@ -164,7 +182,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ry = src[base + 1u];
                 rz = src[base + 2u];
             }
-            split_dispatch(out, rx, ry, rz, slots);
+            split_dispatch(out, rx, ry, rz, slots, shader_tag);
             continue;
         }
         if (!live) {
@@ -217,7 +235,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (z > MAX_GROUPS / (x * y)) {
                     z = max(MAX_GROUPS / (x * y), 1u);
                 }
-                note_dispatch(rx, ry, rz, x, y, z);
+                note_dispatch(rx, ry, rz, x, y, z, shader_tag);
             }
             dst[out] = x;
             dst[out + 1u] = y;

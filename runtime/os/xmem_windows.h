@@ -179,8 +179,21 @@ struct PageMappingResult {
 PageMappingResult apply_gpu_page_mappings(std::span<const PageMappingRange> ranges, uint64_t pool_va, uint64_t pool_pages);
 // Monotonic generation bumped whenever apply_gpu_page_mappings maps or unmaps GPU pages.
 uint64_t gpu_mapping_generation();
+// Monotonic generation bumped whenever DirectStorage writes directly to physical pages.
+void note_physical_page_write();
+uint64_t physical_page_write_generation();
 // Pool page mapped at the GPU page containing `gpu_va`, or -1.
 int64_t gpu_page_pool_index(uint64_t gpu_va);
+struct GpuPageMapping {
+    uint64_t pool_va = 0;   // pool base VA passed to apply_gpu_page_mappings
+    uint32_t pool_page = 0; // 64 KiB page index inside the pool
+};
+// Resolves the 64 KiB GPU-window page containing `gpu_va` through the GPU page table.
+bool lookup_gpu_page(uint64_t gpu_va, GpuPageMapping* out);
+// Returns `pool_va + pool_page * kWindowPageSize` for the GPU page containing `gpu_va`, or 0.
+uint64_t gpu_page_backing_va(uint64_t gpu_va);
+// True when `[gpu_va, gpu_va + len)` has at least one mapped page in the GPU page table.
+bool has_gpu_page_mappings_in_range(uint64_t gpu_va, uint64_t len);
 
 // CPU-window residency (pages mapped into CPU windows by xmem).
 void note_cpu_window_mapping(int64_t delta_bytes);

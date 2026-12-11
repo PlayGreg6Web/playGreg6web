@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "gpu/rt_bvh.h"
+#include "gpu/streamed_texture_residency.h"
 #include "guest/com_bridge.h"
 #include "os/guest_window.h"
 #include "os/xmem_windows.h"
@@ -93,15 +94,18 @@ public:
     bool read(uint64_t addr, void* dst, size_t bytes) const {
         if (bytes == 0u) return true;
         if (addr == 0u || dst == nullptr || bytes > std::numeric_limits<uint64_t>::max() - addr) return false;
-        return hooks_.read != nullptr ? hooks_.read(addr, dst, bytes, hooks_.user_data)
-                                      : guest::com::read_guest(gpu_to_cpu(addr), dst, bytes);
+        return hooks_.read != nullptr
+                   ? hooks_.read(addr, dst, bytes, hooks_.user_data)
+                   : streamed_residency::read_gpu_or_cpu_bytes(addr, gpu_to_cpu(addr), static_cast<uint8_t*>(dst), bytes);
     }
 
     bool write(uint64_t addr, const void* src, size_t bytes) const {
         if (bytes == 0u) return true;
         if (addr == 0u || src == nullptr || bytes > std::numeric_limits<uint64_t>::max() - addr) return false;
-        return hooks_.write != nullptr ? hooks_.write(addr, src, bytes, hooks_.user_data)
-                                       : guest::com::write_guest(gpu_to_cpu(addr), src, bytes);
+        return hooks_.write != nullptr
+                   ? hooks_.write(addr, src, bytes, hooks_.user_data)
+                   : streamed_residency::write_gpu_or_cpu_bytes(addr, gpu_to_cpu(addr),
+                                                                static_cast<const uint8_t*>(src), bytes);
     }
 
 private:

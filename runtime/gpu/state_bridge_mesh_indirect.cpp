@@ -67,14 +67,31 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>>;
 
 // stats: [0] records over MAX_DIM in a dimension, [1] their largest x, [2] records cut (work
-// dropped), [3] records split over more than one slot. (gx, gy, gz) is the grid emitted.
-fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32) {
+// dropped), [3] records split over more than one slot, [4..35] up to 16 (tag, max_x) pairs.
+fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32, tag: u32) {
     if (x == 0u || y == 0u || z == 0u) {
         return;
     }
     if (x > MAX_DIM || y > MAX_DIM || z > MAX_DIM) {
         atomicAdd(&stats[0], 1u);
         atomicMax(&stats[1], x);
+        if (tag != 0u) {
+            for (var s = 0u; s < 16u; s = s + 1u) {
+                let idx = 4u + s * 2u;
+                let cur = atomicLoad(&stats[idx]);
+                if (cur == tag) {
+                    atomicMax(&stats[idx + 1u], x);
+                    break;
+                }
+                if (cur == 0u) {
+                    let r = atomicCompareExchangeWeak(&stats[idx], 0u, tag);
+                    if (r.exchanged || r.old_value == tag) {
+                        atomicMax(&stats[idx + 1u], x);
+                        break;
+                    }
+                }
+            }
+        }
     }
     if (gx < x || gy < y || gz < z) {
         atomicAdd(&stats[2], 1u);
@@ -84,7 +101,7 @@ fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32) {
 // x, y, z, 0), x_k the slot's share of x (0 past the end). y and z are clamped, x is cut to the
 // slots and to MAX_SPLIT_GROUPS in all. A zero dimension canonicalizes every slot to (0, 1, 1)
 // without recording oversize stats.
-fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32) {
+fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32, tag: u32) {
     var x = min(rx, slots * MAX_DIM);
     var y = min(ry, MAX_DIM);
     var z = min(rz, MAX_DIM);
@@ -96,7 +113,7 @@ fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32) {
         if (x > MAX_SPLIT_GROUPS / (y * z)) {
             x = max(MAX_SPLIT_GROUPS / (y * z), 1u);
         }
-        note_dispatch(rx, ry, rz, x, y, z);
+        note_dispatch(rx, ry, rz, x, y, z, tag);
         if (x > MAX_DIM) {
             atomicAdd(&stats[3], 1u);
         }
@@ -151,7 +168,8 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let base = p.src_word + i * p.stride_words;
     let kind_ok = EXPECT_KIND == 0xFFFFFFFFu || p.kind == EXPECT_KIND;
     let live = kind_ok && i < n && base < arrayLength(&src) && words <= arrayLength(&src) - base;
-    let slots = clamp(p.index_limit, 1u, 32u);
+    let slots = clamp(p.index_limit & 0xFFu, 1u, 32u);
+    let shader_tag = p.index_limit >> 8u;
     var out = i * out_words;
     if (p.kind == 5u) {
         out = i * slots * 64u;
@@ -164,7 +182,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         dst[out + k] = v;
     }
     if (p.kind == 5u) {
-        split_dispatch(out, dst[out], dst[out + 1u], dst[out + 2u], slots);  // a dead record: all slots zero
+        split_dispatch(out, dst[out], dst[out + 1u], dst[out + 2u], slots, shader_tag);  // a dead record: all slots zero
         return;
     }
     if (!live) {
@@ -208,7 +226,7 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
             if (z > MAX_GROUPS / (x * y)) {
                 z = max(MAX_GROUPS / (x * y), 1u);
             }
-            note_dispatch(rx, ry, rz, x, y, z);
+            note_dispatch(rx, ry, rz, x, y, z, shader_tag);
         }
         dst[out] = x;
         dst[out + 1u] = y;

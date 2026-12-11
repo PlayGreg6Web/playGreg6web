@@ -27,6 +27,7 @@
 #include "gpu/nop_strip.h"
 #include "gpu/rt_bvh_builder_bridge.h"
 #include "gpu/rt_tlas_descriptor.h"
+#include "gpu/streamed_texture_residency.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
 #include "os/win32_sync.h"
@@ -326,8 +327,8 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     }
     if (!bo.rt_page_reader) {
         bo.rt_page_reader = [this](uint64_t addr, void* dst, size_t bytes) -> bool {
-            return addr != 0 && dst != nullptr && bytes != 0 &&
-                   com::read_guest(this->cpu_address_for_gpu(addr), dst, bytes);
+            return streamed_residency::read_gpu_or_cpu_bytes(
+                addr, this->cpu_address_for_gpu(addr), static_cast<uint8_t*>(dst), bytes);
         };
     }
     detile_texture_ = options_.detile_texture;
@@ -2139,7 +2140,10 @@ void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const
 }
 
 bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
-    return gpu_address != 0 && com::read_guest(device_.cpu_address_for_gpu(gpu_address), out, bytes);
+    const uint64_t cpu_va = gpu_address != 0 ? device_.cpu_address_for_gpu(gpu_address) : 0;
+    return cpu_va != 0 && (com::read_guest(cpu_va, out, bytes) ||
+           (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_address, bytes) &&
+            streamed_residency::read_gpu_window_best_effort(gpu_address, cpu_va, static_cast<uint8_t*>(out), bytes)));
 }
 
 void Device::MemorySlotSource::note(uint32_t kind, uint32_t status, uint64_t address) const {

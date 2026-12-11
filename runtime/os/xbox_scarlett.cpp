@@ -4513,7 +4513,38 @@ bool xmem_write_physical_pages(const std::function<bool(size_t index, uint64_t* 
             guest_window::mark_written(w + t.skip, t.n);
         }
     }
+    xmem_windows::note_physical_page_write();
     guard.release();
+    return true;
+}
+
+bool xmem_read_mapped_page(uint64_t slot_va, uint32_t offset, void* out, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (slot_va == 0 || out == nullptr) {
+        return false;
+    }
+    auto& st = xmem_state();
+    std::lock_guard<std::mutex> lock(st.mutex);
+    const uint64_t aligned = slot_va & ~(kXMemPageSize64K - 1);
+    const auto sit = st.page_slots.find(aligned);
+    if (sit == st.page_slots.end()) {
+        return false;
+    }
+    const auto pit = st.physical_pages.find(sit->second);
+    if (pit == st.physical_pages.end() || !pit->second) {
+        return false;
+    }
+    PhysicalPage& page = *pit->second;
+    if (uint64_t{offset} + len > page.page_size) {
+        return false;
+    }
+    const uint8_t* bytes = page_bytes_locked(page);
+    if (bytes == nullptr) {
+        return false;
+    }
+    std::memcpy(out, bytes + offset, len);
     return true;
 }
 

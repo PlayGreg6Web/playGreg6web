@@ -844,6 +844,78 @@ void test_gpu_page_table_chunk_boundaries_and_reclaim() {
     reset();
 }
 
+// GPU-only streamed texture pages written via xmem_write_physical_pages (DirectStorage phys=1)
+// and mapped only into the GPU window via Queue slot 31 (never into the CPU window) resolve through
+// lookup_gpu_page / gpu_page_backing_va / xmem_read_mapped_page.
+void test_gpu_page_table_backing_and_reads() {
+    reset();
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 1 * GiB, kWindowType, 0x21u, kCpuProtect);
+    void* gpu = pg6_xbox_XMemVirtualAlloc(nullptr, 1 * GiB, kWindowType, 0x3u, kGpuProtect);
+    CHECK(cpu != nullptr && gpu != nullptr);
+    const uint64_t G = va_of(gpu);
+
+    constexpr size_t kPool = 8;
+    size_t count = kPool;
+    uint64_t pfn[kPool]{};
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(kXMemFlagPage64K, &count, pfn) == 1 && count == kPool);
+    void* view = pg6_xbox_XMemVirtualAlloc(nullptr, kPool * k64K, kWindowType, 0x23u, 0x2004u);
+    CHECK(view != nullptr && pg6_xbox_XMemMapPhysicalPages(view, kPool, pfn) == view);
+    const uint64_t pool_va = va_of(view);
+
+    // Write distinct patterns directly to physical pages 2 and 5 (DirectStorage phys=1 path),
+    // without mapping them into the CPU window.
+    const uint64_t gen0 = xw::physical_page_write_generation();
+    std::vector<uint8_t> payload(2 * k64K);
+    std::memset(payload.data(), 0xA5, k64K);
+    std::memset(payload.data() + k64K, 0x5A, k64K);
+    const uint64_t write_pfns[2] = {pfn[2], pfn[5]};
+    CHECK(playgta6::os::scarlett::xmem_write_physical_pages(
+        [&](size_t idx, uint64_t* entry) {
+            if (idx >= 2) return false;
+            *entry = write_pfns[idx];
+            return true;
+        },
+        payload.data(), payload.size(), 0));
+    CHECK(xw::physical_page_write_generation() > gen0);
+
+    // Map GPU pages 10 -> pool page 2 and 11 -> pool page 5 (scattered in pool, consecutive in GPU).
+    std::vector<xw::PageMappingRange> ranges(1);
+    ranges[0].gpu_va = G + 10 * k64K;
+    ranges[0].entries = {{0, 2, 1}, {0, 5, 1}};
+    CHECK(xw::apply_gpu_page_mappings(ranges, pool_va, kPool).mapped_pages == 2);
+
+    CHECK(!xw::has_gpu_page_mappings_in_range(G, 10 * k64K));
+    CHECK(xw::has_gpu_page_mappings_in_range(G + 9 * k64K, 2 * k64K));
+    CHECK(xw::has_gpu_page_mappings_in_range(G + 10 * k64K, 2 * k64K));
+
+    xw::GpuPageMapping m0{}, m1{};
+    CHECK(xw::lookup_gpu_page(G + 10 * k64K + 123, &m0) && m0.pool_va == pool_va && m0.pool_page == 2);
+    CHECK(xw::lookup_gpu_page(G + 11 * k64K + 456, &m1) && m1.pool_va == pool_va && m1.pool_page == 5);
+    const uint64_t b0 = xw::gpu_page_backing_va(G + 10 * k64K);
+    const uint64_t b1 = xw::gpu_page_backing_va(G + 11 * k64K);
+    CHECK(b0 == pool_va + 2 * k64K && b1 == pool_va + 5 * k64K);
+
+    uint8_t buf0[16]{}, buf1[16]{};
+    CHECK(playgta6::os::scarlett::xmem_read_mapped_page(b0, 128, buf0, sizeof(buf0)));
+    CHECK(playgta6::os::scarlett::xmem_read_mapped_page(b1, 256, buf1, sizeof(buf1)));
+    CHECK(buf0[0] == 0xA5 && buf0[15] == 0xA5);
+    CHECK(buf1[0] == 0x5A && buf1[15] == 0x5A);
+
+    // Unmap GPU page 10 and confirm backing clears cleanly while page 11 remains mapped.
+    std::vector<xw::PageMappingRange> unmap(1);
+    unmap[0].gpu_va = G + 10 * k64K;
+    unmap[0].entries = {{2, 0, 1}};
+    xw::apply_gpu_page_mappings(unmap, pool_va, kPool);
+    CHECK(xw::gpu_page_backing_va(G + 10 * k64K) == 0);
+    CHECK(xw::gpu_page_backing_va(G + 11 * k64K) == b1);
+    CHECK(!xw::has_gpu_page_mappings_in_range(G + 10 * k64K, k64K));
+    CHECK(xw::has_gpu_page_mappings_in_range(G + 10 * k64K, 2 * k64K));
+
+    CHECK(xmem_virtual_free(gpu) && xmem_virtual_free(cpu) && xmem_virtual_free(view));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn) == 1);
+    reset();
+}
+
 }  // namespace
 
 int main() {
@@ -862,6 +934,7 @@ int main() {
     test_view_only_write_tracking();
     test_shared_view_dirty_log();
     test_gpu_page_table_chunk_boundaries_and_reclaim();
+    test_gpu_page_table_backing_and_reads();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_xmem_windows: %d failure(s)\n", g_failures);
         return 1;

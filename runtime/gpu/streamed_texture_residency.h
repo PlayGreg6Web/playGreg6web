@@ -41,6 +41,30 @@ bool read_texture_memory_best_effort(uint64_t cpu_va,
                                      size_t* out_size,
                                      PartialReadResult* out_result = nullptr);
 
+// Reads `[gpu_va, gpu_va + size)` resolving each 64 KiB GPU-window page through the XMem GPU page
+// table (Queue slot 31 -> physical page pool) first, falling back to `cpu_va_fallback` for pages
+// mapped only in the CPU window, and zero-filling unmapped pages. Works for both native shared-zone
+// pool views and Wasm64 deferred pool views.
+bool read_gpu_window_best_effort(uint64_t gpu_va,
+                                 uint64_t cpu_va_fallback,
+                                 uint8_t* dst,
+                                 size_t size,
+                                 PartialReadResult* out = nullptr);
+
+bool read_gpu_window_memory_best_effort(uint64_t gpu_va,
+                                        uint64_t cpu_va_fallback,
+                                        size_t size,
+                                        const std::function<uint8_t*(size_t)>& alloc_dst,
+                                        const uint8_t** out_data,
+                                        size_t* out_size,
+                                        PartialReadResult* out_result = nullptr);
+
+// Reads/writes `[gpu_va, gpu_va + size)` through the XMem GPU page table whenever any 64 KiB page
+// in the range has a Slot-31 GPU mapping, and falls back directly to `com::read_guest`/`write_guest`
+// on `cpu_va` otherwise (lock-free fast path outside mapped GPU windows).
+bool read_gpu_or_cpu_bytes(uint64_t gpu_va, uint64_t cpu_va, uint8_t* dst, size_t size);
+bool write_gpu_or_cpu_bytes(uint64_t gpu_va, uint64_t cpu_va, const uint8_t* src, size_t size);
+
 // Slot-70 / address-created read-only mipmapped textures back streamed world assets whose upper
 // mips may arrive later via tile page remaps: marking them streamable lets `held_mip_floor` clamp
 // views to resident lower mips until mip 0 is resident, and immediately returns floor 0 (100%

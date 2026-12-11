@@ -1186,13 +1186,20 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             it->second.synced_submission = t_submission;
             const TrackedTexture& cur = it->second;
             const uint32_t cap_now = texture_budget().current_cap();
-            const uint64_t gpu_map_gen_now = os::xmem_windows::gpu_mapping_generation();
+            const uint64_t gpu_map_gen_now =
+                os::xmem_windows::gpu_mapping_generation() ^
+                (os::xmem_windows::physical_page_write_generation() * 0x9e3779b97f4a7c15ull);
             const bool unsettled =
                 cur.has_create && cur.layout >= gfx10::kConsoleLinearLayout &&
                 cap_floor_for(cur.width, cur.height, std::max(cur.mip_levels, 1u), cap_now) != cur.host_floor;
-            if (!cur.host_evicted && cur.view_checked && cur.view_host != nullptr && cur.view_size != 0 &&
+            if (!cur.host_evicted && cur.view_checked && cur.view_size != 0 &&
                 cur.view_checked_cap == cap_now && cur.view_gpu_map_gen == gpu_map_gen_now && !unsettled &&
                 !va_watch::active()) {
+                if (cur.view_host == nullptr) {
+                    count_work(Work::TextureSyncViewTracked);
+                    count_work(Work::TextureSyncViewSkips);
+                    return false;
+                }
                 fast_host = cur.view_host;
                 fast_size = cur.view_size;
                 fast_cursor = cur.view_cursor;
@@ -1240,7 +1247,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         // cleared it meanwhile: then it is not skipped on this cursor).
         if (tracked && fast_pages.empty() && !cur.host_evicted && cur.view_checked && cur.view_host == fast_host &&
             cur.view_size == fast_size && cur.view_checked_cap == texture_budget().current_cap() &&
-            cur.view_gpu_map_gen == os::xmem_windows::gpu_mapping_generation()) {
+            cur.view_gpu_map_gen ==
+                (os::xmem_windows::gpu_mapping_generation() ^
+                 (os::xmem_windows::physical_page_write_generation() * 0x9e3779b97f4a7c15ull))) {
             cur.view_cursor = fast_cursor;
             count_work(Work::TextureSyncViewTracked);
             count_work(Work::TextureSyncViewSkips);
@@ -1457,7 +1466,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // range cannot be tracked, which keeps the full read). A texture whose last full check
     // (zero scan / hash) is still current and whose pages were not written since is unchanged.
     bool view_tracked = false;
-    const uint64_t gpu_map_gen_before_read = os::xmem_windows::gpu_mapping_generation();
+    const uint64_t gpu_map_gen_before_read =
+        os::xmem_windows::gpu_mapping_generation() ^
+        (os::xmem_windows::physical_page_write_generation() * 0x9e3779b97f4a7c15ull);
     if (!in_window && primary_size > 0) {
         if (const auto* host = static_cast<const uint8_t*>(com::guest_to_host(cpu_va, static_cast<size_t>(primary_size)))) {
             os::WriteCursor cursor{};
@@ -1549,6 +1560,23 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     bool split_window_in_place = false;
     auto try_map_or_read_native = [&](uint64_t size) -> bool {
         if (size == 0) {
+            return false;
+        }
+        if (os::xmem_windows::has_gpu_page_mappings_in_range(tt.gpu_va, size)) {
+            streamed_residency::PartialReadResult partial{};
+            if (streamed_residency::read_gpu_window_memory_best_effort(
+                    tt.gpu_va, cpu_va, static_cast<size_t>(size), [&](size_t n) { return sync_scratch.ensure(n); },
+                    &src_data, &src_size, &partial)) {
+                texture_budget().note_sync_copy(size);
+                view_tracked = true;
+                std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
+                if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
+                    it->second.view_host = nullptr;
+                    it->second.view_size = size;
+                }
+                return true;
+            }
+            sync_scratch.reset_size();
             return false;
         }
         view.emplace(cpu_va, static_cast<size_t>(size));
@@ -3833,7 +3861,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             const std::vector<uint64_t>* prev_blocks = r.ever_uploaded ? &r.block_hashes : nullptr;
             bool mapped = false;
             bool unchanged = false;
-            {
+            const bool gpu_pt = os::xmem_windows::has_gpu_page_mappings_in_range(r.va, r.size);
+            if (!gpu_pt) {
                 const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));  // holds the arena lock
                 if (view.data() != nullptr) {
                     mapped = true;
@@ -3856,12 +3885,14 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 return;
             }
             if (!mapped) {
-                if (!guest_byte_readable(cpu)) {
+                if (!gpu_pt && !guest_byte_readable(cpu)) {
                     reindex();
                     return;
                 }
                 flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
-                if (!read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())) {
+                if (!(gpu_pt ? streamed_residency::read_gpu_window_best_effort(
+                                   r.va, cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())
+                             : read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size()))) {
                     reindex();
                     return;
                 }
@@ -4009,16 +4040,19 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     }
                     for (size_t k = i; k < end && !done; ++k) {
                         StorageHashJob& job = flush_storage_jobs_[k];
-                        {
+                        const bool gpu_pt = os::xmem_windows::has_gpu_page_mappings_in_range(job.va, job.size);
+                        if (!gpu_pt) {
                             const com::GuestRangeView view(job.cpu, static_cast<size_t>(job.size));
                             if (view.data() != nullptr) {
                                 hash_job(job, view.data());
                             }
                         }
                         if (job.host == 0 && !flush_sparse_job(flush_sparse_, encoder, job, seq, kMaxWriteChunk) &&
-                            guest_byte_readable(job.cpu)) {
+                            (gpu_pt || guest_byte_readable(job.cpu))) {
                             unmapped_bytes.resize(static_cast<size_t>(job.size));
-                            job.read_ok = read_guest_best_effort(job.cpu, unmapped_bytes.data(), unmapped_bytes.size());
+                            job.read_ok = gpu_pt ? streamed_residency::read_gpu_window_best_effort(
+                                                       job.va, job.cpu, unmapped_bytes.data(), unmapped_bytes.size())
+                                                 : read_guest_best_effort(job.cpu, unmapped_bytes.data(), unmapped_bytes.size());
                             if (job.read_ok) {
                                 hash_and_encode_job(job, unmapped_bytes.data());
                             }
@@ -4188,7 +4222,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             uint64_t hash = 0;
             bool mapped = false;
             bool unchanged = false;
-            {
+            const bool gpu_pt = os::xmem_windows::has_gpu_page_mappings_in_range(r.va, r.size);
+            if (!gpu_pt) {
                 const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));  // holds the arena lock
                 if (view.data() != nullptr) {
                     mapped = true;
@@ -4210,7 +4245,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 return;
             }
             if (!mapped) {
-                if (!guest_byte_readable(cpu)) {
+                if (!gpu_pt && !guest_byte_readable(cpu)) {
                     if (window_indexed) {
                         ia_slot_tracker_.mark_unindexed(&r);
                     } else {
@@ -4219,7 +4254,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     return;
                 }
                 flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
-                if (!read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())) {
+                if (!(gpu_pt ? streamed_residency::read_gpu_window_best_effort(
+                                   r.va, cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())
+                             : read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size()))) {
                     if (window_indexed) {
                         ia_slot_tracker_.mark_unindexed(&r);
                     } else {
@@ -4494,7 +4531,10 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // then marked hash_next_flush.
     const uint64_t flush_epoch_before = flush_epoch_.load(std::memory_order_acquire);
     std::vector<uint8_t> bytes(static_cast<size_t>(size), 0);
-    if (!(wide && storage_sparse_sync::read_sparse_range(cpu_va, size, bytes.data())) && !read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
+    const bool gpu_pt = os::xmem_windows::has_gpu_page_mappings_in_range(va, size);
+    if (!(gpu_pt ? streamed_residency::read_gpu_window_best_effort(va, cpu_va, bytes.data(), bytes.size())
+                 : ((wide && storage_sparse_sync::read_sparse_range(cpu_va, size, bytes.data())) ||
+                    read_guest_best_effort(cpu_va, bytes.data(), bytes.size())))) {
         return false;
     }
     std::vector<uint64_t> init_blocks;
@@ -4819,7 +4859,9 @@ bool Device::relocate_ia_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id,
     }
 
     std::vector<uint8_t> bytes(static_cast<size_t>(size), 0);
-    if (!read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
+    const bool gpu_pt = os::xmem_windows::has_gpu_page_mappings_in_range(va, size);
+    if (!(gpu_pt ? streamed_residency::read_gpu_window_best_effort(va, cpu_va, bytes.data(), bytes.size())
+                 : read_guest_best_effort(cpu_va, bytes.data(), bytes.size()))) {
         return false;
     }
     const uint64_t hash = content_hash(bytes.data(), bytes.size());

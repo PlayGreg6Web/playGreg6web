@@ -7,6 +7,8 @@
 #include "guest/com_bridge.h"
 #include "os/guest_window.h"
 #include "os/vmem.h"
+#include "os/xbox_scarlett.h"
+#include "os/xmem_windows.h"
 
 namespace playgta6::gpu::streamed_residency {
 
@@ -202,6 +204,134 @@ bool read_texture_memory_best_effort(uint64_t cpu_va,
         *out_result = res;
     }
     return true;
+}
+
+bool read_gpu_window_best_effort(uint64_t gpu_va,
+                                 uint64_t cpu_va_fallback,
+                                 uint8_t* dst,
+                                 size_t size,
+                                 PartialReadResult* out) {
+    if (gpu_va == 0 || dst == nullptr || size == 0) {
+        if (out != nullptr) {
+            *out = PartialReadResult{};
+        }
+        return false;
+    }
+    PartialReadResult res{};
+    size_t off = 0;
+    while (off < size) {
+        const uint64_t cur_gpu = gpu_va + off;
+        const uint64_t page_off = cur_gpu & (kChunkBytes - 1);
+        const size_t step = std::min(size - off, static_cast<size_t>(kChunkBytes - page_off));
+        const uint64_t backing = os::xmem_windows::gpu_page_backing_va(cur_gpu);
+        if (backing != 0) {
+            const bool ok = com::read_guest(backing + page_off, dst + off, step) ||
+                            os::scarlett::xmem_read_mapped_page(backing, static_cast<uint32_t>(page_off), dst + off,
+                                                                step);
+            if (ok) {
+                res.any_readable = true;
+                res.readable_bytes += step;
+                off += step;
+                continue;
+            }
+        }
+        PartialReadResult sub{};
+        if (cpu_va_fallback != 0 &&
+            read_guest_partial_best_effort(cpu_va_fallback + off, dst + off, step, &sub)) {
+            res.any_readable = true;
+            res.readable_bytes += sub.readable_bytes;
+            res.unreadable_bytes += sub.unreadable_bytes;
+        } else {
+            std::memset(dst + off, 0, step);
+            res.unreadable_bytes += step;
+        }
+        off += step;
+    }
+    res.all_readable = res.any_readable && res.unreadable_bytes == 0;
+    if (out != nullptr) {
+        *out = res;
+    }
+    return res.any_readable;
+}
+
+bool read_gpu_window_memory_best_effort(uint64_t gpu_va,
+                                        uint64_t cpu_va_fallback,
+                                        size_t size,
+                                        const std::function<uint8_t*(size_t)>& alloc_dst,
+                                        const uint8_t** out_data,
+                                        size_t* out_size,
+                                        PartialReadResult* out_result) {
+    if (out_data != nullptr) {
+        *out_data = nullptr;
+    }
+    if (out_size != nullptr) {
+        *out_size = 0;
+    }
+    if (out_result != nullptr) {
+        *out_result = PartialReadResult{};
+    }
+    if (gpu_va == 0 || size == 0 || !alloc_dst) {
+        return false;
+    }
+    uint8_t* dst = alloc_dst(size);
+    if (dst == nullptr) {
+        return false;
+    }
+    PartialReadResult res{};
+    if (!read_gpu_window_best_effort(gpu_va, cpu_va_fallback, dst, size, &res)) {
+        if (out_result != nullptr) {
+            *out_result = res;
+        }
+        return false;
+    }
+    if (out_data != nullptr) {
+        *out_data = dst;
+    }
+    if (out_size != nullptr) {
+        *out_size = size;
+    }
+    if (out_result != nullptr) {
+        *out_result = res;
+    }
+    return true;
+}
+
+bool read_gpu_or_cpu_bytes(uint64_t gpu_va, uint64_t cpu_va, uint8_t* dst, size_t size) {
+    if (gpu_va == 0 || dst == nullptr || size == 0) {
+        return false;
+    }
+    if (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_va, size)) {
+        return read_gpu_window_best_effort(gpu_va, cpu_va, dst, size);
+    }
+    return cpu_va != 0 && com::read_guest(cpu_va, dst, size);
+}
+
+bool write_gpu_or_cpu_bytes(uint64_t gpu_va, uint64_t cpu_va, const uint8_t* src, size_t size) {
+    if (gpu_va == 0 || src == nullptr || size == 0) {
+        return false;
+    }
+    if (!os::xmem_windows::has_gpu_page_mappings_in_range(gpu_va, size)) {
+        return cpu_va != 0 && com::write_guest(cpu_va, src, size);
+    }
+    bool all_ok = true;
+    bool wrote_backing = false;
+    size_t off = 0;
+    while (off < size) {
+        const uint64_t cur_gpu = gpu_va + off;
+        const uint64_t page_off = cur_gpu & (kChunkBytes - 1);
+        const size_t step = std::min(size - off, static_cast<size_t>(kChunkBytes - page_off));
+        const uint64_t backing = os::xmem_windows::gpu_page_backing_va(cur_gpu);
+        if (backing != 0 && com::write_guest(backing + page_off, src + off, step)) {
+            wrote_backing = true;
+        } else if (cpu_va == 0 || !com::write_guest(cpu_va + off, src + off, step)) {
+            all_ok = false;
+        }
+        off += step;
+    }
+    if (wrote_backing) {
+        os::xmem_windows::note_physical_page_write();
+    }
+    return all_ok;
 }
 
 }  // namespace playgta6::gpu::streamed_residency

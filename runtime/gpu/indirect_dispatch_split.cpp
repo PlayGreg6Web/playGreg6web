@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace playgta6::gpu::indirect_split {
 
@@ -15,6 +18,19 @@ std::atomic<uint32_t> g_published[kStatsWords] = {};
 std::atomic<uint64_t> g_readbacks{0};
 std::atomic<uint64_t> g_split_executions{0};
 std::atomic<uint64_t> g_split_dispatches{0};
+std::atomic<bool> g_has_oversize_shaders{false};
+
+struct ShaderRegistry {
+    std::mutex mu;
+    std::unordered_map<uint64_t, uint32_t> hash_to_tag;
+    std::vector<uint64_t> tag_to_hash{0ull};  // 1-based tags
+    std::unordered_map<uint64_t, uint32_t> oversize_max_x;
+};
+
+ShaderRegistry& shader_registry() {
+    static ShaderRegistry reg;
+    return reg;
+}
 
 bool env_enabled() {
     static const bool on = [] {
@@ -25,6 +41,31 @@ bool env_enabled() {
 }
 
 }  // namespace
+
+uint32_t register_shader(uint64_t shader_hash) {
+    if (shader_hash == 0) return 0u;
+    ShaderRegistry& reg = shader_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    const auto it = reg.hash_to_tag.find(shader_hash);
+    if (it != reg.hash_to_tag.end()) return it->second;
+    if (reg.tag_to_hash.size() >= 0xFFFFFFu) return 0u;
+    const uint32_t tag = static_cast<uint32_t>(reg.tag_to_hash.size());
+    reg.tag_to_hash.push_back(shader_hash);
+    reg.hash_to_tag.emplace(shader_hash, tag);
+    return tag;
+}
+
+uint32_t pack_dispatch_index_limit(uint64_t shader_hash, uint32_t split_slots) {
+    const uint32_t tag = register_shader(shader_hash);
+    return (tag << 8u) | (split_slots & 0xFFu);
+}
+
+bool shader_seen_oversize(uint64_t shader_hash) {
+    if (shader_hash == 0 || !g_has_oversize_shaders.load(std::memory_order_acquire)) return false;
+    ShaderRegistry& reg = shader_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    return reg.oversize_max_x.find(shader_hash) != reg.oversize_max_x.end();
+}
 
 bool enabled() {
     const int o = g_override.load(std::memory_order_relaxed);
@@ -72,6 +113,23 @@ bool OversizeReadback::poll_and_ready() {
         for (uint32_t i = 0; i < kStatsWords; ++i) {
             g_published[i].store(words_[i], std::memory_order_relaxed);
         }
+        {
+            ShaderRegistry& reg = shader_registry();
+            std::lock_guard<std::mutex> lock(reg.mu);
+            bool any_new = false;
+            for (uint32_t s = 0; s < kMaxTrackedShaders; ++s) {
+                const uint32_t tag = words_[4u + s * 2u];
+                const uint32_t max_x = words_[4u + s * 2u + 1u];
+                if (tag == 0u || tag >= reg.tag_to_hash.size()) continue;
+                const uint64_t hash = reg.tag_to_hash[tag];
+                uint32_t& prev = reg.oversize_max_x[hash];
+                if (max_x > prev) prev = max_x;
+                any_new = true;
+            }
+            if (any_new) {
+                g_has_oversize_shaders.store(true, std::memory_order_release);
+            }
+        }
         g_readbacks.fetch_add(1, std::memory_order_relaxed);
     }
     return ++since_ >= interval_ || issued_ == 0;
@@ -100,12 +158,30 @@ std::string report_json() {
         b, sizeof b,
         "{\"oversize_commands\":%u,\"max_x\":%u,\"dropped_commands\":%u,\"split_commands\":%u,"
         "\"readbacks\":%" PRIu64 ",\"split_enabled\":%s,\"split_executions\":%" PRIu64
-        ",\"split_dispatches\":%" PRIu64 "}",
+        ",\"split_dispatches\":%" PRIu64 ",\"oversize_shaders\":[",
         g_published[0].load(std::memory_order_relaxed), g_published[1].load(std::memory_order_relaxed),
         g_published[2].load(std::memory_order_relaxed), g_published[3].load(std::memory_order_relaxed),
         g_readbacks.load(std::memory_order_relaxed), enabled() ? "true" : "false",
         g_split_executions.load(std::memory_order_relaxed), g_split_dispatches.load(std::memory_order_relaxed));
-    return n > 0 ? std::string(b, static_cast<size_t>(std::min<int>(n, sizeof b - 1))) : std::string("{}");
+    if (n <= 0) return std::string("{}");
+    std::string out(b, static_cast<size_t>(std::min<int>(n, sizeof b - 1)));
+    std::vector<std::pair<uint64_t, uint32_t>> entries;
+    {
+        ShaderRegistry& reg = shader_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        entries.assign(reg.oversize_max_x.begin(), reg.oversize_max_x.end());
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& c) {
+        return a.second != c.second ? a.second > c.second : a.first < c.first;
+    });
+    for (size_t i = 0; i < entries.size(); ++i) {
+        char e[96];
+        const int en = std::snprintf(e, sizeof e, "%s{\"hash\":\"0x%016" PRIx64 "\",\"max_x\":%u}",
+                                     i == 0 ? "" : ",", entries[i].first, entries[i].second);
+        if (en > 0) out.append(e, static_cast<size_t>(std::min<int>(en, sizeof e - 1)));
+    }
+    out.append("]}");
+    return out;
 }
 
 void reset_for_testing() {
@@ -113,6 +189,12 @@ void reset_for_testing() {
     g_readbacks.store(0, std::memory_order_relaxed);
     g_split_executions.store(0, std::memory_order_relaxed);
     g_split_dispatches.store(0, std::memory_order_relaxed);
+    g_has_oversize_shaders.store(false, std::memory_order_release);
+    ShaderRegistry& reg = shader_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    reg.hash_to_tag.clear();
+    reg.tag_to_hash.assign(1u, 0ull);
+    reg.oversize_max_x.clear();
 }
 
 }  // namespace playgta6::gpu::indirect_split
