@@ -515,7 +515,7 @@ pub fn analyze_instructions(
                     } else {
                         record_vgpr(&mut max_vgpr, *vdst);
                     }
-                    if *seg != 0 && *saddr != 0x7F {
+                    if *seg != 0 && !super::types::is_flat_saddr_off(*saddr) {
                         record_sgpr_range(&mut max_sgpr, *saddr, 2);
                     }
                 }

@@ -395,7 +395,7 @@ struct NativeExecutor::Impl {
     uint32_t dump_tex_id(const void* h);
     template <class Enc>
     void dump_note_work(const Enc& e, bool dispatch, const std::string& args = {}) {
-        if (!dump_wanted_now() || dump_work.size() >= 4000) return;
+        if (!dump_wanted_now() || dump_work.size() >= 32000) return;
         uint64_t hash = 0;
         if (dispatch) {
             auto h = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();

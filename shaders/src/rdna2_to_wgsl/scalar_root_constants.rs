@@ -282,7 +282,7 @@ pub(super) fn detect_vs_uses_instance_index(
                 }
             }
             Rdna2Detail::Flat { seg, op, lds, addr, data, saddr, vdst, .. } => {
-                let addr_cnt: u8 = if *seg == 0 || (*seg == 2 && *saddr == 0x7F) { 2 } else { 1 };
+                let addr_cnt: u8 = if *seg == 0 || (*seg == 2 && crate::rdna2::is_flat_saddr_off(*saddr)) { 2 } else { 1 };
                 reads |= vgpr_range_has_v3(*addr, addr_cnt);
                 if let Some(atomic) = inst.atomic_info() {
                     reads |= vgpr_range_has_v3(*data, atomic.data_vgpr_count);
@@ -1574,7 +1574,7 @@ fn step_demand_backward(
                 && !is_mesh
                 && !*lds
                 && *seg == 2
-                && *saddr != 0x7F
+                && !crate::rdna2::is_flat_saddr_off(*saddr)
                 && matches!(*op, 0x08..=0x0F)
             {
                 state.add_ptr_range(*saddr, 2);

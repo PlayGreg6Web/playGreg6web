@@ -159,6 +159,7 @@
 #include "gpu/dyn_heap_bridge.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
+#include "gpu/rt_bvh_builder_bridge.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/drop_table.h"
@@ -3081,6 +3082,8 @@ int main(int argc, char** argv) {
 #endif
             o.append(",\n  \"rt\": ");
             o.append(gpu::rt_arena::report_json());
+            o.append(",\n  \"rt_bvh_builder\": ");
+            o.append(gpu::rt_bvh_bridge::stats_json());
             o.append(",\n  \"dyn_heap\": ");
             o.append(gpu::dyn_heap::report_json());
             // Per-pipeline GPU time (#1608): fed by the native executor's timestamp queries

@@ -228,10 +228,58 @@ void test_prelude_contract() {
     CHECK(s.find("@group(3) @binding(24) var<storage, read> pg6_dyn_meta") != std::string::npos);
     CHECK(s.find("@group(3) @binding(25) var<storage, read> pg6_dyn_arena") != std::string::npos);
     CHECK(s.find("@group(3) @binding(26) var<uniform> pg6_dyn_ctx") != std::string::npos);
+    CHECK(s.find("@group(3) @binding(27) var<storage, read> pg6_dyn_arena1") != std::string::npos);
     CHECK(s.find("fn pg6_dyn_word(") != std::string::npos && s.find("fn pg6_dyn_resolve(") != std::string::npos &&
           s.find("fn pg6_dyn_load32(") != std::string::npos);
-    CHECK(kBindGroup == 3 && kBindMeta == 24 && kBindArena == 25 && kBindCtx == 26 && kCtxBytes == 32);
+    CHECK(kBindGroup == 3 && kBindMeta == 24 && kBindArena == 25 && kBindCtx == 26 && kBindArena1 == 27 &&
+          kCtxBytes == 32);
     CHECK(std::string(skip_name(Skip::ArenaFull)) == "arena_full");
+}
+
+void test_two_arena_spill_and_twin_load() {
+    // 768 MiB total = 512 MiB arena 0 + 256 MiB arena 1. Two 300 MiB resources cannot both fit in
+    // arena 0, so the second spills cleanly into arena 1 with bit 31 set in meta range word 3.
+    Arena a(768ull << 20);
+    CHECK(a.arena_capacity(0) == (512ull << 20) && a.arena_capacity(1) == (256ull << 20));
+    const uint64_t k300M = 300ull << 20;
+    const uint64_t k100M = 100ull << 20;
+    const uint64_t va0 = 0x100000000ull, va1 = 0x200000000ull;
+    const Resource want[2] = {
+        {10, va0, k300M, 1},
+        {11, va1, k100M, 1},
+    };
+    // Fill arena 0 with 300 MiB + 212 MiB (so 0 bytes left in arena 0), then place 100 MiB -> arena 1.
+    const Resource want3[3] = {
+        {10, va0, k300M, 1},
+        {12, 0x300000000ull, 212ull << 20, 1},
+        {11, va1, k100M, 1},
+    };
+    Plan p;
+    a.plan(want3, 3, 1, &p);
+    CHECK(p.resident == 3 && p.copies.size() == 3);
+    CHECK(p.copies[0].arena_index == 0 && p.copies[1].arena_index == 0 && p.copies[2].arena_index == 1);
+    CHECK(p.copies[2].arena_offset == 0);
+    uint64_t off = 0, sz = 0;
+    uint32_t aidx = 0;
+    CHECK(a.find(11, &off, &sz, &aidx) && aidx == 1 && off == 0 && sz == k100M);
+
+    std::vector<uint32_t> meta;
+    a.pack_meta(nullptr, 0, &meta);
+    const uint64_t view_va = va1 + 64;
+    const uint32_t vs[4] = {
+        static_cast<uint32_t>(view_va),
+        static_cast<uint32_t>((view_va >> 32) & 0xffffu),
+        256u,
+        0x30000000u,
+    };
+    uint32_t r[2]{};
+    twin_resolve(meta, vs, r);
+    CHECK((r[0] & kArenaIdBit) != 0u && (r[0] & ~kArenaIdBit) == 64u && r[1] == 256u);
+    std::vector<uint32_t> arena0(64, 0x11111111u);
+    std::vector<uint32_t> arena1(64, 0u);
+    arena1[16] = 0xDEADBEEFu;  // byte offset 64
+    CHECK(twin_load32(arena0, r, 0, &arena1) == 0xDEADBEEFu);
+    (void)want;
 }
 }  // namespace
 
@@ -241,6 +289,7 @@ int main() {
     test_placement_cap_and_resize();
     test_synthetic_heap_end_to_end();
     test_prelude_contract();
+    test_two_arena_spill_and_twin_load();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -64,7 +64,8 @@ namespace playgta6::gpu::dyn_heap {
 
 struct Options {
     bool enabled = false;
-    uint64_t arena_bytes = 512ull << 20;  // budget: matches WebGPU/Dawn 512 MiB storage binding cap
+    // Budget across 2 WebGPU <= 512 MiB arenas (1024 MiB total; arena 1 stays 256 B until needed).
+    uint64_t arena_bytes = 1024ull << 20;
 };
 // Boot option `dynamic_descriptors` (and `dynamic_descriptors_mb`), process-wide.
 void configure(const Options& options);
@@ -76,13 +77,17 @@ inline constexpr uint32_t kWriteChunkBytes = 64u << 10;
 inline constexpr uint64_t kMinArenaBytes = 4ull << 20;
 inline constexpr uint32_t kMaxPlacementsPerDispatch = 64;
 inline constexpr uint64_t kMaxPlacementBytesPerDispatch = 32ull << 20;
+inline constexpr uint32_t kMaxPlacementsPerDispatchDma = 512;
+inline constexpr uint64_t kMaxPlacementBytesPerDispatchDma = 256ull << 20;
 
 struct Bindings {
     uint32_t meta = 0;
     uint32_t arena = 0;
     uint32_t ctx = 0;
+    uint32_t arena1 = 0;
     uint64_t meta_bytes = 0;
     uint64_t arena_bytes = 0;
+    uint64_t arena1_bytes = 0;
     bool valid() const noexcept { return meta != 0 && arena != 0 && ctx != 0; }
 };
 
@@ -174,13 +179,17 @@ private:
     uint64_t selection_list_ = 0;
     Plan plan_{};
     Counters counters_{};
+    std::vector<uint64_t> selected_top_bytes_;
+    std::vector<uint64_t> over_budget_top_bytes_;
+    std::vector<uint64_t> unwritten_top_bytes_;
     // note_cpu_write's state, under the leaf mirror_mutex_ (taken inside mutex_, never around it):
     // where each resident resource lives in the arena, and the resources written since the last drain.
     struct MirrorRange {
         uint64_t arena_offset = 0, bytes = 0;
+        uint32_t arena_index = 0;
     };
     mutable std::mutex mirror_mutex_;
-    uint32_t mirror_arena_ = 0;
+    uint32_t mirror_arenas_[kArenaCount] = {};
     std::unordered_map<uint32_t, MirrorRange> mirror_resident_;
     std::vector<uint32_t> pending_writes_;
     std::unordered_set<uint32_t> pending_written_;

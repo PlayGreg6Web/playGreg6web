@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -382,6 +383,22 @@ Stats stats() {
             get(kStatCopy),     get(kStatRehydrate), get(kStatPostbuild), get(kStatSkipped)};
 }
 
+std::string stats_json() {
+    const Stats s = stats();
+    char buf[384];
+    std::snprintf(
+        buf, sizeof buf,
+        "{\"prebuild_calls\": %llu, \"blas_builds\": %llu, \"tlas_builds\": %llu, "
+        "\"blas_refits\": %llu, \"tlas_refits\": %llu, \"copies\": %llu, "
+        "\"rehydrates\": %llu, \"postbuild_writes\": %llu, \"skipped_invalid\": %llu}",
+        (unsigned long long)s.prebuild_calls, (unsigned long long)s.blas_builds,
+        (unsigned long long)s.tlas_builds, (unsigned long long)s.blas_refits,
+        (unsigned long long)s.tlas_refits, (unsigned long long)s.copies,
+        (unsigned long long)s.rehydrates, (unsigned long long)s.postbuild_writes,
+        (unsigned long long)s.skipped_invalid);
+    return buf;
+}
+
 void reset_stats() {
     for (auto& c : globals().counters) c.store(0u, std::memory_order_relaxed);
 }
@@ -488,6 +505,7 @@ void build_batched_2x(void*, void*, uint32_t num_descs, const void* descs_ptr) {
                     if (!read_indexed_element(mem, bd.inputs, ii, &raw)) continue;
                     ++readable;
                     rt_bvh::InstanceDesc inst{};
+                    inst.instance_index = ii;
                     std::memcpy(inst.transform, raw.transform, sizeof(inst.transform));
                     inst.instance_id = raw.instance_id_and_mask & 0xFFFFFFu;
                     inst.instance_mask = static_cast<uint8_t>((raw.instance_id_and_mask >> 24u) & 0xFFu);

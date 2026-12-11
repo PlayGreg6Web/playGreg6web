@@ -49,57 +49,75 @@ Arena::Arena(uint64_t capacity_bytes) { resize(capacity_bytes); }
 
 void Arena::resize(uint64_t capacity_bytes) {
     capacity_ = std::min(capacity_bytes, kMaxArenaBytes) / kArenaAlign * kArenaAlign;
+    arena_cap_[0] = std::min(capacity_, kMaxSingleArenaBytes);
+    arena_cap_[1] = capacity_ > kMaxSingleArenaBytes ? (capacity_ - kMaxSingleArenaBytes) : 0;
     reset();
 }
 
-bool Arena::find(uint32_t resource_id, uint64_t* arena_offset, uint64_t* bytes) const {
+bool Arena::find(uint32_t resource_id, uint64_t* arena_offset, uint64_t* bytes, uint32_t* arena_index) const {
     const auto it = by_id_.find(resource_id);
     if (it == by_id_.end()) {
         return false;
     }
     *arena_offset = it->second.arena_offset;
     *bytes = it->second.bytes;
+    if (arena_index != nullptr) {
+        *arena_index = it->second.arena_index;
+    }
     return true;
 }
 
 void Arena::reset() {
     by_id_.clear();
     by_va_.clear();
-    free_.clear();
-    if (capacity_ != 0) {
-        free_.emplace(0, capacity_);
+    for (uint32_t a = 0; a < kArenaCount; ++a) {
+        free_[a].clear();
+        if (arena_cap_[a] != 0) {
+            free_[a].emplace(0, arena_cap_[a]);
+        }
     }
     stats_.resident_resources = 0;
     stats_.resident_bytes = 0;
 }
 
-bool Arena::allocate(uint64_t size, uint64_t* offset) {
-    for (auto it = free_.begin(); it != free_.end(); ++it) {
-        if (it->second < size) {
+bool Arena::allocate(uint64_t size, uint32_t* arena_index, uint64_t* offset) {
+    for (uint32_t a = 0; a < kArenaCount; ++a) {
+        if (arena_cap_[a] < size) {
             continue;
         }
-        const uint64_t off = it->first, rest = it->second - size;
-        free_.erase(it);
-        if (rest != 0) {
-            free_.emplace(off + size, rest);
+        auto& fl = free_[a];
+        for (auto it = fl.begin(); it != fl.end(); ++it) {
+            if (it->second < size) {
+                continue;
+            }
+            const uint64_t off = it->first, rest = it->second - size;
+            fl.erase(it);
+            if (rest != 0) {
+                fl.emplace(off + size, rest);
+            }
+            *arena_index = a;
+            *offset = off;
+            return true;
         }
-        *offset = off;
-        return true;
     }
     return false;
 }
 
-void Arena::release(uint64_t offset, uint64_t size) {
-    auto it = free_.emplace(offset, size).first;
-    if (auto next = std::next(it); next != free_.end() && it->first + it->second == next->first) {
-        it->second += next->second;
-        free_.erase(next);
+void Arena::release(uint32_t arena_index, uint64_t offset, uint64_t size) {
+    if (arena_index >= kArenaCount) {
+        return;
     }
-    if (it != free_.begin()) {
+    auto& fl = free_[arena_index];
+    auto it = fl.emplace(offset, size).first;
+    if (auto next = std::next(it); next != fl.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        fl.erase(next);
+    }
+    if (it != fl.begin()) {
         auto prev = std::prev(it);
         if (prev->first + prev->second == it->first) {
             prev->second += it->second;
-            free_.erase(it);
+            fl.erase(it);
         }
     }
 }
@@ -109,7 +127,7 @@ void Arena::evict(uint32_t id) {
     if (it == by_id_.end()) {
         return;
     }
-    release(it->second.arena_offset, it->second.alloc);
+    release(it->second.arena_index, it->second.arena_offset, it->second.alloc);
     by_va_.erase(it->second.va);
     stats_.resident_bytes -= it->second.bytes;
     --stats_.resident_resources;
@@ -153,7 +171,7 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
         ++stats_.skipped[static_cast<size_t>(s)];
     };
     const auto copy = [&](uint32_t id, const Entry& e) {
-        out->copies.push_back(CopyOp{id, e.arena_offset, align_up(e.bytes, 4)});
+        out->copies.push_back(CopyOp{id, e.arena_offset, align_up(e.bytes, 4), e.arena_index});
         ++stats_.copies;
         stats_.copy_bytes += align_up(e.bytes, 4);
     };
@@ -182,7 +200,8 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
             continue;
         }
         const uint64_t alloc = align_up(w.bytes, kArenaAlign);
-        if (alloc > capacity_ || va + w.bytes > kVaMask + 1) {
+        const uint64_t max_single = std::max(arena_cap_[0], arena_cap_[1]);
+        if (alloc > max_single || va + w.bytes > kVaMask + 1) {
             skip(Skip::TooLarge);
             continue;
         }
@@ -194,8 +213,9 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
             skip(Skip::Deferred);
             continue;
         }
+        uint32_t arena_idx = 0;
         uint64_t offset = 0;
-        bool placed = allocate(alloc, &offset);
+        bool placed = allocate(alloc, &arena_idx, &offset);
         while (!placed) {
             uint32_t victim = 0;
             uint64_t oldest = std::numeric_limits<uint64_t>::max();
@@ -211,7 +231,7 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
             evict(victim);
             ++stats_.evictions;
             out->ranges_changed = true;
-            placed = allocate(alloc, &offset);
+            placed = allocate(alloc, &arena_idx, &offset);
         }
         if (!placed) {
             skip(Skip::ArenaFull);
@@ -222,6 +242,7 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
         e.bytes = w.bytes;
         e.alloc = alloc;
         e.arena_offset = offset;
+        e.arena_index = arena_idx;
         e.version = w.version;
         e.last_epoch = epoch;
         by_id_.emplace(w.id, e);
@@ -256,12 +277,12 @@ void Arena::pack_meta(const uint32_t* heap_words, uint32_t heap_slots, std::vect
         r[0] = static_cast<uint32_t>(va);
         r[1] = static_cast<uint32_t>(va >> 32);
         r[2] = static_cast<uint32_t>(e.bytes);
-        r[3] = static_cast<uint32_t>(e.arena_offset);
+        r[3] = static_cast<uint32_t>(e.arena_offset) | (e.arena_index != 0 ? kArenaIdBit : 0u);
         r += kRangeDwords;
     }
 }
 
-bool Arena::resolve(uint64_t va, uint64_t* arena_offset, uint64_t* valid_bytes) const {
+bool Arena::resolve(uint64_t va, uint64_t* arena_offset, uint64_t* valid_bytes, uint32_t* arena_index) const {
     va &= kVaMask;
     auto it = by_va_.upper_bound(va);
     if (it == by_va_.begin()) {
@@ -274,6 +295,9 @@ bool Arena::resolve(uint64_t va, uint64_t* arena_offset, uint64_t* valid_bytes) 
     }
     *arena_offset = e.arena_offset + (va - e.va);
     *valid_bytes = e.bytes - (va - e.va);
+    if (arena_index != nullptr) {
+        *arena_index = e.arena_index;
+    }
     return true;
 }
 
@@ -357,12 +381,17 @@ void twin_resolve(const std::vector<uint32_t>& meta, const uint32_t vs[4], uint3
     out[1] = std::min(bytes - dlo, vsharp_bytes(vs));
 }
 
-uint32_t twin_load32(const std::vector<uint32_t>& arena_dwords, const uint32_t r[2], uint32_t byte_offset) {
+uint32_t twin_load32(const std::vector<uint32_t>& arena_dwords, const uint32_t r[2], uint32_t byte_offset,
+                     const std::vector<uint32_t>* arena1_dwords) {
     if (r[1] < 4u || byte_offset > r[1] - 4u) {
         return 0u;
     }
-    const uint32_t idx = (r[0] + byte_offset) >> 2;
-    return idx < arena_dwords.size() ? arena_dwords[idx] : 0u;
+    const uint32_t arena_id = r[0] >> 31u;
+    const uint32_t idx = ((r[0] & 0x7fffffffu) + byte_offset) >> 2u;
+    if (arena_id == 0u) {
+        return idx < arena_dwords.size() ? arena_dwords[idx] : 0u;
+    }
+    return (arena1_dwords != nullptr && idx < arena1_dwords->size()) ? (*arena1_dwords)[idx] : 0u;
 }
 
 // Keep in step with the twins above and the layout constants in the header.
@@ -373,6 +402,7 @@ struct Pg6DynCtx {
 @group(3) @binding(24) var<storage, read> pg6_dyn_meta: array<u32>;
 @group(3) @binding(25) var<storage, read> pg6_dyn_arena: array<u32>;
 @group(3) @binding(26) var<uniform> pg6_dyn_ctx: Pg6DynCtx;
+@group(3) @binding(27) var<storage, read> pg6_dyn_arena1: array<u32>;
 
 // Dword at byte_off past the table (or heap start) the stage's base `base_id` names; 0 outside the heap.
 fn pg6_dyn_word(base_id: u32, byte_off: u32) -> u32 {
@@ -431,11 +461,18 @@ fn pg6_dyn_resolve(vs: vec4<u32>) -> vec2<u32> {
 }
 
 // Dword at byte_off of a resolved buffer; 0 out of bounds (raw-buffer OOB semantics).
+// Bit 31 of r.x selects pg6_dyn_arena (0) vs pg6_dyn_arena1 (1); each arena is <= 512 MiB so
+// offset addition never carries into bit 31.
 fn pg6_dyn_load32(r: vec2<u32>, byte_off: u32) -> u32 {
-    let idx = (r.x + byte_off) >> 2u;
-    let alen = arrayLength(&pg6_dyn_arena);
-    let ok = r.y >= 4u && byte_off <= r.y - 4u && idx < alen;
-    return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok);
+    let arena_id = r.x >> 31u;
+    let idx = ((r.x & 0x7fffffffu) + byte_off) >> 2u;
+    let ok = r.y >= 4u && byte_off <= r.y - 4u;
+    if (arena_id == 0u) {
+        let alen = arrayLength(&pg6_dyn_arena);
+        return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok && idx < alen);
+    }
+    let alen1 = arrayLength(&pg6_dyn_arena1);
+    return select(0u, pg6_dyn_arena1[min(idx, max(alen1, 1u) - 1u)], ok && idx < alen1);
 }
 )WGSL";
 

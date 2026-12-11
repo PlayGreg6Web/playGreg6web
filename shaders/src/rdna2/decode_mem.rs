@@ -440,7 +440,7 @@ pub(super) fn decode_flat(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
             push_vgpr(&mut s, addr);
         }
         if seg != 0 {
-            if saddr == 0x7F {
+            if super::types::is_flat_saddr_off(saddr) {
                 s.push_str(", off");
             } else {
                 s.push_str(", ");

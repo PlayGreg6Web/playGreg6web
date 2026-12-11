@@ -1570,7 +1570,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             groups.push_back(empty_group_layout_);
         }
         const RuntimeGroup3Key g3_key{desc.rt_arena, desc.ro_pack, desc.st_spill, ro_pack_vis, st_spill_vis,
-                                      desc.dyn_heap, 0u, desc.ro_pack ? desc.ro_pack_direct : 0u};
+                                      desc.dyn_heap, desc.dyn_heap && desc.dyn_heap_arena1, 0u,
+                                      desc.ro_pack ? desc.ro_pack_direct : 0u};
         GroupLayoutRecord*& g3 = runtime_group3_layouts_[g3_key];
         if (g3 == nullptr) {
             auto record = std::make_unique<GroupLayoutRecord>();
@@ -1603,7 +1604,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
                 record->joins.push_back(d3d::ShaderBinding{});
             }
             if (desc.dyn_heap) {
-                for (uint32_t b = dyn_heap::kBindMeta; b <= dyn_heap::kBindCtx; ++b) {
+                const uint32_t dyn_end = desc.dyn_heap_arena1 ? dyn_heap::kBindArena1 : dyn_heap::kBindCtx;
+                for (uint32_t b = dyn_heap::kBindMeta; b <= dyn_end; ++b) {
                     GpuBindGroupLayoutEntry entry{};
                     entry.binding = b;
                     entry.visibility = GpuShaderStageBits::Compute;
@@ -1649,7 +1651,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         pl_hash = hash_combine64(pl_hash, grp != nullptr ? grp->id : 0u);
     }
     if (desc.dyn_heap) {
-        pl_hash = hash_combine64(pl_hash, 0x64796e68ull);  // "dynh"
+        pl_hash = hash_combine64(pl_hash, desc.dyn_heap_arena1 ? 0x64796e32ull : 0x64796e68ull);
     }
     if (desc.ro_pack) {
         pl_hash = hash_combine64(pl_hash, desc.ro_pack_entries.size());
@@ -1671,7 +1673,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         for (PipelineLayoutRecord* existing : pit->second) {
             if (existing->groups == groups && existing->content_id == desc.content_id &&
                 existing->rt_arena == desc.rt_arena && existing->ro_pack == desc.ro_pack &&
-                existing->dyn_heap == desc.dyn_heap &&
+                existing->dyn_heap == desc.dyn_heap && existing->dyn_heap_arena1 == desc.dyn_heap_arena1 &&
                 existing->ro_pack_visibility == ro_pack_vis && existing->ro_pack_direct == desc.ro_pack_direct &&
                 existing->ro_pack_entries.size() == desc.ro_pack_entries.size() &&
                 existing->st_spill == desc.st_spill && existing->st_spill_visibility == st_spill_vis &&
@@ -1712,7 +1714,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         record->ro_pack_visibility = ro_pack_vis;
         record->ro_pack_direct = desc.ro_pack_direct;
         record->ro_pack_entries = desc.ro_pack_entries;
-        record->dyn_heap = desc.dyn_heap;
+        record->dyn_heap = desc.dyn_heap; record->dyn_heap_arena1 = desc.dyn_heap_arena1;
         record->st_spill = desc.st_spill;
         record->st_spill_visibility = st_spill_vis;
         record->st_spill_entries = desc.st_spill_entries;
@@ -1983,8 +1985,8 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
             group.id, has_ro ? ro_pack_slice->buffer_id : 0u, has_ro ? ro_pack_slice->byte_offset : 0ull,
             has_ro ? ro_pack_slice->byte_size : 0ull, has_st ? st_spill_slice->buffer_id : 0u,
             has_st ? st_spill_slice->byte_offset : 0ull, has_st ? st_spill_slice->byte_size : 0ull, true,
-            has_dyn ? dyn->meta : 0u, has_dyn ? dyn->arena : 0u, has_dyn ? dyn->ctx : 0u, include_mesh_output,
-            has_ro && ro_direct != nullptr ? *ro_direct : ro_pack_direct::Bindings{},
+            has_dyn ? dyn->meta : 0u, has_dyn ? dyn->arena : 0u, has_dyn ? dyn->ctx : 0u, has_dyn ? dyn->arena1 : 0u,
+            include_mesh_output, has_ro && ro_direct != nullptr ? *ro_direct : ro_pack_direct::Bindings{},
         };
         if (const auto hit = runtime_group3_cache_.find_and_touch(key); hit.id != 0u) {
             result_id = hit.id;
@@ -1992,10 +1994,10 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
             const uint32_t candidate_id = allocate_id();
             const uint32_t rt_bufs[6] = {rt_buffers_[0], rt_buffers_[1], rt_buffers_[2],
                                          rt_buffers_[3], rt_dir_buffer_, rt_stats_buffer_};
-            GpuBindGroupEntry2 e[12 + ro_pack_direct::kMaxDirect]{};
+            GpuBindGroupEntry2 e[14 + ro_pack_direct::kMaxDirect]{};
             const uint32_t count = fill_runtime_group3_entries(
                 key, mesh_output_buffer_, rt_bufs, has_dyn ? dyn->meta_bytes : 0u,
-                has_dyn ? dyn->arena_bytes : 0u, e);
+                has_dyn ? dyn->arena_bytes : 0u, has_dyn ? dyn->arena1_bytes : 0u, e);
             GpuCreateBindGroup2Payload g{candidate_id, group.id, count, 0u};
             emit_device_object(candidate_id, encoder, [g, e, count](CommandEncoder& dst) {
                 dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e,
@@ -3627,11 +3629,8 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
         has_st ? st_slice->byte_offset : 0ull,
         has_st ? st_slice->byte_size : 0ull,
         false,
-        has_dyn ? dyn->meta : 0u,
-        has_dyn ? dyn->arena : 0u,
-        has_dyn ? dyn->ctx : 0u,
-        include_mesh_output,
-        has_ro && ro_direct != nullptr ? *ro_direct : ro_pack_direct::Bindings{},
+        has_dyn ? dyn->meta : 0u, has_dyn ? dyn->arena : 0u, has_dyn ? dyn->ctx : 0u, has_dyn ? dyn->arena1 : 0u,
+        include_mesh_output, has_ro && ro_direct != nullptr ? *ro_direct : ro_pack_direct::Bindings{},
     };
     if (mru != nullptr) {
         if (const uint32_t mru_id = mru->lookup(runtime_group3_cache_.epoch(), key); mru_id != 0u) [[likely]] {
@@ -3646,9 +3645,10 @@ uint32_t StateBridgeDevice::runtime_group3_bind_group(const GroupLayoutRecord& g
     }
     const uint32_t mesh_buf = include_mesh_output ? ensure_mesh_output_buffer(encoder) : 0u;
     const uint32_t candidate_id = allocate_id();
-    GpuBindGroupEntry2 e[6 + ro_pack_direct::kMaxDirect]{};
+    GpuBindGroupEntry2 e[8 + ro_pack_direct::kMaxDirect]{};
     const uint32_t count = fill_runtime_group3_entries(
-        key, mesh_buf, nullptr, has_dyn ? dyn->meta_bytes : 0u, has_dyn ? dyn->arena_bytes : 0u, e);
+        key, mesh_buf, nullptr, has_dyn ? dyn->meta_bytes : 0u, has_dyn ? dyn->arena_bytes : 0u,
+        has_dyn ? dyn->arena1_bytes : 0u, e);
     GpuCreateBindGroup2Payload g{candidate_id, group.id, count, 0u};
     emit_device_object(candidate_id, encoder, [&](CommandEncoder& dst) {
         dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e,
@@ -9017,6 +9017,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         pending_st_spill_active_ = false;
         return nullptr;
     }
+    if (has_dyn_heap && !state->layout_->dyn_heap_arena1) { dyn_bindings.arena1 = 0u; dyn_bindings.arena1_bytes = 0u; }
     if (!compute_pass_valid_ || compute_pipeline_bound_ != state->pipeline_id_) {
         note_recorded_resource(state->pipeline_id_);
         encoder_.set_compute_pipeline(state->pipeline_id_);

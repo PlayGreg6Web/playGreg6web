@@ -53,9 +53,10 @@ pub(crate) use self::operands::{
     sop1_src_is_pair_narrow_dst, sop2_src_pair_widths, sopc_src_pair_widths,
 };
 pub use self::types::{
-    Rdna2AtomicDomain, Rdna2AtomicInfo, Rdna2AtomicOp, Rdna2BranchRef, Rdna2Detail, Rdna2DsOpInfo,
-    Rdna2DsOpKind, Rdna2Encoding, Rdna2ExportSummary, Rdna2ExportTarget, Rdna2InferredStage,
-    Rdna2Instruction, Rdna2MeshMetadata, Rdna2ProgramSummary, Rdna2ResourceRef, Rdna2SendMsgInfo,
-    Rdna2SmemRef, Rdna2SwizzleMode, Rdna2WaitcntInfo, Rdna2WaveOpInfo, Rdna2WaveOpKind,
-    decode_ds_swizzle_offset,
+    FLAT_SADDR_NULL_GFX10, FLAT_SADDR_OFF_GFX9, Rdna2AtomicDomain, Rdna2AtomicInfo, Rdna2AtomicOp,
+    Rdna2BranchRef, Rdna2Detail, Rdna2DsOpInfo, Rdna2DsOpKind, Rdna2Encoding, Rdna2ExportSummary,
+    Rdna2ExportTarget, Rdna2InferredStage, Rdna2Instruction, Rdna2MeshMetadata,
+    Rdna2ProgramSummary, Rdna2ResourceRef, Rdna2SmemRef, Rdna2SwizzleMode, Rdna2SendMsgInfo,
+    Rdna2WaitcntInfo, Rdna2WaveOpInfo, Rdna2WaveOpKind, decode_ds_swizzle_offset,
+    is_flat_saddr_off,
 };

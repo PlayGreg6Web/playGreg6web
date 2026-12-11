@@ -4409,7 +4409,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     if (va == 0 || size == 0 || size > kMaxBytes || buffer_id == nullptr || offset == nullptr) {
         return false;
     }
-    const bool wide = size == bridge::kRawRootWideBytes;
+    const bool wide = !require_zero_offset && size == bridge::kRawRootWideBytes &&
+                      (va & (bridge::kRawRootWideAlign - 1u)) == 0;
     const uint64_t cpu_va = cpu_address_for_gpu(va);
     uint8_t probe = 0;
     if (!wide && !com::read_guest(cpu_va, &probe, 1)) {  // a wide raw root window: read_sparse_range
@@ -4417,7 +4418,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     }
 
     const uint64_t need = align_up(size, kStorageOffsetAlignment);
-    const bool dedicated = require_zero_offset || need > kChunk;
+    const bool dedicated = require_zero_offset || wide || need > kChunk;
     const RelocatedStorageKey key{va, size, dedicated};
 
     const uint64_t present = present_epoch();

@@ -499,7 +499,7 @@ fn inst_read_vgpr_mask(inst: &Rdna2Instruction) -> u32 {
         } => {
             if !*lds && matches!(*seg, 0 | 2) && matches!(*op, 0x08..=0x0F) {
                 mask |= vgpr_bit(*addr);
-                if !(*seg == 2 && *saddr != 0x7F)
+                if !(*seg == 2 && !crate::rdna2::is_flat_saddr_off(*saddr))
                     && let Some(v1) = checked_vgpr_reg(*addr, 1)
                 {
                     mask |= vgpr_bit(v1);

@@ -80,7 +80,7 @@ struct RuntimeGroup3BindGroupKey {
     uint32_t st_buffer_id = 0;
     uint64_t st_byte_offset = 0, st_byte_size = 0;
     bool rt_arena = false;
-    uint32_t dyn_meta = 0, dyn_arena = 0, dyn_ctx = 0;
+    uint32_t dyn_meta = 0, dyn_arena = 0, dyn_ctx = 0, dyn_arena1 = 0;
     bool mesh_output = false;
     ro_pack_direct::Bindings direct{};  // ro_pack direct alternates (count 0 = none)
 
@@ -89,7 +89,7 @@ struct RuntimeGroup3BindGroupKey {
                ro_byte_size == o.ro_byte_size && st_buffer_id == o.st_buffer_id &&
                st_byte_offset == o.st_byte_offset && st_byte_size == o.st_byte_size && rt_arena == o.rt_arena &&
                dyn_meta == o.dyn_meta && dyn_arena == o.dyn_arena && dyn_ctx == o.dyn_ctx &&
-               mesh_output == o.mesh_output && direct == o.direct;
+               dyn_arena1 == o.dyn_arena1 && mesh_output == o.mesh_output && direct == o.direct;
     }
 };
 
@@ -101,15 +101,17 @@ struct RuntimeGroup3BindGroupKeyHash {
         h = hash_combine64(hash_combine64(h, k.ro_byte_size),
                            (uint64_t{k.st_buffer_id} << 2) | (k.rt_arena ? 1ull : 0ull) | (k.mesh_output ? 2ull : 0ull));
         h = hash_combine64(hash_combine64(h, k.st_byte_offset), k.st_byte_size);
-        return static_cast<size_t>(
-            hash_combine64(hash_combine64(hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena), k.dyn_ctx),
-                           k.direct.hash()));
+        return static_cast<size_t>(hash_combine64(
+            hash_combine64(hash_combine64(h, (uint64_t{k.dyn_meta} << 32) | k.dyn_arena),
+                           (uint64_t{k.dyn_ctx} << 32) | k.dyn_arena1),
+            k.direct.hash()));
     }
 };
 
 inline uint32_t fill_runtime_group3_entries(const RuntimeGroup3BindGroupKey& k, uint32_t mesh_buf,
                                             const uint32_t* rt_bufs, uint64_t dyn_meta_bytes,
-                                            uint64_t dyn_arena_bytes, GpuBindGroupEntry2* out) noexcept {
+                                            uint64_t dyn_arena_bytes, uint64_t dyn_arena1_bytes,
+                                            GpuBindGroupEntry2* out) noexcept {
     uint32_t n = 0;
     auto push_buf = [&](uint32_t binding, uint32_t id, uint64_t offset, uint64_t size) noexcept {
         GpuBindGroupEntry2& dst = out[n++];
@@ -127,9 +129,10 @@ inline uint32_t fill_runtime_group3_entries(const RuntimeGroup3BindGroupKey& k, 
     }
     if (k.st_buffer_id != 0u) push_buf(st_spill::kBindBuffer, k.st_buffer_id, k.st_byte_offset, k.st_byte_size);
     if (k.dyn_meta != 0u) {
-        push_buf(dyn_heap::kBindMeta + 0u, k.dyn_meta, 0u, dyn_meta_bytes);
-        push_buf(dyn_heap::kBindMeta + 1u, k.dyn_arena, 0u, dyn_arena_bytes);
-        push_buf(dyn_heap::kBindMeta + 2u, k.dyn_ctx, 0u, dyn_heap::kCtxBytes);
+        push_buf(dyn_heap::kBindMeta, k.dyn_meta, 0u, dyn_meta_bytes);
+        push_buf(dyn_heap::kBindArena, k.dyn_arena, 0u, dyn_arena_bytes);
+        push_buf(dyn_heap::kBindCtx, k.dyn_ctx, 0u, dyn_heap::kCtxBytes);
+        if (k.dyn_arena1 != 0u) push_buf(dyn_heap::kBindArena1, k.dyn_arena1, 0u, dyn_arena1_bytes);
     }
     if (k.rt_arena && rt_bufs != nullptr) {
         for (uint32_t i = 0; i < 6u; ++i) push_buf(rt_arena::kBindArena0 + i, rt_bufs[i], 0u, 0u);

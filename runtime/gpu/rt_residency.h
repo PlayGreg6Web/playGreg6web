@@ -275,6 +275,7 @@ struct FaultStats {
     uint64_t pages_serviced = 0;          // newly made resident because of a fault
     uint64_t pages_already_resident = 0;  // logged, but resident by the time we looked (stale directory)
     uint64_t pages_unserviceable = 0;     // arena full, table full or out of range
+    uint64_t null_page_faults = 0;        // logged page == 0 (null guard region)
     uint64_t unlogged = 0;                // faults whose page the 30-entry log could not hold
     uint64_t readbacks = 0;
 };
@@ -300,6 +301,7 @@ private:
     std::atomic<uint64_t> pages_serviced_{0};
     std::atomic<uint64_t> pages_already_resident_{0};
     std::atomic<uint64_t> pages_unserviceable_{0};
+    std::atomic<uint64_t> null_page_faults_{0};
     std::atomic<uint64_t> unlogged_{0};
     std::atomic<uint64_t> readbacks_{0};
 };
