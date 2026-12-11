@@ -128,6 +128,7 @@ import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
 import luma_sampler  # noqa: E402
 import shader_pack_guard  # noqa: E402
+import reflect_bin as reflect_bin_tool  # noqa: E402
 import artifact_stamps  # noqa: E402
 import shader_pack_freshness  # noqa: E402
 import bcpack_browser_config  # noqa: E402
@@ -1804,7 +1805,7 @@ def _prune_stale_staged_shader_packs(stage_dir: Path, keep_names: set[str]) -> N
             lower = entry.name.lower()
             if (
                 lower.endswith(
-                    (".wgsl.pack", ".wgpk", ".reflect.json", ".interstage.json", ".stamp.json", ".prewarm.pg6w", ".wgslmeta.json")
+                    (".wgsl.pack", ".wgpk", ".reflect.json", ".reflect.bin", ".interstage.json", ".stamp.json", ".prewarm.pg6w", ".wgslmeta.json")
                 )
                 and entry.is_file()
             ):
@@ -1877,6 +1878,7 @@ def prepare_shader_serving_dir(
     prefer_in_place: bool = False,
     link_fn: Callable[[Path, Path], Any] = os.link,
     copy_fn: Callable[[Path, Path], None] = atomic_copy_file,
+    reflect_bin: bool = True,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Resolve the `/shaders/` serving directory without copying multi-GB packs unnecessarily.
 
@@ -1918,7 +1920,12 @@ def prepare_shader_serving_dir(
 
     stage_dir.mkdir(parents=True, exist_ok=True)
     planned = plan_shader_staging(shader_pack, stage_dir, prefer_in_place=False)
-    _prune_stale_staged_shader_packs(stage_dir, {item["name"] for item in planned})
+    if not reflect_bin:
+        planned = [item for item in planned if item["kind"] != "stage_reflection_bin"]
+    keep = {item["name"] for item in planned}
+    if reflect_bin:
+        keep.add(planned[0]["name"] + reflect_bin_tool.SUFFIX)  # written by _stage_reflect_bin
+    _prune_stale_staged_shader_packs(stage_dir, keep)
     staged: list[dict[str, Any]] = []
     for idx, item in enumerate(planned):
         src = Path(item["src"])
@@ -1972,7 +1979,32 @@ def prepare_shader_serving_dir(
                 "method": method,
             }
         )
+    staged.extend(_stage_reflect_bin(stage_dir, staged) if reflect_bin else [])
     return verified(stage_dir, staged)
+
+
+def _stage_reflect_bin(stage_dir: Path, staged: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Write `<served pack>.reflect.bin` (ROADMAP B3) beside a staged `.reflect.json` when missing or stale.
+
+    The browser then reads the ~1 MB index instead of the whole JSON (each stage by byte range on
+    first use). Never writes into a pack's own folder: in-place serving keeps the JSON path.
+    """
+    names = {item["kind"]: item["name"] for item in staged}
+    json_name = names.get("stage_reflection")
+    if not json_name or not staged:
+        return []
+    json_path = stage_dir / json_name
+    bin_path = stage_dir / (staged[0]["name"] + reflect_bin_tool.SUFFIX)
+    try:
+        _, rewritten = reflect_bin_tool.ensure(json_path, bin_path)
+    except (OSError, reflect_bin_tool.ReflectBinError) as exc:
+        print(f"[stage] {bin_path.name} not written ({exc}); the browser reads {json_name}", file=sys.stderr)
+        bin_path.unlink(missing_ok=True)
+        return []
+    if "stage_reflection_bin" in names:  # staged from the pack's folder (and refreshed above if stale)
+        return []
+    entry = {"kind": "stage_reflection_bin", "name": bin_path.name, "copied": False, "linked": False}
+    return [{**entry, "method": "generated" if rewritten else "unchanged"}]
 
 
 def atomic_write_bytes(payload: bytes, dst: Path) -> None:
@@ -9147,6 +9179,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="accept a --shader-pack built by a translator older than the required fixes "
         "(tools/shader_pack_freshness.py); the run only warns either way",
     )
+    p.add_argument(
+        "--no-reflect-bin",
+        action="store_true",
+        help="stage the pack without a .reflect.bin, so the browser reads the whole .reflect.json "
+        "(the pre-B3 path; for A/B runs)",
+    )
     p.add_argument("--out-dir", type=Path, help="Wasm64 output directory (default web/dist)")
     p.add_argument("--build-dir", type=Path, help="browser build cache directory (default work/browser-boot)")
     p.add_argument("--runs-dir", type=Path, help="run directories (default work/browser-boot/runs)")
@@ -9997,6 +10035,7 @@ def _run(
             shader_pack,
             shader_stage_dir,
             prefer_in_place=prefer_in_place_shaders,
+            reflect_bin=not getattr(args, "no_reflect_bin", False),
         )
 
     if not args.smoke:

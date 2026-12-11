@@ -132,6 +132,7 @@ add_library(playgta6_core STATIC
     gpu/prewarm_pipeline_desc.cpp
     gpu/stage_reflection.cpp
     gpu/stage_reflection_unresolved.cpp
+    gpu/stage_reflection_bin.cpp
     gpu/gpu_va_watch.cpp
     gpu/drop_table.cpp
     gpu/indirect_clamp_batch_kernel.cpp
@@ -503,6 +504,10 @@ else()
     add_executable(test_stage_reflection ../tests/test_stage_reflection.cpp)
     target_link_libraries(test_stage_reflection PRIVATE playgta6_core)
     add_test(NAME test_stage_reflection COMMAND test_stage_reflection)
+
+    add_executable(test_stage_reflection_bin ../tests/test_stage_reflection_bin.cpp)
+    target_link_libraries(test_stage_reflection_bin PRIVATE playgta6_core)
+    add_test(NAME test_stage_reflection_bin COMMAND test_stage_reflection_bin)
 
     add_executable(test_binding_join_rc_typed_samplers ../tests/test_binding_join_rc_typed_samplers.cpp)
     target_link_libraries(test_binding_join_rc_typed_samplers PRIVATE playgta6_core)

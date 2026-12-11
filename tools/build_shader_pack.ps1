@@ -256,6 +256,9 @@ try {
         & python @mergedStampArgs
         if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
     }
+    # ROADMAP B3: <pack>.reflect.bin, the ranged index the browser reads instead of the whole JSON.
+    & python tools/reflect_bin.py "$final.reflect.json"
+    if ($LASTEXITCODE -ne 0) { throw "reflect_bin failed (exit $LASTEXITCODE)" }
     if ($prewarmInputs.Count -gt 0) {
         & python tools/pack_prewarm_list.py @prewarmInputs --pack $final --merge-existing
         if ($LASTEXITCODE -ne 0) { throw "pack_prewarm_list failed (exit $LASTEXITCODE)" }

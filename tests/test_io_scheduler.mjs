@@ -1337,6 +1337,8 @@ test('classifyIoPriority maps shader packs, boot metadata, Bink2, UI/font RPF, g
   assert.equal(classifyIoPriority('SHADERS/MAIN.WGSL.PACK?v=2#frag'), IO_PRIORITY.CRITICAL);
   assert.equal(classifyIoPriority('shaders/frame1.reflect.json'), IO_PRIORITY.CRITICAL);
   assert.equal(classifyIoPriority('shaders/main.wgsl.pack.reflect.json'), IO_PRIORITY.CRITICAL);
+  // ROADMAP B3: per-stage reflection records are read by range on a pipeline's first use.
+  assert.equal(classifyIoPriority('shaders/main.wgsl.pack.reflect.bin'), IO_PRIORITY.CRITICAL);
   assert.equal(classifyIoPriority('boot-options.json'), IO_PRIORITY.CRITICAL);
   assert.equal(classifyIoPriority('config/boot-options.json'), IO_PRIORITY.CRITICAL);
   assert.equal(classifyIoPriority('guest\\game_main.pgim'), IO_PRIORITY.CRITICAL);

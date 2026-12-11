@@ -230,6 +230,8 @@ test('exports expected PGIM whole-file and slab cache defaults and path predicat
   assert.equal(isWholeFileBufferedPath('shaders/splash.wgsl.pack.reflect.json'), true);
   assert.equal(isWholeFileBufferedPath('shaders/SPLASH.WGSL.PACK.REFLECT.JSON'), true);
   assert.equal(isWholeFileBufferedPath('shaders/splash.wgsl.pack'), false);
+  // ROADMAP B3: the binary reflection is read by byte range, never buffered whole.
+  assert.equal(isWholeFileBufferedPath('shaders/splash.wgsl.pack.reflect.bin'), false);
   assert.equal(isWholeFileBufferedPath('appdata0.rpf'), false);
   assert.equal(isWholeFileBufferedPath('audio.ttpf'), false);
   assert.equal(isWholeFileBufferedPath('data-manifest.json'), false);

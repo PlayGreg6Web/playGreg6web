@@ -38,6 +38,7 @@ WGPK_MAGIC = b"WGPK"
 WGPK_HEADER_BYTES = 16
 SIDECAR_KINDS = {
     ".reflect.json": "stage_reflection",
+    ".reflect.bin": "stage_reflection_bin",
     ".interstage.json": "stage_interstage",
     ".stamp.json": "shader_stamp",
     ".prewarm.pg6w": "pipeline_prewarm",

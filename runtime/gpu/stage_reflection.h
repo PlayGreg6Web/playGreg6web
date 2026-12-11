@@ -99,10 +99,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <span>
 #include <stdexcept>
@@ -1098,9 +1102,24 @@ struct StageReflection {
 };
 static_assert(sizeof(StageReflection) <= 64, "StageReflection must fit in a single 64-byte cache line");
 
+// Lazy (ranged) index state (ROADMAP B3, gpu/stage_reflection_bin.h): `load` parses the stage in
+// `slot` into `out` on its first lookup; `on_resident` reports the loaded stages' heap bytes.
+struct StageReflectionLazyState {
+    std::function<bool(size_t slot, uint64_t key, StageReflection* out)> load;
+    std::function<void(uint64_t resident_bytes)> on_resident;
+    std::unique_ptr<std::atomic<uint8_t>[]> slot_state;  // 0 not loaded, 1 loaded, 2 failed
+    std::mutex mu;
+    std::atomic<size_t> loaded{0};
+    std::atomic<size_t> failed{0};
+    uint64_t resident_bytes = 0;  // guarded by mu
+};
+
 // Pack key (stage identity) -> reflection.
 // Contiguous sorted vector: eliminates per-node std::unordered_map heap allocations and bucket
 // table overhead while keeping O(log N) lock-free concurrent lookups and full map-like API compat.
+// A lazy index (make_lazy) holds every key up front and parses a stage on its first find(); a
+// stage whose record fails to load is reported absent. Iterating a lazy index sees the stages not
+// looked up yet as their seeds (only has_mesh_output set), and a lazy index is read-only.
 class StageReflectionIndex {
 public:
     using key_type = uint64_t;
@@ -1130,13 +1149,20 @@ public:
 
     iterator find(uint64_t key) noexcept {
         auto it = lower_bound_mut(key);
-        return (it != entries_.end() && it->first == key) ? (&*it) : end();
+        return (it != entries_.end() && it->first == key && slot_ready(it - entries_.begin())) ? (&*it) : end();
     }
 
     const_iterator find(uint64_t key) const noexcept {
         auto it = lower_bound_const(key);
-        return (it != entries_.end() && it->first == key) ? (&*it) : end();
+        return (it != entries_.end() && it->first == key && slot_ready(it - entries_.begin())) ? (&*it) : end();
     }
+
+    // Turns this (sorted, seeded) index lazy; see the class comment.
+    void make_lazy(std::function<bool(size_t slot, uint64_t key, StageReflection* out)> load,
+                   std::function<void(uint64_t resident_bytes)> on_resident = {});
+    bool lazy() const noexcept { return lazy_ != nullptr; }
+    size_t lazy_loaded() const noexcept { return lazy_ ? lazy_->loaded.load(std::memory_order_relaxed) : 0u; }
+    size_t lazy_failed() const noexcept { return lazy_ ? lazy_->failed.load(std::memory_order_relaxed) : 0u; }
 
     StageReflection& at(uint64_t key) {
         iterator it = find(key);
@@ -1225,6 +1251,15 @@ public:
     }
 
 private:
+    bool slot_ready(ptrdiff_t slot) const noexcept {
+        if (lazy_ == nullptr) {
+            return true;
+        }
+        const uint8_t st = lazy_->slot_state[static_cast<size_t>(slot)].load(std::memory_order_acquire);
+        return st == 1u || (st == 0u && load_slot(static_cast<size_t>(slot)));
+    }
+    bool load_slot(size_t slot) const noexcept;
+
     std::vector<value_type>::iterator lower_bound_mut(uint64_t key) noexcept {
         return std::lower_bound(entries_.begin(), entries_.end(), key,
                                 [](const value_type& e, uint64_t k) noexcept { return e.first < k; });
@@ -1236,6 +1271,7 @@ private:
     }
 
     std::vector<value_type> entries_;
+    std::unique_ptr<StageReflectionLazyState> lazy_;
 };
 
 // Sidecar versions this parser reads. Version 2 adds the optional "table_byte_offset" of a

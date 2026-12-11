@@ -1155,7 +1155,7 @@ void test_try_load_stage_reflection() {
         CHECK(!try_load_stage_reflection(cfg, "shaders/splash.wgsl.pack", reflection));
         CHECK(!reflection);
         CHECK(g_logs.empty());
-        CHECK(fs.opens == 1);
+        CHECK(fs.opens == 2);  // `.reflect.bin` (ROADMAP B3), then `.reflect.json`
     }
 
     // 3. Empty pack path: false without touching HTTPFS.

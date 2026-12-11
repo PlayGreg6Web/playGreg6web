@@ -482,6 +482,7 @@
     if (
       norm.endsWith('.wgsl.pack') ||
       norm.endsWith('.reflect.json') ||
+      norm.endsWith('.reflect.bin') ||
       basename === 'boot-options.json' ||
       norm.endsWith('.pgim')
     ) {

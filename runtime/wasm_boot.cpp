@@ -23,6 +23,7 @@
 #include "gpu/shader_pack_index.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/stage_reflection.h"
+#include "gpu/stage_reflection_bin.h"
 #include "guest/boot.h"
 #include "guest/program_loader.h"
 #include "guest/streaming_drain_probe.h"
@@ -974,6 +975,14 @@ bool try_load_stage_reflection(const WasmBootConfig& cfg,
     if (pack_path.empty()) {
         return false;
     }
+    auto c = std::make_shared<const WasmBootConfig>(cfg);  // a lazy `.reflect.bin` index outlives `cfg`
+    gpu::StageReflectionBinFile io{[c](std::string_view p) { return open_path(*c, p); },
+                                   [c](int32_t h, uint64_t o, void* d, size_t n) { return read_path(*c, h, o, d, n); },
+                                   [c](int32_t h) { close_path(*c, h); }, [c](std::string_view p) { return stat_path(*c, p); },
+                                   [c](std::string_view m) { emit_boot_milestone(*c, "SHADER_PACK", std::string(m)); }};
+    if (gpu::open_stage_reflection_bin(io, pack_path, &out_reflection)) {
+        return true;
+    }
     const std::string sidecar_path = pack_path + ".reflect.json";
     std::vector<uint8_t> bytes;
     std::string read_error;
@@ -990,17 +999,7 @@ bool try_load_stage_reflection(const WasmBootConfig& cfg,
         emit_boot_milestone(cfg, "SHADER_PACK", sidecar_path + " invalid: " + parse_error);
         return false;
     }
-    uint64_t reflection_bytes = uint64_t{reflection->capacity()} * sizeof(gpu::StageReflectionIndex::value_type);
-    for (const auto& kv : *reflection) {
-        const auto& sr = kv.second;
-        auto cv = [](size_t cap, size_t sz) { return cap != 0 ? (8u + uint64_t{cap} * sz) : 0u; };
-        reflection_bytes += cv(sr.vertex_inputs.capacity(), sizeof(gpu::ReflectedVertexInput)) +
-                            cv(sr.bindings.capacity(), sizeof(gpu::ReflectedBinding)) +
-                            cv(sr.vs_outputs.capacity(), sizeof(gpu::ReflectedStageParam)) +
-                            cv(sr.ps_inputs.capacity(), sizeof(gpu::ReflectedStageParam)) +
-                            cv(sr.address_sources.capacity(), sizeof(sr.address_sources[0]));
-    }
-    os::host_memory_set_owner_bytes(os::HostOwner::kStageReflection, reflection_bytes);
+    os::host_memory_set_owner_bytes(os::HostOwner::kStageReflection, reflection->memory_usage_bytes());
     emit_boot_milestone(cfg, "SHADER_PACK",
                         sidecar_path + " loaded (" + std::to_string(reflection->size()) +
                             " stage(s))");
