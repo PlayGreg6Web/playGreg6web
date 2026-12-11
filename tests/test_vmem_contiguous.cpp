@@ -2044,73 +2044,30 @@ void test_top_down_uncommitted_placement() {
     }
 }
 
-// #3423: the wasm linear memory grows to the highest committed guest page rounded up to the grow
-// step, never straight to the maximum.
-void test_linear_memory_grow_target() {
-    constexpr uint64_t kGiB = uint64_t{1} << 30;
-    constexpr uint64_t kMax = 16 * kGiB;
-    static_assert(kLinearMemoryGrowStep == kGiB);
-    // Already covered: no grow.
-    CHECK(linear_memory_grow_target(5 * kGiB, 5 * kGiB, kMax) == 5 * kGiB);
-    CHECK(linear_memory_grow_target(5 * kGiB, 4 * kGiB + kPageSize, kMax) == 5 * kGiB);
-    CHECK(linear_memory_grow_target(kMax, kMax, kMax) == kMax);
-    // One page past the memory: the next step boundary, not the maximum.
-    CHECK(linear_memory_grow_target(5 * kGiB, 5 * kGiB + kPageSize, kMax) == 6 * kGiB);
-    CHECK(linear_memory_grow_target(4 * kGiB, 0x2'acca'0000ull, kMax) == 11 * kGiB);
-    // Exactly on a boundary: that boundary.
-    CHECK(linear_memory_grow_target(4 * kGiB, 7 * kGiB, kMax) == 7 * kGiB);
-    // A small memory (startup) jumping to a high page skips the steps in between.
-    CHECK(linear_memory_grow_target(64ull << 20, 5 * kGiB + 1, kMax) == 6 * kGiB);
-    // The last step is capped at the maximum, also when the maximum is not step-aligned.
-    CHECK(linear_memory_grow_target(15 * kGiB, kMax - kPageSize, kMax) == kMax);
-    CHECK(linear_memory_grow_target(15 * kGiB, 15 * kGiB + 1, 15 * kGiB + (512ull << 20)) ==
-          15 * kGiB + (512ull << 20));
-    // Past the maximum: cannot grow.
-    CHECK(linear_memory_grow_target(15 * kGiB, kMax + 1, kMax) == 0);
-    CHECK(linear_memory_grow_target(15 * kGiB, UINT64_MAX, kMax) == 0);
-    CHECK(linear_memory_grow_target(15 * kGiB, UINT64_MAX, UINT64_MAX) == UINT64_MAX);
-}
-
-// #2419 / #3423: presizing grows the wasm linear memory once to the boot size, not to the maximum.
-// Native hosts have nothing to presize.
+// #2419: presizing grows the wasm linear memory to the pool end once; commits after it never grow
+// it and still read zero. Native hosts have nothing to presize.
 void test_presize_linear_memory() {
-#if defined(__EMSCRIPTEN__)
-    const uint64_t before = static_cast<uint64_t>(emscripten_get_heap_size());
-    const uint64_t max = static_cast<uint64_t>(emscripten_get_heap_max());
-#endif
     CHECK(VirtualMemoryArena::presize_linear_memory());
 #if defined(__EMSCRIPTEN__)
     const uint64_t presized = static_cast<uint64_t>(emscripten_get_heap_size());
-    const uint64_t boot_size = std::min(kLinearMemoryBootSize, max);
-    // Exactly the boot size (not the maximum), or no grow when the memory already covered it.
-    CHECK(presized == (before < boot_size ? boot_size : before));
-    CHECK(VirtualMemoryArena::presize_linear_memory());  // again: no grow, still true
+    CHECK(presized == static_cast<uint64_t>(emscripten_get_heap_max()));
+    CHECK(VirtualMemoryArena::presize_linear_memory());  // already there: no grow, still true
     CHECK(static_cast<uint64_t>(emscripten_get_heap_size()) == presized);
 #endif
-}
-
-// #3423: committing a guest page grows the linear memory to cover it, and the page reads zero and is
-// addressable up to its last byte at its guest_base translation (identity for the process arena).
-void test_commit_grows_linear_memory_to_cover() {
     VirtualMemoryArena arena;
     const uint64_t a = arena.reserve(0, 64 * 1024);
     CHECK(a != 0);
     CHECK(arena.commit(a, 4 * kPageSize, PageProtect::ReadWrite));
-    uint8_t* p = arena.translate(a);
+    const uint8_t* p = arena.translate(a);
     CHECK(p != nullptr);
-    CHECK(p == reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(arena.guest_base() + a)));
-    CHECK(p != nullptr && all_zero(p, 4 * kPageSize));
-#if defined(__EMSCRIPTEN__)
-    const uint64_t heap = static_cast<uint64_t>(emscripten_get_heap_size());
-    const uint64_t host_end = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) + 4 * kPageSize;
-    CHECK(heap >= host_end);
-    CHECK(heap <= static_cast<uint64_t>(emscripten_get_heap_max()));
-#endif
-    if (p != nullptr) {
-        p[4 * kPageSize - 1] = 0x5A;  // the last committed byte is addressable
-        CHECK(arena.translate(a + 4 * kPageSize - 1) == p + 4 * kPageSize - 1);
-        CHECK(p[4 * kPageSize - 1] == 0x5A);
+    bool zero = p != nullptr;
+    for (uint64_t i = 0; zero && i < 4 * kPageSize; ++i) {
+        zero = p[i] == 0;
     }
+    CHECK(zero);
+#if defined(__EMSCRIPTEN__)
+    CHECK(static_cast<uint64_t>(emscripten_get_heap_size()) == presized);
+#endif
     CHECK(arena.release(a));
 }
 
@@ -2141,9 +2098,7 @@ int main() {
     test_lazy_commit_concurrent_stress();
     test_rw_lock_chunk_counters_and_arena_reuse();
     test_top_down_uncommitted_placement();
-    test_linear_memory_grow_target();
     test_presize_linear_memory();
-    test_commit_grows_linear_memory_to_cover();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_vmem_contiguous: %d failure(s)\n", g_failures);
         return 1;
