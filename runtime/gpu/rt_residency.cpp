@@ -206,7 +206,7 @@ public:
     Walker(const DispatchInputs& in, const rt_arena::Arena* arena, Plan* plan, PlanScratch* scratch)
         : in_(in), arena_(arena), plan_(plan), scratch_(scratch) {}
 
-    void walk(uint64_t addr, uint32_t depth) {
+    void walk(uint64_t addr, uint32_t depth, bool optional_table_slot = false) {
         addr &= rt_bvh::kAddressMask;
         if (addr == 0u || depth > kMaxDepth) return;
         const VisitOutcome vo = mark_visited(addr);
@@ -220,7 +220,18 @@ public:
             return;
         }
         uint32_t h[16];
-        if (!read(addr, h, sizeof h) || gpu_owned(addr, sizeof h)) {
+        if (!in_.read_guest || gpu_owned(addr, sizeof h)) {
+            plan_->structures_unavailable = true;
+            return;
+        }
+        if (!read(addr, h, sizeof h)) {
+            // An unmapped non-BVH buffer slot in a descriptor table or a single stale/freed child
+            // BLAS inside a valid TLAS should not abort the entire RT dispatch; only a missing
+            // direct root (or GPU-owned page / absent reader) makes structures unavailable.
+            if (optional_table_slot || depth > 0u) {
+                ++plan_->bad_headers;
+                return;
+            }
             plan_->structures_unavailable = true;
             return;
         }
@@ -246,7 +257,15 @@ public:
             const uint32_t n = std::min(kInstanceChunk, count - first);
             const uint64_t at = addr + offset + static_cast<uint64_t>(first) * rt_bvh::kInstanceNodeBytes;
             const size_t bytes = static_cast<size_t>(n) * rt_bvh::kInstanceNodeBytes;
-            if (!read(at, words, bytes) || gpu_owned(at, bytes)) {
+            if (!in_.read_guest || gpu_owned(at, bytes)) {
+                plan_->structures_unavailable = true;
+                return;
+            }
+            if (!read(at, words, bytes)) {
+                if (optional_table_slot || depth > 0u) {
+                    ++plan_->bad_headers;
+                    return;
+                }
                 plan_->structures_unavailable = true;
                 return;
             }
@@ -402,7 +421,7 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
                 continue;
             }
             ++plan.table_buffers;
-            walker.walk(bvh_base, 0);
+            walker.walk(bvh_base, 0, /*optional_table_slot=*/true);
             continue;
         }
         switch (gfx10::classify_slot(w)) {
@@ -417,7 +436,7 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
         }
         ++plan.table_buffers;
         if (s.bvh_root) {
-            walker.walk(b.base, 0);
+            walker.walk(b.base, 0, /*optional_table_slot=*/true);
         } else {
             const uint64_t bytes = std::min<uint64_t>(uint64_t{b.num_records} * std::max<uint32_t>(b.stride, 1u), kMaxStructureBytes);
             plan.ranges.emplace_back(b.base, std::max<uint64_t>(bytes, 1));

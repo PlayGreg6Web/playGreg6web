@@ -36,11 +36,14 @@ void set_env(const char* name, const char* value) {
 
 void test_json() {
     guest::BootConfig cfg;
-    CHECK(!cfg.ro_pack_uncapped);
-    CHECK(cfg.ro_pack_reuse);
-    CHECK(guest::apply_boot_options_json("{\"ro_pack_uncapped\": true, \"ro_pack_reuse\": false}", cfg));
     CHECK(cfg.ro_pack_uncapped);
+    CHECK(cfg.ro_pack_reuse);
+    CHECK(guest::apply_boot_options_json("{\"ro_pack_uncapped\": false, \"ro_pack_reuse\": false}", cfg));
+    CHECK(!cfg.ro_pack_uncapped);
     CHECK(!cfg.ro_pack_reuse);
+    CHECK(guest::apply_boot_options_json("{\"ro_pack_uncapped\": true, \"ro_pack_reuse\": true}", cfg));
+    CHECK(cfg.ro_pack_uncapped);
+    CHECK(cfg.ro_pack_reuse);
     CHECK(guest::apply_boot_options_json("{\"ro_pack_uncapped\": false, \"ro_pack_reuse\": true}", cfg));
     CHECK(!cfg.ro_pack_uncapped);
     CHECK(cfg.ro_pack_reuse);

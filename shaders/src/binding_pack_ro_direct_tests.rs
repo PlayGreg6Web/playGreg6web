@@ -367,3 +367,43 @@ fn high_load_compute_keeps_hottest_ro_buffers_direct_and_caps_dynamic_switch_to_
     assert!(out_wgsl.contains("pg6_ro_direct_2"));
     assert!(!out_wgsl.contains("pg6_ro_direct_3"));
 }
+
+#[test]
+fn rt_arena_and_mesh_output_compute_stages_get_direct_alternates_within_limits() {
+    // RT-arena (6 reserved storage slots) + 2 RW + 10 RO = 18 SB (> 16).
+    // Packing all 10 RO leaves 6 (rt) + 2 (RW) + 1 (pg6_ro_pack) = 9 -> 7 free slots for direct alternates.
+    let (mut module, mut bindings) = shader(2, 10, true);
+    let (_, rp, _) = compact_module_bindings_with_packs(
+        &mut module,
+        &mut bindings,
+        true,
+        false,
+        &std::collections::BTreeSet::new(),
+        StageBindingLimits::webgpu_d3d12(),
+    );
+    let rp = rp.expect("ro_pack fires on RT-arena compute stage");
+    assert!(!rp.direct.is_empty(), "RT-arena compute stage should receive direct alternates");
+    assert!(
+        StageBindingCounts::from_naga_module(&module).storage_buffers + 6 <= 16,
+        "RT-arena + direct alternates must stay within 16 storage buffers"
+    );
+    roundtrip(&module);
+
+    // Mesh-output (1 reserved storage slot) + 8 RW + 10 RO = 19 SB (> 16).
+    let (mut mesh_mod, mut mesh_bindings) = shader(8, 10, true);
+    let (_, mesh_rp, _) = compact_module_bindings_with_packs(
+        &mut mesh_mod,
+        &mut mesh_bindings,
+        false,
+        true,
+        &std::collections::BTreeSet::new(),
+        StageBindingLimits::webgpu_d3d12(),
+    );
+    let mesh_rp = mesh_rp.expect("ro_pack fires on mesh-output compute stage");
+    assert!(!mesh_rp.direct.is_empty(), "mesh-output compute stage should receive direct alternates");
+    assert!(
+        StageBindingCounts::from_naga_module(&mesh_mod).storage_buffers + 1 <= 16,
+        "mesh-output + direct alternates must stay within 16 storage buffers"
+    );
+    roundtrip(&mesh_mod);
+}

@@ -1484,8 +1484,6 @@ pub(super) fn pack_over_limit_readonly_buffers(
     const RO_PACK_HOT_DIRECT_LOAD_THRESHOLD: usize = 64;
     const RO_PACK_HOT_DIRECT_DYN_SLOTS: usize = 3;
     let all_sb = need_sb_pack > 0
-        && !rt_arena
-        && !has_mesh_output
         && module.entry_points.len() == 1
         && module.entry_points[0].stage == naga::ShaderStage::Compute;
     let total_sb_loads: usize = sb_cands

@@ -62,10 +62,11 @@ pub(super) fn add_ro_pack_direct_alternates(
     limits: StageBindingLimits,
     ro_pack: &mut StageRoPack,
 ) -> u32 {
-    // RT (arena) and mesh stages bind their group 3 elsewhere; they keep the plain pack.
-    if rt_arena
-        || has_mesh_output
-        || module.entry_points.len() != 1
+    // Single-entry compute stages (including RT-arena and mesh-output compute stages, whose group-3
+    // layouts and bind-group builders all carry `ro_pack_direct` alongside `rt_arena`/`ms_out`)
+    // spend any remaining storage-buffer headroom on direct alternates; render pipelines skip
+    // because vertex and fragment would need matching group-3 direct counts.
+    if module.entry_points.len() != 1
         || module.entry_points[0].stage != ShaderStage::Compute
         || !ro_pack.direct.is_empty()
     {

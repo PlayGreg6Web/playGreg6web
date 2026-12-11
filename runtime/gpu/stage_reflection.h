@@ -1062,9 +1062,10 @@ struct StageReflection {
     // stage only; expects 6 vertices (2 triangles) per 3-vertex rectangle.
     bool rect_list_expanded : 1 = false;
     // Dynamic descriptor heap view (docs/DYNAMIC_DESCRIPTOR_ABI.md, #2419): set by bindings
-    // {"group": 3, "binding": 24..27, "source": {"dyn_heap": "meta" | "arena" | "ctx" | "arena1"}}.
+    // {"group": 3, "binding": 24..29, "source": {"dyn_heap": "meta"|"arena"|"ctx"|"arena1".."arena3"}}.
     bool has_dyn_heap : 1 = false;
     bool has_dyn_heap_arena1 : 1 = false;
+    uint8_t dyn_heap_extra_arenas : 2 = 0;  // 0 = 1 arena, 1 = 2 arenas, 3 = 4 arenas
     uint16_t pack_pool_id_ = 0;
 
     std::span<const ReflectedBinding> ro_pack_entries() const noexcept {

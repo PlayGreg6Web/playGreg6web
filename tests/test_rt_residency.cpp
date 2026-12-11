@@ -230,6 +230,20 @@ void test_unavailable_and_bad() {
     o = prepare_dispatch(a3, s, inputs(g), &p3);
     CHECK(o.ok && p3.bad_headers == 1 && p3.structures == 0);
     CHECK(a3.is_resident(rt_arena::page_of(kTlas)) && !a3.is_resident(rt_arena::page_of(kBlasA)));
+
+    // An unreadable child BLAS inside a valid TLAS (e.g. stale/freed instance) is skipped as a
+    // bad header without aborting the entire RT dispatch or dropping valid sibling BLASes.
+    Guest g4 = make_guest();
+    DispatchInputs in4 = inputs(g4);
+    in4.read_guest = [&g4](uint64_t a, void* dst, size_t n) {
+        if (a >= kBlasB && a < kBlasB + 0x10000) return false;  // kBlasB unmapped
+        return g4.read(a, dst, n);
+    };
+    rt_arena::Arena a4(1, 64);
+    Plan p4;
+    o = prepare_dispatch(a4, s, in4, &p4);
+    CHECK(o.ok && p4.structures == 2 && p4.bad_headers == 1);
+    CHECK(a4.is_resident(rt_arena::page_of(kTlas)) && a4.is_resident(rt_arena::page_of(kBlasA)));
 }
 
 void test_arena_full() {

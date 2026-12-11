@@ -31,10 +31,24 @@ constexpr uint32_t kBindMeta = 24;
 constexpr uint32_t kBindArena = 25;
 constexpr uint32_t kBindCtx = 26;
 constexpr uint32_t kBindArena1 = 27;
+constexpr uint32_t kBindArena2 = 28;
+constexpr uint32_t kBindArena3 = 29;
 
-constexpr uint32_t kArenaCount = 2;
+constexpr uint32_t kArenaCount = 4;
 constexpr uint64_t kMaxSingleArenaBytes = 512ull << 20;  // WebGPU/Dawn maxStorageBufferBindingSize cap
-constexpr uint32_t kArenaIdBit = 0x80000000u;            // bit 31 of range word 3 selects arena 1
+constexpr uint32_t kArenaIdBit = 0x80000000u;            // bit 31 = arena_index bit 0 (legacy arena 1 bit)
+constexpr uint32_t kArenaIdHiBit = 0x40000000u;          // bit 30 = arena_index bit 1 (arenas 2..3)
+constexpr uint32_t kArenaOffsetMask = 0x3fffffffu;       // bits 29:0 = byte offset inside <= 512 MiB arena
+
+inline constexpr uint32_t encode_arena_offset(uint32_t arena_index, uint64_t arena_offset) noexcept {
+    return static_cast<uint32_t>(arena_offset & kArenaOffsetMask) |
+           ((arena_index & 1u) != 0u ? kArenaIdBit : 0u) |
+           ((arena_index & 2u) != 0u ? kArenaIdHiBit : 0u);
+}
+
+inline constexpr uint32_t decode_arena_index(uint32_t encoded) noexcept {
+    return ((encoded >> 31u) & 1u) | ((encoded >> 29u) & 2u);
+}
 
 // pg6_dyn_ctx: base_byte[kMaxBases] (vec4-packed): byte offset, inside the heap words, of the table
 // (or heap start) the stage's base k names (reflection `dyn_heap.bases[k]`).
@@ -53,7 +67,7 @@ constexpr uint32_t kSlotDwords = kSlotBytes / 4;
 constexpr uint32_t kRangeDwords = 4;
 
 constexpr uint64_t kArenaAlign = 256;               // minStorageBufferOffsetAlignment
-constexpr uint64_t kMaxArenaBytes = kMaxSingleArenaBytes * kArenaCount;  // 2 x 512 MiB = 1 GiB
+constexpr uint64_t kMaxArenaBytes = kMaxSingleArenaBytes * kArenaCount;  // 4 x 512 MiB = 2 GiB
 constexpr uint64_t kVaMask = (1ull << 48) - 1;
 constexpr uint32_t kRawResourceIdBit = 0x80000000u;         // synthetic resource IDs for raw-VA spans
 constexpr uint64_t kMaxRawVSharpBytes = 32ull << 20;        // bounded raw V# span cap
@@ -173,7 +187,9 @@ uint32_t twin_word(const std::vector<uint32_t>& meta, const uint32_t ctx_base_by
 // {arena byte offset, valid bytes} of the buffer the V# names; {0, 0} when it is not resident.
 void twin_resolve(const std::vector<uint32_t>& meta, const uint32_t vsharp[4], uint32_t out[2]);
 uint32_t twin_load32(const std::vector<uint32_t>& arena_dwords, const uint32_t resolved[2], uint32_t byte_offset,
-                     const std::vector<uint32_t>* arena1_dwords = nullptr);
+                     const std::vector<uint32_t>* arena1_dwords = nullptr,
+                     const std::vector<uint32_t>* arena2_dwords = nullptr,
+                     const std::vector<uint32_t>* arena3_dwords = nullptr);
 
 // The runtime-owned WGSL prelude (versioned with kMetaVersion) the loader prepends to a stage whose
 // reflection has a `dyn_heap` block, like the RT prelude.

@@ -204,12 +204,15 @@ void test_off_is_an_empty_view() {
     CommandEncoder enc;
     std::vector<dh::CopyOp> copies;
     const dh::Bindings b = state.prepare(nullptr, nullptr, state.next_serial(), false, enc, &copies);
-    CHECK(b.valid() && copies.empty() && dev.created.size() == 4);
+    CHECK(b.valid() && copies.empty() && dev.created.size() == 6);
     dh::Bindings v1_compat = b;
     v1_compat.arena1 = 0;
-    CHECK(v1_compat.valid());  // v1 packs omit @binding(27) arena1
+    v1_compat.arena2 = 0;
+    v1_compat.arena3 = 0;
+    CHECK(v1_compat.valid());  // v1 packs omit @binding(27..29) arena1..3
     CHECK(b.meta_bytes >= dh::kHeaderDwords * 4u && b.arena_bytes == dh::kArenaAlign &&
-          b.arena1_bytes == dh::kArenaAlign);
+          b.arena1_bytes == dh::kArenaAlign && b.arena2_bytes == dh::kArenaAlign &&
+          b.arena3_bytes == dh::kArenaAlign);
     CHECK(enc.size() != 0);  // header (magic, 0 slots, 0 ranges) written once
     const size_t after_first = enc.size();
     state.prepare(nullptr, nullptr, 1, false, enc, &copies);
