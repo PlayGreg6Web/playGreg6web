@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace playgta6::gpu::rt_bvh_bridge {
 
@@ -187,6 +188,7 @@ struct Stats {
     uint64_t skipped_invalid = 0;
 };
 Stats stats();
+std::string stats_json();
 void reset_stats();
 
 // ---------------------------------------------------------------------------

@@ -30,6 +30,11 @@ constexpr uint32_t kBindGroup = 3;
 constexpr uint32_t kBindMeta = 24;
 constexpr uint32_t kBindArena = 25;
 constexpr uint32_t kBindCtx = 26;
+constexpr uint32_t kBindArena1 = 27;
+
+constexpr uint32_t kArenaCount = 2;
+constexpr uint64_t kMaxSingleArenaBytes = 512ull << 20;  // WebGPU/Dawn maxStorageBufferBindingSize cap
+constexpr uint32_t kArenaIdBit = 0x80000000u;            // bit 31 of range word 3 selects arena 1
 
 // pg6_dyn_ctx: base_byte[kMaxBases] (vec4-packed): byte offset, inside the heap words, of the table
 // (or heap start) the stage's base k names (reflection `dyn_heap.bases[k]`).
@@ -44,11 +49,11 @@ constexpr uint32_t kHdrMagic = 0, kHdrVersion = 1, kHdrHeapSlots = 2, kHdrWordsD
                    kHdrRangesDw = 5, kHdrArenaBytes = 6;
 constexpr uint32_t kSlotBytes = 32;  // CBV_SRV_UAV slot (descriptor_words.h kViewSlotBytes)
 constexpr uint32_t kSlotDwords = kSlotBytes / 4;
-// One range: {va_lo, va_hi (bits 47:32), bytes, arena byte offset}, sorted by VA, disjoint.
+// One range: {va_lo, va_hi (bits 47:32), bytes, (arena_index << 31) | arena byte offset}, sorted by VA, disjoint.
 constexpr uint32_t kRangeDwords = 4;
 
 constexpr uint64_t kArenaAlign = 256;               // minStorageBufferOffsetAlignment
-constexpr uint64_t kMaxArenaBytes = 0xFFFFFF00ull;  // offsets and sizes stay u32 in WGSL
+constexpr uint64_t kMaxArenaBytes = kMaxSingleArenaBytes * kArenaCount;  // 2 x 512 MiB = 1 GiB
 constexpr uint64_t kVaMask = (1ull << 48) - 1;
 
 // A buffer resource a heap descriptor points into. `version` changes whenever its content does
@@ -60,11 +65,12 @@ struct Resource {
     uint64_t version = 0;
 };
 
-// GPU copy the caller encodes before the dispatch: resource bytes [0, bytes) -> arena offset.
+// GPU copy the caller encodes before the dispatch: resource bytes [0, bytes) -> arena[arena_index] offset.
 struct CopyOp {
     uint32_t resource_id = 0;
     uint64_t arena_offset = 0;
     uint64_t bytes = 0;  // resource bytes rounded up to 4 (copyBufferToBuffer granularity)
+    uint32_t arena_index = 0;
 };
 
 enum class Skip : uint8_t { Empty, TooLarge, Overlap, ArenaFull, Deferred, Count };
@@ -89,6 +95,7 @@ public:
     explicit Arena(uint64_t capacity_bytes);
 
     uint64_t capacity() const { return capacity_; }
+    uint64_t arena_capacity(uint32_t idx) const { return idx < kArenaCount ? arena_cap_[idx] : 0; }
 
     // Makes `wanted` resident for the dispatch of `epoch` (monotonic, e.g. the dispatch serial):
     // new resources are placed (evicting least-recently-wanted ones from earlier epochs when the
@@ -99,14 +106,15 @@ public:
               uint64_t max_new_bytes = UINT64_MAX);
     void forget(uint32_t resource_id);  // resource destroyed or its memory remapped
     void reset();                       // device lost / teardown
-    // New capacity (a new arena buffer): every resource is dropped and placed again by later plans.
+    // New capacity (splits across arena 0 <= 512 MiB and arena 1 <= 512 MiB): every resource is dropped.
     void resize(uint64_t capacity_bytes);
     bool contains(uint32_t resource_id) const { return by_id_.count(resource_id) != 0; }
-    // Arena offset and byte size of a resident resource; false when it is not resident.
-    bool find(uint32_t resource_id, uint64_t* arena_offset, uint64_t* bytes) const;
-    void for_each_resident(const std::function<void(uint32_t id, uint64_t arena_offset, uint64_t bytes)>& fn) const {
+    // Arena offset, byte size, and optional arena index of a resident resource; false when not resident.
+    bool find(uint32_t resource_id, uint64_t* arena_offset, uint64_t* bytes, uint32_t* arena_index = nullptr) const;
+    void for_each_resident(
+        const std::function<void(uint32_t id, uint32_t arena_index, uint64_t arena_offset, uint64_t bytes)>& fn) const {
         for (const auto& [id, e] : by_id_) {
-            fn(id, e.arena_offset, e.bytes);
+            fn(id, e.arena_index, e.arena_offset, e.bytes);
         }
     }
 
@@ -114,25 +122,27 @@ public:
     // header | heap_words (heap_slots * 8 dwords) | ranges.
     void pack_meta(const uint32_t* heap_words, uint32_t heap_slots, std::vector<uint32_t>* out) const;
     // Arena offset of `va` and bytes valid from it; false when no resident range holds it.
-    bool resolve(uint64_t va, uint64_t* arena_offset, uint64_t* valid_bytes) const;
+    bool resolve(uint64_t va, uint64_t* arena_offset, uint64_t* valid_bytes, uint32_t* arena_index = nullptr) const;
 
     const Stats& stats() const { return stats_; }
 
 private:
     struct Entry {
         uint64_t va = 0, bytes = 0, alloc = 0, arena_offset = 0, version = 0, last_epoch = 0;
+        uint32_t arena_index = 0;
     };
 
-    bool allocate(uint64_t size, uint64_t* offset);
-    void release(uint64_t offset, uint64_t size);
+    bool allocate(uint64_t size, uint32_t* arena_index, uint64_t* offset);
+    void release(uint32_t arena_index, uint64_t offset, uint64_t size);
     void evict(uint32_t id);
     bool overlaps(uint64_t va, uint64_t bytes) const;
 
     uint64_t capacity_ = 0;
+    uint64_t arena_cap_[kArenaCount] = {};
     Stats stats_{};
     std::map<uint32_t, Entry> by_id_;
-    std::map<uint64_t, uint32_t> by_va_;   // range start -> resource id
-    std::map<uint64_t, uint64_t> free_;    // free block offset -> size
+    std::map<uint64_t, uint32_t> by_va_;       // range start -> resource id
+    std::map<uint64_t, uint64_t> free_[kArenaCount];  // per-arena free block offset -> size
 };
 
 // Which buffer resources the buffer descriptors of a heap (or table) reference. `lookup` maps a V#
@@ -149,7 +159,8 @@ uint32_t twin_word(const std::vector<uint32_t>& meta, const uint32_t ctx_base_by
                    uint32_t byte_offset);
 // {arena byte offset, valid bytes} of the buffer the V# names; {0, 0} when it is not resident.
 void twin_resolve(const std::vector<uint32_t>& meta, const uint32_t vsharp[4], uint32_t out[2]);
-uint32_t twin_load32(const std::vector<uint32_t>& arena_dwords, const uint32_t resolved[2], uint32_t byte_offset);
+uint32_t twin_load32(const std::vector<uint32_t>& arena_dwords, const uint32_t resolved[2], uint32_t byte_offset,
+                     const std::vector<uint32_t>* arena1_dwords = nullptr);
 
 // The runtime-owned WGSL prelude (versioned with kMetaVersion) the loader prepends to a stage whose
 // reflection has a `dyn_heap` block, like the RT prelude.

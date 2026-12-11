@@ -199,7 +199,7 @@ size_t PlanScratch::bytes_allocated() const {
 
 namespace {
 constexpr uint32_t kMaxDepth = 4;
-constexpr uint32_t kInstanceChunk = 64;  // instances read per guest read (4 KiB)
+constexpr uint32_t kInstanceChunk = 32;  // 128-byte instances read per guest read (4 KiB)
 
 class Walker {
 public:
@@ -235,23 +235,24 @@ public:
         plan_->ranges.emplace_back(addr, size);
         if ((h[0] & rt_bvh::kHeaderFlagBottomLevel) != 0) return;
         const uint32_t count = h[3];
-        const uint64_t offset = h[13];
+        const uint64_t offset = h[10];  // StructureHeader::elements_offset_bytes
         if (count > kMaxInstances || (count > 0u && offset < sizeof h) || offset > size ||
-            static_cast<uint64_t>(count) * 64u > size - offset) {
+            static_cast<uint64_t>(count) * rt_bvh::kInstanceNodeBytes > size - offset) {
             ++plan_->bad_headers;
             return;
         }
-        uint32_t words[kInstanceChunk * 16u];
+        uint32_t words[kInstanceChunk * rt_bvh::kInstanceNodeDwords];
         for (uint32_t first = 0; first < count; first += kInstanceChunk) {
             const uint32_t n = std::min(kInstanceChunk, count - first);
-            const uint64_t at = addr + offset + static_cast<uint64_t>(first) * 64u;
-            const size_t bytes = static_cast<size_t>(n) * 64u;
+            const uint64_t at = addr + offset + static_cast<uint64_t>(first) * rt_bvh::kInstanceNodeBytes;
+            const size_t bytes = static_cast<size_t>(n) * rt_bvh::kInstanceNodeBytes;
             if (!read(at, words, bytes) || gpu_owned(at, bytes)) {
                 plan_->structures_unavailable = true;
                 return;
             }
             for (uint32_t i = 0; i < n; ++i) {
-                const rt_bvh::PackedInstanceView v = rt_bvh::unpack_instance_node(&words[i * 16u]);
+                const rt_bvh::PackedInstanceView v =
+                    rt_bvh::unpack_instance_node(&words[i * rt_bvh::kInstanceNodeDwords]);
                 if ((v.blas_address & rt_bvh::kAddressMask) != 0u && v.blas_root_node != rt_bvh::kNoChild) {
                     walk(v.blas_address, depth + 1);
                 }
@@ -1017,13 +1018,17 @@ bool FaultTracker::consume(const uint32_t* words, size_t count, rt_arena::Arena&
     uint64_t serviced = 0;
     uint64_t already = 0;
     uint64_t unserviceable = 0;
+    uint64_t null_pages = 0;
     uint64_t unlogged = 0;
 
     for (uint32_t i = 0; i < logged; ++i) {
         const uint32_t v = words[2 + i];
         if (v == 0) continue;  // slot reserved but not yet visible
         const uint64_t page = static_cast<uint64_t>(v - 1);
-        if (page == 0) continue;  // page 0 is the null guard region; never stage in rt_arena (#2419)
+        if (page == 0) {
+            ++null_pages;
+            continue;  // page 0 is the null guard region; never stage in rt_arena (#2419)
+        }
         bool dup = false;
         for (size_t s = 0; s < seen_count; ++s) {
             if (seen[s] == page) {
@@ -1046,6 +1051,7 @@ bool FaultTracker::consume(const uint32_t* words, size_t count, rt_arena::Arena&
     if (serviced) pages_serviced_.fetch_add(serviced, std::memory_order_relaxed);
     if (already) pages_already_resident_.fetch_add(already, std::memory_order_relaxed);
     if (unserviceable) pages_unserviceable_.fetch_add(unserviceable, std::memory_order_relaxed);
+    if (null_pages) null_page_faults_.fetch_add(null_pages, std::memory_order_relaxed);
     if (unlogged) unlogged_.fetch_add(unlogged, std::memory_order_relaxed);
     return true;
 }
@@ -1057,6 +1063,7 @@ void FaultTracker::reset() {
     pages_serviced_.store(0u, std::memory_order_relaxed);
     pages_already_resident_.store(0u, std::memory_order_relaxed);
     pages_unserviceable_.store(0u, std::memory_order_relaxed);
+    null_page_faults_.store(0u, std::memory_order_relaxed);
     unlogged_.store(0u, std::memory_order_relaxed);
     readbacks_.store(0u, std::memory_order_relaxed);
 }
@@ -1067,6 +1074,7 @@ FaultStats FaultTracker::stats() const {
     s.pages_serviced = pages_serviced_.load(std::memory_order_relaxed);
     s.pages_already_resident = pages_already_resident_.load(std::memory_order_relaxed);
     s.pages_unserviceable = pages_unserviceable_.load(std::memory_order_relaxed);
+    s.null_page_faults = null_page_faults_.load(std::memory_order_relaxed);
     s.unlogged = unlogged_.load(std::memory_order_relaxed);
     s.readbacks = readbacks_.load(std::memory_order_relaxed);
     return s;
@@ -1074,13 +1082,14 @@ FaultStats FaultTracker::stats() const {
 
 std::string FaultTracker::json() const {
     const FaultStats s = stats();
-    char buf[320];
+    char buf[384];
     std::snprintf(buf, sizeof buf,
                   "{\"rt_fault\": %llu, \"pages_serviced\": %llu, \"pages_already_resident\": %llu, "
-                  "\"pages_unserviceable\": %llu, \"unlogged\": %llu, \"readbacks\": %llu}",
+                  "\"pages_unserviceable\": %llu, \"null_page_faults\": %llu, \"unlogged\": %llu, \"readbacks\": %llu}",
                   (unsigned long long)s.faults, (unsigned long long)s.pages_serviced,
                   (unsigned long long)s.pages_already_resident, (unsigned long long)s.pages_unserviceable,
-                  (unsigned long long)s.unlogged, (unsigned long long)s.readbacks);
+                  (unsigned long long)s.null_page_faults, (unsigned long long)s.unlogged,
+                  (unsigned long long)s.readbacks);
     return buf;
 }
 

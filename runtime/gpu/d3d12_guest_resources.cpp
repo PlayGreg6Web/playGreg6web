@@ -4417,7 +4417,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     }
 
     const uint64_t need = align_up(size, kStorageOffsetAlignment);
-    const bool dedicated = require_zero_offset || need > kChunk;
+    const bool dedicated = require_zero_offset || wide || need > kChunk;
     const RelocatedStorageKey key{va, size, dedicated};
 
     const uint64_t present = present_epoch();

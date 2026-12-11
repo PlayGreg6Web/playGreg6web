@@ -52,12 +52,12 @@ Guest make_guest() {
     g.dw[kTlas] = rt_bvh::kHeaderVersion;
     g.dw[kTlas + 4] = 16;      // 1 KiB
     g.dw[kTlas + 12] = 3;      // 3 instances (two share a BLAS)
-    g.dw[kTlas + 13 * 4] = 64; // instances start at +64
+    g.dw[kTlas + 10 * 4] = 64; // instances start at +64 (StructureHeader::elements_offset_bytes)
     const uint64_t blases[3] = {kBlasA, kBlasB, kBlasA};
     for (int i = 0; i < 3; ++i) {
-        const uint64_t at = kTlas + 64 + 64 * i;
-        g.dw[at + 14 * 4] = static_cast<uint32_t>(blases[i] >> 8);
-        g.dw[at + 15 * 4] = 5;  // root node
+        const uint64_t at = kTlas + 64 + rt_bvh::kInstanceNodeBytes * i;
+        g.dw[at + 14 * 4] = 5;  // blas_root_node
+        g.dw[at + 15 * 4] = static_cast<uint32_t>(blases[i] >> 8);
     }
     return g;
 }
@@ -319,7 +319,7 @@ void test_40bit_overflow_and_bounded_walk() {
     g.dw[kBadTlas] = rt_bvh::kHeaderVersion;
     g.dw[kBadTlas + 4] = 16;   // 1 KiB
     g.dw[kBadTlas + 12] = 2;   // 2 instances
-    g.dw[kBadTlas + 13 * 4] = 16;  // overlaps header (< 64)
+    g.dw[kBadTlas + 10 * 4] = 16;  // overlaps header (< 64)
     in.root_param = [](uint32_t i, uint64_t* va) {
         if (i == 0) { *va = kBadTlas; return true; }
         return false;
@@ -332,16 +332,16 @@ void test_40bit_overflow_and_bounded_walk() {
     constexpr uint64_t kBigTlas = 0x800000ull;
     constexpr uint32_t kNumBlas = 40u;
     g.dw[kBigTlas] = rt_bvh::kHeaderVersion;
-    g.dw[kBigTlas + 4] = 1u + kNumBlas;
+    g.dw[kBigTlas + 4] = 1u + kNumBlas * rt_bvh::kInstanceNodeSlots;
     g.dw[kBigTlas + 12] = kNumBlas;
-    g.dw[kBigTlas + 13 * 4] = 64u;
+    g.dw[kBigTlas + 10 * 4] = 64u;
     for (uint32_t i = 0; i < kNumBlas; ++i) {
         const uint64_t baddr = 0x1000000ull + uint64_t{i} * 0x10000ull;
         g.dw[baddr] = rt_bvh::kHeaderVersion | rt_bvh::kHeaderFlagBottomLevel;
         g.dw[baddr + 4] = 16;  // 1 KiB
-        const uint64_t iat = kBigTlas + 64u + uint64_t{i} * 64u;
-        g.dw[iat + 14 * 4] = static_cast<uint32_t>(baddr >> 8);
-        g.dw[iat + 15 * 4] = 5u;
+        const uint64_t iat = kBigTlas + 64u + uint64_t{i} * rt_bvh::kInstanceNodeBytes;
+        g.dw[iat + 14 * 4] = 5u;
+        g.dw[iat + 15 * 4] = static_cast<uint32_t>(baddr >> 8);
     }
     in.root_param = [](uint32_t i, uint64_t* va) {
         if (i == 0) { *va = kBigTlas; return true; }

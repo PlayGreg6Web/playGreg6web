@@ -363,7 +363,7 @@ fn step_inst(
         }
         Rdna2Detail::Flat { seg, op, lds, addr, saddr, vdst, .. } if !*lds && matches!(*seg, 0 | 2) => {
             if let Some(out_vec) = out.as_deref_mut() {
-                if *saddr != 0x7F {
+                if *seg == 2 && !crate::rdna2::is_flat_saddr_off(*saddr) {
                     let (lo, hi) = state.s_pair(*saddr);
                     emit_pair_mask(lo, hi, false, out_vec);
                 } else {
@@ -373,7 +373,7 @@ fn step_inst(
                     emit_pair_mask(lo, hi, false, out_vec);
                 }
             }
-            let dst_cnt: u8 = match *op { 0x08..=0x0C => 1, 0x0D => 2, 0x0E => 3, 0x0F => 4, _ => 0 };
+            let dst_cnt: u8 = match *op { 0x08..=0x0C => 1, 0x0D => 2, 0x0F => 3, 0x0E => 4, _ => 0 };
             for d in 0..dst_cnt {
                 if let Some(reg) = checked_vgpr_reg(*vdst, d) {
                     state.set_v(reg, AddrProv::default());

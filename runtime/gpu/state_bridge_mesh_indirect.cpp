@@ -446,6 +446,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
         base->ro_pack_visibility,
         base->st_spill_visibility,
         base->dyn_heap,
+        base->dyn_heap && base->dyn_heap_arena1,
         mesh_spec,
         base->ro_pack ? base->ro_pack_direct : 0u,
     };
@@ -480,7 +481,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
                        static_cast<uint8_t>(GpuBufferBindingType::Storage));
         }
         if (base->dyn_heap) {
-            for (uint32_t b = dyn_heap::kBindMeta; b <= dyn_heap::kBindCtx; ++b) {
+            const uint32_t dyn_end = base->dyn_heap_arena1 ? dyn_heap::kBindArena1 : dyn_heap::kBindCtx;
+            for (uint32_t b = dyn_heap::kBindMeta; b <= dyn_end; ++b) {
                 push_entry(b, GpuShaderStageBits::Compute,
                            static_cast<uint8_t>(b == dyn_heap::kBindCtx ? GpuBufferBindingType::Uniform
                                                                         : GpuBufferBindingType::ReadOnlyStorage));
@@ -510,6 +512,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
     layout->ro_pack_direct = base->ro_pack_direct;
     layout->ro_pack_entries = base->ro_pack_entries;
     layout->dyn_heap = base->dyn_heap;
+    layout->dyn_heap_arena1 = base->dyn_heap_arena1;
     layout->st_spill = base->st_spill;
     layout->st_spill_visibility = base->st_spill_visibility;
     layout->st_spill_entries = base->st_spill_entries;

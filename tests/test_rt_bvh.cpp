@@ -147,7 +147,7 @@ void test_affine_3x4_and_instance_packing() {
     inst.blas_address = 0x8123456700ull;  // 40-bit, 256-byte aligned
     inst.blas_root_node = make_node_ptr(1u, kNodeKindBox32);
 
-    uint32_t packed[16];
+    uint32_t packed[kInstanceNodeDwords];
     CHECK(pack_instance_node(inst, packed));
     const PackedInstanceView view = unpack_instance_node(packed);
     CHECK(view.instance_id == inst.instance_id);
@@ -158,6 +158,13 @@ void test_affine_3x4_and_instance_packing() {
     CHECK(view.blas_root_node == inst.blas_root_node);
     const Vec3 roundtrip = transform_point_3x4(view.inv_transform, wp);
     CHECK(near_f(roundtrip.x, p.x) && near_f(roundtrip.y, p.y) && near_f(roundtrip.z, p.z));
+    // Verify Xbox/GPURT 128-byte slot layout directly:
+    //   dw14 (+56): blas_root_node & 0x3FFFFFFF (bit 31 = 0 for full 3x3 transform)
+    //   dw15 (+60): blas_address >> 8
+    //   dw16..18 (+64..72): inv_transform translation
+    CHECK(packed[14] == (inst.blas_root_node & kInstanceInactiveRoot));
+    CHECK(packed[15] == static_cast<uint32_t>(inst.blas_address >> 8));
+    CHECK(std::memcmp(&packed[16], &view.inv_transform[0][3], 4) == 0);
 
     // Misaligned or >40-bit BLAS address must fail.
     InstanceDesc bad = inst;
@@ -484,7 +491,7 @@ void test_hardening_nan_winding_and_bounds() {
     small_inst.transform[2][2] = 1e-4f;
     small_inst.blas_address = 0x20000ull;
     small_inst.blas_root_node = make_node_ptr(1u, kNodeKindBox32);
-    uint32_t inst_dw[16];
+    uint32_t inst_dw[kInstanceNodeDwords];
     std::memset(inst_dw, 0xAA, sizeof(inst_dw));
     CHECK(pack_instance_node(small_inst, inst_dw));
     const PackedInstanceView decoded = unpack_instance_node(inst_dw);
@@ -494,12 +501,12 @@ void test_hardening_nan_winding_and_bounds() {
     bad_addr.blas_address = 0x20010ull;  // misaligned
     std::memset(inst_dw, 0xAA, sizeof(inst_dw));
     CHECK(!pack_instance_node(bad_addr, inst_dw));
-    CHECK(inst_dw[0] == 0u && inst_dw[12] == 0u && inst_dw[15] == kNoChild);
+    CHECK(inst_dw[0] == 0u && inst_dw[12] == 0u && inst_dw[14] == kInstanceInactiveRoot && inst_dw[15] == 0u);
 
     InstanceDesc nan_tx = small_inst;
     nan_tx.transform[0][3] = qnan;
     CHECK(!pack_instance_node(nan_tx, inst_dw));
-    CHECK(inst_dw[15] == kNoChild);
+    CHECK(inst_dw[14] == kInstanceInactiveRoot);
 
     // 4) trace_tlas applies TriangleFrontCounterclockwise BEFORE back-face culling.
     Triangle single_tri[1] = {{{-1.0f, -1.0f, 3.0f}, {1.0f, -1.0f, 3.0f}, {0.0f, 1.0f, 3.0f}, 7u, 0u}};
@@ -571,9 +578,9 @@ void test_tlas_cached_inversion_and_padding_zeros() {
     CHECK(build_tlas(insts.data(), static_cast<uint32_t>(insts.size()), BoxFormat::Box32, bs, tlas));
     // Every packed instance slot must match direct pack_instance_node() bit-for-bit.
     for (size_t i = 0; i < insts.size(); ++i) {
-        uint32_t ref[16];
+        uint32_t ref[kInstanceNodeDwords];
         (void)pack_instance_node(insts[i], ref);
-        const uint32_t* got = tlas.dwords.data() + tlas.elements_offset_dwords + i * kNodeGranularityDwords;
+        const uint32_t* got = tlas.dwords.data() + tlas.elements_offset_dwords + i * kInstanceNodeDwords;
         CHECK(std::memcmp(got, ref, sizeof(ref)) == 0);
     }
     // Unused Box32 dwords [28..31] must be zero.
@@ -582,7 +589,8 @@ void test_tlas_cached_inversion_and_padding_zeros() {
         CHECK(bdw[28] == 0u && bdw[29] == 0u && bdw[30] == 0u && bdw[31] == 0u);
     }
     // Alignment padding after parent table must be zero.
-    const uint32_t parent_table_dwords = tlas.parent_table_offset_dwords / kNodeGranularityDwords;
+    const uint32_t parent_table_dwords =
+        (tlas.parent_table_offset_dwords - tlas.box_offset_dwords) / kNodeGranularityDwords;
     const size_t pad_start = size_t{tlas.parent_table_offset_dwords} + parent_table_dwords;
     for (size_t k = pad_start; k < tlas.dwords.size(); ++k) {
         CHECK(tlas.dwords[k] == 0u);

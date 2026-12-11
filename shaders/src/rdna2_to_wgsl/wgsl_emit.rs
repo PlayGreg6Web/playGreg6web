@@ -999,7 +999,7 @@ pub fn translate_rdna2_to_wgsl(
     validate_emitted_bindings(&bindings, plan.stage)?;
     if dyn_heap.is_some() {
         let ro_direct = ro_pack.as_ref().map_or(0, |rp| rp.direct.len());
-        if !super::dyn_heap::fits_limits(&bindings, ro_direct, limits, plan.mesh_output.is_some()) {
+        if !super::dyn_heap::fits_limits(&bindings, ro_direct, limits, plan.mesh_output.is_some(), plan.rt_arena) {
             let fallback = Rdna2TranslateOptions { dyn_heap: false, ..options.clone() };
             return translate_rdna2_to_wgsl(bytes, &fallback);
         }

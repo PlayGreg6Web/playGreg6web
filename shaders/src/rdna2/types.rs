@@ -9,6 +9,17 @@ use super::classify::{
 use super::format::to_json;
 use super::operands::decode_sendmsg;
 
+/// AMD RDNA2 (GFX10.3) `FLAT`/`GLOBAL`/`SCRATCH` `saddr` encoding for "off / no SGPR base"
+/// (`SGPR_NULL = 125 = 0x7D` on GFX10+, `0x7F` on legacy GFX9). When set on a `GLOBAL` instruction,
+/// the instruction uses a 64-bit VGPR address pair `v[addr : addr+1]`.
+pub const FLAT_SADDR_NULL_GFX10: u8 = 0x7D;
+pub const FLAT_SADDR_OFF_GFX9: u8 = 0x7F;
+
+#[inline]
+pub const fn is_flat_saddr_off(saddr: u8) -> bool {
+    matches!(saddr, FLAT_SADDR_NULL_GFX10 | FLAT_SADDR_OFF_GFX9)
+}
+
 /// AMD RDNA2 (GFX10.3) instruction encoding family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rdna2Encoding {

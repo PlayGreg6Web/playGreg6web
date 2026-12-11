@@ -2312,7 +2312,7 @@ pub(super) fn plan_program(
                     && matches!(*seg, 0 | 2)
                     && matches!(*op, 0x08..=0x0F)
                 {
-                    if *seg == 2 && *saddr != 0x7F {
+                    if *seg == 2 && !crate::rdna2::is_flat_saddr_off(*saddr) {
                         for k in 0..2u8 {
                             if let Some(reg) = checked_sgpr_reg(*saddr, k) {
                                 sgprs.insert(reg);

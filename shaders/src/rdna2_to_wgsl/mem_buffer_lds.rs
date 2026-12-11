@@ -1960,52 +1960,42 @@ impl IrEmitter {
         if rodata_pool.is_none() && !is_mtbuf && self.translate_storage_buf_load_dyn(inst_idx, dyn_args) {
             return true;
         }
-        let (two_way_dispatch, bounded_dispatch, buf_global) = if let Some((pool_global, _)) =
-            rodata_pool
-        {
-            (None, None, pool_global)
+        let dyn_mtbuf = if rodata_pool.is_none() && is_mtbuf && !buf_op.is_store() && mtbuf_layout.is_some() {
+            self.dyn_resolve_storage_buf_load(inst_idx, byte_offset, offen, idxen, vaddr, srsrc, soffset)
         } else {
-            let allow_multi =
-                !matches!(buf_op, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort);
-            let (two_way_dispatch, bounded_dispatch, key) =
-                match self.inst_storage_buf_dispatches.get(&inst_idx) {
-                    Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
-                        (allow_multi.then_some((*choice_id, *keys)), None, keys[0])
-                    }
-                    Some(StorageDispatch::BoundedIndexed { choice_id, keys }) => (
-                        None,
-                        (allow_multi && !keys.is_empty()).then_some((*choice_id, keys.len())),
-                        keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)),
-                    ),
-                    None => (
-                        None,
-                        None,
-                        self.inst_storage_buf_keys
-                            .get(&inst_idx)
-                            .copied()
-                            .unwrap_or(ResourceKey::RawSlot(srsrc)),
-                    ),
-                };
+            None
+        };
+        let (two_way_dispatch, bounded_dispatch, buf_global) = if dyn_mtbuf.is_some() {
+            (None, None, None)
+        } else if let Some((pool_global, _)) = rodata_pool {
+            (None, None, Some(pool_global))
+        } else {
+            let allow_multi = !matches!(buf_op, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort);
+            let (two_way_dispatch, bounded_dispatch, key) = match self.inst_storage_buf_dispatches.get(&inst_idx) {
+                Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
+                    (allow_multi.then_some((*choice_id, *keys)), None, keys[0])
+                }
+                Some(StorageDispatch::BoundedIndexed { choice_id, keys }) => (
+                    None,
+                    (allow_multi && !keys.is_empty()).then_some((*choice_id, keys.len())),
+                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)),
+                ),
+                None => (None, None, self.inst_storage_buf_keys.get(&inst_idx).copied().unwrap_or(ResourceKey::RawSlot(srsrc))),
+            };
             let Some(&(buf_global, writable, _)) = self.storage_buf_globals.get(&key) else {
                 return false;
             };
             if buf_op.is_store() && !writable {
                 return false;
             }
-            (two_way_dispatch, bounded_dispatch, buf_global)
+            (two_way_dispatch, bounded_dispatch, Some(buf_global))
         };
 
-        let elem_stride = mtbuf_layout
-            .map(MtbufLayout::byte_width)
-            .unwrap_or_else(|| buf_op.elem_stride_bytes());
-        let eff_byte_addr = self.emit_storage_buf_byte_addr(
-            elem_stride,
-            byte_offset,
-            offen,
-            idxen,
-            vaddr,
-            soffset,
-        );
+        let elem_stride = mtbuf_layout.map(MtbufLayout::byte_width).unwrap_or_else(|| buf_op.elem_stride_bytes());
+        let eff_byte_addr = match dyn_mtbuf {
+            Some((_, byte_addr)) => byte_addr,
+            None => self.emit_storage_buf_byte_addr(elem_stride, byte_offset, offen, idxen, vaddr, soffset),
+        };
         let two = self.lit_u32(2);
         let base_dword = self.emit_expr(Expression::Binary {
             op: BinaryOperator::ShiftRight,
@@ -2248,38 +2238,44 @@ impl IrEmitter {
                 return true;
             }
 
-            emit_store_on_global(self, buf_global);
+            emit_store_on_global(self, buf_global.expect("store path always has buf_global"));
             return true;
         }
 
-        let uses_load_dispatch = rodata_pool.is_none()
-            && (two_way_dispatch.is_some_and(|(cid, keys)| {
-                self.choice_sel_locals.get(cid).is_some()
-                    && self.storage_buf_globals.contains_key(&keys[0])
-                    && self.storage_buf_globals.contains_key(&keys[1])
-            }) || bounded_dispatch
-                .is_some_and(|(cid, _)| self.choice_sel_locals.get(cid).is_some()));
-        let single_load_ctx = if uses_load_dispatch {
+        let single_load_ctx = if dyn_mtbuf.is_some() {
             None
-        } else if let Some((_, pool_len)) = rodata_pool {
-            let buf_ptr = self.raw_expr(Expression::GlobalVariable(buf_global));
-            Some((
-                buf_ptr,
-                Some(self.lit_u32(pool_len)),
-                None,
-                self.lit_u32(pool_len.saturating_sub(1)),
-            ))
         } else {
-            let (buf_ptr, buf_len, max_i) = self.emit_storage_buf_bounds(buf_global);
-            Some((buf_ptr, None, Some(buf_len), max_i))
+            let bg = buf_global.expect("non-dyn load always has buf_global");
+            let uses_load_dispatch = rodata_pool.is_none()
+                && (two_way_dispatch.is_some_and(|(cid, keys)| {
+                    self.choice_sel_locals.get(cid).is_some()
+                        && self.storage_buf_globals.contains_key(&keys[0])
+                        && self.storage_buf_globals.contains_key(&keys[1])
+                }) || bounded_dispatch
+                    .is_some_and(|(cid, _)| self.choice_sel_locals.get(cid).is_some()));
+            if uses_load_dispatch {
+                None
+            } else if let Some((_, pool_len)) = rodata_pool {
+                let buf_ptr = self.raw_expr(Expression::GlobalVariable(bg));
+                Some((buf_ptr, Some(self.lit_u32(pool_len)), None, self.lit_u32(pool_len.saturating_sub(1))))
+            } else {
+                let (buf_ptr, buf_len, max_i) = self.emit_storage_buf_bounds(bg);
+                Some((buf_ptr, None, Some(buf_len), max_i))
+            }
         };
         let load_word = |s: &mut Self, idx: Handle<Expression>| -> Handle<Expression> {
+            if let Some((resolved, _)) = dyn_mtbuf {
+                let sh2 = s.lit_u32(2);
+                let byte_off = s.emit_bin(BinaryOperator::ShiftLeft, idx, sh2);
+                return s.dyn_load32(resolved, byte_off);
+            }
+            let bg = buf_global.expect("non-dyn load always has buf_global");
             let Some((buf_ptr, rodata_len_lit, storage_len_opt, max_idx)) = single_load_ctx else {
                 return s.emit_dispatched_storage_buf_load_word(
                     inst_idx,
                     two_way_dispatch,
                     bounded_dispatch,
-                    buf_global,
+                    bg,
                     idx,
                     true,
                 );
@@ -3636,7 +3632,7 @@ impl IrEmitter {
             return false;
         }
 
-        let (mut cur_lo, mut cur_hi) = if seg == 2 && saddr != 0x7F {
+        let (mut cur_lo, mut cur_hi) = if seg == 2 && !crate::rdna2::is_flat_saddr_off(saddr) {
             let base_lo = match checked_sgpr_reg(saddr, 0) {
                 Some(r) => self.load_sgpr_u32(r),
                 None => self.lit_u32(0),

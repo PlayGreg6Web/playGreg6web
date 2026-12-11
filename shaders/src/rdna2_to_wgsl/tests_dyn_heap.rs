@@ -103,7 +103,12 @@ fn dyn_heap_lowers_word_and_buffer_loads_and_reflects_the_view() {
         })
     );
     assert_eq!(dyn_unresolved(&out), 0, "bindings: {:?}", out.bindings);
-    for part in [DynHeapBinding::Meta, DynHeapBinding::Arena, DynHeapBinding::Ctx] {
+    for part in [
+        DynHeapBinding::Meta,
+        DynHeapBinding::Arena,
+        DynHeapBinding::Ctx,
+        DynHeapBinding::Arena1,
+    ] {
         let b = out
             .bindings
             .iter()
@@ -192,14 +197,19 @@ fn fits_limits_accounts_for_ro_pack_direct_and_mesh_output() {
         unresolved_reason: None,
         sample_type: None,
     };
-    let s13: Vec<_> = (0..13).map(mk_sb).collect();
-    // 13 storage + 1 ro_pack.direct + 2 dyn_heap = 16 -> fits for compute, overflows for mesh (+1 ms_out = 17).
-    assert!(fits_limits(&s13, 1, limits, false));
-    assert!(!fits_limits(&s13, 1, limits, true));
-    // 13 storage + 3 ro_pack.direct + 2 dyn_heap = 18 -> must reject (prevents layout_over_limit).
-    assert!(!fits_limits(&s13, 3, limits, false));
-    // 13 storage + 0 ro_pack.direct + 2 dyn_heap + 1 ms_out = 16 -> fits for mesh.
-    assert!(fits_limits(&s13, 0, limits, true));
+    let s12: Vec<_> = (0..12).map(mk_sb).collect();
+    // 12 storage + 1 ro_pack.direct + 3 dyn_heap = 16 -> fits for compute, overflows for mesh (+1 ms_out = 17).
+    assert!(fits_limits(&s12, 1, limits, false, false));
+    assert!(!fits_limits(&s12, 1, limits, true, false));
+    // 12 storage + 2 ro_pack.direct + 3 dyn_heap = 17 -> must reject (prevents layout_over_limit).
+    assert!(!fits_limits(&s12, 2, limits, false, false));
+    // 12 storage + 0 ro_pack.direct + 3 dyn_heap + 1 ms_out = 16 -> fits for mesh.
+    assert!(fits_limits(&s12, 0, limits, true, false));
+    // 7 storage + 3 dyn_heap + 6 rt_arena = 16 -> fits for RT+dyn_heap; 8 overflows (17).
+    let s7: Vec<_> = (0..7).map(mk_sb).collect();
+    let s8: Vec<_> = (0..8).map(mk_sb).collect();
+    assert!(fits_limits(&s7, 0, limits, false, true));
+    assert!(!fits_limits(&s8, 0, limits, false, true));
 }
 
 #[test]
@@ -256,4 +266,90 @@ fn lane_indexed_resource_heap_lowers_to_dyn_heap() {
     assert!(with.wgsl.contains("pg6_dyn_resolve("), "WGSL:\n{}", with.wgsl);
     assert!(with.wgsl.contains("pg6_dyn_load32("), "WGSL:\n{}", with.wgsl);
     assert_naga_roundtrip(&with.wgsl);
+}
+
+#[test]
+fn mtbuf_lane_indexed_resource_heap_lowers_to_dyn_heap() {
+    // MTBUF (`tbuffer_load_format_xyzw`, op=3, format=65 = `unorm16x4`).
+    let enc_mtbuf = |op: u8, format: u8, offen: bool, idxen: bool, vaddr: u8, vdata: u8, srsrc: u8, soffset: u8| -> [u32; 2] {
+        let w0 = (0b111010u32 << 26)
+            | ((u32::from(format) & 0x7F) << 19)
+            | ((u32::from(op) & 0x7) << 16)
+            | (u32::from(idxen) << 13)
+            | (u32::from(offen) << 12);
+        let w1 = (u32::from(soffset) << 24)
+            | ((u32::from(srsrc) & 0x1F) << 16)
+            | (u32::from(vdata) << 8)
+            | u32::from(vaddr)
+            | (((u32::from(op) >> 3) & 1) << 23);
+        [w0, w1]
+    };
+    let mut w = Vec::new();
+    w.push(enc_sop1(0x03, 18, 0x80));
+    w.push(enc_sop1(0x03, 19, 0x80));
+    w.push((0b0111_111u32 << 25) | (33u32 << 17) | (0x02u32 << 9) | 256u32); // v_readfirstlane_b32 s33, v0
+    w.push(enc_sop2(0x1E, 33, 33, 128 + 5)); // s_lshl_b32 s33, s33, 5
+    w.extend_from_slice(&enc_smem(0x02, 36, 9, 33, 0)); // s_load_dwordx4 s[36:39], s[18:19], s33
+    w.extend_from_slice(&enc_mtbuf(3, 65, false, true, 0, 4, 9, 0x80)); // tbuffer_load_format_xyzw v[4:7], v0, s[36:39], 0 idxen format:65
+    w.push(enc_sop1(0x03, 20, 4));
+    w.push(enc_sop1(0x03, 21, 0x80));
+    w.extend_from_slice(&enc_smem(0x02, 48, 10, 0x7D, 96));
+    w.extend_from_slice(&enc_mubuf(0x1C, true, 0, 4, 12, 0x80)); // store v4 so load stays live
+    w.push(enc_sopp(0x01, 0));
+
+    let without = translate(&w, false);
+    assert!(without.bindings.iter().any(|b| matches!(
+        b.source,
+        Some(WgslBindingSource::LaneIndexedResourceHeap(_))
+    )));
+
+    let with = translate(&w, true);
+    assert_eq!(with.dyn_heap, Some(StageDynHeap { bases: vec![0], words: true, buffers: true }));
+    assert!(
+        with.bindings.iter().all(|b| !matches!(
+            b.source,
+            Some(WgslBindingSource::LaneIndexedResourceHeap(_))
+        )),
+        "MTBUF lane-indexed binding should be pruned once redirected to dyn_heap: {:?}",
+        with.bindings
+    );
+    assert!(with.wgsl.contains("pg6_dyn_load32("), "WGSL:\n{}", with.wgsl);
+    assert_naga_roundtrip(&with.wgsl);
+}
+
+#[test]
+fn global_load_saddr_null_gfx10_preserves_high_vgpr() {
+    // GFX10.3 `global_load_dword v4, v[0:1], off` encodes `saddr = 0x7D` (SGPR_NULL).
+    // Regression test: previously only `saddr == 0x7F` (GFX9) was treated as off, causing
+    // 64-bit VGPR global loads in RT shaders to drop the high 32-bit address word `v1` to 0u!
+    let mut w = Vec::new();
+    // Seed v0 = 0x1000, v1 = 0x0000000a (40-bit Xbox GPU address 0x0a_0000_1000) via s_mov + v_mov.
+    w.push(enc_sop1(0x03, 10, 0x80 + 10)); // s10 = 10 (0x0a)
+    // v_mov_b32 v1, s10: VOP1 [31:25]=0b0111111, [24:17]=vdst(1), [16:9]=op(1=v_mov_b32), [8:0]=src0(10)
+    w.push((0b0111_111u32 << 25) | (1u32 << 17) | (1u32 << 9) | 10u32);
+    // global_load_dword v4, v[0:1], off (seg=2, op=0x0C, saddr=0x7D, addr=0, vdst=4)
+    let w0 = (0b110111u32 << 26) | (0x0Cu32 << 18) | (2u32 << 14);
+    let w1 = (4u32 << 24) | (0x7Du32 << 16) | 0u32;
+    w.push(w0);
+    w.push(w1);
+    // Store v4 to descriptor-table UAV so the load stays live.
+    w.push(enc_sop1(0x03, 20, 4));
+    w.push(enc_sop1(0x03, 21, 0x80));
+    w.extend_from_slice(&enc_smem(0x02, 48, 10, 0x7D, 96));
+    w.extend_from_slice(&enc_mubuf(0x1C, true, 0, 4, 12, 0x80));
+    w.push(enc_sopp(0x01, 0));
+
+    let out = translate(&w, false);
+    assert!(out.rt_arena, "global_load_dword should enable rt_arena");
+    assert!(out.wgsl.contains("pg6_load32("), "WGSL:\n{}", out.wgsl);
+    assert!(
+        !out.wgsl.contains("< 0u"),
+        "saddr=0x7D must NOT treat SGPR_NULL as SGPR base 0 + carry (< 0u); WGSL:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("10u"),
+        "high 32-bit VGPR (v1 = 10u) must survive into pg6_load32(vec2<u32>(lo, hi)); WGSL:\n{}",
+        out.wgsl
+    );
 }

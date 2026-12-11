@@ -9,6 +9,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/device_generation.h"
 #include "gpu/dyn_index_join.h"
+#include "gpu/ro_pack_bridge.h"
 
 namespace playgta6::gpu::dyn_heap {
 
@@ -33,7 +34,7 @@ uint64_t meta_bytes_for(uint32_t heap_slots) {
 void configure(const Options& options) {
     std::lock_guard lock(g_options_mutex);
     g_options = options;
-    g_options.arena_bytes = std::clamp<uint64_t>(options.arena_bytes, kArenaAlign, 512ull << 20);
+    g_options.arena_bytes = std::clamp<uint64_t>(options.arena_bytes, kArenaAlign, kMaxArenaBytes);
     g_enabled.store(options.enabled, std::memory_order_release);
 }
 
@@ -74,8 +75,12 @@ void DeviceState::ensure_buffers_locked(uint64_t meta_bytes_needed, CommandEncod
         buffers_.ctx = create(GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, kCtxBytes);  // zero-filled
     }
     if (buffers_.arena == 0) {
-        buffers_.arena_bytes = std::max<uint64_t>(arena_.capacity(), kArenaAlign);
+        buffers_.arena_bytes = std::max<uint64_t>(arena_.arena_capacity(0), kArenaAlign);
         buffers_.arena = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.arena_bytes);
+    }
+    if (buffers_.arena1 == 0) {
+        buffers_.arena1_bytes = std::max<uint64_t>(arena_.arena_capacity(1), kArenaAlign);
+        buffers_.arena1 = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.arena1_bytes);
     }
     if (buffers_.meta == 0 || buffers_.meta_bytes < meta_bytes_needed) {
         if (buffers_.meta != 0) {
@@ -167,17 +172,23 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
     std::vector<Pick> picks;
     picks.reserve(candidates_.size());
     uint64_t unwritten = 0, oversized = 0, over_budget = 0;
+    unwritten_top_bytes_.clear();
     for (const Resource& c : candidates_) {
         const auto it = last_write_.find(c.id);
         if (it == last_write_.end()) {
             ++unwritten;  // nothing wrote it: it reads 0 resident or not
+            unwritten_top_bytes_.push_back(c.bytes);
             continue;
         }
-        if (align_up(c.bytes, kArenaAlign) > budget / 2u) {
+        if (align_up(c.bytes, kArenaAlign) > std::min(budget / 2u, kMaxSingleArenaBytes)) {
             ++oversized;
             continue;
         }
         picks.push_back(Pick{&c, it->second});
+    }
+    std::sort(unwritten_top_bytes_.begin(), unwritten_top_bytes_.end(), std::greater<uint64_t>());
+    if (unwritten_top_bytes_.size() > 8u) {
+        unwritten_top_bytes_.resize(8u);
     }
     // Most recently written first (the per-frame inputs a cull reads); slot order breaks ties.
     std::stable_sort(picks.begin(), picks.end(), [](const Pick& a, const Pick& b) { return a.written > b.written; });
@@ -204,6 +215,7 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
             wanted_.push_back(*picks[i].r);
         }
     }
+    over_budget_top_bytes_.clear();
     for (size_t i = 0; i < picks.size(); ++i) {
         if (chosen[i]) {
             continue;
@@ -212,6 +224,7 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         if (total + alloc > select_cap) {
             ++over_budget;
             over_budget_bytes += alloc;
+            over_budget_top_bytes_.push_back(picks[i].r->bytes);
             if (alloc <= kSmallBufferBytes) {
                 ++over_budget_small;
             }
@@ -219,6 +232,18 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         }
         total += alloc;
         wanted_.push_back(*picks[i].r);
+    }
+    std::sort(over_budget_top_bytes_.begin(), over_budget_top_bytes_.end(), std::greater<uint64_t>());
+    if (over_budget_top_bytes_.size() > 8u) {
+        over_budget_top_bytes_.resize(8u);
+    }
+    selected_top_bytes_.clear();
+    for (const Resource& w : wanted_) {
+        selected_top_bytes_.push_back(w.bytes);
+    }
+    std::sort(selected_top_bytes_.begin(), selected_top_bytes_.end(), std::greater<uint64_t>());
+    if (selected_top_bytes_.size() > 8u) {
+        selected_top_bytes_.resize(8u);
     }
     // On large arenas (>= 64 MiB), place largest buffers first (e.g. 174 MiB scene buffer at
     // offset 0) so small tables pack cleanly into the remaining arena without fragmenting it.
@@ -236,18 +261,31 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
     selection_dirty_ = false;
     defragged_for_selection_ = false;
     plan_dirty_ = true;
-    // Size the arena to the selection (a quarter of slack for fragmentation), never shrinking it.
+    // Size the arena(s) to the selection (a quarter of slack for fragmentation), never shrinking.
+    // Arena 0 grows in powers of two up to 512 MiB; above 512 MiB, arena 1 grows in 256 MiB steps
+    // (768 MiB -> 1024 MiB) so moderate overflows don't allocate an extra 256 MiB prematurely.
+    const uint64_t need = total + total / 4u;
     uint64_t want = kMinArenaBytes;
-    while (want < total + total / 4u && want < budget) {
+    while (want < need && want < std::min(budget, kMaxSingleArenaBytes)) {
         want <<= 1;
+    }
+    if (need > kMaxSingleArenaBytes && budget > kMaxSingleArenaBytes) {
+        const uint64_t extra = align_up(need - kMaxSingleArenaBytes, 256ull << 20);
+        want = std::min(kMaxSingleArenaBytes + extra, budget);
     }
     want = std::min(want, budget);
     if (want > arena_.capacity()) {
-        if (buffers_.arena != 0) {
+        const uint64_t old_cap0 = arena_.arena_capacity(0);
+        const uint64_t old_cap1 = arena_.arena_capacity(1);
+        arena_.resize(want);
+        if (buffers_.arena != 0 && arena_.arena_capacity(0) != old_cap0) {
             hooks_.retire(buffers_.arena);
             buffers_.arena = 0;
         }
-        arena_.resize(want);
+        if (buffers_.arena1 != 0 && arena_.arena_capacity(1) != old_cap1) {
+            hooks_.retire(buffers_.arena1);
+            buffers_.arena1 = 0;
+        }
         ++counters_.arena_grows;
         ranges_dirty_ = true;
         ensure_buffers_locked(buffers_.meta_bytes, encoder);
@@ -322,8 +360,11 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
             const auto it = gpu_write_.find(w.id);
             w.version = it != gpu_write_.end() ? it->second : 0u;
         }
-        arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, kMaxPlacementsPerDispatch,
-                    kMaxPlacementBytesPerDispatch);
+        const uint32_t max_new =
+            ro_pack::copy_buffer_packet() ? kMaxPlacementsPerDispatchDma : kMaxPlacementsPerDispatch;
+        const uint64_t max_new_bytes =
+            ro_pack::copy_buffer_packet() ? kMaxPlacementBytesPerDispatchDma : kMaxPlacementBytesPerDispatch;
+        arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, max_new, max_new_bytes);
         // One-shot defragment if free-list fragmentation blocked a large selected buffer even
         // though the entire selection fits inside the arena capacity.
         if (plan_.skipped[static_cast<size_t>(Skip::ArenaFull)] != 0u && !defragged_for_selection_ &&
@@ -331,8 +372,7 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
             defragged_for_selection_ = true;
             arena_.reset();
             sync_mirror_locked();
-            arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, kMaxPlacementsPerDispatch,
-                        kMaxPlacementBytesPerDispatch);
+            arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, max_new, max_new_bytes);
             ranges_dirty_ = true;
         }
         copies->assign(plan_.copies.begin(), plan_.copies.end());
@@ -350,7 +390,9 @@ void DeviceState::confirm_copies(std::vector<CopyOp>* copies) {
     std::lock_guard lock(mutex_);
     const auto gone = [&](const CopyOp& c) {
         uint64_t offset = 0, bytes = 0;
-        return !arena_.find(c.resource_id, &offset, &bytes) || offset != c.arena_offset;
+        uint32_t arena_idx = 0;
+        return !arena_.find(c.resource_id, &offset, &bytes, &arena_idx) || offset != c.arena_offset ||
+               arena_idx != c.arena_index;
     };
     const size_t before = copies->size();
     copies->erase(std::remove_if(copies->begin(), copies->end(), gone), copies->end());
@@ -380,7 +422,12 @@ void DeviceState::note_cpu_write(uint32_t resource_id, uint64_t offset, const vo
         pending_writes_.push_back(resource_id);
     }
     const auto it = mirror_resident_.find(resource_id);
-    if (mirror_arena_ == 0 || bytes == 0 || it == mirror_resident_.end()) {
+    if (bytes == 0 || it == mirror_resident_.end()) {
+        return;
+    }
+    const uint32_t dst_arena =
+        it->second.arena_index < kArenaCount ? mirror_arenas_[it->second.arena_index] : 0u;
+    if (dst_arena == 0) {
         return;
     }
     const uint64_t end = align_up(it->second.bytes, 4u);
@@ -390,7 +437,7 @@ void DeviceState::note_cpu_write(uint32_t resource_id, uint64_t offset, const vo
     // The same bytes at the same place in the resource's arena range, in the same queue order as the
     // upload itself: the arena copy stays as current as the resource without a GPU copy.
     const uint64_t n = std::min(bytes, end - offset);
-    encoder.write_buffer(mirror_arena_, static_cast<uint32_t>(it->second.arena_offset + offset), data,
+    encoder.write_buffer(dst_arena, static_cast<uint32_t>(it->second.arena_offset + offset), data,
                          static_cast<uint32_t>(n));
     ++mirror_counts_.mirror_writes;
     mirror_counts_.mirror_bytes += n;
@@ -412,10 +459,11 @@ void DeviceState::drain_cpu_writes_locked() {
 
 void DeviceState::sync_mirror_locked() {
     std::lock_guard lock(mirror_mutex_);
-    mirror_arena_ = buffers_.arena;
+    mirror_arenas_[0] = buffers_.arena;
+    mirror_arenas_[1] = buffers_.arena1;
     mirror_resident_.clear();
-    arena_.for_each_resident([&](uint32_t id, uint64_t arena_offset, uint64_t bytes) {
-        mirror_resident_.emplace(id, MirrorRange{arena_offset, bytes});
+    arena_.for_each_resident([&](uint32_t id, uint32_t arena_index, uint64_t arena_offset, uint64_t bytes) {
+        mirror_resident_.emplace(id, MirrorRange{arena_offset, bytes, arena_index});
     });
 }
 
@@ -476,7 +524,19 @@ std::string DeviceState::report_json() const {
       << ", \"over_budget_small\": " << c.over_budget_small << ", \"arena_grows\": " << c.arena_grows
       << ", \"mirror_writes\": " << c.mirror_writes << ", \"mirror_bytes\": " << c.mirror_bytes
       << ", \"copies_dropped\": " << c.copies_dropped << ", \"table_bases\": " << c.table_bases
-      << ", \"device_recoveries\": " << c.device_recoveries << "}";
+      << ", \"device_recoveries\": " << c.device_recoveries;
+    auto write_sizes = [&](const char* key, const std::vector<uint64_t>& v) {
+        o << ", \"" << key << "\": [";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i != 0) o << ", ";
+            o << v[i];
+        }
+        o << "]";
+    };
+    write_sizes("selected_top_bytes", selected_top_bytes_);
+    write_sizes("over_budget_top_bytes", over_budget_top_bytes_);
+    write_sizes("unwritten_top_bytes", unwritten_top_bytes_);
+    o << "}";
     return o.str();
 }
 

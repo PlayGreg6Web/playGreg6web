@@ -42,6 +42,7 @@ struct Pg6DynCtx {
 @group(3) @binding(24) var<storage, read> pg6_dyn_meta: array<u32>;
 @group(3) @binding(25) var<storage, read> pg6_dyn_arena: array<u32>;
 @group(3) @binding(26) var<uniform> pg6_dyn_ctx: Pg6DynCtx;
+@group(3) @binding(27) var<storage, read> pg6_dyn_arena1: array<u32>;
 
 // Dword at byte_off past the table (or heap start) the stage's base `base_id` names; 0 outside the heap.
 fn pg6_dyn_word(base_id: u32, byte_off: u32) -> u32 {
@@ -100,23 +101,32 @@ fn pg6_dyn_resolve(vs: vec4<u32>) -> vec2<u32> {
 }
 
 // Dword at byte_off of a resolved buffer; 0 out of bounds (raw-buffer OOB semantics).
+// Bit 31 of r.x selects pg6_dyn_arena (0) vs pg6_dyn_arena1 (1); each arena is <= 512 MiB so
+// offset addition never carries into bit 31.
 fn pg6_dyn_load32(r: vec2<u32>, byte_off: u32) -> u32 {
-    let idx = (r.x + byte_off) >> 2u;
-    let alen = arrayLength(&pg6_dyn_arena);
-    let ok = r.y >= 4u && byte_off <= r.y - 4u && idx < alen;
-    return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok);
+    let arena_id = r.x >> 31u;
+    let idx = ((r.x & 0x7fffffffu) + byte_off) >> 2u;
+    let ok = r.y >= 4u && byte_off <= r.y - 4u;
+    if (arena_id == 0u) {
+        let alen = arrayLength(&pg6_dyn_arena);
+        return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok && idx < alen);
+    }
+    let alen1 = arrayLength(&pg6_dyn_arena1);
+    return select(0u, pg6_dyn_arena1[min(idx, max(alen1, 1u) - 1u)], ok && idx < alen1);
 }
 "#;
 
-/// One of the three dynamic descriptor heap view bindings (`runtime/gpu/dyn_heap_arena.h`).
+/// One of the four dynamic descriptor heap view bindings (`runtime/gpu/dyn_heap_arena.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DynHeapBinding {
     /// `@binding(24)` `pg6_dyn_meta`: header, heap words, VA ranges.
     Meta,
-    /// `@binding(25)` `pg6_dyn_arena`: resident buffer resources.
+    /// `@binding(25)` `pg6_dyn_arena`: resident buffer resources (arena 0, <= 512 MiB).
     Arena,
     /// `@binding(26)` `pg6_dyn_ctx`: per-dispatch table base byte offsets.
     Ctx,
+    /// `@binding(27)` `pg6_dyn_arena1`: overflow resident buffer resources (arena 1, <= 512 MiB).
+    Arena1,
 }
 
 impl DynHeapBinding {
@@ -125,6 +135,7 @@ impl DynHeapBinding {
             Self::Meta => "meta",
             Self::Arena => "arena",
             Self::Ctx => "ctx",
+            Self::Arena1 => "arena1",
         }
     }
 
@@ -133,6 +144,7 @@ impl DynHeapBinding {
             Self::Meta => 24,
             Self::Arena => 25,
             Self::Ctx => 26,
+            Self::Arena1 => 27,
         }
     }
 
@@ -141,6 +153,7 @@ impl DynHeapBinding {
             "meta" => Some(Self::Meta),
             "arena" => Some(Self::Arena),
             "ctx" => Some(Self::Ctx),
+            "arena1" => Some(Self::Arena1),
             _ => None,
         }
     }
@@ -225,9 +238,10 @@ fn source_base_sgpr(source: &WgslBindingSource) -> Option<u32> {
 /// Picks the loads to redirect, or `None` when the stage has no read-only buffer access through a
 /// `dynamic_offset_unbounded` or `lane_indexed_resource_heap` V# (nothing changes for it).
 pub(super) fn plan_dyn_heap(plan: &ProgramPlan) -> Option<DynHeapPlan> {
-    // The runtime joins a dyn_heap stage as a compute or mesh-compute pipeline without rt_arena
-    // (`stage_reflection.cpp`, `state_bridge_mesh_indirect.cpp`).
-    if plan.stage != crate::convert::ShaderStage::Compute || plan.rt_arena {
+    // The runtime joins a dyn_heap stage on compute, mesh-compute, and RT-arena compute pipelines
+    // (`stage_reflection.cpp`, `state_bridge.cpp`, `state_bridge_mesh_indirect.cpp`). Group 3 slots
+    // are disjoint: ms_out=0, ro_pack=5, st_spill=6, rt_arena=16..21, dyn_heap=24..27.
+    if plan.stage != crate::convert::ShaderStage::Compute {
         return None;
     }
     let is_dyn = |r: Option<&UnresolvedReason>| r == Some(&UnresolvedReason::DynamicOffsetUnbounded);
@@ -386,12 +400,13 @@ impl DynHeapPlan {
     }
 }
 
-/// The three runtime-provided bindings of a stage with a `dyn_heap` block.
+/// The four runtime-provided bindings of a stage with a `dyn_heap` block.
 pub(super) fn dyn_heap_bindings() -> Vec<WgslBindingInfo> {
     [
         (DynHeapBinding::Meta, "read-only-storage", "pg6_dyn_meta", None),
         (DynHeapBinding::Arena, "read-only-storage", "pg6_dyn_arena", None),
         (DynHeapBinding::Ctx, "uniform", "pg6_dyn_ctx", Some(32)),
+        (DynHeapBinding::Arena1, "read-only-storage", "pg6_dyn_arena1", None),
     ]
     .into_iter()
     .map(|(part, kind, name, min_bytes)| WgslBindingInfo {
@@ -410,33 +425,40 @@ pub(super) fn dyn_heap_bindings() -> Vec<WgslBindingInfo> {
     .collect()
 }
 
-/// Reserves `dyn_heap`'s 2 storage + 1 uniform slots before binding compaction so `ro_pack`,
+/// Reserves `dyn_heap`'s 3 storage + 1 uniform slots before binding compaction so `ro_pack`,
 /// `ro_pack.direct`, and UB promotion leave headroom for group 3 without overflowing or falling back.
 pub(super) const fn compact_limits(limits: StageBindingLimits, active: bool) -> StageBindingLimits {
     if !active {
         return limits;
     }
     StageBindingLimits {
-        max_storage_buffers: limits.max_storage_buffers.saturating_sub(2),
+        max_storage_buffers: limits.max_storage_buffers.saturating_sub(3),
         max_uniform_buffers: limits.max_uniform_buffers.saturating_sub(1),
         ..limits
     }
 }
 
-/// `true` when the stage still fits `limits` once the three bindings (plus `ms_out` when mesh and
-/// any `ro_pack.direct` alternates emitted outside `bindings`) are added.
+/// `true` when the stage still fits `limits` once the four bindings (plus `ms_out` when mesh,
+/// `rt_arena` when RT, and any `ro_pack.direct` alternates emitted outside `bindings`) are added.
 pub(super) fn fits_limits(
     bindings: &[WgslBindingInfo],
     ro_pack_direct_count: usize,
     limits: StageBindingLimits,
     has_mesh_output: bool,
+    has_rt_arena: bool,
 ) -> bool {
     let storage = bindings
         .iter()
         .filter(|b| b.kind.contains("storage") && !b.kind.contains("texture"))
         .count();
     let uniform = bindings.iter().filter(|b| b.kind == "uniform").count();
-    storage + ro_pack_direct_count + 2 + usize::from(has_mesh_output) <= limits.max_storage_buffers
+    let rt_storage = if has_rt_arena {
+        crate::binding_pack::RT_ARENA_STORAGE_BUFFER_COUNT
+    } else {
+        0
+    };
+    storage + ro_pack_direct_count + 3 + usize::from(has_mesh_output) + rt_storage
+        <= limits.max_storage_buffers
         && uniform < limits.max_uniform_buffers
 }
 
@@ -546,7 +568,7 @@ impl IrEmitter {
         (self.dyn_call(f, vec![vs]), vs)
     }
 
-    fn dyn_load32(&mut self, resolved: Handle<Expression>, byte_off: Handle<Expression>) -> Handle<Expression> {
+    pub(super) fn dyn_load32(&mut self, resolved: Handle<Expression>, byte_off: Handle<Expression>) -> Handle<Expression> {
         let u32_ty = self.types.u32_ty;
         let vec2_ty = self.vec2_u32_ty();
         let f = match self.dyn_heap.as_ref().and_then(|d| d.fn_load32) {
@@ -664,17 +686,22 @@ impl IrEmitter {
         false
     }
 
-    /// Redirects one MUBUF load through an unresolved V#; `false` leaves it to the normal path.
-    /// `args`: the MUBUF's `(op, offset, offen, idxen, vaddr, vdata, srsrc, soffset)`.
-    pub(super) fn translate_storage_buf_load_dyn(
+    /// Resolves `(pg6_dyn_resolve(vs), eff_byte_addr)` for a read-only MUBUF/MTBUF load through a
+    /// `dyn_heap`-redirected V#, marking `used_buffers = true`. Returns `None` if not redirected.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dyn_resolve_storage_buf_load(
         &mut self,
         inst_idx: usize,
-        args: (StorageBufOpKind, u16, bool, bool, u8, u8, u8, u8),
-    ) -> bool {
-        let (buf_op, byte_offset, offen, idxen, vaddr, vdata, srsrc, soffset) = args;
+        byte_offset: u16,
+        offen: bool,
+        idxen: bool,
+        vaddr: u8,
+        srsrc: u8,
+        soffset: u8,
+    ) -> Option<(Handle<Expression>, Handle<Expression>)> {
         let key = self.inst_storage_buf_keys.get(&inst_idx).copied().unwrap_or(ResourceKey::RawSlot(srsrc));
-        if buf_op.is_store() || !self.dyn_heap.as_ref().is_some_and(|d| d.buf_storage_keys.contains(&key)) {
-            return false;
+        if !self.dyn_heap.as_ref().is_some_and(|d| d.buf_storage_keys.contains(&key)) {
+            return None;
         }
         let (resolved, vs) = self.dyn_resolve_sgprs(srsrc.saturating_mul(4));
         // The V# stride (word 1 bits 29:16), not the element size, scales the index.
@@ -717,6 +744,28 @@ impl IrEmitter {
         let base = match addr {
             Some(a) => self.dyn_add_lit(a, u32::from(byte_offset)),
             None => self.lit_u32(u32::from(byte_offset)),
+        };
+        if let Some(d) = self.dyn_heap.as_mut() {
+            d.used_buffers = true;
+        }
+        Some((resolved, base))
+    }
+
+    /// Redirects one MUBUF load through an unresolved V#; `false` leaves it to the normal path.
+    /// `args`: the MUBUF's `(op, offset, offen, idxen, vaddr, vdata, srsrc, soffset)`.
+    pub(super) fn translate_storage_buf_load_dyn(
+        &mut self,
+        inst_idx: usize,
+        args: (StorageBufOpKind, u16, bool, bool, u8, u8, u8, u8),
+    ) -> bool {
+        let (buf_op, byte_offset, offen, idxen, vaddr, vdata, srsrc, soffset) = args;
+        if buf_op.is_store() {
+            return false;
+        }
+        let Some((resolved, base)) =
+            self.dyn_resolve_storage_buf_load(inst_idx, byte_offset, offen, idxen, vaddr, srsrc, soffset)
+        else {
+            return false;
         };
         match buf_op {
             StorageBufOpKind::LoadDwords(n) => {

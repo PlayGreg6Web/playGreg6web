@@ -53,11 +53,14 @@ constexpr uint32_t kNodeKindBox32 = 5;
 constexpr uint32_t kNodeKindInstance = 6;
 constexpr uint32_t kNodeKindProcedural = 7;
 
-constexpr uint32_t kTriNodeDwords = 16;       // 64 bytes (1 slot)
-constexpr uint32_t kBox16NodeDwords = 16;     // 64 bytes (1 slot)
-constexpr uint32_t kBox32NodeDwords = 32;     // 128 bytes (2 slots)
-constexpr uint32_t kInstanceNodeDwords = 16;  // 64 bytes (1 slot)
-constexpr uint32_t kDefaultTriSelector = 0x09090909u;  // I = v1, J = v2 for all 4 triangle slots
+constexpr uint32_t kTriNodeDwords = 16;        // 64 bytes (1 slot)
+constexpr uint32_t kBox16NodeDwords = 16;      // 64 bytes (1 slot)
+constexpr uint32_t kBox32NodeDwords = 32;      // 128 bytes (2 slots)
+constexpr uint32_t kInstanceNodeDwords = 32;   // 128 bytes (2 slots: Xbox/GPURT InstanceNode)
+constexpr uint32_t kInstanceNodeBytes = kInstanceNodeDwords * 4u;
+constexpr uint32_t kInstanceNodeSlots = kInstanceNodeDwords / kNodeGranularityDwords;
+constexpr uint32_t kInstanceInactiveRoot = 0x3FFFFFFFu;  // 30-bit inactive blas_root_node sentinel
+constexpr uint32_t kDefaultTriSelector = 0x09090909u;    // I = v1, J = v2 for all 4 triangle slots
 
 struct Vec3 {
     float x, y, z;
@@ -203,6 +206,7 @@ struct InstanceDesc {
         {0.0f, 0.0f, 1.0f, 0.0f},
     };
     bool has_inv_transform = false;
+    uint32_t instance_index = 0;          // 0-based index in TLAS instance array (dw28 / byte 112)
     uint32_t instance_id = 0;             // 24-bit
     uint8_t instance_mask = 0xFFu;        // 8-bit
     uint32_t hit_group_contribution = 0;  // 24-bit
@@ -213,9 +217,10 @@ struct InstanceDesc {
     Aabb world_bounds = Aabb::empty();    // optional precomputed world AABB (derived if empty)
 };
 
-// Decoded view of a 64-byte kind-6 instance node.
+// Decoded view of a 128-byte kind-6 Xbox/GPURT instance node.
 struct PackedInstanceView {
     float inv_transform[3][4] = {};
+    uint32_t instance_index = 0;
     uint32_t instance_id = 0;
     uint8_t instance_mask = 0;
     uint32_t hit_group_contribution = 0;
@@ -230,10 +235,14 @@ void pack_triangle_node_multi(const Vec3 verts[5], uint32_t selector, uint32_t o
 void pack_box32_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], uint32_t out_dwords[32]);
 void pack_box16_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], uint32_t out_dwords[16],
                      Aabb quantized_out[4] = nullptr);
-bool pack_instance_node(const InstanceDesc& inst, uint32_t out_dwords[16]);
-PackedInstanceView unpack_instance_node(const uint32_t in_dwords[16]);
+bool pack_instance_node(const InstanceDesc& inst, uint32_t out_dwords[32]);
+PackedInstanceView unpack_instance_node(const uint32_t in_dwords[32]);
 
 // 64-byte acceleration structure header placed at slot 0 (byte offset 0) of every built BLAS/TLAS.
+// Matches console RayQuery shader header offsets:
+//   dw12 (+48): root_node
+//   dw13 (+52): box_offset_bytes (parent-table base slot = dw13 >> 6)
+//   dw14 (+56): parent_table_offset_bytes
 struct StructureHeader {
     uint32_t version_flags = 0;
     uint32_t total_slots64 = 0;
@@ -241,12 +250,12 @@ struct StructureHeader {
     uint32_t element_count = 0;
     float min_xyz[3] = {0.0f, 0.0f, 0.0f};
     float max_xyz[3] = {0.0f, 0.0f, 0.0f};
-    uint32_t box_offset_bytes = 0;
-    uint32_t box_count = 0;
-    uint32_t root_node = kNoChild;
-    uint32_t elements_offset_bytes = 0;
-    uint32_t parent_table_offset_bytes = 0;
-    uint32_t generation = 0;
+    uint32_t elements_offset_bytes = 0;      // dw10 (+40): leaf/instance array byte offset
+    uint32_t box_count = 0;                  // dw11 (+44)
+    uint32_t root_node = kNoChild;           // dw12 (+48)
+    uint32_t box_offset_bytes = 0;           // dw13 (+52): first node offset (64)
+    uint32_t parent_table_offset_bytes = 0;  // dw14 (+56): parent table indexed by slot - (dw13 >> 6)
+    uint32_t generation = 0;                 // dw15 (+60)
 };
 static_assert(sizeof(StructureHeader) == 64, "StructureHeader must stay 64 bytes");
 

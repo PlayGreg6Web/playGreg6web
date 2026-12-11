@@ -5745,8 +5745,12 @@ void test_mesh_compute_dyn_heap_layout_join() {
     bridge::PipelineLayoutDesc pl;
     std::string report;
     CHECK(join_pipeline_layout(rs, /*compute=*/false, {{GpuShaderStageBits::Compute, &ms, 0}}, &pl, &report));
-    CHECK(pl.dyn_heap);
+    CHECK(pl.dyn_heap && !pl.dyn_heap_arena1);
     CHECK(pl.groups.size() <= dyn_heap::kBindGroup);
+    ms.has_dyn_heap_arena1 = true;
+    bridge::PipelineLayoutDesc pl2;
+    CHECK(join_pipeline_layout(rs, /*compute=*/false, {{GpuShaderStageBits::Compute, &ms, 0}}, &pl2, &report));
+    CHECK(pl2.dyn_heap && pl2.dyn_heap_arena1);
 
     // Fragment/vertex stages must still be rejected for dyn_heap.
     StageReflection fs;

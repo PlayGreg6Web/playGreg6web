@@ -267,8 +267,8 @@ struct PipelineLayoutDesc {
     bool ro_pack = false;
     uint32_t ro_pack_visibility = 0;  // GpuShaderStageBits for @group(3) @binding(5)
     uint32_t ro_pack_direct = 0;      // direct alternates @group(3) @binding(40..) (ro_pack_direct.h)
-    // Dynamic descriptor heap view (group 3, bindings 24-26, dyn_heap_bridge.h). Compute only.
-    bool dyn_heap = false;
+    // Dynamic descriptor heap view (group 3, bindings 24-27, dyn_heap_bridge.h). Compute only.
+    bool dyn_heap = false, dyn_heap_arena1 = false;
     std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in ascending slot order
     // Phase 2 lossless over-limit write-only storage-texture spillover (`st_spill`,
     // @group(3) @binding(6)): runtime appends group 3 (or merges binding 6 with ro_pack binding 5
@@ -831,7 +831,7 @@ private:
         bool ro_pack = false;  // group 3 carries @binding(5) pg6_ro_pack
         uint32_t ro_pack_visibility = 0, ro_pack_direct = 0;  // + direct alternates @binding(40..)
         std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in slot order
-        bool dyn_heap = false;  // group 3 carries bindings 24-26 (dyn_heap_bridge.h)
+        bool dyn_heap = false, dyn_heap_arena1 = false;  // group 3 carries bindings 24-27 (dyn_heap_bridge.h)
         bool st_spill = false;  // group 3 carries @binding(6) pg6_st_spill
         uint32_t st_spill_visibility = 0;
         std::vector<LayoutBinding> st_spill_entries;  // slot 0..M-1 in slot order
@@ -980,18 +980,18 @@ private:
     struct RuntimeGroup3Key {
         bool rt_arena = false, ro_pack = false, st_spill = false;
         uint32_t ro_pack_visibility = 0, st_spill_visibility = 0;
-        bool dyn_heap = false;
+        bool dyn_heap = false, dyn_heap_arena1 = false;
         uint32_t mesh_spec = 0, ro_pack_direct = 0;
         bool operator==(const RuntimeGroup3Key& o) const noexcept {
             return rt_arena == o.rt_arena && ro_pack == o.ro_pack && st_spill == o.st_spill &&
                    ro_pack_visibility == o.ro_pack_visibility && st_spill_visibility == o.st_spill_visibility &&
-                   dyn_heap == o.dyn_heap && mesh_spec == o.mesh_spec && ro_pack_direct == o.ro_pack_direct;
+                   dyn_heap == o.dyn_heap && dyn_heap_arena1 == o.dyn_heap_arena1 && mesh_spec == o.mesh_spec && ro_pack_direct == o.ro_pack_direct;
         }
     };
     struct RuntimeGroup3KeyHash {
         size_t operator()(const RuntimeGroup3Key& k) const noexcept {
-            const uint64_t flags = (k.rt_arena ? 1ull : 0ull) | (k.ro_pack ? 2ull : 0ull) |
-                                   (k.st_spill ? 4ull : 0ull) | (k.dyn_heap ? 8ull : 0ull);
+            const uint64_t flags = (k.rt_arena ? 1ull : 0ull) | (k.ro_pack ? 2ull : 0ull) | (k.st_spill ? 4ull : 0ull) |
+                                   (k.dyn_heap ? 8ull : 0ull) | (k.dyn_heap_arena1 ? 16ull : 0ull);
             const uint64_t h = hash_combine64(splitmix64((flags << 32) | (uint64_t{k.ro_pack_direct} << 16) | k.ro_pack_visibility), k.st_spill_visibility);
             return static_cast<size_t>(hash_combine64(h, k.mesh_spec));
         }

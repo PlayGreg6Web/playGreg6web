@@ -1039,7 +1039,7 @@ public:
     // recently used home goes even if recent, #663 / #2419). Wide raw root homes (N2) have their own budget.
     static constexpr size_t kStorageRelocationSoftEntries = 512;
     static constexpr size_t kStorageRelocationHardEntries = 65536;
-    static constexpr uint64_t kRawRootWideBudgetBytes = uint64_t{1} << 30;
+    static constexpr uint64_t kRawRootWideBudgetBytes = uint64_t{1536u} << 20;
     static constexpr uint64_t kStorageRelocationHardBytes = (uint64_t{1} << 30) + kRawRootWideBudgetBytes;
     reloc_policy::RelocPolicyStatsSnapshot reloc_policy_stats() const noexcept { return reloc_policy_stats_.snapshot(); }
     void reset_reloc_policy_stats() noexcept { reloc_policy_stats_.reset(); }

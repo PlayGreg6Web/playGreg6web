@@ -492,9 +492,11 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
     }
 
     const uint32_t box_count = static_cast<uint32_t>(scratch.collapse_stack.size());
+    const uint32_t leaf_slots = is_tlas ? kInstanceNodeSlots : 1u;
+    const uint32_t leaf_dwords = leaf_slots * kNodeGranularityDwords;
     const uint64_t box_slot_base64 = 1ull;  // slot 0 = 64-byte header
     const uint64_t elements_slot_base64 = box_slot_base64 + static_cast<uint64_t>(box_count) * box_slots;
-    const uint64_t parent_slot_base64 = elements_slot_base64 + count;
+    const uint64_t parent_slot_base64 = elements_slot_base64 + static_cast<uint64_t>(count) * leaf_slots;
     // Header byte offsets (elements_offset_bytes, parent_table_offset_bytes) are uint32_t in
     // 64-byte slot units, so total node slots must stay strictly < 2^26 (4 GiB) and aligned_bytes
     // must fit in uint32_t without wrapping.
@@ -506,8 +508,8 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
     const uint32_t box_slot_base = static_cast<uint32_t>(box_slot_base64);
     const uint32_t elements_slot_base = static_cast<uint32_t>(elements_slot_base64);
     const uint32_t parent_slot_base = static_cast<uint32_t>(parent_slot_base64);
-    const uint32_t total_node_slots = parent_slot_base;  // slots 0..parent_slot_base-1
-    const uint32_t parent_table_dwords = total_node_slots;
+    // Indexed by `slot - box_slot_base` (matches console shader `dw14 + ((ptr>>3) - (dw13>>6))*4`).
+    const uint32_t parent_table_dwords = parent_slot_base - box_slot_base;
     const uint64_t raw_bytes =
         static_cast<uint64_t>(parent_slot_base) * kNodeGranularityBytes +
         static_cast<uint64_t>(parent_table_dwords) * 4u;
@@ -545,7 +547,7 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
 
     // Pack every leaf / instance element at its deterministic original index slot.
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t* dst = out.dwords.data() + out.elements_offset_dwords + static_cast<size_t>(i) * kNodeGranularityDwords;
+        uint32_t* dst = out.dwords.data() + out.elements_offset_dwords + static_cast<size_t>(i) * leaf_dwords;
         pack_leaf(i, dst);
     }
 
@@ -562,10 +564,10 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
         Aabb child_bounds[4] = {Aabb::empty(), Aabb::empty(), Aabb::empty(), Aabb::empty()};
 
         if (bn.left == kNoChild) {
-            const uint32_t elem_slot = elements_slot_base + bn.prim_index;
+            const uint32_t elem_slot = elements_slot_base + bn.prim_index * leaf_slots;
             child_ptrs[0] = make_node_ptr(elem_slot, leaf_kind);
             child_bounds[0] = scratch.prim_aabbs[bn.prim_index];
-            parent_table[elem_slot] = this_ptr;
+            parent_table[elem_slot - box_slot_base] = this_ptr;
         } else {
             uint32_t ch[4] = {bn.left, bn.right, kNoChild, kNoChild};
             uint32_t n_ch = 2u;
@@ -591,14 +593,14 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
                 const BuildScratch::BinNode& cb = scratch.bin_nodes[ch[k]];
                 child_bounds[k] = cb.bounds;
                 if (cb.left == kNoChild) {
-                    const uint32_t elem_slot = elements_slot_base + cb.prim_index;
+                    const uint32_t elem_slot = elements_slot_base + cb.prim_index * leaf_slots;
                     child_ptrs[k] = make_node_ptr(elem_slot, leaf_kind);
-                    parent_table[elem_slot] = this_ptr;
+                    parent_table[elem_slot - box_slot_base] = this_ptr;
                 } else {
                     const uint32_t c_box = next_child_box++;
                     const uint32_t c_slot = box_slot_base + c_box * box_slots;
                     child_ptrs[k] = make_node_ptr(c_slot, box_kind);
-                    parent_table[c_slot] = this_ptr;
+                    parent_table[c_slot - box_slot_base] = this_ptr;
                 }
             }
         }
@@ -643,7 +645,7 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
                     }
                     child_bounds[k] = merged;
                 } else {
-                    const uint32_t orig_idx = c_slot - elements_slot_base;
+                    const uint32_t orig_idx = (c_slot - elements_slot_base) / leaf_slots;
                     child_bounds[k] = scratch.prim_aabbs[orig_idx];
                 }
             }
@@ -682,9 +684,10 @@ bool validate_refit_layout(uint32_t count, bool is_tlas, const BvhStructure& bvh
         return false;
     }
     const uint32_t box_dwords = (bvh.box_format == BoxFormat::Box32) ? kBox32NodeDwords : kBox16NodeDwords;
+    const uint32_t leaf_dwords = is_tlas ? kInstanceNodeDwords : kTriNodeDwords;
     if (static_cast<uint64_t>(bvh.box_offset_dwords) + static_cast<uint64_t>(bvh.box_count) * box_dwords >
             bvh.dwords.size() ||
-        static_cast<uint64_t>(bvh.elements_offset_dwords) + static_cast<uint64_t>(count) * kNodeGranularityDwords >
+        static_cast<uint64_t>(bvh.elements_offset_dwords) + static_cast<uint64_t>(count) * leaf_dwords >
             bvh.dwords.size()) {
         return false;
     }
@@ -743,10 +746,11 @@ bool refit_4wide_common(uint32_t count, bool is_tlas, RefitScratch& scratch, Bvh
                 child_bounds[k] = scratch.box_aabbs[c_box];
             } else {
                 const bool valid_leaf = is_tlas ? (c_kind == kNodeKindInstance) : (c_kind < 4u);
-                if (!valid_leaf || c_slot < elements_slot_base) {
+                const uint32_t leaf_slots = is_tlas ? kInstanceNodeSlots : 1u;
+                if (!valid_leaf || c_slot < elements_slot_base || ((c_slot - elements_slot_base) % leaf_slots) != 0u) {
                     return false;
                 }
-                const uint32_t orig_idx = c_slot - elements_slot_base;
+                const uint32_t orig_idx = (c_slot - elements_slot_base) / leaf_slots;
                 if (orig_idx >= count) return false;
                 child_bounds[k] = scratch.leaf_aabbs[orig_idx];
             }
@@ -1255,12 +1259,15 @@ void pack_triangle_node(const Triangle& tri, uint32_t out_dwords[16]) {
     out_dwords[6] = f_bits(tri.v2.x);
     out_dwords[7] = f_bits(tri.v2.y);
     out_dwords[8] = f_bits(tri.v2.z);
-    // Unused vertices 3 and 4 carry primitive/geometry metadata (docs/RAYTRACING_DESIGN.md §2).
-    out_dwords[9] = tri.primitive_id;
-    out_dwords[10] = tri.geometry_id;
+    // Console TriangleNode metadata layout:
+    //   dw12 (+48): (geometry_id << 8) | geometry_flags (bit 0 = opaque)
+    //   dw13 (+52): primitive_id for tri0
+    //   dw15 (+60): triangle vertex selector for pg6_bvh_intersect
+    out_dwords[9] = 0u;
+    out_dwords[10] = 0u;
     out_dwords[11] = 0u;
-    out_dwords[12] = 0u;
-    out_dwords[13] = 0u;
+    out_dwords[12] = (tri.geometry_id << 8) | 1u;
+    out_dwords[13] = tri.primitive_id;
     out_dwords[14] = 0u;
     out_dwords[15] = kDefaultTriSelector;
 }
@@ -1333,11 +1340,11 @@ void pack_box16_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], u
     }
 }
 
-bool pack_instance_node(const InstanceDesc& inst, uint32_t out_dwords[16]) {
+bool pack_instance_node(const InstanceDesc& inst, uint32_t out_dwords[32]) {
     if (out_dwords == nullptr) return false;
     auto write_inactive = [&]() {
-        std::memset(out_dwords, 0, 16u * sizeof(uint32_t));
-        out_dwords[15] = kNoChild;
+        std::memset(out_dwords, 0, kInstanceNodeDwords * sizeof(uint32_t));
+        out_dwords[14] = kInstanceInactiveRoot;
     };
     if ((inst.blas_address & ~kAddressMask) != 0 || (inst.blas_address & 0xFFull) != 0) {
         write_inactive();
@@ -1354,35 +1361,58 @@ bool pack_instance_node(const InstanceDesc& inst, uint32_t out_dwords[16]) {
         write_inactive();
         return false;
     }
+    // Slot 0 (bytes 0..63): ObjectToWorld [tx,ty,tz, r0(0..2), r1(0..2), r2(0..2)] + metadata.
+    out_dwords[0] = f_bits(inst.transform[0][3]);
+    out_dwords[1] = f_bits(inst.transform[1][3]);
+    out_dwords[2] = f_bits(inst.transform[2][3]);
     for (uint32_t r = 0; r < 3u; ++r) {
-        for (uint32_t c = 0; c < 4u; ++c) {
-            out_dwords[r * 4u + c] = f_bits(inv[r][c]);
+        for (uint32_t c = 0; c < 3u; ++c) {
+            out_dwords[3u + r * 3u + c] = f_bits(inst.transform[r][c]);
         }
     }
     out_dwords[12] = (inst.instance_id & 0xFFFFFFu) | (static_cast<uint32_t>(inst.instance_mask) << 24);
     out_dwords[13] = (inst.hit_group_contribution & 0xFFFFFFu) | (static_cast<uint32_t>(inst.flags) << 24);
-    out_dwords[14] = static_cast<uint32_t>((inst.blas_address & kAddressMask) >> 8);
-    out_dwords[15] = inst.blas_root_node;
+    out_dwords[14] =
+        (inst.blas_root_node == kNoChild) ? kInstanceInactiveRoot : (inst.blas_root_node & kInstanceInactiveRoot);
+    out_dwords[15] = static_cast<uint32_t>((inst.blas_address & kAddressMask) >> 8);
+    // Slot 1 (bytes 64..127): WorldToObject [inv_tx,inv_ty,inv_tz, inv_r0(0..2), inv_r1(0..2), inv_r2(0..2)] + index.
+    out_dwords[16] = f_bits(inv[0][3]);
+    out_dwords[17] = f_bits(inv[1][3]);
+    out_dwords[18] = f_bits(inv[2][3]);
+    for (uint32_t r = 0; r < 3u; ++r) {
+        for (uint32_t c = 0; c < 3u; ++c) {
+            out_dwords[19u + r * 3u + c] = f_bits(inv[r][c]);
+        }
+    }
+    out_dwords[28] = inst.instance_index;
+    out_dwords[29] = 0u;
+    out_dwords[30] = 0u;
+    out_dwords[31] = 0u;
     return true;
 }
 
-PackedInstanceView unpack_instance_node(const uint32_t in_dwords[16]) {
+PackedInstanceView unpack_instance_node(const uint32_t in_dwords[32]) {
     PackedInstanceView v{};
+    v.inv_transform[0][3] = bits_f(in_dwords[16]);
+    v.inv_transform[1][3] = bits_f(in_dwords[17]);
+    v.inv_transform[2][3] = bits_f(in_dwords[18]);
     for (uint32_t r = 0; r < 3u; ++r) {
-        for (uint32_t c = 0; c < 4u; ++c) {
-            v.inv_transform[r][c] = bits_f(in_dwords[r * 4u + c]);
+        for (uint32_t c = 0; c < 3u; ++c) {
+            v.inv_transform[r][c] = bits_f(in_dwords[19u + r * 3u + c]);
         }
     }
+    v.instance_index = in_dwords[28];
     v.instance_id = in_dwords[12] & 0xFFFFFFu;
     v.instance_mask = static_cast<uint8_t>((in_dwords[12] >> 24) & 0xFFu);
     v.hit_group_contribution = in_dwords[13] & 0xFFFFFFu;
     v.flags = static_cast<uint8_t>((in_dwords[13] >> 24) & 0xFFu);
-    v.blas_address = (static_cast<uint64_t>(in_dwords[14]) << 8) & kAddressMask;
-    v.blas_root_node = in_dwords[15];
+    const uint32_t root30 = in_dwords[14] & kInstanceInactiveRoot;
+    v.blas_root_node = (root30 == kInstanceInactiveRoot) ? kNoChild : root30;
+    v.blas_address = (static_cast<uint64_t>(in_dwords[15]) << 8) & kAddressMask;
     return v;
 }
 
-PrebuildInfo compute_prebuild_info(uint32_t primitive_count, BoxFormat format, bool /*is_tlas*/) {
+PrebuildInfo compute_prebuild_info(uint32_t primitive_count, BoxFormat format, bool is_tlas) {
     PrebuildInfo info{};
     if (primitive_count == 0u) {
         info.result_bytes = kStructureAlignment;
@@ -1395,8 +1425,10 @@ PrebuildInfo compute_prebuild_info(uint32_t primitive_count, BoxFormat format, b
     const uint32_t max_boxes = primitive_count == 1u ? 1u : primitive_count - 1u;
     const uint64_t box_bytes = (format == BoxFormat::Box32) ? 128ull : 64ull;
     const uint64_t box_slots = box_bytes / kNodeGranularityBytes;
-    const uint64_t total_slots = 1ull + static_cast<uint64_t>(max_boxes) * box_slots + primitive_count;
-    const uint64_t parent_bytes = total_slots * 4ull;
+    const uint64_t leaf_slots = is_tlas ? kInstanceNodeSlots : 1ull;
+    const uint64_t total_slots = 1ull + static_cast<uint64_t>(max_boxes) * box_slots +
+                                 static_cast<uint64_t>(primitive_count) * leaf_slots;
+    const uint64_t parent_bytes = (total_slots - 1ull) * 4ull;
     const uint64_t raw_result = total_slots * kNodeGranularityBytes + parent_bytes;
 
     info.max_box_nodes = max_boxes;
@@ -1554,7 +1586,7 @@ bool refit_tlas(const InstanceDesc* instances, uint32_t count, RefitScratch& scr
     scratch.leaf_aabbs.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t* dst =
-            tlas.dwords.data() + tlas.elements_offset_dwords + static_cast<size_t>(i) * kNodeGranularityDwords;
+            tlas.dwords.data() + tlas.elements_offset_dwords + static_cast<size_t>(i) * kInstanceNodeDwords;
         if (pack_instance_node(instances[i], dst)) {
             scratch.leaf_aabbs[i] = instance_world_aabb(instances[i]);
         } else {
@@ -1651,7 +1683,7 @@ TraceHit trace_blas_impl(uint64_t base_addr, uint32_t root_node, Vec3 origin, Ve
                 best.u = bits_f(r.w[2]) / t_den;
                 best.v = bits_f(r.w[3]) / t_den;
                 best.front_face = front;
-                best.primitive_index = load((node_addr + 9ull * 4ull) & kAddressMask);
+                best.primitive_index = load((node_addr + 13ull * 4ull) & kAddressMask);
             }
         }
     }
@@ -1680,8 +1712,8 @@ TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origi
     make_bvh_desc(aligned_base, sort_boxes, desc);
     const Vec3 inv_dir = {safe_inv(dir.x), safe_inv(dir.y), safe_inv(dir.z)};
 
-    // Read elements_offset_bytes from TLAS header dw13 for instance_index calculation.
-    const uint32_t elements_offset_bytes = load((aligned_base + 13ull * 4ull) & kAddressMask);
+    // Read elements_offset_bytes from TLAS header dw10 for instance_index calculation.
+    const uint32_t elements_offset_bytes = load((aligned_base + 10ull * 4ull) & kAddressMask);
     const uint32_t elements_slot_base = elements_offset_bytes / kNodeGranularityBytes;
 
     constexpr uint32_t kInlineStackCap = 128;
@@ -1728,8 +1760,8 @@ TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origi
             const uint32_t slot = node_ptr_slot(node);
             const uint64_t inst_addr =
                 (aligned_base + (static_cast<uint64_t>(slot) << 6)) & kAddressMask;
-            uint32_t words[16];
-            for (uint32_t i = 0; i < 16u; ++i) {
+            uint32_t words[kInstanceNodeDwords];
+            for (uint32_t i = 0; i < kInstanceNodeDwords; ++i) {
                 words[i] = load((inst_addr + 4ull * i) & kAddressMask);
             }
             const PackedInstanceView inst = unpack_instance_node(words);
@@ -1757,7 +1789,8 @@ TraceHit trace_tlas(uint64_t tlas_base_addr, uint32_t tlas_root_node, Vec3 origi
                 best.v = sub.v;
                 best.front_face = sub.front_face;
                 best.primitive_index = sub.primitive_index;
-                best.instance_index = slot >= elements_slot_base ? (slot - elements_slot_base) : 0u;
+                best.instance_index =
+                    slot >= elements_slot_base ? ((slot - elements_slot_base) / kInstanceNodeSlots) : 0u;
                 best.instance_id = inst.instance_id;
                 best.hit_group_contribution = inst.hit_group_contribution;
             }
