@@ -18,7 +18,7 @@
 // WGSL from the local shader pack: it stays in OPFS or local run directories and is never committed. A first
 // launch has no profile list: a list shipped next to the shader pack (<pack>.prewarm.pg6w,
 // tools/pack_prewarm_list.py) tops up a missing or smaller one. Prewarm's shader modules are released as it goes
-// and a list that does not match the loaded pack is skipped (pipeline_warm_modules.js).
+// and a list that does not match the loaded pack is skipped or re-based (pipeline_warm_pack.js).
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6PipelineWarmList) and Node CommonJS.
 (function initPlayGta6PipelineWarmList(root) {
@@ -34,6 +34,8 @@
   const warmModules = loadSibling('PlayGta6PipelineWarmModules', './pipeline_warm_modules.js');
   // Request-time recording: per-run `use` of a pipeline, save priority under the cap (pipeline_warm_use.js).
   const warmUse = loadSibling('PlayGta6PipelineWarmUse', './pipeline_warm_use.js');
+  // The loaded list against the loaded shader pack: skip check and ROADMAP B1 re-base (pipeline_warm_pack.js).
+  const warmPack = loadSibling('PlayGta6PipelineWarmPack', './pipeline_warm_pack.js');
   const { WARM_VERSION, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_BGL, KIND_LAYOUT } = codec;
   const { encodeWarmList, encodeWarmListAsync, decodeWarmList, maybeGunzip } = codec;
 
@@ -237,6 +239,24 @@
     return hex32(fin1(HASH_OUT[0])) + hex32(fin2(HASH_OUT[1]));
   }
 
+  // hashDescriptor refOf for a parsed canonical JSON: {"$m"|"$b"|"$l": key} hashes like the GPU object it names.
+  function jsonRefHash(v, out) {
+    let ref = null;
+    for (const k in v) {
+      if (ref !== null || (k !== '$m' && k !== '$b' && k !== '$l') || typeof v[k] !== 'string') return false;
+      ref = k;
+    }
+    if (ref === null) return false;
+    out.tag = ref.charCodeAt(1);
+    out.key = v[ref];
+    return true;
+  }
+
+  // Pipeline key of a canonical pipeline JSON: the key the recorder gives the descriptor it was saved from.
+  function pipelineKeyOfJson(kind, json) {
+    return hashDescriptor(kind === KIND_COMPUTE ? '1' : '0', JSON.parse(json), jsonRefHash);
+  }
+
   // Lightweight pure-data descriptor copy used when recording a brand-new unique pipeline/layout:
   // avoids Object.keys().sort() and JSON.stringify on the hot frame, replaces GPU objects with
   // {"$m"|"$b"|"$l": key} tokens so no GPU objects are retained, and isolates from caller mutation.
@@ -412,6 +432,10 @@
       this._packCheckRun = null;
       this._packWaitMs = num(o.packWaitMs, DEFAULTS.packWaitMs);
       this._packChecks = []; // list sources ('list' | 'pack') not yet checked against the pack
+      this._rebaseSrcs = new Set(); // list sources whose modules are re-based onto the pack's WGSL
+      this._rebaseRun = null;
+      this._moduleRebase = new Map(); // list module key -> current pack module key (itself when unchanged)
+      this._moduleUsers = null; // list module key -> loaded pipelines still referencing it (while re-basing)
       this._gzip = typeof o.gzip === 'function' ? o.gzip : null; // gzip(bytes) off this thread
 
       // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON (or lazy info).
@@ -507,6 +531,7 @@
         firstPrewarmMs: null, lastPrewarmMs: null,
         saves: 0, savedEntries: 0, savedBytes: 0, saveError: null, deviceAttaches: 0,
         packMatch: null, packSkipped: 0, modulesCreated: 0, modulesRecreated: 0, modulesPeakLive: 0,
+        rebasedModules: 0, rebasedPipelines: 0, rebaseMerged: 0,
       };
     }
 
@@ -954,6 +979,7 @@
             this._schedule(this._pollMs * 10);
             return;
           }
+          if (this._rebaseSrcs.size > 0 && !this._rebaseAhead()) return;
           while (this._inFlight() < this._maxInFlight && this._queueHead < this._queue.length) {
             const key = this._queue[this._queueHead];
             this._queue[this._queueHead] = null;
@@ -985,35 +1011,6 @@
       this.stats.modulesPeakLive = Math.max(this.stats.modulesPeakLive, pool.stats.peakLive);
       this._session.modules = new warmModules.WarmModulePool({ maxLive: this._maxLiveModules });
       pool.clear();
-    }
-
-    // Skip a loaded list whose modules mostly differ from the loaded pack's WGSL (made by another translator).
-    // False until checked: waits for the pack index (at most packWaitMs after the start delay), then compares.
-    _checkPack(now) {
-      if (this._packCheckRun) return false;
-      const ready = this._packReady ? Boolean(this._packReady()) : false;
-      if (!ready && this._packReady && now - this._attachMs < this._startDelayMs + this._packWaitMs) return false;
-      const src = this._packChecks.shift();
-      if (!ready || !this._packWgsl) return this._packChecks.length === 0;
-      const loaded = [];
-      for (const e of this._pipelines.values()) if (e.src === src && e.state === 'queued') loaded.push(e);
-      this._packCheckRun = warmModules
-        .samplePackMatch(loaded, this._modules, this._modulePack, this._packWgsl)
-        .then((res) => {
-          if (res.share !== null) this.stats.packMatch = Math.round(res.share * 100);
-          if (res.ok || this._destroyed) return;
-          for (let i = 0; i < loaded.length; i += 1) if (loaded[i].state === 'queued') loaded[i].state = 'failed';
-          this.stats.packSkipped += loaded.length;
-          if (this._logger && typeof this._logger.warn === 'function') {
-            this._logger.warn(`[prewarm] list does not match this pack (${this.stats.packMatch}% of entries)`);
-          }
-        })
-        .catch(() => {})
-        .then(() => {
-          this._packCheckRun = null;
-          this._schedule(0);
-        });
-      return false;
     }
 
     // Recreate the modules / layouts of `json` with the original (unrecorded) device methods.
@@ -1405,6 +1402,7 @@
           `recorded=${s.recorded} unrecorded=${s.unrecordedAuto}/${s.unrecordedOther} ` +
           `titleCreates=${s.titleCreates} titlePending=${s.titlePending} ` +
           `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries} liveModules=${s.liveModules}` +
+          (s.rebasedPipelines > 0 ? ` rebased=${s.rebasedPipelines}/${s.rebasedModules}m` : '') +
           (s.saveError ? ` saveError=${s.saveError}` : '')
       );
     }
@@ -1417,6 +1415,7 @@
       this._layoutByKey.clear();
     }
   }
+  warmPack.install(PipelineWarmList.prototype, { warmModules, warmUse, pipelineKeyOfJson });
 
   // <pack>.prewarm.pg6w next to the shader pack (query / fragment dropped); null without a pack URL.
   function packPrewarmUrl(url) {
@@ -1485,7 +1484,7 @@
 
   const api = {
     WARM_VERSION, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_BGL, KIND_LAYOUT, DEFAULTS,
-    hashString, hashDescriptor, canonicalJson, encodeWarmList, encodeWarmListAsync, decodeWarmList,
+    hashString, hashDescriptor, pipelineKeyOfJson, canonicalJson, encodeWarmList, encodeWarmListAsync, decodeWarmList,
     PipelineWarmList, packPrewarmUrl, createWorkerAttacher,
   };
 
