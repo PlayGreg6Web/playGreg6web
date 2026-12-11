@@ -156,8 +156,11 @@ Arena::Arena(uint64_t capacity_bytes) { resize(capacity_bytes); }
 
 void Arena::resize(uint64_t capacity_bytes) {
     capacity_ = std::min(capacity_bytes, kMaxArenaBytes) / kArenaAlign * kArenaAlign;
-    arena_cap_[0] = std::min(capacity_, kMaxSingleArenaBytes);
-    arena_cap_[1] = capacity_ > kMaxSingleArenaBytes ? (capacity_ - kMaxSingleArenaBytes) : 0;
+    uint64_t rem = capacity_;
+    for (uint32_t i = 0; i < kArenaCount; ++i) {
+        arena_cap_[i] = std::min(rem, kMaxSingleArenaBytes);
+        rem -= arena_cap_[i];
+    }
     reset();
 }
 
@@ -419,7 +422,7 @@ void Arena::pack_meta(const uint32_t* heap_words, uint32_t heap_slots, std::vect
         r[0] = static_cast<uint32_t>(va);
         r[1] = static_cast<uint32_t>(va >> 32);
         r[2] = static_cast<uint32_t>(e.bytes);
-        r[3] = static_cast<uint32_t>(e.arena_offset) | (e.arena_index != 0 ? kArenaIdBit : 0u);
+        r[3] = encode_arena_offset(e.arena_index, e.arena_offset);
         r += kRangeDwords;
     }
 }
@@ -543,16 +546,23 @@ void twin_resolve(const std::vector<uint32_t>& meta, const uint32_t vs[4], uint3
 }
 
 uint32_t twin_load32(const std::vector<uint32_t>& arena_dwords, const uint32_t r[2], uint32_t byte_offset,
-                     const std::vector<uint32_t>* arena1_dwords) {
+                     const std::vector<uint32_t>* arena1_dwords, const std::vector<uint32_t>* arena2_dwords,
+                     const std::vector<uint32_t>* arena3_dwords) {
     if (r[1] < 4u || byte_offset > r[1] - 4u) {
         return 0u;
     }
-    const uint32_t arena_id = r[0] >> 31u;
-    const uint32_t idx = ((r[0] & 0x7fffffffu) + byte_offset) >> 2u;
-    if (arena_id == 0u) {
-        return idx < arena_dwords.size() ? arena_dwords[idx] : 0u;
+    const uint32_t arena_id = decode_arena_index(r[0]);
+    const uint32_t idx = ((r[0] & kArenaOffsetMask) + byte_offset) >> 2u;
+    switch (arena_id) {
+        case 0u:
+            return idx < arena_dwords.size() ? arena_dwords[idx] : 0u;
+        case 1u:
+            return (arena1_dwords != nullptr && idx < arena1_dwords->size()) ? (*arena1_dwords)[idx] : 0u;
+        case 2u:
+            return (arena2_dwords != nullptr && idx < arena2_dwords->size()) ? (*arena2_dwords)[idx] : 0u;
+        default:
+            return (arena3_dwords != nullptr && idx < arena3_dwords->size()) ? (*arena3_dwords)[idx] : 0u;
     }
-    return (arena1_dwords != nullptr && idx < arena1_dwords->size()) ? (*arena1_dwords)[idx] : 0u;
 }
 
 // Keep in step with the twins above and the layout constants in the header.
@@ -564,6 +574,8 @@ struct Pg6DynCtx {
 @group(3) @binding(25) var<storage, read> pg6_dyn_arena: array<u32>;
 @group(3) @binding(26) var<uniform> pg6_dyn_ctx: Pg6DynCtx;
 @group(3) @binding(27) var<storage, read> pg6_dyn_arena1: array<u32>;
+@group(3) @binding(28) var<storage, read> pg6_dyn_arena2: array<u32>;
+@group(3) @binding(29) var<storage, read> pg6_dyn_arena3: array<u32>;
 
 // Dword at byte_off past the table (or heap start) the stage's base `base_id` names; 0 outside the heap.
 fn pg6_dyn_word(base_id: u32, byte_off: u32) -> u32 {
@@ -622,18 +634,30 @@ fn pg6_dyn_resolve(vs: vec4<u32>) -> vec2<u32> {
 }
 
 // Dword at byte_off of a resolved buffer; 0 out of bounds (raw-buffer OOB semantics).
-// Bit 31 of r.x selects pg6_dyn_arena (0) vs pg6_dyn_arena1 (1); each arena is <= 512 MiB so
-// offset addition never carries into bit 31.
+// Bits 31:30 of r.x encode the 4 arenas (bit 31 = bit 0, bit 30 = bit 1); each arena is <= 512 MiB
+// so offset addition never carries into bit 30.
 fn pg6_dyn_load32(r: vec2<u32>, byte_off: u32) -> u32 {
-    let arena_id = r.x >> 31u;
-    let idx = ((r.x & 0x7fffffffu) + byte_off) >> 2u;
+    let arena_id = ((r.x >> 31u) & 1u) | ((r.x >> 29u) & 2u);
+    let idx = ((r.x & 0x3fffffffu) + byte_off) >> 2u;
     let ok = r.y >= 4u && byte_off <= r.y - 4u;
-    if (arena_id == 0u) {
-        let alen = arrayLength(&pg6_dyn_arena);
-        return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok && idx < alen);
+    switch (arena_id) {
+        case 0u: {
+            let alen = arrayLength(&pg6_dyn_arena);
+            return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok && idx < alen);
+        }
+        case 1u: {
+            let alen1 = arrayLength(&pg6_dyn_arena1);
+            return select(0u, pg6_dyn_arena1[min(idx, max(alen1, 1u) - 1u)], ok && idx < alen1);
+        }
+        case 2u: {
+            let alen2 = arrayLength(&pg6_dyn_arena2);
+            return select(0u, pg6_dyn_arena2[min(idx, max(alen2, 1u) - 1u)], ok && idx < alen2);
+        }
+        default: {
+            let alen3 = arrayLength(&pg6_dyn_arena3);
+            return select(0u, pg6_dyn_arena3[min(idx, max(alen3, 1u) - 1u)], ok && idx < alen3);
+        }
     }
-    let alen1 = arrayLength(&pg6_dyn_arena1);
-    return select(0u, pg6_dyn_arena1[min(idx, max(alen1, 1u) - 1u)], ok && idx < alen1);
 }
 )WGSL";
 

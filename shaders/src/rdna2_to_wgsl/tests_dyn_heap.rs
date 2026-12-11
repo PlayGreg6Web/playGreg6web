@@ -108,6 +108,8 @@ fn dyn_heap_lowers_word_and_buffer_loads_and_reflects_the_view() {
         DynHeapBinding::Arena,
         DynHeapBinding::Ctx,
         DynHeapBinding::Arena1,
+        DynHeapBinding::Arena2,
+        DynHeapBinding::Arena3,
     ] {
         let b = out
             .bindings
@@ -197,19 +199,19 @@ fn fits_limits_accounts_for_ro_pack_direct_and_mesh_output() {
         unresolved_reason: None,
         sample_type: None,
     };
-    let s12: Vec<_> = (0..12).map(mk_sb).collect();
-    // 12 storage + 1 ro_pack.direct + 3 dyn_heap = 16 -> fits for compute, overflows for mesh (+1 ms_out = 17).
-    assert!(fits_limits(&s12, 1, limits, false, false));
-    assert!(!fits_limits(&s12, 1, limits, true, false));
-    // 12 storage + 2 ro_pack.direct + 3 dyn_heap = 17 -> must reject (prevents layout_over_limit).
-    assert!(!fits_limits(&s12, 2, limits, false, false));
-    // 12 storage + 0 ro_pack.direct + 3 dyn_heap + 1 ms_out = 16 -> fits for mesh.
-    assert!(fits_limits(&s12, 0, limits, true, false));
-    // 7 storage + 3 dyn_heap + 6 rt_arena = 16 -> fits for RT+dyn_heap; 8 overflows (17).
-    let s7: Vec<_> = (0..7).map(mk_sb).collect();
-    let s8: Vec<_> = (0..8).map(mk_sb).collect();
-    assert!(fits_limits(&s7, 0, limits, false, true));
-    assert!(!fits_limits(&s8, 0, limits, false, true));
+    let s10: Vec<_> = (0..10).map(mk_sb).collect();
+    // 10 storage + 1 ro_pack.direct + 5 dyn_heap = 16 -> fits for compute, overflows for mesh (+1 ms_out = 17).
+    assert!(fits_limits(&s10, 1, limits, false, false));
+    assert!(!fits_limits(&s10, 1, limits, true, false));
+    // 10 storage + 2 ro_pack.direct + 5 dyn_heap = 17 -> must reject (prevents layout_over_limit).
+    assert!(!fits_limits(&s10, 2, limits, false, false));
+    // 10 storage + 0 ro_pack.direct + 5 dyn_heap + 1 ms_out = 16 -> fits for mesh.
+    assert!(fits_limits(&s10, 0, limits, true, false));
+    // 5 storage + 5 dyn_heap + 6 rt_arena = 16 -> fits for RT+dyn_heap; 6 overflows (17).
+    let s5: Vec<_> = (0..5).map(mk_sb).collect();
+    let s6: Vec<_> = (0..6).map(mk_sb).collect();
+    assert!(fits_limits(&s5, 0, limits, false, true));
+    assert!(!fits_limits(&s6, 0, limits, false, true));
 }
 
 #[test]

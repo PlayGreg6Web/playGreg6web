@@ -622,8 +622,8 @@ struct BootConfig {
     // (gpu/eager_pso.h, `[eager_pso]` hit / miss lines). Off by default; env PG6_EAGER_PSO=1 where no option does.
     bool eager_pso = false;
     // `ro_pack_uncapped`: copy packed read-only views up to 128 MiB instead of cutting them at 4 MiB
-    // (gpu/ro_pack_cap.h; default off, env PG6_RO_PACK_UNCAPPED=0|1).
-    bool ro_pack_uncapped = false;
+    // (gpu/ro_pack_cap.h; default on for lossless rendering, env PG6_RO_PACK_UNCAPPED=0|1).
+    bool ro_pack_uncapped = true;
     // `ro_pack_reuse`: leave out copies of ro_pack sets already built and unchanged (gpu/ro_pack_reuse.h;
     // default on; `"ro_pack_reuse": false` or env PG6_RO_PACK_REUSE=0 turns it off).
     bool ro_pack_reuse = true;

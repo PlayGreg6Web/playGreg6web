@@ -64,8 +64,8 @@ namespace playgta6::gpu::dyn_heap {
 
 struct Options {
     bool enabled = false;
-    // Budget across 2 WebGPU <= 512 MiB arenas (1024 MiB total; arena 1 stays 256 B until needed).
-    uint64_t arena_bytes = 1024ull << 20;
+    // Budget across 4 WebGPU <= 512 MiB arenas (2048 MiB total; arenas 1..3 stay 256 B until needed).
+    uint64_t arena_bytes = 2048ull << 20;
 };
 // Boot option `dynamic_descriptors` (and `dynamic_descriptors_mb`), process-wide.
 void configure(const Options& options);
@@ -85,9 +85,22 @@ struct Bindings {
     uint32_t arena = 0;
     uint32_t ctx = 0;
     uint32_t arena1 = 0;
+    uint32_t arena2 = 0;
+    uint32_t arena3 = 0;
     uint64_t meta_bytes = 0;
     uint64_t arena_bytes = 0;
     uint64_t arena1_bytes = 0;
+    uint64_t arena2_bytes = 0;
+    uint64_t arena3_bytes = 0;
+    uint32_t arena_id(uint32_t idx) const noexcept {
+        switch (idx) {
+            case 0u: return arena;
+            case 1u: return arena1;
+            case 2u: return arena2;
+            case 3u: return arena3;
+            default: return 0u;
+        }
+    }
     bool valid() const noexcept { return meta != 0 && arena != 0 && ctx != 0; }
 };
 

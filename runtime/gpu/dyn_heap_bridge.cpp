@@ -82,6 +82,14 @@ void DeviceState::ensure_buffers_locked(uint64_t meta_bytes_needed, CommandEncod
         buffers_.arena1_bytes = std::max<uint64_t>(arena_.arena_capacity(1), kArenaAlign);
         buffers_.arena1 = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.arena1_bytes);
     }
+    if (buffers_.arena2 == 0) {
+        buffers_.arena2_bytes = std::max<uint64_t>(arena_.arena_capacity(2), kArenaAlign);
+        buffers_.arena2 = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.arena2_bytes);
+    }
+    if (buffers_.arena3 == 0) {
+        buffers_.arena3_bytes = std::max<uint64_t>(arena_.arena_capacity(3), kArenaAlign);
+        buffers_.arena3 = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.arena3_bytes);
+    }
     if (buffers_.meta == 0 || buffers_.meta_bytes < meta_bytes_needed) {
         if (buffers_.meta != 0) {
             hooks_.retire(buffers_.meta);
@@ -181,7 +189,7 @@ void DeviceState::upload_guest_backed_copy_locked(const CopyOp& c, CommandEncode
     if (it == guest_span_by_id_.end()) {
         return;
     }
-    const uint32_t dst_arena = c.arena_index == 0u ? buffers_.arena : buffers_.arena1;
+    const uint32_t dst_arena = buffers_.arena_id(c.arena_index);
     if (dst_arena == 0u) {
         return;
     }
@@ -451,16 +459,15 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
     }
     want = std::min(want, budget);
     if (want > arena_.capacity()) {
-        const uint64_t old_cap0 = arena_.arena_capacity(0);
-        const uint64_t old_cap1 = arena_.arena_capacity(1);
+        const uint64_t old_cap[kArenaCount] = {arena_.arena_capacity(0), arena_.arena_capacity(1),
+                                               arena_.arena_capacity(2), arena_.arena_capacity(3)};
         arena_.resize(want);
-        if (buffers_.arena != 0 && arena_.arena_capacity(0) != old_cap0) {
-            hooks_.retire(buffers_.arena);
-            buffers_.arena = 0;
-        }
-        if (buffers_.arena1 != 0 && arena_.arena_capacity(1) != old_cap1) {
-            hooks_.retire(buffers_.arena1);
-            buffers_.arena1 = 0;
+        uint32_t* buf_ids[kArenaCount] = {&buffers_.arena, &buffers_.arena1, &buffers_.arena2, &buffers_.arena3};
+        for (uint32_t i = 0; i < kArenaCount; ++i) {
+            if (*buf_ids[i] != 0 && arena_.arena_capacity(i) != old_cap[i]) {
+                hooks_.retire(*buf_ids[i]);
+                *buf_ids[i] = 0;
+            }
         }
         ++counters_.arena_grows;
         ranges_dirty_ = true;
@@ -648,6 +655,8 @@ void DeviceState::sync_mirror_locked() {
     std::lock_guard lock(mirror_mutex_);
     mirror_arenas_[0] = buffers_.arena;
     mirror_arenas_[1] = buffers_.arena1;
+    mirror_arenas_[2] = buffers_.arena2;
+    mirror_arenas_[3] = buffers_.arena3;
     mirror_resident_.clear();
     arena_.for_each_resident([&](uint32_t id, uint32_t arena_index, uint64_t arena_offset, uint64_t bytes) {
         mirror_resident_.emplace(id, MirrorRange{arena_offset, bytes, arena_index});

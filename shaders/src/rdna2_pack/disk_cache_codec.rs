@@ -194,7 +194,7 @@ macro_rules! codec_unit_enum {
 }
 
 codec_unit_enum!(ShaderStage { Vertex = 1, Fragment = 2, Compute = 3 });
-codec_unit_enum!(DynHeapBinding { Meta = 0, Arena = 1, Ctx = 2, Arena1 = 3 });
+codec_unit_enum!(DynHeapBinding { Meta = 0, Arena = 1, Ctx = 2, Arena1 = 3, Arena2 = 4, Arena3 = 5 });
 codec_unit_enum!(RtAddressSourceKind { RootParam = 0, RootConstants = 1, UserData = 2 });
 codec_unit_enum!(SidecarBindingKind {
     Uniform = 0,

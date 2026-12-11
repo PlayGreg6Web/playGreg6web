@@ -1064,8 +1064,8 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
     if (has(src, "dyn_heap")) {
         const Json* v = src.get("dyn_heap");
         if (src.o.size() != 1) fail("dyn_heap source cannot be combined with other binding source fields", path);
-        const int part = !is_str(v) ? -1 : v->s == "meta" ? 0 : v->s == "arena" ? 1 : v->s == "ctx" ? 2 : v->s == "arena1" ? 3 : -1;
-        if (part < 0) fail("dyn_heap source must be \"meta\", \"arena\", \"ctx\" or \"arena1\"", path + ".dyn_heap");
+        const int part = !is_str(v) ? -1 : v->s == "meta" ? 0 : v->s == "arena" ? 1 : v->s == "ctx" ? 2 : v->s == "arena1" ? 3 : v->s == "arena2" ? 4 : v->s == "arena3" ? 5 : -1;
+        if (part < 0) fail("dyn_heap source must be \"meta\", \"arena\", \"ctx\", \"arena1\", \"arena2\" or \"arena3\"", path + ".dyn_heap");
         SourceInfo si{K::DynHeap};
         si.dyn_heap_part = static_cast<uint32_t>(part);
         return si;

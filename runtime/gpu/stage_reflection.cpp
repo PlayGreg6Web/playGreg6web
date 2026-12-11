@@ -1449,7 +1449,7 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                     *syn = true;
                     return false;
                 }
-                src->dyn_heap_part = part == "meta" ? 1u : part == "arena" ? 2u : part == "ctx" ? 3u : part == "arena1" ? 4u : 0u;
+                src->dyn_heap_part = part == "meta" ? 1u : part == "arena" ? 2u : part == "ctx" ? 3u : part == "arena1" ? 4u : part == "arena2" ? 5u : part == "arena3" ? 6u : 0u;
                 return true;
             }
             if (key == "index_chain" && (seen & (1u << 17)) == 0) {  // #2419, gpu/dyn_index_join.h
@@ -2795,7 +2795,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                     return true;
                                 }
                                 out->has_dyn_heap = true;
-                                if (psrc.dyn_heap_part == 4u) out->has_dyn_heap_arena1 = true;
+                                if (psrc.dyn_heap_part >= 4u) { out->has_dyn_heap_arena1 = true; out->dyn_heap_extra_arenas = std::max<uint8_t>(out->dyn_heap_extra_arenas, static_cast<uint8_t>(psrc.dyn_heap_part - 3u)); }
                                 return true;  // runtime-owned: not joined
                             }
                             if (psrc.is_object && psrc.ro_pack && !psrc.has_unresolved) {
@@ -4471,7 +4471,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     uint64_t failed_lane_indexed = 0;
     uint64_t shifted_stages = 0;
     bool rt_arena = false;
-    bool dyn_heap = false, dyn_heap_arena1 = false;
+    bool dyn_heap = false, dyn_heap_arena1 = false; uint8_t dyn_heap_extra = 0;
     bool dyn_heap_compute_only = true;
     std::vector<rt_residency::AddressSource> rt_sources;
     bool has_ro_pack = false;
@@ -4505,7 +4505,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
         if (st.reflection->has_dyn_heap) {
             dyn_heap = true;
-            dyn_heap_arena1 = dyn_heap_arena1 || st.reflection->has_dyn_heap_arena1;
+            dyn_heap_arena1 = dyn_heap_arena1 || st.reflection->has_dyn_heap_arena1; dyn_heap_extra = std::max<uint8_t>(dyn_heap_extra, std::max<uint8_t>(st.reflection->dyn_heap_extra_arenas, st.reflection->has_dyn_heap_arena1 ? 1u : 0u));
         }
         if (st.reflection->stage != ReflectedStage::Compute ||
             (st.visibility != 0 && st.visibility != GpuShaderStageBits::Compute)) {
@@ -4958,7 +4958,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             return false;
         }
         layout.dyn_heap = true;
-        layout.dyn_heap_arena1 = dyn_heap_arena1;
+        layout.dyn_heap_arena1 = dyn_heap_arena1; layout.dyn_heap_extra_arenas = dyn_heap_extra;
     }
     if (has_ro_pack) {
         if (layout.groups.size() > ro_pack::kBindGroup) {

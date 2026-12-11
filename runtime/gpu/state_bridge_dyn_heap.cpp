@@ -37,7 +37,8 @@ void StateBridgeDevice::retire_dyn_heap_buffer(uint32_t buffer_id) {
     std::vector<uint32_t> stale;
     runtime_group3_cache_.erase_if(
         [buffer_id](const RuntimeGroup3BindGroupKey& k) {
-            return k.dyn_meta == buffer_id || k.dyn_arena == buffer_id || k.dyn_arena1 == buffer_id;
+            return k.dyn_meta == buffer_id || k.dyn_arena == buffer_id || k.dyn_arena1 == buffer_id ||
+                   k.dyn_arena2 == buffer_id || k.dyn_arena3 == buffer_id;
         },
         &stale);
     // A list recorded before the swap may still bind them: both wait for it to execute.
@@ -85,6 +86,8 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
     ro_pack_pin_scratch_.push_back(out->arena);
     ro_pack_pin_scratch_.push_back(out->ctx);
     ro_pack_pin_scratch_.push_back(out->arena1);
+    ro_pack_pin_scratch_.push_back(out->arena2);
+    ro_pack_pin_scratch_.push_back(out->arena3);
     if (!dyn_copies_scratch_.empty()) {
         // The sources are buffers this list does not otherwise reference, so the title may release
         // one at any time. Pin them first, then drop the copies whose resource was released before
@@ -95,7 +98,7 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
             ro_pack_pin_scratch_.push_back(c.resource_id);
         }
         note_recorded_resources(ro_pack_pin_scratch_);
-        ro_pack_pin_scratch_.resize(4);
+        ro_pack_pin_scratch_.resize(6);
         dyn.confirm_copies(&dyn_copies_scratch_);
     }
     if (!dyn_copies_scratch_.empty()) {
@@ -104,7 +107,7 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
             // 16 MiB compute-copy chunking, no params-ring pressure, and open compute pass state
             // survives across the copy run (the executor ends/reopens the pass around copies).
             for (const dyn_heap::CopyOp& c : dyn_copies_scratch_) {
-                const uint32_t dst_arena = c.arena_index == 0u ? out->arena : out->arena1;
+                const uint32_t dst_arena = out->arena_id(c.arena_index);
                 if (c.bytes == 0u || c.resource_id == dst_arena || dst_arena == 0u) {
                     continue;
                 }
@@ -126,7 +129,7 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
             bool copy_dispatched = false;
             constexpr uint64_t kMaxDynCopyChunkBytes = 16000000ull;  // <= 62,500 workgroups (< 65,535 limit)
             for (const dyn_heap::CopyOp& c : dyn_copies_scratch_) {
-                const uint32_t dst_arena = c.arena_index == 0u ? out->arena : out->arena1;
+                const uint32_t dst_arena = out->arena_id(c.arena_index);
                 const uint32_t copy_bg = device_.ro_pack_copy_group(copy_pass, params_ring, c.resource_id,
                                                                     dst_arena, encoder_);
                 add_recorded_resource(copy_bg);  // at once: another recorder's LRU touch may evict it

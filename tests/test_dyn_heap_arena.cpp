@@ -229,10 +229,12 @@ void test_prelude_contract() {
     CHECK(s.find("@group(3) @binding(25) var<storage, read> pg6_dyn_arena") != std::string::npos);
     CHECK(s.find("@group(3) @binding(26) var<uniform> pg6_dyn_ctx") != std::string::npos);
     CHECK(s.find("@group(3) @binding(27) var<storage, read> pg6_dyn_arena1") != std::string::npos);
+    CHECK(s.find("@group(3) @binding(28) var<storage, read> pg6_dyn_arena2") != std::string::npos);
+    CHECK(s.find("@group(3) @binding(29) var<storage, read> pg6_dyn_arena3") != std::string::npos);
     CHECK(s.find("fn pg6_dyn_word(") != std::string::npos && s.find("fn pg6_dyn_resolve(") != std::string::npos &&
           s.find("fn pg6_dyn_load32(") != std::string::npos);
     CHECK(kBindGroup == 3 && kBindMeta == 24 && kBindArena == 25 && kBindCtx == 26 && kBindArena1 == 27 &&
-          kCtxBytes == 32);
+          kBindArena2 == 28 && kBindArena3 == 29 && kCtxBytes == 32);
     CHECK(std::string(skip_name(Skip::ArenaFull)) == "arena_full");
 }
 
@@ -279,6 +281,36 @@ void test_two_arena_spill_and_twin_load() {
     std::vector<uint32_t> arena1(64, 0u);
     arena1[16] = 0xDEADBEEFu;  // byte offset 64
     CHECK(twin_load32(arena0, r, 0, &arena1) == 0xDEADBEEFu);
+
+    // 4-arena (2 GiB) spill into arena 2 and arena 3 with backward-compatible bits 31:30 encoding.
+    Arena a4(2048ull << 20);
+    CHECK(a4.arena_capacity(0) == (512ull << 20) && a4.arena_capacity(1) == (512ull << 20) &&
+          a4.arena_capacity(2) == (512ull << 20) && a4.arena_capacity(3) == (512ull << 20));
+    const Resource want4[4] = {
+        {20, 0x400000000ull, 512ull << 20, 1},
+        {21, 0x500000000ull, 512ull << 20, 1},
+        {22, 0x600000000ull, 512ull << 20, 1},
+        {23, 0x700000000ull, 256ull << 20, 1},
+    };
+    Plan p4;
+    a4.plan(want4, 4, 1, &p4);
+    CHECK(p4.resident == 4 && p4.copies.size() == 4);
+    CHECK(p4.copies[0].arena_index == 0 && p4.copies[1].arena_index == 1 &&
+          p4.copies[2].arena_index == 2 && p4.copies[3].arena_index == 3);
+    std::vector<uint32_t> meta4;
+    a4.pack_meta(nullptr, 0, &meta4);
+    std::vector<uint32_t> arena2(64, 0u), arena3(64, 0u);
+    arena2[8] = 0xCAFEBABEu;
+    arena3[12] = 0xFEEDFACEu;
+    const uint32_t vs2[4] = {32u, 0x6u, 256u, 0x30000000u};
+    const uint32_t vs3[4] = {48u, 0x7u, 256u, 0x30000000u};
+    uint32_t r2[2]{}, r3[2]{};
+    twin_resolve(meta4, vs2, r2);
+    twin_resolve(meta4, vs3, r3);
+    CHECK(decode_arena_index(r2[0]) == 2u && (r2[0] & kArenaOffsetMask) == 32u);
+    CHECK(decode_arena_index(r3[0]) == 3u && (r3[0] & kArenaOffsetMask) == 48u);
+    CHECK(twin_load32(arena0, r2, 0, &arena1, &arena2, &arena3) == 0xCAFEBABEu);
+    CHECK(twin_load32(arena0, r3, 0, &arena1, &arena2, &arena3) == 0xFEEDFACEu);
     (void)want;
 }
 void test_raw_span_collection_and_clipping() {

@@ -43,6 +43,8 @@ struct Pg6DynCtx {
 @group(3) @binding(25) var<storage, read> pg6_dyn_arena: array<u32>;
 @group(3) @binding(26) var<uniform> pg6_dyn_ctx: Pg6DynCtx;
 @group(3) @binding(27) var<storage, read> pg6_dyn_arena1: array<u32>;
+@group(3) @binding(28) var<storage, read> pg6_dyn_arena2: array<u32>;
+@group(3) @binding(29) var<storage, read> pg6_dyn_arena3: array<u32>;
 
 // Dword at byte_off past the table (or heap start) the stage's base `base_id` names; 0 outside the heap.
 fn pg6_dyn_word(base_id: u32, byte_off: u32) -> u32 {
@@ -101,22 +103,34 @@ fn pg6_dyn_resolve(vs: vec4<u32>) -> vec2<u32> {
 }
 
 // Dword at byte_off of a resolved buffer; 0 out of bounds (raw-buffer OOB semantics).
-// Bit 31 of r.x selects pg6_dyn_arena (0) vs pg6_dyn_arena1 (1); each arena is <= 512 MiB so
-// offset addition never carries into bit 31.
+// Bits 31:30 of r.x encode the 4 arenas (bit 31 = bit 0, bit 30 = bit 1); each arena is <= 512 MiB
+// so offset addition never carries into bit 30.
 fn pg6_dyn_load32(r: vec2<u32>, byte_off: u32) -> u32 {
-    let arena_id = r.x >> 31u;
-    let idx = ((r.x & 0x7fffffffu) + byte_off) >> 2u;
+    let arena_id = ((r.x >> 31u) & 1u) | ((r.x >> 29u) & 2u);
+    let idx = ((r.x & 0x3fffffffu) + byte_off) >> 2u;
     let ok = r.y >= 4u && byte_off <= r.y - 4u;
-    if (arena_id == 0u) {
-        let alen = arrayLength(&pg6_dyn_arena);
-        return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok && idx < alen);
+    switch (arena_id) {
+        case 0u: {
+            let alen = arrayLength(&pg6_dyn_arena);
+            return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok && idx < alen);
+        }
+        case 1u: {
+            let alen1 = arrayLength(&pg6_dyn_arena1);
+            return select(0u, pg6_dyn_arena1[min(idx, max(alen1, 1u) - 1u)], ok && idx < alen1);
+        }
+        case 2u: {
+            let alen2 = arrayLength(&pg6_dyn_arena2);
+            return select(0u, pg6_dyn_arena2[min(idx, max(alen2, 1u) - 1u)], ok && idx < alen2);
+        }
+        default: {
+            let alen3 = arrayLength(&pg6_dyn_arena3);
+            return select(0u, pg6_dyn_arena3[min(idx, max(alen3, 1u) - 1u)], ok && idx < alen3);
+        }
     }
-    let alen1 = arrayLength(&pg6_dyn_arena1);
-    return select(0u, pg6_dyn_arena1[min(idx, max(alen1, 1u) - 1u)], ok && idx < alen1);
 }
 "#;
 
-/// One of the four dynamic descriptor heap view bindings (`runtime/gpu/dyn_heap_arena.h`).
+/// One of the six dynamic descriptor heap view bindings (`runtime/gpu/dyn_heap_arena.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DynHeapBinding {
     /// `@binding(24)` `pg6_dyn_meta`: header, heap words, VA ranges.
@@ -127,6 +141,10 @@ pub enum DynHeapBinding {
     Ctx,
     /// `@binding(27)` `pg6_dyn_arena1`: overflow resident buffer resources (arena 1, <= 512 MiB).
     Arena1,
+    /// `@binding(28)` `pg6_dyn_arena2`: overflow resident buffer resources (arena 2, <= 512 MiB).
+    Arena2,
+    /// `@binding(29)` `pg6_dyn_arena3`: overflow resident buffer resources (arena 3, <= 512 MiB).
+    Arena3,
 }
 
 impl DynHeapBinding {
@@ -136,6 +154,8 @@ impl DynHeapBinding {
             Self::Arena => "arena",
             Self::Ctx => "ctx",
             Self::Arena1 => "arena1",
+            Self::Arena2 => "arena2",
+            Self::Arena3 => "arena3",
         }
     }
 
@@ -145,6 +165,8 @@ impl DynHeapBinding {
             Self::Arena => 25,
             Self::Ctx => 26,
             Self::Arena1 => 27,
+            Self::Arena2 => 28,
+            Self::Arena3 => 29,
         }
     }
 
@@ -154,6 +176,8 @@ impl DynHeapBinding {
             "arena" => Some(Self::Arena),
             "ctx" => Some(Self::Ctx),
             "arena1" => Some(Self::Arena1),
+            "arena2" => Some(Self::Arena2),
+            "arena3" => Some(Self::Arena3),
             _ => None,
         }
     }
@@ -400,13 +424,15 @@ impl DynHeapPlan {
     }
 }
 
-/// The four runtime-provided bindings of a stage with a `dyn_heap` block.
+/// The six runtime-provided bindings of a stage with a `dyn_heap` block.
 pub(super) fn dyn_heap_bindings() -> Vec<WgslBindingInfo> {
     [
         (DynHeapBinding::Meta, "read-only-storage", "pg6_dyn_meta", None),
         (DynHeapBinding::Arena, "read-only-storage", "pg6_dyn_arena", None),
         (DynHeapBinding::Ctx, "uniform", "pg6_dyn_ctx", Some(32)),
         (DynHeapBinding::Arena1, "read-only-storage", "pg6_dyn_arena1", None),
+        (DynHeapBinding::Arena2, "read-only-storage", "pg6_dyn_arena2", None),
+        (DynHeapBinding::Arena3, "read-only-storage", "pg6_dyn_arena3", None),
     ]
     .into_iter()
     .map(|(part, kind, name, min_bytes)| WgslBindingInfo {
@@ -425,20 +451,20 @@ pub(super) fn dyn_heap_bindings() -> Vec<WgslBindingInfo> {
     .collect()
 }
 
-/// Reserves `dyn_heap`'s 3 storage + 1 uniform slots before binding compaction so `ro_pack`,
+/// Reserves `dyn_heap`'s 5 storage + 1 uniform slots before binding compaction so `ro_pack`,
 /// `ro_pack.direct`, and UB promotion leave headroom for group 3 without overflowing or falling back.
 pub(super) const fn compact_limits(limits: StageBindingLimits, active: bool) -> StageBindingLimits {
     if !active {
         return limits;
     }
     StageBindingLimits {
-        max_storage_buffers: limits.max_storage_buffers.saturating_sub(3),
+        max_storage_buffers: limits.max_storage_buffers.saturating_sub(5),
         max_uniform_buffers: limits.max_uniform_buffers.saturating_sub(1),
         ..limits
     }
 }
 
-/// `true` when the stage still fits `limits` once the four bindings (plus `ms_out` when mesh,
+/// `true` when the stage still fits `limits` once the six bindings (plus `ms_out` when mesh,
 /// `rt_arena` when RT, and any `ro_pack.direct` alternates emitted outside `bindings`) are added.
 pub(super) fn fits_limits(
     bindings: &[WgslBindingInfo],
@@ -457,7 +483,7 @@ pub(super) fn fits_limits(
     } else {
         0
     };
-    storage + ro_pack_direct_count + 3 + usize::from(has_mesh_output) + rt_storage
+    storage + ro_pack_direct_count + 5 + usize::from(has_mesh_output) + rt_storage
         <= limits.max_storage_buffers
         && uniform < limits.max_uniform_buffers
 }
