@@ -191,7 +191,7 @@ fn scan_insts_for_sample_evidence(
                     };
                 if is_tracked(tracked, eff_s0) || is_tracked(tracked, eff_s1) {
                     match *op {
-                        0x00 | 0x01 => {
+                        0x00 | 0x01 | 0x16 | 0x1A => {
                             add_reg(tracked, tracked_count, *vdst);
                             continue;
                         }
@@ -200,6 +200,9 @@ fn scan_insts_for_sample_evidence(
                                 || is_float_sign_mask_lit(eff_s1, eff_lit)
                             {
                                 ev.record(ScalarClass::Float, true);
+                            } else {
+                                add_reg(tracked, tracked_count, *vdst);
+                                continue;
                             }
                         }
                         _ => ev.record(classify_vop2_fixed(*op), true),
@@ -213,7 +216,7 @@ fn scan_insts_for_sample_evidence(
                     || is_tracked(tracked, *src2);
                 if reads {
                     match *op {
-                        0x100..=0x101 | 0x181 => {
+                        0x100..=0x101 | 0x116 | 0x11A | 0x181 => {
                             add_reg(tracked, tracked_count, *vdst);
                             continue;
                         }
@@ -224,6 +227,9 @@ fn scan_insts_for_sample_evidence(
                                     || is_float_sign_mask_lit(*src1, *literal)
                                 {
                                     ev.record(ScalarClass::Float, true);
+                                } else {
+                                    add_reg(tracked, tracked_count, *vdst);
+                                    continue;
                                 }
                             } else {
                                 ev.record(classify_vop2_fixed(v2), true);
@@ -584,6 +590,46 @@ mod tests {
         assert!(
             out.wgsl.contains("texture_3d<f32>"),
             "float texture zero-tested before v_mul_f32 must stay f32:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn infers_uint_through_bitwise_and_mask_to_shift() {
+        // image_load v4, v[0:2], s[4:11] dmask:0x1 dim:3d
+        // v_and_b32 v5, 0x1F, v4       (non-sign bitwise mask -> propagates tracking to v5)
+        // v_lshrrev_b32 v6, 2, v5      (logical shift -> propagates tracking to v6)
+        // v_add_nc_u32 v7, 1, v6       (strong Int consumer!)
+        // s_endpgm
+        let mimg = encode_mimg_load_3d(4, 0, 1, 0x1);
+        let v_and = encode_vop2(0x1B, 5, 4, 128 + 31); // inline constant 31 (0x1F)
+        let v_lshr = encode_vop2(0x16, 6, 5, 128 + 2); // v_lshrrev_b32 v6, 2, v5
+        let v_add = encode_vop2(0x25, 7, 6, 128 + 1); // v_add_nc_u32 v7, 1, v6
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[mimg[0], mimg[1], v_and, v_lshr, v_add, s_endpgm]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(
+            out.wgsl.contains("texture_3d<u32>"),
+            "expected static uint inference through v_and_b32 -> v_lshrrev_b32 -> v_add_nc_u32:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn float_sign_mask_in_v_and_b32_stays_f32() {
+        // image_load v4, v[0:2], s[4:11] dmask:0x1 dim:3d
+        // v_and_b32 v5, 0x7FFFFFFF, v4 (float abs mask -> strong Float evidence!)
+        // s_endpgm
+        let mimg = encode_mimg_load_3d(4, 0, 1, 0x1);
+        let v_and = encode_vop2(0x1B, 5, 4, 0xFF); // literal constant
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[mimg[0], mimg[1], v_and, 0x7FFF_FFFFu32, s_endpgm]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(
+            out.wgsl.contains("texture_3d<f32>"),
+            "float sign mask 0x7FFFFFFF must stay f32:\n{}",
             out.wgsl
         );
     }

@@ -212,10 +212,11 @@ void test_bridge_split_packets() {
         CHECK(five);
         CHECK(count_op(p, GpuOpcode::ReadbackBuffer) <= 1);
     }
-    {  // On, 2 commands: 16 slots each, kind 5 with params[6] = 16, 32 DispatchIndirect 256 bytes apart.
+    {  // On, 2 commands: 16 slots each, kind 5 with params[6] carrying (tag << 8) | 16, 32 DispatchIndirect 256 bytes apart.
         const std::vector<Packet> p = run_dispatch(true, 2, &ring);
         uint32_t params[8] = {};
-        CHECK(clamp_params(p, params) && params[5] == split::kClampKind && params[6] == 16u);
+        CHECK(clamp_params(p, params) && params[5] == split::kClampKind && (params[6] & 0xFFu) == 16u &&
+              (params[6] >> 8u) != 0u);
         CHECK(count_op(p, GpuOpcode::DispatchIndirect) == 32);
         std::vector<uint64_t> offsets;
         for (const Packet& x : p) {
@@ -249,7 +250,8 @@ void test_clamp_wgsl() {
     CHECK(w.find("fn split_dispatch(") != std::string::npos);
     CHECK(w.find("const MAX_SPLIT_GROUPS: u32 = 4194304u;") != std::string::npos);
     CHECK(split::kMaxSplitGroups == 4194304u);
-    CHECK(w.find("let slots = clamp(p.index_limit, 1u, 32u);") != std::string::npos);
+    CHECK(w.find("let slots = clamp(p.index_limit & 0xFFu, 1u, 32u);") != std::string::npos);
+    CHECK(w.find("let shader_tag = p.index_limit >> 8u;") != std::string::npos);
     CHECK(split::kMaxSlots == 32u);
     CHECK(bridge::indirect_clamp_wgsl_for_kind(split::kClampKind).find("const EXPECT_KIND: u32 = 5u;") !=
           std::string::npos);
@@ -273,12 +275,18 @@ void test_oversize_readback_throttling() {
         CHECK(!rb.poll_and_ready());
     }
 
-    // Complete readback #1: consumes and publishes counters, then throttles for 4096 calls.
+    // Complete readback #1: consumes and publishes counters + per-shader oversize table.
+    const uint64_t kHash = 0x1122334455667788ull;
+    const uint32_t tag = split::register_shader(kHash);
+    CHECK(tag != 0u);
+    CHECK(!split::shader_seen_oversize(kHash));
     auto* words = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dst_addr));
     words[0] = 3u;
     words[1] = 131072u;
     words[2] = 1u;
     words[3] = 2u;
+    words[4] = tag;
+    words[5] = 131072u;
     auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(done_addr));
     done->store(1u, std::memory_order_release);
 
@@ -286,9 +294,11 @@ void test_oversize_readback_throttling() {
         CHECK(!rb.poll_and_ready());
     }
     CHECK(rb.poll_and_ready());
+    CHECK(split::shader_seen_oversize(kHash));
     const std::string js = split::report_json();
     CHECK(js.find("\"oversize_commands\":3,") != std::string::npos);
     CHECK(js.find("\"readbacks\":1,") != std::string::npos);
+    CHECK(js.find("\"hash\":\"0x1122334455667788\",\"max_x\":131072") != std::string::npos);
 
     // Custom interval works and 0 clamps safely to 1.
     rb.set_interval(0u);

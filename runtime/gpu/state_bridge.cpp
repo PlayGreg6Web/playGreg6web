@@ -9427,8 +9427,9 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     } else if (e.kind == IndirectKind::DispatchMesh && mesh_pso_ != nullptr) {
         index_limit = mesh_pso_->output_.max_primitives * 3u;  // draw vertices per group
         group_limit = mesh_max_groups(mesh_pso_->output_);
-    } else if (split_slots != 0) {
-        index_limit = split_slots;
+    } else if (e.kind == IndirectKind::Dispatch) {
+        index_limit = indirect_split::pack_dispatch_index_limit(
+            compute_pso_ != nullptr ? compute_pso_->key_.cs_shader : 0ull, split_slots);
     }
     const uint32_t params[8] = {static_cast<uint32_t>(e.args_offset / 4u) + e.work_word,
                                 e.stride / 4u,

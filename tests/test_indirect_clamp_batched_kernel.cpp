@@ -332,7 +332,7 @@ void verify_wgsl_common(const std::string& wgsl, uint32_t expected_kind, bool is
     CHECK(!k2.empty());
     const size_t zero_if = k2.find("if (x == 0u || y == 0u || z == 0u)");
     const size_t else_tok = k2.find("} else {", zero_if);
-    const size_t note_call = k2.find("note_dispatch(rx, ry, rz, x, y, z);", zero_if);
+    const size_t note_call = k2.find("note_dispatch(rx, ry, rz, x, y, z, shader_tag);", zero_if);
     CHECK(zero_if != std::string_view::npos);
     CHECK(else_tok != std::string_view::npos && zero_if < else_tok);
     CHECK(note_call != std::string_view::npos && else_tok < note_call);

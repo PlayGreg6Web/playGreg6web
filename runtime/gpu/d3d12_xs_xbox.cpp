@@ -1446,9 +1446,29 @@ HResult Device::Slot132_unverified(uint32_t) {
     return kSOk;
 }
 
-HResult Device::RegisterPagePool_unverified(uint64_t, uint32_t, GuestPtr<uint64_t> handle) {
+namespace {
+std::mutex g_page_pool_mutex;
+std::unordered_map<uint64_t, uint64_t> g_page_pool_vas;
+
+uint64_t resolve_page_pool_va(uint64_t pool_arg) {
+    if (pool_arg == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_page_pool_mutex);
+    const auto it = g_page_pool_vas.find(pool_arg);
+    return it != g_page_pool_vas.end() ? it->second : pool_arg;
+}
+}  // namespace
+
+HResult Device::RegisterPagePool_unverified(uint64_t pool_va, uint32_t pool_pages, GuestPtr<uint64_t> handle) {
     const uint64_t h = 0x9000 + counter(xbox::Counter::PagePools) + 1;
     count(xbox::Counter::PagePools);
+    if (pool_va != 0) {
+        std::lock_guard<std::mutex> lock(g_page_pool_mutex);
+        g_page_pool_vas[h] = pool_va;
+    }
+    os::log("d3d12_xs: RegisterPagePool(slot 74): pool_va=" + hex(pool_va) +
+            " pages=" + std::to_string(pool_pages) + " handle=" + hex(h));
     if (!handle.is_null()) {
         handle.write(h);
     }
@@ -2031,8 +2051,18 @@ HResult CommandQueue::Slot31_UpdatePageMappings_unverified(com::CallContext& ctx
             ranges[i].entries[e] = {words[0], words[1], words[2]};
         }
     }
-    const auto result = os::xmem_windows::apply_gpu_page_mappings(ranges, pool_va, pool_pages);
+    const uint64_t effective_pool_va = resolve_page_pool_va(pool_va);
+    const auto result = os::xmem_windows::apply_gpu_page_mappings(ranges, effective_pool_va, pool_pages);
     device_->count(xbox::Counter::PageMappingsApplied);
+    static std::atomic<bool> s_logged_slot31{false};
+    if (!s_logged_slot31.exchange(true, std::memory_order_relaxed)) {
+        const uint64_t first_va = ranges.empty() ? 0u : ranges[0].gpu_va;
+        os::log("d3d12_xs: Slot31 first page-mapping update: raw_pool=" + hex(pool_va) +
+                " eff_pool=" + hex(effective_pool_va) + " pool_pages=" + std::to_string(pool_pages) +
+                " ranges=" + std::to_string(ranges.size()) + " first_gpu_va=" + hex(first_va) +
+                " mapped=" + std::to_string(result.mapped_pages) +
+                " outside=" + std::to_string(result.outside_window));
+    }
     if (result.outside_window != 0 || result.skipped_entries != 0) {
         device_->note_bad_argument("page-mapping update (queue slot 31): " + std::to_string(result.outside_window) +
                                    " pages outside a GPU window, " + std::to_string(result.skipped_entries) +

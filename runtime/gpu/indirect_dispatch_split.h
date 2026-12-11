@@ -37,8 +37,18 @@ inline constexpr uint32_t kClampKind = 5;
 //   1: the largest x of those
 //   2: dispatch commands whose emitted grid covers less than the record (work dropped)
 //   3: dispatch commands split into more than one slot
-inline constexpr uint32_t kStatsWords = 4;
+//   4..35: up to kMaxTrackedShaders pairs of (shader_tag, max_x) for offending shaders
+inline constexpr uint32_t kMaxTrackedShaders = 16;
+inline constexpr uint32_t kStatsWords = 4 + 2 * kMaxTrackedShaders;
 inline constexpr uint32_t kStatsBufferBytes = 256;
+static_assert(kStatsWords * 4u <= kStatsBufferBytes);
+
+// Assigns/returns a stable 1-based 24-bit tag for `shader_hash` (0 when hash == 0) and packs
+// `(tag << 8) | (split_slots & 0xFF)` into the dispatch clamp's `index_limit` word.
+uint32_t register_shader(uint64_t shader_hash);
+uint32_t pack_dispatch_index_limit(uint64_t shader_hash, uint32_t split_slots);
+// True once an async stats readback has observed `shader_hash` emitting an oversize dispatch.
+bool shader_seen_oversize(uint64_t shader_hash);
 // Diagnostic counter readback cadence (dispatch executions between readbacks). A readback ends the
 // open compute pass and breaks dispatch_clamp_batch_, so keep it low-overhead (~1/frame at 5.5k
 // dispatches/frame, #2419).

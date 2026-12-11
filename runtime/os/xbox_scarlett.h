@@ -449,6 +449,11 @@ bool xmem_write_physical_pages(const std::function<bool(size_t index, uint64_t* 
                                size_t len,
                                uint64_t first_offset = 0);
 
+// Reads `len` bytes at `offset` within the physical page mapped at `slot_va` (e.g. a streaming
+// page-pool slot `pool_va + pool_page * 64 KiB` referenced by the GPU page table). Works for both
+// native shared-zone pool views and Wasm64 deferred pool views.
+bool xmem_read_mapped_page(uint64_t slot_va, uint32_t offset, void* out, size_t len);
+
 // DirectStorage backing hooks (in-memory virtual file table + host read callback + HTTPFS fallback).
 using DStorageHostOpenCallback = std::function<int64_t(std::string_view normalized_path)>;
 using DStorageHostReadCallback =

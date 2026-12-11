@@ -38,8 +38,12 @@ constexpr uint32_t kGpuPageUnmapped = UINT32_MAX;
 
 struct GpuPageChunk {
     std::array<uint32_t, kGpuPageChunkEntries> pool_pages;
+    std::array<uint8_t, kGpuPageChunkEntries> pool_ids;
     uint16_t mapped_count = 0;
-    GpuPageChunk() { pool_pages.fill(kGpuPageUnmapped); }
+    GpuPageChunk() {
+        pool_pages.fill(kGpuPageUnmapped);
+        pool_ids.fill(0);
+    }
 };
 
 struct State {
@@ -51,10 +55,14 @@ struct State {
     std::vector<AliasPair> pairs;
     std::map<uint64_t, AliasListener> listeners;
     uint64_t next_listener = 1;
+    std::vector<uint64_t> pool_bases{0};  // pool_id -> pool_va (0 = unknown/unset)
     std::map<uint64_t, std::unique_ptr<GpuPageChunk>> gpu_page_chunks;  // (gpu_va >> 28) -> chunk
     uint64_t gpu_mapped_pages = 0;
     uint64_t gpu_mapping_updates = 0;
+    std::atomic<uint64_t> gpu_mapped_min_va{UINT64_MAX};
+    std::atomic<uint64_t> gpu_mapped_max_va{0};
     std::atomic<uint64_t> gpu_mapping_gen{0};
+    std::atomic<uint64_t> phys_write_gen{0};
     uint64_t gpu_mapping_kind_entries[4] = {};
     uint64_t gpu_mapping_repeated_single_runs = 0;
     uint64_t gpu_mapping_skipped_entries = 0;
@@ -269,13 +277,26 @@ void remove_alias_listener(uint64_t id) {
     s.listeners.erase(id);
 }
 
-PageMappingResult apply_gpu_page_mappings(std::span<const PageMappingRange> ranges, uint64_t, uint64_t pool_pages) {
+PageMappingResult apply_gpu_page_mappings(std::span<const PageMappingRange> ranges, uint64_t pool_va, uint64_t pool_pages) {
     PageMappingResult r;
     std::vector<std::pair<uint64_t, uint64_t>> dirty_cpu_ranges;
     {
         State& s = state();
         std::unique_lock<std::shared_mutex> lock(s.mutex);
         ++s.gpu_mapping_updates;
+        uint8_t pool_id = 0;
+        if (pool_va != 0) {
+            for (size_t i = 1; i < s.pool_bases.size(); ++i) {
+                if (s.pool_bases[i] == pool_va) {
+                    pool_id = static_cast<uint8_t>(i);
+                    break;
+                }
+            }
+            if (pool_id == 0 && s.pool_bases.size() < 256u) {
+                pool_id = static_cast<uint8_t>(s.pool_bases.size());
+                s.pool_bases.push_back(pool_va);
+            }
+        }
         Window cached_win{};
         bool has_cached_win = false;
         AliasPair cached_pair{};
@@ -341,6 +362,7 @@ PageMappingResult apply_gpu_page_mappings(std::span<const PageMappingRange> rang
                         }
                         if (cached_chunk != nullptr && cached_chunk->pool_pages[entry_idx] != kGpuPageUnmapped) {
                             cached_chunk->pool_pages[entry_idx] = kGpuPageUnmapped;
+                            cached_chunk->pool_ids[entry_idx] = 0;
                             --cached_chunk->mapped_count;
                             --s.gpu_mapped_pages;
                             if (cached_chunk->mapped_count == 0) {
@@ -370,6 +392,14 @@ PageMappingResult apply_gpu_page_mappings(std::span<const PageMappingRange> rang
                         ++s.gpu_mapped_pages;
                     }
                     cached_chunk->pool_pages[entry_idx] = static_cast<uint32_t>(pool_page);
+                    cached_chunk->pool_ids[entry_idx] = pool_id;
+                    const uint64_t page_end = page_va + kWindowPageSize;
+                    if (page_va < s.gpu_mapped_min_va.load(std::memory_order_relaxed)) {
+                        s.gpu_mapped_min_va.store(page_va, std::memory_order_release);
+                    }
+                    if (page_end > s.gpu_mapped_max_va.load(std::memory_order_relaxed)) {
+                        s.gpu_mapped_max_va.store(page_end, std::memory_order_release);
+                    }
                     ++r.mapped_pages;
                     note_dirty_gpu_page(page_va);
                 }
@@ -396,6 +426,14 @@ uint64_t gpu_mapping_generation() {
     return state().gpu_mapping_gen.load(std::memory_order_acquire);
 }
 
+void note_physical_page_write() {
+    state().phys_write_gen.fetch_add(1, std::memory_order_release);
+}
+
+uint64_t physical_page_write_generation() {
+    return state().phys_write_gen.load(std::memory_order_acquire);
+}
+
 int64_t gpu_page_pool_index(uint64_t gpu_va) {
     State& s = state();
     std::shared_lock<std::shared_mutex> lock(s.mutex);
@@ -406,6 +444,75 @@ int64_t gpu_page_pool_index(uint64_t gpu_va) {
     }
     const uint32_t idx = cit->second->pool_pages[static_cast<size_t>((page_va >> 16) & (kGpuPageChunkEntries - 1))];
     return idx == kGpuPageUnmapped ? -1 : static_cast<int64_t>(idx);
+}
+
+bool lookup_gpu_page(uint64_t gpu_va, GpuPageMapping* out) {
+    State& s = state();
+    std::shared_lock<std::shared_mutex> lock(s.mutex);
+    const uint64_t page_va = gpu_va & ~(kWindowPageSize - 1);
+    auto cit = s.gpu_page_chunks.find(page_va >> kGpuPageChunkShift);
+    if (cit == s.gpu_page_chunks.end()) {
+        return false;
+    }
+    const size_t entry_idx = static_cast<size_t>((page_va >> 16) & (kGpuPageChunkEntries - 1));
+    const uint32_t pool_page = cit->second->pool_pages[entry_idx];
+    if (pool_page == kGpuPageUnmapped) {
+        return false;
+    }
+    const uint8_t pool_id = cit->second->pool_ids[entry_idx];
+    if (out != nullptr) {
+        out->pool_va = pool_id < s.pool_bases.size() ? s.pool_bases[pool_id] : 0;
+        out->pool_page = pool_page;
+    }
+    return true;
+}
+
+uint64_t gpu_page_backing_va(uint64_t gpu_va) {
+    GpuPageMapping m{};
+    if (!lookup_gpu_page(gpu_va, &m) || m.pool_va == 0) {
+        return 0;
+    }
+    return m.pool_va + uint64_t{m.pool_page} * kWindowPageSize;
+}
+
+bool has_gpu_page_mappings_in_range(uint64_t gpu_va, uint64_t len) {
+    if (gpu_va == 0 || len == 0) {
+        return false;
+    }
+    State& s = state();
+    const uint64_t end_va = len > UINT64_MAX - gpu_va ? UINT64_MAX : gpu_va + len;
+    const uint64_t min_va = s.gpu_mapped_min_va.load(std::memory_order_acquire);
+    const uint64_t max_va = s.gpu_mapped_max_va.load(std::memory_order_acquire);
+    if (min_va >= max_va || end_va <= min_va || gpu_va >= max_va) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> lock(s.mutex);
+    if (s.gpu_mapped_pages == 0) {
+        return false;
+    }
+    const uint64_t first_page = gpu_va & ~(kWindowPageSize - 1);
+    const uint64_t last_page = (end_va - 1u) & ~(kWindowPageSize - 1);
+    const uint64_t first_chunk = first_page >> kGpuPageChunkShift;
+    const uint64_t last_chunk = last_page >> kGpuPageChunkShift;
+    for (uint64_t ck = first_chunk; ck <= last_chunk; ++ck) {
+        auto cit = s.gpu_page_chunks.find(ck);
+        if (cit == s.gpu_page_chunks.end()) {
+            continue;
+        }
+        const uint64_t chunk_base = ck << kGpuPageChunkShift;
+        const uint64_t start_p = std::max(first_page, chunk_base);
+        const uint64_t stop_p = std::min(last_page, chunk_base + (uint64_t{kGpuPageChunkEntries - 1} << 16));
+        const size_t i0 = static_cast<size_t>((start_p >> 16) & (kGpuPageChunkEntries - 1));
+        const size_t i1 = static_cast<size_t>((stop_p >> 16) & (kGpuPageChunkEntries - 1));
+        const auto& pages = cit->second->pool_pages;
+        const auto& ids = cit->second->pool_ids;
+        for (size_t i = i0; i <= i1; ++i) {
+            if (pages[i] != kGpuPageUnmapped && ids[i] != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void note_cpu_window_mapping(int64_t delta_bytes) {
@@ -495,10 +602,14 @@ void reset_for_testing() {
     s.windows.clear();
     s.pairs.clear();
     s.listeners.clear();
+    s.pool_bases.assign(1, 0);
     s.gpu_page_chunks.clear();
     s.gpu_mapped_pages = 0;
     s.gpu_mapping_updates = 0;
+    s.gpu_mapped_min_va.store(UINT64_MAX, std::memory_order_release);
+    s.gpu_mapped_max_va.store(0, std::memory_order_release);
     s.gpu_mapping_gen.store(0, std::memory_order_release);
+    s.phys_write_gen.store(0, std::memory_order_release);
     for (uint64_t& n : s.gpu_mapping_kind_entries) {
         n = 0;
     }
