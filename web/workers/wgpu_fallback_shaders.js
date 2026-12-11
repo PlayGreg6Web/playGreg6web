@@ -1036,14 +1036,31 @@
 @group(3) @binding(20) var<storage, read> pg6_arena_dir: array<u32>;
 @group(3) @binding(21) var<storage, read_write> pg6_rt_stats: array<atomic<u32>>;
 
-// A non-resident access: bumps rt_fault (word 0) and logs the page for the runtime to make resident
-// (word 1 = log attempts, words 2..31 = faulting page + 1, first 30 only). rt_residency.h FaultTracker.
+// A non-resident access: bumps rt_fault (word 0) and records unique faulting pages into words
+// 2..31 via lock-free open addressing so waves faulting on the same page do not drown out other
+// missing pages (word 1 = unique/overflow attempts). rt_residency.h FaultTracker.
 fn pg6_fault(page: u32) {
     atomicAdd(&pg6_rt_stats[0], 1u);
-    let i = atomicAdd(&pg6_rt_stats[1], 1u);
-    if (i < 30u) {
-        atomicStore(&pg6_rt_stats[2u + i], page + 1u);
+    let tag = page + 1u;
+    let h = (page * 2654435761u) % 30u;
+    for (var probe = 0u; probe < 8u; probe = probe + 1u) {
+        let slot = 2u + ((h + probe) % 30u);
+        let cur = atomicLoad(&pg6_rt_stats[slot]);
+        if (cur == tag) {
+            return;
+        }
+        if (cur == 0u) {
+            let res = atomicCompareExchangeWeak(&pg6_rt_stats[slot], 0u, tag);
+            if (res.exchanged) {
+                atomicAdd(&pg6_rt_stats[1], 1u);
+                return;
+            }
+            if (res.old_value == tag) {
+                return;
+            }
+        }
     }
+    atomicAdd(&pg6_rt_stats[1], 1u);
 }
 
 // Resolves a 40-bit address through the two-level page directory once. Returns 0u on fault.
