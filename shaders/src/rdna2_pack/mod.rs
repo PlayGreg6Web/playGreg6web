@@ -17,6 +17,8 @@
 //! * Strictly sanitized JSON and text summaries (zero host paths, zero usernames, zero raw bytes).
 
 mod batch;
+mod disk_cache;
+mod disk_cache_codec;
 mod fssm_link;
 mod json;
 mod manifest;
@@ -31,6 +33,8 @@ mod wgpk_stream;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod disk_cache_tests;
 
 pub use crate::rdna2_to_wgsl::{MESH_COMPUTE_KEY_SALT, MeshOutputLayout, mesh_compute_pack_key};
 
@@ -39,6 +43,7 @@ pub use self::batch::{
     pack_rdna2_manifest, pack_rdna2_manifest_to_file, pack_rdna2_sources,
     pack_rdna2_sources_to_file,
 };
+pub use self::disk_cache::{ShaderCacheStats, ShaderDiskCache, TRANSLATOR_FINGERPRINT};
 pub use self::manifest::parse_pipeline_dump_manifest;
 pub use self::sample_type_hints::{
     SampleTypeHints, load_sample_type_hints_file, parse_sample_type_hints,

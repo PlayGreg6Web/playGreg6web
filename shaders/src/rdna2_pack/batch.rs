@@ -27,7 +27,7 @@ use super::manifest::{
     infer_manifest_rect_list_vs_ids, manifest_stage_pack_key, parse_pipeline_dump_manifest,
     prepare_manifest_stages, reject_missing_vs_output_pairs, translate_manifest_stage,
 };
-use super::storage_format_hints::translate_with_all_hints;
+use super::disk_cache::{StageTranslation, translate_stage_cached};
 use super::scan::{
     collect_directory_blobs_filtered, load_priority_hashes_file, override_to_stage,
     parse_filename_hint, stage_override_key,
@@ -739,29 +739,30 @@ pub(super) fn translate_blob_task(
     let storage_hinted = content_hash.and_then(|h| options.storage_format_hints.for_hash(h));
     let swizzle_hinted = content_hash.and_then(|h| options.swizzle_hints.get(&h));
 
-    match translate_with_all_hints(
+    match translate_stage_cached(
+        options.shader_cache.as_deref(),
         task.bytes,
         &translate_opts,
         sample_hinted,
         storage_hinted,
         swizzle_hinted,
     ) {
-        Ok(out) if out.naga_validated => {
+        StageTranslation::Validated(data) => {
             if let Some(max_wgsl) = options.max_wgsl_bytes
-                && out.wgsl.len() > max_wgsl
+                && data.wgsl.len() > max_wgsl
             {
                 TranslatedStageOutcome::Oversize {
-                    is_mesh: out.mesh_output.is_some(),
+                    is_mesh: data.mesh_output.is_some(),
                 }
             } else {
-                TranslatedStageOutcome::Translated(Box::new(TranslatedStageData::from_output(out)))
+                TranslatedStageOutcome::Translated(data)
             }
         }
-        Ok(_) => TranslatedStageOutcome::Failed {
+        StageTranslation::NotValidated => TranslatedStageOutcome::Failed {
             error: None,
             reason: "translated WGSL did not pass Naga validation".to_string(),
         },
-        Err(err) => TranslatedStageOutcome::Failed {
+        StageTranslation::Error(err) => TranslatedStageOutcome::Failed {
             error: None,
             reason: format!("RDNA2->WGSL translation failed: {err}"),
         },
