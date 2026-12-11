@@ -27,7 +27,7 @@ bool reset_undo_pages(uint8_t* p, uint64_t len);
 bool protect(uint8_t* p, uint64_t len, PageProtect protect);
 bool enforces_protection();
 #if defined(__EMSCRIPTEN__)
-// Grows the linear memory to the end of the guest pool (VirtualMemoryArena::presize_linear_memory).
+// Grows the linear memory to kLinearMemoryBootSize (VirtualMemoryArena::presize_linear_memory).
 bool presize_pool();
 #endif
 

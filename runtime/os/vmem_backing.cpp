@@ -2761,11 +2761,17 @@ uint64_t pool_end() {
     return align_down(max < kPoolLimit ? max : kPoolLimit, kAllocationGranularity);
 }
 
-// Grows linear memory to cover [0, end) (it never shrinks). With threads another thread may grow it
-// concurrently; emscripten_resize_heap then reports failure, so re-check the size.
+// Grows linear memory to cover [0, end) (it never shrinks), in whole kLinearMemoryGrowStep steps
+// (linear_memory_grow_target). With threads another thread may grow it concurrently;
+// emscripten_resize_heap then reports failure, so re-check the size.
 bool grow_heap_to(uint64_t end) {
     while (static_cast<uint64_t>(emscripten_get_heap_size()) < end) {
-        if (!emscripten_resize_heap(static_cast<size_t>(end)) &&
+        const uint64_t target = linear_memory_grow_target(
+            static_cast<uint64_t>(emscripten_get_heap_size()), end, pool_end());
+        if (target == 0) {
+            return false;
+        }
+        if (!emscripten_resize_heap(static_cast<size_t>(target)) &&
             static_cast<uint64_t>(emscripten_get_heap_size()) < end) {
             return false;
         }
@@ -2958,7 +2964,7 @@ extern "C" void* __wrap_sbrk(intptr_t increment) {
 namespace playgta6::os::backing {
 
 bool presize_pool() {
-    return grow_heap_to(pool_end());
+    return grow_heap_to(std::min(kLinearMemoryBootSize, pool_end()));
 }
 
 uint8_t* reserve(uint64_t size, uint64_t preferred) {
