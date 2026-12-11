@@ -8,10 +8,11 @@
 // most `maxLive` of them (least recently used dropped first, re-created if a later pipeline needs it), and
 // is cleared when prewarm finishes. The modules never enter the executor's shader-module LRU or the replay log.
 //
-// samplePackMatch: a list made with another translator shares no pipelines with the loaded pack, so its
-// pipelines would only queue useless compiles. Module entries carry the pack shader key (PG6W key1, recorded
-// from the executor's modules or stamped by tools/pack_prewarm_list.py); a sample of them is compared with the
-// pack's WGSL for that key, and a list that mostly differs is skipped.
+// samplePackMatch: module entries carry the pack shader key (PG6W key1: the RDNA2 code_identity, recorded from
+// the executor's modules or stamped by tools/pack_prewarm_list.py). A sample of them is looked up in the loaded
+// pack: a list whose keys mostly miss the pack (another game build) is skipped; a list whose keys resolve but
+// whose WGSL differs (made by another translator) is re-based onto the pack's WGSL (pipeline_warm_list.js
+// ROADMAP B1) instead of compiling stale shaders. packModuleCode is the WGSL the executor builds for pack WGSL.
 //
 // UMD: classic workers (importScripts -> globalThis.PlayGta6PipelineWarmModules) and Node CommonJS.
 (function initPlayGta6PipelineWarmModules(root) {
@@ -113,16 +114,28 @@
     return typeof code === 'string' ? code.split(SUBGROUP_DIAGNOSTIC).join('') : null;
   }
 
+  // The code the executor passes to createShaderModule for pack WGSL `wgsl` (wgpu_resource_shader_compile_ops.js).
+  function packModuleCode(wgsl) {
+    if (typeof wgsl !== 'string') return null;
+    const hdr = wgsl.length > 2048 ? wgsl.slice(0, 2048) : wgsl;
+    const sgPos = hdr.indexOf('enable subgroups;');
+    if (sgPos < 0 || hdr.indexOf('subgroup_uniformity') >= 0) return wgsl;
+    const sgIdx = sgPos + 'enable subgroups;'.length;
+    return wgsl.slice(0, sgIdx) + SUBGROUP_DIAGNOSTIC + wgsl.slice(sgIdx);
+  }
+
   /**
    * Share of a list's shader modules whose WGSL equals the loaded pack's WGSL for their pack key. Pack keys are
    * game shader hashes, so they survive a translator change; the WGSL (and every pipeline key) does not.
+   * `resolved` counts sampled keys the pack has: ok (the list is for this game build) when at least half resolve;
+   * `rebase` when some resolved module's WGSL differs (the list's WGSL must be re-based onto the pack).
    * @param {Iterable<{json: string}>} pipelines  queued pipeline entries of one list
    * @param {Map<string, string>} modules  module content key -> WGSL
    * @param {Map<string, string>} modulePack  module content key -> pack shader key (16 hex)
    * @param {(packKey: string) => Promise<string | null> | string | null} packWgsl  null when the key is absent
    * @param {number} [maxSamples]  modules compared, spread evenly over the list
-   * @returns {Promise<{sampled: number, matched: number, share: number | null, ok: boolean}>}
-   *   share null (ok) when no module carries a pack key.
+   * @returns {Promise<{sampled: number, matched: number, resolved: number, share: number | null, ok: boolean,
+   *   rebase: boolean}>} share null (ok) when no module carries a pack key.
    */
   async function samplePackMatch(pipelines, modules, modulePack, packWgsl, maxSamples = DEFAULT_PACK_SAMPLES) {
     const keyed = [];
@@ -139,6 +152,7 @@
     const n = Math.min(keyed.length, Math.max(1, Math.floor(maxSamples)));
     let sampled = 0;
     let matched = 0;
+    let resolved = 0;
     for (let i = 0; i < n; i += 1) {
       const key = keyed[Math.floor((i * keyed.length) / n)];
       let wgsl;
@@ -148,15 +162,18 @@
         continue; // fetch error: not counted
       }
       sampled += 1;
-      if (typeof wgsl === 'string' && normalizeWgsl(wgsl) === normalizeWgsl(modules.get(key))) matched += 1;
+      if (typeof wgsl !== 'string') continue;
+      resolved += 1;
+      if (normalizeWgsl(wgsl) === normalizeWgsl(modules.get(key))) matched += 1;
     }
     const share = sampled > 0 ? matched / sampled : null;
-    return { sampled, matched, share, ok: share === null || share >= MIN_PACK_SHARE };
+    const ok = sampled === 0 || resolved / sampled >= MIN_PACK_SHARE;
+    return { sampled, matched, resolved, share, ok, rebase: ok && matched < resolved };
   }
 
   const api = {
     DEFAULT_MAX_LIVE, MIN_PACK_SHARE, DEFAULT_PACK_SAMPLES, WarmModulePool, samplePackMatch, moduleRefs,
-    normalizePackKey, normalizeWgsl,
+    normalizePackKey, normalizeWgsl, packModuleCode,
   };
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;

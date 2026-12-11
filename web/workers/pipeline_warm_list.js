@@ -20,6 +20,13 @@
 // tools/pack_prewarm_list.py) tops up a missing or smaller one. Prewarm's shader modules are released as it goes
 // and a list that does not match the loaded pack is skipped (pipeline_warm_modules.js).
 //
+// ROADMAP B1: a translator change rewrites every shader's WGSL, and with it every module and pipeline key. The
+// pack key (key1: the RDNA2 code_identity) does not change, so a list whose modules resolve in the loaded pack
+// but carry other WGSL is re-based just ahead of prewarm: each module takes the pack's current WGSL (as the
+// executor builds it), and each pipeline's key is re-derived from its descriptor with the new module keys, so
+// the prewarmed pipeline is the one the title will create. Modules without a pack key, or whose key the pack
+// lacks, keep their recorded WGSL (exact-match fallback).
+//
 // UMD: classic workers (importScripts -> globalThis.PlayGta6PipelineWarmList) and Node CommonJS.
 (function initPlayGta6PipelineWarmList(root) {
   const loadSibling = (key, file) =>
@@ -66,6 +73,8 @@
   const SCRATCH_BGLS = [];
   const SCRATCH_DEPS = [];
   const SCRATCH_MODULE_KEYS = [];
+  const MODULE_REF_RE = /\{"\$m":"([0-9a-f]{16})"\}/g;
+  const REBASE_BATCH = 32; // queued pipelines whose modules are resolved against the pack per step
 
   const PIPELINE_METHODS = Object.freeze([
     ['createRenderPipeline', 'render', false],
@@ -235,6 +244,24 @@
     const ok = _hashValue(value, refOf, 0);
     hashStrLanes(ok ? HASH_OUT[0] : 0, ok ? HASH_OUT[1] : 0, prefix);
     return hex32(fin1(HASH_OUT[0])) + hex32(fin2(HASH_OUT[1]));
+  }
+
+  // hashDescriptor refOf for a parsed canonical JSON: {"$m"|"$b"|"$l": key} hashes like the GPU object it names.
+  function jsonRefHash(v, out) {
+    let ref = null;
+    for (const k in v) {
+      if (ref !== null || (k !== '$m' && k !== '$b' && k !== '$l') || typeof v[k] !== 'string') return false;
+      ref = k;
+    }
+    if (ref === null) return false;
+    out.tag = ref.charCodeAt(1);
+    out.key = v[ref];
+    return true;
+  }
+
+  // Pipeline key of a canonical pipeline JSON: the key the recorder gives the descriptor it was saved from.
+  function pipelineKeyOfJson(kind, json) {
+    return hashDescriptor(kind === KIND_COMPUTE ? '1' : '0', JSON.parse(json), jsonRefHash);
   }
 
   // Lightweight pure-data descriptor copy used when recording a brand-new unique pipeline/layout:
@@ -412,6 +439,10 @@
       this._packCheckRun = null;
       this._packWaitMs = num(o.packWaitMs, DEFAULTS.packWaitMs);
       this._packChecks = []; // list sources ('list' | 'pack') not yet checked against the pack
+      this._rebaseSrcs = new Set(); // list sources whose modules are re-based onto the pack's WGSL
+      this._rebaseRun = null;
+      this._moduleRebase = new Map(); // list module key -> current pack module key (itself when unchanged)
+      this._moduleUsers = null; // list module key -> loaded pipelines still referencing it (while re-basing)
       this._gzip = typeof o.gzip === 'function' ? o.gzip : null; // gzip(bytes) off this thread
 
       // Content tables shared by recorded and loaded entries: hash -> WGSL / canonical JSON (or lazy info).
@@ -507,6 +538,7 @@
         firstPrewarmMs: null, lastPrewarmMs: null,
         saves: 0, savedEntries: 0, savedBytes: 0, saveError: null, deviceAttaches: 0,
         packMatch: null, packSkipped: 0, modulesCreated: 0, modulesRecreated: 0, modulesPeakLive: 0,
+        rebasedModules: 0, rebasedPipelines: 0, rebaseMerged: 0,
       };
     }
 
@@ -954,6 +986,7 @@
             this._schedule(this._pollMs * 10);
             return;
           }
+          if (this._rebaseSrcs.size > 0 && !this._rebaseAhead()) return;
           while (this._inFlight() < this._maxInFlight && this._queueHead < this._queue.length) {
             const key = this._queue[this._queueHead];
             this._queue[this._queueHead] = null;
@@ -1001,6 +1034,7 @@
         .samplePackMatch(loaded, this._modules, this._modulePack, this._packWgsl)
         .then((res) => {
           if (res.share !== null) this.stats.packMatch = Math.round(res.share * 100);
+          if (res.rebase && !this._destroyed) this._startRebase(src);
           if (res.ok || this._destroyed) return;
           for (let i = 0; i < loaded.length; i += 1) if (loaded[i].state === 'queued') loaded[i].state = 'failed';
           this.stats.packSkipped += loaded.length;
@@ -1014,6 +1048,121 @@
           this._schedule(0);
         });
       return false;
+    }
+
+    _startRebase(src) {
+      this._rebaseSrcs.add(src);
+      if (this._moduleUsers !== null) return;
+      this._moduleUsers = new Map();
+      for (const e of this._pipelines.values()) {
+        if (!e.loaded || typeof e.json !== 'string') continue;
+        warmModules.moduleRefs(e.json, SCRATCH_MODULE_KEYS);
+        for (let i = 0; i < SCRATCH_MODULE_KEYS.length; i += 1) {
+          const m = SCRATCH_MODULE_KEYS[i];
+          this._moduleUsers.set(m, (this._moduleUsers.get(m) || 0) + 1);
+        }
+      }
+      SCRATCH_MODULE_KEYS.length = 0;
+    }
+
+    // ROADMAP B1: re-base the next queued pipelines of re-based lists before they are built. False while their
+    // modules' pack WGSL is being fetched (the tick is rescheduled when it arrives).
+    _rebaseAhead() {
+      if (this._rebaseRun) return false;
+      const missing = [];
+      const refs = [];
+      const end = Math.min(this._queue.length, this._queueHead + REBASE_BATCH);
+      for (let i = this._queueHead; i < end; i += 1) {
+        const key = this._queue[i];
+        const e = key !== null ? this._pipelines.get(key) : undefined;
+        if (!warmUse.prewarmable(e) || e.rebased || !this._rebaseSrcs.has(e.src)) continue;
+        warmModules.moduleRefs(e.json, refs);
+        let ready = true;
+        for (let r = 0; r < refs.length; r += 1) {
+          if (!this._modulePack.has(refs[r]) || this._moduleRebase.has(refs[r])) continue;
+          ready = false;
+          if (missing.indexOf(refs[r]) < 0) missing.push(refs[r]);
+        }
+        if (ready) this._rebaseEntry(i, key, e);
+      }
+      if (missing.length === 0) return true;
+      this._rebaseRun = Promise.all(missing.map((m) => this._rebaseModule(m))).then(() => {
+        this._rebaseRun = null;
+        this._schedule(0);
+      });
+      return false;
+    }
+
+    async _rebaseModule(m) {
+      let code = null;
+      try {
+        code = warmModules.packModuleCode(await this._packWgsl(this._modulePack.get(m)));
+      } catch (_) {
+        code = null; // fetch error: the recorded WGSL stays
+      }
+      if (this._destroyed) return;
+      const h = typeof code === 'string' ? this._hashModuleCode(code) : m;
+      if (h !== m) {
+        if (!this._modules.has(h)) {
+          this._modules.set(h, code);
+          this._moduleBytes += code.length;
+        }
+        this._modulePack.set(h, this._modulePack.get(m));
+        this.stats.rebasedModules += 1;
+      }
+      this._moduleRebase.set(m, h);
+    }
+
+    // Point queue slot `i` (pipeline `key`) at its re-based modules and its re-derived key.
+    _rebaseEntry(i, key, e) {
+      e.rebased = true;
+      const json = e.json.replace(MODULE_REF_RE, (ref, m) => {
+        const h = this._moduleRebase.get(m);
+        return h !== undefined && h !== m ? `{"$m":"${h}"}` : ref;
+      });
+      if (json === e.json) return;
+      let newKey;
+      try {
+        newKey = pipelineKeyOfJson(e.kind, json);
+      } catch (_) {
+        return;
+      }
+      const oldRefs = warmModules.moduleRefs(e.json);
+      const newRefs = warmModules.moduleRefs(json);
+      const pool = this._session && this._session.modules;
+      if (pool && pool.counted) {
+        pool.retain(newRefs);
+        pool.release(oldRefs);
+      }
+      for (let r = 0; r < oldRefs.length; r += 1) this._dropModuleUser(oldRefs[r]);
+      this.stats.rebasedPipelines += 1;
+      this._pipelines.delete(key);
+      this._revision += 1;
+      if (this._pipelines.has(newKey)) {
+        // The title (or another list) already has the re-based pipeline.
+        this._queue[i] = null;
+        this.stats.rebaseMerged += 1;
+        return;
+      }
+      e.json = json;
+      this._pipelines.set(newKey, e);
+      this._queue[i] = newKey;
+    }
+
+    // A re-based pipeline no longer uses list module `m`: drop the stale WGSL after its last loaded user.
+    _dropModuleUser(m) {
+      if (this._moduleUsers === null || this._moduleRebase.get(m) === m) return;
+      const left = (this._moduleUsers.get(m) || 1) - 1;
+      if (left > 0) {
+        this._moduleUsers.set(m, left);
+        return;
+      }
+      this._moduleUsers.delete(m);
+      const code = this._modules.get(m);
+      if (code === undefined) return;
+      this._modules.delete(m);
+      this._modulePack.delete(m);
+      this._moduleBytes -= code.length;
     }
 
     // Recreate the modules / layouts of `json` with the original (unrecorded) device methods.
@@ -1405,6 +1554,7 @@
           `recorded=${s.recorded} unrecorded=${s.unrecordedAuto}/${s.unrecordedOther} ` +
           `titleCreates=${s.titleCreates} titlePending=${s.titlePending} ` +
           `pausedMs=${Math.round(s.pausedMs)} saved=${s.savedEntries} liveModules=${s.liveModules}` +
+          (s.rebasedPipelines > 0 ? ` rebased=${s.rebasedPipelines}/${s.rebasedModules}m` : '') +
           (s.saveError ? ` saveError=${s.saveError}` : '')
       );
     }
@@ -1485,7 +1635,7 @@
 
   const api = {
     WARM_VERSION, KIND_RENDER, KIND_COMPUTE, KIND_MODULE, KIND_BGL, KIND_LAYOUT, DEFAULTS,
-    hashString, hashDescriptor, canonicalJson, encodeWarmList, encodeWarmListAsync, decodeWarmList,
+    hashString, hashDescriptor, pipelineKeyOfJson, canonicalJson, encodeWarmList, encodeWarmListAsync, decodeWarmList,
     PipelineWarmList, packPrewarmUrl, createWorkerAttacher,
   };
 

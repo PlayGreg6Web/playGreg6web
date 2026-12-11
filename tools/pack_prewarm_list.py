@@ -23,11 +23,13 @@ pipelines and 96 MiB of shader module source over the modules they reference. Pa
 pipelines are kept (a prefix of the union order). Modules, bind group layouts and pipeline layouts are
 written only when a kept pipeline references them.
 
-With `--pack` the list is checked against that pack first. Pipeline keys hash the WGSL, so a list saved with
-another translator shares no pipeline with the pack and would only queue useless compiles. A pipeline matches
-when one of its shader modules is byte-identical to a pack shader (ignoring the subgroup diagnostic the browser
-inserts); under 50% matching pipelines the tool refuses, `--force` writes the list anyway. Matched modules get
-their pack shader key in the entry's key1, so the browser can re-check the list against the pack it loads.
+With `--pack` the list is checked against that pack first. A pipeline matches when one of its shader modules
+is in the pack: by its pack shader key (key1, the RDNA2 code_identity the browser recorded; it survives a
+translator change, and the browser re-bases such a module onto the pack's current WGSL, ROADMAP B1), or else by
+byte-identical WGSL (ignoring the subgroup diagnostic the browser inserts). A list from another game build
+matches neither: under 50% matching pipelines the tool refuses, `--force` writes the list anyway. Modules
+matched by WGSL get their pack shader key in the entry's key1, so the browser can re-check the list against the
+pack it loads.
 
 The list holds WGSL and descriptors derived from the user's game: the output must stay next to the local
 shader pack (gitignored work/ or a path outside the repository). Writing to a tracked path is refused.
@@ -225,11 +227,14 @@ def _normalize_wgsl(code: bytes) -> bytes:
 
 
 def match_pack(entries: list[Entry], pack: Path) -> tuple[list[Entry], dict[str, int]]:
-    """Check the list's modules against the pack's WGSL; stamp matched modules' pack keys into key1.
+    """Check the list's modules against the pack; stamp modules matched by WGSL with their pack key in key1.
 
-    Returns (entries, stats): `matched` of `checked` pipelines (with module references) have a module whose
-    WGSL equals a pack shader's, and `match_pct` is their share (100 when nothing was checked).
+    Returns (entries, stats): `matched` of `checked` pipelines (with module references) have a module whose pack
+    key is in the pack or whose WGSL equals a pack shader's, and `match_pct` is their share (100 when nothing was
+    checked).
     """
+    toc = read_pack_toc(pack)
+    pack_keys = {key for key, _offset, _length in toc}
     wanted: dict[int, set[bytes]] = {}
     for e in entries:
         if e.kind == KIND_MODULE:
@@ -238,14 +243,18 @@ def match_pack(entries: list[Entry], pack: Path) -> tuple[list[Entry], dict[str,
                 wanted.setdefault(length, set()).add(norm)
     found: dict[bytes, int] = {}
     with pack.open("rb") as fh:
-        for key, offset, length in read_pack_toc(pack):
+        for key, offset, length in toc:
             if length not in wanted:
                 continue
             fh.seek(offset)
             norm = _normalize_wgsl(fh.read(length))
             if norm in wanted[length]:
                 found.setdefault(norm, key)
-    module_key = {e.key0: found.get(_normalize_wgsl(e.detail)) for e in entries if e.kind == KIND_MODULE}
+    module_key = {
+        e.key0: e.key1 if e.key1 in pack_keys else found.get(_normalize_wgsl(e.detail))
+        for e in entries
+        if e.kind == KIND_MODULE
+    }
     out = [
         e._replace(key1=module_key[e.key0]) if e.kind == KIND_MODULE and module_key.get(e.key0) is not None else e
         for e in entries

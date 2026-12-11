@@ -223,6 +223,21 @@ class PackMatchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual([e.key1 for e in written if e.kind == MODULE], [0, 0])
 
+    def test_list_from_an_older_translator_matches_by_pack_key(self):
+        # ROADMAP B1: the modules carry their pack keys (code_identity); the pack's WGSL for them changed.
+        entries = [e for e in ppl.parse_warm_list(warm_list(self.LIST))]
+        entries = [e._replace(key1=0x70 + i) if e.kind == MODULE else e for i, e in enumerate(entries)]
+        new_translator = synthetic_pack([(0x70, "@vertex fn v() { /* new */ }"), (0x71, "@fragment fn f() { /* new */ }")])
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "p.wgsl.pack"
+            pack.write_bytes(new_translator)
+            stamped, stats = ppl.match_pack(entries, pack)
+            self.assertEqual(stats, {"checked": 2, "matched": 2, "match_pct": 100})
+            self.assertEqual([e.key1 for e in stamped if e.kind == MODULE], [0x70, 0x71])
+            pack.write_bytes(synthetic_pack([(0x90, "@vertex fn v() { /* other build */ }")]))
+            _, stats = ppl.match_pack(entries, pack)
+            self.assertEqual(stats["match_pct"], 0, "pack keys of another game build do not match")
+
     def test_match_ignores_the_browser_subgroup_diagnostic_and_reads_v2_packs(self):
         entries = [e for e in ppl.parse_warm_list(warm_list(self.LIST))]
         entries[0] = entries[0]._replace(detail=b"enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n@vertex fn v() {}")
