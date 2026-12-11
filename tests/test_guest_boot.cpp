@@ -31,6 +31,7 @@
 #include "gpu/d3d12_xs_xbox.h"
 #include "gpu/present_pacing.h"
 #include "guest/boot.h"
+#include "guest/bink_skip.h"
 #include "wasm_boot.h"
 #include "guest/com_bridge.h"
 #include "guest/minidump.h"
@@ -2101,6 +2102,20 @@ void test_boot_options_and_report_sink() {
     CHECK(!cfg.report_sink && cfg.max_wall_ms == 300000);
     CHECK(cfg.bink_rate_log_ms == 0);
     CHECK(apply_boot_options_json("{\"bink_rate_log_ms\": 5000}", cfg) && cfg.bink_rate_log_ms == 5000);
+    CHECK(!cfg.bink_skip);
+    CHECK(apply_boot_options_json("{\"bink_skip\": true}", cfg) && cfg.bink_skip);
+    CHECK(apply_boot_options_json("{\"bink_skip\": 1}", cfg) && cfg.bink_skip);  // not a bool: unchanged
+    CHECK(apply_boot_options_json("{\"bink_skip\": false}", cfg) && !cfg.bink_skip);
+    {
+        // B4: bink_skip leaves a guest Bink2Scarlett.dll (any case, never modules[0]) out of the boot.
+        BootConfig m;
+        m.modules.resize(3);
+        m.modules[0].name = "game.exe";
+        m.modules[1].name = "BINK2SCARLETT.DLL";
+        m.modules[2].name = "msvcp140.dll";
+        CHECK(drop_bink_module(m) && m.modules.size() == 2 && m.modules[1].name == "msvcp140.dll");
+        CHECK(!drop_bink_module(m) && m.modules.size() == 2);
+    }
 
     // "probes": ';'-separated `--probe` specs for the browser boot, logged instead of written to a file.
     CHECK(cfg.probe_specs.empty() && !cfg.probe_to_log);

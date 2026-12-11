@@ -520,6 +520,9 @@ struct BootConfig {
     // #2419: > 0 logs `[bink-rate]` lines (lifted Bink export calls, presents, guest vs. wall clock,
     // FrameNum/Frames of the handles passed) at most this often, from the Bink export calls.
     uint64_t bink_rate_log_ms = 0;
+    // B4 bink_skip (guest/bink_skip.h): leave the guest Bink2Scarlett.dll out and let the shim end
+    // every movie at once, so dev boots skip Bink2 decoding. Boot option "bink_skip", `--bink-skip`.
+    bool bink_skip = false;
     // #2419: record the XMem event ring (os/xmem_event_ring.h) from this many ms after boot start;
     // UINT64_MAX: off. Probes with `ring=REG` dump it, and a guest fault dumps its tail.
     uint64_t xmem_ring_start_ms = UINT64_MAX;
@@ -665,7 +668,7 @@ BootResult run_boot(const BootConfig& config);
 //    "defer_gpu_objects": true, "xmem_shared_pages": true, "present_frame_waits": true,
 //    "audio_endpoint": true, "dump_pipelines_dir": "/pg6_dump", "section_open_va": 0,
 //    "section_close_va": 0, "section_report_ms": 30000, "wait_profile_ms": 0,
-//    "bink_rate_log_ms": 0,
+//    "bink_rate_log_ms": 0, "bink_skip": false,
 //    "indirect_call_cache": true, "xmem_ring_start_ms": 250000, "bind_group_trace": false}
 // Every key is optional, unknown keys are ignored; "report_to_log" sets report_sink to
 // log_report_json. False (config unchanged) if `json` is not a JSON object.

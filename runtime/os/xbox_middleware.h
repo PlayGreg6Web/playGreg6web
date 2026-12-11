@@ -174,6 +174,10 @@ uint32_t pg6_xbox_middleware_register_all(void);
 // ones refused with no movie). Non-zero means the shim, not the lifted DLL, took the call.
 void pg6_bink_shim_stats(uint64_t* open_calls, uint64_t* refused_opens);
 
+// B4 bink_skip: non-zero makes the fallback shim end every movie it opens at once (it opens at its
+// last frame, BinkWait never holds it, and it does not loop), so the title sees each video finished.
+void pg6_bink_set_skip(int skip);
+
 // A4(a): an export lookup (GetProcAddress, or the boot binding scan) for a Bink* name that returned
 // null. Counted per call; the first distinct names are kept and the first few are logged.
 void pg6_bink_note_lookup_null(const char* name);

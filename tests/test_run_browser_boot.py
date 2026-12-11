@@ -362,6 +362,9 @@ class DryRunAndStalenessTests(unittest.TestCase):
                 str(runtime_lib),
             ):
                 self.assertIn(expected_flag, wasm_cmd)
+            # B4: the Bink2 decoder module compiles at -O3 while the rest stays at the dev level.
+            opt_module = wasm_cmd.index("--opt-module")
+            self.assertEqual(wasm_cmd[opt_module + 1], "bink2scarlett=O3")
 
     def test_wasm_symbols_keeps_names_and_relinks_a_stripped_build(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1712,6 +1715,15 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
         self.assertEqual(opts, switches)
         with self.assertRaises(rbb.RunnerError):
             rbb.parse_and_validate_boot_options(boot_options={"fence_publish_lag": "no"})
+
+    def test_bink_skip_boot_option(self):
+        # B4: --bink-skip stages bink_skip=true (runtime/guest/bink_skip.h); the key is a bool switch.
+        self.assertEqual(rbb.parse_and_validate_boot_options(bink_skip=True), {"bink_skip": True})
+        self.assertEqual(
+            rbb.parse_and_validate_boot_options(boot_options={"bink_skip": False}), {"bink_skip": False}
+        )
+        with self.assertRaises(rbb.RunnerError):
+            rbb.parse_and_validate_boot_options(boot_options={"bink_skip": 1})
 
     def test_probes_boot_option_is_validated(self):
         # Guest probes for a browser run (#2419): ';'-separated `--probe` specs, logged as [probe-hit] lines.

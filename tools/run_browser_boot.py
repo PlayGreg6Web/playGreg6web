@@ -507,6 +507,7 @@ BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
         "dynamic_descriptors",
         "ro_pack_uncapped",
         "ro_pack_reuse",
+        "bink_skip",
     }
 )
 BOOT_OPTIONS_STR_KEYS: frozenset[str] = frozenset(
@@ -1403,6 +1404,9 @@ class Plan:
 
 # The browser lift: the key includes these, so it never collides with the native lift's entries.
 DEV_GUEST_WASM_OPT = "O1"
+# B4: the lifted Bink2 decoder is one small module whose hot loops run every video frame; -O3 costs a few
+# seconds of compile and is what makes browser video playable (#3417). The rest stays at the dev level.
+DEV_GUEST_WASM_OPT_MODULES: tuple[str, ...] = ("bink2scarlett=O3",)
 
 
 def _guest_wasm_opt() -> str:
@@ -1648,6 +1652,7 @@ def make_build_plan(
             str(jobs),
             "--opt",
             _guest_wasm_opt(),
+            *(arg for m in DEV_GUEST_WASM_OPT_MODULES for arg in ("--opt-module", m)),
             "--link-guest-boot",
             "--browser-boot-exports",
             "--split-modules",
@@ -2338,10 +2343,12 @@ def parse_and_validate_boot_options(
     report_to_log: bool = False,
     max_wall_ms: int | None = None,
     dump_pipelines: bool = False,
+    bink_skip: bool = False,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any] | None:
-    """Parse and schema-validate `--boot-options`, `--report-to-log`, `--max-wall-ms`, and `--dump-pipelines`."""
-    if boot_options is None and not report_to_log and max_wall_ms is None and not dump_pipelines:
+    """Parse and schema-validate `--boot-options`, `--report-to-log`, `--max-wall-ms`, `--dump-pipelines`
+    and `--bink-skip`."""
+    if boot_options is None and not report_to_log and max_wall_ms is None and not dump_pipelines and not bink_skip:
         return None
 
     resolved_repo = repo_root.resolve()
@@ -2451,6 +2458,9 @@ def parse_and_validate_boot_options(
 
     if dump_pipelines:
         validated["dump_pipelines_dir"] = DEFAULT_DUMP_PIPELINES_DIR
+
+    if bink_skip:
+        validated["bink_skip"] = True
 
     return {key: validated[key] for key in sorted(validated)}
 
@@ -9416,6 +9426,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="set report_to_log=true in validated boot-options.json",
     )
     p.add_argument(
+        "--bink-skip",
+        action="store_true",
+        help=(
+            "dev boots: set bink_skip=true in boot-options.json (B4): the guest Bink2Scarlett.dll is left "
+            "out and the shim ends every movie at once, so the title skips its videos without decoding"
+        ),
+    )
+    p.add_argument(
         "--max-wall-ms",
         type=int,
         default=None,
@@ -9676,6 +9694,7 @@ def _run(
         report_to_log=bool(args.report_to_log),
         max_wall_ms=args.max_wall_ms,
         dump_pipelines=dump_pipelines,
+        bink_skip=bool(args.bink_skip),
         repo_root=repo,
     )
     effective_dump_pipelines = bool(
