@@ -13,6 +13,7 @@
 #include "gpu/rt_arena.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/rt_residency.h"
+#include "gpu/rt_tlas_descriptor.h"
 
 namespace {
 int g_failures = 0;
@@ -582,11 +583,45 @@ void test_concurrent_residency_and_fault_reads() {
 }
 }  // namespace
 
+void test_descriptor_table_tlas_bvh() {
+    Guest g = make_guest();
+    const uint64_t table = 0x600000;
+    uint32_t w[8] = {};
+    CHECK(rt_tlas_descriptor::encode_tlas_bvh_words(kTlas, w));
+    // Verify classify_slot itself still treats type-8 BVH descriptors as Unknown (not Buffer/Image),
+    // and that follow_table explicitly recognizes them and walks the TLAS + referenced BLAS hierarchy.
+    CHECK(gfx10::classify_slot(w) == gfx10::SlotContent::Unknown);
+    for (int i = 0; i < 8; ++i) g.dw[table + 4 * i] = w[i];
+
+    std::vector<AddressSource> s;
+    std::string err;
+    CHECK(parse_address_sources(R"([{"kind":"user_data","index":30,"bvh_root":true}])", &s, &err));
+    DispatchInputs in = inputs(g);
+    in.user_data_failure = [](uint32_t) { return Unresolved::DescriptorTable; };
+    in.descriptor_table = [&](uint32_t idx, DescriptorTableRef* t) {
+        if (idx != 30) return false;
+        t->address = table;
+        t->count = 1;
+        return true;
+    };
+    rt_arena::Arena arena(1, 64);
+    Plan plan;
+    const Outcome o = prepare_dispatch(arena, s, in, &plan);
+    CHECK(o.ok);
+    CHECK(plan.tables_followed == 1 && plan.table_buffers == 1);
+    CHECK(plan.table_skips[static_cast<size_t>(TableSkip::NotBuffer)] == 0);
+    CHECK(plan.structures == 3 && plan.bad_headers == 0);
+    CHECK(arena.is_resident(rt_arena::page_of(kTlas)));
+    CHECK(arena.is_resident(rt_arena::page_of(kBlasA)));
+    CHECK(arena.is_resident(rt_arena::page_of(kBlasB)));
+}
+
 int main() {
     test_parse();
     test_plan_and_prepare();
     test_unresolved_reasons();
     test_descriptor_table();
+    test_descriptor_table_tlas_bvh();
     test_unavailable_and_bad();
     test_arena_full();
     test_faults();

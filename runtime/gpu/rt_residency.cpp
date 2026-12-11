@@ -9,6 +9,7 @@
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/rt_json.h"
+#include "gpu/rt_tlas_descriptor.h"
 
 namespace playgta6::gpu::rt_residency {
 
@@ -388,6 +389,19 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
         uint32_t w[kMaxTableSlotBytes / 4] = {};
         if (!in.read_guest(t.address + byte_off, w, 32)) {
             ++plan.table_skips[static_cast<size_t>(TableSkip::Unreadable)];
+            continue;
+        }
+        // GFX10.3 type-8 BVH descriptors (w[3] >> 28 == 8) hold the 256B-aligned TLAS GPU VA in
+        // w[0] + (w[1] & 0xFF). gfx10::classify_slot reports Unknown for bit 31 non-images, so
+        // recognize them before classifying buffer slots and walk the BVH hierarchy directly.
+        if (rt_tlas_descriptor::is_bvh_descriptor_words(w)) {
+            const uint64_t bvh_base = (((static_cast<uint64_t>(w[1] & 0xFFu) << 32) | w[0]) << 8) & rt_bvh::kAddressMask;
+            if (bvh_base == 0u) {
+                ++plan.table_skips[static_cast<size_t>(TableSkip::NullBase)];
+                continue;
+            }
+            ++plan.table_buffers;
+            walker.walk(bvh_base, 0);
             continue;
         }
         switch (gfx10::classify_slot(w)) {

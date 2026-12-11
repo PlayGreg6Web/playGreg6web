@@ -1496,7 +1496,7 @@ private:
         StorageLru::Node lru_node;  // in storage_relocation_lru_ (bind present, home shape)
         uint64_t created_epoch = 0;      // relocation_evictions_ when this home took the range
         bool ever_uploaded = false;
-        bool dedicated = false;
+        bool dedicated = false, wide = false;
         // Placed from bytes read while a flush ran (relocate_storage_buffer reads outside the lock): the
         // write marks cannot vouch for it, so the next flush hashes it whatever the marks say.
         bool hash_next_flush = false;
@@ -1556,7 +1556,7 @@ private:
     StorageLru storage_relocation_lru_{kStorageReuseScan};
     // A bind of `r` (under storage_relocation_mutex_): its node goes to the back with this present.
     void touch_storage_lru(RelocatedStorage& r, uint64_t present);
-    uint64_t storage_relocation_bytes_ = 0;
+    uint64_t storage_relocation_bytes_ = 0, storage_wide_bytes_ = 0;
     // Mirror of storage_relocation_lru_.dedicated_bytes() for lock-free fast-path budget checks.
     std::atomic<uint64_t> storage_dedicated_bytes_{0};
     // G66 (#691): uniform / storage relocation homes handed to another range (BridgeOptions::relocation_epoch).

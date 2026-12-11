@@ -4395,7 +4395,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                                      bool require_zero_offset) {
     constexpr uint64_t kStorageOffsetAlignment = 256;
     constexpr uint64_t kChunk = uint64_t{4u} << 20;
-    constexpr uint64_t kMaxBytes = bridge::kRawRootWideBytes;  // the widest raw root window
+    constexpr uint64_t kMaxBytes = std::max(bridge::kRawRootWideBytes, uint64_t{16u} << 20);
     // A home is only handed to another range once the presents since its last use guarantee that
     // every submission that bound it is behind a Present in the packet stream (#663): the browser
     // worker applies a frame's buffer writes before that frame's draws, and a title recording one
@@ -4409,9 +4409,10 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     if (va == 0 || size == 0 || size > kMaxBytes || buffer_id == nullptr || offset == nullptr) {
         return false;
     }
+    const bool wide = size == bridge::kRawRootWideBytes;
     const uint64_t cpu_va = cpu_address_for_gpu(va);
     uint8_t probe = 0;
-    if (size != kMaxBytes && !com::read_guest(cpu_va, &probe, 1)) {  // a wide raw root window: read_sparse_range
+    if (!wide && !com::read_guest(cpu_va, &probe, 1)) {  // a wide raw root window: read_sparse_range
         return false;  // unmapped / GPU-only memory: no bytes to copy
     }
 
@@ -4439,7 +4440,6 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // A wide raw root region fits kRawRootWideBudgetBytes or replaces the least recently used one that is
     // settled (unused for kReuseAfterPresents); otherwise it is refused before any read and the binding
     // takes a slab. Evicting regions still in use thrashed: a 3D frame touches more than fit (N2).
-    const bool wide = size == kMaxBytes;
     const auto wide_plan = [&](bool* allowed) {
         uint64_t bytes = 0;
         auto victim = storage_relocations_.end();
@@ -4480,7 +4480,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // then marked hash_next_flush.
     const uint64_t flush_epoch_before = flush_epoch_.load(std::memory_order_acquire);
     std::vector<uint8_t> bytes(static_cast<size_t>(size), 0);
-    if (!(size == kMaxBytes && storage_sparse_sync::read_sparse_range(cpu_va, size, bytes.data())) && !read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
+    if (!(wide && storage_sparse_sync::read_sparse_range(cpu_va, size, bytes.data())) && !read_guest_best_effort(cpu_va, bytes.data(), bytes.size())) {
         return false;
     }
     std::vector<uint64_t> init_blocks;
@@ -4522,6 +4522,9 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         storage_relocation_lru_.erase(&it->second.lru_node);
         storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
+        if (it->second.wide) {
+            storage_wide_bytes_ -= std::min(storage_wide_bytes_, it->second.slot_capacity);
+        }
         if (!it->second.dedicated) {
             const uint32_t chunk = it->second.buffer_id;
             auto live_it = storage_relocation_chunk_live_.find(chunk);
@@ -4555,6 +4558,11 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         return reloc_policy::over_hard_bound(storage_relocations_.size(), storage_relocation_bytes_, need,
                                              kHardMaxEntries, kHardMaxBytes);
     };
+    // Wide raw root regions have their own kRawRootWideBudgetBytes cap (managed by wide_plan above), so
+    // exclude them from the 512 MiB non-wide soft byte bound to avoid continuous soft_bytes thrashing.
+    const auto non_wide_bytes = [&] {
+        return storage_relocation_bytes_ - std::min(storage_relocation_bytes_, storage_wide_bytes_);
+    };
     if (wide_victim != storage_relocations_.end()) {
         // The settled wide region's buffer (same capacity) is handed to the new one.
         target_buf = wide_victim->second.buffer_id;
@@ -4562,7 +4570,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         target_cap = wide_victim->second.slot_capacity;
         prior_dirty_end = dirty_tracker.lookup_dirty_end(this, target_buf, target_off, target_cap);
         erase_entry(wide_victim, reloc_policy::EvictReason::SoftBytes);
-    } else if (reloc_policy::over_soft_bound(storage_relocations_.size(), storage_relocation_bytes_, need) ||
+    } else if ((!wide && reloc_policy::over_soft_bound(storage_relocations_.size(), non_wide_bytes(), need)) ||
                over_hard_bound()) {
         const bool forced = over_hard_bound();
         const auto settled = [&](const StorageLru::Node& n) {
@@ -4594,7 +4602,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                 prior_dirty_end = cand_dirty;
             }
             erase_entry(reuse_it, reloc_policy::classify_eviction(
-                                      forced, reloc_policy::over_soft_bytes(storage_relocation_bytes_, need)));
+                                      forced, !wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need)));
             dropped = true;
         }
         // Past a hard bound the least recently used homes go until the new one fits; past the soft
@@ -4603,7 +4611,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         while (!storage_relocation_lru_.empty()) {
             const StorageLru::Node& front = *storage_relocation_lru_.front();
             const bool hard = over_hard_bound();
-            const bool soft_bytes = !hard && reloc_policy::over_soft_bytes(storage_relocation_bytes_, need) &&
+            const bool soft_bytes = !hard && !wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need) &&
                                     soft_byte_evicts < reloc_policy::kSoftByteEvictCap;
             if (!hard && (!settled(front) || (dropped && !soft_bytes))) {
                 break;
@@ -4682,6 +4690,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     entry.hash_next_flush = (flush_epoch_before & 1u) != 0 ||
                             flush_epoch_.load(std::memory_order_acquire) != flush_epoch_before;
     entry.dedicated = dedicated;
+    entry.wide = wide;
     entry.created_epoch = relocation_evictions_.load(std::memory_order_relaxed);
     const auto placed = storage_relocations_.emplace(key, std::move(entry)).first;
     const uint64_t hkey = storage_home_key(target_buf, target_off);
@@ -4693,6 +4702,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
     storage_relocation_bytes_ += target_cap;
     if (wide) {
+        storage_wide_bytes_ += target_cap;
         storage_wide_keys_.push_back(key);
     }
     reloc_home_stats::global().note_miss(storage_relocations_, placed, uploaded_bytes, storage_relocation_bytes_);

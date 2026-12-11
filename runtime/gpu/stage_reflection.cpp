@@ -4471,6 +4471,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     uint64_t shifted_stages = 0;
     bool rt_arena = false;
     bool dyn_heap = false;
+    bool dyn_heap_compute_only = true;
     std::vector<rt_residency::AddressSource> rt_sources;
     bool has_ro_pack = false;
     uint32_t ro_pack_visibility = 0, ro_pack_direct = 0;
@@ -4503,6 +4504,10 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
         if (st.reflection->has_dyn_heap) {
             dyn_heap = true;
+        }
+        if (st.reflection->stage != ReflectedStage::Compute ||
+            (st.visibility != 0 && st.visibility != GpuShaderStageBits::Compute)) {
+            dyn_heap_compute_only = false;
         }
         if (st.reflection->rect_list_expanded) {
             if (compute || st.reflection->stage != ReflectedStage::Vertex) {
@@ -4946,7 +4951,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         layout.rt_address_sources = std::move(rt_sources);
     }
     if (dyn_heap) {
-        if (!compute || rt_arena || layout.groups.size() > dyn_heap::kBindGroup) {
+        if ((!compute && !dyn_heap_compute_only) || rt_arena || layout.groups.size() > dyn_heap::kBindGroup) {
             *report += "dyn_heap stage: compute only, without rt_arena, and the runtime owns group 3\n";
             return false;
         }

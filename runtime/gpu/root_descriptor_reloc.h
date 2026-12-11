@@ -39,13 +39,12 @@ inline uint64_t root_phase_view_size(uint64_t avail, uint64_t phase) noexcept {
 // A mesh stage reads its raw root SRVs (vertex pools of the streamed geometry arena) at the root VA
 // plus a per-draw offset, far past a 512 KiB slab: reads past the view were clamped to its last word,
 // collapsing most of a meshlet's vertices onto one point. A phase-encoded binding (only mesh stages have
-// them) gets a 16 MiB-aligned 32 MiB region instead, so every VA in the region reaches at least 16 MiB
-// and all of them share one home, kept in sync page by page (gpu/storage_sparse_sync.h). The device
-// keeps at most Device::kRawRootWideBudgetBytes of such regions and refuses a new one while all of them
-// are in use; the binding then takes a 512 KiB slab as before (a 3D frame touches ~100 regions of the
-// streamed geometry arena, more than fit in VRAM: evicting in-use regions re-uploaded GBs per frame).
-inline constexpr uint64_t kRawRootWideAlign = uint64_t{16u} << 20;
-inline constexpr uint64_t kRawRootWideBytes = uint64_t{32u} << 20;
+// them) gets a 4 MiB-aligned 8 MiB region instead, so every VA in the region reaches at least 4 MiB
+// (up to 8 MiB) and 128 regions fit simultaneously inside Device::kRawRootWideBudgetBytes (1 GiB)
+// instead of 32 (covering the ~100 regions a 3D scene frame touches without falling back to 512 KiB
+// slabs), kept in sync page by page (gpu/storage_sparse_sync.h, kMinSparseBytes = 4 MiB).
+inline constexpr uint64_t kRawRootWideAlign = uint64_t{4u} << 20;
+inline constexpr uint64_t kRawRootWideBytes = uint64_t{8u} << 20;
 
 struct RawRootStorageBinding {
     uint32_t buffer_id = 0;
