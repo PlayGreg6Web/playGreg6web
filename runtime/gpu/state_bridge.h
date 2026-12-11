@@ -1241,9 +1241,9 @@ private:
     uint32_t rt_prepare_dispatch(const GroupLayoutRecord& group, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
                                  CommandEncoder& encoder, const std::vector<rt_residency::AddressSource>* sources = nullptr,
                                  const rt_residency::DispatchInputs* inputs = nullptr,
-                                 const ro_pack::Slice* ro_pack_slice = nullptr,
-                                 const st_spill::Slice* st_spill_slice = nullptr,
-                                 bool include_mesh_output = false);
+                                 const ro_pack::Slice* ro_pack_slice = nullptr, const st_spill::Slice* st_spill_slice = nullptr,
+                                 bool include_mesh_output = false, const dyn_heap::Bindings* dyn = nullptr,
+                                 const ro_pack_direct::Bindings* ro_direct = nullptr);
     // Phase 1 ro_pack helper compute copy pipeline, bounded copy/group-3 bind group caches, and
     // bounded pooled mega-buffer slice allocator (#2419, #663).
     struct RoPackCopyPipeline {
@@ -1961,7 +1961,7 @@ private:
     // Applies the RT gate and binds the arena group (3) for an RT-class compute pipeline; false: skipped.
     bool prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice = nullptr,
                              const st_spill::Slice* st_spill_slice = nullptr, bool include_mesh_output = false,
-                             d3d::BindPoint bind_point = d3d::BindPoint::Compute);
+                             d3d::BindPoint bind_point = d3d::BindPoint::Compute, const dyn_heap::Bindings* dyn = nullptr, const ro_pack_direct::Bindings* ro_direct = nullptr);
     // Packs `ro_pack` entries into a pooled mega-buffer slice, writes the header, and emits GPU-side
     // copy passes strictly outside any open render pass; returns true with `*out_slice` populated and,
     // for a layout with direct alternates and a non-null `out_direct`, the views bound there.

@@ -60,6 +60,9 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
         victim_ids[erased_count++] = old_id;
         storage_relocation_lru_.erase(&it->second.lru_node);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
+        if (it->second.wide) {
+            storage_wide_bytes_ -= std::min(storage_wide_bytes_, it->second.slot_capacity);
+        }
         const uint64_t hkey = storage_home_key(old_id, it->second.offset);
         storage_home_index_.erase(hkey);
         storage_home_spans_.erase(hkey);

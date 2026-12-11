@@ -25,6 +25,7 @@
 #include "gpu/gfx10_detile.h"
 #include "gpu/indirect_writer_trace.h"
 #include "gpu/nop_strip.h"
+#include "gpu/rt_bvh_builder_bridge.h"
 #include "gpu/rt_tlas_descriptor.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
@@ -377,6 +378,11 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     slot_source_ = std::make_unique<MemorySlotSource>(*this);
     bo.slot_source = slot_source_.get();
     bridge_ = std::make_unique<bridge::StateBridgeDevice>(heaps_, std::move(bo), &resource_states_);
+    rt_bvh_bridge::set_invalidation_callback(
+        [](uint64_t gpu_va, uint64_t byte_size, void* user) {
+            static_cast<bridge::StateBridgeDevice*>(user)->rt_mark_cpu_dirty(gpu_va, byte_size);
+        },
+        bridge_.get());
     // Pipeline prewarm: the bridge describes pipelines by pack key; an id of the deterministic pack range
     // exists only once pack_table_ does, and is never reassigned afterwards.
     bridge_->set_module_pack_key_resolver([this](uint32_t module_id) -> uint64_t {
@@ -503,6 +509,7 @@ void Device::publish_fences() {
 }
 
 Device::~Device() {
+    rt_bvh_bridge::set_invalidation_callback(nullptr, nullptr);
     ffx_upscale::forget_device(this);
     queue_wait_gate_.reset();  // stops the watchdog; held queue work is dropped
     readback_gate_.reset();  // stops the poller; held signals are dropped
@@ -527,6 +534,7 @@ Device::~Device() {
             storage_relocation_lru_.clear();
             reloc_policy_stats_.reset();
             storage_relocation_bytes_ = 0;
+            storage_wide_bytes_ = 0;
             storage_relocation_buffer_ = 0;
             storage_relocation_used_ = 0;
         }

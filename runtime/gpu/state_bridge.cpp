@@ -1867,8 +1867,9 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
                                                 const std::vector<rt_residency::AddressSource>* sources,
                                                 const rt_residency::DispatchInputs* inputs,
                                                 const ro_pack::Slice* ro_pack_slice,
-                                                const st_spill::Slice* st_spill_slice,
-                                                bool include_mesh_output) {
+                                                const st_spill::Slice* st_spill_slice, bool include_mesh_output,
+                                                const dyn_heap::Bindings* dyn,
+                                                const ro_pack_direct::Bindings* ro_direct) {
     uint32_t result_id = 0;
     std::vector<uint32_t> evicted;
     {
@@ -1969,6 +1970,7 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
     }
     const bool has_ro = ro_pack_slice != nullptr && ro_pack_slice->valid();
     const bool has_st = st_spill_slice != nullptr && st_spill_slice->valid();
+    const bool has_dyn = dyn != nullptr && dyn->valid();
     if (include_mesh_output && mesh_output_buffer_ == 0) {
         mesh_output_buffer_ = allocate_id();
         emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
@@ -1976,18 +1978,13 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
         });
         mesh_output_buffer_cached_.store(mesh_output_buffer_, std::memory_order_release);
     }
-    if (has_ro || has_st || include_mesh_output) {
+    if (has_ro || has_st || has_dyn || include_mesh_output) {
         const RuntimeGroup3BindGroupKey key{
-            group.id,
-            has_ro ? ro_pack_slice->buffer_id : 0u,
-            has_ro ? ro_pack_slice->byte_offset : 0ull,
-            has_ro ? ro_pack_slice->byte_size : 0ull,
-            has_st ? st_spill_slice->buffer_id : 0u,
-            has_st ? st_spill_slice->byte_offset : 0ull,
-            has_st ? st_spill_slice->byte_size : 0ull,
-            true,
-            0u, 0u, 0u,
-            include_mesh_output,
+            group.id, has_ro ? ro_pack_slice->buffer_id : 0u, has_ro ? ro_pack_slice->byte_offset : 0ull,
+            has_ro ? ro_pack_slice->byte_size : 0ull, has_st ? st_spill_slice->buffer_id : 0u,
+            has_st ? st_spill_slice->byte_offset : 0ull, has_st ? st_spill_slice->byte_size : 0ull, true,
+            has_dyn ? dyn->meta : 0u, has_dyn ? dyn->arena : 0u, has_dyn ? dyn->ctx : 0u, include_mesh_output,
+            has_ro && ro_direct != nullptr ? *ro_direct : ro_pack_direct::Bindings{},
         };
         if (const auto hit = runtime_group3_cache_.find_and_touch(key); hit.id != 0u) {
             result_id = hit.id;
@@ -1995,8 +1992,10 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
             const uint32_t candidate_id = allocate_id();
             const uint32_t rt_bufs[6] = {rt_buffers_[0], rt_buffers_[1], rt_buffers_[2],
                                          rt_buffers_[3], rt_dir_buffer_, rt_stats_buffer_};
-            GpuBindGroupEntry2 e[9]{};
-            const uint32_t count = fill_runtime_group3_entries(key, mesh_output_buffer_, rt_bufs, 0u, 0u, e);
+            GpuBindGroupEntry2 e[12 + ro_pack_direct::kMaxDirect]{};
+            const uint32_t count = fill_runtime_group3_entries(
+                key, mesh_output_buffer_, rt_bufs, has_dyn ? dyn->meta_bytes : 0u,
+                has_dyn ? dyn->arena_bytes : 0u, e);
             GpuCreateBindGroup2Payload g{candidate_id, group.id, count, 0u};
             emit_device_object(candidate_id, encoder, [g, e, count](CommandEncoder& dst) {
                 dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e,
@@ -9037,7 +9036,8 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     }
     if (state->layout_ != nullptr && state->layout_->rt_arena) {
         if (!prepare_rt_dispatch(state, has_ro_pack_slice ? &ro_pack_slice : nullptr,
-                                 has_st_spill_slice ? &st_spill_slice : nullptr, has_mesh_output, bind_point)) {
+                                 has_st_spill_slice ? &st_spill_slice : nullptr, has_mesh_output, bind_point,
+                                 has_dyn_heap ? &dyn_bindings : nullptr, has_ro_pack_slice ? &ro_direct : nullptr)) {
             pending_st_spill_active_ = false;
             return nullptr;
         }
@@ -9068,7 +9068,8 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
 
 bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice,
                                             const st_spill::Slice* st_spill_slice, bool include_mesh_output,
-                                            d3d::BindPoint bind_point) {
+                                            d3d::BindPoint bind_point, const dyn_heap::Bindings* dyn,
+                                            const ro_pack_direct::Bindings* ro_direct) {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     ranges.swap(rt_ranges_);
     const std::vector<rt_residency::AddressSource>& sources = state->layout_->rt_address_sources;
@@ -9157,7 +9158,7 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const r
     const uint32_t group =
         device_.rt_prepare_dispatch(*state->layout_->groups[rt_arena::kBindGroup], ranges, encoder_,
                                     sources.empty() ? nullptr : &sources, sources.empty() ? nullptr : &in,
-                                    ro_pack_slice, st_spill_slice, include_mesh_output);
+                                    ro_pack_slice, st_spill_slice, include_mesh_output, dyn, ro_direct);
     if (group == 0) {
         ++stats_.rt_skipped;
         return false;

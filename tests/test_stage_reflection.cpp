@@ -5731,7 +5731,43 @@ void test_cbv2_index_offset_parse_join_and_eval() {
     CHECK(report.find("disagree") != std::string::npos);
 }
 
+void test_mesh_compute_dyn_heap_layout_join() {
+    d3d::RootSignatureDesc rs;
+
+    StageReflection ms;
+    ms.stage = ReflectedStage::Compute;
+    ms.has_mesh_output = true;
+    ms.has_dyn_heap = true;
+    ms.mesh_output = {64, 64, 8};
+
+    // Mesh-compute stages join against a graphics root signature (`compute=false`) while running
+    // with Compute visibility; dyn_heap must be accepted there (#3380).
+    bridge::PipelineLayoutDesc pl;
+    std::string report;
+    CHECK(join_pipeline_layout(rs, /*compute=*/false, {{GpuShaderStageBits::Compute, &ms, 0}}, &pl, &report));
+    CHECK(pl.dyn_heap);
+    CHECK(pl.groups.size() <= dyn_heap::kBindGroup);
+
+    // Fragment/vertex stages must still be rejected for dyn_heap.
+    StageReflection fs;
+    fs.stage = ReflectedStage::Fragment;
+    fs.has_dyn_heap = true;
+    bridge::PipelineLayoutDesc pl_bad;
+    report.clear();
+    CHECK(!join_pipeline_layout(rs, /*compute=*/false, {{GpuShaderStageBits::Fragment, &fs, 0}}, &pl_bad, &report));
+    CHECK(report.find("dyn_heap stage: compute only") != std::string::npos);
+
+    // Mixed compute + fragment stages must also be rejected for dyn_heap.
+    fs.has_dyn_heap = false;
+    report.clear();
+    CHECK(!join_pipeline_layout(rs, /*compute=*/false,
+                                {{GpuShaderStageBits::Compute, &ms, 0}, {GpuShaderStageBits::Fragment, &fs, 0}},
+                                &pl_bad, &report));
+    CHECK(report.find("dyn_heap stage: compute only") != std::string::npos);
+}
+
 int main() {
+    test_mesh_compute_dyn_heap_layout_join();
     test_cbv2_index_offset_parse_join_and_eval();
     test_3d_compute_ro_pack_st_spill_stride1_and_dedup_parity();
     test_st_spill_sidecar_and_layout_join();
