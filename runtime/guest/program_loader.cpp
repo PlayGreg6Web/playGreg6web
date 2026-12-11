@@ -6,6 +6,7 @@
 #include <cstring>
 #include <utility>
 
+#include "guest/bink_skip.h"
 #include "guest/guest_exceptions.h"
 #include "os/win32_loader.h"
 
@@ -379,6 +380,9 @@ ProgramError register_program_modules(os::VirtualMemoryArena& arena,
     }
     for (size_t i = 0; i < program.module_count; ++i) {
         const Pg6ProgramModule& m = program.modules[i];
+        if (bink_module_left_out(m.file_name)) {
+            continue;  // B4 bink_skip: the boot left this DLL out (guest/bink_skip.h)
+        }
         ProgramModuleInfo module_info;
         const ImageView view{arena, m.base, m.size_of_image};
         Headers headers;

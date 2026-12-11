@@ -11,4 +11,10 @@ namespace playgta6::guest {
 // Removes a guest Bink2Scarlett.dll (one of modules[1..]) from `config`; true if one was removed.
 bool drop_bink_module(BootConfig& config);
 
+// The current boot's bink_skip (run_boot sets it; it also switches the shim, pg6_bink_set_skip).
+void set_bink_skip(bool skip);
+// True for Bink2Scarlett.dll while bink_skip is on: a program boot does not register that module
+// (register_program_modules), because its image was never mapped.
+bool bink_module_left_out(std::string_view file_name);
+
 }  // namespace playgta6::guest

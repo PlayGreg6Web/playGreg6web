@@ -554,6 +554,25 @@ void test_failures(VirtualMemoryArena& arena) {
     CHECK_CODE(pb.after_load_error, ProgramErrorCode::BadHeaders);
     CHECK(g_log.empty());
     reset_boot();
+
+    // B4 bink_skip: the same misplaced image named Bink2Scarlett.dll is left out of the boot, and
+    // after_load does not look for it, so the boot reaches the entry point without it.
+    Pg6ProgramModule bink[] = {wrong[0], exe_module()};
+    bink[0].file_name = "Bink2Scarlett.dll";
+    bink[0].module = "bink2scarlett";
+    CHECK_CODE(prepare_program_boot({kPg6ProgramVersion, 2, bink},
+                                    memory_image_source({{"bink2scarlett", moved}, {"main", exe_image()}}),
+                                    {}, pb),
+               ProgramErrorCode::Ok);
+    pb.config.bink_skip = true;
+    result = boot(pb);
+    // The fixture's entry point calls into the DLL, so it faults there: what matters is that the
+    // boot got past after_load to the entry point.
+    CHECK(result.status != BootStatus::RegisterFailed);
+    CHECK(result.summary.find("entry point started") != std::string::npos);
+    CHECK_CODE(pb.after_load_error, ProgramErrorCode::Ok);
+    pb.config.bink_skip = false;
+    reset_boot();
     (void)arena;
 }
 

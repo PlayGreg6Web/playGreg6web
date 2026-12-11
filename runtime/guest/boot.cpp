@@ -5488,7 +5488,7 @@ void reset_boot() {
 
 BootResult run_boot(const BootConfig& config) {
     if (BootConfig c = config; config.bink_skip && drop_bink_module(c)) return run_boot(c);  // guest/bink_skip.h
-    pg6_bink_set_skip(config.bink_skip ? 1 : 0);
+    set_bink_skip(config.bink_skip);
     reset_boot();
     BootState& b = boot();
     b.start = std::chrono::steady_clock::now();
