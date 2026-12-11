@@ -67,6 +67,32 @@ pub(super) enum CbvGlobalTarget {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LdsHazard {
+    None,
+    Write,
+    Atomic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LdsAccessKind {
+    Read,
+    Write,
+    Atomic,
+}
+
+impl LdsHazard {
+    #[inline]
+    pub(super) const fn conflicts_with(self, next: LdsAccessKind) -> bool {
+        match (self, next) {
+            (Self::None, _) => false,
+            (Self::Write, LdsAccessKind::Read | LdsAccessKind::Atomic) => true,
+            (Self::Atomic, LdsAccessKind::Read | LdsAccessKind::Write) => true,
+            (Self::Write, LdsAccessKind::Write) | (Self::Atomic, LdsAccessKind::Atomic) => false,
+        }
+    }
+}
+
 pub(super) struct IrEmitter {
     pub(super) module: Module,
     pub(super) types: CommonTypes,
@@ -158,6 +184,14 @@ pub(super) struct IrEmitter {
     /// Cleared whenever `exec_local` is written with a non-constant-1 value or at conservative
     /// merge/loop points so vector writes/stores predicate on `exec_mask != 0u`.
     pub(super) exec_known_one: bool,
+    /// Bit `r` (`0..=105`) is `1` iff SGPR `s[r]` currently holds a pure compile-time scalar
+    /// constant (e.g. a 64-bit wave lane bitmask like `s12=17, s13=17`), as opposed to a
+    /// per-lane `0u/1u` mask saved from `exec` / `vcc` / `v_cmp_*`.
+    pub(super) sgpr_const_mask: u128,
+    /// Tracks un-barriered LDS writes/atomics in Compute shaders so Wave64 intra-wave LDS
+    /// sharing emits a uniform `workgroupBarrier()` before subsequent reads/atomics on
+    /// Warp32/SIMD32/SIMD16 GPUs.
+    pub(super) lds_pending_hazard: LdsHazard,
     /// Scalar `m0: u32` register (`124`), used e.g. by `s_sendmsg(MSG_GS_ALLOC_REQ)`.
     pub(super) m0_local: Option<Handle<LocalVariable>>,
     /// `true` when the body is lowered through `rdna2_cfg` structured control flow.
@@ -1836,6 +1870,8 @@ impl IrEmitter {
             scc_local,
             exec_local,
             exec_known_one: true,
+            sgpr_const_mask: 0,
+            lds_pending_hazard: LdsHazard::None,
             m0_local,
             structured_cf: false,
             cf_depth: 0,

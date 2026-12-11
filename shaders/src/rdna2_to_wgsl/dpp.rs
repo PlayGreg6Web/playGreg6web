@@ -144,7 +144,7 @@ struct DppSrcValue {
 impl IrEmitter {
     /// Return `self.wave_lds_global`, lazily declaring `var<workgroup> pg6_wave_lds: array<u32, 256>`
     /// for compute/mesh shaders unless an extended (>16 KiB) `lds` array is already active.
-    fn ensure_dpp_wave_lds(&mut self) -> Option<Handle<GlobalVariable>> {
+    pub(super) fn ensure_dpp_wave_lds(&mut self) -> Option<Handle<GlobalVariable>> {
         if let Some(g) = self.wave_lds_global {
             return Some(g);
         }
@@ -265,6 +265,28 @@ impl IrEmitter {
         let loaded = self.emit_expr(Expression::Load { pointer: src_ptr });
         self.push_stmt(Statement::ControlBarrier(naga::Barrier::WORK_GROUP));
         loaded
+    }
+
+    /// Cross-lane `v_readlane_b32` exchange via `pg6_wave_lds` when in Compute `WorkgroupLds`
+    /// mode at workgroup-uniform control flow. Returns `None` outside uniform Compute LDS mode.
+    pub(super) fn emit_wave_lds_readlane(
+        &mut self,
+        src_val: Handle<Expression>,
+        src_lane: Handle<Expression>,
+    ) -> Option<Handle<Expression>> {
+        let Some(DppShuffleBackend::WorkgroupLds {
+            wave_lds,
+            slot,
+            wave_base,
+            wave_size,
+            ..
+        }) = self.begin_dpp_backend()
+        else {
+            return None;
+        };
+        Some(self.emit_dpp_wave_lds_exchange(
+            wave_lds, slot, wave_base, src_lane, wave_size, src_val,
+        ))
     }
 
     /// Perform the cross-lane `u32` shuffle via either hardware `subgroupShuffle` or
