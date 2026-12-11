@@ -28,7 +28,7 @@ use super::isa_helpers::{
 use super::sdwa::{decode_sdwa, sdwa_src0_operand, sdwa_src1_operand};
 use super::types::WgslBindingSource;
 
-const MAX_VGPRS: usize = 256;
+pub(super) const MAX_VGPRS: usize = 256;
 const MAX_SGPRS: usize = 106;
 const MAX_BLOCK_VISITS: u8 = 8;
 
@@ -48,7 +48,7 @@ const MAX_BLOCK_VISITS: u8 = 8;
 ///          Unknown (untyped load / entry register / ambiguous literal)
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScalarClass {
+pub(super) enum ScalarClass {
     Unknown,
     Zero,
     Float,
@@ -206,7 +206,7 @@ const fn is_non_float_imm_src(src: u16, cls: ScalarClass) -> bool {
 }
 
 #[inline]
-const fn is_float_sign_mask_lit(src: u16, literal: Option<u32>) -> bool {
+pub(super) const fn is_float_sign_mask_lit(src: u16, literal: Option<u32>) -> bool {
     matches!((src, literal), (0xFF, Some(0x7FFF_FFFF | 0x8000_0000)))
 }
 
@@ -354,7 +354,7 @@ const fn sop2_is_64_dst(op: u8) -> bool {
 }
 
 #[inline]
-const fn vop1_is_64_dst(op: u8) -> bool {
+pub(super) const fn vop1_is_64_dst(op: u8) -> bool {
     matches!(op, 0x04 | 0x10 | 0x16..=0x1A | 0x2F | 0x31 | 0x34 | 0x3D | 0x3E)
 }
 
@@ -372,7 +372,7 @@ const fn classify_vop1_result(op: u8) -> ScalarClass {
 }
 
 #[inline]
-const fn classify_vop1_input(op: u8) -> ScalarClass {
+pub(super) const fn classify_vop1_input(op: u8) -> ScalarClass {
     match op {
         0x04 | 0x05 | 0x3B | 0x51 | 0x62 => ScalarClass::Sint,
         0x06 | 0x11..=0x14 | 0x16 | 0x39 | 0x3A | 0x50 => ScalarClass::Uint,
@@ -383,7 +383,7 @@ const fn classify_vop1_input(op: u8) -> ScalarClass {
 }
 
 #[inline]
-const fn classify_vop2_fixed(op: u8) -> ScalarClass {
+pub(super) const fn classify_vop2_fixed(op: u8) -> ScalarClass {
     match op {
         0x02..=0x08 | 0x0F..=0x10 | 0x1F..=0x21 | 0x2B..=0x2D | 0x2F | 0x32..=0x3C => {
             ScalarClass::Float
@@ -396,7 +396,7 @@ const fn classify_vop2_fixed(op: u8) -> ScalarClass {
 }
 
 #[inline]
-const fn classify_vop3_fixed(op: u16, for_input: bool) -> ScalarClass {
+pub(super) const fn classify_vop3_fixed(op: u16, for_input: bool) -> ScalarClass {
     match op {
         0x140..=0x141 | 0x144..=0x147 | 0x14B..=0x14C | 0x150..=0x151 | 0x154 | 0x157
         | 0x15F..=0x160 | 0x163..=0x164 | 0x16D..=0x16E | 0x311 | 0x342..=0x343 | 0x34B
@@ -417,7 +417,7 @@ const fn classify_vop3_fixed(op: u16, for_input: bool) -> ScalarClass {
 }
 
 #[inline]
-const fn classify_vop3p_class(op: u8) -> ScalarClass {
+pub(super) const fn classify_vop3p_class(op: u8) -> ScalarClass {
     match op {
         0x00 | 0x02 | 0x03 | 0x06..=0x08 | 0x14 | 0x16 | 0x18 => ScalarClass::Sint,
         0x01 | 0x09..=0x0D | 0x15 | 0x17 | 0x19 => ScalarClass::Uint,
@@ -1016,7 +1016,7 @@ fn slot_table_key(key: ResourceKey) -> Option<(u32, u32)> {
     }
 }
 
-fn for_each_rsrc_target(
+pub(super) fn for_each_rsrc_target(
     inst_idx: usize,
     srsrc: u8,
     inst_keys: &BTreeMap<usize, ResourceKey>,

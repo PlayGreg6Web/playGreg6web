@@ -38,6 +38,7 @@ mod plan;
 mod rectlist_expand;
 mod rodata_pool;
 mod rt_address_sources;
+mod sample_type_infer;
 mod scalar_root_constants;
 mod sdwa;
 mod shadow_split;

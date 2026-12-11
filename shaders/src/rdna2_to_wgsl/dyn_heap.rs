@@ -45,30 +45,25 @@ struct Pg6DynCtx {
 
 // Dword at byte_off past the table (or heap start) the stage's base `base_id` names; 0 outside the heap.
 fn pg6_dyn_word(base_id: u32, byte_off: u32) -> u32 {
-    if (base_id >= 8u) {
-        return 0u;
-    }
-    let w = (pg6_dyn_ctx.base_byte[base_id >> 2u][base_id & 3u] + byte_off) >> 2u;
-    if (w >= pg6_dyn_meta[2u] * 8u) {
-        return 0u;
-    }
-    return pg6_dyn_meta[pg6_dyn_meta[3u] + w];
+    let ok_b = base_id < 8u;
+    let bi = min(base_id, 7u);
+    let w = (pg6_dyn_ctx.base_byte[bi >> 2u][bi & 3u] + byte_off) >> 2u;
+    let ok_w = ok_b && (w < pg6_dyn_meta[2u] * 8u);
+    let mlen = max(arrayLength(&pg6_dyn_meta), 1u) - 1u;
+    return select(0u, pg6_dyn_meta[min(pg6_dyn_meta[3u] + w, mlen)], ok_w);
 }
 
 fn pg6_dyn_vsharp_bytes(vs: vec4<u32>) -> u32 {
     let stride = (vs.y >> 16u) & 0x3fffu;
-    if (stride != 0u && ((vs.w >> 28u) & 3u) != 3u) {
-        // num_records * stride saturated to u32 without a division: `0xffffffffu / stride` made
-        // NVIDIA's D3D12 compiler fail the cull pipelines with E_OUTOFMEMORY. stride < 2^14, so
-        // neither partial product overflows.
-        let hi = (vs.z >> 16u) * stride;
-        let lo = (vs.z & 0xffffu) * stride;
-        if ((hi >> 16u) != 0u || (hi << 16u) > 0xffffffffu - lo) {
-            return 0xffffffffu;
-        }
-        return (hi << 16u) + lo;
-    }
-    return vs.z;
+    // num_records * stride saturated to u32 without a division: `0xffffffffu / stride` made
+    // NVIDIA's D3D12 compiler fail the cull pipelines with E_OUTOFMEMORY. stride < 2^14, so
+    // neither partial product overflows.
+    let structured = stride != 0u && ((vs.w >> 28u) & 3u) != 3u;
+    let hi = (vs.z >> 16u) * stride;
+    let lo = (vs.z & 0xffffu) * stride;
+    let ovf = (hi >> 16u) != 0u || (hi << 16u) > 0xffffffffu - lo;
+    let sbytes = select((hi << 16u) + lo, 0xffffffffu, ovf);
+    return select(vs.z, sbytes, structured);
 }
 
 // (arena byte offset, valid bytes) of the buffer a V# names; (0, 0) when its base is not resident.
@@ -78,45 +73,38 @@ fn pg6_dyn_resolve(vs: vec4<u32>) -> vec2<u32> {
     let rdw = pg6_dyn_meta[5u];
     var first = 0u;
     var count = pg6_dyn_meta[4u];
+    let mlen = max(arrayLength(&pg6_dyn_meta), 1u) - 1u;
     loop {
         if (count == 0u) {
             break;
         }
         let step = count >> 1u;
         let i = first + step;
-        let rlo = pg6_dyn_meta[rdw + i * 4u];
-        let rhi = pg6_dyn_meta[rdw + i * 4u + 1u];
-        if (rhi < hi || (rhi == hi && rlo <= lo)) {
-            first = i + 1u;
-            count = count - step - 1u;
-        } else {
-            count = step;
-        }
+        let base_i = rdw + i * 4u;
+        let rlo = pg6_dyn_meta[min(base_i, mlen)];
+        let rhi = pg6_dyn_meta[min(base_i + 1u, mlen)];
+        let le = rhi < hi || (rhi == hi && rlo <= lo);
+        first = select(first, i + 1u, le);
+        count = select(step, count - step - 1u, le);
     }
-    if (first == 0u) {
-        return vec2<u32>(0u, 0u);
-    }
-    let r = rdw + (first - 1u) * 4u;
-    let rlo = pg6_dyn_meta[r];
-    let bytes = pg6_dyn_meta[r + 2u];
+    let has_f = first != 0u;
+    let r = rdw + select(0u, first - 1u, has_f) * 4u;
+    let rlo = pg6_dyn_meta[min(r, mlen)];
+    let rhi = pg6_dyn_meta[min(r + 1u, mlen)];
+    let bytes = pg6_dyn_meta[min(r + 2u, mlen)];
+    let aoff = pg6_dyn_meta[min(r + 3u, mlen)];
     let dlo = lo - rlo;
-    let dhi = hi - pg6_dyn_meta[r + 1u] - select(0u, 1u, lo < rlo);
-    if (dhi != 0u || dlo >= bytes) {
-        return vec2<u32>(0u, 0u);
-    }
-    return vec2<u32>(pg6_dyn_meta[r + 3u] + dlo, min(bytes - dlo, pg6_dyn_vsharp_bytes(vs)));
+    let dhi = hi - rhi - select(0u, 1u, lo < rlo);
+    let ok = has_f && dhi == 0u && dlo < bytes;
+    return select(vec2<u32>(0u, 0u), vec2<u32>(aoff + dlo, min(bytes - dlo, pg6_dyn_vsharp_bytes(vs))), ok);
 }
 
 // Dword at byte_off of a resolved buffer; 0 out of bounds (raw-buffer OOB semantics).
 fn pg6_dyn_load32(r: vec2<u32>, byte_off: u32) -> u32 {
-    if (r.y < 4u || byte_off > r.y - 4u) {
-        return 0u;
-    }
     let idx = (r.x + byte_off) >> 2u;
-    if (idx >= arrayLength(&pg6_dyn_arena)) {
-        return 0u;
-    }
-    return pg6_dyn_arena[idx];
+    let alen = arrayLength(&pg6_dyn_arena);
+    let ok = r.y >= 4u && byte_off <= r.y - 4u && idx < alen;
+    return select(0u, pg6_dyn_arena[min(idx, max(alen, 1u) - 1u)], ok);
 }
 "#;
 

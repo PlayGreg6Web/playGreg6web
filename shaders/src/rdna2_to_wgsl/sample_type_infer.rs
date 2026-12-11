@@ -1,0 +1,590 @@
+//! Static RDNA2 ISA sample-type inference for load-only integer SRV textures.
+//!
+//! Without `--sample-type-hints`, every non-depth SRV defaults to `texture_*<f32>`, which causes
+//! Dawn's bind-group validator to bind a zero dummy texture whenever the title attaches an integer
+//! view (such as the 3D `r32uint` clustered light grid or `r16uint`/`r8uint` tile-mask textures).
+//!
+//! For any SRV texture slot that is:
+//! 1. Not already hinted by `--sample-type-hints`,
+//! 2. Never sampled with a sampler (`!tex_has_sample`), never depth/compare (`!tex_is_depth`,
+//!    `!tex_has_compare`), and never loaded with `d16=true`,
+//! 3. Read via `image_load` / `image_load_mip` whose loaded VGPRs have **zero** float/conflict
+//!    consumers across reachable CFG blocks and at least one **strong** integer consumer
+//!    (`v_ffbl_b32`, `v_ffbh_*`, `v_cvt_f32_{u,i}32`, `v_bfe_{u,i}32`, integer add/sub/mul/shift,
+//!    buffer/image integer address, or non-zero integer compare),
+//!
+//! this pass statically infers `MrtOutputType::Uint` (or `MrtOutputType::Sint` when strictly
+//! signed), ensuring integer SRVs bind cleanly even on first boot before runtime hints exist.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::rdna2::{Rdna2Detail, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk};
+use crate::rdna2_cfg::{BlockId, ControlFlowGraph};
+
+use super::isa_helpers::{
+    ResourceKey, StorageDispatch, TexDim, checked_vgpr_reg, mimg_addr_layout,
+    mimg_effective_addr_vgpr_count, mtbuf_storage_op, mubuf_storage_op, vop3p_is_ternary,
+};
+use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
+use super::storage_format_infer::{
+    MAX_VGPRS, ScalarClass, classify_vop1_input, classify_vop2_fixed, classify_vop3_fixed,
+    classify_vop3p_class, for_each_rsrc_target, is_float_sign_mask_lit, vop1_is_64_dst,
+};
+use super::types::MrtOutputType;
+
+/// Maximum CFG blocks scanned per `image_load` site (keeps worst-case analysis linear and fast).
+const MAX_BLOCKS_PER_LOAD: usize = 32;
+
+#[derive(Default)]
+struct LoadSampleEvidence {
+    has_float: bool,
+    has_strong_int: bool,
+    has_uint: bool,
+    has_sint: bool,
+    has_d16: bool,
+}
+
+impl LoadSampleEvidence {
+    fn record(&mut self, cls: ScalarClass, strong: bool) {
+        match cls {
+            ScalarClass::Float | ScalarClass::Conflict => self.has_float = true,
+            ScalarClass::Uint => {
+                if strong {
+                    self.has_strong_int = true;
+                }
+                self.has_uint = true;
+            }
+            ScalarClass::Sint => {
+                if strong {
+                    self.has_strong_int = true;
+                }
+                self.has_sint = true;
+            }
+            ScalarClass::Int | ScalarClass::MixedInt => {
+                if strong {
+                    self.has_strong_int = true;
+                }
+                if cls == ScalarClass::MixedInt {
+                    self.has_uint = true;
+                    self.has_sint = true;
+                }
+            }
+            ScalarClass::Unknown | ScalarClass::Zero => {}
+        }
+    }
+
+    fn resolve(&self) -> Option<MrtOutputType> {
+        if self.has_float || self.has_d16 || !self.has_strong_int {
+            return None;
+        }
+        if self.has_sint && !self.has_uint {
+            Some(MrtOutputType::Sint)
+        } else {
+            Some(MrtOutputType::Uint)
+        }
+    }
+}
+
+#[inline]
+const fn is_zero_operand(src: u16, literal: Option<u32>) -> bool {
+    src == 128 || (src == 255 && matches!(literal, Some(0)))
+}
+
+#[inline]
+fn is_tracked(t: &[bool; MAX_VGPRS], src: u16) -> bool {
+    (256..=511).contains(&src) && t[usize::from((src - 256) as u8)]
+}
+
+#[inline]
+fn kill_reg(t: &mut [bool; MAX_VGPRS], cnt: &mut usize, reg: u8) {
+    if t[usize::from(reg)] {
+        t[usize::from(reg)] = false;
+        *cnt -= 1;
+    }
+}
+
+#[inline]
+fn add_reg(t: &mut [bool; MAX_VGPRS], cnt: &mut usize, reg: u8) {
+    if !t[usize::from(reg)] {
+        t[usize::from(reg)] = true;
+        *cnt += 1;
+    }
+}
+
+/// Scan instructions `[start..end)` updating `tracked` VGPRs and recording consumer evidence.
+fn scan_insts_for_sample_evidence(
+    active: &[Rdna2Instruction],
+    start: usize,
+    end: usize,
+    tracked: &mut [bool; MAX_VGPRS],
+    tracked_count: &mut usize,
+    ev: &mut LoadSampleEvidence,
+) {
+    for inst in active.iter().take(end.min(active.len())).skip(start) {
+        if *tracked_count == 0 || ev.has_float {
+            break;
+        }
+        if inst.truncated {
+            continue;
+        }
+        match &inst.detail {
+            Rdna2Detail::Vop1 { op, vdst, src0, literal } => {
+                if matches!(*op, 0x00 | 0x1B | 0x41) {
+                    continue;
+                }
+                let eff_s0 = if *src0 == 0xF9 && let Some(w1) = *literal {
+                    sdwa_src0_operand(w1)
+                } else {
+                    *src0
+                };
+                if is_tracked(tracked, eff_s0) {
+                    if *op == 0x01 {
+                        add_reg(tracked, tracked_count, *vdst);
+                        continue;
+                    }
+                    ev.record(classify_vop1_input(*op), true);
+                }
+                if *op != 0x02 {
+                    kill_reg(tracked, tracked_count, *vdst);
+                    if vop1_is_64_dst(*op) && let Some(hi) = checked_vgpr_reg(*vdst, 1) {
+                        kill_reg(tracked, tracked_count, hi);
+                    }
+                }
+            }
+            Rdna2Detail::Vopc { op, vsrc1, src0, literal } => {
+                let (eff_s0, eff_s1, eff_lit) = if *src0 == 0xF9 && let Some(w1) = *literal {
+                    (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1), None)
+                } else {
+                    (*src0, 256 + u16::from(*vsrc1), *literal)
+                };
+                let t0 = is_tracked(tracked, eff_s0);
+                let t1 = is_tracked(tracked, eff_s1);
+                if t0 || t1 {
+                    let cls = match *op {
+                        0x00..=0x5F | 0x88 | 0x8F | 0x98 | 0x9F | 0xA8 | 0xB8 | 0xC8..=0xCF
+                        | 0xD8..=0xDF | 0xE8..=0xEF | 0xF8..=0xFF => ScalarClass::Float,
+                        0x60..=0x67 | 0x70..=0x77 | 0x80..=0x87 | 0x90..=0x97 | 0xA0..=0xA7
+                        | 0xB0..=0xB7 => ScalarClass::Sint,
+                        0x68..=0x6F | 0x78..=0x7F | 0xC0..=0xC7 | 0xD0..=0xD7 | 0xE0..=0xE7
+                        | 0xF0..=0xF7 => ScalarClass::Uint,
+                        _ => ScalarClass::Unknown,
+                    };
+                    // `v_cmp_{eq,ne}_u32(x, 0)` is also used for bitwise zero-checks on floats, so
+                    // only count integer compares as *strong* evidence when comparing against a
+                    // non-zero operand or using ordered `<`/`>`/`<=`/`>=`.
+                    let is_eq_ne_zero = matches!(
+                        *op,
+                        0x62 | 0x65 | 0x6A | 0x6D | 0x72 | 0x75 | 0x7A | 0x7D
+                            | 0x82 | 0x85 | 0x92 | 0x95 | 0xA2 | 0xA5 | 0xB2 | 0xB5
+                            | 0xC2 | 0xC5 | 0xD2 | 0xD5 | 0xE2 | 0xE5 | 0xF2 | 0xF5
+                    ) && ((t0 && is_zero_operand(eff_s1, eff_lit))
+                        || (t1 && is_zero_operand(eff_s0, eff_lit)));
+                    ev.record(cls, !is_eq_ne_zero);
+                }
+            }
+            Rdna2Detail::Vop2 { op, vdst, vsrc1, src0, literal } => {
+                let (eff_s0, eff_s1, eff_lit) =
+                    if *src0 == 0xF9 && !vop2_is_madk(*op) && let Some(w1) = *literal {
+                        (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1), None)
+                    } else {
+                        (*src0, 256 + u16::from(*vsrc1), *literal)
+                    };
+                if is_tracked(tracked, eff_s0) || is_tracked(tracked, eff_s1) {
+                    match *op {
+                        0x00 | 0x01 => {
+                            add_reg(tracked, tracked_count, *vdst);
+                            continue;
+                        }
+                        0x1B..=0x1E => {
+                            if is_float_sign_mask_lit(eff_s0, eff_lit)
+                                || is_float_sign_mask_lit(eff_s1, eff_lit)
+                            {
+                                ev.record(ScalarClass::Float, true);
+                            }
+                        }
+                        _ => ev.record(classify_vop2_fixed(*op), true),
+                    }
+                }
+                kill_reg(tracked, tracked_count, *vdst);
+            }
+            Rdna2Detail::Vop3 { op, vdst, src0, src1, src2, literal, .. } => {
+                let reads = is_tracked(tracked, *src0)
+                    || (!(0x180..=0x1FF).contains(op) && is_tracked(tracked, *src1))
+                    || is_tracked(tracked, *src2);
+                if reads {
+                    match *op {
+                        0x100..=0x101 | 0x181 => {
+                            add_reg(tracked, tracked_count, *vdst);
+                            continue;
+                        }
+                        0x102..=0x13F => {
+                            let v2 = (*op - 0x100) as u8;
+                            if matches!(v2, 0x1B..=0x1E) {
+                                if is_float_sign_mask_lit(*src0, *literal)
+                                    || is_float_sign_mask_lit(*src1, *literal)
+                                {
+                                    ev.record(ScalarClass::Float, true);
+                                }
+                            } else {
+                                ev.record(classify_vop2_fixed(v2), true);
+                            }
+                        }
+                        0x180..=0x1FF => ev.record(classify_vop1_input((*op - 0x180) as u8), true),
+                        0x148 => ev.record(ScalarClass::Uint, true), // v_bfe_u32
+                        0x149 => ev.record(ScalarClass::Sint, true), // v_bfe_i32
+                        0x14A => {
+                            if is_float_sign_mask_lit(*src0, *literal) {
+                                ev.record(ScalarClass::Float, true);
+                            }
+                        }
+                        _ => ev.record(classify_vop3_fixed(*op, true), true),
+                    }
+                }
+                if *op > 0xFF && !matches!(*op, 0x182 | 0x360) {
+                    kill_reg(tracked, tracked_count, *vdst);
+                }
+            }
+            Rdna2Detail::Vop3P { op, vdst, src0, src1, src2, .. } => {
+                let reads = is_tracked(tracked, *src0)
+                    || is_tracked(tracked, *src1)
+                    || (vop3p_is_ternary(*op) && is_tracked(tracked, *src2));
+                if reads {
+                    ev.record(classify_vop3p_class(*op), true);
+                }
+                kill_reg(tracked, tracked_count, *vdst);
+            }
+            Rdna2Detail::Mubuf { op, offen, idxen, vaddr, vdata, .. } => {
+                if (*offen || *idxen) && tracked[usize::from(*vaddr)] {
+                    ev.record(ScalarClass::Uint, true);
+                }
+                if *offen
+                    && *idxen
+                    && let Some(v1) = checked_vgpr_reg(*vaddr, 1)
+                    && tracked[usize::from(v1)]
+                {
+                    ev.record(ScalarClass::Uint, true);
+                }
+                if let Some(buf_op) = mubuf_storage_op(*op) && !buf_op.is_store() {
+                    for d in 0..buf_op.vdata_count() {
+                        if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                            kill_reg(tracked, tracked_count, reg);
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Mtbuf { op, offen, idxen, vaddr, vdata, .. } => {
+                if (*offen || *idxen) && tracked[usize::from(*vaddr)] {
+                    ev.record(ScalarClass::Uint, true);
+                }
+                if let Some(buf_op) = mtbuf_storage_op(*op) && !buf_op.is_store() {
+                    for d in 0..buf_op.vdata_count() {
+                        if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                            kill_reg(tracked, tracked_count, reg);
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Mimg { op, dmask, dim, a16, d16, nsize, vaddr, nsa_vaddrs, vdata, .. } => {
+                if let Some(layout) = mimg_addr_layout(*op) {
+                    let tex_dim = if layout.is_store || layout.is_load {
+                        TexDim::from_storage_mimg_dim(*dim)
+                    } else {
+                        TexDim::from_mimg_dim(*dim)
+                    };
+                    let addr_cnt = mimg_effective_addr_vgpr_count(layout, *dim, tex_dim, *a16);
+                    let addr_cls = if layout.is_load || layout.is_store {
+                        ScalarClass::Uint
+                    } else {
+                        ScalarClass::Float
+                    };
+                    for a in 0..addr_cnt {
+                        if let Some(reg) = mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a)
+                            && tracked[usize::from(reg)]
+                        {
+                            ev.record(addr_cls, true);
+                        }
+                    }
+                    if !layout.is_store {
+                        let eff = if (*dmask & 0xF) == 0 { 0xF } else { *dmask & 0xF };
+                        let comps = if layout.is_gather4 { 4 } else { eff.count_ones() };
+                        let cnt = if *d16 { comps.div_ceil(2) } else { comps } as u8;
+                        for d in 0..cnt {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                kill_reg(tracked, tracked_count, reg);
+                            }
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Flat { op, vdst, .. } if matches!(*op, 0x08..=0x0F) => {
+                let cnt = match *op {
+                    0x0D => 2u8,
+                    0x0F => 3,
+                    0x0E => 4,
+                    _ => 1,
+                };
+                for d in 0..cnt {
+                    if let Some(reg) = checked_vgpr_reg(*vdst, d) {
+                        kill_reg(tracked, tracked_count, reg);
+                    }
+                }
+            }
+            Rdna2Detail::Ds { op, vdst, .. }
+                if matches!(
+                    *op,
+                    0x20..=0x30 | 0x35..=0x3F | 0x55 | 0x76..=0x78 | 0xA2..=0xA7
+                        | 0xB1..=0xB6 | 0xFE..=0xFF
+                ) =>
+            {
+                kill_reg(tracked, tracked_count, *vdst);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Infer `MrtOutputType::{Uint, Sint}` statically for load-only, non-depth, non-compare SRVs not
+/// already covered by explicit `--sample-type-hints`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn infer_load_only_int_tex_types(
+    active: &[Rdna2Instruction],
+    reachable_inst: &[bool],
+    tex_has_load: &BTreeSet<ResourceKey>,
+    tex_has_sample: &BTreeSet<ResourceKey>,
+    tex_is_depth: &BTreeSet<ResourceKey>,
+    tex_has_compare: &BTreeSet<ResourceKey>,
+    inst_tex_keys: &BTreeMap<usize, ResourceKey>,
+    inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+    already_hinted: &BTreeMap<ResourceKey, MrtOutputType>,
+) -> BTreeMap<ResourceKey, MrtOutputType> {
+    let candidates: BTreeSet<ResourceKey> = tex_has_load
+        .iter()
+        .copied()
+        .filter(|k| {
+            !tex_has_sample.contains(k)
+                && !tex_is_depth.contains(k)
+                && !tex_has_compare.contains(k)
+                && !already_hinted.contains_key(k)
+        })
+        .collect();
+    if candidates.is_empty() || active.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let cfg = ControlFlowGraph::from_instructions(active);
+    let mut evidence: BTreeMap<ResourceKey, LoadSampleEvidence> = BTreeMap::new();
+
+    for block in &cfg.blocks {
+        if block.synthetic_exit {
+            continue;
+        }
+        let block_end = block.instr_range.end.min(active.len());
+        for inst_idx in block.instr_range.start..block_end {
+            if !reachable_inst.get(inst_idx).copied().unwrap_or(false) {
+                continue;
+            }
+            let Rdna2Detail::Mimg {
+                op,
+                dmask,
+                d16,
+                srsrc,
+                vdata,
+                ..
+            } = &active[inst_idx].detail
+            else {
+                continue;
+            };
+            let Some(layout) = mimg_addr_layout(*op) else {
+                continue;
+            };
+            if !layout.is_load || layout.is_store {
+                continue;
+            }
+
+            let mut matched_keys: Vec<ResourceKey> = Vec::new();
+            for_each_rsrc_target(inst_idx, *srsrc, inst_tex_keys, inst_tex_dispatches, |key| {
+                if candidates.contains(&key) {
+                    matched_keys.push(key);
+                }
+            });
+            if matched_keys.is_empty() {
+                continue;
+            }
+            if *d16 {
+                for key in matched_keys {
+                    evidence.entry(key).or_default().has_d16 = true;
+                }
+                continue;
+            }
+
+            let eff = if (*dmask & 0xF) == 0 { 0xF } else { *dmask & 0xF };
+            let data_vgprs = eff.count_ones() as u8;
+            let mut init_tracked = [false; MAX_VGPRS];
+            let mut init_cnt = 0usize;
+            for d in 0..data_vgprs {
+                if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                    add_reg(&mut init_tracked, &mut init_cnt, reg);
+                }
+            }
+            if init_cnt == 0 {
+                continue;
+            }
+
+            // Bounded forward CFG scan from `inst_idx + 1` while any loaded VGPR remains live.
+            let mut local_ev = LoadSampleEvidence::default();
+            let mut cur_tracked = init_tracked;
+            let mut cur_cnt = init_cnt;
+            scan_insts_for_sample_evidence(
+                active,
+                inst_idx.saturating_add(1),
+                block_end,
+                &mut cur_tracked,
+                &mut cur_cnt,
+                &mut local_ev,
+            );
+            if cur_cnt > 0 && !local_ev.has_float {
+                let mut visited: BTreeSet<BlockId> = BTreeSet::new();
+                visited.insert(block.id);
+                let mut queue: VecDeque<(BlockId, [bool; MAX_VGPRS], usize)> = VecDeque::new();
+                for succ in block.terminator.successors() {
+                    if visited.insert(succ) {
+                        queue.push_back((succ, cur_tracked, cur_cnt));
+                    }
+                }
+                let mut blocks_scanned = 0usize;
+                while let Some((bid, mut trk, mut cnt)) = queue.pop_front() {
+                    if blocks_scanned >= MAX_BLOCKS_PER_LOAD || local_ev.has_float {
+                        break;
+                    }
+                    let Some(b) = cfg.blocks.get(bid) else {
+                        continue;
+                    };
+                    if b.synthetic_exit {
+                        continue;
+                    }
+                    blocks_scanned += 1;
+                    scan_insts_for_sample_evidence(
+                        active,
+                        b.instr_range.start,
+                        b.instr_range.end,
+                        &mut trk,
+                        &mut cnt,
+                        &mut local_ev,
+                    );
+                    if cnt > 0 && !local_ev.has_float {
+                        for succ in b.terminator.successors() {
+                            if visited.insert(succ) {
+                                queue.push_back((succ, trk, cnt));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for key in matched_keys {
+                let ev = evidence.entry(key).or_default();
+                ev.has_float |= local_ev.has_float;
+                ev.has_strong_int |= local_ev.has_strong_int;
+                ev.has_uint |= local_ev.has_uint;
+                ev.has_sint |= local_ev.has_sint;
+            }
+        }
+    }
+
+    let mut inferred = BTreeMap::new();
+    for (key, ev) in evidence {
+        if let Some(ty) = ev.resolve() {
+            inferred.insert(key, ty);
+        }
+    }
+    inferred
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::types::Rdna2TranslateOptions;
+    use super::super::wgsl_emit::translate_rdna2_to_wgsl;
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    fn encode_mimg_load_3d(vdata: u8, vaddr: u8, srsrc_group: u8, dmask: u8) -> [u32; 2] {
+        // MIMG: bits 31..26 = 0b111100, dmask = 11..8, dim = 5..3 (2 = 3D), op = 24..18 (0 = image_load)
+        let w0 = (0b111100u32 << 26)
+            | (u32::from(dmask & 0xF) << 8)
+            | (2u32 << 3);
+        let w1 = u32::from(vaddr) | (u32::from(vdata) << 8) | (u32::from(srsrc_group & 0x1F) << 16);
+        [w0, w1]
+    }
+
+    fn encode_vop1(op: u8, vdst: u8, src0: u16) -> u32 {
+        (0b0111111u32 << 25)
+            | (u32::from(vdst) << 17)
+            | (u32::from(op) << 9)
+            | u32::from(src0 & 0x1FF)
+    }
+
+    fn encode_vopc(op: u8, src0: u16, vsrc1: u8) -> u32 {
+        (0b0111110u32 << 25)
+            | (u32::from(op) << 17)
+            | (u32::from(vsrc1) << 9)
+            | u32::from(src0 & 0x1FF)
+    }
+
+    fn encode_vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (u32::from(op & 0x3F) << 25)
+            | (u32::from(vdst) << 17)
+            | (u32::from(vsrc1) << 9)
+            | u32::from(src0 & 0x1FF)
+    }
+
+    #[test]
+    fn infers_uint_for_load_only_3d_light_grid_with_ffbl_across_branch() {
+        // image_load v4, v[0:2], s[4:11] dmask:0x1 dim:3d
+        // v_cmp_ne_u32 vcc_lo, 0, v4
+        // s_cbranch_vccz +1  (skip v_ffbl_b32)
+        // v_ffbl_b32 v5, v4  (strong Uint consumer in successor block!)
+        // s_endpgm
+        let mimg = encode_mimg_load_3d(4, 0, 1, 0x1);
+        let vcmp_ne_u32_0 = encode_vopc(0xC5, 128, 4); // v_cmp_ne_u32_e32 vcc_lo, 0, v4
+        let cbranch_vccz = 0xBF86_0001u32; // s_cbranch_vccz +1
+        let v_ffbl_b32 = encode_vop1(0x3A, 5, 256 + 4);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[mimg[0], mimg[1], vcmp_ne_u32_0, cbranch_vccz, v_ffbl_b32, s_endpgm]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(
+            out.wgsl.contains("texture_3d<u32>"),
+            "expected static uint inference for 3D light grid:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.bindings.iter().any(|b| b.kind == "texture_3d" && b.sample_type == Some("uint")),
+            "expected sample_type=uint in bindings: {:?}",
+            out.bindings
+        );
+    }
+
+    #[test]
+    fn does_not_infer_uint_when_only_zero_tested_then_used_as_float() {
+        // image_load v4, v[0:2], s[4:11] dmask:0x1 dim:3d
+        // v_cmp_ne_u32 vcc_lo, 0, v4
+        // s_cbranch_vccz +1
+        // v_mul_f32 v5, v4, v4  (float consumer in successor -> MUST remain f32!)
+        // s_endpgm
+        let mimg = encode_mimg_load_3d(4, 0, 1, 0x1);
+        let vcmp_ne_u32_0 = encode_vopc(0xC5, 128, 4);
+        let cbranch_vccz = 0xBF86_0001u32;
+        let v_mul_f32 = encode_vop2(0x08, 5, 4, 256 + 4);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[mimg[0], mimg[1], vcmp_ne_u32_0, cbranch_vccz, v_mul_f32, s_endpgm]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(
+            out.wgsl.contains("texture_3d<f32>"),
+            "float texture zero-tested before v_mul_f32 must stay f32:\n{}",
+            out.wgsl
+        );
+    }
+}

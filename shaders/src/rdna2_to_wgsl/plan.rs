@@ -3069,7 +3069,7 @@ pub(super) fn plan_program(
     // `texture_*<u32|i32>`. WGSL cannot sample an integer texture, so the emitter lowers each
     // sample / gather of one to point-filtered `textureLoad`s. Depth / compare textures and
     // sampled cubes (no `textureLoad` on cubes) stay `f32`.
-    let tex_int_types: BTreeMap<ResourceKey, MrtOutputType> = if options
+    let mut tex_int_types: BTreeMap<ResourceKey, MrtOutputType> = if options
         .tex_component_types
         .is_empty()
         && options.tex_component_types_by_source.is_empty()
@@ -3118,6 +3118,10 @@ pub(super) fn plan_program(
             })
             .collect()
     };
+    tex_int_types.extend(super::sample_type_infer::infer_load_only_int_tex_types(
+        active, &reachable_inst, &tex_has_load, &tex_has_sample, &tex_is_depth, &tex_has_compare,
+        &inst_tex_keys, &inst_tex_dispatches, &tex_int_types,
+    ));
 
     // Resolve storage-texture UAV formats: Priority 1 = explicit `--storage-format-hints`,
     // Priority 2 = static RDNA2 ISA inference (`dmask`, `d16`, VGPR/SGPR scalar-class dataflow),

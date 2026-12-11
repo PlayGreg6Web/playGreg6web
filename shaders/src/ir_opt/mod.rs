@@ -284,7 +284,18 @@ pub(super) struct ModuleContext<'a> {
 /// Returns `true` for Naga-validation placeholder stubs whose bodies are stripped and replaced
 /// with side-effecting / global-memory runtime prelude implementations after WGSL emission
 /// (e.g. `pg6_load32_stub` / `pg6_bvh_intersect` in `rdna2_to_wgsl/wgsl_emit.rs`).
+///
+/// The read-only dynamic descriptor heap stubs (`pg6_dyn_word_stub`, `pg6_dyn_resolve_stub`,
+/// `pg6_dyn_load32_stub`) read strictly immutable dispatch-wide bindings (`pg6_dyn_meta`,
+/// `pg6_dyn_arena`, `pg6_dyn_ctx`) and have multi-arg / vector signatures (never speculatively
+/// hoisted by `hoist`), so they are safe for dominated CSE (`ir_opt::cse`).
 fn is_external_prelude_stub_name(name: Option<&str>) -> bool {
+    if matches!(
+        name,
+        Some("pg6_dyn_word_stub" | "pg6_dyn_resolve_stub" | "pg6_dyn_load32_stub")
+    ) {
+        return false;
+    }
     matches!(
         name,
         Some("pg6_load32_stub" | "pg6_bvh_intersect" | "pg6_load32")

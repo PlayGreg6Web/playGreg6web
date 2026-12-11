@@ -113,5 +113,11 @@ std::vector<StorageFormatHint> snapshot_storage_format_hints();
 // resolved to a pack stage (pipeline_draw_table note_alias) is reported as that key, with the id kept in
 // "dxil_hash".
 std::string storage_format_hints_json();
+// Count of distinct tracked storage-format hint entries (for change detection in boot_main).
+size_t storage_format_hint_count();
+// `storage_format_hints.json` document (`{"version":1,"hints":[...]}`) consumed directly by
+// `playgta6-shaders pack-rdna2 --storage-format-hints`, deduplicated by (pack_key, group, binding)
+// selecting the highest-hit valid recommended storage format with 16-hex zero-padded hashes.
+std::string storage_format_hints_pack_json();
 
 }  // namespace playgta6::gpu
