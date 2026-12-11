@@ -21,6 +21,7 @@
 //   --max-calls <n>      stop after n dispatched calls (0 = unbounded)
 //   --max-ms <n>         stop after n ms, checked at dispatches (0 = unbounded)
 //   --watchdog-ms <n>    hard limit: report and terminate even without dispatches (default 0)
+//   --bink-skip          dev boots: leave the guest Bink2Scarlett.dll out, the shim ends every movie at once (B4)
 //   --present-interval honor|min1  title-driven present gap: honor = the title's sync interval (30 fps menus like the console), min1 = 1 vblank (default)
 //   --timer-resolution 1ms|default  host timer: 1ms (default) raises the OS tick + high-resolution sleeps; default = OS tick (A/B baseline)
 //   --skip-shader <hash>[,<hash>]  native executor: skip every draw / dispatch of these shaders (diagnostic; counted as `quarantined` in the drop table)
@@ -402,6 +403,7 @@ struct Options {
     std::vector<playgta6::guest::HwWatchSpec> hw_watch;  // --hw-watch [name=]ADDR[,OFF...][:LEN] (up to 4)
     std::string hw_watch_out;                             // --hw-watch-out FILE (default <report>.hwwatch.jsonl)
     bool present_honor_interval = false;  // --present-interval honor|min1 (default min1)
+    bool bink_skip = false;  // --bink-skip: BootConfig::bink_skip (guest/bink_skip.h)
     bool test_stall = false;  // --test-stall: test seam, the boot thread hangs once the boot is active
     bool test_stall_report = false;  // --test-stall-report: also hang the report path (exit backstop, 2 s)
     bool present_pacing = true;  // O36: --no-present-pacing turns it off (benchmarks)
@@ -719,6 +721,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.hw_watch.push_back(std::move(hs));
         } else if (a == "--hw-watch-out" && i + 1 < argc) {
             o.hw_watch_out = argv[++i];
+        } else if (a == "--bink-skip") {
+            o.bink_skip = true;
         } else if (a == "--present-interval" && i + 1 < argc) {
             const std::string_view val(argv[++i]);
             if (val != "honor" && val != "min1") return false;
@@ -2694,6 +2698,7 @@ void run_boot_thread() {
     cfg.max_wall_ms = g_options.max_ms;
     cfg.present_pacing = g_options.present_pacing;
     cfg.present_honor_interval = g_options.present_honor_interval;
+    cfg.bink_skip = g_options.bink_skip;
     cfg.dynamic_descriptors = g_options.dynamic_descriptors;
     cfg.fence_publish_lag = g_options.fence_lag;  // run_boot applies it to the device options
     cfg.run_tls_callbacks = g_options.tls_callbacks;

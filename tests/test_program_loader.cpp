@@ -88,10 +88,17 @@ struct TlsSpec {
     uint32_t callback_rva;
 };
 
+struct ImportSpec {
+    std::string dll;
+    std::string name;
+    uint32_t slot_rva;  // IAT slot (its pre-filled value comes from ModuleSpec::data)
+};
+
 struct ModuleSpec {
     uint64_t base = 0;
     uint32_t entry_rva = 0;
     std::vector<ExportSpec> exports;
+    std::vector<ImportSpec> imports;  // one descriptor per import
     const TlsSpec* tls = nullptr;
     bool pdata = false;
     std::vector<std::pair<uint32_t, uint64_t>> data;  // (rva, u64) in .data
@@ -145,6 +152,24 @@ std::vector<uint8_t> headers(const ModuleSpec& spec) {
         put32(h, 0x200 + 32, 0x280);
         put32(h, 0x200 + 36, 0x2C0);
         dir(h, 0, 0x200, static_cast<uint32_t>(strings - 0x200));
+    }
+    if (!spec.imports.empty()) {
+        // Import descriptors at 0x800, lookup tables from 0x900, hint/names from 0xA00, DLL names
+        // from 0xC00.
+        for (size_t i = 0; i < spec.imports.size(); ++i) {
+            const ImportSpec& imp = spec.imports[i];
+            const uint32_t desc = static_cast<uint32_t>(0x800 + 20 * i);
+            const uint32_t lookup = static_cast<uint32_t>(0x900 + 16 * i);
+            const uint32_t hint_name = static_cast<uint32_t>(0xA00 + 0x40 * i);
+            const uint32_t dll = static_cast<uint32_t>(0xC00 + 0x20 * i);
+            put32(h, desc, lookup);
+            put32(h, desc + 12, dll);
+            put32(h, desc + 16, imp.slot_rva);
+            put64(h, lookup, hint_name);
+            put_str(h, hint_name + 2, imp.name);
+            put_str(h, dll, imp.dll);
+        }
+        dir(h, 1, 0x800, static_cast<uint32_t>(20 * (spec.imports.size() + 1)));
     }
     if (spec.tls != nullptr) {
         put64(h, 0x600, spec.base + spec.tls->start_rva);
@@ -554,6 +579,82 @@ void test_failures(VirtualMemoryArena& arena) {
     CHECK_CODE(pb.after_load_error, ProgramErrorCode::BadHeaders);
     CHECK(g_log.empty());
     reset_boot();
+
+    // B4 bink_skip: the same misplaced image named Bink2Scarlett.dll is left out of the boot, and
+    // after_load does not look for it, so the boot reaches the entry point without it.
+    Pg6ProgramModule bink[] = {wrong[0], exe_module()};
+    bink[0].file_name = "Bink2Scarlett.dll";
+    bink[0].module = "bink2scarlett";
+    CHECK_CODE(prepare_program_boot({kPg6ProgramVersion, 2, bink},
+                                    memory_image_source({{"bink2scarlett", moved}, {"main", exe_image()}}),
+                                    {}, pb),
+               ProgramErrorCode::Ok);
+    pb.config.bink_skip = true;
+    result = boot(pb);
+    // The fixture's entry point calls into the DLL, so it faults there: what matters is that the
+    // boot got past after_load to the entry point.
+    CHECK(result.status != BootStatus::RegisterFailed);
+    CHECK(result.summary.find("entry point started") != std::string::npos);
+    CHECK_CODE(pb.after_load_error, ProgramErrorCode::Ok);
+    pb.config.bink_skip = false;
+    reset_boot();
+    (void)arena;
+}
+
+// B4 bink_skip: the build pre-filled the executable's Bink2Scarlett.dll IAT slot with the lifted
+// DLL's address. With the DLL left out, the slot is bound to the export table's shim thunk instead,
+// so the call reaches the shim (42), not the unmapped DLL.
+constexpr uint64_t kBink = 0x3'0050'0000ULL;
+
+void bink_exe_main(GuestState* s) {
+    call_slot(s, kE + kData);
+    ret(s);
+}
+
+void host_42(void* state) {
+    auto* s = static_cast<GuestState*>(state);
+    reg(s, GuestReg::Rax) = 42;
+    ret(s);
+}
+
+const Pg6LiftedFunctionEntry kTableBinkExe[] = {{kE + kText, &bink_exe_main}};
+const uint64_t kTableBinkExeCount = 1;
+const Pg6BootExport kBinkExports[] = {
+    {"Bink2Scarlett.dll", "BinkWait", 0, kPg6BootExportGenerated, "pg6_mw_bink_wait", &host_42, nullptr}};
+const Pg6BootExport* const kBinkExportsPtr = kBinkExports;
+const size_t kBinkExportCount = 1;
+
+void test_bink_skip_binds_bink_imports_to_the_shim(VirtualMemoryArena& arena) {
+    ModuleSpec exe;
+    exe.base = kE;
+    exe.entry_rva = kText;
+    exe.imports = {{"Bink2Scarlett.dll", "BinkWait", kData}};
+    exe.data = {{kData, kBink + kText}};  // pre-filled: Bink2Scarlett.dll!BinkWait (lifted)
+    const auto exe_bytes = container(exe);
+    const auto bink_bytes = container(plain_dll(kBink, 0));
+    const Pg6ProgramModule modules[] = {
+        {"Bink2Scarlett.dll", "bink2scarlett", kBink, kSize, 0, kPg6ProgramModuleDll, 0, nullptr, nullptr,
+         nullptr, nullptr},
+        {"game.exe", "main", kE, kSize, kE + kText, kPg6ProgramModuleMain, 0, kTableBinkExe, &kTableBinkExeCount,
+         nullptr, nullptr},
+    };
+    const Pg6Program program{kPg6ProgramVersion, 2, modules, &kBinkExportsPtr, &kBinkExportCount};
+    ProgramBoot pb;
+    CHECK_CODE(prepare_program_boot(program,
+                                    memory_image_source({{"bink2scarlett", bink_bytes}, {"main", exe_bytes}}),
+                                    {}, pb),
+               ProgramErrorCode::Ok);
+    pb.config.bink_skip = true;
+    const BootResult result = boot(pb);
+    CHECK(result.status == BootStatus::Exited);
+    CHECK(result.stats.exit_code == 42);
+    if (result.status != BootStatus::Exited) {
+        std::fprintf(stderr, "%s\n", result.summary.c_str());
+    }
+    CHECK(is_synthetic_address(load64(kE + kData)));
+    CHECK_CODE(pb.after_load_error, ProgramErrorCode::Ok);
+    pb.config.bink_skip = false;
+    reset_boot();
     (void)arena;
 }
 
@@ -818,6 +919,7 @@ int main() {
     win32::set_vmem_arena(&arena);
     test_boot_links_and_runs_a_program(arena);
     test_failures(arena);
+    test_bink_skip_binds_bink_imports_to_the_shim(arena);
     test_guest_module_takes_over_a_virtual_name(arena);
     test_memory_model(arena);
     test_shard_dispatch_program(arena);

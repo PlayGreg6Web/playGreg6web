@@ -4,9 +4,13 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <span>
+#include <string>
 #include <utility>
 
+#include "guest/bink_skip.h"
 #include "guest/guest_exceptions.h"
+#include "os/os_shim.h"
 #include "os/win32_loader.h"
 
 namespace playgta6::guest {
@@ -19,7 +23,10 @@ namespace win32 = os::win32;
 constexpr uint32_t kMaxExports = 65536;
 constexpr size_t kMaxNameBytes = 4096;
 constexpr size_t kDirExport = 0;
+constexpr size_t kDirImport = 1;
 constexpr size_t kDirException = 3;
+constexpr uint32_t kMaxImportDescriptors = 4096;
+constexpr uint32_t kMaxImportsPerDll = 65536;
 
 ProgramError fail(ProgramErrorCode code, size_t module, std::string detail) {
     ProgramError error;
@@ -122,6 +129,54 @@ bool read_headers(const ImageView& view, Headers& out) {
         }
     }
     return true;
+}
+
+// B4 bink_skip: the build pre-filled the module's Bink2Scarlett.dll IAT slots with the lifted DLL's
+// addresses, and that DLL is left out of this boot. Each by-name slot is bound to the program
+// export table's thunk for the same Bink export (the no-decoder shim), so a call does not land on
+// the unmapped DLL. Returns the number of slots bound.
+size_t bind_left_out_bink_imports(os::VirtualMemoryArena& arena,
+                                  const ImageView& view,
+                                  const DataDirectory& dir,
+                                  const Pg6Program& program) {
+    if (program.exports == nullptr || *program.exports == nullptr || program.export_count == nullptr) {
+        return 0;
+    }
+    const std::span<const Pg6BootExport> exports(*program.exports, *program.export_count);
+    std::vector<ImportSlotBinding> bindings;
+    std::string dll;
+    std::string name;
+    for (uint32_t d = 0; d < kMaxImportDescriptors; ++d) {
+        const uint64_t desc = uint64_t{dir.rva} + 20u * d;
+        uint32_t lookup = 0;
+        uint32_t name_rva = 0;
+        uint32_t iat = 0;
+        if (!view.read(desc, lookup) || !view.read(desc + 12, name_rva) || !view.read(desc + 16, iat) ||
+            name_rva == 0) {
+            break;
+        }
+        if (!view.read_string(name_rva, dll) || !bink_module_left_out(dll)) {
+            continue;
+        }
+        const uint32_t names = lookup != 0 ? lookup : iat;
+        for (uint32_t k = 0; k < kMaxImportsPerDll; ++k) {
+            uint64_t entry = 0;
+            if (!view.read(uint64_t{names} + 8u * k, entry) || entry == 0) {
+                break;
+            }
+            if ((entry >> 63) != 0 || !view.read_string((entry & 0x7FFFFFFFu) + 2, name)) {
+                continue;  // by ordinal: the shims are matched by name
+            }
+            for (const Pg6BootExport& row : exports) {
+                if (row.thunk != nullptr && row.name != nullptr && name == row.name &&
+                    bink_module_left_out(row.dll != nullptr ? row.dll : "")) {
+                    bindings.push_back(ImportSlotBinding{iat + 8u * k, row.thunk});
+                    break;
+                }
+            }
+        }
+    }
+    return bindings.empty() ? 0 : bind_import_slots(arena, view.base, bindings);
 }
 
 // Registers every export of the module from its export directory: addresses as guest VAs,
@@ -379,6 +434,9 @@ ProgramError register_program_modules(os::VirtualMemoryArena& arena,
     }
     for (size_t i = 0; i < program.module_count; ++i) {
         const Pg6ProgramModule& m = program.modules[i];
+        if (bink_module_left_out(m.file_name)) {
+            continue;  // B4 bink_skip: the boot left this DLL out (guest/bink_skip.h)
+        }
         ProgramModuleInfo module_info;
         const ImageView view{arena, m.base, m.size_of_image};
         Headers headers;
@@ -397,6 +455,14 @@ ProgramError register_program_modules(os::VirtualMemoryArena& arena,
                                          m.size_of_image) != m.base) {
             return fail(ProgramErrorCode::RegisterModuleFailed, i,
                         std::string("module registry refused ") + m.file_name);
+        }
+        if (headers.dir(kDirImport).rva != 0 && bink_module_left_out("Bink2Scarlett.dll")) {
+            module_info.bink_imports_rebound =
+                bind_left_out_bink_imports(arena, view, headers.dir(kDirImport), program);
+            if (module_info.bink_imports_rebound != 0) {
+                os::log("guest boot: bink_skip: " + std::to_string(module_info.bink_imports_rebound) + " " +
+                        m.file_name + " imports of Bink2Scarlett.dll bound to the shim");
+            }
         }
         if (headers.dir(kDirExport).rva != 0) {
             if (ProgramError error =

@@ -28,6 +28,7 @@
 #include "gpu/d3d12_xs_exports.h"
 #include "guest/audio_probes.h"
 #include "guest/bink_rate.h"
+#include "guest/bink_skip.h"
 #include "guest/boot_ro_pack.h"
 #include "guest/browser_parity_limit.h"
 #include "guest/browser_parity_peaks.h"
@@ -5072,6 +5073,7 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint(json, "bink_rate_log_ms", n)) {
         config.bink_rate_log_ms = n;
     }
+    if (const std::string_view v = json_value(json, "bink_skip"); v == "true" || v == "false") config.bink_skip = v == "true";
     if (json_uint(json, "xmem_ring_start_ms", n)) {
         config.xmem_ring_start_ms = n;
     }
@@ -5485,6 +5487,8 @@ void reset_boot() {
 }
 
 BootResult run_boot(const BootConfig& config) {
+    if (BootConfig c = config; config.bink_skip && drop_bink_module(c)) return run_boot(c);  // guest/bink_skip.h
+    set_bink_skip(config.bink_skip);
     reset_boot();
     BootState& b = boot();
     b.start = std::chrono::steady_clock::now();

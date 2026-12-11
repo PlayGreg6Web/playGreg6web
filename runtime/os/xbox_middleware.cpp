@@ -255,6 +255,7 @@ struct BinkGlobals {
         bool opened = false;
     };
     std::vector<OpenRecord> open_log;  // A4(c): first calls
+    bool skip = false;                 // B4 bink_skip: every opened movie ends at once
 };
 
 constexpr size_t kBinkLogKeep = 16;
@@ -806,6 +807,12 @@ void pg6_bink_shim_stats(uint64_t* open_calls, uint64_t* refused_opens) {
     if (refused_opens != nullptr) {
         *refused_opens = g.refused_opens;
     }
+}
+
+void pg6_bink_set_skip(int skip) {
+    auto& g = mw::bink_globals();
+    std::lock_guard<std::mutex> lock(g.mutex);
+    g.skip = skip != 0;
 }
 
 void pg6_bink_note_lookup_null(const char* name) {
@@ -1530,7 +1537,6 @@ Pg6HBink pg6_mw_bink_open_with_options(const char* name,
     bink->width = h.width;
     bink->height = h.height;
     bink->frames = h.frames;
-    bink->frame_num = 1u;
     bink->last_frame_num = 0u;
     bink->frame_rate = h.frame_rate;
     bink->frame_rate_div = h.frame_rate_div;
@@ -1556,6 +1562,7 @@ Pg6HBink pg6_mw_bink_open_with_options(const char* name,
         std::lock_guard<std::mutex> lock(g.mutex);
         ++g.open_calls;
         g.live.push_back(mw::BinkEntry{bink, std::chrono::steady_clock::now(), {}, period_sec});
+        bink->frame_num = g.skip ? h.frames : 1u;
         mw::record_open_locked(g, name, flags, from_memory, true);
     }
     std::fprintf(stderr, "Bink2: opened an in-memory movie: %ux%u, %u frames at %u/%u fps (not decoded)\n",
@@ -1634,7 +1641,7 @@ void pg6_mw_bink_next_frame(Pg6HBink bink) {
     }
     if (bink->frame_num < bink->frames) {
         ++bink->frame_num;
-    } else if (bink->will_loop != 0) {
+    } else if (bink->will_loop != 0 && !g.skip) {
         bink->frame_num = 1u;
         mw::restart_clock_locked(*entry, bink);
     } else {
@@ -1654,7 +1661,7 @@ int32_t pg6_mw_bink_wait(Pg6HBink bink) {
         return 1;
     }
     // The next frame is due once its time has come (real time at the movie's frame rate).
-    if (bink->frame_rate == 0) {
+    if (bink->frame_rate == 0 || g.skip) {
         return 0;
     }
     const double period = entry->period_sec > 0.0

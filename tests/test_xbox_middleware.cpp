@@ -467,6 +467,22 @@ void test_bink2() {
         pg6_mw_bink_close(bink);
     }
 
+    // B4 bink_skip: the same movie opens at its last frame, BinkWait never holds it, and it ends
+    // after one BinkNextFrame even when it loops.
+    pg6_bink_set_skip(1);
+    Pg6HBink skipped = pg6_mw_bink_open_with_options(reinterpret_cast<const char*>(header), nullptr, 0x04000000u);
+    pg6_bink_set_skip(0);
+    CHECK(skipped != nullptr);
+    if (skipped != nullptr) {
+        CHECK(skipped->frames == 3u && skipped->frame_num == 3u);
+        pg6_bink_set_skip(1);
+        CHECK(pg6_mw_bink_wait(skipped) == 0);
+        pg6_mw_bink_next_frame(skipped);  // will_loop is still 1
+        CHECK(skipped->frame_num == 3u && skipped->finished == 1);
+        pg6_bink_set_skip(0);
+        pg6_mw_bink_close(skipped);
+    }
+
     // Use a slow frame period (1/5 fps = 5 s/frame) to verify "not yet due" pacing and pause/goto
     // transitions without racing host sleep overshoot on loaded CI runners.
     uint32_t slow_header[16] = {};
