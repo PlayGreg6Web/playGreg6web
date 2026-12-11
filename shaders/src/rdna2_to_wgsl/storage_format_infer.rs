@@ -945,8 +945,12 @@ fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<StorageFormat> 
         return None;
     }
 
-    // 1/2-channel stores (`union_dmask` 0x1 or 0x3): never infer 32-bit `R32*`/`Rg32*` when `d16`.
-    if any_d16 || !matches!(ev.union_dmask, 0x1 | 0x3) { return None; }
+    // 1/2-ch stores (`0x1`/`0x3`): allow mixed `d16`+`f32` pure-float 1-ch (`R32Float`), else reject `d16`.
+    if !matches!(ev.union_dmask, 0x1 | 0x3) { return None; }
+    if any_d16 {
+        return (!all_d16 && ev.union_dmask == 0x1 && ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0)
+            .then_some(StorageFormat::R32Float);
+    }
     let resolved = if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
         if ev.sint_votes > 0 && ev.uint_votes == 0 { ResolvedScalar::Sint } else { ResolvedScalar::Uint }
     } else if ev.float_votes > total_int.saturating_add(ev.conflict_votes) {

@@ -7530,7 +7530,7 @@ bool CommandListBridge::depth_twin_redirect(const GpuBindGroupLayoutEntry& layou
 bool CommandListBridge::emit_stencil_twin_in(const StorageRedirect& r) {
     bool copied = false;
     for (uint32_t layer = r.base_layer; layer < r.base_layer + r.layer_count; ++layer) {
-        if (!stencil_twin_.needs_copy_in(r.texture, r.mip, layer)) {
+        if (!stencil_twin_.needs_copy_in(r.texture, r.mip, layer, r.intermediate)) {
             continue;
         }
         const StateBridgeDevice::StencilTwinPipelines p =
@@ -7544,7 +7544,7 @@ bool CommandListBridge::emit_stencil_twin_in(const StorageRedirect& r) {
         note_recorded_resource(r.intermediate);
         note_recorded_resource(group);
         encoder_.dispatch_compute((r.extent[0] + 7u) / 8u, (r.extent[1] + 7u) / 8u, 1u);
-        stencil_twin_.note_copied_in(r.texture, r.mip, layer);
+        stencil_twin_.note_copied_in(r.texture, r.mip, layer, r.intermediate);
         ++stats_.stencil_twin_copies_in;
         copied = true;
     }
@@ -7619,7 +7619,7 @@ void CommandListBridge::flush_stencil_twin(uint32_t texture) {
 bool CommandListBridge::emit_depth_twin_in(const StorageRedirect& r) {
     bool copied = false;
     for (uint32_t layer = r.base_layer; layer < r.base_layer + r.layer_count; ++layer) {
-        if (!depth_twin_.needs_copy_in(r.texture, r.mip, layer)) {
+        if (!depth_twin_.needs_copy_in(r.texture, r.mip, layer, r.intermediate)) {
             continue;
         }
         const StateBridgeDevice::DepthTwinPipelines p =
@@ -7633,7 +7633,7 @@ bool CommandListBridge::emit_depth_twin_in(const StorageRedirect& r) {
         note_recorded_resource(r.intermediate);
         note_recorded_resource(group);
         encoder_.dispatch_compute((r.extent[0] + 7u) / 8u, (r.extent[1] + 7u) / 8u, 1u);
-        depth_twin_.note_copied_in(r.texture, r.mip, layer);
+        depth_twin_.note_copied_in(r.texture, r.mip, layer, r.intermediate);
         ++stats_.depth_twin_copies_in;
         copied = true;
     }

@@ -397,9 +397,10 @@ void test_bug1b_1c_depth_twin_storage_format_zero_and_d32s8_fallback() {
     const uint8_t r32u = static_cast<uint8_t>(F::R32Uint);
     const uint8_t r32f = static_cast<uint8_t>(F::R32Float);
 
-    // 1b: resolve_depth_twin_storage_format defaults 0 cleanly.
+    // 1b: resolve_depth_twin_storage_format defaults 0 cleanly: R32Float for depth planes
+    // (including 16-bit UNORM depth UAVs, which carry floating-point [0,1] data) and R32Uint for stencil.
     CHECK(bridge::resolve_depth_twin_storage_format(0u, false, false) == r32f);
-    CHECK(bridge::resolve_depth_twin_storage_format(0u, false, true) == r32u);
+    CHECK(bridge::resolve_depth_twin_storage_format(0u, false, true) == r32f);
     CHECK(bridge::resolve_depth_twin_storage_format(0u, true, false) == r32u);
     CHECK(bridge::resolve_depth_twin_storage_format(r32u, false, false) == r32u);
 
@@ -446,13 +447,13 @@ void test_bug1b_1c_depth_twin_storage_format_zero_and_d32s8_fallback() {
     CHECK(p_stencil.stencil);
     CHECK(p_stencil.storage_format == r32u);
 
-    // D16_UNORM_S8_UINT with storage_format == 0 -> R32Uint + Unorm16 encoding.
+    // D16_UNORM_S8_UINT with storage_format == 0 -> R32Float (UNORM depth UAV is float) + Unorm16 encoding.
     const auto p_d16s8 = bridge::plan_depth_twin_redirect(
         layout, D::D16_UNORM_S8_UINT, F::Depth24PlusStencil8, 128, 64, 1, 1, 1, GpuTextureDimension::Dim2D,
         depth_view, /*features=*/0u);
     CHECK(p_d16s8.supported);
     CHECK(p_d16s8.depth_unorm16);
-    CHECK(p_d16s8.storage_format == r32u);
+    CHECK(p_d16s8.storage_format == r32f);
     CHECK(p_d16s8.encoding == bridge::DepthTwinEncoding::Unorm16);
 
     // Explicit unsupported format (Rgba8Unorm) must still be rejected.
