@@ -259,6 +259,7 @@ impl IrEmitter {
                 dim,
                 a16,
                 d16,
+                glc,
                 nsize,
                 vaddr,
                 nsa_vaddrs,
@@ -270,6 +271,11 @@ impl IrEmitter {
                 if matches!(*op, 0xE6 | 0xE7) {
                     self.translate_bvh_intersect(
                         *op, *a16, *nsize, *vaddr, nsa_vaddrs, *vdata, *srsrc,
+                    )
+                } else if super::mimg_atomic::decode_mimg_atomic_op(*op).is_some() {
+                    self.translate_mimg_atomic(
+                        inst_idx, *op, *dim, *a16, *glc, *nsize, *vaddr, nsa_vaddrs, *vdata,
+                        *srsrc,
                     )
                 } else {
                     self.translate_mimg(

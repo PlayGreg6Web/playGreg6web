@@ -686,7 +686,7 @@ impl IrEmitter {
     ///
     /// Handles all `i32` values including negative integers and `INT_MIN` (`0x8000_0000`).
     /// When `need_old` is `true`, returns a `u32` expression holding the pre-operation value.
-    fn emit_signed_atomic_minmax_cas(
+    pub(super) fn emit_signed_atomic_minmax_cas(
         &mut self,
         base_ptr: Handle<Expression>,
         elem_idx: Handle<Expression>,

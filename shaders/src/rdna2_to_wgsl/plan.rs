@@ -1371,10 +1371,7 @@ pub(super) fn plan_program(
                 nsize,
                 vaddr,
                 nsa_vaddrs,
-                vdata,
-                srsrc,
-                ssamp,
-                ..
+                vdata, srsrc, ssamp, glc, ..
             } => {
                 if let Some(addr_count) = mimg_bvh_addr_vgpr_count(*op, *a16) {
                     if stage != ShaderStage::Vertex && !is_mesh {
@@ -1409,7 +1406,7 @@ pub(super) fn plan_program(
                     } else {
                         eff_mask.count_ones()
                     };
-                    let data_vgprs = if *d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
+                    let data_vgprs = (if *d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8).max(if *op == 0x10 { 2 } else { 0 });
                     if layout.is_get_lod {
                         for d in 0..data_vgprs {
                             if let Some(reg) = checked_vgpr_reg(*vdata, d) {
@@ -1492,6 +1489,7 @@ pub(super) fn plan_program(
                                     if !written_vgprs.contains(&reg) {
                                         read_before_write_vgprs.insert(reg);
                                     }
+                                    if layout.is_atomic && *glc && d == 0 { written_vgprs.insert(reg); }
                                 }
                             }
                         }
@@ -3007,6 +3005,7 @@ pub(super) fn plan_program(
         }
     }
 
+    let atomic_storage_tex_keys = super::mimg_atomic::collect_atomic_storage_tex_keys(active, stage, &inst_storage_tex_keys, &inst_storage_tex_dispatches, &mut tex_dims);
     let mut bounded_stex_keys: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut non_bounded_stex_keys: BTreeSet<ResourceKey> = inst_storage_tex_keys
         .values()
@@ -3301,6 +3300,7 @@ pub(super) fn plan_program(
         samp_is_comparison,
         samp_compare_split,
         storage_tex_dims,
+        atomic_storage_tex_keys,
         storage_tex_formats,
         vertex_storage_buf_insts,
         vertex_fetch_vb_slots,
