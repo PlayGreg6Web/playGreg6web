@@ -12,8 +12,9 @@ use naga::{
     Handle, Literal, LocalVariable, MathFunction, Span, Statement, SubgroupOperation, SwitchCase,
 };
 
+use crate::convert::ShaderStage;
 use crate::rdna2_cfg::{ExecMaskOp, ExecMaskWrite};
-use crate::wave_emul::emit_subgroup_collective;
+use crate::wave_emul::{WaveEmulMode, emit_subgroup_collective};
 
 use super::ir_state::IrEmitter;
 
@@ -304,6 +305,75 @@ impl IrEmitter {
             (lo, hi)
         } else {
             (self.load_exec(), self.lit_u32(0))
+        }
+    }
+
+    /// `true` when Compute `WorkgroupLds` wave emulation is active without hardware subgroups,
+    /// so constant 64-bit/32-bit wave lane bitmasks (`s_mov_b64 exec, 1`, `s_mov_b32 s12, 17;
+    /// s_mov_b32 s13, 17; s_mov_b64 exec, s12`) must be sliced per-lane via `local_invocation_index`.
+    #[inline]
+    pub(super) fn wave_lane_exec_active(&self) -> bool {
+        !self.subgroups_active()
+            && self.stage == ShaderStage::Compute
+            && self.wave_emul_mode == WaveEmulMode::WorkgroupLds
+    }
+
+    /// `true` when `ssrc` carries a compile-time scalar wave lane bitmask (e.g. inline constant
+    /// `1` or SGPR pair loaded with constants `s12=17, s13=17`) rather than a per-lane `0u/1u`
+    /// boolean saved from `exec`/`vcc`/`v_cmp_*`.
+    #[inline]
+    pub(super) fn is_wave_bitmask_ssrc(&self, ssrc: u8, wave64: bool) -> bool {
+        if !self.wave_lane_exec_active() {
+            return false;
+        }
+        match ssrc {
+            128..=208 | 255 => true,
+            0..=105 => {
+                let lo_ok = (self.sgpr_const_mask & (1u128 << ssrc)) != 0;
+                if wave64 && ssrc < 105 {
+                    lo_ok && (self.sgpr_const_mask & (1u128 << (ssrc + 1))) != 0
+                } else {
+                    lo_ok
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Extract this compute invocation's bit (`0u`/`1u`) from a 64-bit `(lo, hi)` wave lane
+    /// bitmask using `lane = local_invocation_index & (wave_size - 1)`.
+    pub(super) fn extract_compute_lane_bit_from_mask(
+        &mut self,
+        lo: Handle<Expression>,
+        hi: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let local_idx = self.emit_compute_local_index();
+        let wave_mask = self.lit_u32(if self.is_wave32 { 31 } else { 63 });
+        let lane = self.emit_bin(BinaryOperator::And, local_idx, wave_mask);
+        let word = if !self.is_wave32 {
+            let c32 = self.lit_u32(32);
+            let is_hi = self.emit_bin(BinaryOperator::GreaterEqual, lane, c32);
+            self.emit_select(is_hi, hi, lo)
+        } else {
+            lo
+        };
+        let mask31 = self.lit_u32(31);
+        let sh = self.emit_bin(BinaryOperator::And, lane, mask31);
+        let shifted = self.emit_bin(BinaryOperator::ShiftRight, word, sh);
+        let one = self.lit_u32(1);
+        self.emit_bin(BinaryOperator::And, shifted, one)
+    }
+
+    /// Store per-lane `exec_mask` (`0u`/`1u`) by slicing a 64-bit `(lo, hi)` wave lane bitmask
+    /// at this compute thread's wave lane (`local_invocation_index & (wave_size - 1)`).
+    pub(super) fn store_exec_from_wave_bitmask(
+        &mut self,
+        lo: Handle<Expression>,
+        hi: Handle<Expression>,
+    ) {
+        if let Some(local) = self.exec_local {
+            let bit = self.extract_compute_lane_bit_from_mask(lo, hi);
+            self.store_local(local, bit);
         }
     }
 

@@ -236,7 +236,19 @@ impl IrEmitter {
             // s_mov_b32 / s_wqm_b32 (whole-quad-mode exec mask setup is identity in WGSL)
             0x03 | 0x09 => {
                 let v = self.read_src_u32(u16::from(ssrc0), literal);
-                self.store_sgpr_u32(sdst, v);
+                if sdst == 126 && self.is_wave_bitmask_ssrc(ssrc0, false) {
+                    if ssrc0 == 193 && self.is_wave32 {
+                        if let Some(local) = self.exec_local {
+                            let one = self.lit_u32(1);
+                            self.store_local(local, one);
+                        }
+                    } else {
+                        let zero = self.lit_u32(0);
+                        self.store_exec_from_wave_bitmask(v, zero);
+                    }
+                } else {
+                    self.store_sgpr_u32(sdst, v);
+                }
                 if op == 0x09 {
                     self.update_scc_nonzero(v);
                 }
@@ -272,7 +284,20 @@ impl IrEmitter {
                         });
                         self.store_vcc(cond);
                     }
-                    126 => self.store_exec_from_mask(lo, hi),
+                    126 => {
+                        if self.is_wave_bitmask_ssrc(ssrc0, true) {
+                            if ssrc0 == 193 {
+                                if let Some(local) = self.exec_local {
+                                    let one = self.lit_u32(1);
+                                    self.store_local(local, one);
+                                }
+                            } else {
+                                self.store_exec_from_wave_bitmask(lo, hi);
+                            }
+                        } else {
+                            self.store_exec_from_mask(lo, hi);
+                        }
+                    }
                     _ => {}
                 }
                 if op == 0x0A {

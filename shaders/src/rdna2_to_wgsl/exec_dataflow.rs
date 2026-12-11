@@ -37,9 +37,13 @@ pub(super) struct ExecFlowState {
     /// `true` iff this invocation's `exec_mask` is statically proven to be `1u`.
     pub(super) exec_known_one: bool,
     /// Bit `r` (`0..=105`) is `1` iff architectural SGPR `s[r]` is statically guaranteed to have
-    /// bit 0 equal to `1u` in single-lane mode (`!subgroups_active`). Always `0` when
-    /// `subgroups_active`.
+    /// bit 0 equal to `1u` in single-lane mode (`!subgroups_active`, and all lanes `1` when
+    /// `wave_lane_exec` is active). Always `0` when `subgroups_active`.
     pub(super) sgpr_known_one_mask: u128,
+    /// Bit `r` (`0..=105`) is `1` iff architectural SGPR `s[r]` is statically proven to hold a
+    /// pure compile-time scalar constant (e.g. a wave lane bitmask like `s_mov_b32 s12, 17`),
+    /// as opposed to a per-lane `0u/1u` boolean copied from `exec`/`vcc`/`v_cmp_*`.
+    pub(super) sgpr_const_mask: u128,
 }
 
 impl ExecFlowState {
@@ -47,12 +51,14 @@ impl ExecFlowState {
     pub(super) const ENTRY: Self = Self {
         exec_known_one: true,
         sgpr_known_one_mask: 0,
+        sgpr_const_mask: 0,
     };
 
     /// Conservative bottom state: neither `EXEC` nor any SGPR is known to hold `1u`.
     pub(super) const BOTTOM: Self = Self {
         exec_known_one: false,
         sgpr_known_one_mask: 0,
+        sgpr_const_mask: 0,
     };
 
     /// Greatest lower bound at a CFG / structured-if join point.
@@ -61,6 +67,7 @@ impl ExecFlowState {
         Self {
             exec_known_one: self.exec_known_one && other.exec_known_one,
             sgpr_known_one_mask: self.sgpr_known_one_mask & other.sgpr_known_one_mask,
+            sgpr_const_mask: self.sgpr_const_mask & other.sgpr_const_mask,
         }
     }
 
@@ -70,12 +77,18 @@ impl ExecFlowState {
         Self {
             exec_known_one: self.exec_known_one || other.exec_known_one,
             sgpr_known_one_mask: self.sgpr_known_one_mask | other.sgpr_known_one_mask,
+            sgpr_const_mask: self.sgpr_const_mask | other.sgpr_const_mask,
         }
     }
 
     #[inline]
     pub(super) const fn sgpr_is_known_one(self, reg: u8) -> bool {
         reg <= MAX_SGPR_INDEX && (self.sgpr_known_one_mask & (1u128 << reg)) != 0
+    }
+
+    #[inline]
+    pub(super) const fn sgpr_is_const_mask(self, reg: u8) -> bool {
+        reg <= MAX_SGPR_INDEX && (self.sgpr_const_mask & (1u128 << reg)) != 0
     }
 
     #[inline]
@@ -91,9 +104,23 @@ impl ExecFlowState {
     }
 
     #[inline]
+    pub(super) fn set_sgpr_const_mask(&mut self, reg: u8, is_const: bool) {
+        if reg <= MAX_SGPR_INDEX {
+            let bit = 1u128 << reg;
+            if is_const {
+                self.sgpr_const_mask |= bit;
+            } else {
+                self.sgpr_const_mask &= !bit;
+            }
+        }
+    }
+
+    #[inline]
     pub(super) fn clear_sgpr(&mut self, reg: u8) {
         if reg <= MAX_SGPR_INDEX {
-            self.sgpr_known_one_mask &= !(1u128 << reg);
+            let bit = 1u128 << reg;
+            self.sgpr_known_one_mask &= !bit;
+            self.sgpr_const_mask &= !bit;
         }
     }
 }
@@ -120,6 +147,7 @@ impl ExecCfgAnalysis {
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
         subgroups_active: bool,
+        wave_lane_exec: bool,
     ) -> Self {
         let num_blocks = cfg.blocks.len();
         if num_blocks == 0 {
@@ -145,7 +173,7 @@ impl ExecCfgAnalysis {
             let block = &cfg.blocks[bid];
             for idx in block.instr_range.clone() {
                 if let Some(inst) = insts.get(idx) {
-                    transfer_exec_inst(&mut state, inst, subgroups_active);
+                    transfer_exec_inst(&mut state, inst, subgroups_active, wave_lane_exec);
                 }
             }
 
@@ -240,11 +268,26 @@ fn ssrc_known_bit0_one(
     ssrc: u8,
     literal: Option<u32>,
     subgroups_active: bool,
+    wave_lane_exec: bool,
+    is_64bit: bool,
 ) -> bool {
     if subgroups_active {
         // Under `WaveEmulMode::Subgroups`, keep `exec_known_one` conservative after any EXEC
         // mutation so per-lane `exec_mask != 0u` guards stay intact across wave-wide masks.
         return false;
+    }
+    if wave_lane_exec {
+        // In Compute `WorkgroupLds` mode, a constant wave lane bitmask only keeps every lane
+        // active when ALL wave bits are 1 (`-1` = inline constant `193`, or 32-bit literal
+        // `0xFFFF_FFFF` for a 32-bit op). `+1` (`129`) / `17` (`145`) only activate specific
+        // lanes and MUST NOT set `exec_known_one = true`.
+        return match ssrc {
+            0..=MAX_SGPR_INDEX => state.sgpr_is_known_one(ssrc),
+            126 => state.exec_known_one,
+            193 => true,
+            255 => !is_64bit && literal == Some(0xFFFF_FFFF),
+            _ => false,
+        };
     }
     match ssrc {
         0..=MAX_SGPR_INDEX => state.sgpr_is_known_one(ssrc),
@@ -257,7 +300,10 @@ fn ssrc_known_bit0_one(
 }
 
 #[inline]
-fn ssrc_known_bit0_zero(ssrc: u8, literal: Option<u32>) -> bool {
+fn ssrc_known_bit0_zero(ssrc: u8, literal: Option<u32>, wave_lane_exec: bool) -> bool {
+    if wave_lane_exec {
+        return ssrc == 128 || (ssrc == 255 && literal == Some(0));
+    }
     match ssrc {
         128 => true,
         129..=192 => ((ssrc - 128) & 1) == 0,
@@ -392,6 +438,7 @@ pub(super) fn transfer_exec_inst(
     state: &mut ExecFlowState,
     inst: &Rdna2Instruction,
     subgroups_active: bool,
+    wave_lane_exec: bool,
 ) {
     if inst.truncated {
         return;
@@ -407,12 +454,14 @@ pub(super) fn transfer_exec_inst(
     {
         if subgroups_active {
             state.sgpr_known_one_mask = 0;
+            state.sgpr_const_mask = 0;
             state.exec_known_one = false;
             return;
         }
         let old_one = state.exec_known_one;
-        let s_one = ssrc_known_bit0_one(*state, ssrc0, literal, false);
-        let s_zero = ssrc_known_bit0_zero(ssrc0, literal);
+        let s_one =
+            ssrc_known_bit0_one(*state, ssrc0, literal, false, wave_lane_exec, write.wave64);
+        let s_zero = ssrc_known_bit0_zero(ssrc0, literal, wave_lane_exec);
         let new_one = match write.op {
             ExecMaskOp::AndSaveExec => old_one && s_one,
             ExecMaskOp::OrSaveExec => old_one || s_one,
@@ -431,6 +480,7 @@ pub(super) fn transfer_exec_inst(
             old_one
         };
         state.set_sgpr_known_one(sdst, saved_one);
+        state.set_sgpr_const_mask(sdst, false);
         if write.wave64
             && let Some(hi) = sdst.checked_add(1)
         {
@@ -449,15 +499,27 @@ pub(super) fn transfer_exec_inst(
                 ssrc0,
                 literal,
             } => {
-                let val_one = ssrc_known_bit0_one(*state, *ssrc0, *literal, false);
+                let is_64 = matches!(*op, 0x04 | 0x0A);
+                let val_one =
+                    ssrc_known_bit0_one(*state, *ssrc0, *literal, false, wave_lane_exec, is_64);
+                let is_plain_mov = matches!(*op, 0x03 | 0x04);
+                let const_lo = is_plain_mov
+                    && (matches!(*ssrc0, 128..=208 | 255)
+                        || (*ssrc0 <= MAX_SGPR_INDEX && state.sgpr_is_const_mask(*ssrc0)));
+                let const_hi = is_plain_mov
+                    && is_64
+                    && (matches!(*ssrc0, 128..=208 | 255)
+                        || (*ssrc0 < MAX_SGPR_INDEX && state.sgpr_is_const_mask(*ssrc0 + 1)));
                 if *sdst == 126 {
                     state.exec_known_one = val_one;
                 } else if *sdst != 127 {
                     state.set_sgpr_known_one(*sdst, val_one);
-                    if matches!(*op, 0x04 | 0x0A)
+                    state.set_sgpr_const_mask(*sdst, const_lo);
+                    if is_64
                         && let Some(hi) = sdst.checked_add(1)
                     {
-                        state.clear_sgpr(hi);
+                        state.set_sgpr_known_one(hi, false);
+                        state.set_sgpr_const_mask(hi, const_hi);
                     }
                 }
                 return;
@@ -470,19 +532,23 @@ pub(super) fn transfer_exec_inst(
                 ssrc1,
                 literal,
             } => {
-                let one0 = ssrc_known_bit0_one(*state, *ssrc0, *literal, false);
-                let one1 = ssrc_known_bit0_one(*state, *ssrc1, *literal, false);
+                let is_64 = sop2_writes_pair(*op);
+                let one0 =
+                    ssrc_known_bit0_one(*state, *ssrc0, *literal, false, wave_lane_exec, is_64);
+                let one1 =
+                    ssrc_known_bit0_one(*state, *ssrc1, *literal, false, wave_lane_exec, is_64);
                 let res_one = match *op {
                     0x10 | 0x11 => one0 || one1,
                     0x0A | 0x0B | 0x0E | 0x0F => one0 && one1,
-                    0x16 | 0x17 => one0 || ssrc_known_bit0_zero(*ssrc1, *literal),
+                    0x16 | 0x17 => one0 || ssrc_known_bit0_zero(*ssrc1, *literal, wave_lane_exec),
                     _ => false,
                 };
                 if *sdst == 126 {
                     state.exec_known_one = res_one;
                 } else if *sdst != 127 {
                     state.set_sgpr_known_one(*sdst, res_one);
-                    if sop2_writes_pair(*op)
+                    state.set_sgpr_const_mask(*sdst, false);
+                    if is_64
                         && let Some(hi) = sdst.checked_add(1)
                     {
                         state.clear_sgpr(hi);
@@ -497,11 +563,16 @@ pub(super) fn transfer_exec_inst(
                 simm16,
                 ..
             } => {
-                let val_one = (*simm16 & 1) == 1;
+                let val_one = if wave_lane_exec {
+                    *simm16 == u16::MAX
+                } else {
+                    (*simm16 & 1) == 1
+                };
                 if *sdst == 126 {
                     state.exec_known_one = val_one;
                 } else if *sdst != 127 {
                     state.set_sgpr_known_one(*sdst, val_one);
+                    state.set_sgpr_const_mask(*sdst, true);
                 }
                 return;
             }
@@ -515,6 +586,7 @@ pub(super) fn transfer_exec_inst(
         state.exec_known_one = false;
     }
     state.sgpr_known_one_mask &= !clobbered;
+    state.sgpr_const_mask &= !clobbered;
 }
 
 fn accumulate_block_effects(

@@ -820,6 +820,9 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                     }
                     if (!have) {
                         ++stats.bind_group_depth_layout_dummies;
+                        if (dr == DepthRead::Dummy && ev.aspect == 2 && le->subtype <= 1) {
+                            st_dummies.push_back(SampleTypeDummy{e.binding, /*r8uint=*/3u});
+                        }
                         use_dummy(*le);
                     }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format == t.geom.format &&

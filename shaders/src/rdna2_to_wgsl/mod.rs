@@ -17,6 +17,7 @@
 mod alu_helpers_outline;
 mod alu_scalar;
 mod alu_vector;
+mod breakable_lds;
 mod compute_tgid;
 mod control_flow;
 mod dpp;

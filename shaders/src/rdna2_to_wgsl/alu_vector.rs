@@ -6,6 +6,7 @@ use naga::{
 
 use crate::convert::ShaderStage;
 use crate::rdna2::{decode_vop3_interp_attr, vop2_is_co_ci, vop2_is_madk};
+use crate::wave_emul::WaveEmulMode;
 
 use super::ir_state::IrEmitter;
 use super::isa_helpers::Shift64Kind;
@@ -2804,7 +2805,10 @@ impl IrEmitter {
                             let safe_lane = self.mask_subgroup_shuffle_lane(lane_lit);
                             self.emit_wave_shuffle(src_val, safe_lane)
                         } else {
-                            self.read_src_u32(src0, literal)
+                            let src_val = self.read_src_u32(src0, literal);
+                            let lane_lit = self.lit_u32(u32::from(lane));
+                            self.emit_wave_lds_readlane(src_val, lane_lit)
+                                .unwrap_or(src_val)
                         }
                     } else if let Some(slot_len) = self
                         .vgpr_lane_slots
@@ -2820,7 +2824,8 @@ impl IrEmitter {
                             let safe_lane = self.mask_subgroup_shuffle_lane(lane_idx);
                             self.emit_wave_shuffle(src_val, safe_lane)
                         } else {
-                            src_val
+                            self.emit_wave_lds_readlane(src_val, lane_idx)
+                                .unwrap_or(src_val)
                         };
                         for i in 0..slot_len {
                             let (slot_lane, slot_local) = self.vgpr_lane_slots[&vsrc][i];
@@ -2838,7 +2843,12 @@ impl IrEmitter {
                         let safe_lane = self.mask_subgroup_shuffle_lane(lane_idx);
                         self.emit_wave_shuffle(src_val, safe_lane)
                     } else {
-                        self.read_src_u32(src0, literal)
+                        let src_val = self.read_src_u32(src0, literal);
+                        let raw_lane = self.read_src_u32(src1, literal);
+                        let mask63 = self.lit_u32(63);
+                        let lane_idx = self.emit_bin(BinaryOperator::And, raw_lane, mask63);
+                        self.emit_wave_lds_readlane(src_val, lane_idx)
+                            .unwrap_or(src_val)
                     }
                 } else {
                     self.read_src_u32(src0, literal)
@@ -3258,7 +3268,9 @@ impl IrEmitter {
                     };
                     self.store_vgpr_u32(vdst, res);
                 } else if !self.in_nonuniform_cf()
-                    && let Some(wave_lds) = self.wave_lds_global
+                    && self.stage == ShaderStage::Compute
+                    && self.wave_emul_mode == WaveEmulMode::WorkgroupLds
+                    && let Some(wave_lds) = self.ensure_dpp_wave_lds()
                 {
                     let wave_ptr = self.raw_expr(Expression::GlobalVariable(wave_lds));
                     let local_idx = self.emit_compute_local_index();

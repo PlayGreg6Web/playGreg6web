@@ -173,7 +173,7 @@ fn cfg_dataflow_tracks_saveexec_and_restore_across_branch_and_join() {
 
     let insts = decode_program(&words_to_bytes(&words));
     let cfg = ControlFlowGraph::from_instructions(&insts);
-    let analysis = ExecCfgAnalysis::analyze(&cfg, &insts, false);
+    let analysis = ExecCfgAnalysis::analyze(&cfg, &insts, false, false);
 
     assert!(analysis.block_in(0).exec_known_one);
     assert!(analysis.block_in(1).exec_known_one, "Execz fallthrough must prove exec_known_one");
@@ -189,7 +189,7 @@ fn cfg_dataflow_tracks_saveexec_and_restore_across_branch_and_join() {
     );
 
     // Under Subgroups, Execz fallthrough must NOT prove exec_known_one = true.
-    let sg_analysis = ExecCfgAnalysis::analyze(&cfg, &insts, true);
+    let sg_analysis = ExecCfgAnalysis::analyze(&cfg, &insts, true, false);
     assert!(!sg_analysis.block_in(1).exec_known_one);
     assert!(!sg_analysis.block_in(3).exec_known_one);
 }
@@ -213,7 +213,7 @@ fn cfg_dataflow_clobbered_saved_sgpr_never_falsely_restores_exec() {
 
     let insts = decode_program(&words_to_bytes(&words));
     let cfg = ControlFlowGraph::from_instructions(&insts);
-    let analysis = ExecCfgAnalysis::analyze(&cfg, &insts, false);
+    let analysis = ExecCfgAnalysis::analyze(&cfg, &insts, false, false);
 
     assert!(
         !analysis.block_in(1).exec_known_one,
