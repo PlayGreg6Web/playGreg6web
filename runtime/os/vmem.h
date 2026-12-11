@@ -60,10 +60,11 @@
 //   kGuestAddressSpaceBase (malloc then returns null), so Emscripten's allocator never hands out
 //   guest memory. The module declares -sMAXIMUM_MEMORY=16GB (the browser limit for memory64;
 //   shared memories must declare a maximum) and starts small: committing guest pages grows the
-//   memory (emscripten_resize_heap) to cover them, so the memory size tracks the highest
-//   committed guest page, never the reservations. The browser boot presizes it to the pool end
-//   once instead (presize_linear_memory). Linear memory cannot shrink and wasm has no
-//   page protection: decommit only updates the bookkeeping and the page is zeroed when it is
+//   memory (emscripten_resize_heap) to cover them, in whole kLinearMemoryGrowStep steps, so the
+//   memory size tracks the highest committed guest page, never the reservations. The browser boot
+//   presizes it once to kLinearMemoryBootSize instead (presize_linear_memory), not to the pool end:
+//   Chrome commits the whole grown range, touched or not (#3423). Linear memory cannot shrink and
+//   wasm has no page protection: decommit only updates the bookkeeping and the page is zeroed when it is
 //   committed again (a pool-wide "ever committed" bitmap; never-committed pages are still zero
 //   from the memory grow), and protections are tracked, not enforced.
 //
@@ -197,6 +198,34 @@ inline constexpr bool align_up_checked(uint64_t value, uint64_t alignment, uint6
     }
     out = (value + mask) & ~mask;
     return true;
+}
+
+// Wasm: the linear memory grows in whole steps of this size. Chrome charges the old plus the new
+// size of commit while a memory.grow runs (#2419), so the step keeps such grows few without
+// committing much memory that no guest page needs.
+inline constexpr uint64_t kLinearMemoryGrowStep = uint64_t{1} << 30;  // 1 GiB
+// Wasm: what the browser boot presizes the linear memory to (presize_linear_memory): the end of the
+// highest guest page the title commits through its boot. The guest pool fills bottom-up and the
+// highest committed page ends at ~10.7 GiB at the legal screen (#3423), with ~5 GiB of the pool in
+// use. Growing there once, while the memory is still small, keeps the late memory.grow peaks away
+// (#2419); later commits above it grow the memory step by step.
+inline constexpr uint64_t kLinearMemoryBootSize = uint64_t{11} << 30;  // 11 GiB
+
+// The size to grow a linear memory of `current` bytes to so that it covers [0, end): `end` rounded
+// up to the grow step, capped at `limit` (the maximum memory). `current` when it already covers
+// `end`; 0 when `end` is past `limit` (the grow cannot succeed).
+inline constexpr uint64_t linear_memory_grow_target(uint64_t current, uint64_t end, uint64_t limit) {
+    if (end <= current) {
+        return current;
+    }
+    if (end > limit) {
+        return 0;
+    }
+    uint64_t target = 0;
+    if (!align_up_checked(end, kLinearMemoryGrowStep, target) || target > limit) {
+        target = limit;
+    }
+    return target;
 }
 
 struct MemoryBasicInfo {
@@ -392,13 +421,13 @@ public:
     uint64_t space_size() const { return space_size_; }
     // True when page protections are enforced by the host (native builds), false on wasm.
     static bool protections_enforced();
-    // Wasm: grows the linear memory to the end of the guest pool in one step, so later commits never
-    // grow it (#2419). Chrome charges the old plus the new size of commit while a memory.grow runs,
-    // so growing step by step to ~15 GiB peaks near twice that late in a run; one grow while the
-    // memory is still small peaks at its final size. False when the grow failed (commits then grow
-    // the memory as before). Native: nothing to do, true.
+    // Wasm: grows the linear memory to kLinearMemoryBootSize (at most the maximum) in one step, so
+    // the boot's commits do not grow it (#2419): Chrome charges the old plus the new size of commit
+    // while a memory.grow runs, so growing step by step late in a run peaks near twice the memory
+    // size; one grow while the memory is still small peaks at its final size. Not to the pool end:
+    // Chrome commits the whole grown range, touched or not (#3423). False when the grow failed
+    // (commits then grow the memory as before). Native: nothing to do, true.
     static bool presize_linear_memory();
-
     uint64_t reserved_bytes() const;
     uint64_t committed_bytes() const;
     // Actual OS-committed bytes for this arena (committed_bytes() minus lazy/NoAccess deferred).
