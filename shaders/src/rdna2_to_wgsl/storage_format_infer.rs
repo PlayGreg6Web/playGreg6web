@@ -578,7 +578,13 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                 }
                 0x1E => classify_shift_result(c0, c1, false),
                 0x20 => classify_shift_result(c0, c1, true),
-                0x00..=0x03 | 0x26 => classify_signless_int_result(c0, c1),
+                0x00..=0x03 => classify_signless_int_result(c0, c1),
+                0x26 => {
+                    // DXC lowers branchless `scc ? val : 0` (including on floats) as `s_mul_i32 dst, val, src_scc`.
+                    if *ssrc0 == 0xFD { classify_select_result(ScalarClass::Zero, c1) }
+                    else if *ssrc1 == 0xFD { classify_select_result(c0, ScalarClass::Zero) }
+                    else { classify_signless_int_result(c0, c1) }
+                }
                 0x0E | 0x10 | 0x12 | 0x14 | 0x16 | 0x18 | 0x1A | 0x1C => {
                     let kind = match *op {
                         0x0E | 0x14 | 0x18 => 0,
@@ -694,10 +700,14 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                     state.set_vgpr(*vdst, cls);
                 }
                 0x169 | 0x36D => {
-                    let mut res = classify_signless_int_result(
-                        state.classify_src(*src0, *literal),
-                        state.classify_src(*src1, *literal),
-                    );
+                    let (c0, c1) = (state.classify_src(*src0, *literal), state.classify_src(*src1, *literal));
+                    let mut res = if *op == 0x169 && *src0 == 0xFD {
+                        classify_select_result(ScalarClass::Zero, c1)
+                    } else if *op == 0x169 && *src1 == 0xFD {
+                        classify_select_result(c0, ScalarClass::Zero)
+                    } else {
+                        classify_signless_int_result(c0, c1)
+                    };
                     if *op == 0x36D {
                         res = classify_signless_int_result(res, state.classify_src(*src2, *literal));
                     }
@@ -888,6 +898,7 @@ struct SlotEvidence {
     d16_count: u32,
     d16_wide_count: u32,
     splatted_1ch_count: u32,
+    sw_rgb9e5_splat: bool,
     float_votes: u32,
     uint_votes: u32,
     sint_votes: u32,
@@ -941,6 +952,9 @@ fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<StorageFormat> 
             && (ev.d16_wide_count > 0 || ev.union_dmask == 0x7 || dim == TexDim::D3)
         {
             return Some(StorageFormat::Rgba16Float);
+        }
+        if !any_d16 && ev.sw_rgb9e5_splat && ev.union_dmask == 0xF {
+            return Some(StorageFormat::R32Uint);
         }
         if !any_d16 && ev.splatted_1ch_count == ev.store_count && ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
             return Some(if ev.sint_votes > 0 && ev.uint_votes == 0 { StorageFormat::R32Sint } else { StorageFormat::R32Uint });
@@ -1418,6 +1432,7 @@ pub(super) fn resolve_storage_tex_formats(
                         }
                         if splatted_1ch { ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1); }
                         if sw_rgb9e5_splat {
+                            ev.sw_rgb9e5_splat = true;
                             ev.record_scalar(ScalarClass::Uint);
                         } else {
                             for d in 0..data_vgprs {

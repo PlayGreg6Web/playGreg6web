@@ -12,6 +12,7 @@
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/rt_arena.h"
 #include "gpu/rt_bvh.h"
+#include "gpu/rt_bvh_builder_bridge.h"
 #include "gpu/rt_residency.h"
 #include "gpu/rt_tlas_descriptor.h"
 
@@ -630,12 +631,191 @@ void test_descriptor_table_tlas_bvh() {
     CHECK(arena.is_resident(rt_arena::page_of(kBlasB)));
 }
 
+void test_1d_image_not_misclassified_as_bvh_and_stale_known_tlas() {
+    Guest g = make_guest();
+    const uint64_t table = 0x610000;
+
+    // Slot 0: genuine GFX10.3 1D texture (SQ_RSRC_IMG_1D has type == 8 in w[3] bits 31:28,
+    // identical top nibble to type-8 BVH descriptors, but plausible_image == true).
+    gfx10::ImageResource img1d{};
+    img1d.base = 0x700000;
+    img1d.format = gfx10::Fmt::F32;
+    img1d.width = 256;
+    img1d.height = 1;
+    img1d.resource_level = true;
+    img1d.dst_sel = {gfx10::Sel::X, gfx10::Sel::Zero, gfx10::Sel::Zero, gfx10::Sel::One};
+    img1d.type = 8;  // SQ_RSRC_IMG_1D
+    uint32_t w_img[8] = {};
+    gfx10::encode(img1d, w_img);
+    CHECK(rt_tlas_descriptor::is_bvh_descriptor_words(w_img));
+    CHECK(gfx10::plausible_image(w_img));
+    for (int i = 0; i < 8; ++i) g.dw[table + 4 * i] = w_img[i];
+
+    // Slot 1: genuine type-8 BVH descriptor pointing to kTlas.
+    uint32_t w_bvh[8] = {};
+    CHECK(rt_tlas_descriptor::encode_tlas_bvh_words(kTlas, w_bvh));
+    CHECK(!gfx10::plausible_image(w_bvh));
+    for (int i = 0; i < 8; ++i) g.dw[table + 32 + 4 * i] = w_bvh[i];
+
+    // Known TLAS list contains one valid TLAS (kTlas), one overwritten non-BVH address, one
+    // BLAS address (reused VA), and one unmapped address. None of the stale entries may inflate
+    // bad_headers or abort the dispatch.
+    constexpr uint64_t kOverwritten = 0x720000;
+    constexpr uint64_t kUnmapped = 0x730000;
+    g.dw[kOverwritten] = 0xCAFEBABEu;
+
+    std::vector<AddressSource> s;
+    std::string err;
+    CHECK(parse_address_sources(R"([{"kind":"user_data","index":5,"bvh_root":true}])", &s, &err));
+    DispatchInputs in = inputs(g);
+    in.user_data_failure = [](uint32_t) { return Unresolved::DescriptorTable; };
+    in.read_guest = [&](uint64_t a, void* dst, size_t n) {
+        if (a >= kUnmapped && a < kUnmapped + 0x10000) return false;
+        return g.read(a, dst, n);
+    };
+    in.descriptor_table = [&](uint32_t idx, DescriptorTableRef* t) {
+        if (idx != 5) return false;
+        t->address = table;
+        t->count = 2;
+        t->is_implicit_heap = true;
+        return true;
+    };
+    in.known_tlas_addresses = [](std::vector<uint64_t>* out) {
+        out->push_back(kOverwritten);
+        out->push_back(kBlasA);
+        out->push_back(kUnmapped);
+        out->push_back(kTlas);
+    };
+
+    rt_arena::Arena arena(1, 64);
+    Plan plan;
+    const Outcome o = prepare_dispatch(arena, s, in, &plan);
+    CHECK(o.ok);
+    CHECK(plan.bad_headers == 0u);
+    CHECK(plan.structures == 3u);  // kTlas + kBlasA + kBlasB
+    CHECK(plan.table_buffers == 1u);
+    CHECK(plan.table_skips[static_cast<size_t>(TableSkip::NotBuffer)] == 1u);
+    CHECK(!arena.is_resident(rt_arena::page_of(kOverwritten)));
+    CHECK(!arena.is_resident(rt_arena::page_of(kUnmapped)));
+}
+
+void test_implicit_heap_zero_base_guard_and_unreadable_child_blas() {
+    Guest g = make_guest();
+    const uint64_t table = 0x620000;
+
+    // 1) Non-BVH implicit resource heap source pre-stages low zero-based guard pages (page 1..N)
+    // so shaders whose implicit heap SGPR lowered to 0u do not spin-fault millions of times before
+    // async fault readbacks complete.
+    std::vector<AddressSource> non_bvh;
+    std::string err;
+    CHECK(parse_address_sources(R"([{"kind":"user_data","index":10}])", &non_bvh, &err));
+    DispatchInputs in = inputs(g);
+    in.user_data_failure = [](uint32_t) { return Unresolved::DescriptorTable; };
+    in.descriptor_table = [&](uint32_t idx, DescriptorTableRef* t) {
+        if (idx != 10) return false;
+        t->address = table;
+        t->count = 4;
+        t->is_implicit_heap = true;
+        return true;
+    };
+
+    rt_arena::Arena big_arena(1, 256);
+    Plan p_big;
+    CHECK(prepare_dispatch(big_arena, non_bvh, in, &p_big).ok);
+    CHECK(!big_arena.is_resident(0u));  // page 0 is short-circuited by pg6_resolve
+    for (uint64_t pg = 1u; pg <= 32u; ++pg) {
+        CHECK(big_arena.is_resident(pg));
+    }
+
+    // Small arena caps guard pages to capacity/4 so it never triggers ArenaFull.
+    rt_arena::Arena tiny_arena(1, 16);
+    Plan p_tiny;
+    CHECK(prepare_dispatch(tiny_arena, non_bvh, in, &p_tiny).ok);
+    CHECK(tiny_arena.is_resident(1u) && tiny_arena.is_resident(4u) && !tiny_arena.is_resident(5u));
+
+    // 2) Unreadable child BLAS inside a valid TLAS stages its header page as resident so rays
+    // entering a stale instance AABB read zero cleanly instead of faulting.
+    std::vector<AddressSource> bvh_src;
+    CHECK(parse_address_sources(R"([{"kind":"root_constants","index":0,"dword":4,"bvh_root":true}])", &bvh_src, &err));
+    DispatchInputs in_stale = inputs(g);
+    in_stale.read_guest = [&g](uint64_t a, void* dst, size_t n) {
+        if (a >= kBlasB && a < kBlasB + 0x10000) return false;
+        return g.read(a, dst, n);
+    };
+    rt_arena::Arena stale_arena(1, 64);
+    Plan p_stale;
+    CHECK(prepare_dispatch(stale_arena, bvh_src, in_stale, &p_stale).ok);
+    CHECK(p_stale.bad_headers == 1u && p_stale.structures == 2u);
+    CHECK(stale_arena.is_resident(rt_arena::page_of(kBlasB)));
+}
+
+void test_bvh_bridge_forgets_reused_tlas_va_on_blas_write() {
+    std::map<uint64_t, uint8_t> mem;
+    auto write_bytes = [&](uint64_t a, const void* s, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(s);
+        for (size_t i = 0; i < n; ++i) mem[a + i] = p[i];
+    };
+    auto read_bytes = [&](uint64_t a, void* d, size_t n) {
+        auto* p = static_cast<uint8_t*>(d);
+        for (size_t i = 0; i < n; ++i) {
+            const auto it = mem.find(a + i);
+            p[i] = it == mem.end() ? 0u : it->second;
+        }
+        return true;
+    };
+
+    rt_bvh_bridge::reset_stats();
+    rt_bvh_bridge::MemoryHooks hooks{};
+    hooks.read = [](uint64_t a, void* d, size_t n, void* u) {
+        return (*static_cast<decltype(read_bytes)*>(u))(a, d, n);
+    };
+    hooks.write = [](uint64_t a, const void* s, size_t n, void* u) {
+        auto* pair = static_cast<std::pair<decltype(read_bytes)*, decltype(write_bytes)*>*>(u);
+        (*pair->second)(a, s, n);
+        return true;
+    };
+    std::pair<decltype(read_bytes)*, decltype(write_bytes)*> ctx{&read_bytes, &write_bytes};
+    hooks.read = [](uint64_t a, void* d, size_t n, void* u) {
+        auto* pair = static_cast<std::pair<decltype(read_bytes)*, decltype(write_bytes)*>*>(u);
+        return (*pair->first)(a, d, n);
+    };
+    hooks.user_data = &ctx;
+    rt_bvh_bridge::set_memory_hooks(hooks);
+
+    constexpr uint64_t kSharedVa = 0x4000000ull;
+    rt_bvh_bridge::BatchedBuildDesc2 tlas_desc{};
+    tlas_desc.desc.dest_acceleration_structure_data = kSharedVa;
+    tlas_desc.desc.inputs.type = rt_bvh_bridge::kAccelTopLevel;
+    tlas_desc.desc.inputs.num_descs = 0u;
+    rt_bvh_bridge::build_batched_2x(nullptr, nullptr, 1u, &tlas_desc);
+
+    std::vector<uint64_t> known;
+    rt_bvh_bridge::copy_known_tlas_addresses(&known);
+    CHECK(known.size() == 1u && known[0] == kSharedVa);
+
+    // Reusing kSharedVa for a BLAS must remove it from known_tlas_addrs.
+    rt_bvh_bridge::BatchedBuildDesc2 blas_desc{};
+    blas_desc.desc.dest_acceleration_structure_data = kSharedVa;
+    blas_desc.desc.inputs.type = rt_bvh_bridge::kAccelBottomLevel;
+    blas_desc.desc.inputs.num_descs = 0u;
+    rt_bvh_bridge::build_batched_2x(nullptr, nullptr, 1u, &blas_desc);
+
+    rt_bvh_bridge::copy_known_tlas_addresses(&known);
+    CHECK(known.empty());
+
+    rt_bvh_bridge::set_memory_hooks({});
+    rt_bvh_bridge::reset_stats();
+}
+
 int main() {
     test_parse();
     test_plan_and_prepare();
     test_unresolved_reasons();
     test_descriptor_table();
     test_descriptor_table_tlas_bvh();
+    test_1d_image_not_misclassified_as_bvh_and_stale_known_tlas();
+    test_implicit_heap_zero_base_guard_and_unreadable_child_blas();
+    test_bvh_bridge_forgets_reused_tlas_va_on_blas_write();
     test_unavailable_and_bad();
     test_arena_full();
     test_faults();

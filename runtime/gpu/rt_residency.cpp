@@ -230,6 +230,11 @@ public:
             // direct root (or GPU-owned page / absent reader) makes structures unavailable.
             if (optional_table_slot || depth > 0u) {
                 ++plan_->bad_headers;
+                if (depth > 0u) {
+                    // Stage the stale child BLAS header page as a resident zero page so rays
+                    // entering a freed instance's AABB read zero instead of faulting repeatedly.
+                    plan_->ranges.emplace_back(addr, sizeof h);
+                }
                 return;
             }
             plan_->structures_unavailable = true;
@@ -284,6 +289,24 @@ public:
         if (!range_overflows_40bit(addr, span)) {
             plan_->ranges.emplace_back(addr, span);
         }
+    }
+
+    // Speculatively walks a ring-buffered TLAS VA tracked by rt_bvh_bridge for SM 6.6 implicit
+    // resource heaps. Silently ignores stale, freed, GPU-owned, or overwritten entries so they
+    // never inflate bad_headers, abort unrelated dispatches, or stage garbage pages.
+    void walk_known_tlas(uint64_t addr) {
+        addr &= rt_bvh::kAddressMask;
+        if (addr == 0u || range_overflows_40bit(addr, 64u) || !in_.read_guest || gpu_owned(addr, 64u)) {
+            return;
+        }
+        uint32_t h[16];
+        if (!read(addr, h, sizeof h)) return;
+        const uint64_t size = static_cast<uint64_t>(h[1]) * rt_bvh::kNodeGranularityBytes;
+        if ((h[0] & 0xFFFFu) != rt_bvh::kHeaderVersion || (h[0] & rt_bvh::kHeaderFlagBottomLevel) != 0u ||
+            size < sizeof h || size > kMaxStructureBytes || range_overflows_40bit(addr, size)) {
+            return;
+        }
+        walk(addr, 0u, /*optional_table_slot=*/true);
     }
 
 private:
@@ -434,8 +457,15 @@ const char* table_skip_name(TableSkip r) {
 }
 
 namespace {
+// Bounded zero-based guard pages staged for non-BVH SM 6.6 implicit resource heap sources:
+// shaders whose implicit heap SGPR lowered to 0u issue `pg6_load32(vec2<u32>((idx << 5) + off, 0u))`
+// into low unmapped pages 1..N. Pre-staging a small resident zero-page window (page 0 is already
+// short-circuited by pg6_resolve) prevents millions of GPU faults while async readbacks are in flight.
+constexpr uint64_t kImplicitHeapZeroBaseGuardPages = 32u;  // 2 MiB (covers descriptor indices 0..67,583)
+
 // Follows `t` into buffer descriptors; true when the table could be walked at all.
-bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const DispatchInputs& in, Walker& walker, Plan& plan) {
+bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const DispatchInputs& in,
+                  const rt_arena::Arena* arena, Walker& walker, Plan& plan) {
     if (!in.read_guest) return false;
     const bool has_table_mem = t.address != 0 && t.stride >= 32 && t.stride <= kMaxTableSlotBytes;
     if (!has_table_mem && !(t.is_implicit_heap && s.bvh_root && in.known_tlas_addresses)) return false;
@@ -445,7 +475,16 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
         known_tlas.clear();
         in.known_tlas_addresses(&known_tlas);
         for (uint64_t va : known_tlas) {
-            walker.walk(va, 0, /*optional_table_slot=*/true);
+            walker.walk_known_tlas(va);
+        }
+    }
+    if (t.is_implicit_heap && !s.bvh_root) {
+        uint64_t guard_pages = kImplicitHeapZeroBaseGuardPages;
+        if (arena != nullptr) {
+            guard_pages = std::min<uint64_t>(guard_pages, arena->capacity_pages() / 4u);
+        }
+        if (guard_pages > 0u) {
+            plan.ranges.emplace_back(rt_arena::kPageBytes, guard_pages * rt_arena::kPageBytes);
         }
     }
     if (!has_table_mem) return true;
@@ -462,10 +501,10 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
             ++plan.table_skips[static_cast<size_t>(TableSkip::Unreadable)];
             continue;
         }
-        // GFX10.3 type-8 BVH descriptors (w[3] >> 28 == 8) hold the 256B-aligned TLAS GPU VA in
-        // w[0] + (w[1] & 0xFF). gfx10::classify_slot reports Unknown for bit 31 non-images, so
-        // recognize them before classifying buffer slots and walk the BVH hierarchy directly.
-        if (rt_tlas_descriptor::is_bvh_descriptor_words(w)) {
+        // GFX10.3 type-8 BVH descriptors (w[3] >> 28 == 8) share their top nibble with SQ_RSRC_IMG_1D
+        // (1D textures). Exclude plausible 1D images so they are classified as NotBuffer instead of
+        // being walked as BVH roots and inflating bad_headers.
+        if (rt_tlas_descriptor::is_bvh_descriptor_words(w) && !gfx10::plausible_image(w)) {
             const uint64_t bvh_base = (((static_cast<uint64_t>(w[1] & 0xFFu) << 32) | w[0]) << 8) & rt_bvh::kAddressMask;
             if (bvh_base == 0u) {
                 ++plan.table_skips[static_cast<size_t>(TableSkip::NullBase)];
@@ -512,7 +551,7 @@ void plan_dispatch_into(const std::vector<AddressSource>& sources, const Dispatc
         if (why == Unresolved::Count && (addr & rt_bvh::kAddressMask) == 0u) why = Unresolved::Null;
         if (why == Unresolved::DescriptorTable && in.descriptor_table) {
             DescriptorTableRef table;
-            if (in.descriptor_table(s.index, &table) && follow_table(table, s, in, walker, *out)) continue;
+            if (in.descriptor_table(s.index, &table) && follow_table(table, s, in, arena, walker, *out)) continue;
         }
         if (why != Unresolved::Count) {
             ++out->unresolved;

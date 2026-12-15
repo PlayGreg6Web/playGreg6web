@@ -27,6 +27,14 @@ fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
         | u32::from(ssrc0)
 }
 
+fn enc_sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    (0b10_u32 << 30)
+        | (u32::from(op & 0x7F) << 23)
+        | (u32::from(sdst & 0x7F) << 16)
+        | (u32::from(ssrc1) << 8)
+        | u32::from(ssrc0)
+}
+
 fn enc_sopk(op: u8, sdst: u8, simm16: u16) -> u32 {
     (0b1011_u32 << 28)
         | (u32::from(op & 0x1F) << 23)
@@ -714,4 +722,65 @@ fn mixed_d16_and_f32_single_channel_float_stores_infer_r32float() {
     words.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 9, 8, 0, false));
     words.push(enc_sopp(0x01, 0));
     translate_and_expect_uav(&words, BTreeMap::new(), StorageFormat::R32Float, "r32float");
+}
+
+#[test]
+fn s_mul_i32_by_scc_is_type_preserving_zero_select() {
+    // 1) Mirrors `0x74361887d0ae5965`: untyped `image_load` -> `v_readfirstlane_b32 s24, v4` ->
+    // `s_mul_i32 s24, s24, src_scc` (branchless `scc ? s24 : 0` on a float depth/distance) ->
+    // 1-ch splat `image_store dmask:0xf`. Must NOT false-positive as `r32uint`!
+    let mut untyped_splat = uav_preamble();
+    untyped_splat.extend_from_slice(&enc_smem(0x03, 16, 4, 0x7C, 0x20)); // s[16:23] SRV
+    untyped_splat.extend_from_slice(&enc_mimg(0x00, 0x1, 1, 0, 4, 16, 0, false)); // image_load v4
+    untyped_splat.push(enc_vop1(0x02, 24, 256 + 4)); // v_readfirstlane_b32 s24, v4
+    untyped_splat.push(enc_sop2(0x26, 24, 24, 0xFD)); // s_mul_i32 s24, s24, src_scc
+    untyped_splat.push(enc_vop1(0x01, 8, 24));
+    untyped_splat.push(enc_vop1(0x01, 9, 24));
+    untyped_splat.push(enc_vop1(0x01, 10, 24));
+    untyped_splat.push(enc_vop1(0x01, 11, 24));
+    untyped_splat.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    untyped_splat.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&untyped_splat, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+
+    // 2) Known Float value masked with `s_mul_i32 s24, s24, src_scc` preserves Float (not Conflict)
+    // and infers `r32float` on a 1-channel `dmask:0x1` store.
+    let mut float_mask = uav_preamble();
+    float_mask.push(enc_vop1(0x06, 4, 256)); // v_cvt_f32_u32 v4, v0 (Float)
+    float_mask.push(enc_vop1(0x02, 24, 256 + 4)); // v_readfirstlane_b32 s24, v4
+    float_mask.push(enc_sop2(0x26, 24, 24, 0xFD)); // s_mul_i32 s24, s24, src_scc
+    float_mask.push(enc_vop1(0x01, 8, 24));
+    float_mask.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, false));
+    float_mask.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&float_mask, BTreeMap::new(), StorageFormat::R32Float, "r32float");
+
+    // 3) `v_mul_lo_u32 v8, v4, src_scc` similarly preserves Float without producing Conflict.
+    let mut vmul_mask = uav_preamble();
+    vmul_mask.push(enc_vop1(0x06, 4, 256)); // v_cvt_f32_u32 v4, v0 (Float)
+    vmul_mask.extend_from_slice(&enc_vop3(0x169, 8, 256 + 4, 0xFD, 0)); // v_mul_lo_u32 v8, v4, src_scc
+    vmul_mask.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, false));
+    vmul_mask.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&vmul_mask, BTreeMap::new(), StorageFormat::R32Float, "r32float");
+}
+
+#[test]
+fn cross_block_sw_rgb9e5_pack_splat_infers_r32uint() {
+    // Mirrors `0x01374d484f41b57a`: block 1 packs RGB9E5 into v8 via
+    // `v_lshl_or_b32(_, 18, _) -> v_lshl_or_b32(_, 9, _) -> v_and_or_b32`, splats v8..v11,
+    // emits `image_store dmask:0xf`, and branches to a border-texel block that re-stores v8..v11
+    // without repeating the `v_mov_b32` splat. Must still infer `r32uint`.
+    let mut words = uav_preamble();
+    words.push(enc_vop1(0x06, 4, 256)); // v_cvt_f32_u32 v4, v0 (Float input)
+    words.extend_from_slice(&enc_vop3(0x36F, 5, 256 + 4, 128 + 18, 256 + 4)); // v_lshl_or_b32 v5, v4, 18, v4
+    words.extend_from_slice(&enc_vop3(0x36F, 6, 256 + 4, 128 + 9, 256 + 5));  // v_lshl_or_b32 v6, v4, 9, v5
+    words.extend_from_slice(&enc_vop3(0x371, 8, 128 + 1, 256 + 4, 256 + 6));  // v_and_or_b32 v8, 1, v4, v6
+    words.push(enc_vop1(0x01, 9, 256 + 8));
+    words.push(enc_vop1(0x01, 10, 256 + 8));
+    words.push(enc_vop1(0x01, 11, 256 + 8));
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    // Branch over a second basic block that reuses v8..v11 for a border texel store.
+    words.push(enc_sopc(0x00, 2, 128)); // s_cmp_eq_i32 s2, 0
+    words.push(enc_sopp(0x04, 2)); // s_cbranch_scc0 +2 (skip 2-word image_store)
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    words.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&words, BTreeMap::new(), StorageFormat::R32Uint, "r32uint");
 }

@@ -72,6 +72,17 @@ void record_known_tlas(uint64_t gpu_va) {
     list.push_back(masked);
 }
 
+void forget_known_tlas(uint64_t gpu_va) {
+    const uint64_t masked = gpu_va & rt_bvh::kAddressMask;
+    if (masked == 0u) return;
+    std::lock_guard<std::mutex> lock(globals().mutex);
+    auto& list = globals().known_tlas_addrs;
+    auto it = std::find(list.begin(), list.end(), masked);
+    if (it != list.end()) {
+        list.erase(it);
+    }
+}
+
 inline void bump(StatKey k) { globals().counters[k].fetch_add(1u, std::memory_order_relaxed); }
 
 inline bool is_safe_host_ptr(const void* p) {
@@ -352,6 +363,8 @@ void finalize_bvh_write(const BridgeMemory& mem, const BatchedBuildDesc2& batch_
     }
     if (bvh.is_tlas) {
         record_known_tlas(dst_va);
+    } else {
+        forget_known_tlas(dst_va);
     }
     bump(stat_key);
     notify_invalidation(dst_va, bytes);
@@ -597,6 +610,8 @@ void copy(void*, void*, uint64_t dest_va, uint64_t src_va, uint32_t copy_mode) {
     }
     if ((hdr.version_flags & rt_bvh::kHeaderFlagBottomLevel) == 0u) {
         record_known_tlas(dest_va);
+    } else {
+        forget_known_tlas(dest_va);
     }
     bump(kStatCopy);
     notify_invalidation(dest_va, written);
@@ -643,6 +658,8 @@ int32_t rehydrate_batched_2x(void*, void*, uint32_t num_descs, const void* descs
         }
         if ((hdr.version_flags & rt_bvh::kHeaderFlagBottomLevel) == 0u) {
             record_known_tlas(dst_va);
+        } else {
+            forget_known_tlas(dst_va);
         }
         bump(kStatRehydrate);
         notify_invalidation(dst_va, written);
