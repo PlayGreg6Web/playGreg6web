@@ -31,7 +31,7 @@ Fix the concrete regressions already root-caused in code before doing anything e
 - [x] **S1** Fix Emscripten `Module.arguments` stripping so `?gpuBudgetMb=` and adaptive texture budgets reach `runtime/guest/boot.cpp` (#3375) `DONE`
 - [ ] **S2** Fix `#3286` `binding_pack_ro_hoist` / `ro_opt` clobbering `#3129` `ro_pack_direct` (`pg6_ro_direct_*` bit-31 dispatch) and `oneshot_loop_opt` treating WGSL `discard;` as a loop exit (`shaders/src/rdna2_to_wgsl/wgsl_emit.rs`, `shaders/src/ir_opt/oneshot_loop_opt.rs`)
 - [ ] **S3** Fix black/clipped UI text regressions: `A8_UNORM` SRV swizzle double-mapping, missing `swizzle` view cache key, `'texture-component-swizzle'` & `'dual-source-blending'` feature guards, `wgpu_pass_copy_hoist` leaking `scissorRect`/`viewport`/`stencilReference`/`blendConstant` across merged passes, and deferred clear / lazy twin first-use sync (`runtime/gpu/state_bridge.cpp`, `web/workers/`)
-- [ ] **S4** Add `--no-ir-opt` / `--ir-opt-disable` CLI flags and release-mode WGSL round-trip parse validation (before packing, including `wgsl_minify`) so shader regressions can be bisected in minutes (`shaders/`)
+- [x] **S4** Add `--no-ir-opt` / `--ir-opt-disable` CLI flags and release-mode WGSL round-trip parse validation (before packing, including `wgsl_minify`) so shader regressions can be bisected in minutes (`shaders/`; `build_shader_pack.ps1 -NoIrOpt` / `-IrOptDisable` / `-StrictWgsl`, #3437) `DONE`
 - [ ] **S5** Wire golden 5-checkpoint visual diff verification (`tools/visual_frame_audit.py`) and remove fake `FIRST_VISIBLE_FRAME` fallback / `liveTextures >= 2000` world-entry heuristics (`tools/luma_sampler.py`, `web/workers/wgpu_present_surface.js`)
 
 ---
