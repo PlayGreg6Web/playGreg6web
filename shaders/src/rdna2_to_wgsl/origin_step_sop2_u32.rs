@@ -313,9 +313,13 @@ pub(super) fn step_sop2_u32(
             }
             // s_cselect_b32
             0x0A => {
-                if let Some((idx_sgpr, max_elems, in_bounds_when_scc1)) = prev_scc_bound {
-                    if (in_bounds_when_scc1 && c0 == Some(u32::MAX) && c1 == Some(0))
-                        || (!in_bounds_when_scc1 && c0 == Some(0) && c1 == Some(u32::MAX))
+                if let Some((idx_sgpr, max_elems, in_bounds_when_scc1)) = prev_scc_bound
+                    && *sdst != idx_sgpr
+                {
+                    let s0_mask = c0 == Some(u32::MAX) || *ssrc0 == 126;
+                    let s1_mask = c1 == Some(u32::MAX) || *ssrc1 == 126;
+                    if (in_bounds_when_scc1 && s0_mask && c1 == Some(0))
+                        || (!in_bounds_when_scc1 && c0 == Some(0) && s1_mask)
                     {
                         next_scc_mask_bound = Some((*sdst, idx_sgpr, max_elems));
                     }
@@ -341,6 +345,12 @@ pub(super) fn step_sop2_u32(
             }
             // s_and_b32
             0x0E => {
+                if let Some((mask_reg, idx_sgpr, max_elems)) = state.last_scc_mask_bound
+                    && (*ssrc0 == mask_reg || *ssrc1 == mask_reg)
+                    && *sdst != idx_sgpr
+                {
+                    next_scc_mask_bound = Some((*sdst, idx_sgpr, max_elems));
+                }
                 if let (Some(v0), Some(v1)) = (c0, c1) {
                     next_origin = SgprOrigin::ConstImmediate {
                         def_inst_idx: inst_idx,

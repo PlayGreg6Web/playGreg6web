@@ -18,11 +18,13 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::convert::ShaderStage;
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
-use crate::rdna2_cfg::ControlFlowGraph;
+use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, Terminator};
 
 use super::isa_helpers::{ResourceKey, checked_descriptor_sgpr};
-use super::origin_analysis::{initial_user_sgpr_base, initial_user_sgpr_limit};
-use super::origin_analysis::inst_written_sgpr_mask;
+use super::origin_analysis::{
+    BlockGuardFacts, detect_block_guards, initial_user_sgpr_base, initial_user_sgpr_limit,
+    inst_written_sgpr_mask,
+};
 use super::origin_lattice::{DescriptorAnalysis, decode_inline_u32_src};
 use super::types::CbvRefSource;
 use super::unresolved_reason::UnresolvedReason;
@@ -151,6 +153,9 @@ fn bin(op: Op, a: Val, b: Val) -> Option<Val> {
 }
 
 type State = [Option<Val>; TRACKED];
+/// Per-VGPR uniform constant value known to hold on every currently active lane (`exec` bit = 1).
+type VConst = [Option<u32>; 256];
+type ChainState = (State, VConst, BlockGuardFacts);
 
 fn join(into: &mut State, other: &State) -> bool {
     let mut changed = false;
@@ -166,6 +171,129 @@ fn join(into: &mut State, other: &State) -> bool {
         }
     }
     changed
+}
+
+fn join_vconst(into: &mut VConst, other: &VConst) -> bool {
+    let mut changed = false;
+    for (a, b) in into.iter_mut().zip(other.iter()) {
+        if a.is_some() && *a != *b {
+            *a = None;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn join_chain_state(into: &mut ChainState, other: &ChainState) -> bool {
+    let s = join(&mut into.0, &other.0);
+    let v = join_vconst(&mut into.1, &other.1);
+    let f = into.2.join_from(&other.2);
+    s || v || f
+}
+
+fn sgpr_const_u32(state: &State, facts: &BlockGuardFacts, reg: u8) -> Option<u32> {
+    if let Some(Some(v)) = state.get(usize::from(reg))
+        && let Expr::Const(c) = **v
+    {
+        return Some(c);
+    }
+    facts.get_const(reg)
+}
+
+fn read_valu_const_u32(state: &State, vconst: &VConst, src: u16, literal: Option<u32>) -> Option<u32> {
+    if usize::from(src) < TRACKED {
+        if let Some(v) = state[usize::from(src)].as_deref()
+            && let Expr::Const(c) = *v
+        {
+            return Some(c);
+        }
+        None
+    } else if (256..=511).contains(&src) {
+        vconst[usize::from((src - 256) as u8)]
+    } else {
+        decode_inline_u32_src(src, literal).map(|v| v as u32)
+    }
+}
+
+fn clear_vgpr_range(vconst: &mut VConst, base: u8, count: u8) {
+    for k in 0..count {
+        if let Some(reg) = base.checked_add(k) {
+            vconst[usize::from(reg)] = None;
+        }
+    }
+}
+
+fn step_vconst(state: &State, vconst: &mut VConst, inst: &Rdna2Instruction) {
+    if inst.truncated {
+        *vconst = [None; 256];
+        return;
+    }
+    // Any instruction that may widen `exec` (activate previously inactive lanes) invalidates all
+    // active-lane VGPR constants; strictly narrowing `exec` preserves them.
+    let widens_exec = match &inst.detail {
+        Rdna2Detail::Sop1 { op, sdst, .. } => {
+            (*sdst == 126 || *sdst == 127)
+                || (matches!(*op, 0x24..=0x2B | 0x37 | 0x38 | 0x3C..=0x45)
+                    && !matches!(*op, 0x24 | 0x28 | 0x3C | 0x40))
+        }
+        Rdna2Detail::Sop2 { op, sdst, ssrc0, ssrc1, .. } if *sdst == 126 || *sdst == 127 => {
+            !((matches!(*op, 0x0E | 0x0F) && (*ssrc0 == 126 || *ssrc1 == 126))
+                || (matches!(*op, 0x14 | 0x15) && *ssrc0 == 126))
+        }
+        Rdna2Detail::Sopk { sdst, .. } if *sdst == 126 || *sdst == 127 => true,
+        Rdna2Detail::Unknown { .. } => true,
+        _ => false,
+    };
+    if widens_exec {
+        *vconst = [None; 256];
+        return;
+    }
+    match &inst.detail {
+        Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal } => {
+            vconst[usize::from(*vdst)] = read_valu_const_u32(state, vconst, *src0, *literal);
+        }
+        Rdna2Detail::Vop1 { op: 0x02, .. } => {}
+        Rdna2Detail::Vop1 { op: 0x65, vdst, src0, .. } => {
+            if (256..=511).contains(src0) {
+                vconst.swap(usize::from(*vdst), usize::from((*src0 - 256) as u8));
+            } else {
+                vconst[usize::from(*vdst)] = None;
+            }
+        }
+        Rdna2Detail::Vop1 { vdst, .. }
+        | Rdna2Detail::Vop2 { vdst, .. }
+        | Rdna2Detail::Vop3P { vdst, .. }
+        | Rdna2Detail::Vintrp { vdst, .. } => {
+            vconst[usize::from(*vdst)] = None;
+        }
+        Rdna2Detail::Vop3 { op, vdst, src0, literal, abs, neg, omod, clamp, .. } => {
+            if *op <= 0xFF || matches!(*op, 0x182 | 0x360) {
+                // VOPC_e64 / v_readfirstlane_b32_e64 / v_readlane_b32: writes SGPR, not VGPR.
+            } else if *op == 0x181 && *abs == 0 && *neg == 0 && *omod == 0 && !*clamp {
+                vconst[usize::from(*vdst)] = read_valu_const_u32(state, vconst, *src0, *literal);
+            } else if *op == 0x1E5 {
+                if (256..=511).contains(src0) {
+                    vconst.swap(usize::from(*vdst), usize::from((*src0 - 256) as u8));
+                } else {
+                    vconst[usize::from(*vdst)] = None;
+                }
+            } else if matches!(*op, 0x280 | 0x2FF..=0x301) {
+                clear_vgpr_range(vconst, *vdst, 2);
+            } else {
+                vconst[usize::from(*vdst)] = None;
+            }
+        }
+        Rdna2Detail::Mubuf { vdata, .. } | Rdna2Detail::Mtbuf { vdata, .. } => {
+            clear_vgpr_range(vconst, *vdata, 4);
+        }
+        Rdna2Detail::Mimg { vdata, .. } => {
+            clear_vgpr_range(vconst, *vdata, 5);
+        }
+        Rdna2Detail::Flat { vdst, .. } | Rdna2Detail::Ds { vdst, .. } => {
+            clear_vgpr_range(vconst, *vdst, 4);
+        }
+        _ => {}
+    }
 }
 
 fn read(state: &State, src: u8, literal: Option<u32>) -> Option<Val> {
@@ -436,6 +564,17 @@ fn step(state: &mut State, inst: &Rdna2Instruction, tables: &mut BTreeSet<u32>) 
                 ("s_andn2_b32", Some(a), Some(b), None) => {
                     bin(Op::Xor, b, konst(u32::MAX)).and_then(|nb| bin(Op::And, a, nb))
                 }
+                ("s_cselect_b32", Some(a), Some(b), None) if Rc::ptr_eq(&a, &b) || a == b => {
+                    Some(a)
+                }
+                ("s_bfm_b32", Some(a), Some(b), None) => match (&*a, &*b) {
+                    (Expr::Const(w), Expr::Const(o)) => {
+                        let width = *w & 31;
+                        let mask = if width == 0 { 0 } else { ((1u32 << width) - 1) << (*o & 31) };
+                        Some(konst(mask))
+                    }
+                    _ => None,
+                },
                 ("s_pack_ll_b32_b16", Some(a), Some(b), None) => bin(Op::And, a, konst(0xFFFF))
                     .and_then(|lo| bin(Op::Shl, b, konst(16)).and_then(|hi| bin(Op::Or, lo, hi))),
                 ("s_pack_lh_b32_b16", Some(a), Some(b), None) => bin(Op::And, a, konst(0xFFFF))
@@ -614,6 +753,20 @@ struct Query {
     sampler: bool,
 }
 
+fn step_chain_block(
+    cs: &mut ChainState,
+    active: &[Rdna2Instruction],
+    range: std::ops::Range<usize>,
+    tables: &mut BTreeSet<u32>,
+) {
+    for i in range {
+        let inst = &active[i];
+        step_vconst(&cs.0, &mut cs.1, inst);
+        step(&mut cs.0, inst, tables);
+        cs.2.step_inst(inst);
+    }
+}
+
 /// Runs the dataflow and answers `queries` (state before each instruction).
 fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries: &[Query]) -> Vec<Option<String>> {
     let mut answers = vec![None; queries.len()];
@@ -621,12 +774,30 @@ fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries
     let Some(entry) = cfg.entry() else {
         return answers;
     };
-    let mut entry_state: State = std::array::from_fn(|_| None);
+    let mut pred_counts = vec![0usize; cfg.blocks.len()];
+    for block in &cfg.blocks {
+        if block.synthetic_exit {
+            continue;
+        }
+        for succ in block.terminator.successors() {
+            if let Some(c) = pred_counts.get_mut(succ) {
+                *c += 1;
+            }
+        }
+    }
+    let (block_guards, guard_slot_count) = detect_block_guards(&cfg, active, &pred_counts);
+
+    let mut entry_regs: State = std::array::from_fn(|_| None);
     let user_end = initial_user_sgpr_limit(is_mesh).min(TRACKED);
     for reg in initial_user_sgpr_base(stage, is_mesh)..user_end {
-        entry_state[reg] = Some(Rc::new(Expr::User(reg as u32)));
+        entry_regs[reg] = Some(Rc::new(Expr::User(reg as u32)));
     }
-    let mut block_in: Vec<Option<State>> = vec![None; cfg.blocks.len()];
+    let entry_state: ChainState = (entry_regs, [None; 256], BlockGuardFacts::default());
+    let mut block_in: Vec<Option<ChainState>> = vec![None; cfg.blocks.len()];
+    let mut guard_ft_pruned = vec![false; guard_slot_count];
+    let mut guard_ft_in: Vec<Option<ChainState>> = vec![None; guard_slot_count];
+    let mut guard_taken_pruned = vec![false; guard_slot_count];
+    let mut guard_taken_in: Vec<Option<ChainState>> = vec![None; guard_slot_count];
     let mut visits = vec![0u8; cfg.blocks.len()];
     block_in[entry] = Some(entry_state);
     let mut worklist: BTreeSet<usize> = BTreeSet::from([entry]);
@@ -643,20 +814,114 @@ fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries
         let Some(mut state) = block_in[bid].clone() else {
             continue;
         };
-        for i in block.instr_range.clone() {
-            step(&mut state, &active[i], &mut tables);
-        }
+        step_chain_block(&mut state, active, block.instr_range.clone(), &mut tables);
+
+        let cur_guard = block_guards.get(bid).copied().flatten();
+        let cur_ft_pruned = cur_guard.is_some_and(|g| guard_ft_pruned[g.slot]);
+        let cur_taken_pruned = cur_guard.is_some_and(|g| guard_taken_pruned[g.slot]);
+        let guard_ft_out = if let Some(g) = cur_guard
+            && cur_ft_pruned
+            && let Some(mut ft) = guard_ft_in[g.slot].clone()
+        {
+            step_chain_block(&mut ft, active, block.instr_range.clone(), &mut tables);
+            Some(ft)
+        } else {
+            None
+        };
+        let guard_taken_out = if let Some(g) = cur_guard
+            && cur_taken_pruned
+            && let Some(mut tk) = guard_taken_in[g.slot].clone()
+        {
+            step_chain_block(&mut tk, active, block.instr_range.clone(), &mut tables);
+            Some(tk)
+        } else {
+            None
+        };
+
         for succ in block.terminator.successors() {
-            match &mut block_in[succ] {
-                Some(s) => {
-                    if join(s, &state) {
-                        worklist.insert(succ);
+            let base_out = if cur_ft_pruned && cur_guard.is_some_and(|g| g.fallthrough == succ) {
+                let Some(ref ft) = guard_ft_out else {
+                    continue;
+                };
+                ft
+            } else if cur_taken_pruned && cur_guard.is_some_and(|g| g.target == succ) {
+                let Some(ref tk) = guard_taken_out else {
+                    continue;
+                };
+                tk
+            } else {
+                &state
+            };
+            let mut edge_facts = base_out.2;
+            if let Terminator::CondBranch {
+                kind: kind @ (BranchKind::Scc0 | BranchKind::Scc1),
+                target,
+                ..
+            } = block.terminator
+            {
+                edge_facts.apply_scc_branch_edge(kind, succ == target);
+            }
+            let edge_out: ChainState = (base_out.0.clone(), base_out.1, edge_facts);
+
+            let succ_guard = block_guards.get(succ).copied().flatten();
+            let branch_taken = succ_guard.and_then(|g| {
+                g.eval_branch_taken_with(
+                    |reg| sgpr_const_u32(&edge_out.0, &edge_out.2, reg),
+                    |vgpr| edge_out.1[usize::from(vgpr)],
+                )
+            });
+            let mut guard_newly_pruned = false;
+            if let Some(sg) = succ_guard {
+                if branch_taken == Some(true) && !guard_ft_pruned[sg.slot] {
+                    guard_ft_pruned[sg.slot] = true;
+                    if let Some(prev) = block_in.get(succ).and_then(Option::as_ref) {
+                        guard_ft_in[sg.slot] = Some(prev.clone());
                     }
+                    guard_newly_pruned = true;
                 }
+                if branch_taken == Some(false) && !guard_taken_pruned[sg.slot] {
+                    guard_taken_pruned[sg.slot] = true;
+                    if let Some(prev) = block_in.get(succ).and_then(Option::as_ref) {
+                        guard_taken_in[sg.slot] = Some(prev.clone());
+                    }
+                    guard_newly_pruned = true;
+                }
+            }
+
+            let mut succ_changed = match &mut block_in[succ] {
+                Some(s) => join_chain_state(s, &edge_out),
                 slot @ None => {
-                    *slot = Some(state.clone());
-                    worklist.insert(succ);
+                    *slot = Some(edge_out.clone());
+                    true
                 }
+            };
+            if guard_newly_pruned {
+                succ_changed = true;
+            }
+            if let Some(sg) = succ_guard {
+                if guard_ft_pruned[sg.slot] && branch_taken != Some(true) {
+                    let c = match &mut guard_ft_in[sg.slot] {
+                        Some(s) => join_chain_state(s, &edge_out),
+                        slot @ None => {
+                            *slot = Some(edge_out.clone());
+                            true
+                        }
+                    };
+                    succ_changed |= c;
+                }
+                if guard_taken_pruned[sg.slot] && branch_taken != Some(false) {
+                    let c = match &mut guard_taken_in[sg.slot] {
+                        Some(s) => join_chain_state(s, &edge_out),
+                        slot @ None => {
+                            *slot = Some(edge_out.clone());
+                            true
+                        }
+                    };
+                    succ_changed |= c;
+                }
+            }
+            if succ_changed {
+                worklist.insert(succ);
             }
         }
     }
@@ -667,7 +932,7 @@ fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries
         }
     }
     for (bid, qs) in by_block {
-        let Some(mut state) = block_in[bid].clone() else {
+        let Some((mut state, _, _)) = block_in[bid].clone() else {
             continue;
         };
         let mut replay_tables = tables.clone();

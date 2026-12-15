@@ -1753,8 +1753,13 @@ pub(super) fn combine_cbv2_add(
     pool: &mut Cbv2Pool,
 ) -> Option<SgprOrigin> {
     // 1. Heap base UserTable + ScaledCbv2Dword / ScaledLaneIndexWithCbv2 / ScaledCbvDwordChoice
+    //    / UnshiftedOrShifted(LaneIndex | LaneIndexWithCbv2)
     for (x, y) in [(a, b), (b, a)] {
-        if let SgprOrigin::UserTable { byte_offset: 0, .. } = x {
+        if let SgprOrigin::UserTable {
+            user_sgpr,
+            byte_offset: 0,
+        } = x
+        {
             match y {
                 SgprOrigin::ScaledCbv2Dword {
                     id,
@@ -1785,6 +1790,55 @@ pub(super) fn combine_cbv2_add(
                         slot_byte_offset,
                     });
                 }
+                SgprOrigin::UnshiftedOrShifted { id, .. } => match pool.unshifted(id) {
+                    Some(UnshiftedOriginEntry::LaneIndex {
+                        max_count,
+                        window_base,
+                    }) => {
+                        return Some(match window_base {
+                            None => SgprOrigin::LaneIndex {
+                                max_count,
+                                window_base: Some(CbvDwordSource {
+                                    cbv: CbvRefSource::RootConstants { user_sgpr },
+                                    byte_offset: 0,
+                                    bit_offset: 0,
+                                    mask: u32::MAX,
+                                    index_offset: None,
+                                }),
+                            },
+                            Some(_) => SgprOrigin::LaneIndexedHeapPtr(HeapOffset::new(
+                                LaneIndexedHeapSource {
+                                    max_count: finalize_lane_max_count(max_count),
+                                    shift: 0,
+                                    stride: 0,
+                                    window_base,
+                                },
+                            )),
+                        });
+                    }
+                    Some(UnshiftedOriginEntry::LaneIndexWithCbv2 {
+                        max_count,
+                        window_base,
+                    }) => {
+                        let le = Cbv2LaneHeapEntry {
+                            heap: LaneIndexedHeapSource {
+                                max_count: finalize_lane_max_count(max_count),
+                                shift: 0,
+                                stride: 0,
+                                window_base: Some(window_base.to_window_base()),
+                            },
+                            outer: window_base.outer,
+                            outer_stride: window_base.outer_stride,
+                        };
+                        if let Some(nid) = pool.intern_lane_heap(le) {
+                            return Some(SgprOrigin::LaneIndexedHeapPtrWithCbv2 {
+                                id: nid,
+                                slot_byte_offset: 0,
+                            });
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }

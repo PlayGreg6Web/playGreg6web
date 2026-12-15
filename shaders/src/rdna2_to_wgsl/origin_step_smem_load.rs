@@ -1004,6 +1004,17 @@ pub(super) fn step_smem_sload(
                         }
                     }
                 }
+                SgprOrigin::ExeczScratch => {
+                    for k in 0..count {
+                        if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                            state.set_sgpr_origin_with_reason(
+                                reg,
+                                SgprOrigin::ExeczScratch,
+                                default_sload_reason,
+                            );
+                        }
+                    }
+                }
                 _ => {
                     if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
                         for k in 0..count {
@@ -1291,6 +1302,18 @@ pub(super) fn step_smem_sload(
                         default_sload_reason,
                     );
                     aux.set(reg, true);
+                }
+            }
+        } else if base_origin == SgprOrigin::ExeczScratch
+            || soffset_origin == SgprOrigin::ExeczScratch
+        {
+            for k in 0..count {
+                if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                    state.set_sgpr_origin_with_reason(
+                        reg,
+                        SgprOrigin::ExeczScratch,
+                        default_sload_reason,
+                    );
                 }
             }
         } else if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {

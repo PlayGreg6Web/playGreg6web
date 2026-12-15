@@ -207,22 +207,27 @@ pub(super) fn step_sop2(
         let (new_lo, new_hi) = match *op {
             0x0B => {
                 // s_cselect_b64
-                if let Some((idx_sgpr, max_elems, in_bounds_when_scc1)) = prev_scc_bound {
-                    let s0_ones = matches!(
-                        (s0_lo, s0_hi),
-                        (
-                            SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. },
-                            SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. }
-                        )
-                    );
+                if let Some((idx_sgpr, max_elems, in_bounds_when_scc1)) = prev_scc_bound
+                    && *sdst != idx_sgpr
+                    && sdst.saturating_add(1) != idx_sgpr
+                {
+                    let s0_ones = *ssrc0 == 126
+                        || matches!(
+                            (s0_lo, s0_hi),
+                            (
+                                SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. },
+                                SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. }
+                            )
+                        );
                     let s0_zero = is_const_zero(s0_lo) && is_const_zero(s0_hi);
-                    let s1_ones = matches!(
-                        (s1_lo, s1_hi),
-                        (
-                            SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. },
-                            SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. }
-                        )
-                    );
+                    let s1_ones = *ssrc1 == 126
+                        || matches!(
+                            (s1_lo, s1_hi),
+                            (
+                                SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. },
+                                SgprOrigin::ConstImmediate { value: Some(u32::MAX), .. }
+                            )
+                        );
                     let s1_zero = is_const_zero(s1_lo) && is_const_zero(s1_hi);
                     if (in_bounds_when_scc1 && s0_ones && s1_zero)
                         || (!in_bounds_when_scc1 && s0_zero && s1_ones)
@@ -243,7 +248,14 @@ pub(super) fn step_sop2(
                 (lo, hi)
             }
             0x0F => {
-                // s_and_b64
+                // s_and_b64: narrowing a bound-carrying wave-mask preserves its out-of-bounds zero guarantee.
+                if let Some((mask_reg, idx_sgpr, max_elems)) = state.last_scc_mask_bound
+                    && (*ssrc0 == mask_reg || *ssrc1 == mask_reg)
+                    && *sdst != idx_sgpr
+                    && sdst.saturating_add(1) != idx_sgpr
+                {
+                    next_scc_mask_bound = Some((*sdst, idx_sgpr, max_elems));
+                }
                 if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
                     (s0_lo, s0_hi)
                 } else {
