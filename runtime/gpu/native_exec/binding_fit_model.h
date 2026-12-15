@@ -89,6 +89,34 @@ inline bool integer_sample_type_mismatch(uint8_t layout_sample_type, uint8_t for
     return actual_int;
 }
 
+// Lossless same-bpp bit-exact reinterpret twin target format for cross-type integer <-> float/unorm
+// views that WebGPU forbids directly (0 = none; leave to sample-type dummy / hints):
+//   - rgba8uint -> rgba8unorm and rgba8sint -> rgba8snorm on float/unfilterable-float entries
+//     (filtered textureSampleLevel on byte-packed textures cannot use --sample-type-hints).
+//   - non-integer, non-depth, non-BC textures on uint entries -> same-bpp r8/r16/r32/rg32/rgba32
+//     uint so textureLoad + bitcast / packed-word reads receive exact raw texel bits.
+inline uint8_t bitcast_twin_target_format(uint8_t src_format, uint8_t layout_sample_type) {
+    if (!format_valid(src_format) || format_is_depth_or_stencil(src_format) || format_is_bc(src_format)) return 0;
+    const FormatInfo& fi = format_info(src_format);
+    if (fi.block_w != 1 || fi.block_h != 1 || fi.bytes == 0) return 0;
+    if (layout_sample_type <= 1) {
+        if (src_format == 25u) return 22u;  // rgba8uint -> rgba8unorm
+        if (src_format == 26u) return 24u;  // rgba8sint -> rgba8snorm
+        return 0;
+    }
+    if (layout_sample_type == 4 && !format_is_integer(src_format)) {
+        switch (fi.bytes) {
+            case 1: return 3u;   // r8uint
+            case 2: return 7u;   // r16uint
+            case 4: return 14u;  // r32uint
+            case 8: return 33u;  // rg32uint
+            case 16: return 41u; // rgba32uint
+            default: return 0;
+        }
+    }
+    return 0;
+}
+
 // A float (filterable) layout entry bound to a view WebGPU samples only as unfilterable-float: the
 // 16-bit normalized formats (r16unorm & co., "texture-formats-tier1") and, without "float32-filterable",
 // the 32-bit float ones. The entry is paired with a filtering sampler, so Dawn rejects the bind group

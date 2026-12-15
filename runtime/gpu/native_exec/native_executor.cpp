@@ -185,6 +185,7 @@ bool NativeExecutor::poll() {
     impl_->instance.ProcessEvents();
     impl_->settle_joined();
     if (impl_->drain_completed_worker_shaders() > 0) impl_->evict_cold_shader_modules();
+    if (!impl_->lost && !impl_->fatal) impl_->pump_deferred();
     if (impl_->gpu_stall_stop.load(std::memory_order_acquire)) impl_->fail_stall();  // the stall watch ended the run
     if (impl_->lost) impl_->ensure_device();  // a driver reset between batches: rebuild now, not at the next packet
     if (impl_->fatal) return false;           // not recoverable: end the run (fault record in stats_json)

@@ -574,7 +574,7 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
     const bool tiny_or_synth =
         dit != dm.end() &&
         ((!dit->second.a || dit->second.a->hash == 0) && (!dit->second.b || dit->second.b->hash == 0) ||
-         (total_bytes <= 8192u &&
+         (total_bytes <= kTinySyncShaderBytes &&
           shader_ready_for_deferred(dit->second.a) && shader_ready_for_deferred(dit->second.b)));
     // Always promote actively-requested deferred pipelines to `hot` before deciding whether to
     // defer or wait, so even if `settle()` times out on a shader worker, `pump_deferred` immediately

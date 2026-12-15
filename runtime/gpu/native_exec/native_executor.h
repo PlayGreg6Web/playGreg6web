@@ -98,7 +98,7 @@ struct ExecutorOptions {
     // (the default: tests and tools never touch the user's cache); boot_main passes the default root.
     std::string blob_cache_root;
     std::string blob_cache_title = "title";
-    uint64_t blob_cache_max_bytes = uint64_t{2} << 30;  // LRU-trimmed to this (0 = unbounded)
+    uint64_t blob_cache_max_bytes = uint64_t{8} << 30;  // LRU-trimmed to this (0 = unbounded)
     // Live play: v2 render / compute pipelines are created with CreateRenderPipelineAsync /
     // CreateComputePipelineAsync, so Dawn compiles them on its own worker threads while the executor
     // keeps consuming packets (the prewarm batches create hundreds ahead of use). The pipeline is
@@ -601,6 +601,9 @@ struct ExecutorStats {
     uint64_t rgb9e5_twins_created = 0;       // rgba16float unpacked copies of R32Uint textures viewed as R9G9B9E5_SHAREDEXP
     uint64_t rgb9e5_twin_copies = 0;         // ... refreshes
     uint64_t rgb9e5_twin_binds = 0;          // ... bind-group entries that read an rgb9e5 twin (sky/GI/volumetric)
+    uint64_t bitcast_twins_created = 0;      // same-bpp bit-exact reinterpret copies (rgba8uint->rgba8unorm, float/unorm->uint/sint)
+    uint64_t bitcast_twin_copies = 0;        // ... refreshes
+    uint64_t bitcast_twin_binds = 0;         // ... bind-group entries that read a bitcast twin (instead of a zero dummy)
     uint64_t unfilterable_dummy_not_norm16 = 0;   // ... of the dummies: not a norm16 format (f32 without float32-filterable)
     uint64_t unfilterable_dummy_view_format = 0;  // ... norm16 view whose format differs from the texture's
     uint64_t unfilterable_dummy_no_twin = 0;      // ... norm16 but the texture cannot have a twin (msaa, non-2d, promoted 1d, create failed)

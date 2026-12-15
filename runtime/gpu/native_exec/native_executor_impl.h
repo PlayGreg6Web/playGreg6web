@@ -162,6 +162,9 @@ struct NativeExecutor::Impl {
     wgpu::RenderPipeline float_depth_copy_pipeline;
     std::set<uint32_t> rgb9e5_twin_sources;       // texture ids that own an R32Uint -> rgba16float (RGB9E5) twin
     wgpu::RenderPipeline rgb9e5_copy_pipelines[2];  // [0]=2D, [1]=3D
+    std::set<uint32_t> bitcast_twin_sources;      // texture ids that own a same-bpp bit-exact reinterpret twin
+    wgpu::Buffer bitcast_twin_scratch;            // reusable single-slice copy staging buffer for bitcast twins
+    uint64_t bitcast_twin_scratch_bytes = 0;
     std::unordered_map<uint32_t, wgpu::RenderPipeline> depth_copy_pipelines;  // DepthRead * 256 + source format
     wgpu::BindGroupLayout empty_layout;
     wgpu::ShaderModule empty_fragment;
@@ -965,6 +968,8 @@ struct NativeExecutor::Impl {
     wgpu::Texture rgb9e5_twin(uint32_t id, TextureEntry& t);
     wgpu::RenderPipeline rgb9e5_copy_pipeline_for(bool vol);
     void refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encoder* timer = nullptr);
+    wgpu::Texture bitcast_twin(uint32_t id, TextureEntry& t, uint8_t target_format);
+    void refresh_bitcast_twins(wgpu::CommandEncoder& enc);
     void note_float_depth_storage_writes(const Encoder& e);
     bool dispatch_needs_stale_twin_refresh(const Encoder& e) const;
     void record_view_meta(const wgpu::TextureView& v, const wgpu::Texture& t, const wgpu::TextureViewDescriptor* vd);

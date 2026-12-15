@@ -137,7 +137,7 @@ constexpr uint64_t kColdDeferHugeBytes = 256u * 1024u;
 constexpr uint64_t kGiantShaderBytes = 512u * 1024u;
 // Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
 // busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
-constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;
+constexpr uint64_t kTinySyncShaderBytes = 32u * 1024u;
 constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
 constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
 extern CompileBudget g_budget;
@@ -649,6 +649,10 @@ struct TextureEntry {
     // An R32Uint texture sampled as Xbox R9G9B9E5_SHAREDEXP (sky cubemap / volumetric 3D texture):
     // unpacked losslessly into an rgba16float copy (rgb9e5_twin below), refreshed when depth_gen moves.
     TwinSlot rgb9e5_twin;
+    // Cross-type same-bpp bit-exact reinterpret copy (rgba8uint -> rgba8unorm, float/unorm -> uint/sint):
+    // refreshed via CopyTextureToBuffer + CopyBufferToTexture when depth_gen moves.
+    TwinSlot bitcast_twin;
+    uint8_t bitcast_twin_fmt = 0;
     // refresh_depth_twins' look-ahead found no read of the twins in [from, until) of encoder `enc` at depth_gen
     // `gen`: a later pass boundary of that encoder before `until` skips the scan.
     struct TwinLook {

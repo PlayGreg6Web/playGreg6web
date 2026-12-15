@@ -184,7 +184,8 @@ const char* kCellFs = R"(
 constexpr uint64_t kHashStep = 0x00c0de0000000001ull, kHashWriter = 0x00c0de0000000002ull,
                    kHashInplace = 0x00c0de0000000003ull, kHashVs = 0x00c0de0000000004ull, kHashFs = 0x00c0de0000000005ull,
                    kHashShared = 0x00c0de0000000006ull, kHashRgb9e5Write = 0x00c0de0000000007ull,
-                   kHashRgb9e5Read = 0x00c0de0000000008ull;
+                   kHashRgb9e5Read = 0x00c0de0000000008ull, kHashBitcastSample = 0x00c0de0000000009ull,
+                   kHashBitcastF32Write = 0x00c0de000000000aull, kHashBitcastU32Read = 0x00c0de000000000bull;
 
 const char* kRgb9e5Write = R"(
 @group(0) @binding(0) var dst: texture_storage_2d<r32uint, write>;
@@ -203,6 +204,31 @@ const char* kRgb9e5Read = R"(
   out[2] = bitcast<u32>(c.z);
 }
 )";
+const char* kBitcastSample = R"(
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn cs_main() {
+  let c = textureSampleLevel(src, smp, vec2f(0.25, 0.25), 0.0);
+  out[0] = u32(round(c.x * 255.0));
+  out[1] = u32(round(c.y * 255.0));
+  out[2] = u32(round(c.z * 255.0));
+  out[3] = u32(round(c.w * 255.0));
+}
+)";
+const char* kBitcastF32Write = R"(
+@group(0) @binding(0) var dst: texture_storage_2d<r32float, write>;
+@compute @workgroup_size(1) fn cs_main() {
+  textureStore(dst, vec2i(0, 0), vec4f(3.5, 0.0, 0.0, 1.0));
+}
+)";
+const char* kBitcastU32Read = R"(
+@group(0) @binding(0) var src: texture_2d<u32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn cs_main() {
+  out[0] = textureLoad(src, vec2i(0, 0), 0).x;
+}
+)";
 
 std::string hash_text(uint64_t h) {
     char b[24];
@@ -216,11 +242,22 @@ bool write_pack(const std::string& path) {
         uint8_t stage;  // WGPK: 1 vertex, 2 fragment, 3 compute
         const char* wgsl;
     };
-    const E es[] = {{kHashStep, 3, kStep},         {kHashWriter, 3, kWriter},     {kHashInplace, 3, kInplace},
-                    {kHashVs, 1, kCellVs},         {kHashFs, 2, kCellFs},         {kHashShared, 3, kShared},
-                    {kHashRgb9e5Write, 3, kRgb9e5Write}, {kHashRgb9e5Read, 3, kRgb9e5Read}};
-    std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0};
-    uint32_t offset = 16 + 20 * 8;
+    const E es[] = {{kHashStep, 3, kStep},
+                    {kHashWriter, 3, kWriter},
+                    {kHashInplace, 3, kInplace},
+                    {kHashVs, 1, kCellVs},
+                    {kHashFs, 2, kCellFs},
+                    {kHashShared, 3, kShared},
+                    {kHashRgb9e5Write, 3, kRgb9e5Write},
+                    {kHashRgb9e5Read, 3, kRgb9e5Read},
+                    {kHashBitcastSample, 3, kBitcastSample},
+                    {kHashBitcastF32Write, 3, kBitcastF32Write},
+                    {kHashBitcastU32Read, 3, kBitcastU32Read}};
+    constexpr uint32_t kCount = static_cast<uint32_t>(sizeof(es) / sizeof(es[0]));
+    std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0};
+    append(pack, kCount);
+    append(pack, uint32_t{0});
+    uint32_t offset = 16 + 20 * kCount;
     for (const E& e : es) {
         append(pack, e.hash);
         pack.push_back(e.stage);
@@ -1112,6 +1149,218 @@ void test_fragment_int_output_adaptation(int* skip) {
         CHECK(vals[0] == 0x12345678u && vals[1] == 0x12345678u);
     }
 }
+
+// ---- 7. bitcast reinterpret twins (rgba8uint -> rgba8unorm + intra-pass r32float -> r32uint) ----
+void test_bitcast_reinterpret_twins(int* skip) {
+    std::printf("-- bitcast reinterpret twins\n");
+    ExecutorOptions opt;
+    CHECK(opt.blob_cache_max_bytes == (uint64_t{8} << 30));
+    opt.width = kW;
+    opt.height = kH;
+    opt.force_fallback_adapter = true;
+    NativeExecutor::CreateStatus status;
+    std::string err;
+    auto ex = NativeExecutor::create(opt, &status, &err);
+    if (!ex) {
+        *skip = 1;
+        return;
+    }
+    CHECK(ex->load_wgsl_pack(kPack, &err));
+    gpu::CommandEncoder f;
+    // Part A: rgba8uint texture uploaded via WriteTexture, sampled via textureSampleLevel as rgba8unorm.
+    f.create_buffer(500, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    {
+        GpuCreateTexture2Payload td{};
+        td.id = 501;
+        td.width = 2;
+        td.height = 2;
+        td.depth_or_layers = 1;
+        td.mip_levels = 1;
+        td.sample_count = 1;
+        td.usage_flags = GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst;
+        td.dimension = static_cast<uint8_t>(GpuTextureDimension::Dim2D);
+        td.format = 25;  // rgba8uint
+        emit(f, GpuOpcode::CreateTexture2, bytes_of(td));
+        const uint8_t px[16] = {255, 128, 64, 255, 255, 128, 64, 255, 255, 128, 64, 255, 255, 128, 64, 255};
+        f.write_texture(501, 0, 0, 0, 0, 2, 2, 1, 8, 2, px, sizeof px);
+    }
+    {
+        GpuCreateSampler2Payload sp{};
+        sp.id = 502;
+        sp.mag_filter = 1;
+        sp.min_filter = 1;
+        sp.mipmap_filter = 1;
+        sp.max_anisotropy = 1;
+        emit(f, GpuOpcode::CreateSampler2, bytes_of(sp));
+    }
+    f.create_shader_module(510, GpuShaderStage::Compute, hash_text(kHashBitcastSample));
+    {
+        GpuBindGroupLayoutEntry le0{};
+        le0.binding = 0;
+        le0.visibility = GpuShaderStageBits::Compute;
+        le0.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+        le0.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Float);
+        le0.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        GpuBindGroupLayoutEntry le1{};
+        le1.binding = 1;
+        le1.visibility = GpuShaderStageBits::Compute;
+        le1.type = static_cast<uint8_t>(GpuBindingLayoutType::Sampler);
+        le1.binding_type = static_cast<uint8_t>(GpuSamplerBindingType::Filtering);
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{520, 3, 0, 0, 0});
+        append(v, le0);
+        append(v, le1);
+        append(v, layout_entry(2, GpuShaderStageBits::Compute, static_cast<uint8_t>(GpuBufferBindingType::Storage)));
+        emit(f, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{521, 1, 0, 0, 0});
+        append(v, uint32_t{520});
+        emit(f, GpuOpcode::CreatePipelineLayout, v);
+    }
+    compute_pipeline(f, 530, 510, 521);
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{540, 520, 3, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 501;
+        e0.view.format = 25;
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        GpuBindGroupEntry2 e1{};
+        e1.binding = 1;
+        e1.resource_type = static_cast<uint32_t>(GpuBindResourceType::Sampler);
+        e1.resource_id = 502;
+        GpuBindGroupEntry2 e2{};
+        e2.binding = 2;
+        e2.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e2.resource_id = 500;
+        append(v, e0);
+        append(v, e1);
+        append(v, e2);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    // Part B: intra-compute-pass r32float storage write -> texture_2d<u32> textureLoad.
+    f.create_buffer(505, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    {
+        GpuCreateTexture2Payload td{};
+        td.id = 506;
+        td.width = 2;
+        td.height = 2;
+        td.depth_or_layers = 1;
+        td.mip_levels = 1;
+        td.sample_count = 1;
+        td.usage_flags = GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding;
+        td.dimension = static_cast<uint8_t>(GpuTextureDimension::Dim2D);
+        td.format = 16;  // r32float
+        emit(f, GpuOpcode::CreateTexture2, bytes_of(td));
+    }
+    f.create_shader_module(511, GpuShaderStage::Compute, hash_text(kHashBitcastF32Write));
+    f.create_shader_module(512, GpuShaderStage::Compute, hash_text(kHashBitcastU32Read));
+    {
+        GpuBindGroupLayoutEntry le{};
+        le.binding = 0;
+        le.visibility = GpuShaderStageBits::Compute;
+        le.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+        le.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+        le.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        le.storage_format = 16;
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{522, 1, 0, 0, 0});
+        append(v, le);
+        emit(f, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{523, 1, 0, 0, 0});
+        append(v, uint32_t{522});
+        emit(f, GpuOpcode::CreatePipelineLayout, v);
+    }
+    {
+        GpuBindGroupLayoutEntry le{};
+        le.binding = 0;
+        le.visibility = GpuShaderStageBits::Compute;
+        le.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+        le.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Uint);
+        le.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{524, 2, 0, 0, 0});
+        append(v, le);
+        append(v, layout_entry(1, GpuShaderStageBits::Compute, static_cast<uint8_t>(GpuBufferBindingType::Storage)));
+        emit(f, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{525, 1, 0, 0, 0});
+        append(v, uint32_t{524});
+        emit(f, GpuOpcode::CreatePipelineLayout, v);
+    }
+    compute_pipeline(f, 531, 511, 523);
+    compute_pipeline(f, 532, 512, 525);
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{541, 522, 1, 0});
+        GpuBindGroupEntry2 e{};
+        e.binding = 0;
+        e.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e.resource_id = 506;
+        e.view.format = 16;
+        e.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        append(v, e);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{542, 524, 2, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 506;
+        e0.view.format = 16;
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        GpuBindGroupEntry2 e1{};
+        e1.binding = 1;
+        e1.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e1.resource_id = 505;
+        append(v, e0);
+        append(v, e1);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    f.set_compute_pipeline(530);
+    set_bind_group2(f, 540);
+    f.dispatch_compute(1, 1, 1);
+    f.set_compute_pipeline(531);
+    set_bind_group2(f, 541);
+    f.dispatch_compute(1, 1, 1);
+    f.set_compute_pipeline(532);
+    set_bind_group2(f, 542);
+    f.dispatch_compute(1, 1, 1);
+    f.present();
+    ex->execute(f.data(), f.size());
+    ex->wait_idle();
+    ex->poll();
+    const ExecutorStats st = ex->stats();
+    CHECK(st.device_errors == 0);
+    CHECK(st.bitcast_twins_created >= 2);
+    CHECK(st.bitcast_twin_binds >= 2);
+    CHECK(st.bitcast_twin_copies >= 2);
+    CHECK(st.bind_group_sample_type_dummies == 0);
+    std::vector<uint8_t> out_a, out_b;
+    CHECK(ex->read_buffer(500, 0, 16, &out_a, &err));
+    if (out_a.size() >= 16) {
+        uint32_t rgba[4] = {};
+        std::memcpy(rgba, out_a.data(), 16);
+        CHECK(rgba[0] == 255u && rgba[1] == 128u && rgba[2] == 64u && rgba[3] == 255u);
+    }
+    CHECK(ex->read_buffer(505, 0, 16, &out_b, &err));
+    if (out_b.size() >= 4) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, out_b.data(), 4);
+        CHECK(bits == 0x40600000u);  // IEEE-754 bits of 3.5f
+    }
+}
 }  // namespace
 
 int main() {
@@ -1126,6 +1375,7 @@ int main() {
     if (!skip) test_intra_pass_rgb9e5_twin_refresh(&skip);
     if (!skip) test_stencil_rg8_twin_y_channel_and_stencil_only_pass(&skip);
     if (!skip) test_fragment_int_output_adaptation(&skip);
+    if (!skip) test_bitcast_reinterpret_twins(&skip);
     std::error_code ec;
     std::filesystem::remove(kPack, ec);
     if (skip) return 77;

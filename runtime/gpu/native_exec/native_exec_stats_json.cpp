@@ -604,6 +604,9 @@ std::string NativeExecutor::stats_json() const {
     num("rgb9e5_twins_created", st.rgb9e5_twins_created);
     num("rgb9e5_twin_copies", st.rgb9e5_twin_copies);
     num("rgb9e5_twin_binds", st.rgb9e5_twin_binds);
+    num("bitcast_twins_created", st.bitcast_twins_created);
+    num("bitcast_twin_copies", st.bitcast_twin_copies);
+    num("bitcast_twin_binds", st.bitcast_twin_binds);
     num("unfilterable_dummy_not_norm16", st.unfilterable_dummy_not_norm16);
     num("unfilterable_dummy_view_format", st.unfilterable_dummy_view_format);
     num("unfilterable_dummy_no_twin", st.unfilterable_dummy_no_twin);

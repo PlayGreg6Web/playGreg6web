@@ -562,6 +562,7 @@ MemorySample NativeExecutor::Impl::memory_sample(const char* tag) const {
         twin(t.norm_twin.tex);
         twin(t.float_depth_twin.tex);
         twin(t.rgb9e5_twin.tex);
+        twin(t.bitcast_twin.tex);
     }
     s.textures = textures.size();
     for (const auto& kv : alias_tex_pool)

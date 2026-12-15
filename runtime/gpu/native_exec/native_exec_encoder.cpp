@@ -362,6 +362,7 @@ void NativeExecutor::Impl::Encoder::cut() {
     s.track_submit(done.size());
     done.clear();
     s.maybe_trim_alias_scratch_midframe();
+    s.pump_deferred();
 }
 
 void NativeExecutor::Impl::Encoder::submit_now() {
@@ -373,6 +374,7 @@ void NativeExecutor::Impl::Encoder::submit_now() {
     s.track_submit(done.size());
     done.clear();
     s.maybe_trim_alias_scratch_midframe();
+    s.pump_deferred();
 }
 
 void NativeExecutor::Impl::Encoder::submit() {
@@ -382,6 +384,7 @@ void NativeExecutor::Impl::Encoder::submit() {
     s.stats.command_buffers += done.size();
     s.track_submit(done.size());
     done.clear();
+    s.pump_deferred();
 }
 
 void NativeExecutor::Impl::Encoder::seg_begin(wgpu::PassTimestampWrites& tw, bool timed, uint64_t hash) {

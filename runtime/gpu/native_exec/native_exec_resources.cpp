@@ -129,6 +129,7 @@ void NativeExecutor::Impl::retire_texture(const TextureEntry& t) {
     retired_tex.add(t.norm_twin.tex, tex_bytes(t.norm_twin.tex));
     retired_tex.add(t.float_depth_twin.tex, tex_bytes(t.float_depth_twin.tex));
     retired_tex.add(t.rgb9e5_twin.tex, tex_bytes(t.rgb9e5_twin.tex));
+    retired_tex.add(t.bitcast_twin.tex, tex_bytes(t.bitcast_twin.tex));
 }
 
 // Drops the view_meta / bg_infos entries of destroyed objects. Only between frames (no recorded pass
@@ -711,6 +712,7 @@ void NativeExecutor::Impl::refresh_depth_twins(wgpu::CommandEncoder& enc, const 
         }
     }
     refresh_rgb9e5_twins(enc, timer);
+    refresh_bitcast_twins(enc);
     if (cube_pack.has_active_layers()) {
         cube_pack.refresh_on_encoder(device, enc, [&](const CubePackLayerState& st, CubePackSource* out) -> bool {
             TextureEntry* tp = texture_ids.find(textures, st.resource_id);
@@ -1097,12 +1099,80 @@ void NativeExecutor::Impl::refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encod
     }
 }
 
-// After a dispatch: a storage write to a texture with a float -> depth or rgb9e5 twin makes the twin
-// stale (render target writes are counted at their pass, copies and uploads where they land).
+// Lossless same-bpp bit-exact reinterpret twin (rgba8uint -> rgba8unorm, float/unorm -> uint/sint)
+// refreshed via CopyTextureToBuffer + CopyBufferToTexture (standard WebGPU 1.0, zero shaders).
+wgpu::Texture NativeExecutor::Impl::bitcast_twin(uint32_t id, TextureEntry& t, uint8_t target_format) {
+    if (t.bitcast_twin.tex) return t.bitcast_twin_fmt == target_format ? t.bitcast_twin.tex : nullptr;
+    if (!target_format || t.sample_count != 1 || t.geom.dimension == 0) return nullptr;
+    if (format_info(t.geom.format).bytes != format_info(target_format).bytes) return nullptr;
+    wgpu::TextureDescriptor td{};
+    td.dimension = t.geom.dimension == 2 ? wgpu::TextureDimension::e3D : wgpu::TextureDimension::e2D;
+    td.size = {t.geom.width, t.geom.height, t.geom.depth_or_layers};
+    td.format = wgpu_format(target_format);
+    td.mipLevelCount = t.geom.mips;
+    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::CopySrc;
+    t.bitcast_twin.tex = device.CreateTexture(&td);
+    if (t.bitcast_twin.tex) {
+        t.bitcast_twin_fmt = target_format;
+        t.bitcast_twin.gen = 0;
+        bitcast_twin_sources.insert(id);
+        ++stats.bitcast_twins_created;
+    }
+    return t.bitcast_twin.tex;
+}
+
+void NativeExecutor::Impl::refresh_bitcast_twins(wgpu::CommandEncoder& enc) {
+    for (auto sit = bitcast_twin_sources.begin(); sit != bitcast_twin_sources.end();) {
+        auto tit = textures.find(*sit);
+        if (tit == textures.end()) { sit = bitcast_twin_sources.erase(sit); continue; }
+        ++sit;
+        TextureEntry& t = tit->second;
+        if (!t.bitcast_twin.tex || t.bitcast_twin.gen == t.depth_gen) continue;
+        const uint32_t bpp = format_info(t.geom.format).bytes;
+        if (bpp == 0) continue;
+        const bool vol = t.geom.dimension == 2;
+        const uint32_t row0 = (t.geom.width * bpp + 255u) & ~255u;
+        const uint64_t need = uint64_t{row0} * t.geom.height;
+        if (need == 0) continue;
+        if (!bitcast_twin_scratch || bitcast_twin_scratch_bytes < need) {
+            wgpu::BufferDescriptor bd{};
+            bd.size = need;
+            bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::CopySrc;
+            bitcast_twin_scratch = device.CreateBuffer(&bd);
+            bitcast_twin_scratch_bytes = bitcast_twin_scratch ? need : 0;
+            if (!bitcast_twin_scratch) continue;
+        }
+        for (uint32_t m = 0; m < t.geom.mips; ++m) {
+            const uint32_t mw = std::max(1u, t.geom.width >> m);
+            const uint32_t mh = std::max(1u, t.geom.height >> m);
+            const uint32_t slices = vol ? std::max(1u, t.geom.depth_or_layers >> m) : t.geom.depth_or_layers;
+            const uint32_t bpr = (mw * bpp + 255u) & ~255u;
+            wgpu::TexelCopyBufferInfo bi{};
+            bi.buffer = bitcast_twin_scratch;
+            bi.layout.bytesPerRow = bpr;
+            bi.layout.rowsPerImage = mh;
+            const wgpu::Extent3D ext{mw, mh, 1u};
+            for (uint32_t l = 0; l < slices; ++l) {
+                wgpu::TexelCopyTextureInfo src{};
+                src.texture = t.texture; src.mipLevel = m; src.origin = {0, 0, l};
+                wgpu::TexelCopyTextureInfo dst{};
+                dst.texture = t.bitcast_twin.tex; dst.mipLevel = m; dst.origin = {0, 0, l};
+                enc.CopyTextureToBuffer(&src, &bi, &ext);
+                enc.CopyBufferToTexture(&bi, &dst, &ext);
+            }
+        }
+        t.bitcast_twin.gen = t.depth_gen;
+        ++stats.bitcast_twin_copies;
+    }
+}
+
+// After a dispatch: a storage write to a texture with a float -> depth, rgb9e5, or bitcast twin makes
+// the twin stale (render target writes are counted at their pass, copies and uploads where they land).
 void NativeExecutor::Impl::note_float_depth_storage_writes(const Encoder& e) {
     auto& cube_pack = cube_array_pack_for(this);
     const bool has_cubes = cube_pack.has_active_layers();
-    if (float_depth_twin_sources.empty() && rgb9e5_twin_sources.empty() && !has_cubes) return;
+    if (float_depth_twin_sources.empty() && rgb9e5_twin_sources.empty() && bitcast_twin_sources.empty() && !has_cubes)
+        return;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
         if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
         for (const ResUse& u : e.want[g].usage->m.uses) {
@@ -1112,6 +1182,10 @@ void NativeExecutor::Impl::note_float_depth_storage_writes(const Encoder& e) {
                 if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
             }
             for (const uint32_t id : rgb9e5_twin_sources) {
+                auto tit = textures.find(id);
+                if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
+            }
+            for (const uint32_t id : bitcast_twin_sources) {
                 auto tit = textures.find(id);
                 if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
             }

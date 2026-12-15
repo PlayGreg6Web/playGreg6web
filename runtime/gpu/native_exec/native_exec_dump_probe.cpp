@@ -110,6 +110,7 @@ uint32_t NativeExecutor::Impl::dump_tex_id(const void* h) {
         if (t.norm_twin.tex) dump_tex_ids.emplace(t.norm_twin.tex.Get(), id);
         if (t.float_depth_twin.tex) dump_tex_ids.emplace(t.float_depth_twin.tex.Get(), id);
         if (t.rgb9e5_twin.tex) dump_tex_ids.emplace(t.rgb9e5_twin.tex.Get(), id);
+        if (t.bitcast_twin.tex) dump_tex_ids.emplace(t.bitcast_twin.tex.Get(), id);
     }
     it = dump_tex_ids.find(h);
     return it != dump_tex_ids.end() ? it->second : 0;

@@ -803,6 +803,9 @@ void NativeExecutor::Impl::release_device_objects() {
     rgb9e5_twin_sources.clear();
     rgb9e5_copy_pipelines[0] = nullptr;
     rgb9e5_copy_pipelines[1] = nullptr;
+    bitcast_twin_sources.clear();
+    bitcast_twin_scratch = nullptr;
+    bitcast_twin_scratch_bytes = 0;
     empty_layout = nullptr;
     empty_fragment = nullptr;
     interstage_fs_cache.clear();

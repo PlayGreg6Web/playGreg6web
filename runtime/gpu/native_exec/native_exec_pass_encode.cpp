@@ -54,7 +54,7 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
         auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
         if (cit != textures.end() &&
             (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex || cit->second.rgb9e5_twin.tex ||
-             (cit->second.geom.dimension == 1 && cit->second.geom.depth_or_layers >= 6u)))
+             cit->second.bitcast_twin.tex || (cit->second.geom.dimension == 1 && cit->second.geom.depth_or_layers >= 6u)))
             ++cit->second.depth_gen;
     }
     if (b.has_ds && ((!b.ds.depth_read_only && b.ds.depth_load_op != 0) ||
@@ -986,7 +986,8 @@ void NativeExecutor::Impl::watch_dispatch_call(Encoder& e, const wgpu::Buffer* i
 bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) const {
     const auto& cube_pack = cube_array_pack_for(this);
     const bool has_cubes = cube_pack.has_active_layers() && static_cast<bool>(cube_pack.cube_view());
-    if (rgb9e5_twin_sources.empty() && float_depth_twin_sources.empty() && !has_cubes) return false;
+    if (rgb9e5_twin_sources.empty() && float_depth_twin_sources.empty() && bitcast_twin_sources.empty() && !has_cubes)
+        return false;
     auto reads_any_view = [&](const TextureEntry& t, uint32_t slot) -> bool {
         for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
             if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
@@ -1011,6 +1012,13 @@ bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) c
         if (it == textures.end()) continue;
         const TextureEntry& t = it->second;
         if (t.float_depth_twin.tex && t.float_depth_twin.gen != t.depth_gen && reads_any_view(t, kFloatDepthSlot))
+            return true;
+    }
+    const uint32_t kBitcastSlot = static_cast<uint32_t>(kDepthReadCount) + 3u;
+    for (uint32_t tid : bitcast_twin_sources) {
+        auto it = textures.find(tid);
+        if (it != textures.end() && it->second.bitcast_twin.tex && it->second.bitcast_twin.gen != it->second.depth_gen &&
+            reads_any_view(it->second, kBitcastSlot))
             return true;
     }
     if (has_cubes) {
