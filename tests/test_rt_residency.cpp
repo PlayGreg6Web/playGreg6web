@@ -680,7 +680,7 @@ void test_1d_image_not_misclassified_as_bvh_and_stale_known_tlas() {
         t->is_implicit_heap = true;
         return true;
     };
-    in.known_tlas_addresses = [](std::vector<uint64_t>* out) {
+    in.known_tlas_addresses = [=](std::vector<uint64_t>* out) {
         out->push_back(kOverwritten);
         out->push_back(kBlasA);
         out->push_back(kUnmapped);
