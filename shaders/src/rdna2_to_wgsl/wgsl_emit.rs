@@ -891,16 +891,15 @@ pub fn translate_rdna2_to_wgsl(
     let mut emitter = IrEmitter::new(&plan);
     emitter.dyn_heap = dyn_plan;
     super::cube_array_heap::init(&mut emitter, &plan, active);
+    emitter.mubuf_format_narrow_insts =
+        super::mubuf_format_width::analyze_narrow_mubuf_format_insts(bytes, active, &cfg, &plan);
     let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));
     let real_block_count = cfg.blocks.iter().filter(|b| !b.synthetic_exit).count();
     let has_branch = active.iter().any(|inst| {
         matches!(inst.detail, Rdna2Detail::Sopp { op, .. } if BranchKind::from_sopp_op(op).is_some())
     });
     if real_block_count <= 1 && !has_branch {
-        // Fast path: straight-line program.
-        for (inst_idx, inst) in active.iter().enumerate() {
-            emitter.translate_instruction(inst_idx, inst);
-        }
+        emitter.lower_straight_line(active);
     } else {
         // Lift SOPP branches into structured WGSL control flow (if / loop / bounded
         // dispatcher). Every register is a function-scope `var` declared up front.

@@ -1938,13 +1938,14 @@ impl IrEmitter {
         srsrc: u8,
         soffset: u8,
     ) -> bool {
-        let Some(buf_op) = (if is_mtbuf {
+        let Some(raw_buf_op) = (if is_mtbuf {
             mtbuf_storage_op(op)
         } else {
             mubuf_storage_op(op)
         }) else {
             return false;
         };
+        let (buf_op, narrowed_fmt_load) = self.narrow_mubuf_format_op(inst_idx, is_mtbuf, raw_buf_op);
         let mtbuf_layout = if is_mtbuf {
             MtbufLayout::from_format(format)
         } else {
@@ -2614,6 +2615,7 @@ impl IrEmitter {
                         self.store_vgpr_offset_u32(vdata, k as u8, word);
                     }
                 }
+                if let Some(w) = narrowed_fmt_load { self.fill_narrowed_format_load_tail(vdata, w); }
                 true
             }
             StorageBufOpKind::StoreByte

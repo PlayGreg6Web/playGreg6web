@@ -35,6 +35,7 @@ mod lds_extended;
 mod mem_buffer_lds;
 mod mem_image_exp;
 mod mimg_atomic;
+mod mubuf_format_width;
 mod origin_analysis;
 mod origin_analysis_cbv2;
 mod origin_lattice;

@@ -165,6 +165,7 @@ pub(super) struct IrEmitter {
     pub(super) helper_pg6_bvh_intersect: Option<Handle<Function>>,
     pub(super) dyn_heap: Option<super::dyn_heap::DynHeapPlan>,
     pub(super) cube_array_heap: Option<super::cube_array_heap::CubeArrayHeapPlan>,
+    pub(super) mubuf_format_narrow_insts: BTreeMap<usize, u8>,
     pub(super) vgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     pub(super) sgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     /// Dedicated per-`(vgpr, lane)` `u32` locals for lossless `v_writelane_b32`/`v_readlane_b32` SGPR spills.
@@ -1864,7 +1865,7 @@ impl IrEmitter {
             helper_rt_vec2_f32: None,
             helper_pg6_load32: None,
             helper_pg6_bvh_intersect: None,
-            dyn_heap: None, cube_array_heap: None,
+            dyn_heap: None, cube_array_heap: None, mubuf_format_narrow_insts: BTreeMap::new(),
             vgpr_locals,
             sgpr_locals,
             lane_spill_locals,

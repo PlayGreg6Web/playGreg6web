@@ -741,6 +741,24 @@ impl IrEmitter {
         }
     }
 
+    /// Fast path for straight-line (branchless) programs, keeping `transfer_exec_inst` in sync
+    /// so constant-mask SGPRs (`s_bfm`, `s_brev`, `s_bitreplicate`, etc.) and `exec_known_one`
+    /// track identically to structured-CF lowering.
+    pub(super) fn lower_straight_line(&mut self, insts: &[Rdna2Instruction]) {
+        let mut exec_state = ExecFlowState::ENTRY;
+        let subgroups_active = self.subgroups_active();
+        let wave_lane_exec = self.wave_lane_exec_active();
+        self.sync_exec_state(exec_state);
+        for (inst_idx, inst) in insts.iter().enumerate() {
+            if self.body_terminated() {
+                break;
+            }
+            self.translate_instruction(inst_idx, inst);
+            transfer_exec_inst(&mut exec_state, inst, subgroups_active, wave_lane_exec);
+            self.sync_exec_state(exec_state);
+        }
+    }
+
     /// Lower a structured control-flow tree from [`structure_cfg`] into naga IR.
     ///
     /// When a shader contains multiple loops or nested loops (`loop_count > 1`, including
