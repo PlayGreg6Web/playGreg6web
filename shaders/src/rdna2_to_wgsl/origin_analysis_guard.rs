@@ -701,7 +701,7 @@ fn inst_writes_vgpr(inst: &Rdna2Instruction, vgpr: u8) -> bool {
                 false
             } else if *op == 0x1E5 {
                 *vdst == vgpr || (*src0 >= 256 && *src0 <= 511 && (*src0 - 256) as u8 == vgpr)
-            } else if matches!(*op, 0x2FF..=0x301) || *op == 0x364 {
+            } else if matches!(*op, 0x280 | 0x2FF..=0x301) {
                 *vdst == vgpr || vdst.saturating_add(1) == vgpr
             } else {
                 *vdst == vgpr

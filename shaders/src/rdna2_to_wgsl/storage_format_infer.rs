@@ -399,8 +399,8 @@ pub(super) const fn classify_vop2_fixed(op: u8) -> ScalarClass {
 pub(super) const fn classify_vop3_fixed(op: u16, for_input: bool) -> ScalarClass {
     match op {
         0x140..=0x141 | 0x144..=0x147 | 0x14B..=0x14C | 0x150..=0x151 | 0x154 | 0x157
-        | 0x15F..=0x160 | 0x163..=0x164 | 0x16D..=0x16E | 0x311 | 0x342..=0x343 | 0x34B
-        | 0x357 | 0x35A | 0x362 | 0x364 | 0x367 => ScalarClass::Float,
+        | 0x15F..=0x160 | 0x163..=0x164 | 0x16D..=0x16E | 0x280 | 0x311 | 0x342..=0x343 | 0x34B
+        | 0x357 | 0x35A | 0x362 | 0x367 => ScalarClass::Float,
         // v_cvt_pk_u8_f32 / v_cvt_pknorm_{i,u}16_f32 read float and output packed unorm/snorm:
         // NEVER classify their output as Uint/Sint or f32 (Conflict forces conservative fallback).
         0x15E | 0x368 | 0x369 => {
@@ -408,7 +408,7 @@ pub(super) const fn classify_vop3_fixed(op: u16, for_input: bool) -> ScalarClass
         }
         0x142 | 0x152 | 0x155 | 0x158 | 0x16C | 0x171 | 0x301 | 0x35E => ScalarClass::Sint,
         0x143 | 0x14D | 0x15A..=0x15D | 0x165 | 0x16A | 0x170 | 0x2FF..=0x300
-        | 0x30F..=0x310 | 0x319 | 0x340 | 0x345..=0x347 | 0x363 | 0x365..=0x366 | 0x373 => {
+        | 0x30F..=0x310 | 0x319 | 0x340 | 0x345..=0x347 | 0x363..=0x366 | 0x373 => {
             ScalarClass::Uint
         }
         0x169 | 0x36D => ScalarClass::Int,
@@ -740,8 +740,8 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                     state.set_vgpr(*vdst, cls);
                     if matches!(
                         *op,
-                        0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x2FF..=0x301
-                            | 0x364 | 0x367
+                        0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x280 | 0x2FF..=0x301
+                            | 0x367
                     ) && let Some(hi) = checked_vgpr_reg(*vdst, 1)
                     {
                         state.set_vgpr(hi, cls);
@@ -968,46 +968,7 @@ fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<StorageFormat> 
     })
 }
 
-/// Returns true when a `dmask:0xf` `image_store` writes 4 provably identical copies of the same
-/// 32-bit value (e.g. AMD DXC `v_mov_b32 v[d+1..d+3], v[d]` for `RWTexture2D<uint>`).
-fn is_splatted_1ch_store(active: &[Rdna2Instruction], block_start: usize, inst_idx: usize, vdata: u8) -> bool {
-    if vdata > 252 { return false; }
-    let (mut copy_src, mut clobbered) = ([None::<u16>; 4], [false; 4]);
-    for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
-        let Some(inst) = active.get(i) else { continue };
-        let mov = match &inst.detail {
-            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal: None } => Some((*vdst, *src0)),
-            Rdna2Detail::Vop3 { op: 0x181, vdst, src0, abs: 0, neg: 0, omod: 0, clamp: false, literal: None, .. } => Some((*vdst, *src0)),
-            _ => None,
-        };
-        if let Some((vdst, src0)) = mov {
-            if vdst >= vdata && vdst < vdata + 4 {
-                let ch = usize::from(vdst - vdata);
-                if !clobbered[ch] && copy_src[ch].is_none() { copy_src[ch] = Some(src0); }
-            } else if copy_src.iter().any(|&s| s == Some(256u16 + u16::from(vdst))) {
-                break;
-            }
-            continue;
-        }
-        let dst = match &inst.detail {
-            Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vop3 { vdst, .. }
-            | Rdna2Detail::Vop3P { vdst, .. } | Rdna2Detail::Ds { vdst, .. } | Rdna2Detail::Flat { vdst, .. } => Some(*vdst),
-            _ => None,
-        };
-        if let Some(d) = dst {
-            if d >= vdata && d < vdata + 4 {
-                let ch = usize::from(d - vdata);
-                if copy_src[ch].is_none() { clobbered[ch] = true; }
-                if ch == 0 { break; }
-            } else if copy_src.iter().any(|&s| s == Some(256u16 + u16::from(d))) {
-                break;
-            }
-        }
-    }
-    let v0 = 256u16 + u16::from(vdata);
-    (copy_src[1] == Some(v0) && copy_src[2] == Some(v0) && copy_src[3] == Some(v0))
-        || matches!(copy_src[0], Some(s) if copy_src[1] == Some(s) && copy_src[2] == Some(s) && copy_src[3] == Some(s))
-}
+use super::tsharp_dims::is_splatted_1ch_store;
 
 #[inline]
 fn slot_table_key(key: ResourceKey) -> Option<(u32, u32)> {

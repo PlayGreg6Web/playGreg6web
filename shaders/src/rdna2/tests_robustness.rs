@@ -354,7 +354,7 @@ fn decodes_s38_cmpx_ieee_compares_round_mode_get_lod_and_alu_ops() {
     words.push(enc_vopc(0x1A, 256 + 1, 2)); // v_cmpx_nlg_f32 exec, v1, v2
     words.extend_from_slice(&enc_vop3(0x01E, 126, 256 + 1, 256 + 2, 0, false, 0, 0, 0)); // v_cmpx_nlt_f32 exec_lo, v1, v2
     words.extend_from_slice(&enc_mimg(0x60, 0x3, 1, 2, 4, 2, 1)); // image_get_lod
-    words.extend_from_slice(&enc_vop3(0x364, 10, 256 + 4, 256 + 6, 0, false, 0, 0, 0)); // v_add_f64 v10..11
+    words.extend_from_slice(&enc_vop3(0x280, 10, 256 + 4, 256 + 6, 0, false, 0, 0, 0)); // v_add_f64 v10..11
     words.push(enc_sop1(0x15, 2, 3)); // s_flbit_i32_b32 s2, s3
     words.push(enc_sop1(0x1D, 4, 128 + 5)); // s_bitset1_b32 s4, 5
     words.push(enc_sopk(0x03, 4, 32)); // s_cmpk_eq_i32 s4, 32

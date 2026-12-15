@@ -1285,7 +1285,7 @@ fn s60_out_of_range_vgpr_sgpr_and_descriptor_indices_never_panic() {
         0,
     )); // v_lshlrev_b64 v[255:256], 1, v[255:256]
     cs_words.extend_from_slice(&enc_vop3(
-        0x364,
+        0x280,
         255,
         256 + 255,
         256 + 255,

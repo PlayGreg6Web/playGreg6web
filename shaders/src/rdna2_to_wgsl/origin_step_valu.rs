@@ -180,7 +180,7 @@ pub(super) fn step_valu(
             if matches!(*op, 0x2FF..=0x301) && *src1 <= u16::from(MAX_TRACKED_SGPR_PAIR) {
                 taint_sgpr_if_loaded(&mut collector, &state.origins, *src1 + 1);
             }
-            if *op == 0x364 {
+            if *op == 0x280 {
                 if *src0 <= u16::from(MAX_TRACKED_SGPR_PAIR) {
                     taint_sgpr_if_loaded(&mut collector, &state.origins, *src0 + 1);
                 }
@@ -383,7 +383,7 @@ pub(super) fn step_valu(
                 if let Some(orig) = next_lane_origin {
                     state.set_vgpr_origin(*vdst, orig);
                 }
-                if (matches!(*op, 0x2FF..=0x301) || *op == 0x364)
+                if matches!(*op, 0x280 | 0x2FF..=0x301)
                     && let Some(hi_v) = checked_vgpr_reg(*vdst, 1)
                 {
                     clear_vgpr_origins(state, hi_v);

@@ -816,7 +816,15 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                     } else if (dr != DepthRead::Dummy && depth_twin(e.resource_id, t, dr)) {
                         pe.view = depth_twin_view(t, dr, ev);
                         have = static_cast<bool>(pe.view);
-                        if (have) desc->twin_texs.push_back(e.resource_id);
+                        if (have) {
+                            desc->twin_texs.push_back(e.resource_id);
+                            if (dr == DepthRead::TwinStencilRG8) {
+                                rec_real = true;
+                                rec_format = 12u;  // RG8Uint (uint sample type for remap parity)
+                                rh.view = pe.view;
+                                ++stats.depth_stencil_direct_binds;
+                            }
+                        }
                     }
                     if (!have) {
                         ++stats.bind_group_depth_layout_dummies;

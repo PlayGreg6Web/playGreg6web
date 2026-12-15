@@ -716,28 +716,35 @@ const interstage::StageIoSummary& NativeExecutor::Impl::interstage_io_of(const S
 }
 
 // Rewrites fragment input `@location(N)` attributes when VS `vs_outputs` and PS `ps_inputs`
-// disagree on location numbering for matching `semantic_reg` (SPI_PS_INPUT_CNTL, #2085 / #2265).
-// Caches compiled modules (and their post-remap IO summary) by `(fs_hash, binding_shift, entry_point, remaps)`
+// disagree on location numbering for matching `semantic_reg` (SPI_PS_INPUT_CNTL, #2085 / #2265),
+// and adapts float fragment outputs (`vec4<f32>`) to integer outputs (`vec4<u32>`/`vec4<i32>`)
+// via `bitcast` when paired with integer color targets (`out_uint_mask` / `out_sint_mask`).
+// Caches compiled modules (and their post-remap IO summary) by `(fs_hash, binding_shift, entry_point, remaps, out_masks)`
 // and falls back to `fs.module` cleanly on any rewrite/compile failure.
 ResolvedFragmentStage NativeExecutor::Impl::resolve_interstage_fragment_module(const ShaderEntry& vs, const ShaderEntry& fs,
                                                              const std::string& fep,
                                                              const reflect::StageRecord* vs_refl,
-                                                             const reflect::StageRecord* fs_refl) {
+                                                             const reflect::StageRecord* fs_refl,
+                                                             uint32_t out_uint_mask,
+                                                             uint32_t out_sint_mask) {
     ResolvedFragmentStage res;
     res.mod = fs.module;
     res.io_ptr = &interstage_io_of(fs, false, fep);
-    if (reflection.shader_count() == 0) return res;
-    if (!vs_refl) vs_refl = resolve_shader_reflection(vs, "vertex");
-    if (!fs_refl) fs_refl = resolve_shader_reflection(fs, "fragment");
-    if (!vs_refl && vs.hash != 0 && vs.hash != vs.reflect_hash) vs_refl = reflection.by_hash(vs.hash);
-    if (!fs_refl && fs.hash != 0 && fs.hash != fs.reflect_hash) fs_refl = reflection.by_hash(fs.hash);
-    if (!vs_refl || !fs_refl) return res;
 
-    const std::vector<reflect::InterstageLocationRemap> remaps =
-        reflect::compute_interstage_location_remaps(*vs_refl, *fs_refl);
-    if (remaps.empty()) return res;
+    std::vector<reflect::InterstageLocationRemap> remaps;
+    if (reflection.shader_count() > 0) {
+        if (!vs_refl) vs_refl = resolve_shader_reflection(vs, "vertex");
+        if (!fs_refl) fs_refl = resolve_shader_reflection(fs, "fragment");
+        if (!vs_refl && vs.hash != 0 && vs.hash != vs.reflect_hash) vs_refl = reflection.by_hash(vs.hash);
+        if (!fs_refl && fs.hash != 0 && fs.hash != fs.reflect_hash) fs_refl = reflection.by_hash(fs.hash);
+        if (vs_refl && fs_refl) remaps = reflect::compute_interstage_location_remaps(*vs_refl, *fs_refl);
+    }
 
-    std::string cache_key = reflect::format_hash(fs.reflect_hash);
+    const bool need_out_adapt = (out_uint_mask | out_sint_mask) != 0;
+    if (remaps.empty() && !need_out_adapt) return res;
+
+    const uint64_t key_hash = fs.reflect_hash ? fs.reflect_hash : (fs.hash ? fs.hash : std::hash<std::string>{}(fs.code));
+    std::string cache_key = reflect::format_hash(key_hash);
     cache_key.push_back(':');
     cache_key += std::to_string(fs.group0_binding_shift);
     cache_key.push_back(':');
@@ -749,6 +756,12 @@ ResolvedFragmentStage NativeExecutor::Impl::resolve_interstage_fragment_module(c
         cache_key += "->";
         cache_key += std::to_string(remaps[i].vs_location);
     }
+    if (need_out_adapt) {
+        cache_key += "|out=";
+        cache_key += std::to_string(out_uint_mask);
+        cache_key.push_back(',');
+        cache_key += std::to_string(out_sint_mask);
+    }
 
     if (auto it = interstage_fs_cache.find(cache_key); it != interstage_fs_cache.end()) {
         ++stats.interstage_remap_cache_hits;
@@ -757,16 +770,27 @@ ResolvedFragmentStage NativeExecutor::Impl::resolve_interstage_fragment_module(c
         return res;
     }
 
-    const std::string fs_code = code_of(fs);
-    const std::optional<std::string> patched =
-        reflect::remap_wgsl_fragment_input_locations(fs_code, fep, remaps);
-    if (!patched) return res;
+    std::string patched = code_of(fs);
+    bool changed = false;
+    if (!remaps.empty()) {
+        if (const auto remapped_code = reflect::remap_wgsl_fragment_input_locations(patched, fep, remaps)) {
+            patched = *remapped_code;
+            changed = true;
+        }
+    }
+    if (need_out_adapt) {
+        if (const auto adapted_code = adapt_wgsl_fragment_output_types(patched, fep, out_uint_mask, out_sint_mask)) {
+            patched = *adapted_code;
+            changed = true;
+        }
+    }
+    if (!changed) return res;
 
     wgpu::ShaderModule remapped;
-    if (!created_valid([&] { remapped = make_module(*patched); }) || !remapped) {
+    if (!created_valid([&] { remapped = make_module(patched); }) || !remapped) {
         return res;
     }
-    interstage::StageIoSummary remapped_io = interstage::extract_stage_io_summary(*patched, false, fep);
+    interstage::StageIoSummary remapped_io = interstage::extract_stage_io_summary(patched, false, fep);
     if (interstage_fs_cache.size() >= kMaxInterstageModuleCache) {
         interstage_fs_cache.clear();
     }

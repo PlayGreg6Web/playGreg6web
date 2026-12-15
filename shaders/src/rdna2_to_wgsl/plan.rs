@@ -1255,7 +1255,7 @@ pub(super) fn plan_program(
                     // v_lshlrev_b64 / v_lshrrev_b64 / v_ashrrev_i64 read a 64-bit src1 pair
                     record_src_pair_hi!(*src1);
                 }
-                let is_pair_dst = is_shift64 || *op == 0x364;
+                let is_pair_dst = is_shift64 || *op == 0x280;
                 // Lane-mask SGPR destinations are written as canonical `(lo = lane bit, hi = 0)` pairs.
                 let mut record_lane_mask_dst = |sd7: u8| {
                     if sd7 <= 105 {
@@ -2664,29 +2664,30 @@ pub(super) fn plan_program(
     } else {
         None
     };
-    let compute_seed_wg_sgprs: Vec<(u8, u32)> = if stage == ShaderStage::Compute {
-        vgprs.insert(0);
-        infer_compute_seed_wg_sgprs(
-            active,
-            is_mesh,
-            options.workgroup_id_sgpr_base,
-            compute_pgm_rsrc2,
-            &sgprs,
-            &read_before_write_sgprs,
-            &written_sgprs,
-            &smem_rbw_base_sgprs,
-            &desc_analysis.cbv_sources,
-            &desc_analysis.inst_tex_keys,
-            &desc_analysis.inst_samp_keys,
-            &desc_analysis.inst_storage_buf_keys,
-            &desc_analysis.inst_storage_tex_keys,
-            &desc_analysis.inst_storage_buf_dispatches,
-            &desc_analysis.inst_storage_tex_dispatches,
-            &desc_analysis.inst_tex_dispatches,
-        )
-    } else {
-        Vec::new()
-    };
+    let (compute_seed_wg_sgprs, compute_seed_tg_size_sgpr): (Vec<(u8, u32)>, Option<u8>) =
+        if stage == ShaderStage::Compute {
+            vgprs.insert(0);
+            infer_compute_seed_wg_sgprs(
+                active,
+                is_mesh,
+                options.workgroup_id_sgpr_base,
+                compute_pgm_rsrc2,
+                &sgprs,
+                &read_before_write_sgprs,
+                &written_sgprs,
+                &smem_rbw_base_sgprs,
+                &desc_analysis.cbv_sources,
+                &desc_analysis.inst_tex_keys,
+                &desc_analysis.inst_samp_keys,
+                &desc_analysis.inst_storage_buf_keys,
+                &desc_analysis.inst_storage_tex_keys,
+                &desc_analysis.inst_storage_buf_dispatches,
+                &desc_analysis.inst_storage_tex_dispatches,
+                &desc_analysis.inst_tex_dispatches,
+            )
+        } else {
+            (Vec::new(), None)
+        };
 
     let mut ps_mrts: Vec<u8> = ps_mrt_set.into_iter().collect();
     if stage == ShaderStage::Fragment
@@ -2744,6 +2745,7 @@ pub(super) fn plan_program(
     let mut inst_samp_keys = desc_analysis.inst_samp_keys;
     let mut inst_storage_buf_keys = desc_analysis.inst_storage_buf_keys;
     let mut inst_storage_tex_keys = desc_analysis.inst_storage_tex_keys;
+    let mut smem_tsharp_defs = desc_analysis.smem_tsharp_defs;
     let mut inst_storage_buf_dispatches = desc_analysis.inst_storage_buf_dispatches;
     let mut inst_storage_tex_dispatches = desc_analysis.inst_storage_tex_dispatches;
     let mut inst_tex_dispatches = desc_analysis.inst_tex_dispatches;
@@ -3064,63 +3066,22 @@ pub(super) fn plan_program(
         &compare_tex_samp_pairs,
     );
 
-    // Integer SRVs (the runtime's sample-type hints, mapped to their table slot by the packer):
-    // `texture_*<u32|i32>`. WGSL cannot sample an integer texture, so the emitter lowers each
-    // sample / gather of one to point-filtered `textureLoad`s. Depth / compare textures and
-    // sampled cubes (no `textureLoad` on cubes) stay `f32`.
-    let mut tex_int_types: BTreeMap<ResourceKey, MrtOutputType> = if options
-        .tex_component_types
-        .is_empty()
-        && options.tex_component_types_by_source.is_empty()
-    {
-        BTreeMap::new()
-    } else {
-        let canonical_source_types: BTreeMap<WgslBindingSource, MrtOutputType> = options
-            .tex_component_types_by_source
-            .iter()
-            .filter_map(|(&src, &ty)| {
-                crate::binding_pack::canonicalize_source_hint_key(src).map(|c| (c, ty))
-            })
-            .collect();
-        tex_has_load
-            .union(&tex_has_sample)
-            .filter(|k| !tex_is_depth.contains(k) && !tex_has_compare.contains(k))
-            .filter(|k| {
-                !tex_has_sample.contains(k)
-                    || !matches!(tex_dims.get(k), Some(TexDim::Cube | TexDim::CubeArray))
-            })
-            .filter_map(|&k| {
-                let hinted_ty = match k {
-                    ResourceKey::Table {
-                        user_sgpr,
-                        table_byte_offset,
-                    } => options
-                        .tex_component_types
-                        .get(&(user_sgpr, table_byte_offset))
-                        .copied(),
-                    ResourceKey::RootDescriptor {
-                        user_sgpr,
-                        table_byte_offset,
-                    } => options
-                        .tex_component_types
-                        .get(&(user_sgpr, table_byte_offset.unwrap_or(0)))
-                        .copied(),
-                    other => other
-                        .to_source()
-                        .and_then(crate::binding_pack::canonicalize_source_hint_key)
-                        .and_then(|src| canonical_source_types.get(&src).copied()),
-                };
-                match hinted_ty {
-                    Some(ty @ (MrtOutputType::Uint | MrtOutputType::Sint)) => Some((k, ty)),
-                    _ => None,
-                }
-            })
-            .collect()
-    };
-    tex_int_types.extend(super::sample_type_infer::infer_load_only_int_tex_types(
-        active, &reachable_inst, &tex_has_load, &tex_has_sample, &tex_is_depth, &tex_has_compare,
-        &inst_tex_keys, &inst_tex_dispatches, &tex_int_types,
-    ));
+    // Integer SRVs (`texture_*<u32|i32>`): combine runtime `--sample-type-hints` (guarding
+    // float-consumed non-gather `image_sample*` slots from stale integer hints) with static
+    // load-only integer inference.
+    let tex_int_types = super::sample_type_infer::resolve_tex_int_types(
+        active,
+        &reachable_inst,
+        &tex_has_load,
+        &tex_has_sample,
+        &tex_dims,
+        &tex_is_depth,
+        &tex_has_compare,
+        &inst_tex_keys,
+        &inst_tex_dispatches,
+        &ps_mrt_types,
+        options,
+    );
 
     // Resolve storage-texture UAV formats: Priority 1 = explicit `--storage-format-hints`,
     // Priority 2 = static RDNA2 ISA inference (`dmask`, `d16`, VGPR/SGPR scalar-class dataflow),
@@ -3242,6 +3203,7 @@ pub(super) fn plan_program(
         &vertex_storage_buf_insts,
         &smem_rbw_base_sgprs,
         &compute_seed_wg_sgprs,
+        compute_seed_tg_size_sgpr,
         &cbv_sources,
         &inst_tex_keys,
         &inst_samp_keys,
@@ -3257,11 +3219,18 @@ pub(super) fn plan_program(
         }
     }
 
+    if !stex_remap.is_empty() || !tex_remap.is_empty() {
+        super::tsharp_dims::remap_tsharp_defs(&mut smem_tsharp_defs, &tex_remap, &stex_remap);
+    }
+    let tsharp_dims = super::tsharp_dims::TSharpDimsContext::build(active, smem_tsharp_defs);
+
     ProgramPlan {
         stage,
         entry_point,
         workgroup_size,
         compute_seed_wg_sgprs,
+        compute_seed_tg_size_sgpr,
+        tsharp_dims,
         scalar_root_const_blocks,
         active_inst_count,
         vertex_input_mode,

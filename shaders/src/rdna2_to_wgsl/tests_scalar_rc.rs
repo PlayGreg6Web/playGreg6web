@@ -1032,3 +1032,109 @@ fn compute_smem_tile_table_tgid_x_and_tg_size_wave_id_excluded_from_root_constan
     );
     assert_naga_wgsl_valid(&out.wgsl);
 }
+
+#[test]
+fn sdwa_vop1_and_vop2_scalar_root_constants_are_discovered() {
+    // Reproduces bloom upsample `0xae8f466394f53123` (#3380, #3404):
+    //   s4     = DescriptorTable 0 (buffer V# at offset 0)
+    //   s6, s7 = packed 16-bit (dst_w, dst_h) / (src_w, src_h) root constants read ONLY via
+    //            `v_cvt_f32_u32 v*, sdwa` (`src0=0xF9`, `w1[23]=1`, `w1[7:0]=6|7`, `src0_sel=WORD_0/WORD_1`)
+    //   s8     = float blend factor read via `v_mul_f32 v*, sdwa` (`w1[23]=1`, `w1[7:0]=8`, `DWORD`)
+    // Previously `step_inst` passed raw `src0=0xF9` to `add_scalar_src`, dropping `s6..s8`
+    // from `rc0_` and initializing them to `0u` (`1.0 / 0.0 = +Inf`, `+Inf - +Inf = NaN`).
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 12, 4));
+    words.push(enc_sop1(0x03, 13, 128));
+    words.extend_from_slice(&enc_smem(0x02, 16, 6, 0x7D, 0x00, false, false)); // UAV V# s[16:19]
+    // Seed TGID.x at s9 so s6..s8 are user SGPRs below TGID (just like 0xae8f466394f53123).
+    words.extend_from_slice(&enc_vop3(0x346, 0, 9, 128 + 3, 256 + 0, false, 0, 0, 0)); // v_lshl_add_u32 v0, s9, 3, v0
+    // VOP1 `v_cvt_f32_u32` (op=0x06) v1, sdwa(s6 WORD_0) -> w0 = 0x7E00_0000 | (1<<17) | (6<<9) | 0xF9
+    let vop1_sdwa = |vdst: u32, op: u32, sgpr: u32, sel: u32| -> [u32; 2] {
+        let w0 = 0x7E00_0000 | ((vdst & 0xFF) << 17) | ((op & 0xFF) << 9) | 0xF9;
+        let w1 = (1u32 << 23) | ((sel & 7) << 16) | (6u32 << 8) | (sgpr & 0xFF);
+        [w0, w1]
+    };
+    words.extend_from_slice(&vop1_sdwa(1, 0x06, 6, 4)); // v1 = f32(s6 & 0xFFFF)
+    words.extend_from_slice(&vop1_sdwa(2, 0x06, 7, 5)); // v2 = f32(s7 >> 16)
+    // VOP2 `v_mul_f32` (op=0x08) v2, sdwa(s8 DWORD), v2 -> w0 = (8<<25) | (2<<17) | (2<<9) | 0xF9
+    let w0_vop2 = (0x08u32 << 25) | (2u32 << 17) | (2u32 << 9) | 0xF9;
+    let w1_vop2 = (1u32 << 23) | (6u32 << 16) | (6u32 << 24) | (6u32 << 8) | 8u32;
+    words.push(w0_vop2);
+    words.push(w1_vop2);
+    words.push(enc_vop2(0x03, 1, 256 + 1, 2)); // v_add_f32 v1, v1, v2 (keeps s6, s7, s8 all live!)
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 1, 4, 0x80)); // store v1
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&out.bindings),
+        vec![6],
+        "SDWA-read root constants s6..s8 must produce a single RootConstants block anchored at s6: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.wgsl.contains("rc0_.data[0]") && !out.wgsl.contains("s_6_ = 0u"),
+        "s6..s8 must be loaded from rc0_.data[0], never zero-initialized:\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn compute_tg_size_sgpr_seeds_wave_id_for_multi_wave_mbcnt_even_with_twin_rsrc2() {
+    // Reproduces histogram clear `0x1dcbac7d82c45427` and luminance histogram `0xf727c6b743a38d4b`:
+    //   s5 = DescriptorTable 0 (buffer V# at offset 0)
+    //   s6 = hardware TG_SIZE (`s_and_b32 s16, s6, 0x00000fc0; v_mbcnt_lo -1, s16; v_mbcnt_hi -1, v0`)
+    // Even when linked FSSM metadata from an embedded twin reports `USER_SGPR=6, TGID_X_EN=1,
+    // TG_SIZE_EN=0`, the native `s6 & 0x0FC0 -> v_mbcnt_lo` proof MUST seed `s6` from
+    // `wave_id_in_tg` (`>> 6u` / `<< 6u`) and NEVER mis-seed `s6` as `wg_id.x` or `0u`.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 8, 5)); // s_mov_b32 s8, s5
+    words.push(enc_sop1(0x03, 9, 128)); // s_mov_b32 s9, 0
+    words.extend_from_slice(&enc_smem(0x02, 12, 4, 0x7D, 0x00, false, false)); // UAV V# s[12:15]
+    words.push(enc_sop2(0x0E, 16, 6, 0xFF)); // s_and_b32 s16, s6, 0x00000fc0
+    words.push(0x0000_0FC0);
+    words.extend_from_slice(&enc_vop3(0x365, 0, 193, 16, 0, false, 0, 0, 0)); // v_mbcnt_lo_u32_b32 v0, -1, s16
+    words.extend_from_slice(&enc_vop3(0x366, 0, 193, 256 + 0, 0, false, 0, 0, 0)); // v_mbcnt_hi_u32_b32 v0, -1, v0
+    words.push(enc_vop1(0x01, 2, 128)); // v_mov_b32 v2, 0
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 2, 3, 0x80)); // store v2 at v0
+    words.push(enc_sopp(0x01, 0));
+
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let twin_rsrc2: u32 = (6 << 1) | (1 << 7); // USER_SGPR=6, TGID_X_EN=1, TG_SIZE_EN=0
+    let mut opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        workgroup_size: [16, 16, 1],
+        fssm_meta: Some(FssmStageMetadata {
+            cs_pgm_rsrc2: Some(twin_rsrc2),
+            cs_num_threads: Some([16, 16, 1]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let out = translate_rdna2_to_wgsl(&bytes, &opts).expect("translate");
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert!(
+        !out.wgsl.contains("wg_id.x"),
+        "s6 proven as TG_SIZE must NOT be mis-seeded as wg_id.x:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains(">> 6u") && out.wgsl.contains("<< 6u"),
+        "s6 TG_SIZE must seed wave_id_in_tg << 6 for 16x16 multi-wave v_mbcnt:\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // Also verify the `rsrc2` TG_SIZE_EN=1 path when `s6` is marked by hardware metadata.
+    opts.fssm_meta = Some(FssmStageMetadata {
+        cs_pgm_rsrc2: Some((6 << 1) | (1 << 10)), // USER_SGPR=6, TG_SIZE_EN=1
+        cs_num_threads: Some([16, 16, 1]),
+        ..Default::default()
+    });
+    let out_rsrc2 = translate_rdna2_to_wgsl(&bytes, &opts).expect("translate");
+    assert!(out_rsrc2.naga_validated, "WGSL:\n{}", out_rsrc2.wgsl);
+    assert!(out_rsrc2.wgsl.contains(">> 6u") && out_rsrc2.wgsl.contains("<< 6u"));
+    assert_naga_wgsl_valid(&out_rsrc2.wgsl);
+}

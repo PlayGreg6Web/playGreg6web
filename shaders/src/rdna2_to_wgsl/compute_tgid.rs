@@ -1309,6 +1309,19 @@ pub(super) fn rsrc2_tgid_sgprs(rsrc2: u32) -> Vec<(u8, u32)> {
     out
 }
 
+/// Hardware `TG_SIZE` SGPR (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`, bit 10), placed immediately after
+/// `USER_SGPR` and the enabled `TGID_{X,Y,Z}_EN` system SGPRs.
+pub(super) fn rsrc2_tg_size_sgpr(rsrc2: u32) -> Option<u8> {
+    if (rsrc2 & (1 << 10)) == 0 {
+        return None;
+    }
+    let user_sgprs = ((rsrc2 >> 1) & 0x1F) as u8;
+    let tgid_count = ((rsrc2 >> 7) & 0x7).count_ones() as u8;
+    user_sgprs
+        .checked_add(tgid_count)
+        .filter(|&r| r <= MAX_USER_DATA_TGID_SGPR)
+}
+
 /// Detect whether any speculative root-constant / `index_offset` / `index_user_sgpr` user SGPR in
 /// `desc_analysis` collides with hardware-seeded compute `TGID.{x,y,z}` SGPRs (e.g. `s8 = TGID.x`
 /// proven via `v_lshl_add_u32 v0, s8, shift, v0`, while `s9 = TGID.y` is multiplied by a struct
@@ -1357,10 +1370,23 @@ pub(super) fn detect_speculative_tgid_overlap_mask(
     if explicit_wg_base.is_none()
         && let Some(rsrc2) = compute_pgm_rsrc2
     {
-        let tgid_mask = rsrc2_tgid_sgprs(rsrc2)
+        let detected_tg_size = detect_compute_tg_size_sgpr(active, pointer_user_mask)
+            .filter(|&r| rbw_sgprs.contains(&r) && max_pointer.is_none_or(|m| r > m));
+        let tg_size = detected_tg_size.or_else(|| {
+            rsrc2_tg_size_sgpr(rsrc2)
+                .filter(|&r| rbw_sgprs.contains(&r) && max_pointer.is_none_or(|m| r > m))
+        });
+        let mut tgid_mask = rsrc2_tgid_sgprs(rsrc2)
             .into_iter()
-            .filter(|&(reg, _)| reg <= MAX_USER_DATA_TGID_SGPR && rbw_sgprs.contains(&reg))
+            .filter(|&(reg, _)| {
+                reg <= MAX_USER_DATA_TGID_SGPR
+                    && rbw_sgprs.contains(&reg)
+                    && detected_tg_size.is_none_or(|ts| reg < ts)
+            })
             .fold(0u32, |m, (reg, _)| m | (1u32 << reg));
+        if let Some(ts) = tg_size {
+            tgid_mask |= 1u32 << ts;
+        }
         return if (tgid_mask & spec_mask) != 0 { tgid_mask } else { 0 };
     }
     let (tgid_base, detected_tg_size) = if let Some(wg_base) = explicit_wg_base {
@@ -1399,8 +1425,8 @@ pub(super) fn detect_speculative_tgid_overlap_mask(
     }
 }
 
-/// Infer the `(sgpr_reg, wg_id_component)` pairs to seed from `@builtin(workgroup_id)` in a
-/// compute entry point.
+/// Infer the `(sgpr_reg, wg_id_component)` pairs to seed from `@builtin(workgroup_id)` and the
+/// optional hardware `TG_SIZE` SGPR (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`) in a compute entry point.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn infer_compute_seed_wg_sgprs(
     active: &[Rdna2Instruction],
@@ -1419,7 +1445,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
-) -> Vec<(u8, u32)> {
+) -> (Vec<(u8, u32)>, Option<u8>) {
     let mut seeded = Vec::new();
     if let Some(wg_base) = explicit_wg_base {
         for c in 0..3u8 {
@@ -1429,17 +1455,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
                 seeded.push((reg, u32::from(c)));
             }
         }
-        return seeded;
-    }
-    // The stage's `COMPUTE_PGM_RSRC2` names the workgroup-ID SGPRs exactly; the heuristics below
-    // only stand in when it is unknown.
-    if !is_mesh && let Some(rsrc2) = compute_pgm_rsrc2 {
-        seeded.extend(
-            rsrc2_tgid_sgprs(rsrc2)
-                .into_iter()
-                .filter(|(reg, _)| sgprs.contains(reg)),
-        );
-        return seeded;
+        return (seeded, None);
     }
 
     let mut smem_rbw_mask: u32 = 0;
@@ -1469,7 +1485,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
                 seeded.push((c, u32::from(c)));
             }
         }
-        return seeded;
+        return (seeded, None);
     }
 
     let max_occupied = if occupied_user_mask == 0 {
@@ -1482,8 +1498,29 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     } else {
         Some((31 - pointer_user_mask.leading_zeros()) as u8)
     };
-    let detected_tg_size = detect_compute_tg_size_sgpr(active, pointer_user_mask)
-        .filter(|&r| read_before_write_sgprs.contains(&r) && max_pointer.is_none_or(|m| r > m));
+    let detected_tg_size = detect_compute_tg_size_sgpr(active, pointer_user_mask).filter(|&r| {
+        sgprs.contains(&r) && read_before_write_sgprs.contains(&r) && max_pointer.is_none_or(|m| r > m)
+    });
+
+    // The stage's `COMPUTE_PGM_RSRC2` names the workgroup-ID SGPRs directly, but a native binary
+    // linked to an embedded DXBC twin's FSSM can still carry its own hardware `TG_SIZE` SGPR
+    // (proven via `s_and_b32 sT, sT, 0x0FC0` -> `v_mbcnt_lo_u32_b32 -1, sT`); never mis-seed that
+    // register or anything at/above it as `TGID`.
+    if let Some(rsrc2) = compute_pgm_rsrc2 {
+        let tg_size = detected_tg_size.or_else(|| {
+            rsrc2_tg_size_sgpr(rsrc2).filter(|&r| {
+                sgprs.contains(&r)
+                    && read_before_write_sgprs.contains(&r)
+                    && max_pointer.is_none_or(|m| r > m)
+            })
+        });
+        seeded.extend(
+            rsrc2_tgid_sgprs(rsrc2)
+                .into_iter()
+                .filter(|(reg, _)| sgprs.contains(reg) && detected_tg_size.is_none_or(|ts| *reg < ts)),
+        );
+        return (seeded, tg_size);
+    }
     let detected_tgid_x = detect_compute_tgid_x_sgpr(
         active,
         read_before_write_sgprs,
@@ -1565,5 +1602,5 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     if out.is_empty() && wg_base != 0 {
         out = collect_seeded(0, occupied_user_mask);
     }
-    out
+    (out, detected_tg_size)
 }

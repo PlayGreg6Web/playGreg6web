@@ -490,13 +490,13 @@ pub(super) fn compute_unreferenced_initial_user_sgprs(
                     reads |= bit_u16(*src0, user_limit);
                 }
                 if !(0x180..=0x1FF).contains(op) {
-                    if matches!(*op, 0x2FF..=0x301) || *op == 0x364 {
+                    if matches!(*op, 0x280 | 0x2FF..=0x301) {
                         reads |= pair_bits_u16(*src1, user_limit);
                     } else {
                         reads |= bit_u16(*src1, user_limit);
                     }
                 }
-                if *op == 0x364 {
+                if *op == 0x280 {
                     reads |= pair_bits_u16(*src0, user_limit);
                 }
                 if *op != 0x342

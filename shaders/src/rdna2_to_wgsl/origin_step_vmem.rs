@@ -97,8 +97,22 @@ pub(super) fn step_vmem(
                             };
                             if layout.is_store {
                                 col.out.inst_storage_tex_keys.insert(inst_idx, key);
+                                super::super::tsharp_dims::record_smem_tsharp_def(
+                                    &mut col.out.smem_tsharp_defs,
+                                    def_inst_idx,
+                                    tsharp_sgpr_opt,
+                                    key,
+                                    true,
+                                );
                             } else if !layout.is_get_lod {
                                 col.out.inst_tex_keys.insert(inst_idx, key);
+                                super::super::tsharp_dims::record_smem_tsharp_def(
+                                    &mut col.out.smem_tsharp_defs,
+                                    def_inst_idx,
+                                    tsharp_sgpr_opt,
+                                    key,
+                                    false,
+                                );
                             }
                         }
                         SgprOrigin::DynamicHeapDesc {
@@ -114,8 +128,22 @@ pub(super) fn step_vmem(
                             };
                             if layout.is_store {
                                 col.out.inst_storage_tex_keys.insert(inst_idx, key);
+                                super::super::tsharp_dims::record_smem_tsharp_def(
+                                    &mut col.out.smem_tsharp_defs,
+                                    def_inst_idx,
+                                    tsharp_sgpr_opt,
+                                    key,
+                                    true,
+                                );
                             } else if !layout.is_get_lod {
                                 col.out.inst_tex_keys.insert(inst_idx, key);
+                                super::super::tsharp_dims::record_smem_tsharp_def(
+                                    &mut col.out.smem_tsharp_defs,
+                                    def_inst_idx,
+                                    tsharp_sgpr_opt,
+                                    key,
+                                    false,
+                                );
                             }
                         }
                         SgprOrigin::CbvIndexedHeapDesc {
@@ -127,8 +155,22 @@ pub(super) fn step_vmem(
                             let key = ResourceKey::CbvIndexedResourceHeap(origin);
                             if layout.is_store {
                                 col.out.inst_storage_tex_keys.insert(inst_idx, key);
+                                super::super::tsharp_dims::record_smem_tsharp_def(
+                                    &mut col.out.smem_tsharp_defs,
+                                    def_inst_idx,
+                                    tsharp_sgpr_opt,
+                                    key,
+                                    true,
+                                );
                             } else if !layout.is_get_lod {
                                 col.out.inst_tex_keys.insert(inst_idx, key);
+                                super::super::tsharp_dims::record_smem_tsharp_def(
+                                    &mut col.out.smem_tsharp_defs,
+                                    def_inst_idx,
+                                    tsharp_sgpr_opt,
+                                    key,
+                                    false,
+                                );
                             }
                         }
                         SgprOrigin::Cbv2IndexedHeapDesc { def_inst_idx, id } => {
@@ -137,8 +179,22 @@ pub(super) fn step_vmem(
                                 let key = entry.to_resource_key(false);
                                 if layout.is_store {
                                     col.out.inst_storage_tex_keys.insert(inst_idx, key);
+                                    super::super::tsharp_dims::record_smem_tsharp_def(
+                                        &mut col.out.smem_tsharp_defs,
+                                        def_inst_idx,
+                                        tsharp_sgpr_opt,
+                                        key,
+                                        true,
+                                    );
                                 } else if !layout.is_get_lod {
                                     col.out.inst_tex_keys.insert(inst_idx, key);
+                                    super::super::tsharp_dims::record_smem_tsharp_def(
+                                        &mut col.out.smem_tsharp_defs,
+                                        def_inst_idx,
+                                        tsharp_sgpr_opt,
+                                        key,
+                                        false,
+                                    );
                                 }
                             }
                         }

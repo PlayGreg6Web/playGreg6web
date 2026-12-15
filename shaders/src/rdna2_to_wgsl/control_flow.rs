@@ -14,7 +14,8 @@ use crate::rdna2_cfg::{
 };
 
 use super::breakable_lds::{
-    MAX_FLAG_BREAKABLE_SITES, classify_lds_hazard_access, count_local_breaks, node_has_lds_access,
+    MAX_FLAG_BREAKABLE_SITES, classify_lds_hazard_access, count_local_breaks,
+    is_uniform_exit_loop, node_has_lds_access,
 };
 use super::dpp::is_dpp_src0;
 use super::exec_dataflow::{
@@ -915,6 +916,7 @@ impl IrEmitter {
                         & !summary.clobbered_sgpr_mask,
                     sgpr_const_mask: exec_state.sgpr_const_mask & !summary.clobbered_sgpr_mask,
                 };
+                let uniform_exit = is_uniform_exit_loop(body, cfg, insts);
                 let body = self.lower_nested(|s| {
                     let mut body_state = loop_invariant_state;
                     s.sync_exec_state(body_state);
@@ -936,8 +938,12 @@ impl IrEmitter {
                     break_if: None,
                 });
                 // WGSL uniformity analysis (§16.4): a structured RDNA2 loop exits on a conditional
-                // `break` driven by mutable lane/scalar state, so `CF_after` is non-uniform.
-                self.cf_nonuniform_return = true;
+                // `break` driven by mutable lane/scalar state, so `CF_after` is non-uniform unless
+                // every exit condition is proven strictly workgroup-uniform (e.g., counted scalar
+                // loops like Wave64 local-exposure histograms followed by LDS reads).
+                if !uniform_exit {
+                    self.cf_nonuniform_return = true;
+                }
             }
             StructuredNode::Breakable { body } => {
                 // Runs once from entry; afterwards only facts the body cannot change survive

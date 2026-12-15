@@ -22,6 +22,7 @@
 #include "gpu/cmd_encoder.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/gpu_time.h"
+#include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/native_executor.h"
 #include "gpu/state_bridge.h"
 #include "test_scratch.h"
@@ -182,7 +183,26 @@ const char* kCellFs = R"(
 
 constexpr uint64_t kHashStep = 0x00c0de0000000001ull, kHashWriter = 0x00c0de0000000002ull,
                    kHashInplace = 0x00c0de0000000003ull, kHashVs = 0x00c0de0000000004ull, kHashFs = 0x00c0de0000000005ull,
-                   kHashShared = 0x00c0de0000000006ull;
+                   kHashShared = 0x00c0de0000000006ull, kHashRgb9e5Write = 0x00c0de0000000007ull,
+                   kHashRgb9e5Read = 0x00c0de0000000008ull;
+
+const char* kRgb9e5Write = R"(
+@group(0) @binding(0) var dst: texture_storage_2d<r32uint, write>;
+@compute @workgroup_size(1) fn cs_main() {
+  // RGB9E5 shared-exponent bits for (1.0, 0.5, 0.25): e=16 (exp=1 -> scale=2^-8), r=256, g=128, b=64.
+  textureStore(dst, vec2i(0, 0), vec4u((16u << 27u) | (64u << 18u) | (128u << 9u) | 256u, 0u, 0u, 0u));
+}
+)";
+const char* kRgb9e5Read = R"(
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn cs_main() {
+  let c = textureLoad(src, vec2i(0, 0), 0);
+  out[0] = bitcast<u32>(c.x);
+  out[1] = bitcast<u32>(c.y);
+  out[2] = bitcast<u32>(c.z);
+}
+)";
 
 std::string hash_text(uint64_t h) {
     char b[24];
@@ -196,10 +216,11 @@ bool write_pack(const std::string& path) {
         uint8_t stage;  // WGPK: 1 vertex, 2 fragment, 3 compute
         const char* wgsl;
     };
-    const E es[] = {{kHashStep, 3, kStep},     {kHashWriter, 3, kWriter}, {kHashInplace, 3, kInplace},
-                    {kHashVs, 1, kCellVs},     {kHashFs, 2, kCellFs},     {kHashShared, 3, kShared}};
-    std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0};
-    uint32_t offset = 16 + 20 * 6;
+    const E es[] = {{kHashStep, 3, kStep},         {kHashWriter, 3, kWriter},     {kHashInplace, 3, kInplace},
+                    {kHashVs, 1, kCellVs},         {kHashFs, 2, kCellFs},         {kHashShared, 3, kShared},
+                    {kHashRgb9e5Write, 3, kRgb9e5Write}, {kHashRgb9e5Read, 3, kRgb9e5Read}};
+    std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t offset = 16 + 20 * 8;
     for (const E& e : es) {
         append(pack, e.hash);
         pack.push_back(e.stage);
@@ -676,6 +697,421 @@ void test_pipeline_replay(int* skip) {
     CHECK(same(base, r3));
     std::filesystem::remove(kReplayFile, ec);
 }
+
+// ---- 4. intra-compute-pass stale rgb9e5 twin refresh ----
+// Dispatch 1 writes an r32uint storage texture; dispatch 2 in the SAME compute pass samples it via
+// an rgb9e5ufloat twin view. prepare_dispatch must flush the open compute pass so refresh_rgb9e5_twins
+// updates the twin before dispatch 2 reads it.
+void test_intra_pass_rgb9e5_twin_refresh(int* skip) {
+    std::printf("-- intra-pass rgb9e5 twin refresh\n");
+    ExecutorOptions opt;
+    opt.width = kW;
+    opt.height = kH;
+    opt.force_fallback_adapter = true;
+    NativeExecutor::CreateStatus status;
+    std::string err;
+    auto ex = NativeExecutor::create(opt, &status, &err);
+    if (!ex) {
+        *skip = 1;
+        return;
+    }
+    CHECK(ex->load_wgsl_pack(kPack, &err));
+    gpu::CommandEncoder f;
+    f.create_buffer(200, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    GpuCreateTexture2Payload td{};
+    td.id = 201;
+    td.width = 2;
+    td.height = 2;
+    td.depth_or_layers = 1;
+    td.mip_levels = 1;
+    td.sample_count = 1;
+    td.usage_flags = GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding;
+    td.dimension = static_cast<uint8_t>(GpuTextureDimension::Dim2D);
+    td.format = 14;  // r32uint
+    emit(f, GpuOpcode::CreateTexture2, bytes_of(td));
+    f.create_shader_module(210, GpuShaderStage::Compute, hash_text(kHashRgb9e5Write));
+    f.create_shader_module(211, GpuShaderStage::Compute, hash_text(kHashRgb9e5Read));
+
+    GpuBindGroupLayoutEntry le_w{};
+    le_w.binding = 0;
+    le_w.visibility = GpuShaderStageBits::Compute;
+    le_w.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+    le_w.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+    le_w.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+    le_w.storage_format = 14;
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{220, 1, 0, 0, 0});
+        append(v, le_w);
+        emit(f, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{221, 1, 0, 0, 0});
+        append(v, uint32_t{220});
+        emit(f, GpuOpcode::CreatePipelineLayout, v);
+    }
+    GpuBindGroupLayoutEntry le_r0{};
+    le_r0.binding = 0;
+    le_r0.visibility = GpuShaderStageBits::Compute;
+    le_r0.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+    le_r0.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Float);
+    le_r0.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{222, 2, 0, 0, 0});
+        append(v, le_r0);
+        append(v, layout_entry(1, GpuShaderStageBits::Compute, static_cast<uint8_t>(GpuBufferBindingType::Storage)));
+        emit(f, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{223, 1, 0, 0, 0});
+        append(v, uint32_t{222});
+        emit(f, GpuOpcode::CreatePipelineLayout, v);
+    }
+    compute_pipeline(f, 230, 210, 221);
+    compute_pipeline(f, 231, 211, 223);
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{240, 220, 1, 0});
+        GpuBindGroupEntry2 e{};
+        e.binding = 0;
+        e.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e.resource_id = 201;
+        e.view.format = 14;
+        e.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        append(v, e);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{241, 222, 2, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 201;
+        e0.view.format = 29;  // rgb9e5ufloat -> triggers rgb9e5_twin
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        GpuBindGroupEntry2 e1{};
+        e1.binding = 1;
+        e1.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e1.resource_id = 200;
+        append(v, e0);
+        append(v, e1);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    // Two back-to-back dispatches with NO render pass or copy between them!
+    f.set_compute_pipeline(230);
+    set_bind_group2(f, 240);
+    f.dispatch_compute(1, 1, 1);
+    f.set_compute_pipeline(231);
+    set_bind_group2(f, 241);
+    f.dispatch_compute(1, 1, 1);
+    f.present();
+    ex->execute(f.data(), f.size());
+    ex->wait_idle();
+    ex->poll();
+    const ExecutorStats st = ex->stats();
+    CHECK(st.device_errors == 0);
+    CHECK(st.rgb9e5_twin_binds >= 1);
+    CHECK(st.rgb9e5_twin_copies >= 1);
+    std::vector<uint8_t> out;
+    CHECK(ex->read_buffer(200, 0, 16, &out, &err));
+    if (out.size() >= 12) {
+        float rgb[3] = {};
+        std::memcpy(rgb, out.data(), 12);
+        CHECK(rgb[0] == 1.0f && rgb[1] == 0.5f && rgb[2] == 0.25f);
+    }
+}
+
+void test_stencil_rg8_twin_y_channel_and_stencil_only_pass(int* skip) {
+    std::printf("-- stencil rg8uint twin (.y channel + stencil-only pass refresh)\n");
+    ExecutorOptions o;
+    o.width = kW;
+    o.height = kH;
+    o.force_fallback_adapter = true;
+    NativeExecutor::CreateStatus status;
+    std::string err;
+    auto ex = NativeExecutor::create(o, &status, &err);
+    if (!ex) {
+        if (status == NativeExecutor::CreateStatus::NoAdapter) { *skip = 1; return; }
+        std::fprintf(stderr, "FAIL: create: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+    const std::string wgsl_read =
+        "@group(0) @binding(0) var s: texture_2d<u32>;\n"
+        "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(1, 1, 1) fn main() {\n"
+        "  let v = textureLoad(s, vec2<i32>(1, 1), 0);\n"
+        "  out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;\n"
+        "}\n";
+    gpu::CommandEncoder f;
+    f.begin_frame();
+    f.create_buffer(300, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    {
+        GpuCreateTexture2Payload t{};
+        t.id = 301;
+        t.width = 4;
+        t.height = 4;
+        t.depth_or_layers = 1;
+        t.mip_levels = 1;
+        t.sample_count = 1;
+        t.dimension = static_cast<uint8_t>(GpuTextureDimension::Dim2D);
+        t.format = 47;  // Depth24PlusStencil8
+        t.usage_flags = GpuTextureUsage::TextureBinding | GpuTextureUsage::RenderAttachment;
+        emit(f, GpuOpcode::CreateTexture2, bytes_of(t));
+    }
+    f.create_shader_module(310, GpuShaderStage::Compute, wgsl_read);
+    GpuBindGroupLayoutEntry le0{};
+    le0.binding = 0;
+    le0.visibility = GpuShaderStageBits::Compute;
+    le0.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+    le0.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Uint);
+    le0.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{320, 2, 0, 0, 0});
+        append(v, le0);
+        append(v, layout_entry(1, GpuShaderStageBits::Compute, static_cast<uint8_t>(GpuBufferBindingType::Storage)));
+        emit(f, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{321, 1, 0, 0, 0});
+        append(v, uint32_t{320});
+        emit(f, GpuOpcode::CreatePipelineLayout, v);
+    }
+    compute_pipeline(f, 330, 310, 321);
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{340, 320, 2, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 301;
+        e0.view.format = 47;
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        e0.view.aspect = static_cast<uint8_t>(GpuTextureAspect::StencilOnly);
+        GpuBindGroupEntry2 e1{};
+        e1.binding = 1;
+        e1.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e1.resource_id = 300;
+        append(v, e0);
+        append(v, e1);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    // Pass 1: write both depth and stencil = 0x5A, then sample via StencilOnly SRV.
+    {
+        GpuBeginRenderPassPayload rp{};
+        rp.depth_stencil.texture_id = 301;
+        rp.depth_stencil.depth_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        rp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        rp.depth_stencil.depth_clear_value = 0.5f;
+        rp.depth_stencil.stencil_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        rp.depth_stencil.stencil_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        rp.depth_stencil.stencil_clear_value = 0x5Au;
+        emit(f, GpuOpcode::BeginRenderPass, bytes_of(rp));
+        emit(f, GpuOpcode::EndRenderPass, {});
+    }
+    f.set_compute_pipeline(330);
+    set_bind_group2(f, 340);
+    f.dispatch_compute(1, 1, 1);
+    f.present();
+    ex->execute(f.data(), f.size());
+    ex->wait_idle();
+    ex->poll();
+    CHECK(ex->stats().device_errors == 0);
+    std::vector<uint8_t> out;
+    CHECK(ex->read_buffer(300, 0, 16, &out, &err));
+    if (out.size() >= 16) {
+        uint32_t vals[4] = {};
+        std::memcpy(vals, out.data(), 16);
+        CHECK(vals[0] == 0x5Au && vals[1] == 0x5Au);
+    }
+    // Pass 2: stencil-only write pass (depth_read_only = 1, stencil clear = 0xC3) -> must refresh twin!
+    gpu::CommandEncoder f2;
+    f2.begin_frame();
+    {
+        GpuBeginRenderPassPayload rp{};
+        rp.depth_stencil.texture_id = 301;
+        rp.depth_stencil.depth_read_only = 1;
+        rp.depth_stencil.stencil_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        rp.depth_stencil.stencil_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        rp.depth_stencil.stencil_clear_value = 0xC3u;
+        emit(f2, GpuOpcode::BeginRenderPass, bytes_of(rp));
+        emit(f2, GpuOpcode::EndRenderPass, {});
+    }
+    f2.set_compute_pipeline(330);
+    set_bind_group2(f2, 340);
+    f2.dispatch_compute(1, 1, 1);
+    f2.present();
+    ex->execute(f2.data(), f2.size());
+    ex->wait_idle();
+    ex->poll();
+    CHECK(ex->stats().device_errors == 0);
+    out.clear();
+    CHECK(ex->read_buffer(300, 0, 16, &out, &err));
+    if (out.size() >= 16) {
+        uint32_t vals[4] = {};
+        std::memcpy(vals, out.data(), 16);
+        CHECK(vals[0] == 0xC3u && vals[1] == 0xC3u);
+    }
+}
+
+void test_fragment_int_output_adaptation(int* skip) {
+    // Pure model checks: struct PsOut and direct @location return.
+    {
+        const std::string wgsl =
+            "struct FragIn { @location(0) uv: vec4<f32>, }\n"
+            "struct PsOut { @location(0) mrt_0_: vec4<f32>, @location(1) mrt_1_: vec4<f32>, }\n"
+            "@fragment fn fs_main(frag_in: FragIn) -> PsOut {\n"
+            "  var o: PsOut; o.mrt_0_ = frag_in.uv; o.mrt_1_ = vec4<f32>(1.0); return o;\n"
+            "}\n";
+        CHECK(!adapt_wgsl_fragment_output_types(wgsl, "fs_main", 0, 0).has_value());
+        const auto adapted = adapt_wgsl_fragment_output_types(wgsl, "fs_main", 1u << 0, 0);
+        CHECK(adapted.has_value());
+        if (adapted) {
+            CHECK(adapted->find("@location(0) mrt_0_: vec4<u32>") != std::string::npos);
+            CHECK(adapted->find("@location(1) mrt_1_: vec4<f32>") != std::string::npos);
+            CHECK(adapted->find("bitcast<vec4<u32>>(pg6_r_.mrt_0_)") != std::string::npos);
+        }
+    }
+    // End-to-end WARP GPU test: float PsOut fragment shader bound to an R32Uint color target.
+    std::printf("-- fragment float PsOut -> R32Uint color target bitcast adaptation\n");
+    ExecutorOptions o;
+    o.width = kW;
+    o.height = kH;
+    o.force_fallback_adapter = true;
+    o.async_pipelines = false;
+    NativeExecutor::CreateStatus status;
+    std::string err;
+    auto ex = NativeExecutor::create(o, &status, &err);
+    if (!ex) {
+        if (status == NativeExecutor::CreateStatus::NoAdapter) { *skip = 1; return; }
+        std::fprintf(stderr, "FAIL: create: %s\n", err.c_str());
+        ++g_failures;
+        return;
+    }
+    const std::string vs_wgsl =
+        "struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) v: vec4<f32>, }\n"
+        "@vertex fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {\n"
+        "  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+        "  var o: VsOut;\n"
+        "  o.pos = vec4<f32>(p[vi], 0.0, 1.0);\n"
+        "  o.v = vec4<f32>(bitcast<f32>(0x12345678u), 0.0, 0.0, 1.0);\n"
+        "  return o;\n"
+        "}\n";
+    const std::string fs_wgsl =
+        "struct FragIn { @location(0) v: vec4<f32>, }\n"
+        "struct PsOut { @location(0) mrt_0_: vec4<f32>, }\n"
+        "@fragment fn fs_main(frag_in: FragIn) -> PsOut {\n"
+        "  var o: PsOut; o.mrt_0_ = frag_in.v; return o;\n"
+        "}\n";
+    const std::string cs_read =
+        "@group(0) @binding(0) var t: texture_2d<u32>;\n"
+        "@group(0) @binding(1) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(1, 1, 1) fn main() {\n"
+        "  out[0] = textureLoad(t, vec2<i32>(0, 0), 0).x;\n"
+        "  out[1] = textureLoad(t, vec2<i32>(2, 2), 0).x;\n"
+        "}\n";
+    gpu::CommandEncoder f;
+    f.begin_frame();
+    {
+        GpuCreateTexture2Payload t{};
+        t.id = 401;
+        t.width = 4;
+        t.height = 4;
+        t.depth_or_layers = 1;
+        t.mip_levels = 1;
+        t.sample_count = 1;
+        t.dimension = static_cast<uint8_t>(GpuTextureDimension::Dim2D);
+        t.format = 14;  // r32uint
+        t.usage_flags = GpuTextureUsage::RenderAttachment | GpuTextureUsage::TextureBinding;
+        emit(f, GpuOpcode::CreateTexture2, bytes_of(t));
+    }
+    f.create_buffer(402, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    f.create_shader_module(410, GpuShaderStage::Vertex, vs_wgsl);
+    f.create_shader_module(411, GpuShaderStage::Fragment, fs_wgsl);
+    f.create_shader_module(412, GpuShaderStage::Compute, cs_read);
+    {
+        GpuCreateRenderPipeline2Payload rp{};
+        rp.id = 420;
+        rp.vs_module_id = 410;
+        rp.fs_module_id = 411;
+        rp.pipeline_layout_id = 0;  // auto layout
+        rp.key.color_target_count = 1;
+        rp.key.color_targets[0].format = 14;  // r32uint
+        rp.key.color_targets[0].write_mask = 0x0f;
+        rp.key.multisample.count = 1;
+        rp.key.multisample.mask = 0xffffffffu;
+        emit(f, GpuOpcode::CreateRenderPipeline2, bytes_of(rp));
+    }
+    {
+        GpuBindGroupLayoutEntry le0{};
+        le0.binding = 0;
+        le0.visibility = GpuShaderStageBits::Compute;
+        le0.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+        le0.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Uint);
+        le0.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{421, 2, 0, 0, 0});
+        append(v, le0);
+        append(v, layout_entry(1, GpuShaderStageBits::Compute, static_cast<uint8_t>(GpuBufferBindingType::Storage)));
+        emit(f, GpuOpcode::CreateBindGroupLayout, v);
+    }
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{422, 1, 0, 0, 0});
+        append(v, uint32_t{421});
+        emit(f, GpuOpcode::CreatePipelineLayout, v);
+    }
+    compute_pipeline(f, 423, 412, 422);
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{424, 421, 2, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 401;
+        e0.view.format = 14;
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        GpuBindGroupEntry2 e1{};
+        e1.binding = 1;
+        e1.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e1.resource_id = 402;
+        append(v, e0);
+        append(v, e1);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    {
+        GpuBeginRenderPassPayload rp{};
+        rp.color_count = 1;
+        rp.color[0].texture_id = 401;
+        rp.color[0].load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        rp.color[0].store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        emit(f, GpuOpcode::BeginRenderPass, bytes_of(rp));
+        f.set_pipeline(420);
+        f.draw(3, 1, 0, 0);
+        emit(f, GpuOpcode::EndRenderPass, {});
+    }
+    f.set_compute_pipeline(423);
+    set_bind_group2(f, 424);
+    f.dispatch_compute(1, 1, 1);
+    f.present();
+    ex->execute(f.data(), f.size());
+    ex->wait_idle();
+    ex->poll();
+    CHECK(ex->stats().device_errors == 0);
+    std::vector<uint8_t> out;
+    CHECK(ex->read_buffer(402, 0, 16, &out, &err));
+    if (out.size() >= 8) {
+        uint32_t vals[2] = {};
+        std::memcpy(vals, out.data(), 8);
+        CHECK(vals[0] == 0x12345678u && vals[1] == 0x12345678u);
+    }
+}
 }  // namespace
 
 int main() {
@@ -687,6 +1123,9 @@ int main() {
     test_splits(false, &skip);
     if (!skip) test_splits(true, &skip);
     if (!skip) test_pipeline_replay(&skip);
+    if (!skip) test_intra_pass_rgb9e5_twin_refresh(&skip);
+    if (!skip) test_stencil_rg8_twin_y_channel_and_stencil_only_pass(&skip);
+    if (!skip) test_fragment_int_output_adaptation(&skip);
     std::error_code ec;
     std::filesystem::remove(kPack, ec);
     if (skip) return 77;

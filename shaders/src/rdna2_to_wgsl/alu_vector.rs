@@ -51,6 +51,8 @@ impl IrEmitter {
                     } else {
                         self.emit_wave_broadcast_first(u)
                     }
+                } else if src0 >= 256 {
+                    self.emit_wave_lds_readfirstlane(u).unwrap_or(u)
                 } else {
                     u
                 };
@@ -2982,8 +2984,8 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
-            // v_add_f64: f32-emulated addition into dst VGPR pair (low = f32 sum, high = 0)
-            0x364 => {
+            // v_add_f64 (0x280): f32-emulated addition into dst VGPR pair (low = f32 sum, high = 0)
+            0x280 => {
                 let a = self.read_src_f32(src0, literal, abs0, neg0);
                 let b = self.read_src_f32(src1, literal, abs1, neg1);
                 let sum = self.emit_bin(BinaryOperator::Add, a, b);
@@ -2993,6 +2995,15 @@ impl IrEmitter {
                     let zero = self.lit_u32(0);
                     self.store_vgpr_u32(vdst + 1, zero);
                 }
+                true
+            }
+            // v_bcnt_u32_b32 (0x364): dst = countOneBits(src0) + src1 (32-bit unsigned)
+            0x364 => {
+                let a = self.read_src_u32(src0, literal);
+                let b = self.read_src_u32(src1, literal);
+                let cnt = self.emit_math(MathFunction::CountOneBits, a, None, None);
+                let res = self.emit_bin(BinaryOperator::Add, cnt, b);
+                self.store_vgpr_u32(vdst, res);
                 true
             }
             // v_mbcnt_lo_u32_b32 (0x365) / v_mbcnt_hi_u32_b32 (0x366):

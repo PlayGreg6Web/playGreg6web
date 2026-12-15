@@ -921,8 +921,8 @@ void test_layout_remap() {
     CHECK(pick_depth_read(3, false, 45, 1, 1, 1, true) == DepthRead::TwinS32);
     CHECK(pick_depth_read(3, true, 48, 0, 4, 1, true) == DepthRead::Dummy &&
           pick_depth_read(4, true, 48, 0, 4, 1, true) == DepthRead::Dummy);
-    CHECK(pick_depth_read(4, false, 47, 2, 1, 1, true) == DepthRead::StencilDirect);  // stencil plane: direct, also ms
-    CHECK(pick_depth_read(4, true, 49, 0, 4, 1, true) == DepthRead::StencilDirect);
+    CHECK(pick_depth_read(4, false, 47, 2, 1, 1, true) == DepthRead::TwinStencilRG8);  // single-sample stencil: rg8uint twin
+    CHECK(pick_depth_read(4, true, 49, 0, 4, 1, true) == DepthRead::StencilDirect);   // ms stencil: direct aspect view
     CHECK(pick_depth_read(4, false, 49, 1, 1, 1, true) == DepthRead::TwinU32);  // explicit depth aspect: depth bits
     CHECK(pick_depth_read(2, false, 47, 2, 1, 1, true) == DepthRead::Dummy &&
           pick_depth_read(0, false, 47, 2, 1, 1, true) == DepthRead::Dummy);
@@ -943,6 +943,8 @@ void test_layout_remap() {
     CHECK(depth_twin_wgsl(DepthRead::TwinU32, 45).find("65535.0") != std::string::npos);
     CHECK(depth_twin_wgsl(DepthRead::TwinS32, 47).find("@location(0) i32") != std::string::npos &&
           depth_twin_wgsl(DepthRead::TwinS32, 47).find("bitcast<i32>(u32(round(d * 16777215.0)))") != std::string::npos);
+    CHECK(depth_twin_wgsl(DepthRead::TwinStencilRG8, 47).find("@location(0) vec2<u32>") != std::string::npos &&
+          depth_twin_wgsl(DepthRead::TwinStencilRG8, 47).find("vec2<u32>(s, s)") != std::string::npos);
     CHECK(texture_sample_type(25, true) == WgslSampleType::Uint);  // rgba8uint
     CHECK(texture_sample_type(26, true) == WgslSampleType::Sint);  // rgba8sint
     CHECK(texture_sample_type(44, true) == WgslSampleType::Uint);  // stencil8

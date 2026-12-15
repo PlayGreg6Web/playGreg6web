@@ -289,6 +289,64 @@ impl IrEmitter {
         ))
     }
 
+    /// Cross-lane `v_readfirstlane_b32` broadcast via `pg6_wave_lds` when in Compute
+    /// `WorkgroupLds` mode at workgroup-uniform control flow (`wg_threads <= 256`).
+    /// Broadcasts lane 0 (when `exec` is full) or `ctz(exec)` (when `exec` may be narrowed)
+    /// to every lane of its Wave32/Wave64, matching RDNA2 hardware semantics when prior
+    /// `s_mov_b64 exec, 1` masked VGPR writes to lane 0 only.
+    pub(super) fn emit_wave_lds_readfirstlane(
+        &mut self,
+        src_val: Handle<Expression>,
+    ) -> Option<Handle<Expression>> {
+        let Some(DppShuffleBackend::WorkgroupLds {
+            wave_lds,
+            slot,
+            wave_base,
+            wave_size,
+            wg_threads,
+            ..
+        }) = self.begin_dpp_backend()
+        else {
+            return None;
+        };
+        if wg_threads > 256 {
+            return None;
+        }
+        let first_lane = if self.exec_local.is_none() || self.exec_known_one {
+            self.lit_u32(0)
+        } else {
+            let (lo, hi) = self.read_exec_pair();
+            let zero = self.lit_u32(0);
+            let lo_nz = self.emit_bin(BinaryOperator::NotEqual, lo, zero);
+            let lo_tz = self.emit_expr(Expression::Math {
+                fun: naga::MathFunction::CountTrailingZeros,
+                arg: lo,
+                arg1: None,
+                arg2: None,
+                arg3: None,
+            });
+            if self.is_wave32 {
+                self.emit_select(lo_nz, lo_tz, zero)
+            } else {
+                let hi_nz = self.emit_bin(BinaryOperator::NotEqual, hi, zero);
+                let hi_tz = self.emit_expr(Expression::Math {
+                    fun: naga::MathFunction::CountTrailingZeros,
+                    arg: hi,
+                    arg1: None,
+                    arg2: None,
+                    arg3: None,
+                });
+                let c32 = self.lit_u32(32);
+                let hi_lane = self.emit_bin(BinaryOperator::Add, c32, hi_tz);
+                let hi_or_zero = self.emit_select(hi_nz, hi_lane, zero);
+                self.emit_select(lo_nz, lo_tz, hi_or_zero)
+            }
+        };
+        Some(self.emit_dpp_wave_lds_exchange(
+            wave_lds, slot, wave_base, first_lane, wave_size, src_val,
+        ))
+    }
+
     /// Perform the cross-lane `u32` shuffle via either hardware `subgroupShuffle` or
     /// `pg6_wave_lds`, returning `(shuffled_u32, optional_extra_validity_cond)`.
     fn emit_dpp_shuffle_u32(

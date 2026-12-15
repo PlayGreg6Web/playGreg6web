@@ -528,6 +528,7 @@ pub(super) struct DescriptorAnalysis {
     pub(super) inst_samp_keys: BTreeMap<usize, ResourceKey>,
     pub(super) inst_storage_buf_keys: BTreeMap<usize, ResourceKey>,
     pub(super) inst_storage_tex_keys: BTreeMap<usize, ResourceKey>,
+    pub(super) smem_tsharp_defs: BTreeMap<usize, Vec<(u8, ResourceKey, bool)>>,
     pub(super) inst_storage_buf_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_storage_tex_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_tex_dispatches: BTreeMap<usize, StorageDispatch>,

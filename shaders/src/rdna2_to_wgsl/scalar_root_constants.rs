@@ -171,10 +171,10 @@ pub(super) fn detect_vs_uses_instance_index(
                 }
                 let is_unary = (0x180..=0x1FF).contains(op);
                 let is_s0_64 = (is_unary && vop1_is_64_src((*op - 0x180) as u8))
-                    || matches!(*op, 0x020..=0x03F | 0x0A0..=0x0A8 | 0x0B0..=0x0B8 | 0x0E0..=0x0E7 | 0x0F0..=0x0F7 | 0x14C | 0x160 | 0x164 | 0x16E | 0x364 | 0x367 | 0x368);
+                    || matches!(*op, 0x020..=0x03F | 0x0A0..=0x0A8 | 0x0B0..=0x0B8 | 0x0E0..=0x0E7 | 0x0F0..=0x0F7 | 0x14C | 0x160 | 0x164 | 0x16E | 0x280 | 0x367 | 0x368);
                 reads |= *src0 == INSTANCE_ID_SRC || (is_s0_64 && *src0 == INSTANCE_ID_SRC - 1);
                 if !is_unary {
-                    let is_s1_64 = matches!(*op, 0x020..=0x03F | 0x0A0..=0x0A7 | 0x0B0..=0x0B7 | 0x0E0..=0x0E7 | 0x0F0..=0x0F7 | 0x14C | 0x160 | 0x164 | 0x16E | 0x2FF..=0x301 | 0x364 | 0x367);
+                    let is_s1_64 = matches!(*op, 0x020..=0x03F | 0x0A0..=0x0A7 | 0x0B0..=0x0B7 | 0x0E0..=0x0E7 | 0x0F0..=0x0F7 | 0x14C | 0x160 | 0x164 | 0x16E | 0x280 | 0x2FF..=0x301 | 0x367);
                     reads |= *src1 == INSTANCE_ID_SRC || (is_s1_64 && *src1 == INSTANCE_ID_SRC - 1);
                 }
                 if matches!(*op, 0x100 | 0x101 | 0x128..=0x12A | 0x140..=0x165 | 0x16D..=0x171 | 0x178 | 0x340..=0x35F | 0x36D..=0x373 | 0x377 | 0x378) {
@@ -189,7 +189,7 @@ pub(super) fn detect_vs_uses_instance_index(
                 // `v_writelane_b32` (0x361) only writes a per-lane spill slot, leaving `v_3` live.
                 if *op > 0xFF && !matches!(*op, 0x182 | 0x360 | 0x361) {
                     let is_64_dst = (is_unary && vop1_is_64_dst((*op - 0x180) as u8))
-                        || matches!(*op, 0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x2FF..=0x301 | 0x364 | 0x367 | 0x368);
+                        || matches!(*op, 0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x280 | 0x2FF..=0x301 | 0x367 | 0x368);
                     writes |= *vdst == INSTANCE_ID_VGPR
                         || (*op == 0x1E5 && *src0 == INSTANCE_ID_SRC)
                         || (is_64_dst && checked_vgpr_reg(*vdst, 1) == Some(INSTANCE_ID_VGPR));
@@ -641,28 +641,42 @@ fn collect_spill_vgpr_table(active: &[Rdna2Instruction]) -> SpillVgprTable {
             continue;
         }
         match &inst.detail {
-            Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+            Rdna2Detail::Vop1 {
+                op,
+                vdst,
+                src0,
+                literal,
+            } => {
                 if !matches!(*op, 0x00 | 0x1B | 0x41) {
-                    mark_src_vgpr_read(*src0, &mut read_as_vector);
-                    if *op == 0x65 {
+                    let (eff_s0, _, preserves) = decode_vop_ext_operands(*src0, 0, *literal, true);
+                    mark_src_vgpr_read(eff_s0, &mut read_as_vector);
+                    if *op == 0x65 || preserves {
                         read_as_vector[usize::from(*vdst)] = true;
                     }
                 }
             }
-            Rdna2Detail::Vopc { vsrc1, src0, .. } => {
-                mark_src_vgpr_read(*src0, &mut read_as_vector);
-                read_as_vector[usize::from(*vsrc1)] = true;
+            Rdna2Detail::Vopc {
+                vsrc1,
+                src0,
+                literal,
+                ..
+            } => {
+                let (eff_s0, eff_s1, _) = decode_vop_ext_operands(*src0, *vsrc1, *literal, true);
+                mark_src_vgpr_read(eff_s0, &mut read_as_vector);
+                mark_src_vgpr_read(eff_s1, &mut read_as_vector);
             }
             Rdna2Detail::Vop2 {
                 op,
                 vdst,
                 vsrc1,
                 src0,
-                ..
+                literal,
             } => {
-                mark_src_vgpr_read(*src0, &mut read_as_vector);
-                read_as_vector[usize::from(*vsrc1)] = true;
-                if matches!(*op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C) {
+                let (eff_s0, eff_s1, preserves) =
+                    decode_vop_ext_operands(*src0, *vsrc1, *literal, !vop2_is_madk(*op));
+                mark_src_vgpr_read(eff_s0, &mut read_as_vector);
+                mark_src_vgpr_read(eff_s1, &mut read_as_vector);
+                if preserves || matches!(*op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C) {
                     read_as_vector[usize::from(*vdst)] = true;
                 }
             }
@@ -1356,23 +1370,32 @@ fn step_demand_backward(
                 }
             }
         }
-        Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+        Rdna2Detail::Vop1 {
+            op,
+            vdst,
+            src0,
+            literal,
+        } => {
             if matches!(*op, 0x00 | 0x1B | 0x41) {
                 return;
             }
+            let (eff_s0, _, _) = decode_vop_ext_operands(*src0, 0, *literal, true);
             if *op == 0x02 {
                 let sd = *vdst & 0x7F;
                 let needed = state.dst_in_scalar(sd, false) || (sd == 124 && state.scalar_m0);
                 state.kill_reg(sd, false);
                 if needed {
-                    state.add_scalar_src(*src0, false);
+                    state.add_scalar_src(eff_s0, false);
                 }
             } else {
-                state.add_scalar_src(*src0, false);
+                state.add_scalar_src(eff_s0, vop1_is_64_src(*op));
             }
         }
         Rdna2Detail::Vopc {
-            op, src0, literal, ..
+            op,
+            vsrc1,
+            src0,
+            literal,
         } => {
             if let Some(sd) = vopc_sdwab_sdst(*op, *src0, *literal) {
                 state.kill_reg(sd, false);
@@ -1380,13 +1403,24 @@ fn step_demand_backward(
                 // Non-`cmpx` VOPC overwrites `vcc`.
                 state.mask_vcc = false;
             }
-            state.add_scalar_src(*src0, false);
+            let (eff_s0, eff_s1, _) = decode_vop_ext_operands(*src0, *vsrc1, *literal, true);
+            state.add_scalar_src(eff_s0, false);
+            state.add_scalar_src(eff_s1, false);
         }
-        Rdna2Detail::Vop2 { op, src0, .. } => {
+        Rdna2Detail::Vop2 {
+            op,
+            vsrc1,
+            src0,
+            literal,
+            ..
+        } => {
             if matches!(*op, 0x00 | 0x28 | 0x29 | 0x2A) {
                 state.mask_vcc = true;
             }
-            state.add_scalar_src(*src0, false);
+            let (eff_s0, eff_s1, _) =
+                decode_vop_ext_operands(*src0, *vsrc1, *literal, !vop2_is_madk(*op));
+            state.add_scalar_src(eff_s0, false);
+            state.add_scalar_src(eff_s1, false);
         }
         Rdna2Detail::Vop3 {
             op,
@@ -1506,9 +1540,9 @@ fn step_demand_backward(
                 }
                 return;
             }
-            state.add_scalar_src(*src0, *op == 0x364);
+            state.add_scalar_src(*src0, *op == 0x280);
             if !(0x180..=0x1FF).contains(op) {
-                state.add_scalar_src(*src1, matches!(*op, 0x2FF..=0x301 | 0x364));
+                state.add_scalar_src(*src1, matches!(*op, 0x280 | 0x2FF..=0x301));
             }
             if is_vop3_ternary(*op) {
                 if matches!(*op, 0x100 | 0x128..=0x12A) {
@@ -1798,6 +1832,7 @@ pub(super) fn infer_scalar_root_const_blocks(
         vertex_storage_buf_insts,
         smem_rbw_base_sgprs,
         compute_seed_wg_sgprs,
+        None,
         cbv_sources,
         inst_tex_keys,
         inst_samp_keys,
@@ -1821,6 +1856,7 @@ pub(super) fn infer_scalar_root_const_blocks_with_tex_dispatches(
     vertex_storage_buf_insts: &BTreeSet<usize>,
     smem_rbw_base_sgprs: &BTreeSet<u8>,
     compute_seed_wg_sgprs: &[(u8, u32)],
+    compute_seed_tg_size_sgpr: Option<u8>,
     cbv_sources: &BTreeMap<CbvKey, WgslBindingSource>,
     inst_tex_keys: &BTreeMap<usize, ResourceKey>,
     inst_samp_keys: &BTreeMap<usize, ResourceKey>,
@@ -1849,7 +1885,9 @@ pub(super) fn infer_scalar_root_const_blocks_with_tex_dispatches(
                 smem_mask32 |= 1u32 << r;
             }
         }
-        if let Some(tg_size_sgpr) = detect_compute_tg_size_sgpr(active, smem_mask32) {
+        if let Some(tg_size_sgpr) =
+            compute_seed_tg_size_sgpr.or_else(|| detect_compute_tg_size_sgpr(active, smem_mask32))
+        {
             user_limit = user_limit.min(tg_size_sgpr);
         }
     }

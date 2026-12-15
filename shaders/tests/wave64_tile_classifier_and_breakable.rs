@@ -257,3 +257,79 @@ fn wave64_breakable_flag_lowering_preserves_uniformity_for_dpp_and_readlane() {
         out.wgsl
     );
 }
+
+fn enc_sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+    (0b10u32 << 30)
+        | (u32::from(op & 0x7F) << 23)
+        | (u32::from(sdst & 0x7F) << 16)
+        | (u32::from(ssrc1) << 8)
+        | u32::from(ssrc0)
+}
+
+#[test]
+fn wave64_readfirstlane_broadcasts_lane0_after_exec_const_1_via_pg6_wave_lds() {
+    // Mesh-shader prologue pattern: lane 0 computes v5 = v0 >> 7 under `s_mov_b64 exec, 1`,
+    // restores `s_mov_b64 exec, -1`, then broadcasts lane 0's v5 to all 64 lanes via
+    // `v_readfirstlane_b32 s10, v5`. Without `pg6_wave_lds` broadcast, lanes 1..63 read their
+    // unshifted v5 and explode mesh geometry.
+    let mut w = Vec::new();
+    w.push(enc_vop1(0x01, 5, 256)); // v_mov_b32 v5, v0
+    w.push(enc_sop1(0x04, 126, 129)); // s_mov_b64 exec, 1
+    w.push(enc_vop2(0x19, 5, 128 + 7, 5)); // v_lshrrev_b32 v5, 7, v5
+    w.push(enc_sop1(0x04, 126, 193)); // s_mov_b64 exec, -1
+    w.push(enc_vop1(0x02, 10, 256 + 5)); // v_readfirstlane_b32 s10, v5
+    w.push(enc_vop1(0x01, 4, 128)); // v_mov_b32 v4, 0
+    w.push(enc_vop1(0x01, 6, 10)); // v_mov_b32 v6, s10
+    w.extend_from_slice(&enc_ds(0x0D, 0, 0, 4, 6, 0, 0)); // ds_write_b32 v4, v6
+    w.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let mut opts = wave64_lds_opts();
+    opts.workgroup_size = [128, 1, 1];
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&w), &opts)
+        .expect("translation must succeed");
+    assert!(out.naga_validated);
+    validate_wgsl_roundtrip(&out.wgsl);
+    assert!(
+        out.wgsl.contains("pg6_wave_lds"),
+        "v_readfirstlane_b32 must broadcast via pg6_wave_lds in WorkgroupLds mode:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.matches("workgroupBarrier()").count() >= 2,
+        "expected >= 2 workgroupBarrier() calls for pg6_wave_lds readfirstlane exchange:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn wave64_uniform_counted_loop_preserves_uniformity_for_post_loop_lds_barrier() {
+    // Local-exposure histogram pattern (`0x0b4355c5893509fd`):
+    //   ds_write_b32 lds zero -> uniform counted loop (s10 = 0; s10 += 8; s10 < 64) { ds_add_u32 }
+    //   -> ds_read_b32 lds.
+    // Must emit TWO cross-warp workgroupBarrier()s: one before the loop and one AFTER the loop
+    // before `ds_read_b32` so Warp 0 never reads LDS while Warp 1 is still finishing `ds_add_u32`.
+    let mut w = Vec::new();
+    w.push(enc_vop1(0x01, 4, 128)); // v_mov_b32 v4, 0
+    w.push(enc_vop1(0x01, 5, 128)); // v_mov_b32 v5, 0
+    w.extend_from_slice(&enc_ds(0x0D, 0, 0, 4, 5, 0, 0)); // ds_write_b32 v4, v5
+    w.push(enc_sop1(0x03, 10, 128)); // s_mov_b32 s10, 0
+    let loop_hdr = w.len();
+    w.extend_from_slice(&enc_ds(0x00, 0, 0, 4, 0, 0, 0)); // ds_add_u32 v4, v0
+    w.push(enc_sop2(0x00, 10, 10, 128 + 8)); // s_add_u32 s10, s10, 8
+    w.push(enc_sopc(0x0A, 10, 128 + 64)); // s_cmp_lt_u32 s10, 64
+    let br_idx = w.len();
+    w.push(enc_sopp(0x05, branch_simm(br_idx, loop_hdr))); // s_cbranch_scc1 loop_hdr
+    w.extend_from_slice(&enc_ds(0x36, 0, 0, 4, 0, 0, 6)); // ds_read_b32 v6, v4
+    w.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&w), &wave64_lds_opts())
+        .expect("translation must succeed");
+    assert!(out.naga_validated);
+    validate_wgsl_roundtrip(&out.wgsl);
+    let barrier_count = out.wgsl.matches("workgroupBarrier()").count();
+    assert!(
+        barrier_count >= 2,
+        "expected >= 2 workgroupBarrier()s (pre-loop + post-loop before ds_read), got {barrier_count}:\n{}",
+        out.wgsl
+    );
+}

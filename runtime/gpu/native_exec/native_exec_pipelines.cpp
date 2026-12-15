@@ -215,7 +215,15 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
             targets[i].blend = &blends[i];
         }
         const std::string& ep = entry_point_of(*fs, "fragment");
-        fs_resolved = resolve_interstage_fragment_module(vs, *fs, ep);
+        uint32_t out_uint_mask = 0;
+        uint32_t out_sint_mask = 0;
+        for (uint32_t i = 0; i < target_count && i < 32; ++i) {
+            if (tcode[i] == 0) continue;
+            const WgslSampleType st = integer_sample_type_of(tcode[i]);
+            if (st == WgslSampleType::Uint) out_uint_mask |= 1u << i;
+            else if (st == WgslSampleType::Sint) out_sint_mask |= 1u << i;
+        }
+        fs_resolved = resolve_interstage_fragment_module(vs, *fs, ep, nullptr, nullptr, out_uint_mask, out_sint_mask);
         fragment.module = fs_resolved.mod;
         // A target the fragment stage never writes must have writeMask 0 (Dawn validation).
         if (const auto outs = fragment_outputs_of(*fs, ep)) {

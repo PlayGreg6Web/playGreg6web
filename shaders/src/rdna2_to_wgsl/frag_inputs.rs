@@ -130,7 +130,7 @@ fn inst_written_vgpr_mask(inst: &Rdna2Instruction) -> u32 {
                 if *op == 0x1E5 {
                     mask |= src_vgpr_bit(*src0);
                 }
-                if matches!(*op, 0x2FF..=0x301 | 0x364)
+                if matches!(*op, 0x280 | 0x2FF..=0x301)
                     && let Some(hi) = checked_vgpr_reg(*vdst, 1)
                 {
                     mask |= vgpr_bit(hi);

@@ -885,7 +885,9 @@ struct NativeExecutor::Impl {
     ResolvedFragmentStage resolve_interstage_fragment_module(const ShaderEntry& vs, const ShaderEntry& fs,
                                                              const std::string& fep,
                                                              const reflect::StageRecord* vs_refl = nullptr,
-                                                             const reflect::StageRecord* fs_refl = nullptr);
+                                                             const reflect::StageRecord* fs_refl = nullptr,
+                                                             uint32_t out_uint_mask = 0,
+                                                             uint32_t out_sint_mask = 0);
     wgpu::ShaderModule resolve_interstage_vertex_module(const ShaderEntry& vs, const std::string& vep,
                                                         const interstage::StageIoSummary* ps_io);
 
@@ -943,6 +945,7 @@ struct NativeExecutor::Impl {
     wgpu::RenderPipeline rgb9e5_copy_pipeline_for(bool vol);
     void refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encoder* timer = nullptr);
     void note_float_depth_storage_writes(const Encoder& e);
+    bool dispatch_needs_stale_twin_refresh(const Encoder& e) const;
     void record_view_meta(const wgpu::TextureView& v, const wgpu::Texture& t, const wgpu::TextureViewDescriptor* vd);
     wgpu::TextureView texture_view(TextureEntry& t, const GpuTextureViewDesc* d);
 

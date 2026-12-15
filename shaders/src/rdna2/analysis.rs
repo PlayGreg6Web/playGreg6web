@@ -268,7 +268,7 @@ pub fn analyze_instructions(
                     record_sgpr(&mut max_sgpr, *vdst & 0x7F);
                 } else {
                     record_vgpr(&mut max_vgpr, *vdst);
-                    if matches!(*op, 0x2FF..=0x301 | 0x364 | 0x367..=0x368) && *vdst < 255 {
+                    if matches!(*op, 0x280 | 0x2FF..=0x301 | 0x367..=0x368) && *vdst < 255 {
                         record_vgpr(&mut max_vgpr, *vdst + 1);
                     }
                 }

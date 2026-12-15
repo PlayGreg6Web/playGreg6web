@@ -746,11 +746,14 @@ inline bool depth_sample_type_mismatch(uint8_t layout_sample_type, uint8_t forma
 }
 
 // How a depth-format texture is read through a layout entry (`pick_depth_read`).
-//   Direct         the depth view binds as is (depth entry, or unfilterable-float entry)
-//   StencilDirect  a stencil-aspect view binds as is to a uint entry (WebGPU: the stencil aspect's
-//                  sample type is uint, so no copy is needed; D3D12 reads the stencil plane the same way)
-//   Twin*          a color copy of the depth plane (see NativeExecutor::depth_twin)
-//   Dummy          no real read exists; the entry's dummy is bound (counted)
+//   Direct          the depth view binds as is (depth entry, or unfilterable-float entry)
+//   StencilDirect   multisampled stencil-aspect view binds directly to a uint entry
+//   TwinStencilRG8  single-sample 2D stencil-aspect view copied into an rg8uint twin as (s, s, 0, 1):
+//                   D3D12 X24_TYPELESS_G8_UINT / X32_TYPELESS_G8X24_UINT / X16_TYPELESS_G8_UINT puts
+//                   stencil in channel `.y` (G8), whereas WebGPU StencilOnly returns (s, 0, 0, 1).
+//                   Duplicating into `.xy` serves both D3D12 `.y` guest shaders and `.x` readers.
+//   Twin*           a color copy of the depth plane (see NativeExecutor::depth_twin)
+//   Dummy           no real read exists; the entry's dummy is bound (counted)
 enum class DepthRead : uint8_t {
     Dummy = 0,
     Direct,
@@ -760,8 +763,9 @@ enum class DepthRead : uint8_t {
               // depth value is rounded to half precision, 11 bit mantissa)
     TwinU32,  // r32uint: uint entry
     TwinS32,  // r32sint: sint entry
+    TwinStencilRG8,  // rg8uint: (s, s, 0, 1) stencil plane for D3D12 `.y` + WebGPU `.x` parity
 };
-constexpr size_t kDepthReadCount = 7;
+constexpr size_t kDepthReadCount = 8;
 
 // layout_sample_type: the entry's code (0 float, 1 unfilterable-float, 2 depth, 3 sint, 4 uint).
 // aspect: the view's GpuTextureAspect (0 all, 1 depth, 2 stencil). A float entry that is multisampled
@@ -774,9 +778,13 @@ inline DepthRead pick_depth_read(uint8_t layout_sample_type, bool layout_multisa
     const bool has_stencil = format == 47 || format == 49;
     if (layout_sample_type == 0 && layout_multisampled) layout_sample_type = 1;
     // Stencil-aspect view (or an all-aspect view of a stencil-bearing format on a uint entry: D3D12
-    // X24_TYPELESS_G8_UINT): only a uint entry takes the stencil plane, directly.
+    // X24_TYPELESS_G8_UINT): single-sample 2D uses TwinStencilRG8 so `.y` holds stencil; MSAA binds direct.
     const bool stencil_plane = aspect == 2 || (aspect == 0 && has_stencil && layout_sample_type == 4);
-    if (stencil_plane) return has_stencil && layout_sample_type == 4 ? DepthRead::StencilDirect : DepthRead::Dummy;
+    if (stencil_plane) {
+        if (!has_stencil || layout_sample_type != 4) return DepthRead::Dummy;
+        if (sample_count == 1 && dimension == 1 && !layout_multisampled) return DepthRead::TwinStencilRG8;
+        return DepthRead::StencilDirect;
+    }
     if (layout_sample_type == 4)  // depth plane through an integer view: raw stored bits
         return sample_count == 1 && dimension == 1 ? DepthRead::TwinU32 : DepthRead::Dummy;
     switch (layout_sample_type) {
@@ -800,6 +808,15 @@ inline DepthRead pick_depth_read(uint8_t layout_sample_type, bool layout_multisa
 //                 round(d * 65535); depth24plus(-stencil8) -> round(d * 16777215) (24-bit unorm).
 //                 r32sint is the same 32 bits reinterpreted as i32 (a bit-cast, never a value conversion).
 inline std::string depth_twin_wgsl(DepthRead kind, uint8_t src_format) {
+    if (kind == DepthRead::TwinStencilRG8) {
+        return "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+               "  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n"
+               "  return vec4f(p[i], 0.0, 1.0);\n}\n"
+               "@group(0) @binding(0) var src: texture_2d<u32>;\n"
+               "@fragment fn fs(@builtin(position) pos: vec4f) -> @location(0) vec2<u32> {\n"
+               "  let s = textureLoad(src, vec2i(pos.xy), 0).x;\n"
+               "  return vec2<u32>(s, s);\n}\n";
+    }
     std::string raw;
     if (src_format == 45) raw = "u32(round(d * 65535.0))";
     else if (src_format == 46 || src_format == 47) raw = "u32(round(d * 16777215.0))";

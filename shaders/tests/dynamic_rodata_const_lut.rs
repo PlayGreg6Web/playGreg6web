@@ -225,6 +225,15 @@ fn exec_compute_uav(module: &Module, lid_x: u32, uav_words: usize) -> Vec<u32> {
             if primary_uav.is_none() {
                 primary_uav = Some(gh);
             }
+        } else if matches!(gv.space, AddressSpace::WorkGroup) {
+            let len = match module.types[gv.ty].inner {
+                naga::TypeInner::Array {
+                    size: naga::ArraySize::Constant(n),
+                    ..
+                } => n.get() as usize,
+                _ => 256,
+            };
+            storage_bufs.insert(gh, vec![0u32; len]);
         }
     }
 
@@ -468,7 +477,15 @@ fn exec_compute_uav(module: &Module, lid_x: u32, uav_words: usize) -> Vec<u32> {
                             if let Some(buf) = storage_bufs.get_mut(&gh)
                                 && idx < buf.len()
                             {
-                                buf[idx] = val.as_u32();
+                                let v = val.as_u32();
+                                if matches!(module.global_variables[gh].space, AddressSpace::WorkGroup)
+                                {
+                                    // Single-lane evaluator simulates one active lane (`lid_x`) as
+                                    // the first active lane of its wave for `pg6_wave_lds` broadcasts.
+                                    buf.fill(v);
+                                } else {
+                                    buf[idx] = v;
+                                }
                             }
                         }
                         other => panic!("unexpected store ptr: {other:?}"),
@@ -547,6 +564,7 @@ fn exec_compute_uav(module: &Module, lid_x: u32, uav_words: usize) -> Vec<u32> {
                 Statement::Break => return Flow::Break,
                 Statement::Continue => return Flow::Continue,
                 Statement::Return { .. } => return Flow::Return,
+                Statement::ControlBarrier(_) | Statement::MemoryBarrier(_) => {}
                 other => panic!("unsupported stmt in test evaluator: {other:?}"),
             }
         }

@@ -474,6 +474,7 @@ wgpu::TextureFormat NativeExecutor::Impl::twin_format(DepthRead k) {
         case DepthRead::TwinF16: return wgpu::TextureFormat::R16Float;
         case DepthRead::TwinU32: return wgpu::TextureFormat::R32Uint;
         case DepthRead::TwinS32: return wgpu::TextureFormat::R32Sint;
+        case DepthRead::TwinStencilRG8: return wgpu::TextureFormat::RG8Uint;
         default: return wgpu::TextureFormat::R32Float;
     }
 }
@@ -608,7 +609,10 @@ bool NativeExecutor::Impl::twin_read_ahead(const Encoder& e, uint32_t id, Textur
     auto writes = [id](const PassCmd& c) {
         const auto* bp = std::get_if<BeginPassBox>(&c);
         const BeginPassCmd* b = bp ? bp->get() : nullptr;
-        return b && b->has_ds && b->ds.texture_id == id && !b->ds.depth_read_only && b->ds.depth_load_op != 0;
+        if (!b || !b->has_ds || b->ds.texture_id != id) return false;
+        const bool wd = !b->ds.depth_read_only && b->ds.depth_load_op != 0;
+        const bool ws = !b->ds.stencil_read_only && b->ds.stencil_load_op != 0;
+        return wd || ws;
     };
     // A pass that writes the depth itself: only its own reads see the depth before it.
     const bool writer_here = writes(cmds[e.idx]);
@@ -657,7 +661,8 @@ void NativeExecutor::Impl::refresh_depth_twins(wgpu::CommandEncoder& enc, const 
                 for (uint32_t l = 0; l < t.geom.depth_or_layers; ++l) {
                     wgpu::TextureViewDescriptor sv{};
                     sv.dimension = wgpu::TextureViewDimension::e2D;
-                    sv.aspect = wgpu::TextureAspect::DepthOnly;
+                    sv.aspect = k == DepthRead::TwinStencilRG8 ? wgpu::TextureAspect::StencilOnly
+                                                               : wgpu::TextureAspect::DepthOnly;
                     sv.baseMipLevel = m; sv.mipLevelCount = 1;
                     sv.baseArrayLayer = l; sv.arrayLayerCount = 1;
                     wgpu::TextureViewDescriptor dv = sv;

@@ -251,9 +251,9 @@ pub(super) fn classify_swappc_vgpr_reads(
                     | 0x15E..=0x164
                     | 0x187..=0x191
                     | 0x19E..=0x1B5
+                    | 0x280
                     | 0x34B
                     | 0x357
-                    | 0x364
                     | 0x367..=0x369 => ReadKind::Float,
                     0x111..=0x112
                     | 0x118
@@ -321,7 +321,7 @@ pub(super) fn classify_swappc_vgpr_reads(
                     if *op == 0x1E5 && (256..=511).contains(src0) {
                         written.insert((*src0 - 256) as u8);
                     }
-                    if matches!(*op, 0x2FF..=0x301 | 0x364) && *vdst < 255 {
+                    if matches!(*op, 0x280 | 0x2FF..=0x301) && *vdst < 255 {
                         written.insert(*vdst + 1);
                     }
                 }
@@ -885,6 +885,9 @@ pub(super) struct ProgramPlan {
     pub(super) entry_point: String,
     pub(super) workgroup_size: [u32; 3],
     pub(super) compute_seed_wg_sgprs: Vec<(u8, u32)>,
+    /// Optional hardware-seeded compute `TG_SIZE` SGPR (`COMPUTE_PGM_RSRC2.TG_SIZE_EN`).
+    pub(super) compute_seed_tg_size_sgpr: Option<u8>,
+    pub(super) tsharp_dims: super::tsharp_dims::TSharpDimsContext,
     /// Scalar-read console user-data SGPR blocks backed by `RootConstants` uniform bindings (`#663`).
     pub(super) scalar_root_const_blocks: Vec<ScalarRootConstBlock>,
     pub(super) active_inst_count: usize,

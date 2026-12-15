@@ -55,7 +55,8 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
             (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex || cit->second.rgb9e5_twin.tex))
             ++cit->second.depth_gen;
     }
-    if (b.has_ds && !b.ds.depth_read_only && b.ds.depth_load_op != 0) {
+    if (b.has_ds && ((!b.ds.depth_read_only && b.ds.depth_load_op != 0) ||
+                     (!b.ds.stencil_read_only && b.ds.stencil_load_op != 0))) {
         auto wit = textures.find(b.ds.texture_id);
         if (wit != textures.end()) ++wit->second.depth_gen;
     }
@@ -980,6 +981,37 @@ void NativeExecutor::Impl::watch_dispatch_call(Encoder& e, const wgpu::Buffer* i
 
 // The group 0 remap, then the bind groups and buffer aliases, in the order both dispatch kinds need them.
 // False = the dispatch is dropped (blocked binds or compute scope).
+bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) const {
+    if (rgb9e5_twin_sources.empty() && float_depth_twin_sources.empty()) return false;
+    auto reads_any_view = [&](const TextureEntry& t, uint32_t slot) -> bool {
+        for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
+            if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
+            for (const wgpu::BindGroupEntry& en : e.want[g].usage->entries) {
+                if (!en.textureView) continue;
+                for (const TextureEntry::TwinView& tv : t.twin_views)
+                    if (tv.slot == slot && tv.view.Get() == en.textureView.Get()) return true;
+            }
+        }
+        return false;
+    };
+    const uint32_t kRgb9e5Slot = static_cast<uint32_t>(kDepthReadCount) + 2u;
+    for (uint32_t tid : rgb9e5_twin_sources) {
+        auto it = textures.find(tid);
+        if (it == textures.end()) continue;
+        const TextureEntry& t = it->second;
+        if (t.rgb9e5_twin.tex && t.rgb9e5_twin.gen != t.depth_gen && reads_any_view(t, kRgb9e5Slot)) return true;
+    }
+    const uint32_t kFloatDepthSlot = static_cast<uint32_t>(kDepthReadCount) + 1u;
+    for (uint32_t tid : float_depth_twin_sources) {
+        auto it = textures.find(tid);
+        if (it == textures.end()) continue;
+        const TextureEntry& t = it->second;
+        if (t.float_depth_twin.tex && t.float_depth_twin.gen != t.depth_gen && reads_any_view(t, kFloatDepthSlot))
+            return true;
+    }
+    return false;
+}
+
 bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
     remap_before_dispatch(e);
     if (invalid_binds_block(e, true)) return false;
@@ -1001,6 +1033,7 @@ bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
             return false;
         }
     }
+    if (e.cpass && dispatch_needs_stale_twin_refresh(e)) e.end_for_copy();
     e.ensure_compute();
     compute_pass_split_before(e);
     time_split_before(e, true);

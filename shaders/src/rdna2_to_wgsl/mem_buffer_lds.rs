@@ -267,6 +267,7 @@ impl IrEmitter {
         }
         if self.vsharp_fetch_insts.contains(&inst_idx) {
             self.translate_smem_dyn_fetch(op, sdata, soffset, byte_offset);
+            self.try_emit_smem_tsharp_descriptor_words(inst_idx, op, sdata);
             return true;
         }
         if let Some(dwords) = self.rodata_smem_const_loads.get(&inst_idx).cloned() {

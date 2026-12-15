@@ -289,7 +289,7 @@ impl IrEmitter {
         }
     }
 
-    fn emit_atomic_header_load(
+    pub(super) fn emit_atomic_header_load(
         &mut self,
         buf_ptr: Handle<Expression>,
         header_idx: u32,

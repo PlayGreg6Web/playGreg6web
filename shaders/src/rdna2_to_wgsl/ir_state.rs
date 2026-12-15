@@ -147,6 +147,8 @@ pub(super) struct IrEmitter {
     pub(super) stage: ShaderStage,
     pub(super) workgroup_size: [u32; 3],
     pub(super) compute_seed_wg_sgprs: Vec<(u8, u32)>,
+    pub(super) compute_seed_tg_size_sgpr: Option<u8>,
+    pub(super) tsharp_dims: super::tsharp_dims::TSharpDimsContext,
     /// Prologue SGPR seeds loaded from `RootConstants` uniform buffers:
     /// `(sgpr_reg, uniform_global, vec4_index, component_index)`.
     pub(super) scalar_root_const_seeds: Vec<(u8, Handle<GlobalVariable>, u32, u32)>,
@@ -1847,6 +1849,8 @@ impl IrEmitter {
             stage: plan.stage,
             workgroup_size: plan.workgroup_size,
             compute_seed_wg_sgprs: plan.compute_seed_wg_sgprs.clone(),
+            compute_seed_tg_size_sgpr: plan.compute_seed_tg_size_sgpr,
+            tsharp_dims: plan.tsharp_dims.clone(),
             scalar_root_const_seeds,
             func,
             helper_u32_to_f32: None,
@@ -2359,6 +2363,27 @@ impl IrEmitter {
                             self.store_sgpr_u32(reg, comp);
                         }
                     }
+                }
+                // Hardware `TG_SIZE` (`TG_SIZE_EN`): [5:0]=waves, [11:6]=wave_id, [24:20]=wave_id, [31]=first_wave.
+                if let Some(reg) = self.compute_seed_tg_size_sgpr
+                    && self.sgpr_locals.contains_key(&reg)
+                    && !self.scalar_root_const_seeds.iter().any(|&(r, _, _, _)| r == reg)
+                {
+                    let local_idx = self.emit_compute_local_index();
+                    let wsh = if self.is_wave32 { 5u32 } else { 6u32 };
+                    let nw = self.workgroup_size[0].saturating_mul(self.workgroup_size[1]).saturating_mul(self.workgroup_size[2]).max(1).div_ceil(1u32 << wsh) & 0x3F;
+                    let (wsh_l, m6, s6, m5, s20, z, fb, nw_l) = (self.lit_u32(wsh), self.lit_u32(0x3F), self.lit_u32(6), self.lit_u32(0x1F), self.lit_u32(20), self.lit_u32(0), self.lit_u32(0x8000_0000), self.lit_u32(nw));
+                    let wid = self.emit_bin(BinaryOperator::ShiftRight, local_idx, wsh_l);
+                    let w6_lo = self.emit_bin(BinaryOperator::And, wid, m6);
+                    let w6 = self.emit_bin(BinaryOperator::ShiftLeft, w6_lo, s6);
+                    let w20_lo = self.emit_bin(BinaryOperator::And, wid, m5);
+                    let w20 = self.emit_bin(BinaryOperator::ShiftLeft, w20_lo, s20);
+                    let is_first = self.emit_bin(BinaryOperator::Equal, wid, z);
+                    let first = self.emit_select(is_first, fb, z);
+                    let p0 = self.emit_bin(BinaryOperator::InclusiveOr, nw_l, w6);
+                    let p1 = self.emit_bin(BinaryOperator::InclusiveOr, p0, w20);
+                    let packed = self.emit_bin(BinaryOperator::InclusiveOr, p1, first);
+                    self.store_sgpr_u32(reg, packed);
                 }
                 if let (Some(layout), Some(ms_global)) = (self.mesh_output, self.mesh_out_global) {
                     self.emit_mesh_prologue_init(layout, ms_global);

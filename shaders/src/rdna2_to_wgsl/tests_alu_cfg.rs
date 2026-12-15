@@ -2258,7 +2258,7 @@ fn s38_translates_v_add_f64_s_flbit_s_bitset1_s_cmpk_and_v_cvt_pk_u8_f32() {
     words.push(enc_sopk(0x09, 3, 0xFFFF)); // s_cmpk_eq_u32
     words.push(enc_sopk(0x0D, 3, 100)); // s_cmpk_lt_u32
     // v_add_f64 v[4:5], v0, v1
-    words.extend_from_slice(&enc_vop3(0x364, 4, 256 + 0, 256 + 1, 0, false, 0, 0, 0));
+    words.extend_from_slice(&enc_vop3(0x280, 4, 256 + 0, 256 + 1, 0, false, 0, 0, 0));
     // v_cvt_pk_u8_f32 v6, v0, 0, 0
     words.extend_from_slice(&enc_vop3(0x15E, 6, 256 + 0, 128 + 0, 128 + 0, false, 0, 0, 0));
     // v_cvt_pk_u8_f32 v6, v1, 2, v6

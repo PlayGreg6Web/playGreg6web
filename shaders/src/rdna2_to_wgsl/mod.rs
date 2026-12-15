@@ -47,6 +47,7 @@ mod shadow_split;
 mod srv_swizzle;
 mod storage_format_infer;
 mod subgroup_exec;
+mod tsharp_dims;
 mod types;
 mod unresolved_reason;
 mod wgsl_compact;
