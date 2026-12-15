@@ -24,6 +24,8 @@ Capabilities:
 Usage:
   python tools/visual_frame_audit.py <run_or_frames_dir> [--json | --markdown]
   python tools/visual_frame_audit.py --compare <baseline_run> <candidate_run> [--json | --markdown]
+  python tools/visual_frame_audit.py <run> --golden local-data/golden [--expect-checkpoint N]
+      (golden 5-checkpoint verdict, see tools/golden_checkpoints.py; goldens stay local)
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ from typing import Any, Mapping, Sequence
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import golden_checkpoints  # noqa: E402
 import screen_timeline  # noqa: E402
 
 AUDIT_SCHEMA = "playgta6-visual-frame-audit"
@@ -1204,6 +1207,7 @@ def audit_directory(
     sample_stride: int = 1,
     label: str | None = None,
     include_per_frame: bool = False,
+    golden_dir: str | Path | None = None,
     pil_image_mod: Any | None = None,
     _auto_import_pil: bool = True,
     _use_numpy: bool = True,
@@ -1543,6 +1547,20 @@ def audit_directory(
         },
         "warnings": warnings,
     }
+    if golden_dir is not None:
+
+        def golden_thumb(path: Path) -> bytes | None:
+            return _decode_and_thumb_for_audit(
+                path, crop_x=effective_crop_x, auto_crop_hud=False, hide_hud=hide_hud,
+                thumb_size=THUMB_SIZE, pil_mod=resolved_pil,
+            )[1]
+
+        goldens = golden_checkpoints.load_goldens(Path(golden_dir), golden_thumb)
+        if not any(g.checkpoint < golden_checkpoints.WORLD_ID for g in goldens):
+            warnings.append("no local golden refs for checkpoints 1-4; only a world golden can match")
+        report["checkpoints"] = golden_checkpoints.classify_frames(
+            thumbnails, decoded_records, goldens, thumb_width=THUMB_SIZE[0]
+        )
     if include_per_frame:
         report["frames"] = decoded_records
     return sanitize_payload(report)
@@ -1855,6 +1873,8 @@ def format_audit_text(report: Mapping[str, Any]) -> str:
             f"    [{tr['index']}] frame {tr['from_frame']}->{tr['to_frame']} ({ts_str}): "
             f"{tr['kind']} mad={tr['step_mad']} luma {tr['luma_from']}->{tr['luma_to']}"
         )
+    if report.get("checkpoints"):
+        lines.extend("  " + ln for ln in golden_checkpoints.format_checkpoints_text(report["checkpoints"]))
     for w in report.get("warnings") or []:
         lines.append(f"  WARN: {w}")
     return sanitize_text("\n".join(lines))
@@ -1883,6 +1903,8 @@ def format_audit_markdown(report: Mapping[str, Any]) -> str:
         f"| Framing Status / Union Aspect | `{f.get('union_framing_status')}` / {_fmt_num(f.get('union_active_aspect'), digits=4)} |",
         f"| Transitions / Segments | {p.get('transition_count', 0)} / {p.get('segment_count', 0)} |",
     ]
+    if report.get("checkpoints"):
+        lines.extend(golden_checkpoints.format_checkpoints_markdown(report["checkpoints"]))
     return sanitize_text("\n".join(lines))
 
 
@@ -1985,7 +2007,7 @@ def format_compare_markdown(diff: Mapping[str, Any]) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Quantitative console-color, gamma, aspect-ratio, and screen-progression frame audit.",
-        epilog="Exit code: 0 ok, 1 regression (with --compare --fail-on-regression), 2 usage/input error.",
+        epilog="Exit code: 0 ok, 1 regression (--compare --fail-on-regression) or missed checkpoint (--expect-checkpoint), 2 usage/input error.",
     )
     ap.add_argument("target", nargs="?", type=Path, help="run directory or frames directory")
     ap.add_argument(
@@ -2009,6 +2031,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--aspect-tolerance", type=float, default=DEFAULT_ASPECT_TOLERANCE, help="relative aspect tolerance (default 0.06)")
     ap.add_argument("--sample-stride", type=int, default=1, help="pixel sampling stride >= 1 (default 1)")
     ap.add_argument("--per-frame", action="store_true", help="include per-frame numerical metrics in JSON output")
+    ap.add_argument("--golden", type=Path, default=None, metavar="DIR",
+                    help="local golden refs per checkpoint (e.g. local-data/golden; never commit them): "
+                         "adds the 5-checkpoint verdict")
+    ap.add_argument("--expect-checkpoint", type=int, default=None, metavar="N", choices=range(1, 6),
+                    help="with --golden: exit 1 unless checkpoints 1..N were all reached, in order")
     ap.add_argument("--fail-on-regression", action="store_true", help="exit 1 when --compare verdict is REGRESSED")
     ap.add_argument("--json", dest="as_json", action="store_true", help="output JSON")
     ap.add_argument("--markdown", dest="as_markdown", action="store_true", help="output GitHub Markdown")
@@ -2037,6 +2064,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.crop_x < 0:
         print("error: --crop-x must be >= 0", file=sys.stderr)
         return 2
+    if args.expect_checkpoint is not None and args.golden is None:
+        print("error: --expect-checkpoint needs --golden DIR", file=sys.stderr)
+        return 2
+    if args.golden is not None and not args.golden.is_dir():
+        print("error: --golden must be an existing directory", file=sys.stderr)
+        return 2
     if args.interval_sec is not None and (not math.isfinite(args.interval_sec) or args.interval_sec <= 0):
         print("error: --interval-sec must be positive", file=sys.stderr)
         return 2
@@ -2054,6 +2087,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         aspect_tolerance=args.aspect_tolerance,
         sample_stride=args.sample_stride,
         include_per_frame=args.per_frame,
+        golden_dir=args.golden,
     )
 
     try:
@@ -2084,6 +2118,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(format_audit_markdown(report))
         else:
             print(format_audit_text(report))
+        cp = report.get("checkpoints")
+        if args.expect_checkpoint is not None and cp is not None:
+            if cp["highest_contiguous"] < args.expect_checkpoint or not cp["in_order"]:
+                return 1
         return 0
     except (OSError, ValueError) as exc:
         print(f"error: {sanitize_text(str(exc))}", file=sys.stderr)

@@ -498,7 +498,7 @@ test('W350 upgrades swapchain probe to 8-strip grid (2048 bytes) with threshold 
   }
 });
 
-test('W350 falls back cleanly after 3 consecutive mapAsync rejections so splash never hangs permanently', async () => {
+test('S5 disables the probe after 3 consecutive mapAsync rejections without faking first-visible-frame from draws', async () => {
   const { vsHash, fsHash, packBuffer } = createPackBuffer();
   const warnings = [];
   const env = createProbeEnv({
@@ -558,7 +558,8 @@ test('W350 falls back cleanly after 3 consecutive mapAsync rejections so splash 
   assert.equal(processor.firstVisibleFrame, false);
   assert.equal(warnings.length, 0);
 
-  // Error #3: logs sanitized warning ONCE, disables probe, destroys buffer, and fires fallback first-visible-frame!
+  // Error #3: logs sanitized warning ONCE, disables probe, destroys buffer. A broken probe proves
+  // nothing about the pixels, so no first-visible-frame is reported now or on later drawn frames.
   fakeNow = 1600;
   await handler.handleMessage({ cmdBuffer: buildDrawStream(vsHash, fsHash, { includeSetup: false }) });
   await flushMicrotasks();
@@ -566,19 +567,20 @@ test('W350 falls back cleanly after 3 consecutive mapAsync rejections so splash 
   assert.equal(processor.swapchainProbeSupported, false);
   assert.equal(processor.swapchainProbeInFlight, false);
   assert.equal(env.probeBuffers[0].destroyed, true);
-  assert.equal(processor.firstVisibleFrame, true);
-  assert.equal(swapchain.hasVisibleContent, true);
+  assert.equal(processor.firstVisibleFrame, false);
   assert.equal(warnings.length, 1);
   assert.equal(warnings[0].includes('C:\\Users'), false, 'warning must sanitize host paths');
+  assert.ok(warnings[0].includes('unverified'));
 
-  const visMsgs = posted.filter((m) => m.type === 'first-visible-frame');
-  assert.equal(visMsgs.length, 1);
-  assert.equal(visMsgs[0].source, 'swapchain-probe-fallback');
-  assert.equal(visMsgs[0].swapchainProbeErrorCount, 3);
+  fakeNow = 1900;
+  await handler.handleMessage({ cmdBuffer: buildDrawStream(vsHash, fsHash, { includeSetup: false }) });
+  await flushMicrotasks();
+  assert.equal(processor.firstVisibleFrame, false);
+  assert.equal(posted.filter((m) => m.type === 'first-visible-frame').length, 0);
 
-  // Verify gpu-telemetry surfaces probe failure & fallback state cleanly.
-  const snap = buildGpuTelemetrySnapshot(processor, { timestamp: 1650 });
-  assert.equal(snap.firstVisibleFrame, true);
+  // Verify gpu-telemetry surfaces probe failure state cleanly.
+  const snap = buildGpuTelemetrySnapshot(processor, { timestamp: 1950 });
+  assert.equal(snap.firstVisibleFrame, false);
   assert.equal(snap.swapchainProbeCount, 3);
   assert.equal(snap.swapchainProbeInFlight, false);
   assert.equal(snap.swapchainProbeSupported, false);
@@ -590,7 +592,7 @@ test('W350 falls back cleanly after 3 consecutive mapAsync rejections so splash 
   swapchain.destroy();
 });
 
-test('W350 falls back cleanly after 3 consecutive copyTextureToBuffer throws and resets error streak on success', async () => {
+test('S5 disables the probe after 3 consecutive copyTextureToBuffer throws (no fake first-visible-frame) and resets error streak on success', async () => {
   const { vsHash, fsHash, packBuffer } = createPackBuffer();
 
   // 1. Transient errors (< 3) followed by a successful black readback reset consecutive error streak.
@@ -636,7 +638,7 @@ test('W350 falls back cleanly after 3 consecutive copyTextureToBuffer throws and
     processor.destroy();
   }
 
-  // 2. 3 consecutive copyTextureToBuffer throws disable probe and allow frame #3 to emit first-visible-frame.
+  // 2. 3 consecutive copyTextureToBuffer throws disable the probe; frame #3 and later stay unverified.
   {
     const warnings = [];
     const env = createProbeEnv({
@@ -674,8 +676,12 @@ test('W350 falls back cleanly after 3 consecutive copyTextureToBuffer throws and
     assert.equal(processor.swapchainProbeErrorCount, 3);
     assert.equal(processor.swapchainProbeSupported, false);
     assert.equal(env.probeBuffers[0].destroyed, true);
-    assert.equal(processor.firstVisibleFrame, true);
+    assert.equal(processor.firstVisibleFrame, false);
     assert.equal(warnings.length, 1);
+
+    fakeNow = 1900;
+    processor.execute(buildDrawStream(vsHash, fsHash, { includeSetup: false }));
+    assert.equal(processor.firstVisibleFrame, false);
     processor.destroy();
   }
 });

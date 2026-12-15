@@ -41,14 +41,17 @@ class ScriptedCdp:
 
 class LumaSamplerTests(unittest.TestCase):
     def test_sampling_summary_and_csv(self):
-        cdp = ScriptedCdp([sample(2, 5), sample(4, 7), sample(90, 400), sample(7.9, 3), sample(120, 900)])
+        cdp = ScriptedCdp([sample(2, 5), sample(4, 7), sample(90, 400, scene=60), sample(7.9, 3), sample(120, 900, scene=80)])
         sampler = ls.LumaSampler(1.0, threshold=8.0)
+        in_game = {"bootState": {"playabilityState": "IN_GAME"}}
         for t in (0.0, 0.4, 1.0, 2.0, 3.0, 4.0):  # 0.4 is not due yet
-            sampler.tick(t, cdp, {"gpuMemory": {"liveTextures": 2500}} if t >= 2.0 else {})
+            sampler.tick(t, cdp, in_game if t >= 1.0 else {})
         self.assertEqual(cdp.calls, 5)
         self.assertEqual(len(sampler.rows), 5)
+        # IN_GAME at t=1 but that scene is still black: entry waits for real pixels at t=2.
+        self.assertEqual(sampler.in_game_s, 1.0)
         self.assertEqual(sampler.entry_s, 2.0)
-        self.assertEqual(sampler.entry_signal, "live_textures")
+        self.assertEqual(sampler.entry_signal, "in_game_pixels")
         summary = sampler.summary()
         self.assertEqual(summary["samples"], 5)
         # before entry: t=0,1 (both black); after: t=2,3,4 -> 90 no, 7.9 black, 120 no
@@ -60,6 +63,7 @@ class LumaSamplerTests(unittest.TestCase):
         self.assertEqual(summary["variance"]["after_entry"]["median"], 400.0)
         self.assertEqual(summary["hud_mean_median"], 1.0)
         self.assertEqual(summary["scene_mean_median"], 2.0)
+        self.assertEqual(summary["in_game_reported_s"], 1.0)
 
         with tempfile.TemporaryDirectory() as d:
             out = sampler.finalize(Path(d))
@@ -81,21 +85,22 @@ class LumaSamplerTests(unittest.TestCase):
         self.assertIsNone(summary["black_share"]["after_entry"])
         self.assertIsNone(summary["variance"]["after_entry"]["median"])
 
-    def test_world_entry_detection_signals(self):
-        self.assertIsNone(ls.detect_world_entry(None))
-        self.assertIsNone(ls.detect_world_entry({"gpuMemory": {"liveTextures": 1999}}))
-        self.assertEqual(ls.detect_world_entry({"gpuMemory": {"liveTextures": 2000}}), "live_textures")
-        nested = {"diagnostics": {"gpu": {"resources": {"countsByKind": {"texture": 3000, "buffer": 9}}}}}
-        self.assertEqual(ls.detect_world_entry(nested), "live_textures")
-        self.assertIsNone(ls.detect_world_entry({"diagnostics": {"countsByKind": {"buffer": 9000}}}))
-        self.assertEqual(ls.detect_world_entry({"bootState": {"playabilityState": "IN_GAME"}}), "in_game")
-        self.assertIsNone(ls.detect_world_entry({"bootState": {"playabilityState": "MAIN_MENU"}}))
-        # First signal wins; later probes never move the entry time.
+    def test_world_entry_needs_in_game_and_non_black_scene_pixels(self):
+        self.assertFalse(ls.reports_in_game(None))
+        self.assertTrue(ls.reports_in_game({"bootState": {"playabilityState": "IN_GAME"}}))
+        self.assertFalse(ls.reports_in_game({"bootState": {"playabilityState": "MAIN_MENU"}}))
+        self.assertFalse(hasattr(ls, "WORLD_ENTRY_LIVE_TEXTURES"))
+        # Texture counts are no world-entry signal at all, however large.
+        cdp = ScriptedCdp([sample(90, scene=90), sample(1, scene=1), sample(70, scene=50), sample(80, scene=60)])
         sampler = ls.LumaSampler(1.0)
-        sampler.observe_probe({"gpuMemory": {"liveTextures": 10}}, 1.0)
-        sampler.observe_probe({"gpuMemory": {"liveTextures": 5000}}, 2.0)
-        sampler.observe_probe({"bootState": {"playabilityState": "IN_GAME"}}, 3.0)
-        self.assertEqual((sampler.entry_s, sampler.entry_signal), (2.0, "live_textures"))
+        sampler.tick(0.0, cdp, {"gpuMemory": {"liveTextures": 50000}})
+        self.assertIsNone(sampler.entry_s)
+        # IN_GAME with a black scene is not entry either; the first non-black scene after it is.
+        sampler.tick(1.0, cdp, {"bootState": {"playabilityState": "IN_GAME"}})
+        self.assertIsNone(sampler.entry_s)
+        sampler.tick(2.0, cdp, {})
+        sampler.tick(3.0, cdp, {"bootState": {"playabilityState": "IN_GAME"}})
+        self.assertEqual((sampler.in_game_s, sampler.entry_s, sampler.entry_signal), (1.0, 2.0, "in_game_pixels"))
 
     def test_reload_is_counted_and_failed_sample_retries_soon(self):
         cdp = ScriptedCdp([sample(50, doc="a"), rbb.CdpError("Execution context was destroyed"), sample(60, doc="b")])
@@ -177,9 +182,9 @@ class RunBrowserBootIntegrationTests(unittest.TestCase):
                     self.luma_calls += 1
                     if self.luma_calls == 2:
                         raise rbb.CdpError("Execution context was destroyed")
-                    return {"result": {"value": sample(40.0, 50.0, doc="a" if self.luma_calls < 4 else "b")}}
+                    return {"result": {"value": sample(40.0, 50.0, doc="a" if self.luma_calls < 4 else "b", scene=40.0)}}
                 probe = make_sample_probe(presents=3)
-                probe["gpuMemory"] = {"liveTextures": 2600}
+                probe["gpuMemory"] = {"liveTextures": 2600}  # no longer a world-entry signal
                 return {"result": {"value": probe}}
 
             def drain_events(self, timeout=0.0):
@@ -218,7 +223,8 @@ class RunBrowserBootIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(summary["samples"], 3)
         self.assertEqual(len(rows), summary["samples"])
         self.assertEqual((summary["errors"], summary["reloads"]), (1, 1))
-        self.assertEqual(summary["world_entry_signal"], "live_textures")
+        self.assertIsNone(summary["world_entry_signal"])
+        self.assertIsNone(summary["world_entry_s"])
         self.assertEqual(summary["black_share"]["overall"], 0.0)
         self.assertEqual(summary["variance"]["median"], 50.0)
 

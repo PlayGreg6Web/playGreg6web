@@ -6,8 +6,10 @@ the HUD ring (outer band) vs the scene region (centre rectangle). No images are 
 
 Output: `luma.csv` (one row per sample) and a summary dict for the boot report with the black share
 (mean luma < threshold) overall / before / after world entry plus median/p90 variance. World entry is
-the first poll where the telemetry probe shows >= WORLD_ENTRY_LIVE_TEXTURES live textures or
-`playabilityState == IN_GAME`.
+the first sample whose scene region is NOT black (scene mean luma >= threshold) once the telemetry
+probe reports `playabilityState == IN_GAME`: the IN_GAME milestone alone, and resource counts such as
+live textures, never count as reaching the world. The full 5-checkpoint verdict on captured frames
+is `tools/visual_frame_audit.py --golden` (tools/golden_checkpoints.py).
 
 The in-page script is stateless apart from a per-document id, so after a page reload the next sample
 simply re-creates its offscreen canvas (counted in `reloads`); a sample that fails mid-navigation is
@@ -22,16 +24,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 DEFAULT_BLACK_THRESHOLD = 8.0  # mean luma on a 0..255 scale below which a sample counts as black
-WORLD_ENTRY_LIVE_TEXTURES = 2000
 RETRY_S = 0.5
 GRID_W = 48
 GRID_H = 27
 SCENE_MARGIN = 0.15  # scene = centre rectangle inside this margin; HUD = the ring around it
 CSV_FIELDS = ("t_s", "phase", "ok", "mean_luma", "variance", "hud_mean", "scene_mean", "black")
-
-_LIVE_TEXTURE_KEYS = frozenset({"liveTextures", "liveTextureCount", "live_textures", "texturesLive"})
-_PROBE_ROOTS = ("gpuMemory", "diagnostics", "bootState", "rendererMemory")
-_SEARCH_DEPTH = 5
 
 LUMA_SAMPLE_JS = r"""(() => {
   const w = window;
@@ -87,34 +84,13 @@ def _num(value: Any) -> float | None:
     return float(value) if value == value and abs(value) != float("inf") else None
 
 
-def _find_live_textures(node: Any, depth: int = _SEARCH_DEPTH, parent: str = "") -> float | None:
-    if depth < 0 or not isinstance(node, Mapping):
-        return None
-    best: float | None = None
-    for key, val in node.items():
-        found = None
-        if key in _LIVE_TEXTURE_KEYS or (parent == "countsByKind" and key == "texture"):
-            found = _num(val)
-        elif isinstance(val, Mapping):
-            found = _find_live_textures(val, depth - 1, str(key))
-        if found is not None and (best is None or found > best):
-            best = found
-    return best
-
-
-def detect_world_entry(probe: Mapping[str, Any] | None) -> str | None:
-    """Return the entry signal name seen in a telemetry probe, or None."""
+def reports_in_game(probe: Mapping[str, Any] | None) -> bool:
+    """True when a telemetry probe reports the IN_GAME milestone (a precondition, not world entry)."""
     if not isinstance(probe, Mapping):
-        return None
-    for root in _PROBE_ROOTS:
-        tex = _find_live_textures(probe.get(root))
-        if tex is not None and tex >= WORLD_ENTRY_LIVE_TEXTURES:
-            return "live_textures"
+        return False
     boot = probe.get("bootState")
     state = boot.get("playabilityState") if isinstance(boot, Mapping) else None
-    if isinstance(state, str) and state.strip().upper() == "IN_GAME":
-        return "in_game"
-    return None
+    return isinstance(state, str) and state.strip().upper() == "IN_GAME"
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -138,14 +114,13 @@ class LumaSampler:
         self.reloads = 0
         self.entry_s: float | None = None
         self.entry_signal: str | None = None
+        self.in_game_s: float | None = None
         self._next_s = 0.0
         self._doc_id: str | None = None
 
     def observe_probe(self, probe: Mapping[str, Any] | None, t_s: float) -> None:
-        if self.entry_s is None:
-            signal = detect_world_entry(probe)
-            if signal is not None:
-                self.entry_s, self.entry_signal = t_s, signal
+        if self.in_game_s is None and reports_in_game(probe):
+            self.in_game_s = t_s
 
     def _evaluate(self, cdp: Any) -> Any:
         params = {"expression": LUMA_SAMPLE_JS, "returnByValue": True}
@@ -185,6 +160,10 @@ class LumaSampler:
                 "black": (mean < self.threshold) if ok else None,
             }
         )
+        scene = self.rows[-1]["scene_mean"]
+        if ok and self.entry_s is None and self.in_game_s is not None:
+            if (scene if scene is not None else mean) >= self.threshold:
+                self.entry_s, self.entry_signal = t_s, "in_game_pixels"
         return ok
 
     def _phase(self, t_s: float) -> str:
@@ -226,6 +205,7 @@ class LumaSampler:
             "reloads": self.reloads,
             "world_entry_s": None if self.entry_s is None else round(self.entry_s, 3),
             "world_entry_signal": self.entry_signal,
+            "in_game_reported_s": None if self.in_game_s is None else round(self.in_game_s, 3),
             "black_share": {
                 "overall": share(good),
                 "before_entry": share(before),

@@ -2710,8 +2710,8 @@ class WgpuCommandProcessor {
     return this._presentSurface.resolveSwapchainProbeCapability(this, encoder, texture);
   }
 
-  _recordSwapchainProbeError(stage, err, probeTarget = null, opts = null) {
-    return this._presentSurface.recordSwapchainProbeError(this, stage, err, probeTarget, opts);
+  _recordSwapchainProbeError(stage, err) {
+    return this._presentSurface.recordSwapchainProbeError(this, stage, err);
   }
 
   _encodeSwapchainProbeCopies(encoder, texture, probeCap, startMs, summary) {
