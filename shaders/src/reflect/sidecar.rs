@@ -193,14 +193,10 @@ pub enum SidecarBindingSource {
         cbv_index_stride: u32,
     },
     RtArena,
-    /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
     RoPack,
-    /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
     StSpill,
-    /// Sidecar v3 (`version >= 3`) unresolved read-only binding source.
-    Unresolved {
-        reason: Option<String>,
-    },
+    CubeArrayLut,
+    Unresolved { reason: Option<String> },
 }
 
 impl From<WgslBindingSource> for SidecarBindingSource {
@@ -287,6 +283,7 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             },
             WgslBindingSource::RoPack => Self::RoPack,
             WgslBindingSource::StSpill => Self::StSpill,
+            WgslBindingSource::CubeArrayLut => Self::CubeArrayLut,
             // The pack's reflection carries the chain (tools/stage_reflection_sidecar.py); here unresolved.
             WgslBindingSource::IndexChain(_) => Self::Unresolved { reason: Some("dynamic_offset_unbounded".into()) },
             WgslBindingSource::DynHeap(_) => Self::Unresolved { reason: Some("dyn_heap".into()) }, // pack reflection carries it
@@ -516,15 +513,10 @@ impl SidecarBindingSource {
                 }
                 out.push_str("}}");
             }
-            Self::RtArena => {
-                out.push_str("{\"rt_arena\": true}");
-            }
-            Self::RoPack => {
-                out.push_str("{\"ro_pack\": true}");
-            }
-            Self::StSpill => {
-                out.push_str("{\"st_spill\": true}");
-            }
+            Self::RtArena => out.push_str("{\"rt_arena\": true}"),
+            Self::RoPack => out.push_str("{\"ro_pack\": true}"),
+            Self::StSpill => out.push_str("{\"st_spill\": true}"),
+            Self::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
             Self::Unresolved { reason } => {
                 if let Some(label) = reason.as_deref().filter(|r| is_safe_sidecar_label(r)) {
                     out.push_str("{\"unresolved\": ");
@@ -1354,6 +1346,11 @@ impl StageReflectionSidecar {
                             ));
                         }
                     }
+                    SidecarBindingSource::CubeArrayLut => {
+                        if b.kind != SidecarBindingKind::ReadOnlyStorage {
+                            errors.push(format!("stage {hash_hex}: cube_array_lut must be read_only_storage"));
+                        }
+                    }
                     SidecarBindingSource::SamplerHeap {
                         stride,
                         index_shift,
@@ -1858,6 +1855,7 @@ impl StageReflectionSidecar {
                     match &re.source {
                         SidecarBindingSource::RoPack
                         | SidecarBindingSource::StSpill
+                        | SidecarBindingSource::CubeArrayLut
                         | SidecarBindingSource::RtArena
                         | SidecarBindingSource::StaticSampler { .. }
                         | SidecarBindingSource::InlineSampler { .. }
@@ -3086,9 +3084,8 @@ fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBi
     if val.get("ro_pack").and_then(SidecarJson::as_bool) == Some(true) {
         return Ok(SidecarBindingSource::RoPack);
     }
-    if val.get("st_spill").and_then(SidecarJson::as_bool) == Some(true) {
-        return Ok(SidecarBindingSource::StSpill);
-    }
+    if val.get("st_spill").and_then(SidecarJson::as_bool) == Some(true) { return Ok(SidecarBindingSource::StSpill); }
+    if val.get("cube_array_lut").and_then(SidecarJson::as_bool) == Some(true) { return Ok(SidecarBindingSource::CubeArrayLut); }
     if val.get("rt_arena").and_then(SidecarJson::as_bool) == Some(true) {
         return Ok(SidecarBindingSource::RtArena);
     }

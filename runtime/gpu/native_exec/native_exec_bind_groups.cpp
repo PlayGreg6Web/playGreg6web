@@ -1,4 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_bind_groups.cpp
+#include "gpu/cube_array_heap.h"
+#include "gpu/native_exec/cube_array_pack.h"
 #include "gpu/native_exec/native_executor_encoder.h"
 
 namespace playgta6::gpu::native_exec {
@@ -439,6 +441,41 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
     uint64_t seen[4] = {};
     bool view_dim_dummied = false;  // an entry got its dummy: no view of the texture has the entry's dimension
     std::vector<SampleTypeDummy> st_dummies;  // entries that got their dummy for the view's sample type
+    std::optional<CubeArrayPack::Result> cube_pack_res;
+    auto ensure_cube_pack = [&]() -> const CubeArrayPack::Result& {
+        if (!cube_pack_res) {
+            const auto snap = cube_array_heap::CubeHeapRegistry::global().latest();
+            cube_pack_res = cube_array_pack_for(this).ensure_updated(
+                device, queue, snap.get(),
+                [&](const cube_array_heap::CubeHeapSlot& hs, CubePackSource* out) -> bool {
+                    TextureEntry* tp = texture_ids.find(textures, hs.resource_id);
+                    if (!tp || !tp->texture || tp->geom.dimension != 1 || tp->geom.depth_or_layers < 6u) return false;
+                    out->resource_id = hs.resource_id;
+                    out->width = tp->geom.width;
+                    out->height = tp->geom.height;
+                    out->total_mips = std::max<uint32_t>(1u, tp->geom.mips);
+                    out->total_layers = tp->geom.depth_or_layers;
+                    out->base_mip = std::min<uint32_t>(hs.base_mip, out->total_mips - 1u);
+                    const uint32_t rem_mips = out->total_mips - out->base_mip;
+                    out->mip_count = (hs.mip_count == 0u || hs.mip_count == 0xffffu)
+                                         ? rem_mips
+                                         : std::min<uint32_t>(hs.mip_count, rem_mips);
+                    out->base_layer = hs.base_layer;
+                    out->content_gen = tp->depth_gen;
+                    if (tp->geom.format == 14u && hs.dxgi_format == cube_array_heap::kDxgiFormatR9G9B9E5 &&
+                        rgb9e5_twin(hs.resource_id, *tp) && tp->rgb9e5_twin.tex) {
+                        out->texture = tp->rgb9e5_twin.tex;
+                        out->format = wgpu::TextureFormat::RGBA16Float;
+                        out->content_gen = tp->rgb9e5_twin.gen;
+                    } else {
+                        out->texture = tp->texture;
+                        out->format = wgpu_format(tp->geom.format);
+                    }
+                    return out->format != wgpu::TextureFormat::Undefined;
+                });
+        }
+        return *cube_pack_res;
+    };
     for (uint32_t i = 0; i < h.entry_count; ++i) {
         const auto e = read_payload<GpuBindGroupEntry2>(p, 16 + size_t{i} * 48);
         if (e.binding < 256) {
@@ -537,7 +574,39 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
             pe.view = d.view;
             have = true;
         };
-        if (e.resource_id == 0) {
+        if (le && le->kind == 2 && le->view_dim == 5 &&
+            le->storage_format == cube_array_heap::kCubeArrayHeapStorageFormatTag) {
+            const CubeArrayPack::Result& cp = ensure_cube_pack();
+            pe.view = cp.cube_array_view;
+            have = static_cast<bool>(pe.view);
+            if (have) {
+                rec_real = true;
+                rm.kind = WgslBindingKind::Texture;
+                rm.format = 40u;  // Rgba16Float
+                rm.view_dim = 5;
+                rh.view = pe.view;
+            } else {
+                use_dummy(*le);
+            }
+        } else if (le && le->kind == 0 && le->subtype == 2 &&
+                   le->view_dim == cube_array_heap::kCubeArrayLutViewDimTag) {
+            const CubeArrayPack::Result& cp = ensure_cube_pack();
+            pe.buffer = cp.lut_buffer;
+            pe.offset = 0;
+            pe.size = cp.lut_size;
+            have = static_cast<bool>(pe.buffer);
+            if (have) {
+                rec_real = true;
+                rm.kind = WgslBindingKind::ReadOnlyStorage;
+                rm.buffer_usage = 0x80u;  // Storage
+                rm.buffer_offset = 0;
+                rm.buffer_size = cp.lut_size;
+                rm.buffer_total = cp.lut_size;
+                rh.buffer = pe.buffer;
+            } else {
+                use_dummy(*le);
+            }
+        } else if (e.resource_id == 0) {
             if (le) use_dummy(*le);
         } else if (type == 0) {
             if (const BufferEntry* bp = buffer_ids.find(buffers, e.resource_id)) {

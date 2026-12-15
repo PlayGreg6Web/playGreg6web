@@ -225,6 +225,7 @@ fn record_binding_source_user_sgprs(
         | WgslBindingSource::InlineSampler { .. }
         | WgslBindingSource::RoPack
         | WgslBindingSource::StSpill
+        | WgslBindingSource::CubeArrayLut
         | WgslBindingSource::IndexChain(_)
         | WgslBindingSource::DynHeap(_) => {}
     }

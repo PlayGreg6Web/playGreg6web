@@ -1,3 +1,4 @@
+#include "gpu/cube_array_heap.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/buffer_view_format.h"
 #include "gpu/dyn_index_join.h"
@@ -3578,6 +3579,45 @@ BindGroupLookup BindGroupCache::get_or_build(
             }
             if (p.index_chain != 0) {
                 dyn_index::note_draw(chain_outcome);  // once per bind-group lookup (per draw)
+            }
+            if (p.heap_index_source == HeapIndexSource::Constant &&
+                p.register_class == DescriptorRangeType::Srv && heap != nullptr) {
+                // Publish resident cubemap SRVs so NativeExecutor packs `texture_cube_array` + LUT.
+                auto& reg = cube_array_heap::CubeHeapRegistry::global();
+                const uint32_t cap = std::min<uint32_t>(heap->capacity(), cube_array_heap::kMaxScannedHeapSlots);
+                if (slot_source_ != nullptr && slot_source_->reads(*heap)) {
+                    thread_local std::vector<uint8_t> raw_snap;
+                    thread_local std::vector<uint32_t> cand;
+                    if (slot_source_->snapshot(*heap, 0u, cap, &raw_snap) && heap->increment() >= 32u) {
+                        const uint64_t ch = cube_array_heap::hash_cube_tsharp_words(
+                            raw_snap.data(), cap, heap->increment(), &cand);
+                        if (!reg.placed_hash_matches(heap->serial(), ch)) {
+                            std::vector<cube_array_heap::CubeHeapSlot> slots;
+                            slots.reserve(cand.size());
+                            for (uint32_t idx : cand) {
+                                const ViewDescriptor v = slot_source_->view(*heap, idx, DescriptorRangeType::Srv);
+                                if (v.kind == DescriptorKind::Srv && v.resource_id != 0 &&
+                                    (v.dimension == ViewDimension::TextureCube || v.dimension == ViewDimension::TextureCubeArray)) {
+                                    slots.push_back({idx, v.resource_id, v.format, v.first_mip, v.mip_levels, v.first_array_slice});
+                                }
+                            }
+                            reg.publish(heap->serial(), std::move(slots));
+                            reg.mark_placed_scanned(heap->serial(), ch);
+                        }
+                    }
+                } else if (!reg.non_placed_up_to_date(heap->serial(), heap->generation())) {
+                    std::vector<cube_array_heap::CubeHeapSlot> slots;
+                    for (uint32_t idx = 0; idx < cap; ++idx) {
+                        const ViewDescriptor* v = heap->view(idx);
+                        if (v != nullptr && v->kind == DescriptorKind::Srv && v->resource_id != 0 &&
+                            (v->dimension == ViewDimension::TextureCube || v->dimension == ViewDimension::TextureCubeArray)) {
+                            slots.push_back({idx, v->resource_id, v->format, v->first_mip, v->mip_levels, v->first_array_slice});
+                        }
+                    }
+                    reg.publish(heap->serial(), std::move(slots));
+                    reg.mark_non_placed_scanned(heap->serial(), heap->generation());
+                }
+                scratch_key_.push_back(reg.current_generation());
             }
             scratch_heap_slots_.push_back(rs);
         }

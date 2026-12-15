@@ -811,10 +811,9 @@ pub enum WgslBindingSource {
         cbv_index_offset: CbvDwordSource,
         cbv_index_stride: u32,
     },
-    /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
     RoPack,
-    /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
     StSpill,
+    CubeArrayLut,
     /// `{"index_chain": ...}` JSON of a per-draw heap offset chain (`index_chain.rs`, #2419 N4).
     IndexChain(&'static str),
     /// Runtime-owned dynamic descriptor heap view (`@group(3)` bindings 24-26, #2419).
@@ -1138,12 +1137,9 @@ pub(crate) fn write_wgsl_bindings_json(
                     }
                     out.push_str("}}");
                 }
-                WgslBindingSource::RoPack => {
-                    out.push_str("{\"ro_pack\": true}");
-                }
-                WgslBindingSource::StSpill => {
-                    out.push_str("{\"st_spill\": true}");
-                }
+                WgslBindingSource::RoPack => out.push_str("{\"ro_pack\": true}"),
+                WgslBindingSource::StSpill => out.push_str("{\"st_spill\": true}"),
+                WgslBindingSource::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
                 WgslBindingSource::IndexChain(json) => out.push_str(json),
                 WgslBindingSource::DynHeap(part) => { let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str()); }
             }

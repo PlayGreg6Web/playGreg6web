@@ -360,6 +360,7 @@ macro_rules! codec_binding_source {
                     }
                     Self::RoPack => $out.push(15),
                     Self::StSpill => $out.push(16),
+                    Self::CubeArrayLut => $out.push(19),
                     $($own)*
                 }
             }
@@ -403,6 +404,7 @@ macro_rules! codec_binding_source {
                     }
                     15 => Self::RoPack,
                     16 => Self::StSpill,
+                    19 => Self::CubeArrayLut,
                     $($own_dec)*
                     _ => return None,
                 })

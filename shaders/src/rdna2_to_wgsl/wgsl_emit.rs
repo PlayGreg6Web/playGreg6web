@@ -866,11 +866,9 @@ pub fn translate_rdna2_to_wgsl(
     let summary = analyze_instructions(bytes, &instructions);
     let mut plan = plan_program(bytes, &summary, &instructions, options);
     let dyn_plan = if options.dyn_heap { super::dyn_heap::plan_dyn_heap(&plan) } else { None };
-    if dyn_plan.is_some() {
-        let active = &instructions[..plan.active_inst_count];
-        super::dyn_heap::reserve_dyn_sgprs(&mut plan, active);
-    }
     let active = &instructions[..plan.active_inst_count];
+    if dyn_plan.is_some() { super::dyn_heap::reserve_dyn_sgprs(&mut plan, active); }
+    super::cube_array_heap::reserve_sgprs(&mut plan, active);
     if plan.stage == ShaderStage::Compute
         && plan.uses_lds
         && let Some(hw_lds_bytes) = options
@@ -892,6 +890,7 @@ pub fn translate_rdna2_to_wgsl(
 
     let mut emitter = IrEmitter::new(&plan);
     emitter.dyn_heap = dyn_plan;
+    super::cube_array_heap::init(&mut emitter, &plan, active);
     let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));
     let real_block_count = cfg.blocks.iter().filter(|b| !b.synthetic_exit).count();
     let has_branch = active.iter().any(|inst| {

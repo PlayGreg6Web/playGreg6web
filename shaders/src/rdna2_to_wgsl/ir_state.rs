@@ -163,8 +163,8 @@ pub(super) struct IrEmitter {
     pub(super) helper_rt_vec2_f32: Option<Handle<Function>>,
     pub(super) helper_pg6_load32: Option<Handle<Function>>,
     pub(super) helper_pg6_bvh_intersect: Option<Handle<Function>>,
-    /// Dynamic descriptor heap view redirects (`dyn_heap.rs`, #2419; `None` unless enabled).
     pub(super) dyn_heap: Option<super::dyn_heap::DynHeapPlan>,
+    pub(super) cube_array_heap: Option<super::cube_array_heap::CubeArrayHeapPlan>,
     pub(super) vgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     pub(super) sgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
     /// Dedicated per-`(vgpr, lane)` `u32` locals for lossless `v_writelane_b32`/`v_readlane_b32` SGPR spills.
@@ -853,8 +853,9 @@ impl IrEmitter {
             let mut depth_types = super::shadow_split::DepthTypeCache::default();
             let mut samp_ty: Option<Handle<Type>> = None;
             for (idx, &key) in plan.tex_slots.iter().enumerate() {
-                let tex_dim = plan.tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
-                let is_depth = plan.tex_is_depth.contains(&key) && tex_dim.supports_depth();
+                let raw_dim = plan.tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
+                let is_depth = plan.tex_is_depth.contains(&key) && raw_dim.supports_depth();
+                let tex_dim = super::cube_array_heap::effective_tex_dim(key, raw_dim, is_depth, plan.tex_int_types.contains_key(&key));
                 let tex_ty = if is_depth {
                     depth_types.depth_image_type(&mut module, tex_dim)
                 } else {
@@ -1863,7 +1864,7 @@ impl IrEmitter {
             helper_rt_vec2_f32: None,
             helper_pg6_load32: None,
             helper_pg6_bvh_intersect: None,
-            dyn_heap: None,
+            dyn_heap: None, cube_array_heap: None,
             vgpr_locals,
             sgpr_locals,
             lane_spill_locals,

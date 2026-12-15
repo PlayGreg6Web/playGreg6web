@@ -469,6 +469,7 @@ enum class ReflectedSource : uint8_t {
     CbvIndexedResourceHeap,
     LaneIndexedSamplerHeap,  // per-lane index into a window of the heap (lane_*), G62
     LaneIndexedResourceHeap,
+    CubeArrayLut,  // standard WebGPU 1.0 cubemap array slot->layer LUT (pg6_cube_lut)
     Unresolved,  // origin not traced by the translator: bound as the default (version >= 3), G62
 };
 

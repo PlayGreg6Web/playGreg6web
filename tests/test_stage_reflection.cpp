@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "gpu/cube_array_heap.h"
 #include "gpu/pso_cache.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/stage_reflection.h"
@@ -5770,7 +5771,95 @@ void test_mesh_compute_dyn_heap_layout_join() {
     CHECK(report.find("dyn_heap stage: compute only") != std::string::npos);
 }
 
+void test_cube_array_heap_sidecar_join_and_registry() {
+    namespace cah = playgta6::gpu::cube_array_heap;
+    // 1. Parse sidecar JSON with cube-array lane_indexed_resource_heap + cube_array_lut.
+    const char* doc = R"({"schema": "playgta6-stage-reflection", "version": 3, "stages": {
+      "0xfeed0001": {"stage": "fragment", "bindings": [
+        {"group": 0, "binding": 0, "kind": "texture", "view_dimension": "cube-array",
+         "source": {"lane_indexed_resource_heap": {"max_count": 256, "shift": 5, "stride": 32}}},
+        {"group": 0, "binding": 1, "kind": "read_only_storage",
+         "source": {"cube_array_lut": true}},
+        {"group": 0, "binding": 2, "kind": "texture", "view_dimension": "2d",
+         "source": {"lane_indexed_resource_heap": {"max_count": 256, "shift": 5, "stride": 32}}}
+      ]}
+    }})";
+    StageReflectionIndex idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(doc, &idx, &err));
+    CHECK(err.empty());
+    const StageReflection& fs = idx.at(0xfeed0001ull);
+    CHECK(fs.bindings.size() == 3);
+    CHECK(fs.bindings[0].source == ReflectedSource::LaneIndexedResourceHeap);
+    CHECK(fs.bindings[0].view_dimension == GpuTextureViewDimension::CubeArray);
+    CHECK(fs.bindings[1].source == ReflectedSource::CubeArrayLut);
+    CHECK(fs.bindings[1].kind == ReflectedBindingKind::ReadOnlyStorage);
+
+    // 2. Join with standard WebGPU 1.0 (binding_arrays = false):
+    //    - cube-array texture gets kCubeArrayHeapStorageFormatTag on storage_format
+    //    - cube_array_lut gets kCubeArrayLutViewDimTag on view_dimension and stays resolved
+    //    - non-cube 2d lane_indexed_resource_heap stays untagged (storage_format == 0)
+    d3d::RootSignatureDesc rs;
+    rs.flags = 0x400u;  // D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    bridge::PipelineLayoutDesc layout;
+    std::string report;
+    JoinStats stats;
+    JoinOptions opts;
+    opts.binding_arrays = false;
+    CHECK(join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &fs}}, &layout, &report, &stats, opts));
+    CHECK(report.empty());
+    CHECK(stats.unresolved_bindings == 0);
+    CHECK(layout.groups.size() == 1);
+    const bridge::LayoutBinding* b0 = nullptr;
+    const bridge::LayoutBinding* b1 = nullptr;
+    const bridge::LayoutBinding* b2 = nullptr;
+    for (const auto& b : layout.groups[0].bindings) {
+        if (b.entry.binding == 0) b0 = &b;
+        if (b.entry.binding == 1) b1 = &b;
+        if (b.entry.binding == 2) b2 = &b;
+    }
+    CHECK(b0 != nullptr && b0->entry.view_dimension == static_cast<std::uint8_t>(GpuTextureViewDimension::CubeArray) &&
+          b0->entry.storage_format == cah::kCubeArrayHeapStorageFormatTag);
+    CHECK(b1 != nullptr && b1->entry.type == static_cast<std::uint8_t>(GpuBindingLayoutType::Buffer) &&
+          b1->entry.binding_type == static_cast<std::uint8_t>(GpuBufferBindingType::ReadOnlyStorage) &&
+          b1->entry.view_dimension == cah::kCubeArrayLutViewDimTag &&
+          b1->join.shader_register == UINT32_MAX);
+    CHECK(b2 != nullptr && b2->entry.storage_format == 0u);
+
+    // 3. GFX10 cube T# filter + CubeHeapRegistry dedup / generation monotonicity.
+    std::uint32_t words[16] = {};
+    // Slot 0: ImageType::Tex2D (9), plausible_image (w2 >> 30 == 2)
+    words[2] = (2u << 30);
+    words[3] = (9u << 28);
+    // Slot 1: ImageType::Cube (11), plausible_image (w2 >> 30 == 2)
+    words[8 + 0] = 0x100u;
+    words[8 + 2] = (2u << 30);
+    words[8 + 3] = (11u << 28);
+    std::vector<std::uint32_t> candidates;
+    const std::uint64_t h1 = cah::hash_cube_tsharp_words(
+        reinterpret_cast<const std::uint8_t*>(words), 2u, 32u, &candidates);
+    CHECK(h1 != 0u && candidates.size() == 1u && candidates[0] == 1u);
+
+    cah::CubeHeapRegistry::global().reset();
+    std::vector<cah::CubeHeapSlot> slots;
+    slots.push_back(cah::CubeHeapSlot{7u, 1001u, 10u, 0u, 8u, 0u});
+    slots.push_back(cah::CubeHeapSlot{42u, 1002u, 10u, 0u, 8u, 0u});
+    const std::uint64_t gen1 = cah::CubeHeapRegistry::global().publish(1u, slots);
+    auto snap1 = cah::CubeHeapRegistry::global().latest();
+    CHECK(snap1 != nullptr && snap1->generation == gen1 && snap1->max_slot == 42u && snap1->slots.size() == 2u);
+    // Identical publish must deduplicate and keep the same generation.
+    const std::uint64_t gen2 = cah::CubeHeapRegistry::global().publish(1u, slots);
+    CHECK(gen2 == gen1);
+    // Changing a slot must advance generation.
+    slots.push_back(cah::CubeHeapSlot{99u, 1003u, 95u, 0u, 9u, 0u});
+    const std::uint64_t gen3 = cah::CubeHeapRegistry::global().publish(1u, slots);
+    auto snap3 = cah::CubeHeapRegistry::global().latest();
+    CHECK(gen3 == gen1 + 1u && snap3 != nullptr && snap3->max_slot == 99u && snap3->slots.size() == 3u);
+    cah::CubeHeapRegistry::global().reset();
+}
+
 int main() {
+    test_cube_array_heap_sidecar_join_and_registry();
     test_mesh_compute_dyn_heap_layout_join();
     test_cbv2_index_offset_parse_join_and_eval();
     test_3d_compute_ro_pack_st_spill_stride1_and_dedup_parity();

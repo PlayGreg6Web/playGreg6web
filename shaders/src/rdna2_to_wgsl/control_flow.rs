@@ -15,7 +15,7 @@ use crate::rdna2_cfg::{
 
 use super::breakable_lds::{
     MAX_FLAG_BREAKABLE_SITES, classify_lds_hazard_access, count_local_breaks,
-    is_uniform_exit_loop, node_has_lds_access,
+    find_ngg_alloc_handshake_barriers, is_uniform_exit_loop, node_has_lds_access,
 };
 use super::dpp::is_dpp_src0;
 use super::exec_dataflow::{
@@ -159,7 +159,10 @@ impl IrEmitter {
                 soffset,
                 offset,
                 ..
-            } => self.translate_smem(inst_idx, *op, *sdata, *sbase, *soffset, *offset),
+            } => {
+                self.record_cube_array_tsharp_fetch(inst_idx, *op, *sdata, *soffset, *offset);
+                self.translate_smem(inst_idx, *op, *sdata, *sbase, *soffset, *offset)
+            }
             Rdna2Detail::Vop1 {
                 op,
                 vdst,
@@ -308,6 +311,11 @@ impl IrEmitter {
                         inst_idx, *op, *dim, *a16, *glc, *nsize, *vaddr, nsa_vaddrs, *vdata,
                         *srsrc,
                     )
+                } else if let Some(handled) = self.try_translate_cube_array_heap_mimg(
+                    inst_idx, *op, *dmask, *dim, *a16, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
+                    *srsrc, *ssamp,
+                ) {
+                    handled
                 } else {
                     self.translate_mimg(
                         inst_idx, *op, *dmask, *dim, *a16, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
@@ -625,6 +633,7 @@ impl IrEmitter {
         id: BlockId,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
+        ngg_handshake_barriers: &BTreeSet<usize>,
         exec_cfg: &ExecCfgAnalysis,
         exec_state: &mut ExecFlowState,
     ) {
@@ -715,6 +724,15 @@ impl IrEmitter {
                 }
             }
             if let Some(inst) = insts.get(idx) {
+                if ngg_handshake_barriers.contains(&idx) {
+                    self.translated_op_count += 1;
+                    self.note_comments.push(format!(
+                        "// note [0x{:04x}] s_barrier: GFX10.3 NGG MSG_GS_ALLOC_REQ dummy-export handshake (serialized before top-level s_barrier)",
+                        inst.offset
+                    ));
+                    idx += 1;
+                    continue;
+                }
                 self.translate_instruction(idx, inst);
                 transfer_exec_inst(exec_state, inst, subgroups_active, wave_lane_exec);
                 self.sync_exec_state(*exec_state);
@@ -754,9 +772,15 @@ impl IrEmitter {
             self.store_local(sel, zero);
             sel
         });
+        let ngg_handshake_barriers = if self.stage == ShaderStage::Compute && self.mesh_output.is_some() {
+            find_ngg_alloc_handshake_barriers(node, cfg, insts)
+        } else {
+            BTreeSet::new()
+        };
         let locals = CfLocals {
             budget: shared_budget,
             sel,
+            ngg_handshake_barriers: &ngg_handshake_barriers,
         };
         let exec_cfg = ExecCfgAnalysis::analyze(
             cfg,
@@ -799,7 +823,7 @@ impl IrEmitter {
         node: &StructuredNode,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
-        locals: CfLocals,
+        locals: CfLocals<'_>,
         exec_cfg: &ExecCfgAnalysis,
         exec_state: &mut ExecFlowState,
     ) {
@@ -825,7 +849,14 @@ impl IrEmitter {
         }
         match node {
             StructuredNode::Block(id) => {
-                self.lower_basic_block(*id, cfg, insts, exec_cfg, exec_state);
+                self.lower_basic_block(
+                    *id,
+                    cfg,
+                    insts,
+                    locals.ngg_handshake_barriers,
+                    exec_cfg,
+                    exec_state,
+                );
             }
             StructuredNode::Seq(nodes) => {
                 for n in nodes {
@@ -1183,7 +1214,15 @@ impl IrEmitter {
                         case_state.exec_known_one = true;
                     }
                     s.sync_exec_state(case_state);
-                    s.lower_basic_block(id, cfg, insts, exec_cfg, &mut case_state);
+                    let no_ngg_barriers = BTreeSet::new();
+                    s.lower_basic_block(
+                        id,
+                        cfg,
+                        insts,
+                        &no_ngg_barriers,
+                        exec_cfg,
+                        &mut case_state,
+                    );
                     if s.body_terminated() {
                         return;
                     }
@@ -1320,9 +1359,11 @@ impl IrEmitter {
 
 /// Function-scope control-flow locals shared by every structured construct.
 #[derive(Clone, Copy)]
-pub(super) struct CfLocals {
+pub(super) struct CfLocals<'a> {
     /// Shared loop iteration budget (when the tree has more than one loop).
     pub(super) budget: Option<Handle<LocalVariable>>,
     /// Multi-level exit selector (when the tree uses one).
     pub(super) sel: Option<Handle<LocalVariable>>,
+    /// GFX10.3 NGG `MSG_GS_ALLOC_REQ` dummy-export handshake `s_barrier` instruction indices.
+    pub(super) ngg_handshake_barriers: &'a BTreeSet<usize>,
 }

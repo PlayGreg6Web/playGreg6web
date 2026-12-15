@@ -20,6 +20,7 @@ mod alu_vector;
 mod breakable_lds;
 mod compute_tgid;
 mod control_flow;
+mod cube_array_heap;
 mod dpp;
 mod exec_dataflow;
 mod exec_predication;

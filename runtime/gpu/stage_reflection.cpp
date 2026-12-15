@@ -1,6 +1,7 @@
 #include "gpu/stage_reflection.h"
 
 #include "gpu/descriptor_words.h"
+#include "gpu/cube_array_heap.h"
 #include "gpu/dyn_heap_arena.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/ro_pack_bridge.h"
@@ -1084,9 +1085,7 @@ struct ParsedSource {
     bool is_null = false;
     size_t member_count = 0;
 
-    bool rt_arena = false;
-    bool ro_pack = false;
-    bool st_spill = false;
+    bool rt_arena = false; bool ro_pack = false; bool st_spill = false; bool cube_array_lut = false;
     uint8_t dyn_heap_part = 0;  // 1 meta, 2 arena, 3 ctx (bindings 24..26); 0 none / unknown
 
     bool has_sampler_heap = false;
@@ -1466,20 +1465,13 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                 return true;
             }
             if (key == "ro_pack" && (seen & (1u << 14)) == 0) {
-                seen |= (1u << 14);
-                if (!rd.read_bool_field(depth + 1, &src->ro_pack)) {
-                    *syn = true;
-                    return false;
-                }
-                return true;
+                seen |= (1u << 14); if (!rd.read_bool_field(depth + 1, &src->ro_pack)) { *syn = true; return false; } return true;
             }
             if (key == "st_spill" && (seen & (1u << 15)) == 0) {
-                seen |= (1u << 15);
-                if (!rd.read_bool_field(depth + 1, &src->st_spill)) {
-                    *syn = true;
-                    return false;
-                }
-                return true;
+                seen |= (1u << 15); if (!rd.read_bool_field(depth + 1, &src->st_spill)) { *syn = true; return false; } return true;
+            }
+            if (key == "cube_array_lut" && (seen & (1u << 18)) == 0) {
+                seen |= (1u << 18); if (!rd.read_bool_field(depth + 1, &src->cube_array_lut)) { *syn = true; return false; } return true;
             }
             if (key == "sampler_heap" && (seen & (1u << 6)) == 0) {
                 seen |= (1u << 6);
@@ -1634,6 +1626,10 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
 }
 
 bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, ReflectedBinding* r, std::string* err) {
+    if (psrc.cube_array_lut) {
+        if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::ReadOnlyStorage) { *err = "cube_array_lut must stand alone on read_only_storage"; return false; }
+        r->source = ReflectedSource::CubeArrayLut; return true;
+    }
     if (psrc.has_index_chain) {  // a dynamic_offset_unbounded texture / sampler with its index chain
         if (version < kStageReflectionVersionUnresolved || psrc.member_count != 1 ||
             (r->kind != ReflectedBindingKind::Texture && r->kind != ReflectedBindingKind::Sampler &&
@@ -4113,6 +4109,9 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                     is_unresolved = false;
                 }
             }
+        } else if (b.source == ReflectedSource::CubeArrayLut) {
+            if (b.kind != ReflectedBindingKind::ReadOnlyStorage) { fail(b, "cube_array_lut must be read_only_storage"); continue; }
+            cls = d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex;
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
             const d3d::StaticSamplerDesc* ss = d3d::pick_static_sampler(
@@ -4293,6 +4292,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 case ReflectedSource::SamplerHeap:
                 case ReflectedSource::ResourceHeap:
                 case ReflectedSource::InlineSampler:
+                case ReflectedSource::CubeArrayLut:
                 case ReflectedSource::CbvIndexedSamplerHeap:
                 case ReflectedSource::CbvIndexedResourceHeap:
                 case ReflectedSource::LaneIndexedSamplerHeap:
@@ -4332,15 +4332,14 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             case ReflectedBindingKind::ReadOnlyStorage:
                 lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
                 lb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
-                lb.entry.min_binding_size = b.min_binding_size;
-                break;
+                if (b.source == ReflectedSource::CubeArrayLut) lb.entry.view_dimension = cube_array_heap::kCubeArrayLutViewDimTag;
+                lb.entry.min_binding_size = b.min_binding_size; break;
             case ReflectedBindingKind::Texture:
                 lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
                 lb.entry.binding_type = static_cast<uint8_t>(b.sample_type);
                 lb.entry.view_dimension = static_cast<uint8_t>(b.view_dimension);
-                if (b.multisampled) {
-                    lb.entry.flags |= GpuBindGroupLayoutEntryFlags::Multisampled;
-                }
+                if (is_lane_scalar && b.view_dimension == GpuTextureViewDimension::CubeArray) lb.entry.storage_format = cube_array_heap::kCubeArrayHeapStorageFormatTag;
+                if (b.multisampled) lb.entry.flags |= GpuBindGroupLayoutEntryFlags::Multisampled;
                 break;
             case ReflectedBindingKind::StorageTexture:
                 if (b.storage_format == 0) {
@@ -4621,6 +4620,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                         break;
                     case ReflectedSource::StaticSampler:
                     case ReflectedSource::InlineSampler:
+                case ReflectedSource::CubeArrayLut:
                     case ReflectedSource::Unresolved:
                         break;
                 }

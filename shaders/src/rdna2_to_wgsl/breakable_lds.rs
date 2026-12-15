@@ -10,9 +10,11 @@
 //!    un-barriered LDS write/atomic -> read/atomic hazards emit a minimal top-level uniform
 //!    `workgroupBarrier()`.
 
+use std::collections::BTreeSet;
+
 use naga::{BinaryOperator, Expression, Handle, LocalVariable, Statement, UnaryOperator};
 
-use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
+use crate::rdna2::{Rdna2Detail, Rdna2Instruction, SENDMSG_ID_GS_ALLOC_REQ, sendmsg_id};
 use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, StructuredNode};
 
 use super::control_flow::CfLocals;
@@ -399,6 +401,259 @@ pub(super) fn node_has_lds_access(
     false
 }
 
+/// Identifies GFX10.3 NGG/Mesh `s_barrier` instructions that sit solely inside a
+/// `MSG_GS_ALLOC_REQ`-guarded dummy-export branch immediately before a workgroup-uniform
+/// `s_barrier`.
+///
+/// On AMD RDNA2 GFX10.3 mesh shaders, DXC emits:
+/// ```text
+///   if (lane == 0) {
+///       s_sendmsg(MSG_GS_ALLOC_REQ)
+///       if (empty_meshlet) {
+///           s_barrier           // hardware wait for GS_ALLOC_REQ ack before dummy exp
+///           v_bfrev_b32 ...
+///           exp pos0 off, ...
+///           exp prim ..., done
+///       }
+///   }
+///   s_barrier                   // workgroup-uniform barrier
+/// ```
+/// Under WGSL §16.4, a `workgroupBarrier()` inside the doubly-nested lane-0 branch is
+/// non-uniform and previously had to be dropped (`dropped_unproven: 1`). In our `ms_out` compute
+/// emulation, `MSG_GS_ALLOC_REQ` and the dummy `exp` both write `ms_out` synchronously on lane 0
+/// with no cross-thread LDS/storage access before the immediately following workgroup-uniform
+/// `s_barrier`, so the inner NGG hardware handshake barrier is a sound no-op while the outer
+/// workgroup-uniform `s_barrier` remains intact.
+pub(super) fn find_ngg_alloc_handshake_barriers(
+    root: &StructuredNode,
+    cfg: &ControlFlowGraph,
+    insts: &[Rdna2Instruction],
+) -> BTreeSet<usize> {
+    fn is_benign_preamble_inst(inst: &Rdna2Instruction) -> bool {
+        if inst.truncated {
+            return false;
+        }
+        match inst.detail {
+            Rdna2Detail::Sopp { op, .. } => matches!(
+                op,
+                0x00 | 0x0C | 0x0D | 0x0E | 0x0F | 0x13 | 0x14 | 0x15 | 0x16 | 0x20 | 0x21 | 0x23
+            ),
+            // EXEC mask restore (`s_mov_b32/b64 exec, ...` / `s_or_b32/b64 exec, ...`).
+            Rdna2Detail::Sop1 { op, sdst, .. } => matches!(op, 0x03 | 0x04) && sdst == 126,
+            Rdna2Detail::Sop2 { sdst, .. } => sdst == 126,
+            _ => false,
+        }
+    }
+
+    fn first_block_has_leading_barrier(
+        node: &StructuredNode,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+    ) -> bool {
+        match node {
+            StructuredNode::Block(id) => {
+                let Some(block) = cfg.blocks.get(*id) else {
+                    return false;
+                };
+                for idx in block.instr_range.clone() {
+                    let Some(inst) = insts.get(idx) else {
+                        return false;
+                    };
+                    if !inst.truncated && matches!(inst.detail, Rdna2Detail::Sopp { op: 0x0A, .. }) {
+                        return true;
+                    }
+                    if !is_benign_preamble_inst(inst) {
+                        return false;
+                    }
+                }
+                false
+            }
+            StructuredNode::Seq(nodes) => nodes
+                .first()
+                .is_some_and(|n| first_block_has_leading_barrier(n, cfg, insts)),
+            _ => false,
+        }
+    }
+
+    fn block_ends_with_gs_alloc_req(
+        id: BlockId,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+    ) -> bool {
+        let Some(block) = cfg.blocks.get(id) else {
+            return false;
+        };
+        let mut saw_alloc = false;
+        for idx in block.instr_range.clone() {
+            let Some(inst) = insts.get(idx) else {
+                return false;
+            };
+            if inst.truncated {
+                return false;
+            }
+            if matches!(
+                inst.detail,
+                Rdna2Detail::Sopp { op: 0x10 | 0x11, simm16, .. }
+                    if sendmsg_id(simm16) == SENDMSG_ID_GS_ALLOC_REQ
+            ) {
+                saw_alloc = true;
+                continue;
+            }
+            if saw_alloc {
+                // Only benign waits/nops/branches may follow GS_ALLOC_REQ before the dummy-exp if.
+                let ok_after = matches!(
+                    inst.detail,
+                    Rdna2Detail::Sopp { op, .. }
+                        if matches!(op, 0x00 | 0x02 | 0x04..=0x09 | 0x0C | 0x0E | 0x21 | 0x23)
+                );
+                if !ok_after {
+                    return false;
+                }
+            }
+        }
+        saw_alloc
+    }
+
+    fn collect_pure_dummy_exp_barriers(
+        node: &StructuredNode,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+        out: &mut Vec<usize>,
+    ) -> bool {
+        let StructuredNode::Block(id) = *node else {
+            return false;
+        };
+        let Some(block) = cfg.blocks.get(id) else {
+            return false;
+        };
+        let mut saw_exp = false;
+        for idx in block.instr_range.clone() {
+            let Some(inst) = insts.get(idx) else {
+                return false;
+            };
+            if inst.truncated {
+                return false;
+            }
+            match inst.detail {
+                Rdna2Detail::Sopp { op: 0x0A, .. } => out.push(idx),
+                Rdna2Detail::Exp { .. } => saw_exp = true,
+                Rdna2Detail::Sopp { op, .. }
+                    if matches!(
+                        op,
+                        0x00 | 0x02 | 0x04..=0x09 | 0x0C | 0x0D | 0x0E | 0x20 | 0x21 | 0x23
+                    ) => {}
+                Rdna2Detail::Sop1 { .. }
+                | Rdna2Detail::Sop2 { .. }
+                | Rdna2Detail::Sopk { .. }
+                | Rdna2Detail::Sopc { .. }
+                | Rdna2Detail::Vop1 { .. }
+                | Rdna2Detail::Vop2 { .. }
+                | Rdna2Detail::Vop3 { .. }
+                | Rdna2Detail::Vop3P { .. }
+                | Rdna2Detail::Vopc { .. } => {}
+                _ => return false,
+            }
+        }
+        saw_exp && !out.is_empty()
+    }
+
+    fn inspect_alloc_arm(
+        arm: &StructuredNode,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+        out: &mut BTreeSet<usize>,
+    ) {
+        let StructuredNode::Seq(inner) = arm else {
+            return;
+        };
+        for j in 0..inner.len().saturating_sub(1) {
+            let StructuredNode::Block(alloc_bid) = inner[j] else {
+                continue;
+            };
+            if !block_ends_with_gs_alloc_req(alloc_bid, cfg, insts) {
+                continue;
+            }
+            let StructuredNode::If {
+                then_branch,
+                else_branch,
+                ..
+            } = &inner[j + 1]
+            else {
+                continue;
+            };
+            // Ensure no LDS/memory trailing siblings exist after the dummy-exp branch inside the
+            // outer `if (lane == 0)`.
+            let tail_clean = inner[j + 2..].iter().all(|tail| {
+                matches!(tail, StructuredNode::Block(bid)
+                    if cfg.blocks.get(*bid).is_some_and(|b| {
+                        b.instr_range.clone().all(|k| {
+                            insts.get(k).is_some_and(is_benign_preamble_inst)
+                        })
+                    }))
+            });
+            if !tail_clean {
+                continue;
+            }
+            if else_branch.is_none() {
+                let mut found = Vec::new();
+                if collect_pure_dummy_exp_barriers(then_branch, cfg, insts, &mut found) {
+                    out.extend(found);
+                }
+            }
+        }
+    }
+
+    fn visit(
+        node: &StructuredNode,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+        out: &mut BTreeSet<usize>,
+    ) {
+        match node {
+            StructuredNode::Seq(nodes) => {
+                for i in 0..nodes.len().saturating_sub(1) {
+                    if let StructuredNode::If {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } = &nodes[i]
+                        && first_block_has_leading_barrier(&nodes[i + 1], cfg, insts)
+                    {
+                        if else_branch.is_none() {
+                            inspect_alloc_arm(then_branch, cfg, insts, out);
+                        } else if let Some(eb) = else_branch {
+                            inspect_alloc_arm(then_branch, cfg, insts, out);
+                            inspect_alloc_arm(eb, cfg, insts, out);
+                        }
+                    }
+                }
+                for n in nodes {
+                    visit(n, cfg, insts, out);
+                }
+            }
+            StructuredNode::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                visit(then_branch, cfg, insts, out);
+                if let Some(eb) = else_branch {
+                    visit(eb, cfg, insts, out);
+                }
+            }
+            StructuredNode::Loop { body } | StructuredNode::Breakable { body } => {
+                visit(body, cfg, insts, out);
+            }
+            StructuredNode::IfSel { then_branch, .. } => visit(then_branch, cfg, insts, out),
+            _ => {}
+        }
+    }
+
+    let mut out = BTreeSet::new();
+    visit(root, cfg, insts, &mut out);
+    out
+}
+
 /// Count `StructuredNode::Break` leaves targeting the immediately enclosing `Breakable`
 /// (does not descend into nested `Loop`, `Breakable`, or `Dispatch` constructs).
 pub(super) fn count_local_breaks(node: &StructuredNode) -> usize {
@@ -435,7 +690,7 @@ impl IrEmitter {
         brk: Handle<LocalVariable>,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
-        locals: CfLocals,
+        locals: CfLocals<'_>,
         exec_cfg: &ExecCfgAnalysis,
         exec_state: &mut ExecFlowState,
     ) {
@@ -565,7 +820,7 @@ impl IrEmitter {
         brk: Handle<LocalVariable>,
         cfg: &ControlFlowGraph,
         insts: &[Rdna2Instruction],
-        locals: CfLocals,
+        locals: CfLocals<'_>,
         exec_cfg: &ExecCfgAnalysis,
         exec_state: &mut ExecFlowState,
     ) {
