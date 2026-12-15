@@ -50,6 +50,8 @@ mod ro_direct;
 mod ro_pack;
 #[path = "binding_pack_root_phase.rs"]
 mod root_phase;
+#[path = "binding_pack_sampler.rs"]
+mod sampler;
 #[path = "binding_pack_st_spill.rs"]
 mod st_spill;
 #[path = "binding_pack_trim_st.rs"]
@@ -541,6 +543,18 @@ pub fn compact_module_bindings_with_packs(
     );
     stats.duplicate_bindings_folded += unres_folded;
     stats.cbv_merged_into_storage += unres_cbv_merged;
+
+    // Step 4c: When samplers still exceed `limits.max_samplers` (WebGPU/D3D12 hard cap = 16),
+    // losslessly compact equivalent/usage-invariant `InlineSampler` bindings (exact S# state,
+    // cube-only address-mode invariance, integer-LOD mipmap-filter invariance, and WebGPU 1.0
+    // effective descriptor equivalence).
+    stats.duplicate_bindings_folded += sampler::compact_over_limit_inline_samplers(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        limits,
+    );
 
     // Step 5: Post-compaction uniform -> read-only-storage spillover (#2340) across vertex,
     // fragment, and compute stages. Iterates when post-promotion deduplication frees more storage
