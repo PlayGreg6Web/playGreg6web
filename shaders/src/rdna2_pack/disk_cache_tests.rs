@@ -112,6 +112,15 @@ fn hint_option_and_code_changes_change_the_key() {
 
     let native = Rdna2TranslateOptions { dyn_heap: true, ..compute_opts() };
     assert_ne!(base, cache.key(&bytes, &native, None, None, None));
+    // ROADMAP S4: IR-opt bisect settings must not share cached outputs.
+    let mut no_opt = compute_opts();
+    no_opt.bisect.ir_opt.disable_all = true;
+    let mut no_hoist = compute_opts();
+    no_hoist.bisect.ir_opt.disabled_passes = ["ro_hoist".to_string()].into();
+    let mut no_minify = compute_opts();
+    no_minify.bisect.no_wgsl_minify = true;
+    let keys = [&no_opt, &no_hoist, &no_minify].map(|o| cache.key(&bytes, o, None, None, None));
+    assert!(keys.iter().all(|k| *k != base) && keys[0] != keys[1] && keys[1] != keys[2]);
     let mut other = bytes.clone();
     *other.last_mut().unwrap() ^= 1;
     assert_ne!(base, cache.key(&other, &opts, None, None, None));

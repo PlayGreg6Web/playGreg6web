@@ -235,6 +235,21 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         self.assertTrue(info["flags"]["verify"])
         self.assertEqual(info["wgsl_check"], str(out_dir / "wgsl-check.json"))
 
+    def test_build_shader_pack_forwards_ir_opt_bisect_flags(self) -> None:
+        # ROADMAP S4: bisect a shader regression by rebuilding the pack with IR passes off.
+        dump = self.tmp / "dump"
+        dump.mkdir()
+        out_dir = self.tmp / "out"
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(out_dir))
+        self.assertNotIn("--no-ir-opt", out)
+        self.assertNotIn("--strict-wgsl", out)
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(out_dir), "-NoIrOpt",
+                              "-IrOptDisable", "oneshot_loop_opt,ro_hoist", "-NoWgslMinify", "-StrictWgsl")
+        self.assertIn("--target browser --no-ir-opt --ir-opt-disable oneshot_loop_opt,ro_hoist --no-wgsl-minify --strict-wgsl >", out)
+        flags = json.loads(out[out.index("{"):out.rindex("}") + 1])["flags"]
+        self.assertTrue(flags["no_ir_opt"] and flags["no_wgsl_minify"] and flags["strict_wgsl"])
+        self.assertEqual(flags["ir_opt_disable"], "oneshot_loop_opt,ro_hoist")
+
     def test_build_shader_pack_auto_discovers_work_sample_type_hints(self) -> None:
         # Copy build_shader_pack.ps1 into an isolated fake repo so we can test work/sample_type_hints.json
         # auto-discovery and -NoSampleTypeHints without touching the real repo workspace.

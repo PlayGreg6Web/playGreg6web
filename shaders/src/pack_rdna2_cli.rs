@@ -1,12 +1,15 @@
 //! `pack-rdna2` subcommand driver: loads the hint and hash files, opens the optional
-//! `--shader-cache` (ROADMAP B1) and runs the pack (kept out of `main.rs`, a budgeted monolith).
+//! `--shader-cache` (ROADMAP B1), runs the pack and prints the WGSL check report (ROADMAP S4;
+//! `--strict-wgsl` fails on WGSL check failures). Kept out of `main.rs`, a budgeted monolith.
 
 use std::process::ExitCode;
 
 use playgta6_shaders::rdna2_pack::{
     Rdna2PackOptions, SampleTypeHints, ShaderDiskCache, SrvSwizzleHints, StorageFormatHints,
-    load_sample_type_hints_file, load_storage_format_hints_file, load_swizzle_hints_file,
+    WgslCheckCounts, load_sample_type_hints_file, load_storage_format_hints_file,
+    load_swizzle_hints_file, render_wgsl_check_report,
 };
+use playgta6_shaders::rdna2_to_wgsl::roundtrip_stats;
 
 use super::{Command, load_cli_only_hashes, load_cli_priority_hashes, run_pack_rdna2};
 
@@ -19,6 +22,7 @@ pub(super) fn run_pack_rdna2_command(command: Command) -> ExitCode {
     wave_mode,
     best_effort,
     strict_barriers,
+    strict_wgsl,
     bisect, browser_target,
     max_wgsl_bytes,
     max_pack_bytes,
@@ -119,7 +123,20 @@ pub(super) fn run_pack_rdna2_command(command: Command) -> ExitCode {
         );
     }
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(summary) => {
+            eprint!(
+                "{}",
+                render_wgsl_check_report(&summary.failures, summary.translated_ok, roundtrip_stats())
+            );
+            let wgsl_failures = WgslCheckCounts::from_failures(&summary.failures).wgsl_failures();
+            if strict_wgsl && wgsl_failures > 0 {
+                eprintln!(
+                    "error: --strict-wgsl: {wgsl_failures} stage(s) failed the WGSL parse/validation check (pack written, but do not use it)"
+                );
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE

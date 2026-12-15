@@ -577,7 +577,19 @@ pub const KNOWN_IR_OPT_PASSES: &[&str] = &[
     "dedup_const_helpers",
     "dead_module_items",
     "promote_ro_private",
+    // Post-`binding_pack` `pg6_ro_pack` passes (`binding_pack_ro_hoist.rs`, `binding_pack_ro_opt.rs`).
+    "ro_hoist",
+    "ro_opt",
 ];
+
+/// Resolve a `--ir-opt-disable` name to its [`KNOWN_IR_OPT_PASSES`] entry, also accepting the
+/// pass's module name (`oneshot_loop_opt`, `bounds_guard_opt`, `binding_pack_ro_hoist`, ...).
+pub fn canonical_ir_opt_pass_name(name: &str) -> Option<&'static str> {
+    let base = name.strip_prefix("binding_pack_").unwrap_or(name);
+    [name, base, base.strip_suffix("_opt").unwrap_or(base)]
+        .into_iter()
+        .find_map(|n| KNOWN_IR_OPT_PASSES.iter().copied().find(|k| *k == n))
+}
 
 /// Fine-grained `ir_opt` bisect configuration (`--no-ir-opt` and `--ir-opt-disable=...`, #3378).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -599,13 +611,13 @@ impl IrOptConfig {
             if name.is_empty() {
                 continue;
             }
-            if !KNOWN_IR_OPT_PASSES.contains(&name.as_str()) {
+            let Some(known) = canonical_ir_opt_pass_name(&name) else {
                 return Err(format!(
                     "unknown ir_opt pass '{name}' for --ir-opt-disable (valid passes: {})",
                     KNOWN_IR_OPT_PASSES.join(", ")
                 ));
-            }
-            out.insert(name);
+            };
+            out.insert(known.to_string());
         }
         if out.is_empty() {
             return Err("--ir-opt-disable requires at least one pass name".to_string());

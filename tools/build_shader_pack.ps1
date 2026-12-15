@@ -60,6 +60,13 @@
   -PrewarmFromProfile  one or more Chrome user-data-dirs whose saved warm list (OPFS) is extracted with
                tools/collect_warm_list.py into <OutDir>\parts\ and used like -PrewarmList. Read-only on the profile; combinable
                with -PrewarmList.
+  -NoIrOpt     `pack-rdna2 --no-ir-opt`: translate with every IR optimisation pass off, to bisect a shader regression
+               (ROADMAP S4). The per-shader cache keys on these settings, so cached outputs of the other modes are not reused.
+  -IrOptDisable  comma-separated pass names for `pack-rdna2 --ir-opt-disable` (e.g. `oneshot_loop_opt,ro_hoist`); an
+               unknown name fails and lists the valid ones.
+  -NoWgslMinify  `pack-rdna2 --no-wgsl-minify`: keep browser-pack WGSL unminified.
+  -StrictWgsl  `pack-rdna2 --strict-wgsl`: fail the build when any stage failed the WGSL parse/validation check. Without it
+               those stages are left out of the pack and listed on stderr ([wgsl-check] lines; full list in parts\pack.json).
   -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
   build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
                dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
@@ -86,6 +93,10 @@ param(
     [ValidateSet("Browser", "Native")][string]$Target = "Browser",
     [string[]]$PrewarmList = @(),
     [string[]]$PrewarmFromProfile = @(),
+    [switch]$NoIrOpt,
+    [string]$IrOptDisable = "",
+    [switch]$NoWgslMinify,
+    [switch]$StrictWgsl,
     [switch]$DryRun,
     [switch]$Help
 )
@@ -165,6 +176,11 @@ $sampleTypeArgs = if ($SampleTypeHints) { @("--sample-type-hints", "`"$([IO.Path
 $storageFormatArgs = if ($StorageFormatHints) { @("--storage-format-hints", "`"$([IO.Path]::GetFullPath($StorageFormatHints))`"") } else { @() }
 # Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
 # pack on one such pair; --best-effort records those stages as failures and packs the rest.
+$bisectArgs = @()
+if ($NoIrOpt) { $bisectArgs += "--no-ir-opt" }
+if ($IrOptDisable) { $bisectArgs += @("--ir-opt-disable", $IrOptDisable) }
+if ($NoWgslMinify) { $bisectArgs += "--no-wgsl-minify" }
+if ($StrictWgsl) { $bisectArgs += "--strict-wgsl" }
 $manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
 
 function Get-BuildInfo([string]$Status, [string]$Final) {
@@ -181,7 +197,7 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
         from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_ -ErrorAction Stop; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); shader_cache = [bool]$ShaderCache; prewarm_list = [bool]($resolvedPrewarmLists.Count + $resolvedPrewarmProfiles.Count) }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); shader_cache = [bool]$ShaderCache; prewarm_list = [bool]($resolvedPrewarmLists.Count + $resolvedPrewarmProfiles.Count); no_ir_opt = [bool]$NoIrOpt; ir_opt_disable = $(if ($IrOptDisable) { $IrOptDisable } else { $null }); no_wgsl_minify = [bool]$NoWgslMinify; strict_wgsl = [bool]$StrictWgsl }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
         wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
@@ -197,7 +213,7 @@ try {
     $deltaSuffix = if ($resolvedOnlyHashesFile) { ", delta=$resolvedOnlyHashesFile" } else { "" }
     Write-Host "[pack] translating $Dump -> $pack (jobs=$effectiveJobs$deltaSuffix)"
     # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $storageFormatArgs + $shaderCacheArgs + $jobArgs + @("--target", $Target.ToLowerInvariant())
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $storageFormatArgs + $shaderCacheArgs + $jobArgs + @("--target", $Target.ToLowerInvariant()) + $bisectArgs
     if ($DryRun) {
         Write-Host "[dry-run] build-info.json -> $buildInfo"
         Write-Host (Get-BuildInfo "dry-run" "")

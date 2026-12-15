@@ -2097,3 +2097,47 @@ fn translate_and_pack_json_emit_stage_level_ro_pack_and_st_spill_end_to_end() {
         Some(sp)
     );
 }
+
+#[test]
+fn ro_hoist_and_ro_opt_can_be_disabled_by_name_and_still_validate() {
+    // ROADMAP S4: `--ir-opt-disable ro_hoist,ro_opt` (and `--no-ir-opt`) skip the post-pack
+    // `pg6_ro_pack` passes; every variant still passes the WGSL round-trip check.
+    let mut words = vec![enc_sop1(0x03, 20, 4), enc_sop1(0x03, 21, 0x80)];
+    for i in 0..15i32 {
+        words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, i * 32, false, false));
+        words.extend_from_slice(&enc_smem(0x08, 28, 12, 0x7D, 0, false, false));
+        words.push(enc_vop2(0x03, 4, 28, 4));
+    }
+    for i in 0..15i32 {
+        words.extend_from_slice(&enc_smem(0x02, 32, 10, 0x7D, 0x200 + i * 32, false, false));
+        words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 4, 8, 0x7D));
+    }
+    words.push(enc_sopp(0x01, 0));
+    let translate = |disable: &str, all: bool, minify: bool| {
+        let mut opts = Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Compute,
+            tint_robust_indexing: minify,
+            ..Rdna2TranslateOptions::default()
+        };
+        opts.bisect.ir_opt.disable_all = all;
+        if !disable.is_empty() {
+            opts.bisect.ir_opt.disabled_passes =
+                crate::ir_opt::IrOptConfig::parse_disable_list(disable).unwrap();
+        }
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+            .unwrap_or_else(|e| panic!("disable={disable} all={all} minify={minify}: {e}"));
+        assert!(out.naga_validated && out.ro_pack.is_some());
+        out.wgsl
+    };
+    let hoisted = translate("", false, false);
+    assert!(hoisted.contains(crate::binding_pack_ro_hoist::RO_PACK_FN_U32_PRE), "{hoisted}");
+    for (disable, all) in [("binding_pack_ro_hoist", false), ("ro_hoist,ro_opt", false), ("", true)] {
+        let wgsl = translate(disable, all, false);
+        assert!(!wgsl.contains(crate::binding_pack_ro_hoist::RO_PACK_FN_U32_PRE), "{disable}");
+    }
+    let _ = translate("ro_opt", false, false);
+    for minify in [false, true] {
+        let _ = translate("oneshot_loop_opt,ro_hoist", false, minify);
+        let _ = translate("", true, minify);
+    }
+}

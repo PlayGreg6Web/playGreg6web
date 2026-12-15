@@ -36,6 +36,21 @@ fn parse_ir_opt_disable_list_validates_known_passes() {
 }
 
 #[test]
+fn ir_opt_disable_accepts_module_names_and_ro_pack_passes() {
+    // ROADMAP S4 example: pass names as the source modules spell them.
+    let parsed = IrOptConfig::parse_disable_list("oneshot_loop_opt,ro_hoist").unwrap();
+    assert_eq!(parsed.into_iter().collect::<Vec<_>>(), ["oneshot_loop", "ro_hoist"]);
+    let parsed =
+        IrOptConfig::parse_disable_list("binding_pack_ro_opt,bounds_guard_opt,ro_opt").unwrap();
+    assert_eq!(parsed.into_iter().collect::<Vec<_>>(), ["bounds_guard", "ro_opt"]);
+    for name in KNOWN_IR_OPT_PASSES {
+        assert_eq!(super::canonical_ir_opt_pass_name(name), Some(*name));
+    }
+    assert!(IrOptConfig::parse_disable_list("ro").is_err());
+    assert!(IrOptConfig::parse_disable_list("binding_pack_opt").is_err());
+}
+
+#[test]
 fn cli_bisect_flags_parse_all_forms() {
     let args: Vec<String> = [
         "--no-ir-opt",

@@ -30,6 +30,7 @@ mod summary;
 mod swizzle_hints;
 mod types;
 mod wgpk_stream;
+mod wgsl_check_report;
 
 #[cfg(test)]
 mod tests;
@@ -70,6 +71,9 @@ pub use self::types::{
     PipelineDumpManifest, PipelineDumpNativeStage, PipelineDumpStageRef, Rdna2BlobInput,
     Rdna2FilenameHint, Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary,
     Rdna2PackOptions, Rdna2PackResult, Rdna2PackSummary, SUPPORTED_RDNA2_EXTENSIONS,
+};
+pub use self::wgsl_check_report::{
+    PackFailureClass, WGSL_CHECK_REPORT_MAX_LINES, WgslCheckCounts, render_wgsl_check_report,
 };
 pub use self::wgpk_stream::{
     AutoVersionPolicy, DEFAULT_AUTO_V2_SAFETY_MARGIN_BYTES, DEFAULT_AUTO_V2_THRESHOLD_BYTES,

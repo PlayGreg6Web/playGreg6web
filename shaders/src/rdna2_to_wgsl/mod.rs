@@ -55,6 +55,7 @@ mod unresolved_reason;
 mod wgsl_compact;
 mod wgsl_emit;
 pub mod wgsl_minify;
+mod wgsl_roundtrip;
 
 #[cfg(test)]
 mod tests;
@@ -109,3 +110,4 @@ pub use self::rectlist_expand::expand_rectlist_vertex_shader;
 pub use self::srv_swizzle::{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, SrvChannel, SrvComponentMapping, SrvSwizzleOverrides};
 pub use self::wgsl_compact::compact_wgsl_temp_names;
 pub use self::wgsl_emit::{compact_wgsl_whitespace, translate_rdna2_to_wgsl};
+pub use self::wgsl_roundtrip::{RoundtripStats, roundtrip_stats};
