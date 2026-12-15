@@ -3,6 +3,8 @@
 // Extracted from state_bridge.cpp to keep state_bridge.cpp within its file line budget.
 
 #include "gpu/root_descriptor_reloc.h"
+#include "gpu/rt_bvh_builder_bridge.h"
+#include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
 #include "gpu/state_bridge_mesh_indirect.h"
 
@@ -43,6 +45,7 @@ const MAX_DRAW_WORK: u32 = 67108864u;
 const MAX_GROUPS: u32 = 262144u;
 const MAX_DIM: u32 = 65535u;
 const MAX_SPLIT_GROUPS: u32 = 4194304u;
+const MAX_BOGUS_DIM: u32 = 16777216u;
 const MAX_RECTLIST_START_RECTS: u32 = 715827882u;
 fn cut_instances(per_instance: u32, instances: u32) -> u32 {
     if (per_instance == 0u || instances <= MAX_DRAW_WORK / per_instance) {
@@ -102,7 +105,8 @@ fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32, tag: u32) {
 // slots and to MAX_SPLIT_GROUPS in all. A zero dimension canonicalizes every slot to (0, 1, 1)
 // without recording oversize stats.
 fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32, tag: u32) {
-    var x = min(rx, slots * MAX_DIM);
+    let bogus = rx > MAX_BOGUS_DIM || ry > MAX_BOGUS_DIM || rz > MAX_BOGUS_DIM;
+    var x = select(min(rx, slots * MAX_DIM), min(rx, MAX_DIM), bogus);
     var y = min(ry, MAX_DIM);
     var z = min(rz, MAX_DIM);
     if (x == 0u || y == 0u || z == 0u) {
@@ -849,6 +853,132 @@ bool CommandListBridge::bind_root_phase_entry(const StateBridgeDevice::GroupLayo
         ++stats_.storage_relocated;
     }
     return true;
+}
+
+namespace {
+
+uint32_t root_signature_total_dwords(const d3d::RootSignatureDesc& rs) noexcept {
+    uint32_t total = 0;
+    for (const d3d::RootParameterDesc& p : rs.parameters) {
+        switch (p.parameter_type) {
+            case d3d::RootParameterType::DescriptorTable: total += 1u; break;
+            case d3d::RootParameterType::Constants32Bit: total += p.num_32bit_values; break;
+            case d3d::RootParameterType::Cbv:
+            case d3d::RootParameterType::Srv:
+            case d3d::RootParameterType::Uav: total += 2u; break;
+        }
+    }
+    return total;
+}
+
+bool is_implicit_compute_resource_heap_sgpr(const d3d::RootSignatureDesc& rs, uint32_t sgpr) noexcept {
+    if ((rs.flags & d3d::RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed) == 0u) {
+        return false;
+    }
+    return sgpr == kComputeUserDataBase + root_signature_total_dwords(rs);
+}
+
+}  // namespace
+
+void populate_rt_dispatch_inputs(const d3d::RootArgumentState& root_args,
+                                 d3d::BindPoint bind_point,
+                                 const StateBridgeDevice& device,
+                                 rt_residency::DispatchInputs* out) {
+    if (out == nullptr) return;
+    const d3d::BindPoint kBp = bind_point;
+    const d3d::RootSignature* rs = root_args.root_signature(kBp);
+    out->root_param = [&root_args, rs, kBp](uint32_t index, uint64_t* va) {
+        if (rs == nullptr || index >= rs->parameter_count()) return false;
+        const d3d::RootArgument& a = root_args.argument(kBp, index);
+        if (!a.is_set || a.gpu_address == 0) return false;
+        *va = a.gpu_address;
+        return true;
+    };
+    out->root_constant = [&root_args, rs, kBp](uint32_t index, uint32_t dword, uint32_t* value) {
+        if (rs == nullptr || index >= rs->parameter_count()) return false;
+        const auto c = root_args.root_constants(kBp, index);
+        if (dword >= c.size()) return false;
+        *value = c[dword];
+        return true;
+    };
+    out->user_data = [&root_args, rs, kBp](uint32_t sgpr, uint32_t* value) {
+        uint32_t dword = 0;
+        if (rs == nullptr) return false;
+        const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
+        if (pi < 0) return false;
+        const d3d::RootParameterDesc& p = rs->desc().parameters[static_cast<size_t>(pi)];
+        if (p.parameter_type == d3d::RootParameterType::Constants32Bit) {
+            const auto c = root_args.root_constants(kBp, static_cast<uint32_t>(pi));
+            if (dword >= c.size()) return false;
+            *value = c[dword];
+            return true;
+        }
+        if (p.parameter_type == d3d::RootParameterType::DescriptorTable) return false;
+        const d3d::RootArgument& a = root_args.argument(kBp, static_cast<uint32_t>(pi));
+        if (!a.is_set || a.gpu_address == 0 || dword > 1) return false;
+        *value = dword == 0 ? static_cast<uint32_t>(a.gpu_address) : static_cast<uint32_t>(a.gpu_address >> 32);
+        return true;
+    };
+    out->user_data_failure = [rs](uint32_t sgpr) {
+        if (rs == nullptr) return rt_residency::Unresolved::NoInput;
+        uint32_t dword = 0;
+        const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
+        if (pi < 0) {
+            if (is_implicit_compute_resource_heap_sgpr(rs->desc(), sgpr)) {
+                return rt_residency::Unresolved::DescriptorTable;
+            }
+            return rt_residency::Unresolved::OutOfRange;
+        }
+        if (rs->desc().parameters[static_cast<size_t>(pi)].parameter_type == d3d::RootParameterType::DescriptorTable) {
+            return rt_residency::Unresolved::DescriptorTable;
+        }
+        return rt_residency::Unresolved::Unbound;
+    };
+    out->descriptor_table = [&root_args, rs, kBp](uint32_t sgpr, rt_residency::DescriptorTableRef* t) {
+        uint32_t dword = 0;
+        if (rs == nullptr || t == nullptr) return false;
+        const int pi = root_parameter_containing_user_sgpr(rs->desc(), true, sgpr, &dword, 0);
+        if (pi < 0) {
+            if (!is_implicit_compute_resource_heap_sgpr(rs->desc(), sgpr)) return false;
+            d3d::DescriptorHeap* heap = root_args.bound_heap(d3d::DescriptorHeapType::CbvSrvUav);
+            t->is_implicit_heap = true;
+            t->truncated = false;
+            if (heap != nullptr && heap->desc().cpu_address != 0 && heap->increment() >= 32) {
+                t->address = heap->desc().cpu_address;
+                t->stride = heap->increment();
+                t->count = static_cast<uint32_t>(
+                    std::min<uint64_t>(heap->capacity(), rt_residency::kMaxTableDescriptors));
+            } else {
+                t->address = 0;
+                t->stride = 32;
+                t->count = 0;
+            }
+            return true;
+        }
+        const d3d::RootParameterDesc& p = rs->desc().parameters[static_cast<size_t>(pi)];
+        if (p.parameter_type != d3d::RootParameterType::DescriptorTable) return false;
+        const d3d::RootArgument& a = root_args.argument(kBp, static_cast<uint32_t>(pi));
+        if (!a.is_set || a.heap == nullptr || a.heap->desc().cpu_address == 0 || a.base_index >= a.heap->capacity() ||
+            a.heap->increment() < 32) {
+            return false;
+        }
+        uint64_t slots = 0;
+        for (const d3d::DescriptorRangeDesc& r : p.ranges) slots += r.num_descriptors;
+        const uint64_t avail = a.heap->capacity() - a.base_index;
+        t->is_implicit_heap = false;
+        t->truncated = slots > avail;
+        t->count = static_cast<uint32_t>(
+            std::min<uint64_t>(std::min(slots, avail), rt_residency::kMaxTableDescriptors + 1));
+        t->stride = a.heap->increment();
+        t->address = a.heap->desc().cpu_address + uint64_t{a.base_index} * t->stride;
+        return true;
+    };
+    out->read_guest = [&device](uint64_t addr, void* dst, size_t bytes) {
+        return device.rt_read_guest(addr, dst, bytes);
+    };
+    out->known_tlas_addresses = [](std::vector<uint64_t>* tlas_out) {
+        rt_bvh_bridge::copy_known_tlas_addresses(tlas_out);
+    };
 }
 
 }  // namespace playgta6::gpu::bridge

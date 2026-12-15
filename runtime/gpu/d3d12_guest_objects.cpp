@@ -320,10 +320,8 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     bo.defer_device_object = [this](uint32_t id, CommandEncoder& encoder) {
         defer_device_object(id, encoder);
     };
-    if (!bo.rt_enabled) {
-        if (const char* rt_env = std::getenv("PG6_RT_ENABLED"); rt_env != nullptr && rt_env[0] != '\0' && rt_env[0] != '0') {
-            bo.rt_enabled = true;
-        }
+    if (const char* rt_env = std::getenv("PG6_RT_ENABLED"); rt_env != nullptr && rt_env[0] != '\0') {
+        bo.rt_enabled = (rt_env[0] != '0');
     }
     if (!bo.rt_page_reader) {
         bo.rt_page_reader = [this](uint64_t addr, void* dst, size_t bytes) -> bool {

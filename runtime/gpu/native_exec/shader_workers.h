@@ -51,10 +51,14 @@ public:
     bool running() const { return !threads_.empty(); }
     unsigned size() const { return static_cast<unsigned>(threads_.size()); }
 
-    void submit(std::function<void()> job) {
+    void submit(std::function<void()> job, bool priority = false) {
         {
             std::lock_guard<std::mutex> lock(mu_);
-            jobs_.push_back(std::move(job));
+            if (priority) {
+                hot_jobs_.push_back(std::move(job));
+            } else {
+                jobs_.push_back(std::move(job));
+            }
             ++submitted_;
         }
         work_cv_.notify_one();
@@ -87,7 +91,8 @@ public:
     // the adapter again). The threads keep running. Returns the number of dropped jobs.
     uint64_t cancel_pending() {
         std::unique_lock<std::mutex> lock(mu_);
-        const uint64_t dropped = jobs_.size();
+        const uint64_t dropped = hot_jobs_.size() + jobs_.size();
+        hot_jobs_.clear();
         jobs_.clear();
         submitted_ -= dropped;
         done_cv_.wait(lock, [&] { return submitted_ == completed_.load(std::memory_order_acquire) || threads_.empty(); });
@@ -100,6 +105,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mu_);
             stopping_ = true;
+            hot_jobs_.clear();
             jobs_.clear();
         }
         work_cv_.notify_all();
@@ -116,10 +122,15 @@ private:
             std::function<void()> job;
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                work_cv_.wait(lock, [&] { return stopping_ || !jobs_.empty(); });
+                work_cv_.wait(lock, [&] { return stopping_ || !hot_jobs_.empty() || !jobs_.empty(); });
                 if (stopping_) return;
-                job = std::move(jobs_.front());
-                jobs_.pop_front();
+                if (!hot_jobs_.empty()) {
+                    job = std::move(hot_jobs_.front());
+                    hot_jobs_.pop_front();
+                } else {
+                    job = std::move(jobs_.front());
+                    jobs_.pop_front();
+                }
             }
             job();
             {
@@ -132,6 +143,7 @@ private:
 
     mutable std::mutex mu_;
     std::condition_variable work_cv_, done_cv_;
+    std::deque<std::function<void()>> hot_jobs_;
     std::deque<std::function<void()>> jobs_;
     std::vector<std::thread> threads_;
     bool stopping_ = false;

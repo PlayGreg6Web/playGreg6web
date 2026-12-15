@@ -10,9 +10,20 @@
 
 #include "abi/playgta6_abi.h"
 #include "gpu/cmd_encoder.h"
+#include "gpu/descriptor_heap.h"
 #include "gpu/int_storage_redirect.h"
+#include "gpu/rt_residency.h"
 
 namespace playgta6::gpu::bridge {
+
+class StateBridgeDevice;
+
+// Populates RT residency dispatch inputs from compute root arguments, including SM 6.6 implicit
+// ResourceDescriptorHeap SGPRs (`CbvSrvUavHeapDirectlyIndexed`) and live BVH-builder TLAS VAs.
+void populate_rt_dispatch_inputs(const d3d12_state::RootArgumentState& root_args,
+                                 d3d12_state::BindPoint bind_point,
+                                 const StateBridgeDevice& device,
+                                 rt_residency::DispatchInputs* out);
 
 // A mesh base layout may declare groups 0..2 (user-owned) plus optionally a runtime-owned
 // group 3 (`ro_pack` b5, `st_spill` b6, `rt_arena` b16..21, `dyn_heap` b24..26), all of which

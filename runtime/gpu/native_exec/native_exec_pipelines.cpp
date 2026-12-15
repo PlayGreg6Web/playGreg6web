@@ -531,8 +531,8 @@ bool NativeExecutor::Impl::settle(const AsyncSlot& slot, uint64_t timeout_ns) {
     }
     const ShaderRef a = it->second.a, b = it->second.b;
     if (use_shader_workers) {
-        if (a && a->pending) shader_on_worker(a);
-        if (b && b->pending) shader_on_worker(b);
+        if (a && a->pending) shader_on_worker(a, /*priority=*/true);
+        if (b && b->pending) shader_on_worker(b, /*priority=*/true);
     }
     auto ready = [&] { return shader_ready_for_deferred(a) && shader_ready_for_deferred(b); };
     if (!ready()) {
@@ -575,23 +575,42 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
             deferred_has_pending_shaders = true;
         }
     }
-    const auto has_hot_sub_giant_deferred = [&]() -> bool {
+    const auto has_hot_sub_giant_ready = [&]() -> bool {
         for (const auto& [id, d] : deferred_render) {
-            if (d.hot && (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kGiantShaderBytes) return true;
+            if (d.hot && shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b) &&
+                (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kGiantShaderBytes)
+                return true;
         }
         for (const auto& [id, d] : deferred_compute) {
-            if (d.hot && (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kGiantShaderBytes) return true;
+            if (d.hot && shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b) &&
+                (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kGiantShaderBytes)
+                return true;
         }
         return false;
     };
-    const uint32_t giant_cap = effective_giant_compile_cap(has_hot_sub_giant_deferred());
-    const auto compile_slots_busy = [giant_cap](uint64_t bytes) -> bool {
+    const auto has_hot_small_ready = [&]() -> bool {
+        for (const auto& [id, d] : deferred_render) {
+            if (d.hot && shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b) &&
+                (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kHugeShaderBytes)
+                return true;
+        }
+        for (const auto& [id, d] : deferred_compute) {
+            if (d.hot && shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b) &&
+                (wgsl_bytes(d.a) + wgsl_bytes(d.b)) < kHugeShaderBytes)
+                return true;
+        }
+        return false;
+    };
+    const uint32_t gate_cap = g_gate.cap();
+    const uint32_t giant_cap = effective_giant_compile_cap_for_gate(has_hot_sub_giant_ready(), gate_cap);
+    const uint32_t huge_cap = effective_huge_compile_cap_for_gate(/*want_hot=*/true, has_hot_small_ready(), gate_cap);
+    const auto compile_slots_busy = [giant_cap, huge_cap](uint64_t bytes) -> bool {
         if (bytes >= kGiantShaderBytes &&
             g_giant_compiles_inflight.load(std::memory_order_relaxed) >= giant_cap) {
             return true;
         }
         if (bytes >= kHugeShaderBytes &&
-            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= kMaxHugeCompilesInflight) {
+            g_huge_compiles_inflight.load(std::memory_order_relaxed) >= huge_cap) {
             return true;
         }
         return false;
@@ -600,10 +619,9 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
     if ((!tiny_or_synth && allow != kPipeWaitUnlimited && g_gate.cap() && g_gate.full()) || huge_busy) {
         if (instance) instance.ProcessEvents();
         if (g_gate.full() || compile_slots_busy(total_bytes)) {
-            if (dit != dm.end() && use_shader_workers &&
-                shader_jobs_inflight.load(std::memory_order_relaxed) < kMaxShaderWorkerBacklog) {
-                if (dit->second.a && dit->second.a->pending) shader_on_worker(dit->second.a);
-                if (dit->second.b && dit->second.b->pending) shader_on_worker(dit->second.b);
+            if (dit != dm.end() && use_shader_workers) {
+                if (dit->second.a && dit->second.a->pending) shader_on_worker(dit->second.a, /*priority=*/true);
+                if (dit->second.b && dit->second.b->pending) shader_on_worker(dit->second.b, /*priority=*/true);
             }
             return false;
         }
@@ -712,11 +730,18 @@ void NativeExecutor::Impl::pump_deferred() {
         uint32_t id;
     };
     std::vector<DeferredCand> cands;
+    bool hot_deferred_remaining = false;
+    const uint32_t gate_cap = g_gate.cap();
     for (int prio = 0; prio < 2; ++prio) {
         const bool want_hot = (prio == 0);
+        if (!want_hot && hot_deferred_remaining) break;
         cands.clear();
         for (const auto& [id, d] : deferred_render) {
-            if (d.hot != want_hot || !shader_ready_for_deferred(d.a) || !shader_ready_for_deferred(d.b)) continue;
+            if (d.hot != want_hot) continue;
+            if (!shader_ready_for_deferred(d.a) || !shader_ready_for_deferred(d.b)) {
+                if (want_hot) hot_deferred_remaining = true;
+                continue;
+            }
             const uint64_t bytes = deferred_bytes(d);
             // Never speculatively compile cold >=256 KiB pipelines: unused giant shaders would
             // occupy Dawn's async worker threads and deadlock hot deferred-lighting shaders (#3380).
@@ -724,7 +749,11 @@ void NativeExecutor::Impl::pump_deferred() {
             cands.push_back({bytes, d.hot_hits, false, id});
         }
         for (const auto& [id, d] : deferred_compute) {
-            if (d.hot != want_hot || !shader_ready_for_deferred(d.a) || !shader_ready_for_deferred(d.b)) continue;
+            if (d.hot != want_hot) continue;
+            if (!shader_ready_for_deferred(d.a) || !shader_ready_for_deferred(d.b)) {
+                if (want_hot) hot_deferred_remaining = true;
+                continue;
+            }
             const uint64_t bytes = deferred_bytes(d);
             if (!want_hot && bytes >= kColdDeferHugeBytes) continue;
             cands.push_back({bytes, d.hot_hits, true, id});
@@ -741,17 +770,25 @@ void NativeExecutor::Impl::pump_deferred() {
         const bool has_hot_sub_giant =
             want_hot && std::any_of(cands.begin(), cands.end(),
                                     [](const DeferredCand& c) { return c.bytes < kGiantShaderBytes; });
+        const bool has_hot_small =
+            want_hot && std::any_of(cands.begin(), cands.end(),
+                                    [](const DeferredCand& c) { return c.bytes < kHugeShaderBytes; });
         const uint32_t giant_cap =
-            want_hot ? effective_giant_compile_cap(has_hot_sub_giant) : kMaxGiantCompilesInflight;
+            want_hot ? effective_giant_compile_cap_for_gate(has_hot_sub_giant, gate_cap) : kMaxGiantCompilesInflight;
+        const uint32_t huge_cap = effective_huge_compile_cap_for_gate(want_hot, has_hot_small, gate_cap);
         for (const auto& c : cands) {
-            if (g_gate.full()) break;  // the rest is retried when a compile ends
+            if (g_gate.full()) {
+                if (want_hot) hot_deferred_remaining = true;
+                break;  // the rest is retried when a compile ends
+            }
             if (c.bytes >= kGiantShaderBytes &&
                 g_giant_compiles_inflight.load(std::memory_order_relaxed) >= giant_cap) {
-                continue;  // keep Dawn's 2nd worker thread open while hot <512 KiB shaders wait
+                if (want_hot) hot_deferred_remaining = true;
+                continue;  // keep headroom for hot sub-giant / worker jobs while giant slots are full
             }
-            const uint32_t huge_cap = want_hot ? kMaxHugeCompilesInflight : 1u;
             if (c.bytes >= kHugeShaderBytes &&
                 g_huge_compiles_inflight.load(std::memory_order_relaxed) >= huge_cap) {
+                if (want_hot) hot_deferred_remaining = true;
                 continue;  // keep smaller <128 KiB pipelines flowing while huge slots are occupied
             }
             build_deferred(c.compute, c.id);

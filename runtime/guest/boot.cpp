@@ -5562,9 +5562,9 @@ BootResult run_boot(const BootConfig& config) {
         }
         gpu::dyn_heap::configure(dyn_options);
         configure_ro_pack(config);
-        // Texture / sampler index chains (#2419) follow the same switch; PG6_DYN_INDEX_CHAIN=0|1 overrides.
+        // Texture / sampler index chains (#2419, #3380) evaluate on CPU by default independently of dyn_heap; PG6_DYN_INDEX_CHAIN=0 disables.
         gpu::dyn_index::Options chain_options;
-        chain_options.enabled = dyn_options.enabled;
+        chain_options.enabled = true;
         if (const char* v = std::getenv("PG6_DYN_INDEX_CHAIN"); v != nullptr) {
             chain_options.enabled = std::strtoul(v, nullptr, 10) != 0;
         }

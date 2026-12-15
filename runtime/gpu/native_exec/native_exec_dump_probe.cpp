@@ -103,8 +103,14 @@ uint32_t NativeExecutor::Impl::dump_tex_id(const void* h) {
     auto it = dump_tex_ids.find(h);
     if (it != dump_tex_ids.end()) return it->second;
     dump_tex_ids.clear();
-    for (const auto& [id, t] : textures)
+    for (const auto& [id, t] : textures) {
         if (t.texture) dump_tex_ids.emplace(t.texture.Get(), id);
+        for (const TwinSlot& s : t.twins)
+            if (s.tex) dump_tex_ids.emplace(s.tex.Get(), id);
+        if (t.norm_twin.tex) dump_tex_ids.emplace(t.norm_twin.tex.Get(), id);
+        if (t.float_depth_twin.tex) dump_tex_ids.emplace(t.float_depth_twin.tex.Get(), id);
+        if (t.rgb9e5_twin.tex) dump_tex_ids.emplace(t.rgb9e5_twin.tex.Get(), id);
+    }
     it = dump_tex_ids.find(h);
     return it != dump_tex_ids.end() ? it->second : 0;
 }

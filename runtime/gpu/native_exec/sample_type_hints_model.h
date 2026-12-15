@@ -43,6 +43,26 @@ inline WgslSampleType integer_sample_type_of(uint8_t format) {
     return t == WgslSampleType::Uint || t == WgslSampleType::Sint ? t : WgslSampleType::Float;
 }
 
+// True when a reflected stage record declares a sampled texture at `(group, binding)`.
+inline bool stage_record_owns_texture_binding(const reflect::StageRecord& rec, uint32_t group,
+                                              uint32_t binding) noexcept {
+    if (group >= rec.group_layouts.size()) return false;
+    for (const reflect::LayoutEntryDesc& e : rec.group_layouts[group]) {
+        if (e.binding == binding) return e.kind == reflect::LayoutEntryDesc::Kind::Texture;
+    }
+    return false;
+}
+
+// True when a WGSL stage's parsed `@group(group)` bindings declare a sampled texture at `binding`.
+inline bool wgsl_groups_own_texture_binding(const std::vector<std::vector<WgslBinding>>& groups, uint32_t group,
+                                            uint32_t binding) noexcept {
+    if (group >= groups.size()) return false;
+    for (const WgslBinding& b : groups[group]) {
+        if (b.binding == binding) return b.kind == WgslBindingKind::Texture;
+    }
+    return false;
+}
+
 // The recorded hints, each (hash, stage, group, binding) once (the first view's type wins), at most kMax.
 class SampleTypeHints {
 public:

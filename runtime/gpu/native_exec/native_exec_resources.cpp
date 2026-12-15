@@ -561,6 +561,7 @@ wgpu::TextureView NativeExecutor::Impl::twin_view(TextureEntry& t, uint32_t slot
         if (tv.slot == slot && same(tv.desc)) return tv.view;
     wgpu::TextureView v = twin.CreateView(&vd);
     if (!v) return v;
+    record_view_meta(v, twin, &vd);
     if (t.twin_views.size() >= 64) t.twin_views.erase(t.twin_views.begin());
     t.twin_views.push_back(TextureEntry::TwinView{slot, vd, v});
     return v;

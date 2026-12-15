@@ -60,7 +60,8 @@ struct DescriptorTableRef {
     uint64_t address = 0;
     uint32_t stride = 32;
     uint32_t count = 0;
-    bool truncated = false;  // the table has more slots than were offered (the caller clamped it)
+    bool truncated = false;         // the table has more slots than were offered (the caller clamped it)
+    bool is_implicit_heap = false;  // SM 6.6 directly-indexed resource heap (also walk known live TLASes)
 };
 constexpr uint32_t kMaxTableDescriptors = 64;
 constexpr uint32_t kMaxTableSlotBytes = 64;
@@ -81,6 +82,9 @@ struct DispatchInputs {
     std::function<bool(uint32_t index, DescriptorTableRef* table)> descriptor_table;
     // Guest memory read (bytes at a 40-bit address).
     std::function<bool(uint64_t addr, void* dst, size_t bytes)> read_guest;
+    // Optional: live TLAS GPU VAs tracked by the BVH builder (walked for SM 6.6 implicit resource heaps
+    // whose TLAS descriptor may reside past the kMaxTableDescriptors slot scan limit).
+    std::function<void(std::vector<uint64_t>*)> known_tlas_addresses;
 };
 
 constexpr uint32_t kMaxInstances = 1u << 20;
@@ -139,6 +143,12 @@ struct Outcome {
 // capacity is reused in place.
 Outcome prepare_dispatch(rt_arena::Arena& arena, const std::vector<AddressSource>& sources, const DispatchInputs& in,
                          Plan* plan_out = nullptr, PlanScratch* scratch = nullptr);
+
+// Reads a full 64 KiB RT arena page; if the full-page read fails (e.g. partially mapped guest
+// region), falls back to reading sixteen 4 KiB subpages and zero-fills only unmapped subpages.
+// Returns true if at least one subpage was readable.
+bool read_arena_page_best_effort(const std::function<bool(uint64_t, void*, size_t)>& reader,
+                                 uint64_t page_addr, uint8_t* dst, size_t page_bytes);
 
 // -----------------------------------------------------------------------------
 // Bounded streaming TLAS/BLAS residency cache (thread-safe, zero-alloc hot path)

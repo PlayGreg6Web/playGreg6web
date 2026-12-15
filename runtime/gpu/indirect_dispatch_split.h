@@ -29,6 +29,7 @@ inline constexpr uint32_t kSlotBytes = 256;                 // minStorageBufferO
 inline constexpr uint32_t kSlotWords = kSlotBytes / 4u;
 inline constexpr uint32_t kMaxSlots = 32;                   // 32 x 65535 = 2,097,120 groups along x
 inline constexpr uint32_t kMaxSplitGroups = 1u << 22;       // x * y * z cap (a direct dispatch's TDR guard)
+inline constexpr uint32_t kMaxBogusDim = 1u << 24;          // > 16M groups in one dim = garbage/corrupt indirect args
 inline constexpr uint32_t kWindowBytes = kMaxSlots * kSlotBytes;  // one command at kMaxSlots
 // Clamp shader kind of a split dispatch; params[6] (index_limit) carries the slots per command.
 inline constexpr uint32_t kClampKind = 5;
@@ -49,14 +50,22 @@ uint32_t register_shader(uint64_t shader_hash);
 uint32_t pack_dispatch_index_limit(uint64_t shader_hash, uint32_t split_slots);
 // True once an async stats readback has observed `shader_hash` emitting an oversize dispatch.
 bool shader_seen_oversize(uint64_t shader_hash);
+// Highest observed x dimension for `shader_hash` (0 if never seen oversize).
+uint32_t shader_observed_max_x(uint64_t shader_hash);
 // Diagnostic counter readback cadence (dispatch executions between readbacks). A readback ends the
-// open compute pass and breaks dispatch_clamp_batch_, so keep it low-overhead (~1/frame at 5.5k
-// dispatches/frame, #2419).
+// open compute pass and breaks dispatch_clamp_batch_, so keep it low-overhead (#2419, #3380).
 inline constexpr uint32_t kDefaultReadbackInterval = 4096;
 
-// PG6_INDIRECT_SPLIT=1 (read once; tests override).
+// Oversize indirect dispatch splitting: enabled by default in selective per-shader mode (splits
+// shaders observed with valid kMaxDim < max_x <= kMaxBogusDim; PG6_INDIRECT_SPLIT=0 disables,
+// PG6_INDIRECT_SPLIT=all splits every indirect dispatch; tests override).
 bool enabled();
-void set_enabled_for_testing(int value);  // -1: back to the environment
+bool force_all();
+void set_enabled_for_testing(int value);  // -1: back to default/environment, 0: off, 1: force all
+
+// Selects the split slot count for `shader_hash`: 0 when disabled, when `shader_hash` has not been
+// observed oversize (unless force_all), or when its observed max_x exceeds kMaxBogusDim.
+uint32_t slots_for_shader(uint64_t shader_hash, uint32_t count, uint32_t window_bytes);
 
 // Slots per command for an execution of `count` dispatch commands within a `window_bytes` output
 // window: 0 when the execution cannot split (count 0, or fewer than two slots per command fit).

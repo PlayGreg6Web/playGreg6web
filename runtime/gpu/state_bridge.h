@@ -331,9 +331,9 @@ struct BridgeOptions {
     bool share_bind_groups = true, dynamic_uniform_offsets = true, dynamic_storage_offsets = false;
     uint32_t features = 0;  // pso::WgpuFeature bits enabled on the WebGPU device
     // Ray tracing (docs/RAYTRACING_DESIGN.md section 5): RT-class dispatches (layouts with the arena
-    // group) run only when rt_enabled (off by default); otherwise they are skipped and counted
-    // (`rt_off`). The arena is created on the first RT-class dispatch with this geometry.
-    bool rt_enabled = false;
+    // group) run when rt_enabled (on by default; PG6_RT_ENABLED=0 disables); otherwise they are skipped
+    // and counted (`rt_off`). The arena is created on the first RT-class dispatch with this geometry.
+    bool rt_enabled = true;
     uint32_t rt_arenas = rt_arena::kArenaCount;
     uint32_t rt_pages_per_arena = rt_arena::kPagesPerArena;
     // Copies `bytes` of guest memory at the 40-bit address `addr` into `dst` (a 64 KiB page upload).

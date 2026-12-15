@@ -228,8 +228,34 @@ private:
 constexpr uint32_t kMaxHugeCompilesInflight = 2u;
 constexpr uint32_t kMaxGiantCompilesInflight = 1u;
 constexpr uint32_t kMaxGiantCompilesWhenIdle = 2u;
+constexpr uint32_t kMaxScaledHeavyCompiles = 4u;
 inline constexpr uint32_t effective_giant_compile_cap(bool has_hot_sub_giant) noexcept {
     return has_hot_sub_giant ? kMaxGiantCompilesInflight : kMaxGiantCompilesWhenIdle;
+}
+
+// Scales hot giant (>= 512 KiB) DXC concurrency with `gate_cap` (compile_cap) when no hot
+// sub-giant pipelines are waiting, reserving at least 2 gate slots for shader-module workers and
+// newly arriving small shaders so demanded lighting/volumetric compute shaders drain rapidly
+// without causing compile_slot_timeouts or exceeding host RAM (#3380).
+inline constexpr uint32_t effective_giant_compile_cap_for_gate(bool has_hot_sub_giant, uint32_t gate_cap) noexcept {
+    if (has_hot_sub_giant) return kMaxGiantCompilesInflight;
+    if (gate_cap == 0u || gate_cap <= 4u) return kMaxGiantCompilesWhenIdle;
+    const uint32_t scaled = gate_cap - 2u;
+    return scaled > kMaxScaledHeavyCompiles
+               ? kMaxScaledHeavyCompiles
+               : (scaled < kMaxGiantCompilesWhenIdle ? kMaxGiantCompilesWhenIdle : scaled);
+}
+
+// Scales hot huge (>= 128 KiB) DXC concurrency with `gate_cap` when no hot small (< 128 KiB)
+// pipelines are waiting; cold huge pipelines remain capped at 1.
+inline constexpr uint32_t effective_huge_compile_cap_for_gate(bool want_hot, bool has_hot_small,
+                                                              uint32_t gate_cap) noexcept {
+    if (!want_hot) return 1u;
+    if (has_hot_small || gate_cap == 0u || gate_cap <= 4u) return kMaxHugeCompilesInflight;
+    const uint32_t scaled = gate_cap - 2u;
+    return scaled > kMaxScaledHeavyCompiles
+               ? kMaxScaledHeavyCompiles
+               : (scaled < kMaxHugeCompilesInflight ? kMaxHugeCompilesInflight : scaled);
 }
 
 }  // namespace playgta6::gpu::native_exec

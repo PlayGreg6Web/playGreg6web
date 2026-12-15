@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace playgta6::gpu::rt_bvh_bridge {
 
@@ -190,6 +191,9 @@ struct Stats {
 Stats stats();
 std::string stats_json();
 void reset_stats();
+
+// Appends the most recently built/rehydrated live TLAS GPU VAs (bounded, deduplicated) into `*out`.
+void copy_known_tlas_addresses(std::vector<uint64_t>* out);
 
 // ---------------------------------------------------------------------------
 // XboxBvhBuilder bridge entrypoints

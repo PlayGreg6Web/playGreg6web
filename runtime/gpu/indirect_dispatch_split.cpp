@@ -35,9 +35,18 @@ ShaderRegistry& shader_registry() {
 bool env_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("PG6_INDIRECT_SPLIT");
-        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        if (v == nullptr || v[0] == '\0') return true;  // selective per-shader splitting on by default
+        return std::strcmp(v, "0") != 0;
     }();
     return on;
+}
+
+bool env_force_all() {
+    static const bool all = [] {
+        const char* v = std::getenv("PG6_INDIRECT_SPLIT");
+        return v != nullptr && (std::strcmp(v, "all") == 0 || std::strcmp(v, "2") == 0);
+    }();
+    return all;
 }
 
 }  // namespace
@@ -60,11 +69,16 @@ uint32_t pack_dispatch_index_limit(uint64_t shader_hash, uint32_t split_slots) {
     return (tag << 8u) | (split_slots & 0xFFu);
 }
 
-bool shader_seen_oversize(uint64_t shader_hash) {
-    if (shader_hash == 0 || !g_has_oversize_shaders.load(std::memory_order_acquire)) return false;
+uint32_t shader_observed_max_x(uint64_t shader_hash) {
+    if (shader_hash == 0 || !g_has_oversize_shaders.load(std::memory_order_acquire)) return 0u;
     ShaderRegistry& reg = shader_registry();
     std::lock_guard<std::mutex> lock(reg.mu);
-    return reg.oversize_max_x.find(shader_hash) != reg.oversize_max_x.end();
+    const auto it = reg.oversize_max_x.find(shader_hash);
+    return it != reg.oversize_max_x.end() ? it->second : 0u;
+}
+
+bool shader_seen_oversize(uint64_t shader_hash) {
+    return shader_observed_max_x(shader_hash) > 0u;
 }
 
 bool enabled() {
@@ -72,15 +86,34 @@ bool enabled() {
     return o >= 0 ? o != 0 : env_enabled();
 }
 
+bool force_all() {
+    const int o = g_override.load(std::memory_order_relaxed);
+    return o >= 0 ? o != 0 : env_force_all();
+}
+
 void set_enabled_for_testing(int value) { g_override.store(value, std::memory_order_relaxed); }
+
+uint32_t slots_for_shader(uint64_t shader_hash, uint32_t count, uint32_t window_bytes) {
+    if (!enabled()) return 0u;
+    const uint32_t fit = slots_for(count, window_bytes);
+    if (fit == 0u) return 0u;
+    if (force_all()) return fit;
+    const uint32_t max_x = shader_observed_max_x(shader_hash);
+    if (max_x <= kMaxDim || max_x > kMaxBogusDim) return 0u;
+    const uint32_t clamped_x = std::min(max_x, kMaxSplitGroups);
+    const uint32_t needed = (clamped_x + kMaxDim - 1u) / kMaxDim;
+    const uint32_t with_headroom = std::max<uint32_t>(needed + 2u, 4u);
+    return std::min(fit, std::max<uint32_t>(with_headroom, 2u));
+}
 
 Plan plan(uint32_t rx, uint32_t ry, uint32_t rz, uint32_t slots, Slot* out) {
     // Mirrors split_dispatch / note_dispatch in state_bridge indirect_clamp_wgsl.
     slots = std::max(slots, 1u);
     Plan p;
+    const bool bogus = rx > kMaxBogusDim || ry > kMaxBogusDim || rz > kMaxBogusDim;
     const uint32_t y = std::min(ry, kMaxDim);
     const uint32_t z = std::min(rz, kMaxDim);
-    uint32_t x = std::min(rx, slots * kMaxDim);
+    uint32_t x = bogus ? std::min(rx, kMaxDim) : std::min(rx, slots * kMaxDim);
     if (y != 0 && z != 0 && x > kMaxSplitGroups / (y * z)) {
         x = std::max(kMaxSplitGroups / (y * z), 1u);
     }

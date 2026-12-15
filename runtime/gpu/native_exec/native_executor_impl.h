@@ -832,7 +832,7 @@ struct NativeExecutor::Impl {
     static std::string dawn_wgsl(std::string_view text);
     static std::optional<std::string> pack_text(const std::shared_ptr<WgslPack>& pk, const ShaderEntry& e);
     static void materialize_on_worker(const wgpu::Device& device, const std::shared_ptr<WgslPack>& pk, ShaderEntry& e);
-    bool shader_on_worker(const ShaderRef& e);
+    bool shader_on_worker(const ShaderRef& e, bool priority = false);
     // Waits on `shader_workers` while pumping Dawn `ProcessEvents()` in short slices so finished
     // async pipeline callbacks release their `g_gate` compile slots instead of starving workers.
     template <class Pred>
@@ -1318,7 +1318,10 @@ struct NativeExecutor::Impl {
     bool invalid_binds_block(Encoder& e, bool dispatch);
     bool draw_ready(Encoder& e);
     bool draw_allowed(Encoder& e);
-    void note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute);
+    bool stage_owns_sample_type_binding(uint64_t hash, uint32_t group, uint32_t wgsl_binding, uint32_t orig_binding,
+                                        const ShaderEntry* shader);
+    void note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute,
+                                const RenderPipelineEntry* rpe = nullptr);
     void note_remap_sample_type_hint(bool compute, uint32_t pipeline_id, uint32_t binding, uint8_t format);
     void note_dispatch_dummies(const Encoder& e);
     void note_view_dim_dummy(uint64_t vs, uint64_t fs);

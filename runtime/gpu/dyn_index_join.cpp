@@ -11,7 +11,7 @@ namespace playgta6::gpu::dyn_index {
 
 namespace {
 
-std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_enabled{true};
 
 // ---------------------------------------------------------------------------------------------
 // Minimal JSON reader for one `index_chain` value (objects, arrays, strings, u32 numbers, bools).

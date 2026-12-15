@@ -245,9 +245,51 @@ public:
         ++plan_->structures;
         plan_->ranges.emplace_back(addr, size);
         if ((h[0] & rt_bvh::kHeaderFlagBottomLevel) != 0) return;
-        const uint32_t count = h[3];
-        const uint64_t offset = h[10];  // StructureHeader::elements_offset_bytes
-        if (count > kMaxInstances || (count > 0u && offset < sizeof h) || offset > size ||
+        walk_tlas_instances(addr, size, h[3], h[10], depth, optional_table_slot);
+    }
+
+    // Walks a regular GFX10 Buffer descriptor co-located in a bvh_root descriptor table:
+    // if it has a valid BVH header, walks it as a BVH; otherwise stages its bounded buffer range
+    // without inflating bad_headers or truncating the buffer to 64 bytes.
+    void walk_optional_table_buffer(uint64_t addr, uint64_t fallback_bytes) {
+        addr &= rt_bvh::kAddressMask;
+        if (addr == 0u) return;
+        const VisitOutcome vo = mark_visited(addr);
+        if (vo == VisitOutcome::AlreadyVisited) return;
+        if (vo == VisitOutcome::LimitReached) {
+            plan_->walk_truncated = true;
+            return;
+        }
+        if (range_overflows_40bit(addr, 64u)) return;
+        uint32_t h[16];
+        if (!in_.read_guest || gpu_owned(addr, sizeof h)) {
+            plan_->structures_unavailable = true;
+            return;
+        }
+        if (!read(addr, h, sizeof h)) return;
+        const uint64_t size = static_cast<uint64_t>(h[1]) * rt_bvh::kNodeGranularityBytes;
+        if ((h[0] & 0xFFFFu) == rt_bvh::kHeaderVersion && size >= sizeof h && size <= kMaxStructureBytes &&
+            !range_overflows_40bit(addr, size)) {
+            ++plan_->structures;
+            plan_->ranges.emplace_back(addr, size);
+            if ((h[0] & rt_bvh::kHeaderFlagBottomLevel) == 0u) {
+                walk_tlas_instances(addr, size, h[3], h[10], 0u, /*optional_table_slot=*/true);
+            }
+            return;
+        }
+        constexpr uint64_t kMaxNonBvhTableBufferBytes = 4ull << 20;
+        const uint64_t span = (fallback_bytes == 0u || fallback_bytes > kMaxNonBvhTableBufferBytes)
+                                  ? rt_arena::kPageBytes
+                                  : fallback_bytes;
+        if (!range_overflows_40bit(addr, span)) {
+            plan_->ranges.emplace_back(addr, span);
+        }
+    }
+
+private:
+    void walk_tlas_instances(uint64_t addr, uint64_t size, uint32_t count, uint64_t offset,
+                             uint32_t depth, bool optional_table_slot) {
+        if (count > kMaxInstances || (count > 0u && offset < 64u) || offset > size ||
             static_cast<uint64_t>(count) * rt_bvh::kInstanceNodeBytes > size - offset) {
             ++plan_->bad_headers;
             return;
@@ -278,8 +320,6 @@ public:
             }
         }
     }
-
-private:
     static constexpr size_t kInlineVisitedCap = 16;
     enum class VisitOutcome : uint8_t { Inserted, AlreadyVisited, LimitReached };
 
@@ -396,8 +436,19 @@ const char* table_skip_name(TableSkip r) {
 namespace {
 // Follows `t` into buffer descriptors; true when the table could be walked at all.
 bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const DispatchInputs& in, Walker& walker, Plan& plan) {
-    if (!in.read_guest || t.address == 0 || t.stride < 32 || t.stride > kMaxTableSlotBytes) return false;
+    if (!in.read_guest) return false;
+    const bool has_table_mem = t.address != 0 && t.stride >= 32 && t.stride <= kMaxTableSlotBytes;
+    if (!has_table_mem && !(t.is_implicit_heap && s.bvh_root && in.known_tlas_addresses)) return false;
     ++plan.tables_followed;
+    if (t.is_implicit_heap && s.bvh_root && in.known_tlas_addresses) {
+        thread_local std::vector<uint64_t> known_tlas;
+        known_tlas.clear();
+        in.known_tlas_addresses(&known_tlas);
+        for (uint64_t va : known_tlas) {
+            walker.walk(va, 0, /*optional_table_slot=*/true);
+        }
+    }
+    if (!has_table_mem) return true;
     const uint32_t count = std::min(t.count, kMaxTableDescriptors);
     if (t.truncated || t.count > kMaxTableDescriptors) ++plan.table_skips[static_cast<size_t>(TableSkip::Truncated)];
     for (uint32_t i = 0; i < count; ++i) {
@@ -435,10 +486,10 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
             continue;
         }
         ++plan.table_buffers;
+        const uint64_t bytes = std::min<uint64_t>(uint64_t{b.num_records} * std::max<uint32_t>(b.stride, 1u), kMaxStructureBytes);
         if (s.bvh_root) {
-            walker.walk(b.base, 0, /*optional_table_slot=*/true);
+            walker.walk_optional_table_buffer(b.base, bytes);
         } else {
-            const uint64_t bytes = std::min<uint64_t>(uint64_t{b.num_records} * std::max<uint32_t>(b.stride, 1u), kMaxStructureBytes);
             plan.ranges.emplace_back(b.base, std::max<uint64_t>(bytes, 1));
         }
     }
@@ -516,6 +567,33 @@ Outcome prepare_dispatch(rt_arena::Arena& arena, const std::vector<AddressSource
         tls_plan.reset(kMaxThreadLocalPlanRanges);
     }
     return out;
+}
+
+bool read_arena_page_best_effort(const std::function<bool(uint64_t, void*, size_t)>& reader,
+                                 uint64_t page_addr, uint8_t* dst, size_t page_bytes) {
+    if (dst == nullptr || page_bytes == 0u) return false;
+    if (!reader) {
+        std::memset(dst, 0, page_bytes);
+        return false;
+    }
+    if (reader(page_addr, dst, page_bytes)) {
+        return true;
+    }
+    constexpr size_t kSubPageBytes = 4096u;
+    if (page_bytes <= kSubPageBytes) {
+        std::memset(dst, 0, page_bytes);
+        return false;
+    }
+    bool any_readable = false;
+    for (size_t off = 0; off < page_bytes; off += kSubPageBytes) {
+        const size_t step = std::min(kSubPageBytes, page_bytes - off);
+        if (reader(page_addr + off, dst + off, step)) {
+            any_readable = true;
+        } else {
+            std::memset(dst + off, 0, step);
+        }
+    }
+    return any_readable;
 }
 
 // -----------------------------------------------------------------------------

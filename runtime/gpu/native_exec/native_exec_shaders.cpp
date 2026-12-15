@@ -256,7 +256,7 @@ void NativeExecutor::Impl::materialize_on_worker(const wgpu::Device& device, con
 // Live mode: true while `e` is (or has just been handed over to be) materialized on a shader
 // worker, i.e. a pipeline built from it has to wait. False: usable on this thread now (inline
 // WGSL, already materialized, or no workers: ensure_shader() compiles it here as before).
-bool NativeExecutor::Impl::shader_on_worker(const ShaderRef& e) {
+bool NativeExecutor::Impl::shader_on_worker(const ShaderRef& e, bool priority) {
     if (!e || !use_shader_workers) return false;
     if (e->pending) {
         e->pending = false;
@@ -294,7 +294,7 @@ bool NativeExecutor::Impl::shader_on_worker(const ShaderRef& e) {
             // Reclaim freed thread-local mimalloc commit (Tint AST / WGSL parse temporaries)
             // before the worker sleeps or takes the next shader.
             playgta6::os::host_alloc_collect(true);
-        });
+        }, priority);
         return true;
     }
     if (!e->queued) return false;
@@ -477,9 +477,11 @@ bool NativeExecutor::Impl::shader_ready_for_deferred(const ShaderRef& e) const {
 void NativeExecutor::Impl::kick_deferred_shaders() {
     if (!use_shader_workers || !deferred_has_pending_shaders) return;
     size_t budgeted = static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed));
+    bool any_hot_deferred = false;
     for (int pass = 0; pass < 2; ++pass) {
         const auto& m = pass == 0 ? deferred_render : deferred_compute;
         for (const auto& [id, d] : m) {
+            if (d.hot) any_hot_deferred = true;
             if (d.a && d.a->queued && d.a->ready.load(std::memory_order_acquire)) ++budgeted;
             if (d.b && d.b->queued && d.b->ready.load(std::memory_order_acquire)) ++budgeted;
         }
@@ -491,36 +493,90 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
         };
         return sz(d.a) + sz(d.b);
     };
+    struct KickCand {
+        uint64_t bytes;
+        uint32_t hot_hits;
+        const DeferredPipe* d;
+    };
+    std::vector<KickCand> hot_cands;
     bool any_pending_left = false;
-    // Kick hot (actively-used) deferred pipelines before cold ones; hot pipelines check actual
-    // in-flight worker jobs so cold ready shaders waiting on g_gate can never starve them (#3380).
-    for (int prio = 0; prio < 2; ++prio) {
-        const bool want_hot = (prio == 0);
-        for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto& m = pass == 0 ? deferred_render : deferred_compute;
+        for (const auto& [id, d] : m) {
+            if (!d.hot) continue;
+            if ((d.a && d.a->pending) || (d.b && d.b->pending)) {
+                hot_cands.push_back({deferred_bytes(d), d.hot_hits, &d});
+            }
+        }
+    }
+    // Kick hot shaders in the same priority order as pump_deferred: <256 KiB shortest first,
+    // then >=256 KiB descending by hot_hits so demanded lighting/volumetric shaders never starve.
+    std::sort(hot_cands.begin(), hot_cands.end(), [](const KickCand& x, const KickCand& y) {
+        const bool xh = x.bytes >= kColdDeferHugeBytes;
+        const bool yh = y.bytes >= kColdDeferHugeBytes;
+        if (xh != yh) return !xh;
+        if (xh && x.hot_hits != y.hot_hits) return x.hot_hits > y.hot_hits;
+        return x.bytes < y.bytes;
+    });
+    for (const KickCand& c : hot_cands) {
+        const DeferredPipe& d = *c.d;
+        const bool a_pend = d.a && d.a->pending;
+        const bool b_pend = d.b && d.b->pending;
+        if (!a_pend && !b_pend) continue;
+        const bool half_kicked = (a_pend != b_pend) && d.a && d.b;
+        const size_t inflight_now = static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed));
+        if (!half_kicked && inflight_now >= kMaxShaderWorkerBacklog) {
+            any_pending_left = true;
+            continue;
+        }
+        if (a_pend) {
+            shader_on_worker(d.a, /*priority=*/true);
+            ++budgeted;
+        }
+        if (b_pend) {
+            shader_on_worker(d.b, /*priority=*/true);
+            ++budgeted;
+        }
+    }
+    // Never kick cold shaders while any hot deferred pipeline is still waiting or the compile gate
+    // is full: cold shader-module jobs would clog workers and trigger compile_slot_timeouts (#3380).
+    if (any_hot_deferred || g_gate.full()) {
+        for (int pass = 0; pass < 2 && !any_pending_left; ++pass) {
             const auto& m = pass == 0 ? deferred_render : deferred_compute;
             for (const auto& [id, d] : m) {
-                if (d.hot != want_hot) continue;
-                // Skip cold >=256 KiB pipelines until a real draw/dispatch marks them hot, avoiding
-                // wasted WGSL module parses & RAM for unused giant shaders (#3380).
-                if (!want_hot && deferred_bytes(d) >= kColdDeferHugeBytes) continue;
-                const bool a_pend = d.a && d.a->pending;
-                const bool b_pend = d.b && d.b->pending;
-                if (!a_pend && !b_pend) continue;
-                const bool half_kicked = (a_pend != b_pend) && d.a && d.b;
-                const size_t active_limit =
-                    want_hot ? static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed)) : budgeted;
-                if (!half_kicked && active_limit >= kMaxShaderWorkerBacklog) {
+                if (d.hot) continue;
+                if (deferred_bytes(d) >= kColdDeferHugeBytes) continue;
+                if ((d.a && d.a->pending) || (d.b && d.b->pending)) {
                     any_pending_left = true;
-                    continue;
+                    break;
                 }
-                if (a_pend) {
-                    shader_on_worker(d.a);
-                    ++budgeted;
-                }
-                if (b_pend) {
-                    shader_on_worker(d.b);
-                    ++budgeted;
-                }
+            }
+        }
+        if (!any_pending_left) deferred_has_pending_shaders = false;
+        return;
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto& m = pass == 0 ? deferred_render : deferred_compute;
+        for (const auto& [id, d] : m) {
+            if (d.hot) continue;
+            // Skip cold >=256 KiB pipelines until a real draw/dispatch marks them hot, avoiding
+            // wasted WGSL module parses & RAM for unused giant shaders (#3380).
+            if (deferred_bytes(d) >= kColdDeferHugeBytes) continue;
+            const bool a_pend = d.a && d.a->pending;
+            const bool b_pend = d.b && d.b->pending;
+            if (!a_pend && !b_pend) continue;
+            const bool half_kicked = (a_pend != b_pend) && d.a && d.b;
+            if (!half_kicked && budgeted >= kMaxShaderWorkerBacklog) {
+                any_pending_left = true;
+                continue;
+            }
+            if (a_pend) {
+                shader_on_worker(d.a, /*priority=*/false);
+                ++budgeted;
+            }
+            if (b_pend) {
+                shader_on_worker(d.b, /*priority=*/false);
+                ++budgeted;
             }
         }
     }

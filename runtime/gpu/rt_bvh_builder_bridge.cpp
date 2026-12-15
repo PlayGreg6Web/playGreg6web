@@ -39,18 +39,37 @@ enum StatKey : size_t {
     kStatCopy, kStatRehydrate, kStatPostbuild, kStatSkipped, kStatCount
 };
 
+constexpr size_t kMaxKnownTlasAddresses = 16u;
+
 struct GlobalState {
     std::mutex mutex;
     InvalidationCallback invalidation_cb = nullptr;
     void* invalidation_user = nullptr;
     MemoryHooks memory_hooks{};
     std::unordered_map<void*, bool> morton_64bit;
+    std::vector<uint64_t> known_tlas_addrs;
     std::array<std::atomic<uint64_t>, kStatCount> counters{};
 };
 
 GlobalState& globals() {
     static GlobalState g;
     return g;
+}
+
+void record_known_tlas(uint64_t gpu_va) {
+    const uint64_t masked = gpu_va & rt_bvh::kAddressMask;
+    if (masked == 0u) return;
+    std::lock_guard<std::mutex> lock(globals().mutex);
+    auto& list = globals().known_tlas_addrs;
+    auto it = std::find(list.begin(), list.end(), masked);
+    if (it != list.end()) {
+        std::rotate(it, it + 1, list.end());
+        return;
+    }
+    if (list.size() >= kMaxKnownTlasAddresses) {
+        list.erase(list.begin());
+    }
+    list.push_back(masked);
 }
 
 inline void bump(StatKey k) { globals().counters[k].fetch_add(1u, std::memory_order_relaxed); }
@@ -331,6 +350,9 @@ void finalize_bvh_write(const BridgeMemory& mem, const BatchedBuildDesc2& batch_
         bump(kStatSkipped);
         return;
     }
+    if (bvh.is_tlas) {
+        record_known_tlas(dst_va);
+    }
     bump(stat_key);
     notify_invalidation(dst_va, bytes);
     write_postbuild_infos(mem, batch_desc, bytes);
@@ -374,6 +396,9 @@ void set_invalidation_callback(InvalidationCallback cb, void* user_data) {
     std::lock_guard<std::mutex> lock(globals().mutex);
     globals().invalidation_cb = cb;
     globals().invalidation_user = user_data;
+    if (cb == nullptr) {
+        globals().known_tlas_addrs.clear();
+    }
 }
 
 void set_memory_hooks(MemoryHooks hooks) {
@@ -405,6 +430,14 @@ std::string stats_json() {
 
 void reset_stats() {
     for (auto& c : globals().counters) c.store(0u, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(globals().mutex);
+    globals().known_tlas_addrs.clear();
+}
+
+void copy_known_tlas_addresses(std::vector<uint64_t>* out) {
+    if (out == nullptr) return;
+    std::lock_guard<std::mutex> lock(globals().mutex);
+    out->assign(globals().known_tlas_addrs.begin(), globals().known_tlas_addrs.end());
 }
 
 void* ctor(void* self, void*, bool) {
@@ -547,7 +580,8 @@ void copy(void*, void*, uint64_t dest_va, uint64_t src_va, uint32_t copy_mode) {
                          copy_mode == kCopyModeSerialize || copy_mode == kCopyModeDeserialize;
     const BridgeMemory mem;
     uint64_t total_bytes = 0u;
-    if (dest_va == 0u || src_va == 0u || !mode_ok || !read_validated_header_bytes(mem, src_va, &total_bytes)) {
+    rt_bvh::StructureHeader hdr{};
+    if (dest_va == 0u || src_va == 0u || !mode_ok || !read_validated_header_bytes(mem, src_va, &total_bytes, &hdr)) {
         bump(kStatSkipped);
         return;
     }
@@ -560,6 +594,9 @@ void copy(void*, void*, uint64_t dest_va, uint64_t src_va, uint32_t copy_mode) {
     if (written == 0u) {
         bump(kStatSkipped);
         return;
+    }
+    if ((hdr.version_flags & rt_bvh::kHeaderFlagBottomLevel) == 0u) {
+        record_known_tlas(dest_va);
     }
     bump(kStatCopy);
     notify_invalidation(dest_va, written);
@@ -594,7 +631,8 @@ int32_t rehydrate_batched_2x(void*, void*, uint32_t num_descs, const void* descs
             src_va = dst_va = override_dst;
         }
         uint64_t total_bytes = 0u;
-        if (src_va == 0u || dst_va == 0u || !read_validated_header_bytes(mem, src_va, &total_bytes)) {
+        rt_bvh::StructureHeader hdr{};
+        if (src_va == 0u || dst_va == 0u || !read_validated_header_bytes(mem, src_va, &total_bytes, &hdr)) {
             bump(kStatSkipped);
             continue;
         }
@@ -602,6 +640,9 @@ int32_t rehydrate_batched_2x(void*, void*, uint32_t num_descs, const void* descs
         if (written == 0u) {
             bump(kStatSkipped);
             continue;
+        }
+        if ((hdr.version_flags & rt_bvh::kHeaderFlagBottomLevel) == 0u) {
+            record_known_tlas(dst_va);
         }
         bump(kStatRehydrate);
         notify_invalidation(dst_va, written);

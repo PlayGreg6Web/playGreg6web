@@ -1,0 +1,669 @@
+// Targeted unit tests for RT lighting blockers, selective oversize indirect dispatch splitting,
+// giant compute pipeline unstarving, default dyn_index enablement, and runtime hint hygiene
+// (#3380, #3404).
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "gpu/descriptor_heap.h"
+#include "gpu/dyn_heap_bridge.h"
+#include "gpu/dyn_index_join.h"
+#include "gpu/gfx10_descriptors.h"
+#include "gpu/indirect_dispatch_split.h"
+#include "gpu/native_exec/compile_cap_model.h"
+#include "gpu/native_exec/sample_type_hints_model.h"
+#include "gpu/native_exec/shader_workers.h"
+#include "gpu/rt_arena.h"
+#include "gpu/rt_bvh.h"
+#include "gpu/rt_bvh_builder_bridge.h"
+#include "gpu/rt_residency.h"
+#include "gpu/rt_tlas_descriptor.h"
+#include "gpu/state_bridge.h"
+#include "gpu/state_bridge_mesh_indirect.h"
+#include "gpu/storage_texture_census.h"
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool ok, const char* expr, int line) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL [test_rt_lighting_and_runtime_fixes.cpp:%d]: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+
+using namespace playgta6;
+namespace bridge = playgta6::gpu::bridge;
+namespace d3d = playgta6::gpu::d3d12_state;
+namespace pso = playgta6::gpu::pso;
+namespace gpu = playgta6::gpu;
+namespace split = playgta6::gpu::indirect_split;
+namespace rt_res = playgta6::gpu::rt_residency;
+namespace rt_bvh = playgta6::gpu::rt_bvh;
+namespace rt_bvh_bridge = playgta6::gpu::rt_bvh_bridge;
+namespace rt_tlas = playgta6::gpu::rt_tlas_descriptor;
+namespace ne = playgta6::gpu::native_exec;
+
+struct FlatGuestMem {
+    std::map<uint64_t, uint8_t> bytes;
+
+    void write_bytes(uint64_t addr, const void* src, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(src);
+        for (size_t i = 0; i < n; ++i) bytes[addr + i] = p[i];
+    }
+
+    void write_u32(uint64_t addr, uint32_t v) { write_bytes(addr, &v, sizeof(v)); }
+
+    bool read_bytes(uint64_t addr, void* dst, size_t n) const {
+        auto* p = static_cast<uint8_t*>(dst);
+        for (size_t i = 0; i < n; ++i) {
+            const auto it = bytes.find(addr + i);
+            p[i] = it == bytes.end() ? 0u : it->second;
+        }
+        return true;
+    }
+};
+
+void write_valid_tlas_and_blas(FlatGuestMem& mem, uint64_t tlas_va, uint64_t blas_a, uint64_t blas_b) {
+    auto write_blas = [&](uint64_t at, uint32_t slots) {
+        mem.write_u32(at, rt_bvh::kHeaderVersion | rt_bvh::kHeaderFlagBottomLevel);
+        mem.write_u32(at + 4, slots);
+    };
+    write_blas(blas_a, 1024u);  // 64 KiB
+    write_blas(blas_b, 2048u);  // 128 KiB
+    mem.write_u32(tlas_va, rt_bvh::kHeaderVersion);
+    mem.write_u32(tlas_va + 4, 16u);       // 1 KiB
+    mem.write_u32(tlas_va + 12, 2u);       // 2 instances
+    mem.write_u32(tlas_va + 10 * 4, 64u);  // instances start at +64
+    const uint64_t blases[2] = {blas_a, blas_b};
+    for (uint32_t i = 0; i < 2; ++i) {
+        const uint64_t inst = tlas_va + 64u + rt_bvh::kInstanceNodeBytes * i;
+        mem.write_u32(inst + 14 * 4, 5u);
+        mem.write_u32(inst + 15 * 4, static_cast<uint32_t>(blases[i] >> 8));
+    }
+}
+
+void write_bvh_type8_descriptor(FlatGuestMem& mem, uint64_t slot_va, uint64_t bvh_va, uint64_t /*size_bytes*/) {
+    uint32_t w[8] = {};
+    CHECK(rt_tlas::encode_tlas_bvh_words(bvh_va, w));
+    CHECK(rt_tlas::is_bvh_descriptor_words(w));
+    mem.write_bytes(slot_va, w, sizeof(w));
+}
+
+// 1a. BridgeOptions::rt_enabled defaults to true (#3380).
+void test_rt_enabled_default() {
+    bridge::BridgeOptions opts{};
+    CHECK(opts.rt_enabled);
+}
+
+// 1b. Descriptor table walk on a `bvh_root` source must NOT count co-located non-BVH buffers as
+// `bad_headers`, must stage their bounded real size (and clamp unbounded 0xFFFFFFFF raw buffers
+// to 64 KiB), and must still flag genuinely invalid type-8 BVH descriptors.
+void test_rt_table_optional_non_bvh_buffers() {
+    FlatGuestMem mem;
+    constexpr uint64_t kTlas = 0x200000ull;
+    constexpr uint64_t kBlasA = 0x100000ull;
+    constexpr uint64_t kBlasB = 0x300000ull;
+    constexpr uint64_t kRegularBuf = 0x500000ull;
+    constexpr uint64_t kUnboundedBuf = 0x600000ull;
+    constexpr uint64_t kBadTlas = 0x700000ull;
+    constexpr uint64_t kTable = 0x800000ull;
+
+    write_valid_tlas_and_blas(mem, kTlas, kBlasA, kBlasB);
+    mem.write_u32(kBadTlas, 0xDEADBEEFu);  // invalid BVH header
+
+    // Slot 0: valid type-8 TLAS descriptor
+    write_bvh_type8_descriptor(mem, kTable + 0 * 32, kTlas, 1024u);
+
+    // Slot 1: regular non-BVH buffer (4096 bytes) co-located in the same table
+    {
+        gpu::gfx10::BufferResource b{};
+        b.format = gpu::gfx10::Fmt::F32;
+        b.base = kRegularBuf;
+        b.stride = 16;
+        b.num_records = 256;  // 4096 bytes
+        uint32_t w[8] = {};
+        gpu::gfx10::encode(b, w);
+        mem.write_bytes(kTable + 1 * 32, w, sizeof(w));
+    }
+
+    // Slot 2: unbounded raw ByteAddressBuffer (0xFFFFFFFF bytes) co-located in the same table
+    {
+        gpu::gfx10::BufferResource b{};
+        b.format = gpu::gfx10::Fmt::F32;
+        b.base = kUnboundedBuf;
+        b.stride = 0;
+        b.num_records = 0xFFFFFFFFu;
+        uint32_t w[8] = {};
+        gpu::gfx10::encode(b, w);
+        mem.write_bytes(kTable + 2 * 32, w, sizeof(w));
+    }
+
+    // Slot 3: genuinely invalid type-8 BVH descriptor (must increment bad_headers)
+    write_bvh_type8_descriptor(mem, kTable + 3 * 32, kBadTlas, 1024u);
+
+    std::vector<rt_res::AddressSource> srcs;
+    std::string err;
+    CHECK(rt_res::parse_address_sources(R"([{"kind":"user_data","index":5,"bvh_root":true}])", &srcs, &err));
+
+    rt_res::DispatchInputs in{};
+    in.user_data = [](uint32_t, uint32_t*) { return false; };
+    in.user_data_failure = [](uint32_t) { return rt_res::Unresolved::DescriptorTable; };
+    in.descriptor_table = [&](uint32_t idx, rt_res::DescriptorTableRef* t) {
+        if (idx != 5) return false;
+        t->address = kTable;
+        t->count = 4;
+        return true;
+    };
+    in.read_guest = [&](uint64_t a, void* dst, size_t n) { return mem.read_bytes(a, dst, n); };
+
+    const rt_res::Plan plan = rt_res::plan_dispatch(srcs, in, nullptr);
+    CHECK(plan.unresolved == 0u);
+    CHECK(plan.tables_followed == 1u);
+    CHECK(plan.structures == 3u);   // kTlas + kBlasA + kBlasB
+    CHECK(plan.bad_headers == 1u);  // ONLY slot 3 (kBadTlas), NOT slots 1 or 2!
+
+    bool saw_regular = false;
+    bool saw_unbounded = false;
+    for (const auto& [addr, sz] : plan.ranges) {
+        if (addr == kRegularBuf && sz == 4096u) saw_regular = true;
+        if (addr == kUnboundedBuf && sz == 65536u) saw_unbounded = true;
+    }
+    CHECK(saw_regular);
+    CHECK(saw_unbounded);
+}
+
+// 1c. SM 6.6 implicit ResourceDescriptorHeap SGPR (`kComputeUserDataBase + total_root_dwords`)
+// resolves to the bound CbvSrvUav heap + known live TLASes instead of `out_of_range`.
+void test_rt_sm66_implicit_heap_and_known_tlas() {
+    FlatGuestMem mem;
+    constexpr uint64_t kHeapGpuVa = 0x10000000ull;
+    constexpr uint64_t kBlas = 0x20000000ull;
+    constexpr uint64_t kTlas = 0x20100000ull;
+    constexpr uint64_t kInstBuf = 0x20200000ull;
+    constexpr uint64_t kVertBuf = 0x20300000ull;
+
+    // Provide a single triangle + 1 TLAS instance and build real BVHs via rt_bvh_bridge so
+    // `copy_known_tlas_addresses` records `kTlas` automatically.
+    const float verts[9] = {0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f};
+    mem.write_bytes(kVertBuf, verts, sizeof(verts));
+
+    rt_bvh_bridge::reset_stats();
+    rt_bvh_bridge::MemoryHooks hooks{};
+    hooks.read = [](uint64_t addr, void* dst, size_t n, void* u) -> bool {
+        return static_cast<FlatGuestMem*>(u)->read_bytes(addr, dst, n);
+    };
+    hooks.write = [](uint64_t addr, const void* src, size_t n, void* u) -> bool {
+        static_cast<FlatGuestMem*>(u)->write_bytes(addr, src, n);
+        return true;
+    };
+    hooks.user_data = &mem;
+    rt_bvh_bridge::set_memory_hooks(hooks);
+
+    rt_bvh_bridge::GeometryDesc geom{};
+    geom.type = rt_bvh_bridge::kGeometryTriangles;
+    geom.triangles.vertex_format = 6u;  // R32G32B32_FLOAT
+    geom.triangles.vertex_count = 3u;
+    geom.triangles.vertex_buffer = {kVertBuf, 12u};
+    constexpr uint64_t kGeomDescVa = 0x20400000ull;
+    mem.write_bytes(kGeomDescVa, &geom, sizeof(geom));
+
+    rt_bvh_bridge::BatchedBuildDesc2 blas_desc{};
+    blas_desc.desc.dest_acceleration_structure_data = kBlas;
+    blas_desc.desc.inputs.type = rt_bvh_bridge::kAccelBottomLevel;
+    blas_desc.desc.inputs.num_descs = 1u;
+    blas_desc.desc.inputs.descs_or_instances = kGeomDescVa;
+    rt_bvh_bridge::build_batched_2x(nullptr, nullptr, 1u, &blas_desc);
+
+    rt_bvh_bridge::D3D12InstanceDesc inst{};
+    inst.acceleration_structure = kBlas;
+    mem.write_bytes(kInstBuf, &inst, sizeof(inst));
+
+    rt_bvh_bridge::BatchedBuildDesc2 tlas_desc{};
+    tlas_desc.desc.dest_acceleration_structure_data = kTlas;
+    tlas_desc.desc.inputs.type = rt_bvh_bridge::kAccelTopLevel;
+    tlas_desc.desc.inputs.num_descs = 1u;
+    tlas_desc.desc.inputs.descs_or_instances = kInstBuf;
+    rt_bvh_bridge::build_batched_2x(nullptr, nullptr, 1u, &tlas_desc);
+
+    std::vector<uint64_t> tracked;
+    rt_bvh_bridge::copy_known_tlas_addresses(&tracked);
+    CHECK(tracked.size() == 1u && tracked[0] == kTlas);
+
+    // Root signature with CbvSrvUavHeapDirectlyIndexed: 2 tables (2 dwords) + 4 root constants
+    // (4 dwords) = 6 dwords -> implicit heap SGPR is kComputeUserDataBase (4) + 6 = 10.
+    d3d::RootSignatureDesc rsd{};
+    rsd.flags = d3d::RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed;
+    {
+        d3d::RootParameterDesc p0{};
+        p0.parameter_type = d3d::RootParameterType::DescriptorTable;
+        p0.ranges.push_back(d3d::DescriptorRangeDesc{d3d::DescriptorRangeType::Srv, 4, 0, 0});
+        rsd.parameters.push_back(p0);
+        d3d::RootParameterDesc p1{};
+        p1.parameter_type = d3d::RootParameterType::DescriptorTable;
+        p1.ranges.push_back(d3d::DescriptorRangeDesc{d3d::DescriptorRangeType::Uav, 4, 0, 0});
+        rsd.parameters.push_back(p1);
+        d3d::RootParameterDesc p2{};
+        p2.parameter_type = d3d::RootParameterType::Constants32Bit;
+        p2.shader_register = 0;
+        p2.register_space = 0;
+        p2.num_32bit_values = 4;
+        rsd.parameters.push_back(p2);
+    }
+    d3d::RootSignature root{};
+    CHECK(d3d::RootSignature::build(rsd, &root).ok());
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::DescriptorHeap* srv_heap = nullptr;
+    CHECK(heaps.create_heap({d3d::DescriptorHeapType::CbvSrvUav, 256, true}, &srv_heap) == d3d::Status::Ok);
+    d3d::ResourceStateRegistry states;
+    bridge::BridgeOptions opts{};
+    opts.rt_page_reader = [&](uint64_t a, void* dst, size_t n) { return mem.read_bytes(a, dst, n); };
+    bridge::StateBridgeDevice device(heaps, opts, &states);
+
+    d3d::RootArgumentState root_args{};
+    d3d::DescriptorHeap* bound_heaps[] = {srv_heap};
+    CHECK(root_args.set_descriptor_heaps(1, bound_heaps) == d3d::Status::Ok);
+    CHECK(root_args.set_root_signature(d3d::BindPoint::Compute, &root) == d3d::Status::Ok);
+
+    rt_res::DispatchInputs in{};
+    bridge::populate_rt_dispatch_inputs(root_args, d3d::BindPoint::Compute, device, &in);
+
+    // Query user_data index 10 (SM 6.6 implicit ResourceDescriptorHeap SGPR) even though the heap's
+    // first 64 slots are all zero — the known live TLAS must still be walked!
+    std::vector<rt_res::AddressSource> srcs;
+    std::string err;
+    CHECK(rt_res::parse_address_sources(R"([{"kind":"user_data","index":10,"bvh_root":true}])", &srcs, &err));
+
+    const rt_res::Plan plan = rt_res::plan_dispatch(srcs, in, nullptr);
+    CHECK(plan.unresolved == 0u);
+    CHECK(plan.unresolved_by_reason[static_cast<size_t>(rt_res::Unresolved::OutOfRange)] == 0u);
+    CHECK(plan.tables_followed == 1u);
+    CHECK(plan.structures == 2u);  // kTlas + kBlas
+    CHECK(plan.bad_headers == 0u);
+
+    rt_bvh_bridge::set_memory_hooks({});
+    rt_bvh_bridge::reset_stats();
+}
+
+// 1d. Best-effort 4 KiB subpage fallback preserves readable subpages on partially mapped 64 KiB pages.
+void test_rt_read_arena_page_best_effort() {
+    constexpr size_t kPage = gpu::rt_arena::kPageBytes;  // 65536
+    constexpr uint64_t kAddr = 0x30000000ull;
+    std::vector<uint8_t> buf(kPage, 0xCCu);
+
+    // Full read succeeds.
+    const bool full_ok = rt_res::read_arena_page_best_effort(
+        [](uint64_t, void* dst, size_t n) {
+            std::memset(dst, 0x5Au, n);
+            return true;
+        },
+        kAddr, buf.data(), kPage);
+    CHECK(full_ok);
+    CHECK(buf[0] == 0x5Au && buf[kPage - 1] == 0x5Au);
+
+    // Full read fails, only 4 KiB subpages 0 and 7 are mapped.
+    std::fill(buf.begin(), buf.end(), 0xEEu);
+    const bool partial_ok = rt_res::read_arena_page_best_effort(
+        [&](uint64_t a, void* dst, size_t n) {
+            if (n > 4096u) return false;
+            const uint64_t off = a - kAddr;
+            if (off == 0u) {
+                std::memset(dst, 0x11u, n);
+                return true;
+            }
+            if (off == 7u * 4096u) {
+                std::memset(dst, 0x77u, n);
+                return true;
+            }
+            return false;
+        },
+        kAddr, buf.data(), kPage);
+    CHECK(partial_ok);
+    CHECK(buf[0] == 0x11u && buf[4095] == 0x11u);
+    CHECK(buf[4096] == 0x00u && buf[7u * 4096u - 1] == 0x00u);
+    CHECK(buf[7u * 4096u] == 0x77u && buf[8u * 4096u - 1] == 0x77u);
+    CHECK(buf[8u * 4096u] == 0x00u && buf[kPage - 1] == 0x00u);
+
+    // Completely unmapped page returns false and zero-fills destination.
+    std::fill(buf.begin(), buf.end(), 0xFFu);
+    const bool none_ok = rt_res::read_arena_page_best_effort(
+        [](uint64_t, void*, size_t) { return false; }, kAddr, buf.data(), kPage);
+    CHECK(!none_ok);
+    CHECK(buf[0] == 0x00u && buf[kPage - 1] == 0x00u);
+}
+
+// 2. Selective oversize indirect dispatch splitting enabled by default + bogus max_x guard.
+void test_indirect_split_selective_and_bogus_guard() {
+    split::set_enabled_for_testing(-1);
+    split::reset_for_testing();
+
+    CHECK(split::enabled());
+    CHECK(!split::force_all());
+
+    constexpr uint64_t kNormal = 0xAAA10001ull;
+    constexpr uint64_t kValid117k = 0x8cfa1517f0f10047ull;
+    constexpr uint64_t kValid200k = 0x06b72123171442a8ull;
+    constexpr uint64_t kValid785k = 0x0811f46cb1a1ea70ull;
+    constexpr uint64_t kBogus50m = 0xdc4116837471be90ull;
+
+    // Unseen shader gets 0 slots (zero overhead on normal indirect dispatches).
+    CHECK(split::slots_for_shader(kNormal, 1u, bridge::kIndirectWindowBytes) == 0u);
+
+    // Simulate a landed counter readback reporting the live-32-rt oversize shaders.
+    const uint32_t t1 = split::register_shader(kValid117k);
+    const uint32_t t2 = split::register_shader(kValid200k);
+    const uint32_t t3 = split::register_shader(kValid785k);
+    const uint32_t t4 = split::register_shader(kBogus50m);
+    split::OversizeReadback rb(1u);
+    CHECK(rb.poll_and_ready());
+    uint64_t dst_addr = 0, done_addr = 0;
+    CHECK(rb.issue(&dst_addr, &done_addr) == 1u);
+    auto* w = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dst_addr));
+    w[0] = 9u;
+    w[1] = 50271520u;
+    w[2] = 9u;
+    w[3] = 0u;
+    w[4] = t1;
+    w[5] = 117920u;
+    w[6] = t2;
+    w[7] = 200255u;
+    w[8] = t3;
+    w[9] = 785493u;
+    w[10] = t4;
+    w[11] = 50271520u;
+    reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(done_addr))
+        ->store(1u, std::memory_order_release);
+    CHECK(rb.poll_and_ready());
+
+    // Valid oversize shaders get right-sized slots; normal & bogus shaders stay at 0.
+    CHECK(split::slots_for_shader(kNormal, 1u, bridge::kIndirectWindowBytes) == 0u);
+    CHECK(split::slots_for_shader(kValid117k, 1u, bridge::kIndirectWindowBytes) == 4u);
+    CHECK(split::slots_for_shader(kValid200k, 1u, bridge::kIndirectWindowBytes) == 6u);
+    CHECK(split::slots_for_shader(kValid785k, 1u, bridge::kIndirectWindowBytes) == 14u);
+    CHECK(split::slots_for_shader(kBogus50m, 1u, bridge::kIndirectWindowBytes) == 0u);
+
+    // Plan clamps bogus > kMaxBogusDim dims to a single slot without splitting into 2M workgroups.
+    {
+        split::Slot slots[16];
+        const split::Plan p = split::plan(50271520u, 1u, 1u, 16u, slots);
+        CHECK(p.oversize && p.dropped && !p.split);
+        CHECK(p.grid_x == split::kMaxDim);
+        CHECK(slots[0].x == split::kMaxDim && slots[1].x == 0u);
+    }
+    // Plan splits valid 200,255 workgroups losslessly across 4 slots.
+    {
+        split::Slot slots[6];
+        const split::Plan p = split::plan(200255u, 1u, 1u, 6u, slots);
+        CHECK(p.oversize && p.split && !p.dropped);
+        CHECK(p.grid_x == 200255u);
+        CHECK(slots[0].x == 65535u && slots[1].x == 65535u && slots[2].x == 65535u &&
+              slots[3].x == 200255u - 3u * 65535u && slots[4].x == 0u);
+    }
+
+    split::reset_for_testing();
+}
+
+// 3. Giant/huge compute compile concurrency scaling and ShaderWorkers hot priority queue.
+void test_giant_compute_unstarving_and_hot_worker_priority() {
+    // Compile cap scaling reserves >= 2 slots on gate_cap >= 6 and stays conservative on <= 4.
+    CHECK(ne::effective_giant_compile_cap_for_gate(true, 6u) == 1u);
+    CHECK(ne::effective_giant_compile_cap_for_gate(false, 0u) == 2u);
+    CHECK(ne::effective_giant_compile_cap_for_gate(false, 4u) == 2u);
+    CHECK(ne::effective_giant_compile_cap_for_gate(false, 6u) == 4u);
+    CHECK(ne::effective_giant_compile_cap_for_gate(false, 8u) == 4u);
+
+    CHECK(ne::effective_huge_compile_cap_for_gate(false, false, 8u) == 1u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, true, 8u) == 2u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 4u) == 2u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 6u) == 4u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 8u) == 4u);
+
+    // ShaderWorkers drains priority=true (hot) jobs strictly ahead of queued cold jobs.
+    ne::ShaderWorkers workers;
+    workers.start(1u);
+    std::mutex mu;
+    std::condition_variable cv;
+    bool gate_open = false;
+    bool gate_entered = false;
+    std::vector<int> order;
+
+    workers.submit([&] {
+        std::unique_lock<std::mutex> lock(mu);
+        gate_entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return gate_open; });
+    });
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return gate_entered; });
+    }
+
+    // Queue 3 cold jobs, then 2 hot jobs while the single worker is busy.
+    for (int i = 1; i <= 3; ++i) {
+        workers.submit([&, i] {
+            std::lock_guard<std::mutex> lock(mu);
+            order.push_back(i);  // cold: 1, 2, 3
+        }, /*priority=*/false);
+    }
+    for (int i = 101; i <= 102; ++i) {
+        workers.submit([&, i] {
+            std::lock_guard<std::mutex> lock(mu);
+            order.push_back(i);  // hot: 101, 102
+        }, /*priority=*/true);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        gate_open = true;
+    }
+    cv.notify_all();
+
+    CHECK(workers.wait([&] { return workers.completed() >= 6u; }, 5000000000ull));
+    workers.stop();
+    CHECK(order.size() == 5u);
+    if (order.size() == 5u) {
+        CHECK(order[0] == 101 && order[1] == 102 && order[2] == 1 && order[3] == 2 && order[4] == 3);
+    }
+}
+
+// 4. dyn_index is enabled by default independently of dyn_heap.
+void test_dyn_index_enabled_without_dyn_heap() {
+    CHECK(!gpu::dyn_heap::enabled());
+    CHECK(gpu::dyn_index::enabled());
+    gpu::dyn_index::Options off{};
+    off.enabled = false;
+    gpu::dyn_index::configure(off);
+    CHECK(!gpu::dyn_index::enabled());
+    gpu::dyn_index::Options on{};
+    on.enabled = true;
+    gpu::dyn_index::configure(on);
+    CHECK(gpu::dyn_index::enabled());
+}
+
+// 5a. st_spill records storage_format_hints when bound UAV format disagrees with declared slot format.
+void test_st_spill_records_storage_format_hints() {
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::DescriptorHeap* uav_heap = nullptr;
+    CHECK(heaps.create_heap({d3d::DescriptorHeapType::CbvSrvUav, 16, true}, &uav_heap) == d3d::Status::Ok);
+    d3d::ResourceStateRegistry states;
+    auto next_id = std::make_shared<std::atomic<uint32_t>>(8000);
+    bridge::BridgeOptions opts{};
+    opts.id_allocator = [next_id]() { return next_id->fetch_add(1, std::memory_order_relaxed); };
+    opts.st_spill_pool.initial_slab_bytes = 64ull << 10;
+    opts.st_spill_pool.max_slab_bytes = 2ull << 20;
+    opts.st_spill_pool.max_slabs = 2;
+    opts.st_spill_pool.max_total_bytes = 4ull << 20;
+    bridge::StateBridgeDevice device(heaps, opts, &states);
+
+    constexpr uint32_t kTexRgba = 701;
+    constexpr uint32_t kTexR32u = 702;
+    constexpr uint64_t kCsHash = 0xa52ecaeafba319b7ull;
+
+    bridge::TextureInfo t0{};
+    t0.format = pso::DxgiFormat::R8G8B8A8_UNORM;
+    t0.width = 16;
+    t0.height = 16;
+    t0.mip_levels = 1;
+    t0.dimension = GpuTextureDimension::Dim2D;
+    t0.storage = true;
+    device.register_texture(kTexRgba, t0);
+
+    bridge::TextureInfo t1{};
+    t1.format = pso::DxgiFormat::R32_UINT;
+    t1.width = 16;
+    t1.height = 16;
+    t1.mip_levels = 1;
+    t1.dimension = GpuTextureDimension::Dim2D;
+    t1.storage = true;
+    device.register_texture(kTexR32u, t1);
+
+    d3d::ViewDesc u0{};
+    u0.dimension = d3d::ViewDimension::Texture2D;
+    u0.format = static_cast<uint32_t>(pso::DxgiFormat::R8G8B8A8_UNORM);
+    u0.mip_levels = 1;
+    CHECK(heaps.create_unordered_access_view(kTexRgba, 0, &u0, uav_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+    d3d::ViewDesc u1{};
+    u1.dimension = d3d::ViewDimension::Texture2D;
+    u1.format = static_cast<uint32_t>(pso::DxgiFormat::R32_UINT);
+    u1.mip_levels = 1;
+    CHECK(heaps.create_unordered_access_view(kTexR32u, 0, &u1, uav_heap->cpu_handle(1)) == d3d::Status::Ok);
+
+    gpu::reset_storage_format_hints();
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc p0{};
+    p0.parameter_type = d3d::RootParameterType::DescriptorTable;
+    p0.ranges.push_back(d3d::DescriptorRangeDesc{d3d::DescriptorRangeType::Uav, 4, 0, 0});
+    rsd.parameters.push_back(p0);
+    d3d::RootSignature sig{};
+    CHECK(d3d::RootSignature::build(rsd, &sig).ok());
+
+    auto make_st_entry = [](uint32_t slot, uint32_t uav_reg, pso::WgpuTextureFormat fmt) {
+        bridge::LayoutBinding lb{};
+        lb.entry.binding = slot;
+        lb.entry.visibility = GpuShaderStageBits::Compute;
+        lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+        lb.entry.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+        lb.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        lb.entry.storage_format = static_cast<uint8_t>(fmt);
+        lb.join.binding = slot;
+        lb.join.register_class = d3d::DescriptorRangeType::Uav;
+        lb.join.shader_register = uav_reg;
+        lb.join.register_space = 0;
+        return lb;
+    };
+
+    device.register_shader_module(kCsHash, 901);
+    bridge::PipelineLayoutDesc pl{};
+    pl.groups.resize(1);
+    pl.st_spill = true;
+    pl.st_spill_visibility = GpuShaderStageBits::Compute;
+    // Slot 0 matches (rgba8unorm -> rgba8unorm); slot 1 mismatches (rgba8unorm declared vs r32uint bound).
+    pl.st_spill_entries = {
+        make_st_entry(0, 0, pso::WgpuTextureFormat::Rgba8Unorm),
+        make_st_entry(1, 1, pso::WgpuTextureFormat::Rgba8Unorm),
+    };
+    device.register_pipeline_layout(kCsHash, 0, pl);
+    auto cpso = device.create_compute_pipeline_state({0, kCsHash}, &sig);
+    CHECK(cpso != nullptr && cpso->diagnostics() == 0);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(device, enc);
+    d3d::DescriptorHeap* bound_heaps[] = {uav_heap};
+    CHECK(list.SetDescriptorHeaps(1, bound_heaps) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootSignature(&sig) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootDescriptorTable(0, uav_heap->gpu_handle(0)) == d3d::Status::Ok);
+    list.SetComputePipelineState(cpso.get());
+    list.Dispatch(2, 2, 1);
+
+    const auto hints = gpu::snapshot_storage_format_hints();
+    CHECK(hints.size() == 1u);
+    if (hints.size() == 1u) {
+        CHECK(hints[0].shader_hash == kCsHash);
+        CHECK(hints[0].group == 3u);
+        CHECK(hints[0].binding == 1u);
+        CHECK(hints[0].kind == gpu::StorageFormatHintKind::FormatMismatch);
+        CHECK(hints[0].declared_storage_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Rgba8Unorm));
+        CHECK(hints[0].recommended_storage_format == static_cast<uint8_t>(pso::WgpuTextureFormat::R32Uint));
+    }
+    gpu::reset_storage_format_hints();
+}
+
+// 5b. Sample-type hint stage binding ownership gates out vertex stages that do not own fragment textures.
+void test_sample_type_hint_stage_binding_ownership() {
+    ne::reflect::StageRecord vs_rec{};
+    vs_rec.group_layouts.resize(1);
+    {
+        ne::reflect::LayoutEntryDesc buf{};
+        buf.binding = 0;
+        buf.kind = ne::reflect::LayoutEntryDesc::Kind::Buffer;
+        vs_rec.group_layouts[0].push_back(buf);
+    }
+
+    ne::reflect::StageRecord fs_rec{};
+    fs_rec.group_layouts.resize(1);
+    {
+        ne::reflect::LayoutEntryDesc tex{};
+        tex.binding = 7;
+        tex.kind = ne::reflect::LayoutEntryDesc::Kind::Texture;
+        fs_rec.group_layouts[0].push_back(tex);
+        ne::reflect::LayoutEntryDesc buf{};
+        buf.binding = 8;
+        buf.kind = ne::reflect::LayoutEntryDesc::Kind::Buffer;
+        fs_rec.group_layouts[0].push_back(buf);
+    }
+
+    CHECK(!ne::stage_record_owns_texture_binding(vs_rec, 0u, 7u));
+    CHECK(!ne::stage_record_owns_texture_binding(vs_rec, 0u, 0u));
+    CHECK(ne::stage_record_owns_texture_binding(fs_rec, 0u, 7u));
+    CHECK(!ne::stage_record_owns_texture_binding(fs_rec, 0u, 8u));
+    CHECK(!ne::stage_record_owns_texture_binding(fs_rec, 2u, 7u));
+
+    std::vector<std::vector<ne::WgslBinding>> vs_groups(1);
+    {
+        ne::WgslBinding b{};
+        b.binding = 0;
+        b.kind = ne::WgslBindingKind::Uniform;
+        vs_groups[0].push_back(b);
+    }
+    std::vector<std::vector<ne::WgslBinding>> fs_groups(1);
+    {
+        ne::WgslBinding t{};
+        t.binding = 7;
+        t.kind = ne::WgslBindingKind::Texture;
+        fs_groups[0].push_back(t);
+    }
+    CHECK(!ne::wgsl_groups_own_texture_binding(vs_groups, 0u, 7u));
+    CHECK(ne::wgsl_groups_own_texture_binding(fs_groups, 0u, 7u));
+    CHECK(!ne::wgsl_groups_own_texture_binding(fs_groups, 1u, 7u));
+}
+
+}  // namespace
+
+int main() {
+    test_rt_enabled_default();
+    test_rt_table_optional_non_bvh_buffers();
+    test_rt_sm66_implicit_heap_and_known_tlas();
+    test_rt_read_arena_page_best_effort();
+    test_indirect_split_selective_and_bogus_guard();
+    test_giant_compute_unstarving_and_hot_worker_priority();
+    test_dyn_index_enabled_without_dyn_heap();
+    test_st_spill_records_storage_format_hints();
+    test_sample_type_hint_stage_binding_ownership();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_rt_lighting_and_runtime_fixes: ok\n");
+    return 0;
+}

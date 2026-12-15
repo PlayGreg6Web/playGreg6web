@@ -12,7 +12,7 @@
 //   (heap_byte_offset) and binds the heap slot it names. The slot key already covers the offset, so a
 //   new offset makes a new bind group. Outcomes are counted per frame and in total (report_json).
 //
-// The switch is the dynamic descriptor ABI's boot option `dynamic_descriptors` (default off).
+// Enabled by default independently of `dyn_heap` (CPU-evaluated index chains; PG6_DYN_INDEX_CHAIN=0 disables).
 #pragma once
 
 #include <cstdint>
