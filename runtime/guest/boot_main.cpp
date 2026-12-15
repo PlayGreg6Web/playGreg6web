@@ -2923,6 +2923,7 @@ int main(int argc, char** argv) {
             bytes.resize(static_cast<size_t>(in.gcount()));
             uint32_t pack_count = 0, pack_version = 0;
             auto index = std::make_shared<gpu::ShaderPackIndex>();
+            auto pack_sizes = std::make_shared<gpu::ShaderPackSizes>();
             std::string error;
             bool pack_ok = gpu::parse_shader_pack_header(bytes.data(), bytes.size(), &pack_count, &error, &pack_version);
             if (pack_ok) {
@@ -2942,7 +2943,7 @@ int main(int argc, char** argv) {
                         error = "WGPK entry table exceeds the file";
                         pack_ok = false;
                     } else {
-                        pack_ok = gpu::parse_shader_pack_index_toc(bytes.data(), bytes.size(), file_size, index.get(), &error);
+                        pack_ok = gpu::parse_shader_pack_index_toc(bytes.data(), bytes.size(), file_size, index.get(), &error, pack_sizes.get());
                     }
                 }
             }
@@ -2953,6 +2954,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[harness] shader pack %s: %zu key(s)\n", g_options.shader_pack.c_str(), index->size());
             uint64_t index_bytes = uint64_t{index->bucket_count()} * 8 + uint64_t{index->size()} * 32;
             device_options.shader_pack = std::move(index);
+            gpu::pipeline_prewarm().set_pack_sizes(std::move(pack_sizes));
             // Stage reflection sidecar (G62): <pack>.reflect.json next to the pack, when present.
             const std::string sidecar = g_options.shader_pack + ".reflect.json";
             std::string json;
@@ -3018,7 +3020,8 @@ int main(int argc, char** argv) {
                      // worker job, async pipeline) is outstanding: the build then neither queues behind
                      // nor delays a compile of the title's, and the warm list is not starved by a
                      // pump that is never idle during the load.
-                     []() { return g_live_started && ne::compile_idle(); }
+                     []() { return g_live_started && ne::compile_idle(); },
+                     10u
 #else
                      {}
 #endif

@@ -94,9 +94,12 @@ uint64_t hash_shader_binding(uint64_t seed, const d3d::ShaderBinding& b) noexcep
     uint64_t h = hash_combine64(seed, b.binding);
     h = hash_combine64(h, (static_cast<uint64_t>(b.register_class) << 32) | b.shader_register);
     h = hash_combine64(h, (uint64_t{b.register_space} << 32) | (b.root_constants ? 1u : 0u) |
-                              (b.inline_sampler ? 2u : 0u) | (static_cast<uint64_t>(b.heap) << 8) |
+                              (b.inline_sampler ? 2u : 0u) | (b.allow_any_readonly_buffer ? 4u : 0u) |
+                              (b.root_len_phase ? 8u : 0u) | (b.cube_array_lut ? 16u : 0u) |
+                              (static_cast<uint64_t>(b.heap) << 8) |
                               (static_cast<uint64_t>(b.heap_index_source) << 16) |
                               (static_cast<uint64_t>(b.unresolved_reason) << 24));
+    if (b.root_constants_dword_offset != 0) h = hash_combine64(h, b.root_constants_dword_offset);
     h = hash_combine64(h, (uint64_t{b.heap_index_parameter} << 32) | b.heap_index_dword);
     h = hash_combine64(h, (uint64_t{b.heap_shift} << 32) | b.cb_table_slot);
     h = hash_combine64(h, (uint64_t{b.cb_byte_offset} << 32) | b.cb_bit_offset);
@@ -104,6 +107,10 @@ uint64_t hash_shader_binding(uint64_t seed, const d3d::ShaderBinding& b) noexcep
     if (b.cb_index_stride != 0) {
         h = hash_combine64(h, (uint64_t{b.cb_index_parameter} << 32) | b.cb_index_dword);
         h = hash_combine64(h, b.cb_index_stride);
+    }
+    if (b.cb_outer_stride != 0) {
+        h = hash_combine64(h, (uint64_t{b.cb_outer_parameter} << 32) | b.cb_outer_table_slot);
+        h = hash_combine64(h, (uint64_t{b.cb_outer_byte_offset} << 32) | b.cb_outer_stride);
     }
     h = hash_combine64(h, (uint64_t{b.array_size} << 32) | b.array_index);
     h = hash_combine64(h, (uint64_t{b.table_parameter} << 32) | b.table_slot);
@@ -1546,6 +1553,10 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         } else if (g.content_id != 0) {
             found->from_manifest = true;
         }
+        if (empty_group_layout_ == nullptr && found->header.content_id == 0 && found->header.flags == 0 &&
+            found->layout_entries.empty()) {
+            empty_group_layout_ = found;
+        }
         groups.push_back(found);
     }
 
@@ -2285,7 +2296,7 @@ void StateBridgeDevice::note_stage_without_pack_key(uint32_t module) {
         for (const auto& [id, m] : shader_modules_) {
             if (m == module) {
                 identity = id;
-                if (mesh_draw_identities_.count(id) != 0) cause = PrewarmNoKey::MeshDraw;
+                if (mesh_draw_vs_specs_.count(id) != 0) cause = PrewarmNoKey::MeshDraw;
                 break;
             }
         }
@@ -2302,7 +2313,21 @@ void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey&
     d.kind = kPrewarmKindGraphics;
     d.pack_key0 = module_pack_key_(vs_module);
     d.pack_key1 = fs_module != 0 ? module_pack_key_(fs_module) : 0;
-    if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0)) {
+    if (d.pack_key0 == 0 && fs_module != 0 && d.pack_key1 != 0) {
+        std::shared_lock lock(resources_mutex_);
+        if (const auto it = mesh_draw_vs_specs_.find(key.vs_shader);
+            it != mesh_draw_vs_specs_.end() && valid_mesh_output_layout(MeshOutputLayout{
+                                                   it->second.max_vertices, it->second.max_primitives,
+                                                   it->second.vertex_words})) {
+            d.has_mesh_vs = true;
+            d.mesh_vs_output = {it->second.max_vertices, it->second.max_primitives, it->second.vertex_words};
+            d.mesh_vs_has_remap = it->second.has_remap;
+            d.mesh_vs_remap = it->second.remap;
+            d.pack_key0 = d.pack_key1;
+            d.pack_key1 = 0;
+        }
+    }
+    if (d.pack_key0 == 0 || (!d.has_mesh_vs && fs_module != 0 && d.pack_key1 == 0)) {
         note_stage_without_pack_key(d.pack_key0 == 0 ? vs_module : fs_module);
         return;  // a stage that is not a pack module cannot be rebuilt from the warm list
     }
@@ -2338,7 +2363,9 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
                                                           uint32_t fs_module_id, uint32_t task_id,
                                                           const std::function<void(CommandEncoder&)>& submit) {
     const bool compute = desc.kind == kPrewarmKindCompute;
-    if (vs_module_id == 0 || (!compute && desc.pack_key1 != 0 && fs_module_id == 0)) {
+    if (vs_module_id == 0 ||
+        (!compute && ((desc.has_mesh_vs && desc.pack_key0 != 0) || (!desc.has_mesh_vs && desc.pack_key1 != 0)) &&
+         fs_module_id == 0)) {
         return PrewarmPipelineResult::FailedModule;
     }
     // Held from the pipeline cache lookup to the submit of the creation packets: a title request that finds
@@ -3169,11 +3196,13 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
         bool known_mesh_draw_id = false;
         {
             std::shared_lock lock(resources_mutex_);
-            known_mesh_draw_id = mesh_draw_identities_.count(draw_desc.vs) != 0;
+            known_mesh_draw_id = mesh_draw_vs_specs_.count(draw_desc.vs) != 0;
         }
         if (!known_mesh_draw_id) {
             std::unique_lock lock(resources_mutex_);
-            mesh_draw_identities_.insert(draw_desc.vs);
+            mesh_draw_vs_specs_.try_emplace(draw_desc.vs,
+                                            MeshDrawVsSpec{output.max_vertices, output.max_primitives,
+                                                           output.vertex_words, false, {}});
         }
     }
 
@@ -7413,7 +7442,7 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
             break;
         case d3d::BindResourceKind::Null:
             out.resource_type = resource_type_for_layout(layout.type);
-            if (!try_relocate_raw_root_descriptor(
+            if (!group.joins[i].cube_array_lut && !try_relocate_raw_root_descriptor(
                     e, layout, device_.options(), &out,
                     [&](bool storage, uint64_t va, uint64_t sz, uint64_t bind_sz, uint32_t id, uint64_t off) {
                         relocated(i, storage, va, sz, bind_sz, id, off);

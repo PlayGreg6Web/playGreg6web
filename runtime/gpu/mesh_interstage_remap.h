@@ -19,6 +19,15 @@ struct MeshInterstageRemap {
     std::array<uint8_t, kMaxMeshAttributes> slot{};
 };
 
+// Reconstructable descriptor of a runtime-generated mesh-draw vertex stage (prewarm v5).
+struct MeshDrawVsSpec {
+    uint32_t max_vertices = 0;
+    uint32_t max_primitives = 0;
+    uint32_t vertex_words = 0;
+    bool has_remap = false;
+    MeshInterstageRemap remap{};
+};
+
 // Matches MS FSSM output semantics against PS FSSM input semantics.
 // Returns true and populates `out` only when a non-identity mapping (or padded output count) is needed.
 inline bool build_mesh_interstage_remap(const d3d12_guest::xbox::FssmStageParam* ms_params, uint8_t ms_count,

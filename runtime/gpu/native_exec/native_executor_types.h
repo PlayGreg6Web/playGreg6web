@@ -128,8 +128,10 @@ extern std::atomic<uint32_t> g_giant_compiles_inflight;
 //   - >= 512 KiB ("giant") DXC compiles are capped at 1 in flight (`kMaxGiantCompilesInflight`) so
 //     Dawn's 2nd worker thread ALWAYS stays free for hot 128..512 KiB deferred-lighting shaders and
 //     fast/blob-cached pipelines (#3380).
-//   - >= 256 KiB (`kColdDeferHugeBytes`) cold pipelines are never speculatively compiled (or kicked
-//     on shader workers) until a real draw/dispatch marks them hot.
+//   - >= 256 KiB (`kColdDeferHugeBytes`) cold pipelines are deferred on arrival and only drain
+//     strictly 1-at-a-time (both Tint module prep and Dawn async compile) when zero hot deferred
+//     pipelines are waiting, so prewarmed giant shaders finish during loading without RAM spikes
+//     or starving hot shaders.
 //   - >= 128 KiB (`kHugeShaderBytes`) hot compiles allow up to 2 in flight (`kMaxHugeCompilesInflight`),
 //     while cold 128..256 KiB compiles only start when `g_huge_compiles_inflight == 0`.
 constexpr uint64_t kHugeShaderBytes = 128u * 1024u;

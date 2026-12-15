@@ -1049,6 +1049,7 @@ struct ShaderBinding {
     // ROADMAP N2 (#3380): a raw root SRV the stage reads past the view's word phase, carried in the
     // low 6 bits of the bound word count (mesh_output.root_len_phase, bridge::root_phase_view_size).
     bool root_len_phase = false;
+    bool cube_array_lut = false;  // runtime-supplied CubeArrayPack LUT (not an unresolved binding)
     SamplerDesc sampler{};
 };
 
@@ -1080,7 +1081,8 @@ inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {
            a.array_index == b.array_index && a.table_parameter == b.table_parameter &&
            a.table_slot == b.table_slot && a.inline_sampler == b.inline_sampler &&
            a.unresolved_reason == b.unresolved_reason && a.index_chain == b.index_chain &&
-           std::memcmp(&a.sampler, &b.sampler, sizeof(a.sampler)) == 0 && a.root_len_phase == b.root_len_phase;
+           std::memcmp(&a.sampler, &b.sampler, sizeof(a.sampler)) == 0 && a.root_len_phase == b.root_len_phase &&
+           a.cube_array_lut == b.cube_array_lut;
 }
 
 enum class PlanSource : uint32_t {
@@ -1091,6 +1093,7 @@ enum class PlanSource : uint32_t {
     StaticSampler = 4,
     HeapIndexed = 5,  // ShaderBinding::heap: root_parameter_index is the constants parameter
     InlineSampler = 6,  // ShaderBinding::inline_sampler: PlanEntry::sampler
+    CubeArrayLut = 7,   // ShaderBinding::cube_array_lut: executor binds CubeArrayPack LUT buffer
 };
 
 struct PlanEntry {

@@ -4076,6 +4076,11 @@ void test_compile_cap_model() {
     CHECK(deferred_hot_precedes(154u * 1024u, 971u, 130u * 1024u, 1u, kH, kG));
     CHECK(deferred_hot_precedes(210u * 1024u, 1u, 557u * 1024u, 500u, kH, kG));
     CHECK(deferred_hot_precedes(557u * 1024u, 229u, 523u * 1024u, 152u, kH, kG));
+    // Cold heavy (>=256 KiB) prewarm allowed only when zero hot pipelines wait; largest heavy first.
+    constexpr uint64_t kC = 256u * 1024u;
+    CHECK(cold_heavy_pipeline_allowed(false, false) && !cold_heavy_pipeline_allowed(true, false) && !cold_heavy_pipeline_allowed(false, true));
+    CHECK(deferred_cold_precedes(790u * 1024u, 550u * 1024u, kC) && deferred_cold_precedes(300u * 1024u, 64u * 1024u, kC));
+    CHECK(deferred_cold_precedes(32u * 1024u, 120u * 1024u, kC) && !deferred_cold_precedes(64u * 1024u, 300u * 1024u, kC));
 
     // Builder threads: clamped to the cap, untouched when not bounded.
     CHECK(clamp_to_compile_cap(6, 2) == 2);

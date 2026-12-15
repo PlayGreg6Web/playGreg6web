@@ -29,8 +29,9 @@ constexpr uint8_t kBindExtRootLenPhase = 1u << 1;
 constexpr uint8_t kBindExtRootConstDwordOffset = 1u << 2;
 constexpr uint8_t kBindExtCbOuter = 1u << 3;
 constexpr uint8_t kBindExtIndexChain = 1u << 4;
+constexpr uint8_t kBindExtCubeArrayLut = 1u << 5;
 constexpr uint8_t kBindExtAll = kBindExtAllowAnyRoBuf | kBindExtRootLenPhase | kBindExtRootConstDwordOffset |
-                                kBindExtCbOuter | kBindExtIndexChain;
+                                kBindExtCbOuter | kBindExtIndexChain | kBindExtCubeArrayLut;
 
 static_assert(std::is_trivially_copyable_v<GpuBindGroupLayoutEntry>);
 static_assert(std::is_trivially_copyable_v<d3d12_state::SamplerDesc>);
@@ -44,7 +45,7 @@ constexpr size_t kEncodedBindingCbOuterBytes = sizeof(uint8_t) + 9 * sizeof(uint
 bool binding_needs_v4(const bridge::LayoutBinding& b) noexcept {
     const d3d12_state::ShaderBinding& j = b.join;
     return j.root_constants_dword_offset != 0 || j.allow_any_readonly_buffer || j.cb_outer_stride != 0 ||
-           j.unresolved_reason != 0 || j.root_len_phase ||
+           j.unresolved_reason != 0 || j.root_len_phase || j.cube_array_lut ||
            (j.index_chain != 0 && dyn_index::joined_chain(j.index_chain) != nullptr);
 }
 
@@ -161,6 +162,7 @@ void write_binding(Writer& w, const bridge::LayoutBinding& b, uint32_t version) 
         if (j.root_constants_dword_offset != 0) ext_flags |= kBindExtRootConstDwordOffset;
         if (j.cb_outer_stride != 0) ext_flags |= kBindExtCbOuter;
         if (chain != nullptr) ext_flags |= kBindExtIndexChain;
+        if (j.cube_array_lut) ext_flags |= kBindExtCubeArrayLut;
         w.u8(ext_flags);
         w.u8(j.unresolved_reason);
         if (j.root_constants_dword_offset != 0) {
@@ -240,6 +242,7 @@ bool read_binding(Reader& r, bridge::LayoutBinding* b, uint32_t version) {
         }
         j.allow_any_readonly_buffer = (ext_flags & kBindExtAllowAnyRoBuf) != 0;
         j.root_len_phase = (ext_flags & kBindExtRootLenPhase) != 0;
+        j.cube_array_lut = (ext_flags & kBindExtCubeArrayLut) != 0;
         j.unresolved_reason = static_cast<uint8_t>(unresolved_reason);
         if ((ext_flags & kBindExtRootConstDwordOffset) != 0) {
             if (!r.u32(&j.root_constants_dword_offset) || j.root_constants_dword_offset == 0) return false;
@@ -326,10 +329,11 @@ std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& d) 
         if (d.layout.ro_pack) scan(d.layout.ro_pack_entries);
         if (d.layout.st_spill) scan(d.layout.st_spill_entries);
     }
-    const uint32_t version = (has_v4_group3 || has_v4_binding) ? kPrewarmDescVersionFullGroup3
-                             : has_cb_index_offset             ? kPrewarmDescVersionCbIndexOffset
-                             : has_v2_group3                   ? kPrewarmDescVersionRuntimeGroups
-                                                               : kPrewarmDescVersion;
+    const uint32_t version = d.has_mesh_vs                      ? kPrewarmDescVersionMeshDraw
+                             : (has_v4_group3 || has_v4_binding) ? kPrewarmDescVersionFullGroup3
+                             : has_cb_index_offset               ? kPrewarmDescVersionCbIndexOffset
+                             : has_v2_group3                     ? kPrewarmDescVersionRuntimeGroups
+                                                                 : kPrewarmDescVersion;
     size_t total_bytes = 4 + 4 + 8 + 8 + 4 + key_size + 4;
     if (d.has_layout) {
         total_bytes += 8 + 4;
@@ -357,6 +361,10 @@ std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& d) 
                 if (d.layout.dyn_heap) total_bytes += 1;
             }
         }
+    }
+    if (version >= kPrewarmDescVersionMeshDraw) {
+        total_bytes += 4 + 4 + 4 + 1;
+        if (d.mesh_vs_has_remap) total_bytes += 1 + bridge::kMaxMeshAttributes;
     }
     std::vector<uint8_t> out(total_bytes);
     Writer w(out.data());
@@ -422,6 +430,16 @@ std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& d) 
             }
         }
     }
+    if (version >= kPrewarmDescVersionMeshDraw) {
+        w.u32(d.mesh_vs_output.max_vertices);
+        w.u32(d.mesh_vs_output.max_primitives);
+        w.u32(d.mesh_vs_output.vertex_words);
+        w.u8(d.mesh_vs_has_remap ? 1u : 0u);
+        if (d.mesh_vs_has_remap) {
+            w.u8(d.mesh_vs_remap.count);
+            w.raw(d.mesh_vs_remap.slot.data(), d.mesh_vs_remap.slot.size());
+        }
+    }
     return out;
 }
 
@@ -434,7 +452,8 @@ bool decode_prewarm_pipeline_desc(const uint8_t* data, size_t size, PrewarmPipel
     uint32_t has_layout = 0;
     if (!r.u32(&version) || (version != kPrewarmDescVersion && version != kPrewarmDescVersionRuntimeGroups &&
                              version != kPrewarmDescVersionCbIndexOffset &&
-                             version != kPrewarmDescVersionFullGroup3)) {
+                             version != kPrewarmDescVersionFullGroup3 &&
+                             version != kPrewarmDescVersionMeshDraw)) {
         return false;
     }
     if (!r.u32(&d.kind) || d.kind > kPrewarmKindCompute) return false;
@@ -525,8 +544,27 @@ bool decode_prewarm_pipeline_desc(const uint8_t* data, size_t size, PrewarmPipel
                 }
             }
         }
-    } else if (version != kPrewarmDescVersion) {
+    } else if (version != kPrewarmDescVersion && version != kPrewarmDescVersionMeshDraw) {
         return false;  // versions 2, 3 and 4 only exist to carry layout extensions
+    }
+    if (version >= kPrewarmDescVersionMeshDraw) {
+        if (d.kind != kPrewarmKindGraphics) return false;
+        uint32_t has_remap = 0;
+        if (!r.u32(&d.mesh_vs_output.max_vertices) || !r.u32(&d.mesh_vs_output.max_primitives) ||
+            !r.u32(&d.mesh_vs_output.vertex_words) || !r.u8(&has_remap) || has_remap > 1u ||
+            !bridge::valid_mesh_output_layout(d.mesh_vs_output)) {
+            return false;
+        }
+        d.has_mesh_vs = true;
+        d.mesh_vs_has_remap = has_remap != 0u;
+        if (d.mesh_vs_has_remap) {
+            uint32_t count = 0;
+            if (!r.u8(&count) || count > bridge::kMaxMeshAttributes ||
+                !r.raw(d.mesh_vs_remap.slot.data(), d.mesh_vs_remap.slot.size())) {
+                return false;
+            }
+            d.mesh_vs_remap.count = static_cast<uint8_t>(count);
+        }
     }
     if (r.remaining() != 0) return false;
     *out = std::move(d);

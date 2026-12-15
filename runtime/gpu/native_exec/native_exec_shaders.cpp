@@ -484,38 +484,49 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
         };
         return sz(d.a) + sz(d.b);
     };
-    // Deduplicate ready shaders across eligible deferred pipelines (skipping cold >=256 KiB
-    // pipelines that pump_deferred never builds while cold) so shared VS or cold giants cannot
-    // permanently wedge `budgeted >= kMaxShaderWorkerBacklog` (#3380).
+    // Deduplicate ready shaders across deferred pipelines. Cold >=256 KiB pipelines prepare at
+    // most `kMaxColdHeavyShadersPrepared` (1) shader module at a time when no hot pipelines wait,
+    // bounding resident Tint AST RAM while draining giant prewarmed shaders during loading (#3380).
     shader_lru_pinned_scratch.clear();
     bool any_hot_unready = false;
+    bool any_hot_deferred = false;
+    uint32_t cold_heavy_prepared = 0;
     struct KickCand {
         uint64_t bytes;
         uint32_t hot_hits;
         const DeferredPipe* d;
     };
     std::vector<KickCand> hot_cands;
-    std::vector<KickCand> cold_cands;
+    std::vector<KickCand> cold_small_cands;
+    std::vector<KickCand> cold_heavy_cands;
     for (int pass = 0; pass < 2; ++pass) {
         const auto& m = pass == 0 ? deferred_render : deferred_compute;
         for (const auto& [id, d] : m) {
             const uint64_t bytes = deferred_bytes(d);
-            const bool eligible = d.hot || bytes < kColdDeferHugeBytes;
-            if (!eligible) continue;
+            const bool cold_heavy = !d.hot && bytes >= kColdDeferHugeBytes;
             auto count_ready = [&](const ShaderRef& s) {
                 if (s && s->id != 0 && s->queued && s->ready.load(std::memory_order_acquire)) {
                     shader_lru_pinned_scratch.insert(s->id);
                 }
             };
-            count_ready(d.a);
-            count_ready(d.b);
+            if (!cold_heavy) {
+                count_ready(d.a);
+                count_ready(d.b);
+            }
             const bool a_pend = d.a && d.a->pending;
             const bool b_pend = d.b && d.b->pending;
             if (d.hot) {
+                any_hot_deferred = true;
                 if (!shader_ready_for_deferred(d.a) || !shader_ready_for_deferred(d.b)) any_hot_unready = true;
                 if (a_pend || b_pend) hot_cands.push_back({bytes, d.hot_hits, &d});
+            } else if (cold_heavy) {
+                if (a_pend || b_pend) {
+                    cold_heavy_cands.push_back({bytes, 0u, &d});
+                } else {
+                    ++cold_heavy_prepared;
+                }
             } else if (a_pend || b_pend) {
-                cold_cands.push_back({bytes, 0u, &d});
+                cold_small_cands.push_back({bytes, 0u, &d});
             }
         }
     }
@@ -547,18 +558,46 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
             ++budgeted;
         }
     }
-    // Kick cold (<256 KiB) prewarm shaders whenever no hot shaders still need shader_workers,
-    // capped to a shallow `kMaxColdShaderWorkerBacklog` (4) so cold prewarm drains continuously
-    // during loading while newly-hot shaders always preempt immediately (#3380).
+    // Kick cold prewarm shaders whenever no hot shaders still need shader_workers, capped to a
+    // shallow `kMaxColdShaderWorkerBacklog` (4) so cold prewarm drains continuously during loading
+    // while newly-hot shaders always preempt immediately (#3380).
     if (any_hot_unready) {
-        if (!cold_cands.empty()) any_pending_left = true;
+        if (!cold_small_cands.empty() || !cold_heavy_cands.empty()) any_pending_left = true;
         if (!any_pending_left) deferred_has_pending_shaders = false;
         return;
     }
-    if (!cold_cands.empty()) {
-        std::sort(cold_cands.begin(), cold_cands.end(),
+    if (!cold_heavy_cands.empty()) {
+        if (any_hot_deferred || cold_heavy_prepared >= kMaxColdHeavyShadersPrepared) {
+            any_pending_left = true;
+        } else {
+            std::sort(cold_heavy_cands.begin(), cold_heavy_cands.end(),
+                      [](const KickCand& x, const KickCand& y) { return x.bytes > y.bytes; });
+            for (const KickCand& c : cold_heavy_cands) {
+                const DeferredPipe& d = *c.d;
+                const bool a_pend = d.a && d.a->pending;
+                const bool b_pend = d.b && d.b->pending;
+                if (!a_pend && !b_pend) continue;
+                const size_t inflight_now = static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed));
+                if (cold_heavy_prepared >= kMaxColdHeavyShadersPrepared || inflight_now >= kMaxColdShaderWorkerBacklog) {
+                    any_pending_left = true;
+                    continue;
+                }
+                if (a_pend) {
+                    shader_on_worker(d.a, /*priority=*/false);
+                    ++budgeted;
+                }
+                if (b_pend) {
+                    shader_on_worker(d.b, /*priority=*/false);
+                    ++budgeted;
+                }
+                ++cold_heavy_prepared;
+            }
+        }
+    }
+    if (!cold_small_cands.empty()) {
+        std::sort(cold_small_cands.begin(), cold_small_cands.end(),
                   [](const KickCand& x, const KickCand& y) { return x.bytes < y.bytes; });
-        for (const KickCand& c : cold_cands) {
+        for (const KickCand& c : cold_small_cands) {
             const DeferredPipe& d = *c.d;
             const bool a_pend = d.a && d.a->pending;
             const bool b_pend = d.b && d.b->pending;

@@ -62,6 +62,7 @@ struct DescriptorTableRef {
     uint32_t count = 0;
     bool truncated = false;         // the table has more slots than were offered (the caller clamped it)
     bool is_implicit_heap = false;  // SM 6.6 directly-indexed resource heap (also walk known live TLASes)
+    uint64_t heap_byte_size = 0;    // total byte span of the bound implicit heap (capacity * stride, 0 = unknown)
 };
 constexpr uint32_t kMaxTableDescriptors = 64;
 constexpr uint32_t kMaxTableSlotBytes = 64;
@@ -279,6 +280,7 @@ private:
 
 constexpr uint32_t kFaultLogEntries = 30;
 constexpr uint32_t kStatsWords = 32;  // words of pg6_rt_stats the tracker reads
+constexpr uint32_t kMaxFaultSamplePages = 8;
 
 struct FaultStats {
     uint64_t faults = 0;                  // total counted by the GPU
@@ -288,6 +290,8 @@ struct FaultStats {
     uint64_t null_page_faults = 0;        // logged page == 0 (null guard region)
     uint64_t unlogged = 0;                // faults whose page the 30-entry log could not hold
     uint64_t readbacks = 0;
+    uint32_t sample_page_count = 0;
+    uint64_t sample_pages[kMaxFaultSamplePages] = {};  // first distinct faulted page indices
 };
 
 class FaultTracker {
@@ -314,6 +318,8 @@ private:
     std::atomic<uint64_t> null_page_faults_{0};
     std::atomic<uint64_t> unlogged_{0};
     std::atomic<uint64_t> readbacks_{0};
+    std::atomic<uint32_t> sample_page_count_{0};
+    std::atomic<uint64_t> sample_pages_[kMaxFaultSamplePages]{};
 };
 
 }  // namespace playgta6::gpu::rt_residency

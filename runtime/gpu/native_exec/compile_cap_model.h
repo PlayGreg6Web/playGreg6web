@@ -289,4 +289,24 @@ inline constexpr bool deferred_hot_precedes(uint64_t a_bytes, uint32_t a_hits, u
     return a_bytes < b_bytes;
 }
 
+// Cold >= 256 KiB prewarmed pipelines may drain strictly 1-at-a-time when zero hot deferred
+// pipelines are waiting, keeping Dawn's 2nd worker thread open and bounding DXC/Tint RAM.
+constexpr uint32_t kMaxColdHeavyShadersPrepared = 1u;
+
+inline constexpr bool cold_heavy_pipeline_allowed(bool hot_fast_remaining, bool hot_heavy_remaining) noexcept {
+    return !hot_fast_remaining && !hot_heavy_remaining;
+}
+
+// Cold prewarm priority: largest >= cold_defer_huge_bytes first (at most 1 admitted by giant/huge
+// caps, so giant RT/lighting compute shaders start compiling first during loading without blocking
+// Dawn's 2nd thread), followed by < cold_defer_huge_bytes shortest-first.
+inline constexpr bool deferred_cold_precedes(uint64_t a_bytes, uint64_t b_bytes,
+                                             uint64_t cold_defer_huge_bytes) noexcept {
+    const bool a_heavy = a_bytes >= cold_defer_huge_bytes;
+    const bool b_heavy = b_bytes >= cold_defer_huge_bytes;
+    if (a_heavy != b_heavy) return a_heavy;
+    if (a_heavy) return a_bytes > b_bytes;
+    return a_bytes < b_bytes;
+}
+
 }  // namespace playgta6::gpu::native_exec

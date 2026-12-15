@@ -1611,6 +1611,114 @@ void test_prewarm_rt_ro_pack_st_spill_dyn_heap_cube_lut_compute_pso(int* skip) {
     CHECK(gpu::pipeline_prewarm().use_stats().pipelines_hit == 1);
     gpu::pipeline_prewarm().reset();
 }
+
+// End-to-end Dawn/WARP test: a cold >=256 KiB prewarmed compute shader MUST materialize on
+// shader_workers and compile asynchronously while idle BEFORE its first dispatch, producing
+// 0 pipeline_pending_skips when the first dispatch arrives.
+void test_cold_heavy_prewarm_compiles_before_first_dispatch(int* skip) {
+    constexpr uint64_t kHeavyHash = 0x55aa112233445566ull;
+    // Build a valid >= 260 KiB WGSL compute shader (padded with harmless comments so Tint parses fast
+    // while its byte size exceeds kColdDeferHugeBytes = 256 KiB).
+    std::string wgsl = "@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;\n";
+    wgsl.reserve(280u * 1024u);
+    for (int i = 0; i < 4200; ++i) {
+        wgsl += "// prewarm cold heavy compute shader padding line for >= 256 KiB test\n";
+    }
+    wgsl += "@compute @workgroup_size(1) fn cs_main() { out_buf[0] = 0x13572468u; }\n";
+    CHECK(wgsl.size() >= 256u * 1024u);
+
+    const std::string pack_path =
+        (std::filesystem::temp_directory_path() / "pg6_test_cold_heavy_prewarm.wgsl.pack").string();
+    {
+        std::vector<uint8_t> blob;
+        blob.insert(blob.end(), {'W', 'G', 'P', 'K'});
+        auto put32 = [&](uint32_t v) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            blob.insert(blob.end(), p, p + 4);
+        };
+        auto put64 = [&](uint64_t v) {
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+            blob.insert(blob.end(), p, p + 8);
+        };
+        put32(1u);
+        put32(1u);
+        put32(0u);
+        put64(kHeavyHash);
+        blob.push_back(3u);  // Compute
+        blob.push_back(0u);
+        blob.push_back(0u);
+        blob.push_back(0u);
+        put32(16u + 20u);
+        put32(static_cast<uint32_t>(wgsl.size()));
+        blob.insert(blob.end(), wgsl.begin(), wgsl.end());
+        std::ofstream out(pack_path, std::ios::binary | std::ios::trunc);
+        CHECK(static_cast<bool>(out));
+        out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
+    }
+
+    ExecutorOptions opt;
+    opt.width = kW;
+    opt.height = kH;
+    opt.force_fallback_adapter = true;
+    opt.async_pipelines = true;
+    opt.pipeline_wait_frame_ns = 0;  // 0ms wait budget: dispatch MUST succeed immediately without skipping!
+    opt.pipeline_wait_fullscreen_ns = 0;
+    NativeExecutor::CreateStatus status;
+    std::string err;
+    auto ex = NativeExecutor::create(opt, &status, &err);
+    std::error_code ec;
+    if (!ex) {
+        std::filesystem::remove(pack_path, ec);
+        *skip = 1;
+        return;
+    }
+    CHECK(ex->load_wgsl_pack(pack_path, &err));
+
+    // 1) Prewarm batch: create buffer, layout, shader module, and cold >= 256 KiB compute pipeline (NO dispatch).
+    gpu::CommandEncoder prewarm_enc;
+    prewarm_enc.create_buffer(1u, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16u);
+    prewarm_enc.create_shader_module(2u, GpuShaderStage::Compute, hash_text(kHeavyHash).c_str());
+    create_layouts(prewarm_enc, 3u, 4u, {layout_entry(0u, GpuShaderStageBits::Compute, 1u)});
+    compute_pipeline(prewarm_enc, 5u, 2u, 4u);
+    create_bind_group(prewarm_enc, 6u, 3u, {1u});
+
+    CHECK(ex->execute(prewarm_enc.data(), prewarm_enc.size()) == 0u);
+    // Pump idle during simulated loading screen (no dispatch has arrived yet!).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+        ex->poll();
+        if (ex->stats().compute_pipelines >= 1 && compile_idle()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const ExecutorStats pre_st = ex->stats();
+    CHECK(pre_st.pipelines_deferred >= 1);
+    CHECK(pre_st.pipelines_deferred_built >= 1);
+    CHECK(pre_st.compute_pipelines >= 1);
+
+    // 2) First dispatch arrives with 0ms wait budget: must execute immediately with 0 pending skips!
+    gpu::CommandEncoder disp_enc;
+    disp_enc.set_compute_pipeline(5u);
+    set_bind_group2(disp_enc, 6u);
+    disp_enc.dispatch_compute(1u, 1u, 1u);
+    disp_enc.present();
+
+    CHECK(ex->execute(disp_enc.data(), disp_enc.size()) == 1u);
+    ex->wait_idle();
+    ex->poll();
+    const ExecutorStats post_st = ex->stats();
+    CHECK(post_st.device_errors == 0);
+    CHECK(post_st.pipeline_pending_skips == 0);
+    std::vector<uint8_t> out_bytes;
+    CHECK(ex->read_buffer(1u, 0u, 16u, &out_bytes, &err));
+    if (out_bytes.size() >= 4u) {
+        uint32_t out_word = 0;
+        std::memcpy(&out_word, out_bytes.data(), 4u);
+        CHECK(out_word == 0x13572468u);
+    }
+
+    ex.reset();
+    std::filesystem::remove(pack_path, ec);
+}
 }  // namespace
 
 int main() {
@@ -1627,6 +1735,7 @@ int main() {
     if (!skip) test_fragment_int_output_adaptation(&skip);
     if (!skip) test_bitcast_reinterpret_twins(&skip);
     if (!skip) test_prewarm_rt_ro_pack_st_spill_dyn_heap_cube_lut_compute_pso(&skip);
+    if (!skip) test_cold_heavy_prewarm_compiles_before_first_dispatch(&skip);
     std::error_code ec;
     std::filesystem::remove(kPack, ec);
     if (skip) return 77;

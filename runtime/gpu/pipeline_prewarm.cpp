@@ -104,6 +104,11 @@ void PipelinePrewarm::set_pack_index(std::shared_ptr<const ShaderPackIndex> inde
     pack_ = std::move(index);
 }
 
+void PipelinePrewarm::set_pack_sizes(std::shared_ptr<const ShaderPackSizes> sizes) {
+    std::lock_guard<std::mutex> lock(mu_);
+    pack_sizes_ = std::move(sizes);
+}
+
 void PipelinePrewarm::set_max_in_flight(uint32_t n) {
     std::lock_guard<std::mutex> lock(mu_);
     max_in_flight_ = std::max<uint32_t>(n, 1);
@@ -160,6 +165,8 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
     slots_.reserve(slots_.size() + parsed.size());
     by_identity_.reserve(by_identity_.size() + parsed.size());
     uint32_t added = 0;
+    std::vector<uint32_t> added_tasks;
+    if (pack_sizes_) added_tasks.reserve(parsed.size());
     for (Parsed& p : parsed) {
         const Identity id = p.id;
         if (by_identity_.count(id) != 0) continue;
@@ -175,8 +182,54 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
             continue;
         }
         if (seen) continue;
-        queue_.push_back(task);
+        if (pack_sizes_) {
+            added_tasks.push_back(task);
+        } else {
+            queue_.push_back(task);
+        }
         ++added;
+    }
+    if (pack_sizes_ && !added_tasks.empty()) {
+        constexpr uint64_t kHeavyShaderBytes = 128u * 1024u;
+        auto combined_bytes = [&](const Identity& id) -> uint64_t {
+            uint64_t total = 0;
+            if (auto it = pack_sizes_->find(id.k0); it != pack_sizes_->end()) total += it->second;
+            if (id.k1 != 0) {
+                if (auto it = pack_sizes_->find(id.k1); it != pack_sizes_->end()) total += it->second;
+            }
+            return total;
+        };
+        struct HeavyTask {
+            uint32_t task;
+            uint64_t bytes;
+            uint32_t kind;
+            size_t order;
+        };
+        std::vector<HeavyTask> heavy_full;
+        std::vector<uint32_t> other_full;
+        std::vector<uint32_t> mod_only;
+        for (size_t idx = 0; idx < added_tasks.size(); ++idx) {
+            const uint32_t task = added_tasks[idx];
+            const Identity& id = slots_[task - 1].id;
+            if (id.k2 == 0) {
+                mod_only.push_back(task);
+            } else {
+                const uint64_t bytes = combined_bytes(id);
+                if (bytes >= kHeavyShaderBytes) {
+                    heavy_full.push_back({task, bytes, id.kind, idx});
+                } else {
+                    other_full.push_back(task);
+                }
+            }
+        }
+        std::sort(heavy_full.begin(), heavy_full.end(), [](const HeavyTask& a, const HeavyTask& b) {
+            if (a.bytes != b.bytes) return a.bytes > b.bytes;
+            if (a.kind != b.kind) return a.kind > b.kind;  // compute before graphics
+            return a.order < b.order;
+        });
+        for (const HeavyTask& h : heavy_full) queue_.push_back(h.task);
+        for (uint32_t t : other_full) queue_.push_back(t);
+        for (uint32_t t : mod_only) queue_.push_back(t);
     }
     if (queued) *queued = added;
     return true;

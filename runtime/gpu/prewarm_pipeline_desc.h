@@ -31,7 +31,11 @@
 //   [ro_pack: u32 visibility, u32 direct, u32 entry_count, per entry <v4 binding>]
 //   [st_spill: u32 visibility, u32 entry_count, per entry <v4 binding>]
 //   [dyn_heap: u8 extra_arenas]
-// Older v1/v2/v3 lists remain readable and unchanged.
+// Version 5 (written when the graphics pipeline uses a runtime-generated mesh-draw vertex stage)
+// appends `{u32 max_vertices, u32 max_primitives, u32 vertex_words, u8 has_remap, [u8 count,
+// u8 slot[15]]}` after the layout section; `pack_key0` carries the fragment shader's pack key
+// (`pack_key1 == 0`) so the warm list remains resolvable against the shader pack.
+// Older v1/v2/v3/v4 lists remain readable and unchanged.
 
 #include <cstddef>
 #include <cstdint>
@@ -47,15 +51,20 @@ inline constexpr uint32_t kPrewarmDescVersion = 1;
 inline constexpr uint32_t kPrewarmDescVersionRuntimeGroups = 2;
 inline constexpr uint32_t kPrewarmDescVersionCbIndexOffset = 3;
 inline constexpr uint32_t kPrewarmDescVersionFullGroup3 = 4;
+inline constexpr uint32_t kPrewarmDescVersionMeshDraw = 5;
 
 struct PrewarmPipelineDesc {
     uint32_t kind = kPrewarmKindGraphics;
-    uint64_t pack_key0 = 0;  // graphics: vertex pack key; compute: compute pack key
-    uint64_t pack_key1 = 0;  // graphics: fragment pack key (0 = none)
+    uint64_t pack_key0 = 0;  // graphics: vertex pack key (or fragment pack key when has_mesh_vs); compute: compute pack key
+    uint64_t pack_key1 = 0;  // graphics: fragment pack key (0 = none, or when has_mesh_vs)
     pso::GraphicsPipelineKey graphics{};
     pso::ComputePipelineKey compute{};
     bool has_layout = false;  // false = layout "auto" (pipeline_layout_id 0)
     bridge::PipelineLayoutDesc layout;
+    bool has_mesh_vs = false;  // runtime-generated mesh-draw vertex stage (mesh_draw_vertex_wgsl)
+    bridge::MeshOutputLayout mesh_vs_output{};
+    bool mesh_vs_has_remap = false;
+    bridge::MeshInterstageRemap mesh_vs_remap{};
 };
 
 std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& desc);

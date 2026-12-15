@@ -459,9 +459,12 @@ const char* table_skip_name(TableSkip r) {
 namespace {
 // Bounded zero-based guard pages staged for non-BVH SM 6.6 implicit resource heap sources:
 // shaders whose implicit heap SGPR lowered to 0u issue `pg6_load32(vec2<u32>((idx << 5) + off, 0u))`
-// into low unmapped pages 1..N. Pre-staging a small resident zero-page window (page 0 is already
-// short-circuited by pg6_resolve) prevents millions of GPU faults while async readbacks are in flight.
-constexpr uint64_t kImplicitHeapZeroBaseGuardPages = 32u;  // 2 MiB (covers descriptor indices 0..67,583)
+// into low unmapped pages 1..N across the bound CBV/SRV/UAV heap's index space. Pre-staging the
+// heap's zero-based span (default floor 32 pages = 2 MiB when unknown, capped at 512 pages = 32 MiB
+// = 1M 32-byte descriptors and arena capacity / 4; page 0 is short-circuited by pg6_resolve)
+// prevents first-dispatch GPU fault storms while async readbacks are in flight.
+constexpr uint64_t kImplicitHeapZeroBaseGuardMinPages = 32u;   // 2 MiB floor (65,536 x 32B descriptors)
+constexpr uint64_t kImplicitHeapZeroBaseGuardMaxPages = 512u;  // 32 MiB ceiling (1,048,576 x 32B descriptors)
 
 // Follows `t` into buffer descriptors; true when the table could be walked at all.
 bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const DispatchInputs& in,
@@ -479,7 +482,10 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
         }
     }
     if (t.is_implicit_heap && !s.bvh_root) {
-        uint64_t guard_pages = kImplicitHeapZeroBaseGuardPages;
+        const uint64_t heap_pages =
+            t.heap_byte_size > rt_arena::kPageBytes ? ((t.heap_byte_size - 1u) >> rt_arena::kPageShift) : 0u;
+        uint64_t guard_pages =
+            std::clamp<uint64_t>(heap_pages, kImplicitHeapZeroBaseGuardMinPages, kImplicitHeapZeroBaseGuardMaxPages);
         if (arena != nullptr) {
             guard_pages = std::min<uint64_t>(guard_pages, arena->capacity_pages() / 4u);
         }
@@ -1175,6 +1181,20 @@ bool FaultTracker::consume(const uint32_t* words, size_t count, rt_arena::Arena&
         }
         if (dup) continue;
         seen[seen_count++] = page;
+        const uint32_t sample_n = sample_page_count_.load(std::memory_order_relaxed);
+        if (sample_n < kMaxFaultSamplePages) {
+            bool already_sampled = false;
+            for (uint32_t sp = 0; sp < sample_n; ++sp) {
+                if (sample_pages_[sp].load(std::memory_order_relaxed) == page) {
+                    already_sampled = true;
+                    break;
+                }
+            }
+            if (!already_sampled) {
+                sample_pages_[sample_n].store(page, std::memory_order_relaxed);
+                sample_page_count_.store(sample_n + 1u, std::memory_order_release);
+            }
+        }
         if (arena.is_resident(page)) {
             ++already;
             continue;
@@ -1203,6 +1223,8 @@ void FaultTracker::reset() {
     null_page_faults_.store(0u, std::memory_order_relaxed);
     unlogged_.store(0u, std::memory_order_relaxed);
     readbacks_.store(0u, std::memory_order_relaxed);
+    sample_page_count_.store(0u, std::memory_order_release);
+    for (auto& sp : sample_pages_) sp.store(0u, std::memory_order_relaxed);
 }
 
 FaultStats FaultTracker::stats() const {
@@ -1214,20 +1236,34 @@ FaultStats FaultTracker::stats() const {
     s.null_page_faults = null_page_faults_.load(std::memory_order_relaxed);
     s.unlogged = unlogged_.load(std::memory_order_relaxed);
     s.readbacks = readbacks_.load(std::memory_order_relaxed);
+    const uint32_t n = std::min(sample_page_count_.load(std::memory_order_acquire), kMaxFaultSamplePages);
+    s.sample_page_count = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        s.sample_pages[i] = sample_pages_[i].load(std::memory_order_relaxed);
+    }
     return s;
 }
 
 std::string FaultTracker::json() const {
     const FaultStats s = stats();
-    char buf[384];
-    std::snprintf(buf, sizeof buf,
-                  "{\"rt_fault\": %llu, \"pages_serviced\": %llu, \"pages_already_resident\": %llu, "
-                  "\"pages_unserviceable\": %llu, \"null_page_faults\": %llu, \"unlogged\": %llu, \"readbacks\": %llu}",
-                  (unsigned long long)s.faults, (unsigned long long)s.pages_serviced,
-                  (unsigned long long)s.pages_already_resident, (unsigned long long)s.pages_unserviceable,
-                  (unsigned long long)s.null_page_faults, (unsigned long long)s.unlogged,
-                  (unsigned long long)s.readbacks);
-    return buf;
+    char buf[512];
+    int pos = std::snprintf(buf, sizeof buf,
+                            "{\"rt_fault\": %llu, \"pages_serviced\": %llu, \"pages_already_resident\": %llu, "
+                            "\"pages_unserviceable\": %llu, \"null_page_faults\": %llu, \"unlogged\": %llu, "
+                            "\"readbacks\": %llu, \"sample_pages\": [",
+                            (unsigned long long)s.faults, (unsigned long long)s.pages_serviced,
+                            (unsigned long long)s.pages_already_resident, (unsigned long long)s.pages_unserviceable,
+                            (unsigned long long)s.null_page_faults, (unsigned long long)s.unlogged,
+                            (unsigned long long)s.readbacks);
+    std::string out(buf, pos > 0 ? static_cast<size_t>(pos) : 0u);
+    for (uint32_t i = 0; i < s.sample_page_count && i < kMaxFaultSamplePages; ++i) {
+        char num[32];
+        const int n = std::snprintf(num, sizeof num, "%s%llu", i != 0 ? ", " : "",
+                                    (unsigned long long)s.sample_pages[i]);
+        if (n > 0) out.append(num, static_cast<size_t>(n));
+    }
+    out += "]}";
+    return out;
 }
 
 }  // namespace playgta6::gpu::rt_residency

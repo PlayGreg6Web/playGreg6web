@@ -623,7 +623,7 @@ public:
     void note_dyn_heap_gpu_write(uint32_t resource_id);
     // Shader identity (D3D12GraphicsPsoDesc::vs/ps/cs) -> CreateShaderModule id.
     void register_shader_module(uint64_t shader_identity, uint32_t module_id);
-    // Layout for a shader combination: (vs, ps) for graphics, (cs, 0) for compute.
+    void register_mesh_draw_vertex(uint64_t identity, const MeshOutputLayout& output, const MeshInterstageRemap* remap);
     void register_pipeline_layout(uint64_t first_shader, uint64_t second_shader, PipelineLayoutDesc layout);
 
     // ---- Pipeline state objects (ID3D12Device::Create*PipelineState) ----
@@ -1398,7 +1398,7 @@ private:
     std::atomic<uint64_t> residency_epoch_{0};
     std::atomic<bool> has_mip_offset_or_floor_{false};
     std::unordered_map<uint64_t, uint32_t> shader_modules_;
-    std::unordered_set<uint64_t> mesh_draw_identities_;  // vertex stages generated for emulated mesh draws
+    std::unordered_map<uint64_t, MeshDrawVsSpec> mesh_draw_vs_specs_;  // runtime mesh-draw vertex stages (prewarm v5)
 
     mutable std::mutex views_mutex_;
     mutable std::deque<ViewRecord> views_;  // index = view_id - 1 (stable addresses)

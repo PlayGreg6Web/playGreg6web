@@ -80,12 +80,16 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
                                  size_t toc_size,
                                  uint64_t total_file_size,
                                  ShaderPackIndex* out,
-                                 std::string* error) {
+                                 std::string* error,
+                                 ShaderPackSizes* out_sizes) {
     if (out == nullptr) {
         set_error(error, "null shader pack index output");
         return false;
     }
     out->clear();
+    if (out_sizes != nullptr) {
+        out_sizes->clear();
+    }
 
     uint32_t count = 0;
     uint32_t version = 0;
@@ -105,6 +109,9 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
     }
 
     out->reserve(count);
+    if (out_sizes != nullptr) {
+        out_sizes->reserve(count);
+    }
     const uint8_t* e = toc_data + kShaderPackHeaderBytes;
     if (version == 1) {
         for (uint32_t i = 0; i < count; ++i, e += kShaderPackEntryBytes) {
@@ -114,31 +121,37 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
             const uint32_t length = u32_at(e + 16);
             if (e[9] || e[10] || e[11]) {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "nonzero WGPK reserved bytes at entry " + std::to_string(i));
                 return false;
             }
             if (stage < 1 || stage > 3) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " has stage " + std::to_string(stage));
                 return false;
             }
             const uint64_t payload_end = offset + uint64_t{length};
             if (payload_end > std::numeric_limits<uint32_t>::max()) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " payload range overflows");
                 return false;
             }
             if (length != 0 && offset < toc_bytes) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " payload overlaps header/TOC");
                 return false;
             }
             if (total_file_size > 0 && payload_end > total_file_size) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " payload exceeds the file");
                 return false;
             }
             out->emplace(hash, static_cast<PackStage>(stage));
+            if (out_sizes != nullptr) out_sizes->emplace(hash, length);
         }
     } else {
         for (uint32_t i = 0; i < count; ++i, e += kShaderPackEntryBytesV2) {
@@ -148,38 +161,48 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
             const uint64_t offset = u64_at(e + 16);
             if (e[9] || e[10] || e[11]) {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "nonzero WGPK reserved bytes at entry " + std::to_string(i));
                 return false;
             }
             if (stage < 1 || stage > 3) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " has stage " + std::to_string(stage));
                 return false;
             }
             if (offset > std::numeric_limits<uint64_t>::max() - length) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " payload range overflows");
                 return false;
             }
             const uint64_t payload_end = offset + uint64_t{length};
             if (length != 0 && offset < toc_bytes) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " payload overlaps header/TOC");
                 return false;
             }
             if (total_file_size > 0 && payload_end > total_file_size) [[unlikely]] {
                 out->clear();
+                if (out_sizes != nullptr) out_sizes->clear();
                 set_error(error, "WGPK entry " + std::to_string(i) + " payload exceeds the file");
                 return false;
             }
             out->emplace(hash, static_cast<PackStage>(stage));
+            if (out_sizes != nullptr) out_sizes->emplace(hash, length);
         }
     }
     return true;
 }
 
-bool parse_shader_pack_index(const uint8_t* data, size_t size, ShaderPackIndex* out, std::string* error) {
-    return parse_shader_pack_index_toc(data, size, static_cast<uint64_t>(size), out, error);
+bool parse_shader_pack_index(const uint8_t* data,
+                             size_t size,
+                             ShaderPackIndex* out,
+                             std::string* error,
+                             ShaderPackSizes* out_sizes) {
+    return parse_shader_pack_index_toc(data, size, static_cast<uint64_t>(size), out, error, out_sizes);
 }
 
 namespace {

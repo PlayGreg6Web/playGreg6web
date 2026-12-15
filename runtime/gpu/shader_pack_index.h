@@ -49,6 +49,8 @@ bool inspect_shader_pack_v3(const uint8_t* data, size_t size,
 
 // Pack key -> stage. A key present for several stages keeps the first.
 using ShaderPackIndex = std::unordered_map<uint64_t, PackStage>;
+// Pack key -> WGSL byte length from the WGPK TOC (used to prioritize heavy shaders during prewarm).
+using ShaderPackSizes = std::unordered_map<uint64_t, uint32_t>;
 
 // Parses and validates the 16-byte WGPK header ("WGPK" magic, version 1 or 2) and writes the entry
 // count to `out_count` and, when non-null, the version to `out_version`. False + message when
@@ -63,15 +65,21 @@ bool parse_shader_pack_header(const uint8_t* data,
 // payloads. Validates magic, version 1/2, `toc_size >= 16 + count * entry_bytes(version)`, entry stages in 1..3, zero reserved bytes,
 // non-overflowing `offset + length` (32-bit for v1, 64-bit for v2), and `offset >= toc bytes` (unless `length == 0`).
 // When `total_file_size > 0`, also validates `uint64_t{offset} + length <= total_file_size`.
+// When `out_sizes` is non-null, also records each key's WGSL byte length.
 bool parse_shader_pack_index_toc(const uint8_t* toc_data,
                                  size_t toc_size,
                                  uint64_t total_file_size,
                                  ShaderPackIndex* out,
-                                 std::string* error);
+                                 std::string* error,
+                                 ShaderPackSizes* out_sizes = nullptr);
 
 // Parses the header and entry table of a complete in-memory pack (payloads are not read).
-// Equivalent to `parse_shader_pack_index_toc(data, size, size, out, error)`.
-bool parse_shader_pack_index(const uint8_t* data, size_t size, ShaderPackIndex* out, std::string* error);
+// Equivalent to `parse_shader_pack_index_toc(data, size, size, out, error, out_sizes)`.
+bool parse_shader_pack_index(const uint8_t* data,
+                             size_t size,
+                             ShaderPackIndex* out,
+                             std::string* error,
+                             ShaderPackSizes* out_sizes = nullptr);
 
 // The hash-only CreateShaderModule code for a pack key ("0x" + 16 lowercase hex digits).
 std::string pack_key_code(uint64_t key);

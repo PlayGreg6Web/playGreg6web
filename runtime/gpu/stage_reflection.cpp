@@ -4111,7 +4111,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             }
         } else if (b.source == ReflectedSource::CubeArrayLut) {
             if (b.kind != ReflectedBindingKind::ReadOnlyStorage) { fail(b, "cube_array_lut must be read_only_storage"); continue; }
-            cls = d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex;
+            cls = d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
             const d3d::StaticSamplerDesc* ss = d3d::pick_static_sampler(

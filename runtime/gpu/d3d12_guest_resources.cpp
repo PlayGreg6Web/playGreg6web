@@ -6780,31 +6780,45 @@ bridge::PrewarmPipelineResult Device::prewarm_pipeline(uint32_t task_id, uint32_
         pipeline_prewarm().note_fail_cause(PrewarmFailCause::Desc);
         return Result::Failed;
     }
-    if (kind != kPrewarmKindCompute && key1 != 0 && pack_binding_shift(key1) != 0 && desc.has_layout) {
-        // A warm list recorded before the fragment stage was renumbered holds a layout for the old
-        // numbers: leave that pipeline to the title's own (reflected) request.
-        const StageReflection& ps = stage_reflection()->at(key1);
-        for (const ReflectedBinding& b : ps.bindings) {
-            if (b.group != 0) {
-                continue;
-            }
-            const bool listed =
-                !desc.layout.groups.empty() &&
-                std::any_of(desc.layout.groups[0].bindings.begin(), desc.layout.groups[0].bindings.end(),
-                            [&](const bridge::LayoutBinding& lb) { return lb.entry.binding == b.binding; });
-            if (!listed) {
-                pipeline_prewarm().note_fail_cause(PrewarmFailCause::LegacyLayout);
-                return Result::Failed;
+    if (kind != kPrewarmKindCompute && desc.has_layout) {
+        const uint64_t fs_key = desc.has_mesh_vs ? key0 : key1;
+        if (fs_key != 0 && pack_binding_shift(fs_key) != 0) {
+            // A warm list recorded before the fragment stage was renumbered holds a layout for the old
+            // numbers: leave that pipeline to the title's own (reflected) request.
+            const StageReflection& ps = stage_reflection()->at(fs_key);
+            for (const ReflectedBinding& b : ps.bindings) {
+                if (b.group != 0) {
+                    continue;
+                }
+                const bool listed =
+                    !desc.layout.groups.empty() &&
+                    std::any_of(desc.layout.groups[0].bindings.begin(), desc.layout.groups[0].bindings.end(),
+                                [&](const bridge::LayoutBinding& lb) { return lb.entry.binding == b.binding; });
+                if (!listed) {
+                    pipeline_prewarm().note_fail_cause(PrewarmFailCause::LegacyLayout);
+                    return Result::Failed;
+                }
             }
         }
     }
-    if (!prewarm_pack_modules(kind, key0, key1)) {
-        pipeline_prewarm().note_fail_cause(PrewarmFailCause::Pack);
-        return Result::Failed;
-    }
     uint32_t vs_module = 0;
     uint32_t fs_module = 0;
-    {
+    if (desc.has_mesh_vs) {
+        if (key0 == 0 || options_.shader_pack->find(key0) == options_.shader_pack->end()) {
+            pipeline_prewarm().note_fail_cause(PrewarmFailCause::Pack);
+            return Result::Failed;
+        }
+        const bridge::MeshInterstageRemap* remap_ptr = desc.mesh_vs_has_remap ? &desc.mesh_vs_remap : nullptr;
+        const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(desc.mesh_vs_output, remap_ptr);
+        std::lock_guard<std::mutex> lock(pack_mutex_);
+        vs_module = module_locked(draw_vs, GpuShaderStage::Vertex,
+                                  bridge::mesh_draw_vertex_wgsl(desc.mesh_vs_output, remap_ptr));
+        fs_module = pack_module_locked(key0, GpuShaderStage::Fragment);
+    } else {
+        if (!prewarm_pack_modules(kind, key0, key1)) {
+            pipeline_prewarm().note_fail_cause(PrewarmFailCause::Pack);
+            return Result::Failed;
+        }
         std::lock_guard<std::mutex> lock(pack_mutex_);
         if (pack_table_) {
             vs_module = pack_table_->id_of(key0);
@@ -7104,6 +7118,7 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
         register_shader_module(stage_identity, module_for(ms_key, GpuShaderStage::Compute, pack_key_code(ms_key)));
         pipeline_draw_table().note_alias(ms_id, ms_key);
         register_shader_module(draw_vs, module_for(draw_vs, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(output, remap_ptr)));
+        bridge_->register_mesh_draw_vertex(draw_vs, output, remap_ptr);
         if (ps_id != 0) {
             register_shader_module(ps_id, module_for(ps_key, GpuShaderStage::Fragment,
                                                      pack_key_code(ps_key, pack_binding_shift(ps_key))));

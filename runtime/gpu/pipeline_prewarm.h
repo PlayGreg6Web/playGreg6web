@@ -147,6 +147,10 @@ class PipelinePrewarm {
 public:
     // Pack used to drop entries it cannot resolve. May be null (then nothing is dropped).
     void set_pack_index(std::shared_ptr<const ShaderPackIndex> index);
+    // Optional WGSL byte sizes per pack key. When set, load_warm_list() queues full pipelines
+    // before module-only entries and puts heavy (>= 128 KiB) full pipelines first (largest first)
+    // so slow RT/lighting compute shaders begin compiling immediately during loading.
+    void set_pack_sizes(std::shared_ptr<const ShaderPackSizes> sizes);
 
     void set_max_in_flight(uint32_t n);
 
@@ -247,6 +251,7 @@ private:
 
     mutable std::mutex mu_;
     std::shared_ptr<const ShaderPackIndex> pack_;
+    std::shared_ptr<const ShaderPackSizes> pack_sizes_;
     std::vector<Slot> slots_;                                           // task id - 1 -> slot
     std::unordered_map<Identity, uint32_t, IdentityHash> by_identity_;  // -> task id
     std::deque<uint32_t> priority_queue_;                               // high-priority task ids, drained first

@@ -807,6 +807,64 @@ void test_bvh_bridge_forgets_reused_tlas_va_on_blas_write() {
     rt_bvh_bridge::reset_stats();
 }
 
+void test_implicit_heap_guard_scales_with_heap_byte_size_and_fault_samples() {
+    Guest g = make_guest();
+    const uint64_t table = 0x640000;
+    std::vector<AddressSource> non_bvh;
+    std::string err;
+    CHECK(parse_address_sources(R"([{"kind":"user_data","index":10}])", &non_bvh, &err));
+
+    // 1) An 8 MiB implicit CBV/SRV/UAV heap (262,144 x 32B descriptors) stages pages 1..127
+    // (exceeding the 32-page default floor) so indices past 67,583 never first-dispatch fault.
+    DispatchInputs in = inputs(g);
+    in.user_data_failure = [](uint32_t) { return Unresolved::DescriptorTable; };
+    in.descriptor_table = [&](uint32_t idx, DescriptorTableRef* t) {
+        if (idx != 10) return false;
+        t->address = table;
+        t->count = 2;
+        t->is_implicit_heap = true;
+        t->heap_byte_size = 8ull << 20;  // 128 pages -> pages 1..127
+        return true;
+    };
+    rt_arena::Arena arena(1, 2048);
+    Plan plan;
+    CHECK(prepare_dispatch(arena, non_bvh, in, &plan).ok);
+    CHECK(!arena.is_resident(0u));
+    CHECK(arena.is_resident(1u) && arena.is_resident(33u) && arena.is_resident(127u));
+    CHECK(!arena.is_resident(128u));
+
+    // 2) Oversized heap_byte_size (64 MiB) clamps to 512 pages (and arena capacity / 4).
+    in.descriptor_table = [&](uint32_t idx, DescriptorTableRef* t) {
+        if (idx != 10) return false;
+        t->address = table;
+        t->count = 2;
+        t->is_implicit_heap = true;
+        t->heap_byte_size = 64ull << 20;
+        return true;
+    };
+    rt_arena::Arena large_arena(1, 4096);
+    CHECK(prepare_dispatch(large_arena, non_bvh, in, &plan).ok);
+    CHECK(large_arena.is_resident(512u) && !large_arena.is_resident(513u));
+
+    // 3) FaultTracker records distinct faulted page samples in stats() and json(), and clears on reset().
+    rt_arena::Arena f_arena(1, 64);
+    FaultTracker ft;
+    uint32_t words[kStatsWords] = {};
+    words[0] = 500;
+    words[1] = 3;
+    words[2] = 33 + 1;  // page 33
+    words[3] = 41 + 1;  // page 41
+    words[4] = 33 + 1;  // duplicate ignored
+    CHECK(ft.consume(words, kStatsWords, f_arena));
+    const FaultStats fs = ft.stats();
+    CHECK(fs.sample_page_count == 2u && fs.sample_pages[0] == 33u && fs.sample_pages[1] == 41u);
+    const std::string j = ft.json();
+    CHECK(j.find("\"sample_pages\": [33, 41]") != std::string::npos);
+    ft.reset();
+    CHECK(ft.stats().sample_page_count == 0u);
+    CHECK(ft.json().find("\"sample_pages\": []") != std::string::npos);
+}
+
 int main() {
     test_parse();
     test_plan_and_prepare();
@@ -816,6 +874,7 @@ int main() {
     test_1d_image_not_misclassified_as_bvh_and_stale_known_tlas();
     test_implicit_heap_zero_base_guard_and_unreadable_child_blas();
     test_bvh_bridge_forgets_reused_tlas_va_on_blas_write();
+    test_implicit_heap_guard_scales_with_heap_byte_size_and_fault_samples();
     test_unavailable_and_bad();
     test_arena_full();
     test_faults();

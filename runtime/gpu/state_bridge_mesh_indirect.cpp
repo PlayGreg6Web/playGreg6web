@@ -428,6 +428,14 @@ uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l, const MeshIntersta
     return h;
 }
 
+void StateBridgeDevice::register_mesh_draw_vertex(uint64_t identity, const MeshOutputLayout& output,
+                                                  const MeshInterstageRemap* remap) {
+    MeshDrawVsSpec spec{output.max_vertices, output.max_primitives, output.vertex_words, remap != nullptr, {}};
+    if (remap != nullptr) spec.remap = *remap;
+    std::unique_lock lock(resources_mutex_);
+    mesh_draw_vs_specs_[identity] = spec;
+}
+
 StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(PipelineLayoutRecord* base, uint32_t visibility,
                                                                         uint8_t binding_type) {
     std::lock_guard lock(objects_mutex_);
@@ -948,10 +956,12 @@ void populate_rt_dispatch_inputs(const d3d::RootArgumentState& root_args,
                 t->stride = heap->increment();
                 t->count = static_cast<uint32_t>(
                     std::min<uint64_t>(heap->capacity(), rt_residency::kMaxTableDescriptors));
+                t->heap_byte_size = static_cast<uint64_t>(heap->capacity()) * static_cast<uint64_t>(heap->increment());
             } else {
                 t->address = 0;
                 t->stride = 32;
                 t->count = 0;
+                t->heap_byte_size = 0;
             }
             return true;
         }

@@ -1960,6 +1960,311 @@ void test_state_bridge_prewarm_graphics_and_mesh_with_group3() {
     pipeline_prewarm().reset();
 }
 
+// Regression test: prewarm runs BEFORE the title calls register_pipeline_layout() on a group-3
+// layout (so prewarm interns empty padding groups before empty_group_layout_ exists), AND a
+// CubeArrayLut binding must not count as an unresolved/null fallback.
+void test_prewarm_before_title_layout_and_cube_lut_telemetry() {
+    pipeline_prewarm().reset();
+    namespace d3d = playgta6::gpu::d3d12_state;
+    constexpr uint64_t kCsId = 0x9911223344556677ull;
+    constexpr uint64_t kCsKey = 0x7766554433221199ull;
+    constexpr uint32_t kCsModule = 0x40000101u;
+
+    d3d::RootSignatureDesc rs_desc{};
+    d3d::RootParameterDesc rc_param{};
+    rc_param.parameter_type = d3d::RootParameterType::Constants32Bit;
+    rc_param.shader_register = 0;
+    rc_param.num_32bit_values = 4;
+    rc_param.shader_visibility = d3d::ShaderVisibility::All;
+    rs_desc.parameters.push_back(rc_param);
+    d3d::RootSignature rs;
+    CHECK(d3d::RootSignature::build(rs_desc, &rs).ok());
+
+    auto make_layout = []() {
+        bridge::PipelineLayoutDesc pl;
+        pl.content_id = 0x33445566778899aaull;
+        pl.ro_pack = true;
+        pl.ro_pack_visibility = GpuShaderStageBits::Compute;
+        pl.dyn_heap = true;
+        pl.dyn_heap_extra_arenas = 1;
+        bridge::GroupLayoutDesc g0;
+        g0.content_id = 0x1122334455667788ull;
+        bridge::LayoutBinding rc_b{};
+        rc_b.entry.binding = 0;
+        rc_b.entry.visibility = GpuShaderStageBits::Compute;
+        rc_b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        rc_b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::Uniform);
+        rc_b.join.binding = 0;
+        rc_b.join.register_class = d3d::DescriptorRangeType::Cbv;
+        rc_b.join.root_constants = true;
+        g0.bindings.push_back(rc_b);
+        bridge::LayoutBinding lut_b{};
+        lut_b.entry.binding = 1;
+        lut_b.entry.visibility = GpuShaderStageBits::Compute;
+        lut_b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        lut_b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+        lut_b.entry.view_dimension = 5u;  // kCubeArrayLutViewDimTag
+        lut_b.join.binding = 1;
+        lut_b.join.register_class = d3d::DescriptorRangeType::Srv;
+        lut_b.join.shader_register = d3d::kNoIndex;
+        lut_b.join.register_space = d3d::kNoIndex;
+        lut_b.join.cube_array_lut = true;
+        g0.bindings.push_back(lut_b);
+        pl.groups.push_back(std::move(g0));
+        return pl;
+    };
+
+    // Run 1: title dispatches and records the v4 descriptor + verifies CubeArrayLut is not unresolved.
+    d3d::DescriptorHeapRegistry heaps1;
+    bridge::StateBridgeDevice dev1(heaps1);
+    dev1.set_module_pack_key_resolver([&](uint32_t m) -> uint64_t { return m == kCsModule ? kCsKey : 0; });
+    dev1.register_shader_module(kCsId, kCsModule);
+    dev1.register_pipeline_layout(kCsId, 0, make_layout());
+    pso::D3D12ComputePsoDesc cd{};
+    cd.cs = kCsId;
+    auto pso1 = dev1.create_compute_pipeline_state(cd, &rs);
+    CHECK(pso1 != nullptr);
+    CommandEncoder enc1;
+    bridge::CommandListBridge list1(dev1, enc1);
+    CHECK(list1.SetComputeRootSignature(&rs) == d3d::Status::Ok);
+    const uint32_t rc[4] = {1, 2, 3, 4};
+    CHECK(list1.SetComputeRoot32BitConstants(0, 4, rc, 0) == d3d::Status::Ok);
+    list1.SetComputePipelineState(pso1.get());
+    list1.Dispatch(1, 1, 1);
+    CHECK(list1.stats().null_bound_unresolved == 0);
+    CHECK(list1.stats().null_bound_empty == 0);
+
+    const std::vector<uint8_t> warm = pipeline_prewarm().save_warm_list();
+    pipeline_prewarm().reset();
+    uint32_t queued = 0;
+    std::string err;
+    CHECK(pipeline_prewarm().load_warm_list(warm.data(), warm.size(), &err, &queued) && queued == 1);
+    PrewarmTask t[2];
+    CHECK(pipeline_prewarm().take(t, 2) == 1);
+    const PrewarmDetail det = pipeline_prewarm().detail_of(t[0].id);
+    CHECK(det != nullptr);
+    PrewarmPipelineDesc desc;
+    CHECK(decode_prewarm_pipeline_desc(det->data(), det->size(), &desc));
+    CHECK(desc.layout.groups.size() == 3);  // g0 + 2 empty padding groups
+    CHECK(desc.layout.groups[0].bindings[1].join.cube_array_lut);
+
+    // Run 2: prewarm runs FIRST (before register_pipeline_layout!), then title registers & dispatches.
+    d3d::DescriptorHeapRegistry heaps2;
+    bridge::StateBridgeDevice dev2(heaps2);
+    dev2.set_prewarm_sync(true);
+    CHECK(dev2.prewarm_pipeline(desc, kCsModule, 0, t[0].id, [](CommandEncoder&) {}) ==
+          bridge::PrewarmPipelineResult::Built);
+    CHECK(pipeline_prewarm().complete(t[0].id, true, 1));
+
+    dev2.register_shader_module(kCsId, kCsModule);
+    dev2.register_pipeline_layout(kCsId, 0, make_layout());
+    auto pso2 = dev2.create_compute_pipeline_state(cd, &rs);
+    CHECK(pso2 != nullptr);
+    CommandEncoder enc2;
+    bridge::CommandListBridge list2(dev2, enc2);
+    CHECK(list2.SetComputeRootSignature(&rs) == d3d::Status::Ok);
+    CHECK(list2.SetComputeRoot32BitConstants(0, 4, rc, 0) == d3d::Status::Ok);
+    list2.SetComputePipelineState(pso2.get());
+    list2.Dispatch(1, 1, 1);
+    CHECK(pipeline_prewarm().diagnostics().layout_rebuilds == 0);
+    CHECK(pipeline_prewarm().use_stats().pipelines_hit == 1);
+    CHECK(list2.stats().null_bound_unresolved == 0);
+    pipeline_prewarm().reset();
+}
+
+// Version 5 mesh-draw graphics pipeline descriptor round-trip + prewarm-before-title hit.
+void test_mesh_draw_v5_prewarm_roundtrip_and_zero_rebuilds() {
+    pipeline_prewarm().reset();
+    namespace d3d = playgta6::gpu::d3d12_state;
+    constexpr uint64_t kMsId = 0xaa00112233445566ull;
+    constexpr uint64_t kFsId = 0xbb00112233445566ull;
+    constexpr uint64_t kFsPackKey = 0xcc00112233445566ull;
+    constexpr uint32_t kMsModule = 0x40000201u;
+    constexpr uint32_t kVsModule = 0x00000202u;  // runtime-generated mesh draw VS (not a pack key)
+    constexpr uint32_t kFsModule = 0x40000203u;
+
+    bridge::MeshOutputLayout mesh_out{64u, 126u, 12u};  // position + 2 attributes
+    bridge::MeshInterstageRemap remap{};
+    remap.count = 2;
+    remap.slot.fill(bridge::MeshInterstageRemap::kMissing);
+    remap.slot[0] = 1;
+    remap.slot[1] = 0;
+    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(mesh_out, &remap);
+
+    d3d::RootSignatureDesc rs_desc{};
+    d3d::RootParameterDesc rc_param{};
+    rc_param.parameter_type = d3d::RootParameterType::Constants32Bit;
+    rc_param.shader_register = 0;
+    rc_param.num_32bit_values = 4;
+    rc_param.shader_visibility = d3d::ShaderVisibility::All;
+    rs_desc.parameters.push_back(rc_param);
+    d3d::RootSignature rs;
+    CHECK(d3d::RootSignature::build(rs_desc, &rs).ok());
+
+    auto make_draw_layout = []() {
+        bridge::PipelineLayoutDesc pl;
+        bridge::GroupLayoutDesc g0;
+        bridge::LayoutBinding b{};
+        b.entry.binding = 0;
+        b.entry.visibility = GpuShaderStageBits::Fragment;
+        b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::Uniform);
+        b.join.binding = 0;
+        b.join.register_class = d3d::DescriptorRangeType::Cbv;
+        b.join.root_constants = true;
+        g0.bindings.push_back(b);
+        pl.groups.push_back(std::move(g0));
+        return pl;
+    };
+    auto make_rtv = [](d3d::DescriptorHeapRegistry& heaps, bridge::StateBridgeDevice& dev) {
+        d3d::DescriptorHeapDesc hd{};
+        hd.type = d3d::DescriptorHeapType::Rtv;
+        hd.num_descriptors = 1;
+        d3d::DescriptorHeap* heap = nullptr;
+        CHECK(heaps.create_heap(hd, &heap) == d3d::Status::Ok);
+        bridge::TextureInfo ti{};
+        ti.width = 64;
+        ti.height = 64;
+        ti.format = pso::DxgiFormat::R8G8B8A8_UNORM;
+        dev.register_texture(200, ti);
+        CHECK(heaps.create_render_target_view(200, nullptr, heap->cpu_start()) == d3d::Status::Ok);
+        return heap->cpu_start();
+    };
+
+    // Run 1: mesh dispatch records BOTH the compute mesh stage and the v5 mesh-draw graphics pipeline.
+    d3d::DescriptorHeapRegistry heaps1;
+    bridge::StateBridgeDevice dev1(heaps1);
+    dev1.set_module_pack_key_resolver([&](uint32_t m) -> uint64_t {
+        if (m == kMsModule) return kMsId;
+        if (m == kFsModule) return kFsPackKey;
+        return 0;  // kVsModule has no pack key
+    });
+    dev1.register_shader_module(kMsId, kMsModule);
+    dev1.register_shader_module(draw_vs, kVsModule);
+    dev1.register_mesh_draw_vertex(draw_vs, mesh_out, &remap);
+    dev1.register_shader_module(kFsId, kFsModule);
+    dev1.register_pipeline_layout(kMsId, 0, bridge::PipelineLayoutDesc{});
+    dev1.register_pipeline_layout(draw_vs, kFsId, make_draw_layout());
+    const d3d::CpuDescriptorHandle rtv1 = make_rtv(heaps1, dev1);
+
+    pso::D3D12GraphicsPsoDesc gd{};
+    gd.vs = draw_vs;
+    gd.ps = kFsId;
+    gd.NumRenderTargets = 1;
+    gd.RTVFormats[0] = pso::DxgiFormat::R8G8B8A8_UNORM;
+    gd.PrimitiveTopologyType = pso::D3D12PrimitiveTopologyType::Triangle;
+    gd.SampleDesc.Count = 1;
+    gd.SampleMask = 0xFFFFFFFFu;
+    auto mpso1 = dev1.create_mesh_pipeline_state(gd, kMsId, mesh_out, &rs);
+    CHECK(mpso1 != nullptr);
+    CommandEncoder enc1;
+    bridge::CommandListBridge list1(dev1, enc1);
+    CHECK(list1.SetGraphicsRootSignature(&rs) == d3d::Status::Ok);
+    const uint32_t rc[4] = {1, 2, 3, 4};
+    CHECK(list1.SetGraphicsRoot32BitConstants(0, 4, rc, 0) == d3d::Status::Ok);
+    list1.OMSetRenderTargets(1, &rtv1, false, nullptr);
+    list1.SetMeshPipelineState(mpso1.get());
+    list1.DispatchMesh(1, 1, 1);
+    CHECK(pipeline_prewarm().diagnostics().unrecorded_no_key == 0);
+
+    const std::vector<uint8_t> warm = pipeline_prewarm().save_warm_list();
+    pipeline_prewarm().reset();
+    auto pack = std::make_shared<ShaderPackIndex>();
+    pack->emplace(kMsId, PackStage::Compute);
+    pack->emplace(kFsPackKey, PackStage::Fragment);
+    pipeline_prewarm().set_pack_index(pack);
+    uint32_t queued = 0;
+    std::string err;
+    CHECK(pipeline_prewarm().load_warm_list(warm.data(), warm.size(), &err, &queued) && queued == 2);
+    PrewarmTask tasks[4];
+    CHECK(pipeline_prewarm().take(tasks, 4) == 2);
+    PrewarmPipelineDesc mesh_draw_desc;
+    uint32_t mesh_draw_task = 0;
+    for (int i = 0; i < 2; ++i) {
+        const PrewarmDetail det = pipeline_prewarm().detail_of(tasks[i].id);
+        CHECK(det != nullptr);
+        PrewarmPipelineDesc d;
+        CHECK(decode_prewarm_pipeline_desc(det->data(), det->size(), &d));
+        if (d.has_mesh_vs) {
+            mesh_draw_desc = d;
+            mesh_draw_task = tasks[i].id;
+        }
+    }
+    CHECK(mesh_draw_task != 0);
+    CHECK(mesh_draw_desc.kind == kPrewarmKindGraphics);
+    CHECK(mesh_draw_desc.pack_key0 == kFsPackKey && mesh_draw_desc.pack_key1 == 0);
+    CHECK(mesh_draw_desc.mesh_vs_output.max_vertices == 64u && mesh_draw_desc.mesh_vs_output.max_primitives == 126u &&
+          mesh_draw_desc.mesh_vs_output.vertex_words == 12u);
+    CHECK(mesh_draw_desc.mesh_vs_has_remap && mesh_draw_desc.mesh_vs_remap.count == 2 &&
+          mesh_draw_desc.mesh_vs_remap.slot[0] == 1 && mesh_draw_desc.mesh_vs_remap.slot[1] == 0);
+
+    // Run 2: prewarm the v5 mesh-draw graphics pipeline BEFORE title registers its layout.
+    d3d::DescriptorHeapRegistry heaps2;
+    bridge::StateBridgeDevice dev2(heaps2);
+    dev2.set_prewarm_sync(true);
+    CHECK(dev2.prewarm_pipeline(mesh_draw_desc, kVsModule, kFsModule, mesh_draw_task, [](CommandEncoder&) {}) ==
+          bridge::PrewarmPipelineResult::Built);
+    CHECK(pipeline_prewarm().complete(mesh_draw_task, true, 1));
+    dev2.register_shader_module(kMsId, kMsModule);
+    dev2.register_shader_module(draw_vs, kVsModule);
+    dev2.register_mesh_draw_vertex(draw_vs, mesh_out, &remap);
+    dev2.register_shader_module(kFsId, kFsModule);
+    dev2.register_pipeline_layout(kMsId, 0, bridge::PipelineLayoutDesc{});
+    dev2.register_pipeline_layout(draw_vs, kFsId, make_draw_layout());
+    const d3d::CpuDescriptorHandle rtv2 = make_rtv(heaps2, dev2);
+    auto mpso2 = dev2.create_mesh_pipeline_state(gd, kMsId, mesh_out, &rs);
+    CHECK(mpso2 != nullptr);
+    CommandEncoder enc2;
+    bridge::CommandListBridge list2(dev2, enc2);
+    CHECK(list2.SetGraphicsRootSignature(&rs) == d3d::Status::Ok);
+    CHECK(list2.SetGraphicsRoot32BitConstants(0, 4, rc, 0) == d3d::Status::Ok);
+    list2.OMSetRenderTargets(1, &rtv2, false, nullptr);
+    list2.SetMeshPipelineState(mpso2.get());
+    list2.DispatchMesh(1, 1, 1);
+    CHECK(pipeline_prewarm().diagnostics().layout_rebuilds == 0);
+    CHECK(pipeline_prewarm().use_stats().pipelines_hit == 1);
+    pipeline_prewarm().set_pack_index(nullptr);
+    pipeline_prewarm().reset();
+}
+
+// With pack sizes set, load_warm_list() prioritizes heavy (>=128 KiB) full pipelines largest-first,
+// then smaller full pipelines in first-use order, then module-only entries last.
+void test_pack_sizes_priority_ordering() {
+    PipelinePrewarm src;
+    src.note_title_pipeline(kPrewarmKindCompute, 100, 0);                 // mod_only (even if huge, goes last)
+    src.note_title_pipeline_full(kPrewarmKindGraphics, 101, 102, blob(1));  // small full (20 KiB)
+    src.note_title_pipeline_full(kPrewarmKindCompute, 103, 0, blob(2));   // heavy compute (512 KiB)
+    src.note_title_pipeline_full(kPrewarmKindGraphics, 104, 105, blob(3));  // heavy graphics (200 KiB)
+    src.note_title_pipeline_full(kPrewarmKindCompute, 106, 0, blob(4));   // giant compute (750 KiB)
+    src.note_title_pipeline_full(kPrewarmKindCompute, 107, 0, blob(5));   // small full (32 KiB)
+    const std::vector<uint8_t> bytes = src.save_warm_list();
+
+    auto sizes = std::make_shared<ShaderPackSizes>();
+    (*sizes)[100] = 800u * 1024u;
+    (*sizes)[101] = 10u * 1024u;
+    (*sizes)[102] = 10u * 1024u;
+    (*sizes)[103] = 512u * 1024u;
+    (*sizes)[104] = 80u * 1024u;
+    (*sizes)[105] = 120u * 1024u;
+    (*sizes)[106] = 750u * 1024u;
+    (*sizes)[107] = 32u * 1024u;
+
+    PipelinePrewarm q;
+    q.set_max_in_flight(16);
+    q.set_pack_sizes(sizes);
+    uint32_t added = 0;
+    std::string err;
+    CHECK(q.load_warm_list(bytes.data(), bytes.size(), &err, &added) && added == 6);
+    PrewarmTask t[8];
+    CHECK(q.take(t, 8) == 6);
+    CHECK(t[0].key0 == 106);  // 750 KiB compute first
+    CHECK(t[1].key0 == 103);  // 512 KiB compute second
+    CHECK(t[2].key0 == 104);  // 200 KiB graphics third
+    CHECK(t[3].key0 == 101);  // small full in original order
+    CHECK(t[4].key0 == 107);  // small full in original order
+    CHECK(t[5].key0 == 100);  // module-only last
+}
+
 int main() {
     test_roundtrip_and_order();
     test_in_flight_cap_and_progress();
@@ -1983,6 +2288,9 @@ int main() {
     test_desc_codec_v4_group3_and_extended_bindings();
     test_state_bridge_prewarm_rt_ro_pack_st_spill_dyn_heap_cube_lut();
     test_state_bridge_prewarm_graphics_and_mesh_with_group3();
+    test_prewarm_before_title_layout_and_cube_lut_telemetry();
+    test_mesh_draw_v5_prewarm_roundtrip_and_zero_rebuilds();
+    test_pack_sizes_priority_ordering();
     test_host_busy_build_rate_limit();
     test_v2_save_load_stress_256();
     test_shader_pack_v3_inspection();

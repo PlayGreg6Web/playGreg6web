@@ -750,9 +750,10 @@ void NativeExecutor::Impl::pump_deferred() {
     //   Tier 0 (<128 KiB): shortest-job-first (fast shaders clear in ms),
     //   Tier 1 (128..512 KiB G-buffer/mesh): highest `hot_hits` first, then shortest,
     //   Tier 2 (>=512 KiB lighting/volumetrics): highest `hot_hits` first, then shortest.
-    // Cold prewarm (<256 KiB) continues draining whenever zero hot <256 KiB pipelines are waiting
-    // and async pipeline depth is under `cold_pipe_cap`, so prewarmed pipelines build before scene
-    // entry without ever starving hot shaders or over-subscribing Dawn's 2-thread pool (#3380).
+    // Cold prewarm continues draining whenever zero hot <256 KiB pipelines are waiting and async
+    // pipeline depth is under `cold_pipe_cap`; cold >=256 KiB prewarmed pipelines drain strictly
+    // 1-at-a-time (largest first) when zero hot pipelines wait, so giant RT/lighting shaders
+    // finish during loading without starving hot shaders or over-subscribing Dawn's 2-thread pool (#3380).
     struct DeferredCand {
         uint64_t bytes;
         uint32_t hot_hits;
@@ -772,6 +773,7 @@ void NativeExecutor::Impl::pump_deferred() {
         cands.clear();
         bool any_hot_sub_giant = false;
         bool any_hot_small = false;
+        const bool allow_cold_heavy = cold_heavy_pipeline_allowed(hot_fast_remaining, hot_heavy_remaining);
         for (int kind = 0; kind < 2; ++kind) {
             const bool is_compute = (kind == 1);
             const auto& m = is_compute ? deferred_compute : deferred_render;
@@ -789,9 +791,10 @@ void NativeExecutor::Impl::pump_deferred() {
                     }
                     continue;
                 }
-                // Never speculatively compile cold >=256 KiB pipelines; when hot heavy pipelines
-                // wait on giant/huge caps, also keep cold 128..256 KiB off `g_huge_compiles_inflight`.
-                if (!want_hot && bytes >= (hot_heavy_remaining ? kHugeShaderBytes : kColdDeferHugeBytes)) continue;
+                // Keep cold >=128 KiB off Dawn's huge/giant slots whenever hot heavy pipelines are
+                // waiting; when idle (zero hot deferred pipelines), allow cold >=256 KiB strictly
+                // 1-at-a-time via giant_cap=1 / huge_cap=1.
+                if (!want_hot && !allow_cold_heavy && bytes >= kHugeShaderBytes) continue;
                 cands.push_back({bytes, d.hot_hits, is_compute, id});
             }
         }
@@ -801,8 +804,9 @@ void NativeExecutor::Impl::pump_deferred() {
                     return true;
                 if (deferred_hot_precedes(b.bytes, b.hot_hits, a.bytes, a.hot_hits, kHugeShaderBytes, kGiantShaderBytes))
                     return false;
-            } else if (a.bytes != b.bytes) {
-                return a.bytes < b.bytes;
+            } else {
+                if (deferred_cold_precedes(a.bytes, b.bytes, kColdDeferHugeBytes)) return true;
+                if (deferred_cold_precedes(b.bytes, a.bytes, kColdDeferHugeBytes)) return false;
             }
             if (a.compute != b.compute) return a.compute < b.compute;
             return a.id < b.id;
