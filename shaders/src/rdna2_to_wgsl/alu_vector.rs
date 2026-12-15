@@ -1,7 +1,7 @@
 
 use naga::{
-    BinaryOperator, Expression, Handle, Literal, MathFunction, ScalarKind, Statement,
-    UnaryOperator, VectorSize,
+    BinaryOperator, Expression, Handle, Literal, LocalVariable, MathFunction, ScalarKind, Span,
+    Statement, SwitchCase, SwitchValue, UnaryOperator, VectorSize,
 };
 
 use crate::convert::ShaderStage;
@@ -307,6 +307,67 @@ impl IrEmitter {
                 let mant = self.emit_frexp_mant_f32(f);
                 let out = self.apply_float_out_mods(mant, omod, clamp);
                 self.store_vgpr_f32(vdst, out);
+                true
+            }
+            // v_movrels_b32 vdst, vsrc0: relative VGPR read `v[vdst] = v[(vsrc0 + M0) & 0xFF]`.
+            0x43 => {
+                if !(256..=511).contains(&src0) {
+                    let val = self.read_src_f32(src0, literal, false, false);
+                    self.store_vgpr_f32(vdst, val);
+                    return true;
+                }
+                let base = (src0 - 256) as u8;
+                if self.m0_local.is_none() {
+                    let val = self.load_vgpr_f32(base);
+                    self.store_vgpr_f32(vdst, val);
+                    return true;
+                }
+                let vgpr_entries: Vec<(u8, Handle<LocalVariable>)> =
+                    self.vgpr_locals.iter().map(|(&r, &lv)| (r, lv)).collect();
+                if vgpr_entries.is_empty() {
+                    let zero = self.lit_f32(0.0);
+                    self.store_vgpr_f32(vdst, zero);
+                    return true;
+                }
+                let m0 = self.load_m0();
+                let base_lit = self.lit_u32(u32::from(base));
+                let sum = self.emit_bin(BinaryOperator::Add, m0, base_lit);
+                let mask255 = self.lit_u32(0xFF);
+                let selector = self.emit_bin(BinaryOperator::And, sum, mask255);
+                let res_name = format!("_pg6_movrels_{}", self.cf_local_counter);
+                self.cf_local_counter += 1;
+                let res_local = self.func.local_variables.append(
+                    LocalVariable {
+                        name: Some(res_name),
+                        ty: self.types.f32_ty,
+                        init: None,
+                    },
+                    Span::UNDEFINED,
+                );
+                let mut cases = Vec::with_capacity(vgpr_entries.len() + 1);
+                for (reg, lv) in vgpr_entries {
+                    let body = self.lower_nested(|s| {
+                        let v = s.load_local(lv);
+                        s.store_local(res_local, v);
+                    });
+                    cases.push(SwitchCase {
+                        value: SwitchValue::U32(u32::from(reg)),
+                        body,
+                        fall_through: false,
+                    });
+                }
+                let default_body = self.lower_nested(|s| {
+                    let zero = s.lit_f32(0.0);
+                    s.store_local(res_local, zero);
+                });
+                cases.push(SwitchCase {
+                    value: SwitchValue::Default,
+                    body: default_body,
+                    fall_through: false,
+                });
+                self.push_stmt(Statement::Switch { selector, cases });
+                let val = self.load_local(res_local);
+                self.store_vgpr_f32(vdst, val);
                 true
             }
             // v_cvt_f16_u16: unsigned low 16-bit int -> f16 in vdst[15:0]

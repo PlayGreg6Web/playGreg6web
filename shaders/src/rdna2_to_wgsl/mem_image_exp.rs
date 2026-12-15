@@ -1075,8 +1075,12 @@ impl IrEmitter {
             let mut cached_val_f32: Option<Handle<Expression>> = None;
             let mut cached_val_u32: Option<Handle<Expression>> = None;
             let mut cached_val_i32: Option<Handle<Expression>> = None;
+            let mut cached_val_rgb9e5: Option<Handle<Expression>> = None;
             let mut val_for_format =
                 |emitter: &mut Self, target_fmt: StorageFormat| -> Handle<Expression> {
+                    if target_fmt == StorageFormat::R32Uint && eff_mask == 0x7 {
+                        return *cached_val_rgb9e5.get_or_insert_with(|| emitter.build_rgb9e5_store_value(vdata, d16));
+                    }
                     match Scalar::from(target_fmt).kind {
                         ScalarKind::Uint => *cached_val_u32.get_or_insert_with(|| {
                             emitter.build_storage_tex_store_value(

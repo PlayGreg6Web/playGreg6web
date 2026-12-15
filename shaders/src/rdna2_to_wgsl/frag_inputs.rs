@@ -10,9 +10,11 @@ use crate::rdna2::{
 };
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph};
 
+use super::frag_quad_rgb9e5::decode_fragment_quad_swizzle;
 use super::isa_helpers::{
-    TexDim, checked_vgpr_reg, ds_lds_op, mimg_addr_layout, mimg_effective_addr_vgpr_count,
-    mtbuf_storage_op, mubuf_atomic_op, mubuf_storage_op, vop3p_is_ternary,
+    DsLdsOp, TexDim, checked_vgpr_reg, ds_lds_op, mimg_addr_layout,
+    mimg_effective_addr_vgpr_count, mtbuf_storage_op, mubuf_atomic_op, mubuf_storage_op,
+    vop3p_is_ternary,
 };
 use super::sdwa::{decode_sdwa, sdwa_src0_operand, sdwa_src1_operand};
 
@@ -1047,8 +1049,28 @@ pub(super) fn resolve_fragment_inputs(
         }
     }
 
+    let needs_quad_swizzle_pos = active.iter().enumerate().any(|(i, inst)| {
+        if !reachable_inst.get(i).copied().unwrap_or(false) || inst.truncated {
+            return false;
+        }
+        let Rdna2Detail::Ds {
+            op,
+            offset0,
+            offset1,
+            ..
+        } = &inst.detail
+        else {
+            return false;
+        };
+        if ds_lds_op(*op) != Some(DsLdsOp::Swizzle) {
+            return false;
+        }
+        let imm16 = u16::from(*offset0) | (u16::from(*offset1) << 8);
+        decode_fragment_quad_swizzle(imm16).is_some_and(|lanes| lanes != [0, 1, 2, 3])
+    });
+
     let static_plan = FragInputPlan::from_filtered_seeds(seeds, live_in_mask);
-    if let Some(plan) = fssm_plan {
+    let mut resolved = if let Some(plan) = fssm_plan {
         // Detect stale pre-PSO FSSM `SPI_PS_INPUT_ENA` directly contradicting the compiled
         // RDNA2 binary: e.g. FSSM reports `0x0302` (float `POS_X_FLOAT` in `v2`, `POS_Y_FLOAT`
         // in `v3`) while the PSO-specialized native binary unpacks `v2` or `v3` as packed 16-bit
@@ -1069,34 +1091,40 @@ pub(super) fn resolve_fragment_inputs(
                 || (ev[v].ancillary && fssm_kind != Some(FragInputSeedKind::Ancillary))
         });
         if fssm_contradicts_binary && !static_plan.seeds.is_empty() {
-            return static_plan;
-        }
-        let mut fssm_seeded_mask: u32 = 0;
-        for &(v, _) in &plan.seeds {
-            if v < 32 {
-                fssm_seeded_mask |= 1u32 << v;
+            static_plan
+        } else {
+            let mut fssm_seeded_mask: u32 = 0;
+            for &(v, _) in &plan.seeds {
+                if v < 32 {
+                    fssm_seeded_mask |= 1u32 << v;
+                }
+            }
+            let mut bary_mask: u32 = 0;
+            for &b in &bary_vgprs {
+                bary_mask |= 1u32 << b;
+            }
+            let unseeded_live = (live_in_mask & 0xFF) & !fssm_seeded_mask & !bary_mask;
+            if unseeded_live == 0 || static_plan.seeds.is_empty() {
+                plan
+            } else if plan.seeds.is_empty() {
+                static_plan
+            } else {
+                let mut merged = plan.seeds;
+                for &(v, kind) in &static_plan.seeds {
+                    if v < 32 && (unseeded_live & (1u32 << v)) != 0 {
+                        merged.push((v, kind));
+                    }
+                }
+                FragInputPlan::from_filtered_seeds(merged, live_in_mask)
             }
         }
-        let mut bary_mask: u32 = 0;
-        for &b in &bary_vgprs {
-            bary_mask |= 1u32 << b;
-        }
-        let unseeded_live = (live_in_mask & 0xFF) & !fssm_seeded_mask & !bary_mask;
-        if unseeded_live == 0 || static_plan.seeds.is_empty() {
-            return plan;
-        }
-        if plan.seeds.is_empty() {
-            return static_plan;
-        }
-        let mut merged = plan.seeds;
-        for &(v, kind) in &static_plan.seeds {
-            if v < 32 && (unseeded_live & (1u32 << v)) != 0 {
-                merged.push((v, kind));
-            }
-        }
-        return FragInputPlan::from_filtered_seeds(merged, live_in_mask);
+    } else {
+        static_plan
+    };
+    if needs_quad_swizzle_pos {
+        resolved.needs_position = true;
     }
-    static_plan
+    resolved
 }
 
 fn record_float_cmp_evidence(s0: u16, s1: u16, written: u32, ev: &mut [VgprEvidence; 8]) {

@@ -3242,6 +3242,9 @@ impl IrEmitter {
             {
                 return self.translate_ds_wave_op(lds_op, offset0, offset1, addr, data0, vdst);
             }
+            if self.stage == ShaderStage::Fragment && lds_op == DsLdsOp::Swizzle {
+                return self.translate_fragment_quad_swizzle(offset0, offset1, addr, vdst);
+            }
             return false;
         }
         if self.stage != ShaderStage::Compute {
