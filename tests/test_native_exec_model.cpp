@@ -2162,15 +2162,16 @@ void test_binding_fit() {
     CHECK(unfilterable_float_mismatch(0, 16, false) && !unfilterable_float_mismatch(0, 16, true));  // r32float
     CHECK(norm16_components(format_code_by_name("r16snorm")) == 1 && norm16_components(format_code_by_name("rg16unorm")) == 2 &&
           norm16_components(format_code_by_name("rgba16unorm")) == 4 && norm16_components(22) == 0 && norm16_components(16) == 0);
-    // bit-exact reinterpret twin target formats (rgba8uint->rgba8unorm, non-integer->same-bpp uint)
-    CHECK(bitcast_twin_target_format(25, 0) == 22 && bitcast_twin_target_format(25, 1) == 22);  // rgba8uint -> rgba8unorm
-    CHECK(bitcast_twin_target_format(26, 0) == 24);                                             // rgba8sint -> rgba8snorm
-    CHECK(bitcast_twin_target_format(14, 0) == 0 && bitcast_twin_target_format(7, 0) == 0);    // r32uint/r16uint keep hints
-    CHECK(bitcast_twin_target_format(16, 4) == 14 && bitcast_twin_target_format(16, 3) == 0);  // r32float -> r32uint (sint stays dummy)
-    CHECK(bitcast_twin_target_format(22, 4) == 14 && bitcast_twin_target_format(22, 3) == 0);  // rgba8unorm -> r32uint (sint stays dummy)
-    CHECK(bitcast_twin_target_format(9, 4) == 7 && bitcast_twin_target_format(1, 4) == 3);     // r16float->r16uint, r8unorm->r8uint
-    CHECK(bitcast_twin_target_format(40, 4) == 33 && bitcast_twin_target_format(43, 4) == 41); // rgba16f->rg32u, rgba32f->rgba32u
-    CHECK(bitcast_twin_target_format(48, 4) == 0 && bitcast_twin_target_format(50, 4) == 0);   // depth / BC rejected
+    // bit-exact reinterpret twin target formats (8-bit/10a2 uint/sint->unorm/snorm, explicit SRV view_format, same-bpp uint/sint)
+    CHECK(bitcast_twin_target_format(25, 0) == 22 && bitcast_twin_target_format(25, 1) == 22 && bitcast_twin_target_format(26, 0) == 24);
+    CHECK(bitcast_twin_target_format(3, 0) == 1 && bitcast_twin_target_format(4, 0) == 2 && bitcast_twin_target_format(12, 0) == 10 &&
+          bitcast_twin_target_format(13, 0) == 11 && bitcast_twin_target_format(30, 0) == 31);
+    CHECK(bitcast_twin_target_format(14, 0) == 0 && bitcast_twin_target_format(7, 0) == 0 && bitcast_twin_target_format(14, 1, 16, false) == 16 &&
+          bitcast_twin_target_format(14, 0, 16, false) == 0 && bitcast_twin_target_format(14, 0, 16, true) == 16 && bitcast_twin_target_format(38, 0, 40, false) == 40);
+    CHECK(bitcast_twin_target_format(16, 4) == 14 && bitcast_twin_target_format(16, 3) == 15 && bitcast_twin_target_format(22, 4) == 14 &&
+          bitcast_twin_target_format(22, 3) == 15 && bitcast_twin_target_format(14, 3) == 15 && bitcast_twin_target_format(15, 4) == 14);
+    CHECK(bitcast_twin_target_format(9, 4) == 7 && bitcast_twin_target_format(1, 4) == 3 && bitcast_twin_target_format(40, 4) == 33 &&
+          bitcast_twin_target_format(43, 4) == 41 && bitcast_twin_target_format(48, 4) == 0 && bitcast_twin_target_format(50, 4) == 0);
 }
 
 void test_device_error_kinds() {

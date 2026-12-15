@@ -89,34 +89,6 @@ inline bool integer_sample_type_mismatch(uint8_t layout_sample_type, uint8_t for
     return actual_int;
 }
 
-// Lossless same-bpp bit-exact reinterpret twin target format for cross-type integer <-> float/unorm
-// views that WebGPU forbids directly (0 = none; leave to sample-type dummy / hints):
-//   - rgba8uint -> rgba8unorm and rgba8sint -> rgba8snorm on float/unfilterable-float entries
-//     (filtered textureSampleLevel on byte-packed textures cannot use --sample-type-hints).
-//   - non-integer, non-depth, non-BC textures on uint entries -> same-bpp r8/r16/r32/rg32/rgba32
-//     uint so textureLoad + bitcast / packed-word reads receive exact raw texel bits.
-inline uint8_t bitcast_twin_target_format(uint8_t src_format, uint8_t layout_sample_type) {
-    if (!format_valid(src_format) || format_is_depth_or_stencil(src_format) || format_is_bc(src_format)) return 0;
-    const FormatInfo& fi = format_info(src_format);
-    if (fi.block_w != 1 || fi.block_h != 1 || fi.bytes == 0) return 0;
-    if (layout_sample_type <= 1) {
-        if (src_format == 25u) return 22u;  // rgba8uint -> rgba8unorm
-        if (src_format == 26u) return 24u;  // rgba8sint -> rgba8snorm
-        return 0;
-    }
-    if (layout_sample_type == 4 && !format_is_integer(src_format)) {
-        switch (fi.bytes) {
-            case 1: return 3u;   // r8uint
-            case 2: return 7u;   // r16uint
-            case 4: return 14u;  // r32uint
-            case 8: return 33u;  // rg32uint
-            case 16: return 41u; // rgba32uint
-            default: return 0;
-        }
-    }
-    return 0;
-}
-
 // A float (filterable) layout entry bound to a view WebGPU samples only as unfilterable-float: the
 // 16-bit normalized formats (r16unorm & co., "texture-formats-tier1") and, without "float32-filterable",
 // the 32-bit float ones. The entry is paired with a filtering sampler, so Dawn rejects the bind group
@@ -136,6 +108,63 @@ inline uint32_t norm16_components(uint8_t format) {
 inline bool unfilterable_float_mismatch(uint8_t layout_sample_type, uint8_t format, bool float32_filterable) {
     if (layout_sample_type != 0 || !format_valid(format) || format_is_depth(format)) return false;
     return format_is_norm16(format) || (format_is_float32(format) && !float32_filterable);
+}
+
+// Lossless same-bpp bit-exact reinterpret twin target format for cross-type integer <-> float/unorm
+// views that WebGPU forbids directly (0 = none; leave to sample-type dummy / hints):
+//   - If the D3D12 SRV already requested an explicit same-bpp non-depth non-BC view_format that
+//     satisfies layout_sample_type (and filterability), honor view_format directly (exact bitcast).
+//   - r8/rg8/rgba8/rgb10a2 uint/sint -> unorm/snorm on float/unfilterable-float entries
+//     (filtered textureSampleLevel on byte-packed textures cannot use --sample-type-hints).
+//   - non-depth, non-BC textures on uint (4) or sint (3) entries -> same-bpp r8/r16/r32/rg32/rgba32
+//     uint/sint so textureLoad + bitcast / packed-word reads receive exact raw texel bits.
+inline uint8_t bitcast_twin_target_format(uint8_t src_format, uint8_t layout_sample_type,
+                                          uint8_t view_format = 0, bool float32_filterable = false) {
+    if (!format_valid(src_format) || format_is_depth_or_stencil(src_format) || format_is_bc(src_format)) return 0;
+    const FormatInfo& fi = format_info(src_format);
+    if (fi.block_w != 1 || fi.block_h != 1 || fi.bytes == 0) return 0;
+    if (view_format != 0 && view_format != src_format && format_valid(view_format) &&
+        !format_is_depth_or_stencil(view_format) && !format_is_bc(view_format)) {
+        const FormatInfo& vfi = format_info(view_format);
+        if (vfi.block_w == 1 && vfi.block_h == 1 && vfi.bytes == fi.bytes &&
+            !integer_sample_type_mismatch(layout_sample_type, view_format) &&
+            !unfilterable_float_mismatch(layout_sample_type, view_format, float32_filterable)) {
+            return view_format;
+        }
+    }
+    if (layout_sample_type <= 1) {
+        switch (src_format) {
+            case 3u:  return 1u;   // r8uint -> r8unorm
+            case 4u:  return 2u;   // r8sint -> r8snorm
+            case 12u: return 10u;  // rg8uint -> rg8unorm
+            case 13u: return 11u;  // rg8sint -> rg8snorm
+            case 25u: return 22u;  // rgba8uint -> rgba8unorm
+            case 26u: return 24u;  // rgba8sint -> rgba8snorm
+            case 30u: return 31u;  // rgb10a2uint -> rgb10a2unorm
+            default:  return 0;    // r32uint/r16uint/etc. without float view_format stay on sample_type_hints
+        }
+    }
+    if (layout_sample_type == 4) {
+        switch (fi.bytes) {
+            case 1: return 3u;   // r8uint
+            case 2: return 7u;   // r16uint
+            case 4: return 14u;  // r32uint
+            case 8: return 33u;  // rg32uint
+            case 16: return 41u; // rgba32uint
+            default: return 0;
+        }
+    }
+    if (layout_sample_type == 3) {
+        switch (fi.bytes) {
+            case 1: return 4u;   // r8sint
+            case 2: return 8u;   // r16sint
+            case 4: return 15u;  // r32sint
+            case 8: return 34u;  // rg32sint
+            case 16: return 42u; // rgba32sint
+            default: return 0;
+        }
+    }
+    return 0;
 }
 
 }  // namespace playgta6::gpu::native_exec

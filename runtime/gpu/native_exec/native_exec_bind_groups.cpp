@@ -819,7 +819,8 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                     }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                            integer_sample_type_mismatch(le->subtype, tex_format)) {
-                    const uint8_t bt_fmt = bitcast_twin_target_format(t.geom.format, le->subtype);
+                    const uint8_t bt_fmt =
+                        bitcast_twin_target_format(t.geom.format, le->subtype, ev.format, features.float32_filterable);
                     if (bt_fmt && bitcast_twin(e.resource_id, t, bt_fmt)) {
                         const wgpu::TextureViewDescriptor vd2 =
                             twin_view_desc(t, wgpu_format(bt_fmt), ev, "bitcast twin view");
