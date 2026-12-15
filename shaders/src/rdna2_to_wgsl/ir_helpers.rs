@@ -2081,6 +2081,13 @@ impl IrEmitter {
     }
 
     pub(super) fn store_sgpr_u32(&mut self, reg: u8, val: Handle<Expression>) {
+        if !self.structured_cf && reg <= 105 {
+            if matches!(self.func.expressions[val], Expression::Literal(Literal::U32(v)) if v != 1 || self.exec_local.is_none()) {
+                self.sgpr_const_mask |= 1u128 << reg;
+            } else {
+                self.sgpr_const_mask &= !(1u128 << reg);
+            }
+        }
         if let Some(&local) = self.sgpr_locals.get(&reg) {
             self.store_local(local, val);
         } else if reg == 106 {
@@ -2808,9 +2815,36 @@ impl IrEmitter {
                 if sd7 <= 104 && !self.is_wave32 {
                     let zero = self.lit_u32(0);
                     self.store_sgpr_u32(sd7 + 1, zero);
+                    if !self.structured_cf { self.sgpr_const_mask &= !(1u128 << (sd7 + 1)); }
                 }
+                if !self.structured_cf && sd7 <= 105 { self.sgpr_const_mask &= !(1u128 << sd7); }
             }
         }
+    }
+
+    /// Extract this compute lane's boolean bit from a compile-time scalar wave bitmask operand.
+    pub(super) fn read_compute_wave_bitmask_bit(&mut self, ssrc: u8, literal: Option<u32>) -> Handle<Expression> {
+        match ssrc {
+            128 => self.lit_bool(false),
+            193 => self.lit_bool(true),
+            _ => {
+                let (lo, hi) = if !self.is_wave32 { self.read_ssrc_pair(ssrc, literal) } else { (self.read_src_u32(u16::from(ssrc), literal), self.lit_u32(0)) };
+                let bit = self.extract_compute_lane_bit_from_mask(lo, hi);
+                let zero = self.lit_u32(0);
+                self.emit_bin(BinaryOperator::NotEqual, bit, zero)
+            }
+        }
+    }
+
+    /// Slice a compile-time multi-lane wave bitmask `(lo, hi)` to this lane's `0u`/`1u` bit in
+    /// non-subgroup Compute `WorkgroupLds` mode (returns `None` for single-lane `(0, 0)` / `(1, 0)`).
+    fn slice_const_wave_bitmask(&mut self, lo: Handle<Expression>, hi: Handle<Expression>) -> Option<Handle<Expression>> {
+        if !self.wave_lane_exec_active() { return None; }
+        let (&Expression::Literal(Literal::U32(lo_v)), &Expression::Literal(Literal::U32(hi_v))) =
+            (&self.func.expressions[lo], &self.func.expressions[hi]) else { return None; };
+        if lo_v <= 1 && hi_v == 0 { return None; }
+        if lo_v == u32::MAX && (self.is_wave32 || hi_v == u32::MAX) { return Some(self.lit_u32(1)); }
+        Some(self.extract_compute_lane_bit_from_mask(lo, hi))
     }
 
     /// Read this lane's bit of a 64-bit lane-mask source.
@@ -2824,23 +2858,18 @@ impl IrEmitter {
                 self.emit_bin(BinaryOperator::NotEqual, e, zero)
             }
             0..=105 | 107 if self.subgroups_active() && (src <= 105 || self.is_wave32) => {
-                let sg_lane = self.emit_subgroup_invocation_id();
                 let lo = self.load_sgpr_u32(src as u8);
-                let word = if src <= 104 && !self.is_wave32 {
-                    let hi = self.load_sgpr_u32((src + 1) as u8);
-                    let c32 = self.lit_u32(32);
-                    let in_hi = self.emit_bin(BinaryOperator::GreaterEqual, sg_lane, c32);
-                    self.emit_select(in_hi, hi, lo)
-                } else {
-                    lo
-                };
-                let mask31 = self.lit_u32(31);
-                let sh = self.emit_bin(BinaryOperator::And, sg_lane, mask31);
-                let shifted = self.emit_bin(BinaryOperator::ShiftRight, word, sh);
-                let one = self.lit_u32(1);
-                let bit = self.emit_bin(BinaryOperator::And, shifted, one);
-                let zero = self.lit_u32(0);
-                self.emit_bin(BinaryOperator::NotEqual, bit, zero)
+                let hi = if src <= 104 && !self.is_wave32 { self.load_sgpr_u32((src + 1) as u8) } else { self.lit_u32(0) };
+                self.extract_lane_bit_from_mask(lo, hi)
+            }
+            128 if self.subgroups_active() => self.lit_bool(false),
+            193 if self.subgroups_active() => self.lit_bool(true),
+            129..=208 | 255 if self.subgroups_active() => {
+                let (lo, hi) = if !self.is_wave32 { self.read_ssrc_pair(src as u8, literal) } else { (self.read_src_u32(src, literal), self.lit_u32(0)) };
+                self.extract_lane_bit_from_mask(lo, hi)
+            }
+            0..=255 if self.is_wave_bitmask_ssrc(src as u8, !self.is_wave32) => {
+                self.read_compute_wave_bitmask_bit(src as u8, literal)
             }
             _ => {
                 let v = self.read_src_u32(src, literal);
@@ -2931,8 +2960,24 @@ impl IrEmitter {
                 self.store_sgpr_u32(sdst + 1, hi);
             }
             105 => self.store_sgpr_u32(105, lo),
-            106 => self.store_vcc_from_mask(lo, hi),
-            126 => self.store_exec_from_mask(lo, hi),
+            106 => {
+                if let Some(bit) = self.slice_const_wave_bitmask(lo, hi) {
+                    let zero = self.lit_u32(0);
+                    let cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
+                    self.store_vcc(cond);
+                } else {
+                    self.store_vcc_from_mask(lo, hi);
+                }
+            }
+            126 => {
+                if let Some(bit) = self.slice_const_wave_bitmask(lo, hi) {
+                    if let Some(local) = self.exec_local {
+                        self.store_local(local, bit);
+                    }
+                } else {
+                    self.store_exec_from_mask(lo, hi);
+                }
+            }
             _ => {}
         }
     }

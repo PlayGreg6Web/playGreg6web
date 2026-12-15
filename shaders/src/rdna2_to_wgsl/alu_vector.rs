@@ -942,6 +942,12 @@ impl IrEmitter {
                 let cond = match cond_src {
                     Some(106) | None => self.load_vcc(),
                     Some(csrc) if self.subgroups_active() => self.read_lane_mask_bit(csrc, literal),
+                    Some(csrc)
+                        if csrc <= 255
+                            && self.is_wave_bitmask_ssrc(csrc as u8, !self.is_wave32) =>
+                    {
+                        self.read_compute_wave_bitmask_bit(csrc as u8, literal)
+                    }
                     Some(csrc) => {
                         let cu = self.read_src_u32(csrc, literal);
                         let zero = self.lit_u32(0);
