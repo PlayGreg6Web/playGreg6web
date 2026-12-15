@@ -11,6 +11,33 @@ use super::isa_helpers::{Shift64Kind, checked_vgpr_reg};
 use super::origin_lattice::decode_inline_u32_src;
 
 impl IrEmitter {
+    /// Store a wave-bitmask result (`s_brev_b32/b64`, `s_bitreplicate_b64_b32`, `s_bfm_b32/b64`).
+    /// When writing directly to `exec` (126) or `vcc` (106) under per-lane compute exec tracking,
+    /// slice the bitmask at this lane's wave index instead of storing bit 0 (`res & 1u`) into the
+    /// per-lane boolean predicate.
+    fn store_wave_bitmask_dst(
+        &mut self,
+        sdst: u8,
+        lo: Handle<Expression>,
+        hi: Option<Handle<Expression>>,
+    ) {
+        if self.wave_lane_exec_active() && (sdst == 126 || sdst == 106) {
+            let hi_val = hi.unwrap_or_else(|| self.lit_u32(0));
+            if sdst == 126 {
+                self.store_exec_from_wave_bitmask(lo, hi_val);
+            } else {
+                let bit = self.extract_compute_lane_bit_from_mask(lo, hi_val);
+                let zero = self.lit_u32(0);
+                let cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
+                self.store_vcc(cond);
+            }
+        } else if let Some(hi_val) = hi {
+            self.store_sdst_pair(sdst, lo, hi_val);
+        } else {
+            self.store_sgpr_u32(sdst, lo);
+        }
+    }
+
     // -- SOPP / SOPC / SOP1 / SOPK / SOP2 / SMEM --
 
     pub(super) fn translate_sopp(&mut self, op: u8, simm16: u16, offset: usize) -> bool {
@@ -378,34 +405,53 @@ impl IrEmitter {
             // s_brev_b32
             0x0B => {
                 let v = self.read_src_u32(u16::from(ssrc0), literal);
-                let res = self.emit_expr(Expression::Math {
-                    fun: MathFunction::ReverseBits,
-                    arg: v,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                self.store_sgpr_u32(sdst, res);
+                let res = if let Expression::Literal(Literal::U32(raw)) = self.func.expressions[v] {
+                    self.lit_u32(raw.reverse_bits())
+                } else {
+                    self.emit_expr(Expression::Math {
+                        fun: MathFunction::ReverseBits,
+                        arg: v,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    })
+                };
+                self.store_wave_bitmask_dst(sdst, res, None);
                 true
             }
             // s_brev_b64: 64-bit bit-reversal across SGPR pair
             0x0C => {
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
-                let rev_lo = self.emit_expr(Expression::Math {
-                    fun: MathFunction::ReverseBits,
-                    arg: hi,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                let rev_hi = self.emit_expr(Expression::Math {
-                    fun: MathFunction::ReverseBits,
-                    arg: lo,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                self.store_sdst_pair(sdst, rev_lo, rev_hi);
+                let lit_pair = match (&self.func.expressions[lo], &self.func.expressions[hi]) {
+                    (
+                        Expression::Literal(Literal::U32(lo_raw)),
+                        Expression::Literal(Literal::U32(hi_raw)),
+                    ) => Some((*lo_raw, *hi_raw)),
+                    _ => None,
+                };
+                let (rev_lo, rev_hi) = if let Some((lo_raw, hi_raw)) = lit_pair {
+                    (
+                        self.lit_u32(hi_raw.reverse_bits()),
+                        self.lit_u32(lo_raw.reverse_bits()),
+                    )
+                } else {
+                    let rev_lo = self.emit_expr(Expression::Math {
+                        fun: MathFunction::ReverseBits,
+                        arg: hi,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    });
+                    let rev_hi = self.emit_expr(Expression::Math {
+                        fun: MathFunction::ReverseBits,
+                        arg: lo,
+                        arg1: None,
+                        arg2: None,
+                        arg3: None,
+                    });
+                    (rev_lo, rev_hi)
+                };
+                self.store_wave_bitmask_dst(sdst, rev_lo, Some(rev_hi));
                 true
             }
             // s_bcnt0_i32_b32: count zero bits in 32-bit src0; scc = (res != 0)
@@ -813,7 +859,7 @@ impl IrEmitter {
                     let hi = self.emit_bitreplicate_half(hi_in);
                     (lo, hi)
                 };
-                self.store_sdst_pair(sdst, lo, hi);
+                self.store_wave_bitmask_dst(sdst, lo, Some(hi));
                 true
             }
             _ => false,
@@ -1284,36 +1330,46 @@ impl IrEmitter {
             }
             // s_bfm_b32: ((1u << (s0 & 31)) - 1u) << (s1 & 31)
             0x24 => {
-                let l = self.read_src_u32(s0_u(), literal);
-                let r = self.read_src_u32(s1_u(), literal);
-                let mask31 = self.lit_u32(31);
-                let width = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::And,
-                    left: l,
-                    right: mask31,
-                });
-                let offset = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::And,
-                    left: r,
-                    right: mask31,
-                });
-                let one = self.lit_u32(1);
-                let sh_w = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftLeft,
-                    left: one,
-                    right: width,
-                });
-                let base_mask = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::Subtract,
-                    left: sh_w,
-                    right: one,
-                });
-                let res = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftLeft,
-                    left: base_mask,
-                    right: offset,
-                });
-                self.store_sgpr_u32(sdst, res);
+                let res = if let (Some(w_i), Some(o_i)) = (
+                    decode_inline_u32_src(s0_u(), literal),
+                    decode_inline_u32_src(s1_u(), literal),
+                ) {
+                    let w = (w_i as u32) & 31;
+                    let o = (o_i as u32) & 31;
+                    let base = (1u32 << w).wrapping_sub(1);
+                    self.lit_u32(base.wrapping_shl(o))
+                } else {
+                    let l = self.read_src_u32(s0_u(), literal);
+                    let r = self.read_src_u32(s1_u(), literal);
+                    let mask31 = self.lit_u32(31);
+                    let width = self.emit_expr(Expression::Binary {
+                        op: BinaryOperator::And,
+                        left: l,
+                        right: mask31,
+                    });
+                    let offset = self.emit_expr(Expression::Binary {
+                        op: BinaryOperator::And,
+                        left: r,
+                        right: mask31,
+                    });
+                    let one = self.lit_u32(1);
+                    let sh_w = self.emit_expr(Expression::Binary {
+                        op: BinaryOperator::ShiftLeft,
+                        left: one,
+                        right: width,
+                    });
+                    let base_mask = self.emit_expr(Expression::Binary {
+                        op: BinaryOperator::Subtract,
+                        left: sh_w,
+                        right: one,
+                    });
+                    self.emit_expr(Expression::Binary {
+                        op: BinaryOperator::ShiftLeft,
+                        left: base_mask,
+                        right: offset,
+                    })
+                };
+                self.store_wave_bitmask_dst(sdst, res, None);
                 true
             }
             // s_bfm_b64: ((1u64 << (s0 & 63)) - 1u64) << (s1 & 63) -> s[sdst:sdst+1]
@@ -1358,7 +1414,7 @@ impl IrEmitter {
                     };
                     self.emit_shift64(Shift64Kind::Left, base_lo, base_hi, r)
                 };
-                self.store_sdst_pair(sdst, lo, hi);
+                self.store_wave_bitmask_dst(sdst, lo, Some(hi));
                 true
             }
             // s_mul_i32

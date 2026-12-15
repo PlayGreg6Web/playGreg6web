@@ -433,6 +433,25 @@ pub(super) fn inst_write_effects(inst: &Rdna2Instruction) -> (bool, u128) {
     }
 }
 
+/// `true` iff `ssrc` is a compile-time constant or an SGPR (pair for `is_64`) tracked in
+/// `state.sgpr_const_mask` (i.e. a pure scalar wave bitmask, never a per-lane `0u/1u` boolean).
+#[inline]
+fn ssrc_is_const_mask(state: ExecFlowState, ssrc: u8, is_64: bool) -> bool {
+    match ssrc {
+        128..=208 | 255 => true,
+        0..=MAX_SGPR_INDEX => {
+            if is_64 {
+                ssrc < MAX_SGPR_INDEX
+                    && state.sgpr_is_const_mask(ssrc)
+                    && state.sgpr_is_const_mask(ssrc + 1)
+            } else {
+                state.sgpr_is_const_mask(ssrc)
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Abstract transfer function updating `state` across a single RDNA2 instruction.
 pub(super) fn transfer_exec_inst(
     state: &mut ExecFlowState,
@@ -524,9 +543,34 @@ pub(super) fn transfer_exec_inst(
                 }
                 return;
             }
-            // s_or_{b32,b64}, s_and_{b32,b64}, s_cselect_{b32,b64}, s_orn2_{b32,b64}
+            // s_not_b32 / s_not_b64 / s_brev_b32 / s_brev_b64 / s_bitreplicate_b64_b32
+            Rdna2Detail::Sop1 {
+                op: op @ (0x07 | 0x08 | 0x0B | 0x0C | 0x3B),
+                sdst,
+                ssrc0,
+                ..
+            } => {
+                let dst_64 = matches!(*op, 0x08 | 0x0C | 0x3B);
+                let src_64 = matches!(*op, 0x08 | 0x0C);
+                let is_const = ssrc_is_const_mask(*state, *ssrc0, src_64);
+                if *sdst == 126 {
+                    state.exec_known_one = false;
+                } else if *sdst != 127 {
+                    state.set_sgpr_known_one(*sdst, false);
+                    state.set_sgpr_const_mask(*sdst, is_const);
+                    if dst_64
+                        && let Some(hi) = sdst.checked_add(1)
+                    {
+                        state.set_sgpr_known_one(hi, false);
+                        state.set_sgpr_const_mask(hi, is_const);
+                    }
+                }
+                return;
+            }
+            // s_or_{b32,b64}, s_and_{b32,b64}, s_cselect_{b32,b64}, s_orn2_{b32,b64},
+            // s_xor_{b32,b64}, s_andn2_{b32,b64}
             Rdna2Detail::Sop2 {
-                op: op @ (0x0A | 0x0B | 0x0E..=0x11 | 0x16 | 0x17),
+                op: op @ (0x0A | 0x0B | 0x0E..=0x17),
                 sdst,
                 ssrc0,
                 ssrc1,
@@ -543,15 +587,47 @@ pub(super) fn transfer_exec_inst(
                     0x16 | 0x17 => one0 || ssrc_known_bit0_zero(*ssrc1, *literal, wave_lane_exec),
                     _ => false,
                 };
+                // Pure bitwise ops on two compile-time scalar constants produce a compile-time
+                // wave bitmask (unlike `s_cselect` whose `scc` condition may be runtime/per-lane).
+                let is_const = !matches!(*op, 0x0A | 0x0B)
+                    && ssrc_is_const_mask(*state, *ssrc0, is_64)
+                    && ssrc_is_const_mask(*state, *ssrc1, is_64);
                 if *sdst == 126 {
                     state.exec_known_one = res_one;
                 } else if *sdst != 127 {
                     state.set_sgpr_known_one(*sdst, res_one);
-                    state.set_sgpr_const_mask(*sdst, false);
+                    state.set_sgpr_const_mask(*sdst, is_const);
                     if is_64
                         && let Some(hi) = sdst.checked_add(1)
                     {
-                        state.clear_sgpr(hi);
+                        state.set_sgpr_known_one(hi, false);
+                        state.set_sgpr_const_mask(hi, is_const);
+                    }
+                }
+                return;
+            }
+            // s_lshl_{b32,b64} (0x1E/0x1F), s_lshr_{b32,b64} (0x20/0x21), s_bfm_{b32,b64} (0x24/0x25)
+            Rdna2Detail::Sop2 {
+                op: op @ (0x1E..=0x21 | 0x24 | 0x25),
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                let dst_64 = matches!(*op, 0x1F | 0x21 | 0x25);
+                let src0_64 = matches!(*op, 0x1F | 0x21);
+                let is_const = ssrc_is_const_mask(*state, *ssrc0, src0_64)
+                    && ssrc_is_const_mask(*state, *ssrc1, false);
+                if *sdst == 126 {
+                    state.exec_known_one = false;
+                } else if *sdst != 127 {
+                    state.set_sgpr_known_one(*sdst, false);
+                    state.set_sgpr_const_mask(*sdst, is_const);
+                    if dst_64
+                        && let Some(hi) = sdst.checked_add(1)
+                    {
+                        state.set_sgpr_known_one(hi, false);
+                        state.set_sgpr_const_mask(hi, is_const);
                     }
                 }
                 return;

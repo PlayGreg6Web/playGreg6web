@@ -15,7 +15,7 @@ use crate::rdna2_cfg::{
 
 use super::breakable_lds::{
     MAX_FLAG_BREAKABLE_SITES, classify_lds_hazard_access, count_local_breaks,
-    find_ngg_alloc_handshake_barriers, is_uniform_exit_loop, node_has_lds_access,
+    find_ngg_alloc_handshake_barriers, node_has_lds_access,
 };
 use super::dpp::is_dpp_src0;
 use super::exec_dataflow::{
@@ -947,7 +947,6 @@ impl IrEmitter {
                         & !summary.clobbered_sgpr_mask,
                     sgpr_const_mask: exec_state.sgpr_const_mask & !summary.clobbered_sgpr_mask,
                 };
-                let uniform_exit = is_uniform_exit_loop(body, cfg, insts);
                 let body = self.lower_nested(|s| {
                     let mut body_state = loop_invariant_state;
                     s.sync_exec_state(body_state);
@@ -968,11 +967,14 @@ impl IrEmitter {
                     continuing: naga::Block::new(),
                     break_if: None,
                 });
-                // WGSL uniformity analysis (§16.4): a structured RDNA2 loop exits on a conditional
-                // `break` driven by mutable lane/scalar state, so `CF_after` is non-uniform unless
-                // every exit condition is proven strictly workgroup-uniform (e.g., counted scalar
-                // loops like Wave64 local-exposure histograms followed by LDS reads).
-                if !uniform_exit {
+                // WGSL §15.1 / §16.4 (Tint + Naga): in Compute/Mesh, `CF_after` of a return-free
+                // `loop` reconverges and inherits `CF_start` uniformity (matching
+                // `wave_emul::ir_analysis::BarrierWalker`), so downstream top-level `pg6_wave_lds`
+                // DPP/permlane/readlane reductions and cross-warp LDS barriers stay valid. Any
+                // nested `return` (or fragment `discard`) already sets `cf_nonuniform_return`.
+                // In Fragment, keep conservatively marking post-loop CF non-uniform so implicit-
+                // derivative `textureSample` / `textureSampleBias` lower to `textureSampleLevel`.
+                if self.stage == ShaderStage::Fragment {
                     self.cf_nonuniform_return = true;
                 }
             }
@@ -1025,7 +1027,12 @@ impl IrEmitter {
                         continuing: naga::Block::new(),
                         break_if: None,
                     });
-                    self.cf_nonuniform_return = true;
+                    // Like `StructuredNode::Loop`, a `Breakable` lowered as `Statement::Loop`
+                    // reconverges in Compute/Mesh unless a nested `return` set
+                    // `cf_nonuniform_return`; stay conservative for Fragment implicit derivatives.
+                    if self.stage == ShaderStage::Fragment {
+                        self.cf_nonuniform_return = true;
+                    }
                 }
             }
             StructuredNode::SetSel(v) => {
@@ -1100,8 +1107,11 @@ impl IrEmitter {
                     exec_cfg,
                     exec_state,
                 );
-                // Same WGSL §16.4 rule: dispatcher exits via conditional `if (pc == EXIT) { break; }`.
-                self.cf_nonuniform_return = true;
+                // Like `StructuredNode::Loop`, a return-free `Dispatch` loop reconverges in
+                // Compute/Mesh; stay conservative for Fragment implicit derivatives.
+                if self.stage == ShaderStage::Fragment {
+                    self.cf_nonuniform_return = true;
+                }
             }
         }
     }
