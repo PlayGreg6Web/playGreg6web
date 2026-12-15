@@ -132,29 +132,16 @@ impl RegClassState {
     }
 
     #[inline]
-    fn get_vgpr(&self, reg: u8) -> ScalarClass {
-        self.vgpr[usize::from(reg)]
-    }
-
+    fn get_vgpr(&self, reg: u8) -> ScalarClass { self.vgpr[usize::from(reg)] }
     #[inline]
-    fn set_vgpr(&mut self, reg: u8, cls: ScalarClass) {
-        self.vgpr[usize::from(reg)] = cls;
-    }
-
+    fn set_vgpr(&mut self, reg: u8, cls: ScalarClass) { self.vgpr[usize::from(reg)] = cls; }
     #[inline]
     fn get_sgpr(&self, reg: u8) -> ScalarClass {
-        if usize::from(reg) < MAX_SGPRS {
-            self.sgpr[usize::from(reg)]
-        } else {
-            ScalarClass::Unknown
-        }
+        if usize::from(reg) < MAX_SGPRS { self.sgpr[usize::from(reg)] } else { ScalarClass::Unknown }
     }
-
     #[inline]
     fn set_sgpr(&mut self, reg: u8, cls: ScalarClass) {
-        if usize::from(reg) < MAX_SGPRS {
-            self.sgpr[usize::from(reg)] = cls;
-        }
+        if usize::from(reg) < MAX_SGPRS { self.sgpr[usize::from(reg)] = cls; }
     }
 
     fn classify_src(&self, src: u16, literal: Option<u32>) -> ScalarClass {
@@ -735,12 +722,20 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                     };
                     state.set_vgpr(*vdst, cls);
                 }
-                0x2FF | 0x300 if *src0 == 128 && *src1 == 128 && literal.is_none() => {
-                    // DXC clears 64-bit VGPR pairs to 0 via `v_lshrrev_b64 v, 0, 0` (float or int).
-                    state.set_vgpr(*vdst, ScalarClass::Zero);
-                    if let Some(hi) = checked_vgpr_reg(*vdst, 1) {
-                        state.set_vgpr(hi, ScalarClass::Zero);
-                    }
+                0x2FF | 0x300 if *src0 == 128 && literal.is_none() => {
+                    // DXC emits `v_lshrrev_b64`/`v_lshlrev_b64 v, 0, src1` to clear pairs
+                    // (`src1 == 128`) or as a 64-bit bit-preserving move of two registers.
+                    let (lo, hi) = match *src1 {
+                        128 => (ScalarClass::Zero, ScalarClass::Zero),
+                        256..=511 => {
+                            let r = (*src1 - 256) as u8;
+                            (state.get_vgpr(r), checked_vgpr_reg(r, 1).map_or(ScalarClass::Unknown, |r1| state.get_vgpr(r1)))
+                        }
+                        0..=105 => (state.get_sgpr(*src1 as u8), state.get_sgpr((*src1 as u8).saturating_add(1))),
+                        _ => (state.classify_src(*src1, None), ScalarClass::Unknown),
+                    };
+                    state.set_vgpr(*vdst, lo);
+                    if let Some(hi_dst) = checked_vgpr_reg(*vdst, 1) { state.set_vgpr(hi_dst, hi); }
                 }
                 _ => {
                     let cls = classify_vop3_fixed(*op, false);
@@ -977,6 +972,31 @@ fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<StorageFormat> 
 }
 
 use super::tsharp_dims::is_splatted_1ch_store;
+
+/// Detect DXC's software RGB9E5 bit-packer (`v_lshl_or_b32(_, 18, _) -> v_lshl_or_b32(_, 9, _) ->
+/// v_and_or_b32(_, _, _)` feeding a 4-ch `dmask=0xf` splat store to an `r32uint` UAV).
+fn is_sw_rgb9e5_pack_splat(active: &[Rdna2Instruction], block_start: usize, inst_idx: usize, vdata: u8) -> bool {
+    let (mut reg, mut stage) = (vdata, 0u8);
+    for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
+        let Some(inst) = active.get(i) else { continue };
+        match &inst.detail {
+            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal: None } if *vdst == reg => {
+                if (256..=511).contains(src0) { reg = (*src0 - 256) as u8; } else { return false; }
+            }
+            Rdna2Detail::Vop3 { op: 0x371, vdst, src2, .. } if stage == 0 && *vdst == reg => {
+                if (256..=511).contains(src2) { reg = (*src2 - 256) as u8; stage = 1; } else { return false; }
+            }
+            Rdna2Detail::Vop3 { op: 0x36E | 0x36F, vdst, src1, src2, .. } if stage == 1 && *vdst == reg && *src1 == 128 + 9 => {
+                if (256..=511).contains(src2) { reg = (*src2 - 256) as u8; stage = 2; } else { return false; }
+            }
+            Rdna2Detail::Vop3 { op: 0x36E | 0x36F, vdst, src1, .. } if stage == 2 && *vdst == reg && *src1 == 128 + 18 => return true,
+            Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. } if *vdst == reg => return false,
+            Rdna2Detail::Vop3 { op, vdst, .. } if *op > 0xFF && !matches!(*op, 0x182 | 0x360) && *vdst == reg => return false,
+            _ => {}
+        }
+    }
+    false
+}
 
 #[inline]
 fn slot_table_key(key: ResourceKey) -> Option<(u32, u32)> {
@@ -1369,20 +1389,12 @@ pub(super) fn resolve_storage_tex_formats(
     let mut load_sites: Vec<(usize, usize, u8, u8, u8)> = Vec::new();
 
     for (bid, block) in cfg.blocks.iter().enumerate() {
-        if block.synthetic_exit {
-            continue;
-        }
-        let Some(mut state) = block_in[bid].clone() else {
-            continue;
-        };
+        if block.synthetic_exit { continue; }
+        let Some(mut state) = block_in[bid].clone() else { continue };
         let block_end = block.instr_range.end;
         for inst_idx in block.instr_range.clone() {
-            let Some(inst) = active.get(inst_idx) else {
-                continue;
-            };
-            if inst.truncated || !reachable_inst.get(inst_idx).copied().unwrap_or(false) {
-                continue;
-            }
+            let Some(inst) = active.get(inst_idx) else { continue };
+            if inst.truncated || !reachable_inst.get(inst_idx).copied().unwrap_or(false) { continue; }
             if let Rdna2Detail::Mimg { op, dmask, d16, vdata, srsrc, .. } = &inst.detail
                 && let Some(layout) = mimg_addr_layout(*op)
             {
@@ -1393,34 +1405,26 @@ pub(super) fn resolve_storage_tex_formats(
                     let splatted_1ch = eff_mask == 0xF
                         && !*d16
                         && is_splatted_1ch_store(active, block.instr_range.start, inst_idx, *vdata);
-                    for_each_rsrc_target(
-                        inst_idx,
-                        *srsrc,
-                        inst_storage_tex_keys,
-                        inst_storage_tex_dispatches,
-                        |key| {
-                            if !unresolved.contains(&key) {
-                                return;
-                            }
-                            let ev = evidence.entry(key).or_default();
-                            ev.union_dmask |= eff_mask;
-                            ev.store_count = ev.store_count.saturating_add(1);
-                            if *d16 {
-                                ev.d16_count = ev.d16_count.saturating_add(1);
-                                if (eff_mask & 0xC) != 0 {
-                                    ev.d16_wide_count = ev.d16_wide_count.saturating_add(1);
-                                }
-                            }
-                            if splatted_1ch {
-                                ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1);
-                            }
+                    let sw_rgb9e5_splat = splatted_1ch
+                        && is_sw_rgb9e5_pack_splat(active, block.instr_range.start, inst_idx, *vdata);
+                    for_each_rsrc_target(inst_idx, *srsrc, inst_storage_tex_keys, inst_storage_tex_dispatches, |key| {
+                        if !unresolved.contains(&key) { return; }
+                        let ev = evidence.entry(key).or_default();
+                        ev.union_dmask |= eff_mask;
+                        ev.store_count = ev.store_count.saturating_add(1);
+                        if *d16 {
+                            ev.d16_count = ev.d16_count.saturating_add(1);
+                            if (eff_mask & 0xC) != 0 { ev.d16_wide_count = ev.d16_wide_count.saturating_add(1); }
+                        }
+                        if splatted_1ch { ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1); }
+                        if sw_rgb9e5_splat {
+                            ev.record_scalar(ScalarClass::Uint);
+                        } else {
                             for d in 0..data_vgprs {
-                                if let Some(reg) = checked_vgpr_reg(*vdata, d) {
-                                    ev.record_scalar(state.get_vgpr(reg));
-                                }
+                                if let Some(reg) = checked_vgpr_reg(*vdata, d) { ev.record_scalar(state.get_vgpr(reg)); }
                             }
-                        },
-                    );
+                        }
+                    });
                 } else if layout.is_load && !*d16 {
                     load_sites.push((inst_idx, block_end, *srsrc, *vdata, data_vgprs));
                 }

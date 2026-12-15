@@ -32,6 +32,7 @@ use crate::rdna2_to_wgsl::{
     MrtOutputType, Rdna2TranslateError, Rdna2TranslateOptions, Rdna2WgslOutput,
     SrvComponentMapping, WgslBindingSource, translate_rdna2_to_wgsl,
 };
+use crate::reflect::SidecarBindingSource;
 
 use super::json::{JsonParser, JsonValue};
 use super::sample_type_hints::hinted_sample_slots;
@@ -167,8 +168,94 @@ impl HintedStorageSlots {
     }
 }
 
+fn insert_hinted_wgsl_source(
+    matched: &mut HintedStorageSlots,
+    src: WgslBindingSource,
+    fmt: StorageFormat,
+) {
+    match src {
+        WgslBindingSource::Table {
+            user_sgpr,
+            table_byte_offset,
+        } => {
+            matched
+                .table_slots
+                .insert((user_sgpr, table_byte_offset), fmt);
+        }
+        WgslBindingSource::RootDescriptor {
+            user_sgpr,
+            table_byte_offset,
+        } => {
+            matched
+                .table_slots
+                .insert((user_sgpr, table_byte_offset.unwrap_or(0)), fmt);
+        }
+        other => {
+            if let Some(canon) = canonicalize_source_hint_key(other) {
+                matched.source_slots.insert(canon, fmt);
+            }
+        }
+    }
+}
+
+fn sidecar_source_to_wgsl(src: &SidecarBindingSource) -> Option<WgslBindingSource> {
+    match *src {
+        SidecarBindingSource::Table {
+            user_sgpr,
+            table_byte_offset,
+        } => Some(WgslBindingSource::Table {
+            user_sgpr,
+            table_byte_offset,
+        }),
+        SidecarBindingSource::RootDescriptor {
+            user_sgpr,
+            table_byte_offset,
+        } => Some(WgslBindingSource::RootDescriptor {
+            user_sgpr,
+            table_byte_offset,
+        }),
+        SidecarBindingSource::ResourceHeap {
+            base_user_sgpr,
+            stride,
+            index_user_sgpr,
+            index_shift,
+        } => Some(WgslBindingSource::ResourceHeap {
+            base_user_sgpr,
+            stride,
+            index_user_sgpr,
+            index_shift,
+        }),
+        SidecarBindingSource::CbvIndexedResourceHeap(h) => {
+            Some(WgslBindingSource::CbvIndexedResourceHeap(h))
+        }
+        SidecarBindingSource::Cbv2IndexedResourceHeap {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => Some(WgslBindingSource::Cbv2IndexedResourceHeap {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        }),
+        SidecarBindingSource::LaneIndexedResourceHeap(h) => {
+            Some(WgslBindingSource::LaneIndexedResourceHeap(h))
+        }
+        SidecarBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        } => Some(WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
+            heap,
+            cbv_index_offset,
+            cbv_index_stride,
+        }),
+        _ => None,
+    }
+}
+
 /// The descriptor-table / root-descriptor / resource-heap slots of `out`'s storage-texture
-/// bindings named by `slots` whose Pass-1 `storage_format` differs from the hinted format.
+/// bindings (both direct bindings and `@group(3)` `st_spill` entries keyed as `(st_spill.group,
+/// entry.slot)`) named by `slots` whose Pass-1 `storage_format` differs from the hinted format.
 pub(super) fn hinted_storage_slots(
     out: &Rdna2WgslOutput,
     slots: &BTreeMap<(u32, u32), StorageFormat>,
@@ -184,28 +271,20 @@ pub(super) fn hinted_storage_slots(
         let Some(src) = b.source else {
             continue;
         };
-        match src {
-            WgslBindingSource::Table {
-                user_sgpr,
-                table_byte_offset,
-            } => {
-                matched
-                    .table_slots
-                    .insert((user_sgpr, table_byte_offset), fmt);
+        insert_hinted_wgsl_source(&mut matched, src, fmt);
+    }
+    if let Some(st_spill) = out.st_spill.as_ref() {
+        for entry in &st_spill.entries {
+            let Some(&fmt) = slots.get(&(st_spill.group, entry.slot)) else {
+                continue;
+            };
+            if entry.storage_format == naga_storage_format_to_wgpu_code(fmt) {
+                continue;
             }
-            WgslBindingSource::RootDescriptor {
-                user_sgpr,
-                table_byte_offset,
-            } => {
-                matched
-                    .table_slots
-                    .insert((user_sgpr, table_byte_offset.unwrap_or(0)), fmt);
-            }
-            other => {
-                if let Some(canon) = canonicalize_source_hint_key(other) {
-                    matched.source_slots.insert(canon, fmt);
-                }
-            }
+            let Some(src) = entry.source.as_ref().and_then(sidecar_source_to_wgsl) else {
+                continue;
+            };
+            insert_hinted_wgsl_source(&mut matched, src, fmt);
         }
     }
     matched
