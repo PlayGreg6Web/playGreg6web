@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_resources.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/cube_array_pack.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -699,7 +700,42 @@ void NativeExecutor::Impl::refresh_depth_twins(wgpu::CommandEncoder& enc, const 
     }
     refresh_norm_twins(enc, timer);
     refresh_float_depth_twins(enc, timer);
+    auto& cube_pack = cube_array_pack_for(this);
+    if (cube_pack.has_active_layers()) {
+        for (const CubePackLayerState& st : cube_pack.active_layers()) {
+            if (st.dxgi_format != cube_array_heap::kDxgiFormatR9G9B9E5) continue;
+            if (TextureEntry* tp = texture_ids.find(textures, st.resource_id);
+                tp && tp->geom.format == 14u && !tp->rgb9e5_twin.tex) {
+                rgb9e5_twin(st.resource_id, *tp);
+            }
+        }
+    }
     refresh_rgb9e5_twins(enc, timer);
+    if (cube_pack.has_active_layers()) {
+        cube_pack.refresh_on_encoder(device, enc, [&](const CubePackLayerState& st, CubePackSource* out) -> bool {
+            TextureEntry* tp = texture_ids.find(textures, st.resource_id);
+            if (!tp || !tp->texture || tp->geom.dimension != 1 || tp->geom.depth_or_layers < 6u) return false;
+            out->resource_id = st.resource_id;
+            out->width = tp->geom.width;
+            out->height = tp->geom.height;
+            out->total_mips = std::max<uint32_t>(1u, tp->geom.mips);
+            out->total_layers = tp->geom.depth_or_layers;
+            out->base_mip = std::min<uint32_t>(st.base_mip, out->total_mips - 1u);
+            const uint32_t rem_mips = out->total_mips - out->base_mip;
+            out->mip_count = std::min<uint32_t>(std::max<uint32_t>(1u, st.mip_count), rem_mips);
+            out->base_layer = st.base_layer;
+            out->content_gen = tp->depth_gen;
+            if (tp->geom.format == 14u && st.dxgi_format == cube_array_heap::kDxgiFormatR9G9B9E5 &&
+                tp->rgb9e5_twin.tex) {
+                out->texture = tp->rgb9e5_twin.tex;
+                out->format = wgpu::TextureFormat::RGBA16Float;
+            } else {
+                out->texture = tp->texture;
+                out->format = wgpu_format(tp->geom.format);
+            }
+            return out->format != wgpu::TextureFormat::Undefined;
+        });
+    }
 }
 
 wgpu::TextureFormat NativeExecutor::Impl::norm_twin_format(uint32_t comps) const {
@@ -944,7 +980,8 @@ wgpu::Texture NativeExecutor::Impl::rgb9e5_twin(uint32_t id, TextureEntry& t) {
     td.size = {t.geom.width, t.geom.height, t.geom.depth_or_layers};
     td.format = wgpu::TextureFormat::RGBA16Float;
     td.mipLevelCount = t.geom.mips;
-    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment;
+    td.usage =
+        wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc;
     t.rgb9e5_twin.tex = device.CreateTexture(&td);
     if (t.rgb9e5_twin.tex) {
         rgb9e5_twin_sources.insert(id);
@@ -1063,7 +1100,9 @@ void NativeExecutor::Impl::refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encod
 // After a dispatch: a storage write to a texture with a float -> depth or rgb9e5 twin makes the twin
 // stale (render target writes are counted at their pass, copies and uploads where they land).
 void NativeExecutor::Impl::note_float_depth_storage_writes(const Encoder& e) {
-    if (float_depth_twin_sources.empty() && rgb9e5_twin_sources.empty()) return;
+    auto& cube_pack = cube_array_pack_for(this);
+    const bool has_cubes = cube_pack.has_active_layers();
+    if (float_depth_twin_sources.empty() && rgb9e5_twin_sources.empty() && !has_cubes) return;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
         if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
         for (const ResUse& u : e.want[g].usage->m.uses) {
@@ -1075,6 +1114,13 @@ void NativeExecutor::Impl::note_float_depth_storage_writes(const Encoder& e) {
             for (const uint32_t id : rgb9e5_twin_sources) {
                 auto tit = textures.find(id);
                 if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
+            }
+            if (has_cubes) {
+                for (const CubePackLayerState& st : cube_pack.active_layers()) {
+                    if (rgb9e5_twin_sources.count(st.resource_id) != 0) continue;
+                    auto tit = textures.find(st.resource_id);
+                    if (tit != textures.end() && tit->second.texture.Get() == u.res) ++tit->second.depth_gen;
+                }
             }
         }
     }

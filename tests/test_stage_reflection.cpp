@@ -5855,6 +5855,14 @@ void test_cube_array_heap_sidecar_join_and_registry() {
     const std::uint64_t gen3 = cah::CubeHeapRegistry::global().publish(1u, slots);
     auto snap3 = cah::CubeHeapRegistry::global().latest();
     CHECK(gen3 == gen1 + 1u && snap3 != nullptr && snap3->max_slot == 99u && snap3->slots.size() == 3u);
+
+    // Placed-heap T# hash cache invalidation: clears placed_hash_matches without dropping latest().
+    cah::CubeHeapRegistry::global().mark_placed_scanned(1u, h1);
+    CHECK(cah::CubeHeapRegistry::global().placed_hash_matches(1u, h1));
+    cah::CubeHeapRegistry::global().invalidate_placed_scan();
+    CHECK(!cah::CubeHeapRegistry::global().placed_hash_matches(1u, h1));
+    auto snap_after_inv = cah::CubeHeapRegistry::global().latest();
+    CHECK(snap_after_inv != nullptr && snap_after_inv->generation == gen3);
     cah::CubeHeapRegistry::global().reset();
 }
 

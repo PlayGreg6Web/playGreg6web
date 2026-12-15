@@ -466,13 +466,13 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                         rgb9e5_twin(hs.resource_id, *tp) && tp->rgb9e5_twin.tex) {
                         out->texture = tp->rgb9e5_twin.tex;
                         out->format = wgpu::TextureFormat::RGBA16Float;
-                        out->content_gen = tp->rgb9e5_twin.gen;
                     } else {
                         out->texture = tp->texture;
                         out->format = wgpu_format(tp->geom.format);
                     }
                     return out->format != wgpu::TextureFormat::Undefined;
-                });
+                },
+                /*defer_gpu_copy=*/true);
         }
         return *cube_pack_res;
     };

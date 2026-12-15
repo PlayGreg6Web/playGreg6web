@@ -13,6 +13,7 @@
 
 #include "gpu/bind_group_trace.h"
 #include "gpu/bind_group_create_log.h"
+#include "gpu/cube_array_heap.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/empty_pass_elision.h"
@@ -260,12 +261,14 @@ StateBridgeDevice::~StateBridgeDevice() {
 void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo& info) {
     const bind_group_trace::ReasonScope trace_reason(bind_group_trace::Reason::TextureReplaced);
     bool replaced = false;
+    bool affects_cube_heap = info.depth_or_array_size >= 6u;
     uint32_t kept_floor = 0;
     uint32_t kept_offset = 0;
     {
         std::unique_lock lock(resources_mutex_);
         if (auto it = textures_.find(resource_id); it != textures_.end()) {
             const TextureInfo& old = it->second;
+            affects_cube_heap = affects_cube_heap || old.depth_or_array_size >= 6u;
             replaced = old.format != info.format || old.width != info.width || old.height != info.height ||
                        old.depth_or_array_size != info.depth_or_array_size || old.mip_levels != info.mip_levels ||
                        old.dimension != info.dimension;
@@ -290,6 +293,9 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
         if (info.gpu_va != 0) {
             textures_by_va_.add_or_promote(info.gpu_va, resource_id);
         }
+    }
+    if (affects_cube_heap) {
+        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
     }
     if (replaced) {
         retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -432,11 +438,13 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
     }
     // Each lock once and each object map walked once for the whole batch (#2419): an LRU reclaim
     // unregisters up to a few thousand textures, and a walk of every map per texture was its cost.
+    bool retired_cube_texture = false;
     {
         std::unique_lock lock(resources_mutex_);
         for (const uint32_t resource_id : ids) {
             bool known = false;
             if (auto it = textures_.find(resource_id); it != textures_.end()) {
+                if (it->second.depth_or_array_size >= 6u) retired_cube_texture = true;
                 textures_by_va_.remove(it->second.gpu_va, resource_id);
                 textures_.erase(it);
                 known = true;
@@ -452,6 +460,9 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
                 retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
             }
         }
+    }
+    if (retired_cube_texture) {
+        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
     }
     {
         std::lock_guard lock(retire_mutex_);

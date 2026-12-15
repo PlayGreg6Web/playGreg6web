@@ -66,6 +66,71 @@ inline CubePackGeometry choose_cube_pack_geometry(uint32_t max_src_dim, uint32_t
     return g;
 }
 
+// Pure model helpers (testable without a GPU device):
+// Exact CopyTextureToTexture requires base_mip == 0 so mip `m` in source matches `target_dim >> m`.
+inline bool cube_pack_can_exact_copy(bool can_copy_src, wgpu::TextureFormat fmt, uint32_t src_w, uint32_t src_h,
+                                     uint32_t base_mip, uint32_t target_dim) noexcept {
+    return can_copy_src && fmt == wgpu::TextureFormat::RGBA16Float && base_mip == 0u && src_w == target_dim &&
+           src_h == target_dim;
+}
+
+// 32-bit float textures are unfilterable under core WebGPU 1.0 (without float32-filterable).
+inline bool cube_pack_is_unfilterable_float(wgpu::TextureFormat fmt) noexcept {
+    return fmt == wgpu::TextureFormat::R32Float || fmt == wgpu::TextureFormat::RG32Float ||
+           fmt == wgpu::TextureFormat::RGBA32Float;
+}
+
+// Reject integer/depth/stencil formats from `texture_2d<f32>` blit passes so Dawn never errors.
+inline bool cube_pack_is_float_sampleable(wgpu::TextureFormat fmt) noexcept {
+    switch (fmt) {
+        case wgpu::TextureFormat::Undefined:
+        case wgpu::TextureFormat::R8Sint:
+        case wgpu::TextureFormat::R8Uint:
+        case wgpu::TextureFormat::R16Sint:
+        case wgpu::TextureFormat::R16Uint:
+        case wgpu::TextureFormat::RG8Sint:
+        case wgpu::TextureFormat::RG8Uint:
+        case wgpu::TextureFormat::R32Sint:
+        case wgpu::TextureFormat::R32Uint:
+        case wgpu::TextureFormat::RG16Sint:
+        case wgpu::TextureFormat::RG16Uint:
+        case wgpu::TextureFormat::RGBA8Sint:
+        case wgpu::TextureFormat::RGBA8Uint:
+        case wgpu::TextureFormat::RGB10A2Uint:
+        case wgpu::TextureFormat::RG32Sint:
+        case wgpu::TextureFormat::RG32Uint:
+        case wgpu::TextureFormat::RGBA16Sint:
+        case wgpu::TextureFormat::RGBA16Uint:
+        case wgpu::TextureFormat::RGBA32Sint:
+        case wgpu::TextureFormat::RGBA32Uint:
+        case wgpu::TextureFormat::Stencil8:
+        case wgpu::TextureFormat::Depth16Unorm:
+        case wgpu::TextureFormat::Depth24Plus:
+        case wgpu::TextureFormat::Depth24PlusStencil8:
+        case wgpu::TextureFormat::Depth32Float:
+        case wgpu::TextureFormat::Depth32FloatStencil8:
+            return false;
+        default:
+            return true;
+    }
+}
+
+// Per-layer tracking entry kept across frames for in-place encoder-ordered live refreshes.
+struct CubePackLayerState {
+    uint32_t resource_id = 0;
+    const void* tex_ptr = nullptr;
+    uint32_t dxgi_format = 0;
+    uint32_t base_mip = 0;
+    uint32_t mip_count = 1;
+    uint32_t base_layer = 0;
+    uint64_t packed_gen = UINT64_MAX;  // source content_gen last encoded into cube_tex_
+
+    bool same_binding(const CubePackLayerState& o) const noexcept {
+        return resource_id == o.resource_id && tex_ptr == o.tex_ptr && dxgi_format == o.dxgi_format &&
+               base_mip == o.base_mip && mip_count == o.mip_count && base_layer == o.base_layer;
+    }
+};
+
 // One resolved resident cubemap source ready to be packed into a layer of `texture_cube_array`.
 struct CubePackSource {
     uint32_t resource_id = 0;
@@ -97,6 +162,8 @@ public:
         blit_pipeline_ = nullptr;
         blit_bgl_ = nullptr;
         blit_sampler_ = nullptr;
+        blit_unfilt_pipeline_ = nullptr;
+        blit_unfilt_bgl_ = nullptr;
         cube_tex_ = nullptr;
         cube_view_ = nullptr;
         lut_buf_ = nullptr;
@@ -108,19 +175,72 @@ public:
         cached_snap_gen_ = 0;
         cached_sig_ = 0;
         has_valid_pack_ = false;
-        layer_keys_.clear();
+        pending_gpu_copy_ = false;
+        active_layers_.clear();
+        prev_layers_scratch_.clear();
         lut_scratch_.clear();
         dedup_scratch_.clear();
+        sources_scratch_.clear();
+    }
+
+    bool has_active_layers() const noexcept { return !active_layers_.empty() && static_cast<bool>(cube_tex_); }
+    const wgpu::TextureView& cube_view() const noexcept { return cube_view_; }
+    const std::vector<CubePackLayerState>& active_layers() const noexcept { return active_layers_; }
+
+    bool tracks_resource(uint32_t resource_id) const noexcept {
+        for (const CubePackLayerState& l : active_layers_) {
+            if (l.resource_id == resource_id) return true;
+        }
+        return false;
+    }
+
+    // Fast O(<=64) check: true iff any active layer has not yet been copied into `cube_tex_` at
+    // its current `content_gen` (or its backing texture pointer changed).
+    template <typename ResolveLiveFn>
+    bool has_stale_layers(ResolveLiveFn&& resolve_live) const {
+        if (!cube_tex_ || active_layers_.empty()) return false;
+        if (pending_gpu_copy_) return true;
+        for (const CubePackLayerState& l : active_layers_) {
+            CubePackSource src;
+            if (!resolve_live(l, &src) || !src.texture) continue;
+            if (l.packed_gen != src.content_gen || l.tex_ptr != src.texture.Get()) return true;
+        }
+        return false;
+    }
+
+    // Encodes copies/blits for any stale layers directly onto the caller's active CommandEncoder
+    // (strictly ordered after render-pass / compute / RGB9E5-twin writes, zero out-of-order Submit).
+    template <typename ResolveLiveFn>
+    uint32_t refresh_on_encoder(const wgpu::Device& device, wgpu::CommandEncoder& enc, ResolveLiveFn&& resolve_live) {
+        if (device.Get() != device_ptr_ || !cube_tex_ || active_layers_.empty()) return 0u;
+        uint32_t refreshed = 0u;
+        for (uint32_t layer = 0; layer < static_cast<uint32_t>(active_layers_.size()); ++layer) {
+            CubePackLayerState& st = active_layers_[layer];
+            CubePackSource src;
+            if (!resolve_live(st, &src)) continue;
+            if (!src.texture || src.width == 0u || src.height == 0u || src.base_layer + 6u > src.total_layers) {
+                continue;
+            }
+            if (st.packed_gen == src.content_gen && st.tex_ptr == src.texture.Get()) continue;
+            encode_layer_copy(device, enc, layer, src);
+            st.packed_gen = src.content_gen;
+            st.tex_ptr = src.texture.Get();
+            ++refreshed;
+        }
+        pending_gpu_copy_ = false;
+        return refreshed;
     }
 
     // Ensures the packed `texture_cube_array<f32>` and `pg6_cube_lut` buffer match `snapshot`
-    // and the currently resident GPU textures. `resolve_src` maps a `CubeHeapSlot` to a resident
-    // `CubePackSource` (returning false if not resident or incompatible).
+    // and the currently resident GPU textures. When `defer_gpu_copy` is true (NativeExecutor path),
+    // GPU copies/blits are deferred to `refresh_on_encoder()` on the active CommandEncoder so they
+    // always execute after unsubmitted render passes, compute prefilters, and RGB9E5 twin unpacks.
     template <typename ResolveFn>
     Result ensure_updated(const wgpu::Device& device,
                           const wgpu::Queue& queue,
                           const cube_array_heap::CubeHeapSnapshot* snapshot,
-                          ResolveFn&& resolve_src) {
+                          ResolveFn&& resolve_src,
+                          bool defer_gpu_copy = false) {
         if (device.Get() != device_ptr_) {
             reset();
             device_ptr_ = device.Get();
@@ -142,7 +262,8 @@ public:
                 if (!src.texture || src.width == 0u || src.height == 0u || src.base_layer + 6u > src.total_layers) {
                     continue;
                 }
-                const LayerKey lk{src.resource_id, src.texture.Get(), src.base_mip, src.mip_count, src.base_layer};
+                const LayerKey lk{src.resource_id, src.texture.Get(), hs.dxgi_format, src.base_mip, src.mip_count,
+                                  src.base_layer};
                 uint32_t layer_idx = UINT32_MAX;
                 for (size_t i = 0; i < dedup_scratch_.size(); ++i) {
                     if (dedup_scratch_[i] == lk) {
@@ -164,13 +285,16 @@ public:
         }
 
         const uint64_t snap_gen = snapshot ? snapshot->generation : 0ull;
-        if (has_valid_pack_ && snap_gen == cached_snap_gen_ && sig == cached_sig_ && cube_view_ && lut_buf_) {
+        if (has_valid_pack_ && snap_gen == cached_snap_gen_ && sig == cached_sig_ && cube_view_ && lut_buf_ &&
+            (defer_gpu_copy || !pending_gpu_copy_)) {
             sources_scratch_.clear();
             return Result{cube_view_, lut_buf_, lut_valid_bytes_, packed_layers_, rebuilds_};
         }
 
         if (sources_scratch_.empty()) {
             ensure_fallback(device, queue);
+            active_layers_.clear();
+            pending_gpu_copy_ = false;
             cached_snap_gen_ = snap_gen;
             cached_sig_ = sig;
             has_valid_pack_ = true;
@@ -182,6 +306,7 @@ public:
             std::min<uint32_t>(static_cast<uint32_t>(sources_scratch_.size()), geom.max_layers);
 
         // Allocate or reuse the RGBA16Float `texture_cube_array` backing texture.
+        bool reallocated_tex = false;
         if (!cube_tex_ || packed_dim_ != geom.dim || packed_mips_ != geom.mips || packed_layers_ < num_layers ||
             packed_layers_ > num_layers * 2u + 8u) {
             wgpu::TextureDescriptor td{};
@@ -206,79 +331,49 @@ public:
             packed_dim_ = geom.dim;
             packed_mips_ = geom.mips;
             packed_layers_ = num_layers;
+            reallocated_tex = true;
         }
 
-        // Encode GPU copies / lossless RGBA16Float blits for every layer x 6 faces x mips.
-        wgpu::CommandEncoder enc = device.CreateCommandEncoder();
+        // Rebuild per-layer tracking table, preserving `packed_gen` for unchanged layers when reusing `cube_tex_`.
+        prev_layers_scratch_.swap(active_layers_);
+        active_layers_.clear();
+        active_layers_.reserve(num_layers);
+        bool any_dirty = reallocated_tex;
         for (uint32_t layer = 0; layer < num_layers; ++layer) {
             const CubePackSource& src = sources_scratch_[layer];
-            const wgpu::TextureUsage src_usage = src.texture.GetUsage();
-            const bool can_copy_src = (src_usage & wgpu::TextureUsage::CopySrc) != wgpu::TextureUsage::None;
-            const bool can_sample = (src_usage & wgpu::TextureUsage::TextureBinding) != wgpu::TextureUsage::None;
-            const bool exact_copy = can_copy_src && src.format == wgpu::TextureFormat::RGBA16Float &&
-                                    src.width == geom.dim && src.height == geom.dim;
-            const uint32_t avail_mips =
-                src.base_mip < src.total_mips ? std::min(src.mip_count, src.total_mips - src.base_mip) : 1u;
-            for (uint32_t m = 0; m < geom.mips; ++m) {
-                const uint32_t src_mip = src.base_mip + std::min<uint32_t>(m, avail_mips - 1u);
-                const uint32_t dst_w = std::max<uint32_t>(1u, geom.dim >> m);
-                if (exact_copy && m < avail_mips) {
-                    wgpu::TexelCopyTextureInfo s{};
-                    s.texture = src.texture;
-                    s.mipLevel = src_mip;
-                    s.origin = {0u, 0u, src.base_layer};
-                    wgpu::TexelCopyTextureInfo d{};
-                    d.texture = cube_tex_;
-                    d.mipLevel = m;
-                    d.origin = {0u, 0u, layer * 6u};
-                    wgpu::Extent3D ext{dst_w, dst_w, 6u};
-                    enc.CopyTextureToTexture(&s, &d, &ext);
-                } else if (can_sample) {
-                    ensure_blit_pipeline(device);
-                    if (!blit_pipeline_) continue;
-                    for (uint32_t face = 0; face < 6u; ++face) {
-                        wgpu::TextureViewDescriptor sv{};
-                        sv.dimension = wgpu::TextureViewDimension::e2D;
-                        sv.format = src.format;
-                        sv.baseMipLevel = src_mip;
-                        sv.mipLevelCount = 1u;
-                        sv.baseArrayLayer = src.base_layer + face;
-                        sv.arrayLayerCount = 1u;
-                        wgpu::TextureViewDescriptor dv{};
-                        dv.dimension = wgpu::TextureViewDimension::e2D;
-                        dv.format = wgpu::TextureFormat::RGBA16Float;
-                        dv.baseMipLevel = m;
-                        dv.mipLevelCount = 1u;
-                        dv.baseArrayLayer = layer * 6u + face;
-                        dv.arrayLayerCount = 1u;
-                        wgpu::BindGroupEntry be[2]{};
-                        be[0].binding = 0u;
-                        be[0].textureView = src.texture.CreateView(&sv);
-                        be[1].binding = 1u;
-                        be[1].sampler = blit_sampler_;
-                        wgpu::BindGroupDescriptor bd{};
-                        bd.layout = blit_bgl_;
-                        bd.entryCount = 2u;
-                        bd.entries = be;
-                        wgpu::BindGroup bg = device.CreateBindGroup(&bd);
-                        wgpu::RenderPassColorAttachment ca{};
-                        ca.view = cube_tex_.CreateView(&dv);
-                        ca.loadOp = wgpu::LoadOp::Clear;
-                        ca.storeOp = wgpu::StoreOp::Store;
-                        wgpu::RenderPassDescriptor rp{};
-                        rp.colorAttachmentCount = 1u;
-                        rp.colorAttachments = &ca;
-                        wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
-                        pass.SetPipeline(blit_pipeline_);
-                        pass.SetBindGroup(0u, bg);
-                        pass.Draw(3u);
-                        pass.End();
-                    }
+            const LayerKey& lk = dedup_scratch_[layer];
+            CubePackLayerState st{};
+            st.resource_id = src.resource_id;
+            st.tex_ptr = src.texture.Get();
+            st.dxgi_format = lk.dxgi_format;
+            st.base_mip = src.base_mip;
+            st.mip_count = src.mip_count;
+            st.base_layer = src.base_layer;
+            st.packed_gen = UINT64_MAX;
+            if (!reallocated_tex && layer < prev_layers_scratch_.size() &&
+                prev_layers_scratch_[layer].same_binding(st)) {
+                st.packed_gen = prev_layers_scratch_[layer].packed_gen;
+            }
+            if (st.packed_gen != src.content_gen) any_dirty = true;
+            active_layers_.push_back(st);
+        }
+
+        if (any_dirty) {
+            if (defer_gpu_copy) {
+                pending_gpu_copy_ = true;
+            } else {
+                wgpu::CommandEncoder enc = device.CreateCommandEncoder();
+                for (uint32_t layer = 0; layer < num_layers; ++layer) {
+                    const CubePackSource& src = sources_scratch_[layer];
+                    if (active_layers_[layer].packed_gen == src.content_gen) continue;
+                    encode_layer_copy(device, enc, layer, src);
+                    active_layers_[layer].packed_gen = src.content_gen;
                 }
+                wgpu::CommandBuffer cmd = enc.Finish();
+                queue.Submit(1u, &cmd);
+                pending_gpu_copy_ = false;
             }
         }
-        wgpu::CommandBuffer cmd = enc.Finish();
-        queue.Submit(1u, &cmd);
 
         // Build and upload the compact `pg6_cube_lut` (`slot -> layer` or `0xFFFFFFFFu`).
         const uint32_t lut_elems = std::min<uint32_t>(max_slot + 1u, cube_array_heap::kMaxScannedHeapSlots);
@@ -288,7 +383,8 @@ public:
                 if (hs.slot >= lut_scratch_.size()) continue;
                 CubePackSource src;
                 if (!resolve_src(hs, &src) || !src.texture) continue;
-                const LayerKey lk{src.resource_id, src.texture.Get(), src.base_mip, src.mip_count, src.base_layer};
+                const LayerKey lk{src.resource_id, src.texture.Get(), hs.dxgi_format, src.base_mip, src.mip_count,
+                                  src.base_layer};
                 for (uint32_t i = 0; i < num_layers; ++i) {
                     if (dedup_scratch_[i] == lk) {
                         lut_scratch_[hs.slot] = i;
@@ -322,15 +418,100 @@ private:
     struct LayerKey {
         uint32_t resource_id = 0;
         const void* tex_ptr = nullptr;
+        uint32_t dxgi_format = 0;
         uint32_t base_mip = 0;
         uint32_t mip_count = 0;
         uint32_t base_layer = 0;
 
         bool operator==(const LayerKey& o) const noexcept {
-            return resource_id == o.resource_id && tex_ptr == o.tex_ptr && base_mip == o.base_mip &&
-                   mip_count == o.mip_count && base_layer == o.base_layer;
+            return resource_id == o.resource_id && tex_ptr == o.tex_ptr && dxgi_format == o.dxgi_format &&
+                   base_mip == o.base_mip && mip_count == o.mip_count && base_layer == o.base_layer;
         }
     };
+
+    void encode_layer_copy(const wgpu::Device& device, wgpu::CommandEncoder& enc, uint32_t layer,
+                           const CubePackSource& src) {
+        const wgpu::TextureUsage src_usage = src.texture.GetUsage();
+        const bool can_copy_src = (src_usage & wgpu::TextureUsage::CopySrc) != wgpu::TextureUsage::None;
+        const bool can_sample = (src_usage & wgpu::TextureUsage::TextureBinding) != wgpu::TextureUsage::None;
+        const bool exact_copy =
+            cube_pack_can_exact_copy(can_copy_src, src.format, src.width, src.height, src.base_mip, packed_dim_);
+        const bool float_sampleable = cube_pack_is_float_sampleable(src.format);
+        const bool unfilterable = cube_pack_is_unfilterable_float(src.format);
+        const uint32_t avail_mips =
+            src.base_mip < src.total_mips ? std::min(src.mip_count, src.total_mips - src.base_mip) : 1u;
+        for (uint32_t m = 0; m < packed_mips_; ++m) {
+            const uint32_t src_mip = src.base_mip + std::min<uint32_t>(m, avail_mips - 1u);
+            const uint32_t dst_w = std::max<uint32_t>(1u, packed_dim_ >> m);
+            if (exact_copy && m < avail_mips) {
+                wgpu::TexelCopyTextureInfo s{};
+                s.texture = src.texture;
+                s.mipLevel = src_mip;
+                s.origin = {0u, 0u, src.base_layer};
+                wgpu::TexelCopyTextureInfo d{};
+                d.texture = cube_tex_;
+                d.mipLevel = m;
+                d.origin = {0u, 0u, layer * 6u};
+                wgpu::Extent3D ext{dst_w, dst_w, 6u};
+                enc.CopyTextureToTexture(&s, &d, &ext);
+            } else if (can_sample && float_sampleable) {
+                wgpu::RenderPipeline pipe;
+                wgpu::BindGroupLayout bgl;
+                if (unfilterable) {
+                    ensure_unfilterable_blit_pipeline(device);
+                    pipe = blit_unfilt_pipeline_;
+                    bgl = blit_unfilt_bgl_;
+                } else {
+                    ensure_blit_pipeline(device);
+                    pipe = blit_pipeline_;
+                    bgl = blit_bgl_;
+                }
+                if (!pipe || !bgl) continue;
+                for (uint32_t face = 0; face < 6u; ++face) {
+                    wgpu::TextureViewDescriptor sv{};
+                    sv.dimension = wgpu::TextureViewDimension::e2D;
+                    sv.format = src.format;
+                    sv.baseMipLevel = src_mip;
+                    sv.mipLevelCount = 1u;
+                    sv.baseArrayLayer = src.base_layer + face;
+                    sv.arrayLayerCount = 1u;
+                    wgpu::TextureViewDescriptor dv{};
+                    dv.dimension = wgpu::TextureViewDimension::e2D;
+                    dv.format = wgpu::TextureFormat::RGBA16Float;
+                    dv.baseMipLevel = m;
+                    dv.mipLevelCount = 1u;
+                    dv.baseArrayLayer = layer * 6u + face;
+                    dv.arrayLayerCount = 1u;
+                    wgpu::BindGroupEntry be[2]{};
+                    be[0].binding = 0u;
+                    be[0].textureView = src.texture.CreateView(&sv);
+                    wgpu::BindGroupDescriptor bd{};
+                    bd.layout = bgl;
+                    if (unfilterable) {
+                        bd.entryCount = 1u;
+                    } else {
+                        be[1].binding = 1u;
+                        be[1].sampler = blit_sampler_;
+                        bd.entryCount = 2u;
+                    }
+                    bd.entries = be;
+                    wgpu::BindGroup bg = device.CreateBindGroup(&bd);
+                    wgpu::RenderPassColorAttachment ca{};
+                    ca.view = cube_tex_.CreateView(&dv);
+                    ca.loadOp = wgpu::LoadOp::Clear;
+                    ca.storeOp = wgpu::StoreOp::Store;
+                    wgpu::RenderPassDescriptor rp{};
+                    rp.colorAttachmentCount = 1u;
+                    rp.colorAttachments = &ca;
+                    wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
+                    pass.SetPipeline(pipe);
+                    pass.SetBindGroup(0u, bg);
+                    pass.Draw(3u);
+                    pass.End();
+                }
+            }
+        }
+    }
 
     static inline uint64_t mix64(uint64_t h, uint64_t v) noexcept {
         h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
@@ -430,10 +611,64 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         blit_sampler_ = device.CreateSampler(&sd);
     }
 
+    void ensure_unfilterable_blit_pipeline(const wgpu::Device& device) {
+        if (blit_unfilt_pipeline_) return;
+        static constexpr const char* kWgsl = R"(
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32((vid << 1u) & 2u);
+    let y = f32(vid & 2u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+@fragment fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(src_tex, 0));
+    let max_c = max(vec2<i32>(dims) - vec2<i32>(1), vec2<i32>(0));
+    let coord = clamp(vec2<i32>(in.uv * dims), vec2<i32>(0), max_c);
+    return textureLoad(src_tex, coord, 0);
+}
+)";
+        wgpu::ShaderSourceWGSL wgsl{};
+        wgsl.code = kWgsl;
+        wgpu::ShaderModuleDescriptor md{};
+        md.nextInChain = &wgsl;
+        wgpu::ShaderModule mod = device.CreateShaderModule(&md);
+        wgpu::BindGroupLayoutEntry le{};
+        le.binding = 0u;
+        le.visibility = wgpu::ShaderStage::Fragment;
+        le.texture.sampleType = wgpu::TextureSampleType::UnfilterableFloat;
+        le.texture.viewDimension = wgpu::TextureViewDimension::e2D;
+        wgpu::BindGroupLayoutDescriptor bgld{};
+        bgld.entryCount = 1u;
+        bgld.entries = &le;
+        blit_unfilt_bgl_ = device.CreateBindGroupLayout(&bgld);
+        wgpu::PipelineLayoutDescriptor pld{};
+        pld.bindGroupLayoutCount = 1u;
+        pld.bindGroupLayouts = &blit_unfilt_bgl_;
+        wgpu::ColorTargetState ct{};
+        ct.format = wgpu::TextureFormat::RGBA16Float;
+        wgpu::FragmentState fs{};
+        fs.module = mod;
+        fs.entryPoint = "fs";
+        fs.targetCount = 1u;
+        fs.targets = &ct;
+        wgpu::RenderPipelineDescriptor pd{};
+        pd.layout = device.CreatePipelineLayout(&pld);
+        pd.vertex.module = mod;
+        pd.vertex.entryPoint = "vs";
+        pd.fragment = &fs;
+        blit_unfilt_pipeline_ = device.CreateRenderPipeline(&pd);
+    }
+
     const void* device_ptr_ = nullptr;
     wgpu::RenderPipeline blit_pipeline_;
     wgpu::BindGroupLayout blit_bgl_;
     wgpu::Sampler blit_sampler_;
+    wgpu::RenderPipeline blit_unfilt_pipeline_;
+    wgpu::BindGroupLayout blit_unfilt_bgl_;
     wgpu::Texture cube_tex_;
     wgpu::TextureView cube_view_;
     wgpu::Buffer lut_buf_;
@@ -446,7 +681,9 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     uint64_t cached_sig_ = 0;
     uint64_t rebuilds_ = 0;
     bool has_valid_pack_ = false;
-    std::vector<LayerKey> layer_keys_;
+    bool pending_gpu_copy_ = false;
+    std::vector<CubePackLayerState> active_layers_;
+    std::vector<CubePackLayerState> prev_layers_scratch_;
     std::vector<LayerKey> dedup_scratch_;
     std::vector<CubePackSource> sources_scratch_;
     std::vector<uint32_t> lut_scratch_;

@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_pass_encode.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/cube_array_pack.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -49,10 +50,11 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
     e.end_active();
     if (!options.dump_targets_at.empty()) dump_note_run_end(e.enc);
     refresh_depth_twins(e.enc, &e, &e);
-    for (uint32_t i = 0; i < b.color_count; ++i) {  // a twinned color target (norm16, float -> depth): its twin goes stale
+    for (uint32_t i = 0; i < b.color_count; ++i) {  // a twinned or cubemap color target: its twin/pack goes stale
         auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
         if (cit != textures.end() &&
-            (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex || cit->second.rgb9e5_twin.tex))
+            (cit->second.norm_twin.tex || cit->second.float_depth_twin.tex || cit->second.rgb9e5_twin.tex ||
+             (cit->second.geom.dimension == 1 && cit->second.geom.depth_or_layers >= 6u)))
             ++cit->second.depth_gen;
     }
     if (b.has_ds && ((!b.ds.depth_read_only && b.ds.depth_load_op != 0) ||
@@ -982,7 +984,9 @@ void NativeExecutor::Impl::watch_dispatch_call(Encoder& e, const wgpu::Buffer* i
 // The group 0 remap, then the bind groups and buffer aliases, in the order both dispatch kinds need them.
 // False = the dispatch is dropped (blocked binds or compute scope).
 bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) const {
-    if (rgb9e5_twin_sources.empty() && float_depth_twin_sources.empty()) return false;
+    const auto& cube_pack = cube_array_pack_for(this);
+    const bool has_cubes = cube_pack.has_active_layers() && static_cast<bool>(cube_pack.cube_view());
+    if (rgb9e5_twin_sources.empty() && float_depth_twin_sources.empty() && !has_cubes) return false;
     auto reads_any_view = [&](const TextureEntry& t, uint32_t slot) -> bool {
         for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
             if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
@@ -1008,6 +1012,29 @@ bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) c
         const TextureEntry& t = it->second;
         if (t.float_depth_twin.tex && t.float_depth_twin.gen != t.depth_gen && reads_any_view(t, kFloatDepthSlot))
             return true;
+    }
+    if (has_cubes) {
+        const void* cv = cube_pack.cube_view().Get();
+        bool binds_cube = false;
+        for (uint32_t g = 0; g < Encoder::kBindSlots && !binds_cube; ++g) {
+            if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
+            for (const wgpu::BindGroupEntry& en : e.want[g].usage->entries) {
+                if (en.textureView && en.textureView.Get() == cv) { binds_cube = true; break; }
+            }
+        }
+        if (binds_cube && cube_pack.has_stale_layers([&](const CubePackLayerState& st, CubePackSource* out) -> bool {
+                auto it = textures.find(st.resource_id);
+                if (it == textures.end() || !it->second.texture) return false;
+                const TextureEntry& t = it->second;
+                out->content_gen = t.depth_gen;
+                out->texture = (t.geom.format == 14u && st.dxgi_format == cube_array_heap::kDxgiFormatR9G9B9E5 &&
+                                t.rgb9e5_twin.tex)
+                                   ? t.rgb9e5_twin.tex
+                                   : t.texture;
+                return static_cast<bool>(out->texture);
+            })) {
+            return true;
+        }
     }
     return false;
 }
@@ -1316,6 +1343,10 @@ bool NativeExecutor::Impl::draw_ready(Encoder& e) {
 }
 
 bool NativeExecutor::Impl::draw_allowed(Encoder& e) {
+    if (e.rpass && dispatch_needs_stale_twin_refresh(e)) {
+        e.end_for_copy();
+        refresh_depth_twins(e.enc, nullptr, &e);
+    }
     e.ensure_render();
     if (invalid_binds_block(e, false)) return false;
     if (e.variant_blocked) {

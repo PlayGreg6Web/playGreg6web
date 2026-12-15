@@ -116,6 +116,14 @@ public:
         last_placed_hash_ = cube_words_hash;
     }
 
+    // Invalidates the placed-heap T# hash cache without discarding `current_`, so newly created
+    // or retired cubemap textures trigger re-resolution even when guest T# bytes did not change.
+    void invalidate_placed_scan() {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_placed_serial_ = 0;
+        last_placed_hash_ = 0;
+    }
+
     void reset() {
         std::lock_guard<std::mutex> lock(mu_);
         current_.reset();

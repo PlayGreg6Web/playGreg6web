@@ -21,6 +21,8 @@
 #include "wasm_boot.h"
 
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
+#include "gpu/cube_array_heap.h"
+#include "gpu/native_exec/cube_array_pack.h"
 #include "gpu/native_exec/native_executor.h"
 #include "gpu/native_exec/native_executor_types.h"
 #endif
@@ -445,6 +447,253 @@ struct Out { @location(0) c0: vec4<f32>, @location(1) c1: vec4<f32>, };
     CHECK(ex->stats().packet_errors == 0);
     CHECK(ex->stats().device_lost == 0);
 }
+
+void test_cube_array_pack_model_and_live_refresh_on_warp() {
+    // 1. Pure model checks: exact-copy base_mip guard + unfilterable float + non-float rejection.
+    CHECK(ne::cube_pack_can_exact_copy(true, wgpu::TextureFormat::RGBA16Float, 128, 128, 0, 128));
+    CHECK(!ne::cube_pack_can_exact_copy(true, wgpu::TextureFormat::RGBA16Float, 128, 128, 1, 128));
+    CHECK(!ne::cube_pack_can_exact_copy(false, wgpu::TextureFormat::RGBA16Float, 128, 128, 0, 128));
+    CHECK(!ne::cube_pack_can_exact_copy(true, wgpu::TextureFormat::RG11B10Ufloat, 128, 128, 0, 128));
+    CHECK(!ne::cube_pack_can_exact_copy(true, wgpu::TextureFormat::RGBA16Float, 64, 64, 0, 128));
+    CHECK(ne::cube_pack_is_unfilterable_float(wgpu::TextureFormat::RGBA32Float));
+    CHECK(ne::cube_pack_is_unfilterable_float(wgpu::TextureFormat::RG32Float));
+    CHECK(ne::cube_pack_is_unfilterable_float(wgpu::TextureFormat::R32Float));
+    CHECK(!ne::cube_pack_is_unfilterable_float(wgpu::TextureFormat::RGBA16Float));
+    CHECK(ne::cube_pack_is_float_sampleable(wgpu::TextureFormat::RGBA16Float));
+    CHECK(ne::cube_pack_is_float_sampleable(wgpu::TextureFormat::RGBA32Float));
+    CHECK(!ne::cube_pack_is_float_sampleable(wgpu::TextureFormat::R32Uint));
+    CHECK(!ne::cube_pack_is_float_sampleable(wgpu::TextureFormat::Depth32Float));
+
+    // 2. End-to-end Dawn GPU test (WARP): render-target RGBA16Float cubemap + R32Uint RGB9E5 twin
+    //    cubemap must both pack in encoder order AFTER render/upload writes and refresh in-place
+    //    on Frame 2 WITHOUT recreating the bind group (#3380, #3404).
+    namespace cah = playgta6::gpu::cube_array_heap;
+    cah::CubeHeapRegistry::global().reset();
+
+    ne::ExecutorOptions opts;
+    opts.width = 64;
+    opts.height = 64;
+    opts.present_width = 64;
+    opts.present_height = 64;
+    opts.async_pipelines = false;
+    opts.force_fallback_adapter = true;
+    ne::NativeExecutor::CreateStatus status = ne::NativeExecutor::CreateStatus::Failed;
+    std::string error;
+    auto ex = ne::NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        opts.force_fallback_adapter = false;
+        ex = ne::NativeExecutor::create(opts, &status, &error);
+    }
+    if (!ex) {
+        std::fprintf(stderr, "SKIP cube_array_pack live Dawn test: %s\n", error.c_str());
+        return;
+    }
+
+    // Create two 16x16x6 cubemaps:
+    //   tex 500: RGBA16Float (format 40), render-target + sampled + CopySrc
+    //   tex 501: R32Uint     (format 14), CopyDst + sampled (viewed as R9G9B9E5_SHAREDEXP = DXGI 67)
+    playgta6::gpu::CommandEncoder setup;
+    {
+        playgta6::GpuCreateTexture2Payload t0{};
+        t0.id = 500;
+        t0.width = 16;
+        t0.height = 16;
+        t0.depth_or_layers = 6;
+        t0.mip_levels = 1;
+        t0.sample_count = 1;
+        t0.usage_flags = 0x01u | 0x02u | 0x04u | 0x10u;  // CopySrc | CopyDst | TextureBinding | RenderAttachment
+        t0.dimension = 1;                                // 2D
+        t0.format = 40;                                  // RGBA16Float
+        setup.emit_packet(playgta6::GpuOpcode::CreateTexture2, &t0, sizeof t0);
+
+        playgta6::GpuCreateTexture2Payload t1{};
+        t1.id = 501;
+        t1.width = 16;
+        t1.height = 16;
+        t1.depth_or_layers = 6;
+        t1.mip_levels = 1;
+        t1.sample_count = 1;
+        t1.usage_flags = 0x02u | 0x04u;  // CopyDst | TextureBinding
+        t1.dimension = 1;                // 2D
+        t1.format = 14;                  // R32Uint
+        setup.emit_packet(playgta6::GpuOpcode::CreateTexture2, &t1, sizeof t1);
+
+        playgta6::GpuCreateSampler2Payload sm{};
+        sm.id = 510;
+        sm.mag_filter = 1;
+        sm.min_filter = 1;
+        sm.max_anisotropy = 1;
+        sm.lod_max_clamp = 32.0f;
+        setup.emit_packet(playgta6::GpuOpcode::CreateSampler2, &sm, sizeof sm);
+    }
+
+    // Publish both cubemaps into CubeHeapRegistry BEFORE they have any pixel data written.
+    cah::CubeHeapRegistry::global().publish(1u, {
+        cah::CubeHeapSlot{3u, 500u, 10u, 0u, 1u, 0u},
+        cah::CubeHeapSlot{7u, 501u, cah::kDxgiFormatR9G9B9E5, 0u, 1u, 0u},
+    });
+
+    // BGL 600: binding 0 = texture_cube_array<f32> (tagged), binding 1 = pg6_cube_lut (tagged), binding 2 = sampler.
+    {
+        playgta6::GpuCreateBindGroupLayoutPayload h{};
+        h.id = 600;
+        h.entry_count = 3;
+        playgta6::GpuBindGroupLayoutEntry e[3]{};
+        e[0].binding = 0;
+        e[0].visibility = 0x2u;  // Fragment
+        e[0].type = 2;           // Texture
+        e[0].binding_type = 0;   // Float
+        e[0].view_dimension = 5; // CubeArray
+        e[0].storage_format = cah::kCubeArrayHeapStorageFormatTag;
+        e[1].binding = 1;
+        e[1].visibility = 0x2u;  // Fragment
+        e[1].type = 0;           // Buffer
+        e[1].binding_type = 2;   // ReadOnlyStorage
+        e[1].view_dimension = cah::kCubeArrayLutViewDimTag;
+        e[2].binding = 2;
+        e[2].visibility = 0x2u;  // Fragment
+        e[2].type = 1;           // Sampler
+        e[2].binding_type = 0;   // Filtering
+        std::vector<uint8_t> pkt(sizeof h + sizeof e);
+        std::memcpy(pkt.data(), &h, sizeof h);
+        std::memcpy(pkt.data() + sizeof h, e, sizeof e);
+        setup.emit_packet(playgta6::GpuOpcode::CreateBindGroupLayout, pkt.data(), pkt.size());
+
+        playgta6::GpuCreatePipelineLayoutPayload plh{};
+        plh.id = 601;
+        plh.bind_group_layout_count = 1;
+        uint32_t bgl_id = 600;
+        std::vector<uint8_t> plp(sizeof plh + sizeof bgl_id);
+        std::memcpy(plp.data(), &plh, sizeof plh);
+        std::memcpy(plp.data() + sizeof plh, &bgl_id, sizeof bgl_id);
+        setup.emit_packet(playgta6::GpuOpcode::CreatePipelineLayout, plp.data(), plp.size());
+
+        // Create BindGroup 602 BEFORE rendering tex 500 or uploading tex 501.
+        playgta6::GpuCreateBindGroup2Payload bgh{};
+        bgh.id = 602;
+        bgh.layout_id = 600;
+        bgh.entry_count = 3;
+        playgta6::GpuBindGroupEntry2 bge[3]{};
+        bge[0].binding = 0;
+        bge[0].resource_type = 1;
+        bge[0].resource_id = 0;
+        bge[1].binding = 1;
+        bge[1].resource_type = 0;
+        bge[1].resource_id = 0;
+        bge[2].binding = 2;
+        bge[2].resource_type = 2;
+        bge[2].resource_id = 510;
+        std::vector<uint8_t> bgp(sizeof bgh + sizeof bge);
+        std::memcpy(bgp.data(), &bgh, sizeof bgh);
+        std::memcpy(bgp.data() + sizeof bgh, bge, sizeof bge);
+        setup.emit_packet(playgta6::GpuOpcode::CreateBindGroup2, bgp.data(), bgp.size());
+    }
+
+    // Fullscreen shader: left half (x < 32) samples slot 3 (tex 500); right half (x >= 32) samples slot 7 (tex 501).
+    static constexpr const char* kVs = R"(
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+)";
+    static constexpr const char* kFs = R"(
+@group(0) @binding(0) var cube_arr: texture_cube_array<f32>;
+@group(0) @binding(1) var<storage, read> cube_lut: array<u32>;
+@group(0) @binding(2) var cube_samp: sampler;
+@fragment fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let slot = select(7u, 3u, pos.x < 32.0);
+    let layer = cube_lut[slot];
+    if (layer == 0xffffffffu) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    let c = textureSampleLevel(cube_arr, cube_samp, vec3<f32>(1.0, 0.0, 0.0), layer, 0.0);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+)";
+    emit_shader(setup, 610, 0, kVs);
+    emit_shader(setup, 611, 1, kFs);
+    {
+        playgta6::GpuCreateRenderPipeline2Payload rp{};
+        rp.id = 612;
+        rp.pipeline_layout_id = 601;
+        rp.vs_module_id = 610;
+        rp.fs_module_id = 611;
+        rp.key.color_target_count = 1;
+        rp.key.color_targets[0].format = 27;  // bgra8unorm
+        rp.key.color_targets[0].write_mask = 0x0f;
+        rp.key.primitive.topology = 0;
+        rp.key.multisample.count = 1;
+        rp.key.multisample.mask = 0xffffffffu;
+        setup.emit_packet(playgta6::GpuOpcode::CreateRenderPipeline2, &rp, sizeof rp);
+    }
+    run_enc(*ex, setup);
+
+    auto encode_frame = [&](float c500_r, float c500_g, float c500_b, uint32_t rgb9e5_word) {
+        playgta6::gpu::CommandEncoder f;
+        f.begin_frame();
+        // 1. Render-pass clear of tex 500 face 0 (+X).
+        playgta6::GpuBeginRenderPassPayload cube_pass{};
+        cube_pass.color_count = 1;
+        cube_pass.color[0].texture_id = 500;
+        cube_pass.color[0].view.format = 40;
+        cube_pass.color[0].view.dimension = 2;  // 2D slice
+        cube_pass.color[0].view.base_mip_level = 0;
+        cube_pass.color[0].view.mip_level_count = 1;
+        cube_pass.color[0].view.base_array_layer = 0;
+        cube_pass.color[0].view.array_layer_count = 1;
+        cube_pass.color[0].load_op = static_cast<uint8_t>(playgta6::GpuLoadOp::Clear);
+        cube_pass.color[0].store_op = static_cast<uint8_t>(playgta6::GpuStoreOp::Store);
+        cube_pass.color[0].clear_value[0] = c500_r;
+        cube_pass.color[0].clear_value[1] = c500_g;
+        cube_pass.color[0].clear_value[2] = c500_b;
+        cube_pass.color[0].clear_value[3] = 1.0f;
+        f.emit_packet(playgta6::GpuOpcode::BeginRenderPass, &cube_pass, sizeof cube_pass);
+        f.emit_packet(playgta6::GpuOpcode::EndRenderPass, nullptr, 0);
+
+        // 2. Upload packed R9G9B9E5_SHAREDEXP into tex 501 face 0 (+X).
+        std::vector<uint32_t> face_words(16u * 16u, rgb9e5_word);
+        f.write_texture(501, 0, 0, 0, 0, 16, 16, 1, 16u * 4u, 16u, face_words.data(),
+                        static_cast<uint32_t>(face_words.size() * 4u));
+
+        // 3. Draw fullscreen triangle onto swapchain using cached BindGroup 602.
+        const auto bp = make_swapchain_clear_pass(27, 0.0f, 0.0f, 0.0f, 1.0f);
+        f.emit_packet(playgta6::GpuOpcode::BeginRenderPass, &bp, sizeof bp);
+        f.set_pipeline(612);
+        playgta6::GpuSetBindGroup2Payload sbg{};
+        sbg.group_index = 0;
+        sbg.bind_group_id = 602;
+        f.emit_packet(playgta6::GpuOpcode::SetBindGroup2, &sbg, sizeof sbg);
+        f.draw(3, 1, 0, 0);
+        f.emit_packet(playgta6::GpuOpcode::EndRenderPass, nullptr, 0);
+        f.present();
+        CHECK(run_enc(*ex, f) == 1);
+    };
+
+    // Frame 1: tex 500 = (0.25, 0.5, 1.0); tex 501 RGB9E5 exp=15 (scale 2^-9), mant=(256, 128, 64) -> (0.5, 0.25, 0.125).
+    // px_near expects BGRA byte order (b, g, r, a).
+    const uint32_t rgb9e5_f1 = (15u << 27) | (64u << 18) | (128u << 9) | 256u;
+    encode_frame(0.25f, 0.5f, 1.0f, rgb9e5_f1);
+    {
+        ne::FrameImage img;
+        CHECK(ex->read_last_frame(&img, &error));
+        CHECK(px_near(img, 16, 32, 255, 128, 64, 255, 3));   // tex 500 rendered cubemap (RGB 64,128,255 -> BGRA 255,128,64)
+        CHECK(px_near(img, 48, 32, 32, 64, 128, 255, 3));    // tex 501 unpacked RGB9E5 cubemap (RGB 128,64,32 -> BGRA 32,64,128)
+    }
+
+    // Frame 2: Re-render tex 500 to (1.0, 0.5, 0.125) & update tex 501 to (0.125, 0.75, 0.5)
+    // WITHOUT recreating BindGroup 602 — verifies live in-place encoder-ordered refresh!
+    const uint32_t rgb9e5_f2 = (15u << 27) | (256u << 18) | (384u << 9) | 64u;
+    encode_frame(1.0f, 0.5f, 0.125f, rgb9e5_f2);
+    {
+        ne::FrameImage img;
+        CHECK(ex->read_last_frame(&img, &error));
+        CHECK(px_near(img, 16, 32, 32, 128, 255, 255, 3));   // tex 500 updated on Frame 2 (RGB 255,128,32 -> BGRA 32,128,255)
+        CHECK(px_near(img, 48, 32, 128, 191, 32, 255, 3));   // tex 501 updated on Frame 2 (RGB 32,191,128 -> BGRA 128,191,32)
+    }
+
+    CHECK(ex->stats().device_errors == 0);
+    CHECK(ex->stats().packet_errors == 0);
+    CHECK(ex->stats().device_lost == 0);
+    cah::CubeHeapRegistry::global().reset();
+}
 #endif
 
 }  // namespace
@@ -455,6 +704,7 @@ int main() {
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
     test_native_exec_helpers();
     test_native_dawn_gpu_features_and_srgb_blit();
+    test_cube_array_pack_model_and_live_refresh_on_warp();
 #endif
     if (g_failures != 0) {
         std::fprintf(stderr, "FAILED: %d check(s)\n", g_failures);
