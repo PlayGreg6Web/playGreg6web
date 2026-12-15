@@ -250,11 +250,14 @@ wgpu::ShaderModule NativeExecutor::Impl::replay_module(ReplayRun& run, const Rep
         text = m.text;
     }
     text = dawn_wgsl(text);  // as the title's creations hand it to Dawn: the same module in Dawn's cache
+    const uint64_t reserve = tint_peak_estimate(text.size());
+    if (run.stop.load() || !acquire_compile_budget(reserve)) return nullptr;
     wgpu::ShaderSourceWGSL wgsl{};
     wgsl.code = {text.data(), text.size()};
     wgpu::ShaderModuleDescriptor desc{};
     desc.nextInChain = &wgsl;
     wgpu::ShaderModule sm = device.CreateShaderModule(&desc);
+    g_budget.release(reserve);
     if (!sm) return nullptr;
     std::lock_guard<std::mutex> lock(run.mu);
     return run.modules.try_emplace(m.key, sm).first->second;

@@ -220,42 +220,73 @@ private:
 
 // Dawn's default AsyncWorkerThreadPool has 2 worker threads:
 //   - >= 512 KiB ("giant") DXC compiles are capped at 1 in flight (`kMaxGiantCompilesInflight`)
-//     while any hot < 512 KiB pipeline is waiting, so Dawn's 2nd worker thread stays free for
-//     hot sub-giant shaders and fast/blob-cached pipelines (#3380).
+//     while any hot < 512 KiB pipeline is deferred (ready, queued, or pending), so Dawn's 2nd
+//     worker thread stays free for hot sub-giant shaders and fast/blob-cached pipelines (#3380).
 //   - When zero hot < 512 KiB pipelines are waiting, let Dawn's 2nd worker thread help drain
-//     queued >= 512 KiB deferred-lighting shaders (`kMaxGiantCompilesWhenIdle`) instead of
-//     sitting idle (#3380).
+//     queued >= 512 KiB deferred-lighting shaders (`kMaxGiantCompilesWhenIdle` = 2) instead of
+//     sitting idle, NEVER > 2 because queueing 3-4 giants into a 2-thread FIFO adds 0 parallelism
+//     while causing FIFO head-of-line starvation and 40 GiB DXC host-RAM spikes (#3380).
 constexpr uint32_t kMaxHugeCompilesInflight = 2u;
 constexpr uint32_t kMaxGiantCompilesInflight = 1u;
 constexpr uint32_t kMaxGiantCompilesWhenIdle = 2u;
-constexpr uint32_t kMaxScaledHeavyCompiles = 4u;
+constexpr uint32_t kMaxHotAsyncPipelinesInflight = 4u;
+constexpr uint32_t kMaxColdAsyncPipelinesInflight = 2u;
 inline constexpr uint32_t effective_giant_compile_cap(bool has_hot_sub_giant) noexcept {
     return has_hot_sub_giant ? kMaxGiantCompilesInflight : kMaxGiantCompilesWhenIdle;
 }
 
-// Scales hot giant (>= 512 KiB) DXC concurrency with `gate_cap` (compile_cap) when no hot
-// sub-giant pipelines are waiting, reserving at least 2 gate slots for shader-module workers and
-// newly arriving small shaders so demanded lighting/volumetric compute shaders drain rapidly
-// without causing compile_slot_timeouts or exceeding host RAM (#3380).
+// Bounds concurrent hot giant (>= 512 KiB) DXC compiles to Dawn's 2-thread AsyncWorkerThreadPool:
+// 1 while any hot < 512 KiB pipeline is waiting (or on tiny gate_cap <= 2), at most 2 when idle.
 inline constexpr uint32_t effective_giant_compile_cap_for_gate(bool has_hot_sub_giant, uint32_t gate_cap) noexcept {
     if (has_hot_sub_giant) return kMaxGiantCompilesInflight;
-    if (gate_cap == 0u || gate_cap <= 4u) return kMaxGiantCompilesWhenIdle;
-    const uint32_t scaled = gate_cap - 2u;
-    return scaled > kMaxScaledHeavyCompiles
-               ? kMaxScaledHeavyCompiles
-               : (scaled < kMaxGiantCompilesWhenIdle ? kMaxGiantCompilesWhenIdle : scaled);
+    if (gate_cap > 0u && gate_cap <= 2u) return kMaxGiantCompilesInflight;
+    return kMaxGiantCompilesWhenIdle;
 }
 
-// Scales hot huge (>= 128 KiB) DXC concurrency with `gate_cap` when no hot small (< 128 KiB)
-// pipelines are waiting; cold huge pipelines remain capped at 1.
+// Bounds concurrent huge (>= 128 KiB) DXC compiles to Dawn's 2-thread AsyncWorkerThreadPool:
+// cold huge pipelines stay at 1; hot huge pipelines stay at 1 while any hot < 128 KiB pipeline
+// is waiting (keeping Dawn's 2nd worker thread open for fast G-buffer/mesh/compute shaders), and
+// expand to 2 when no hot < 128 KiB pipeline is waiting (unless gate_cap <= 2).
 inline constexpr uint32_t effective_huge_compile_cap_for_gate(bool want_hot, bool has_hot_small,
                                                               uint32_t gate_cap) noexcept {
     if (!want_hot) return 1u;
-    if (has_hot_small || gate_cap == 0u || gate_cap <= 4u) return kMaxHugeCompilesInflight;
-    const uint32_t scaled = gate_cap - 2u;
-    return scaled > kMaxScaledHeavyCompiles
-               ? kMaxScaledHeavyCompiles
-               : (scaled < kMaxHugeCompilesInflight ? kMaxHugeCompilesInflight : scaled);
+    if (has_hot_small) return 1u;
+    if (gate_cap > 0u && gate_cap <= 2u) return 1u;
+    return kMaxHugeCompilesInflight;
+}
+
+// Maximum concurrent async pipelines submitted into Dawn's 2-thread pool for a given `gate_cap`
+// and `shader_worker_threads`. Reserves `min(shader_worker_threads, gate_cap / 2)` slots inside
+// `CompileGate` for Tint shader-module workers so they never stall on `compile_slot_timeouts`,
+// and caps cold pipeline depth at 2 so Dawn's FIFO stays shallow and never starves newly-hot
+// shaders (#3380). Returns 0 when `gate_cap == 0` (unbounded).
+inline constexpr uint32_t effective_async_pipeline_cap(uint32_t gate_cap, uint32_t shader_worker_threads,
+                                                       bool want_hot) noexcept {
+    if (gate_cap == 0u) return 0u;
+    const uint32_t half_gate = gate_cap / 2u;
+    const uint32_t shader_reserve = shader_worker_threads < half_gate ? shader_worker_threads : half_gate;
+    const uint32_t avail = gate_cap > shader_reserve ? (gate_cap - shader_reserve) : 1u;
+    const uint32_t limit = want_hot ? kMaxHotAsyncPipelinesInflight : kMaxColdAsyncPipelinesInflight;
+    return avail < limit ? avail : limit;
+}
+
+// Three-tier priority ordering for hot deferred pipelines / shader-worker kicks:
+//   Tier 0 (< huge_bytes, < 128 KiB): shortest-job-first (fast shaders clear in milliseconds).
+//   Tier 1 (huge_bytes..giant_bytes, 128..512 KiB G-buffer/mesh): highest hot_hits first, then shortest.
+//   Tier 2 (>= giant_bytes, >= 512 KiB lighting/volumetrics): highest hot_hits first, then shortest.
+inline constexpr int deferred_size_tier(uint64_t bytes, uint64_t huge_bytes, uint64_t giant_bytes) noexcept {
+    if (bytes < huge_bytes) return 0;
+    if (bytes < giant_bytes) return 1;
+    return 2;
+}
+
+inline constexpr bool deferred_hot_precedes(uint64_t a_bytes, uint32_t a_hits, uint64_t b_bytes, uint32_t b_hits,
+                                            uint64_t huge_bytes, uint64_t giant_bytes) noexcept {
+    const int ta = deferred_size_tier(a_bytes, huge_bytes, giant_bytes);
+    const int tb = deferred_size_tier(b_bytes, huge_bytes, giant_bytes);
+    if (ta != tb) return ta < tb;
+    if (ta > 0 && a_hits != b_hits) return a_hits > b_hits;
+    return a_bytes < b_bytes;
 }
 
 }  // namespace playgta6::gpu::native_exec

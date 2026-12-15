@@ -414,20 +414,31 @@ void test_indirect_split_selective_and_bogus_guard() {
     split::reset_for_testing();
 }
 
-// 3. Giant/huge compute compile concurrency scaling and ShaderWorkers hot priority queue.
+// 3. Giant/huge compute compile concurrency bounds, shader-worker gate reservation, and hot priority queue.
 void test_giant_compute_unstarving_and_hot_worker_priority() {
-    // Compile cap scaling reserves >= 2 slots on gate_cap >= 6 and stays conservative on <= 4.
+    // Giant/huge DXC caps never exceed Dawn's 2-thread AsyncWorkerThreadPool (avoiding FIFO
+    // head-of-line blocking and 40 GiB DXC host-RAM spikes) and drop to 1 while hot smaller
+    // shaders wait so Dawn's 2nd worker thread stays free for hot G-buffer/mesh/compute work.
     CHECK(ne::effective_giant_compile_cap_for_gate(true, 6u) == 1u);
     CHECK(ne::effective_giant_compile_cap_for_gate(false, 0u) == 2u);
+    CHECK(ne::effective_giant_compile_cap_for_gate(false, 2u) == 1u);
     CHECK(ne::effective_giant_compile_cap_for_gate(false, 4u) == 2u);
-    CHECK(ne::effective_giant_compile_cap_for_gate(false, 6u) == 4u);
-    CHECK(ne::effective_giant_compile_cap_for_gate(false, 8u) == 4u);
+    CHECK(ne::effective_giant_compile_cap_for_gate(false, 6u) == 2u);
+    CHECK(ne::effective_giant_compile_cap_for_gate(false, 8u) == 2u);
 
     CHECK(ne::effective_huge_compile_cap_for_gate(false, false, 8u) == 1u);
-    CHECK(ne::effective_huge_compile_cap_for_gate(true, true, 8u) == 2u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, true, 8u) == 1u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 2u) == 1u);
     CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 4u) == 2u);
-    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 6u) == 4u);
-    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 8u) == 4u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 6u) == 2u);
+    CHECK(ne::effective_huge_compile_cap_for_gate(true, false, 8u) == 2u);
+
+    // Async pipeline submission reserves slots in CompileGate for shader_workers (no slot timeouts)
+    // and keeps cold prewarm depth shallow (<= 2) so newly-hot shaders never starve.
+    CHECK(ne::effective_async_pipeline_cap(6u, 2u, true) == 4u);
+    CHECK(ne::effective_async_pipeline_cap(6u, 2u, false) == 2u);
+    CHECK(ne::effective_async_pipeline_cap(4u, 2u, true) == 2u);
+    CHECK(ne::effective_async_pipeline_cap(4u, 2u, false) == 2u);
 
     // ShaderWorkers drains priority=true (hot) jobs strictly ahead of queued cold jobs.
     ne::ShaderWorkers workers;

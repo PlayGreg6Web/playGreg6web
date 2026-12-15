@@ -956,7 +956,7 @@ struct SourceInfo {
     enum class Kind : uint8_t {
         Table, RootConstants, RootDescriptor, StaticSampler, SamplerHeap, ResourceHeap, InlineSampler,
         CbvIndexedSamplerHeap, CbvIndexedResourceHeap, LaneIndexedSamplerHeap, LaneIndexedResourceHeap,
-        Unresolved, RtArena, RoPack, StSpill, DynHeap
+        Unresolved, RtArena, RoPack, StSpill, DynHeap, CubeArrayLut
     } kind = Kind::Table;
     uint32_t dyn_heap_part = 0;  // DynHeap: 0 meta, 1 arena, 2 ctx
 };
@@ -969,12 +969,12 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
     const bool cbv_s = has(src, "cbv_indexed_sampler_heap"), cbv_r = has(src, "cbv_indexed_resource_heap");
     const bool lane_s = has(src, "lane_indexed_sampler_heap"), lane_r = has(src, "lane_indexed_resource_heap");
     const bool inline_s = has(src, "inline_sampler"), unresolved = has(src, "unresolved"), rt_arena = has(src, "rt_arena");
-    const bool ro_pack = has(src, "ro_pack"), st_spill = has(src, "st_spill");
+    const bool ro_pack = has(src, "ro_pack"), st_spill = has(src, "st_spill"), cube_array_lut = has(src, "cube_array_lut");
     const bool static_s = has(src, "static_sampler"), user_sgpr = has(src, "user_sgpr"), table_off = has(src, "table_byte_offset");
     const bool root_c = has(src, "root_constants"), root_d = has(src, "root_descriptor");
 
     if (sampler_heap && resource_heap) fail("binding source cannot define both sampler_heap and resource_heap", path);
-    const bool v2v3 = cbv_s || cbv_r || lane_s || lane_r || unresolved || rt_arena || ro_pack || st_spill;
+    const bool v2v3 = cbv_s || cbv_r || lane_s || lane_r || unresolved || rt_arena || ro_pack || st_spill || cube_array_lut;
 
     const Json* rh = src.get("resource_heap");
     if (resource_heap && rh->t == Json::T::Bool && rh->b) {
@@ -1001,7 +1001,7 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
     if (cbv_s || cbv_r) {
         if (cbv_s && cbv_r) fail("binding source cannot define both cbv_indexed_sampler_heap and cbv_indexed_resource_heap", path);
         const char* key = cbv_s ? "cbv_indexed_sampler_heap" : "cbv_indexed_resource_heap";
-        if (lane_s || lane_r || inline_s || unresolved || rt_arena || ro_pack || st_spill || static_s || user_sgpr || table_off || root_c || root_d)
+        if (lane_s || lane_r || inline_s || unresolved || rt_arena || ro_pack || st_spill || cube_array_lut || static_s || user_sgpr || table_off || root_c || root_d)
             fail(std::string(key) + " source cannot be combined with other binding source fields", path);
         const Json* b = src.get(key);
         const std::string bp = path + "." + key;
@@ -1014,7 +1014,7 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
     if (lane_s || lane_r) {
         if (lane_s && lane_r) fail("binding source cannot define both lane_indexed_sampler_heap and lane_indexed_resource_heap", path);
         const char* key = lane_s ? "lane_indexed_sampler_heap" : "lane_indexed_resource_heap";
-        if (inline_s || unresolved || rt_arena || ro_pack || st_spill || static_s || user_sgpr || table_off || root_c || root_d)
+        if (inline_s || unresolved || rt_arena || ro_pack || st_spill || cube_array_lut || static_s || user_sgpr || table_off || root_c || root_d)
             fail(std::string(key) + " source cannot be combined with other binding source fields", path);
         const Json* b = src.get(key);
         const std::string bp = path + "." + key;
@@ -1028,7 +1028,7 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
         return {lane_s ? K::LaneIndexedSamplerHeap : K::LaneIndexedResourceHeap};
     }
     if (inline_s) {
-        if (unresolved || rt_arena || ro_pack || st_spill || static_s || user_sgpr || table_off || root_c || root_d)
+        if (unresolved || rt_arena || ro_pack || st_spill || cube_array_lut || static_s || user_sgpr || table_off || root_c || root_d)
             fail("inline_sampler source cannot be combined with other binding source fields", path);
         const Json* in = src.get("inline_sampler");
         const std::string ip = path + ".inline_sampler";
@@ -1041,25 +1041,34 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
         return {K::InlineSampler};
     }
     if (rt_arena) {
-        if (unresolved || ro_pack || st_spill || static_s || user_sgpr || table_off || root_c || root_d)
+        if (unresolved || ro_pack || st_spill || cube_array_lut || static_s || user_sgpr || table_off || root_c || root_d)
             fail("rt_arena source cannot be combined with other binding source fields", path);
         const Json* v = src.get("rt_arena");
         if (!(v->t == Json::T::Bool && v->b)) fail("rt_arena source must be true", path + ".rt_arena");
         return {K::RtArena};
     }
     if (ro_pack) {
-        if (st_spill || unresolved || static_s || user_sgpr || table_off || root_c || root_d)
+        if (st_spill || cube_array_lut || unresolved || static_s || user_sgpr || table_off || root_c || root_d)
             fail("ro_pack source cannot be combined with other binding source fields", path);
         const Json* v = src.get("ro_pack");
         if (!(v->t == Json::T::Bool && v->b)) fail("ro_pack source must be true", path + ".ro_pack");
         return {K::RoPack};
     }
     if (st_spill) {
-        if (unresolved || static_s || user_sgpr || table_off || root_c || root_d)
+        if (cube_array_lut || unresolved || static_s || user_sgpr || table_off || root_c || root_d)
             fail("st_spill source cannot be combined with other binding source fields", path);
         const Json* v = src.get("st_spill");
         if (!(v->t == Json::T::Bool && v->b)) fail("st_spill source must be true", path + ".st_spill");
         return {K::StSpill};
+    }
+    if (cube_array_lut) {
+        if (src.o.size() != 1)
+            fail("cube_array_lut source cannot be combined with other binding source fields", path);
+        const Json* v = src.get("cube_array_lut");
+        if (!(v->t == Json::T::Bool && v->b)) fail("cube_array_lut source must be true", path + ".cube_array_lut");
+        if (!binding_kind.empty() && binding_kind != "read_only_storage")
+            fail("cube_array_lut must stand alone on read_only_storage", path);
+        return {K::CubeArrayLut};
     }
     if (has(src, "dyn_heap")) {
         const Json* v = src.get("dyn_heap");
@@ -1371,6 +1380,9 @@ inline void parse_single_sidecar_stage_into(
                 fail("a dyn_heap binding must be group 3, binding 24 (meta), 25 (arena) or 26 (ctx)", bp);
             if (sb.kind != (si.dyn_heap_part == 2 ? "uniform" : "read_only_storage"))
                 fail("a dyn_heap meta / arena binding is read_only_storage, ctx is uniform", bp + ".kind");
+        } else if (si.kind == SourceInfo::Kind::CubeArrayLut) {
+            if (sb.kind != "read_only_storage")
+                fail("a cube_array_lut binding must have kind \"read_only_storage\"", bp + ".kind");
         }
 
         const Json* mbs = first_defined(b.get("min_binding_size_bytes"), b.get("minBindingSizeBytes"));

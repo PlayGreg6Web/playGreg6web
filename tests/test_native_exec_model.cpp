@@ -42,6 +42,7 @@
 #include "gpu/native_exec/view_alias_model.h"
 #include "gpu/native_exec/m2_model.h"
 #include "gpu/native_exec/present_model.h"
+#include "gpu/native_exec/reflection_model.h"
 #include "gpu/native_exec/reorder_window_model.h"
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
@@ -4042,6 +4043,30 @@ void test_compile_cap_model() {
     CHECK(effective_giant_compile_cap(/*has_hot_sub_giant=*/true) == kMaxGiantCompilesInflight);
     CHECK(effective_giant_compile_cap(/*has_hot_sub_giant=*/false) == kMaxGiantCompilesWhenIdle);
     CHECK(kMaxGiantCompilesWhenIdle == kMaxHugeCompilesInflight);
+    CHECK(effective_giant_compile_cap_for_gate(/*has_hot_sub_giant=*/true, 6u) == 1u);
+    CHECK(effective_giant_compile_cap_for_gate(/*has_hot_sub_giant=*/false, 2u) == 1u);
+    CHECK(effective_giant_compile_cap_for_gate(/*has_hot_sub_giant=*/false, 4u) == 2u);
+    CHECK(effective_giant_compile_cap_for_gate(/*has_hot_sub_giant=*/false, 6u) == 2u);
+    CHECK(effective_giant_compile_cap_for_gate(/*has_hot_sub_giant=*/false, 8u) == 2u);
+    CHECK(effective_huge_compile_cap_for_gate(/*want_hot=*/false, false, 8u) == 1u);
+    CHECK(effective_huge_compile_cap_for_gate(/*want_hot=*/true, /*has_hot_small=*/true, 8u) == 1u);
+    CHECK(effective_huge_compile_cap_for_gate(/*want_hot=*/true, /*has_hot_small=*/false, 6u) == 2u);
+    // Async pipeline cap reserves shader-worker slots inside CompileGate so shader workers never stall.
+    CHECK(effective_async_pipeline_cap(0u, 2u, true) == 0u);
+    CHECK(effective_async_pipeline_cap(6u, 2u, true) == 4u);
+    CHECK(effective_async_pipeline_cap(6u, 2u, false) == 2u);
+    CHECK(effective_async_pipeline_cap(4u, 2u, true) == 2u);
+    CHECK(effective_async_pipeline_cap(4u, 2u, false) == 2u);
+    CHECK(effective_async_pipeline_cap(8u, 2u, true) == 4u);
+    CHECK(effective_async_pipeline_cap(8u, 2u, false) == 2u);
+    CHECK(effective_async_pipeline_cap(2u, 2u, true) == 1u);
+    // 3-tier hot scheduling: <128 KiB shortest-first -> 128..512 KiB by hot_hits desc -> >=512 KiB by hot_hits desc.
+    constexpr uint64_t kH = 128u * 1024u, kG = 512u * 1024u;
+    CHECK(deferred_hot_precedes(35u * 1024u, 1u, 104u * 1024u, 900u, kH, kG));
+    CHECK(deferred_hot_precedes(104u * 1024u, 1u, 154u * 1024u, 971u, kH, kG));
+    CHECK(deferred_hot_precedes(154u * 1024u, 971u, 130u * 1024u, 1u, kH, kG));
+    CHECK(deferred_hot_precedes(210u * 1024u, 1u, 557u * 1024u, 500u, kH, kG));
+    CHECK(deferred_hot_precedes(557u * 1024u, 229u, 523u * 1024u, 152u, kH, kG));
 
     // Builder threads: clamped to the cap, untouched when not bounded.
     CHECK(clamp_to_compile_cap(6, 2) == 2);
@@ -4725,6 +4750,68 @@ void test_mesh_output_gate() {
     CHECK(!gate.draw_blocked(true));
 }
 
+// Standard WebGPU 1.0 IBL cubemap array LUT sidecar source (`"source": {"cube_array_lut": true}`, #3380/#3404).
+void test_reflection_cube_array_lut_sidecar() {
+    const std::string valid_doc = R"({
+        "schema": "playgta6-stage-reflection",
+        "version": 3,
+        "stages": {
+            "0x0032c153d66f94c2": {
+                "stage": "fragment",
+                "entry_point": "fs_main",
+                "bindings": [
+                    {
+                        "group": 0,
+                        "binding": 69,
+                        "name": "tex_ibl_cubes",
+                        "kind": "texture",
+                        "view_dimension": "cube-array",
+                        "sample_type": "float",
+                        "source": {
+                            "lane_indexed_resource_heap": { "max_count": 16, "shift": 0 }
+                        }
+                    },
+                    {
+                        "group": 0,
+                        "binding": 70,
+                        "name": "pg6_cube_lut",
+                        "kind": "read_only_storage",
+                        "min_binding_size_bytes": 4,
+                        "source": { "cube_array_lut": true }
+                    }
+                ]
+            }
+        }
+    })";
+    reflect::ReflectionRegistry reg;
+    const std::string err = reg.load(valid_doc);
+    CHECK(err.empty());
+    CHECK(reg.shader_count() == 1u);
+    const reflect::StageRecord* rec = reg.lookup_hash(0x0032c153d66f94c2ull);
+    CHECK(rec != nullptr && rec->layout_complete);
+    if (rec && !rec->group_layouts.empty()) {
+        bool found_lut = false;
+        for (const auto& le : rec->group_layouts[0]) {
+            if (le.binding == 70u) {
+                found_lut = (le.kind == reflect::LayoutEntryDesc::Kind::Buffer &&
+                             le.buffer_type == 2u &&  // read-only-storage
+                             le.min_binding_size == 4u);
+            }
+        }
+        CHECK(found_lut);
+    }
+
+    // Invalid variants must still be rejected cleanly.
+    const auto expect_fail = [](const std::string& doc) {
+        reflect::ReflectionRegistry r;
+        CHECK(!r.load(doc).empty());
+        CHECK(r.shader_count() == 0u);
+    };
+    expect_fail(R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"read_only_storage","source":{"cube_array_lut":false}}]}}})");
+    expect_fail(R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"read_only_storage","source":{"cube_array_lut":true,"user_sgpr":0}}]}}})");
+    expect_fail(R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cube_array_lut":true}}]}}})");
+}
+
 int main() {
     test_memory_model();
     test_mesh_output_gate();
@@ -4790,6 +4877,7 @@ int main() {
     test_pipeline_replay_model();
     test_pipeline_join_model();
     test_compile_cap_model();
+    test_reflection_cube_array_lut_sidecar();
     test_shader_module_lru();
     test_sample_type_hints();
     test_alias_scratch_urgent_trim();
