@@ -254,8 +254,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "extract_active_shader_hashes failed (exit $LASTEXITCODE)" }
     }
     # Below-normal priority and no start while a perf boot holds the boot lock (tools/build_yield.py).
-    $p = Start-Process -FilePath "python" -ArgumentList (@("`"$(Join-Path $PSScriptRoot "build_yield.py")`"", "run", "--", "cargo") + $cargoArgs) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary
-    if ($p.ExitCode -ne 0) { throw "pack-rdna2 failed (exit $($p.ExitCode))" }
+    # stderr (cargo, the [wgsl-check] report, errors) goes to parts\pack-stderr.log: a child of Start-Process writes past a
+    # caller's *> redirect, so the report lines are echoed from the file.
+    $packStderr = Join-Path $parts "pack-stderr.log"
+    $p = Start-Process -FilePath "python" -ArgumentList (@("`"$(Join-Path $PSScriptRoot "build_yield.py")`"", "run", "--", "cargo") + $cargoArgs) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary -RedirectStandardError $packStderr
+    $packLines = @(Get-Content -LiteralPath $packStderr -ErrorAction SilentlyContinue)
+    $packLines | Where-Object { $_ -match '^(\[wgsl-check\]|\[shader-cache\]|error)' } | ForEach-Object { Write-Host $_ }
+    if ($p.ExitCode -ne 0) { $packLines | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }; throw "pack-rdna2 failed (exit $($p.ExitCode)); stderr: $packStderr" }
     & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --verify-pack $pack
     if ($LASTEXITCODE -ne 0) { throw "stage_reflection_sidecar failed (exit $LASTEXITCODE)" }
     $stampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $pack, "--repo", $repo, "--emit-interstage")
