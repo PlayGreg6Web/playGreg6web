@@ -606,14 +606,15 @@ fn s90_unresolved_reason_covers_all_concrete_failure_categories() {
         );
     }
 
-    // 3. cfg_join_conflict: read-only buffer_load after CFG merge of two distinct table slots.
+    // 3. cfg_join_conflict: read-only buffer_load after CFG merge of a static table slot (`s4+0`)
+    //    with an unknown-pointer load (`s[0:1]+0`), forming an unresolvable `DivergentDesc`.
     {
         let mut w = Vec::new();
         w.push(enc_sopc(0x06, 8, 128)); // s_cmp_eq_u32 s8, 0
         w.push(enc_sopp(0x04, 3)); // s_cbranch_scc0 +3 -> else
         w.extend_from_slice(&enc_smem(0x02, 20, 4 / 2, 0x7D, 0, false, false));
         w.push(enc_sopp(0x02, 2)); // s_branch +2 -> merge
-        w.extend_from_slice(&enc_smem(0x02, 20, 4 / 2, 0x7D, 32, false, false));
+        w.extend_from_slice(&enc_smem(0x02, 20, 0 / 2, 0x7D, 0, false, false));
         w.extend_from_slice(&enc_mubuf(0x0C, 0, false, false, false, 0, 1, 20 / 4, 128));
         w.push(enc_sopp(0x01, 0));
         let out = translate_compute_validated(&w);

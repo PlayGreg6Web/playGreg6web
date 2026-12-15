@@ -21,8 +21,12 @@ use naga::{BinaryOperator, Expression, GlobalVariable, Handle, ImageQuery, MathF
 
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
 
+use super::exec_dataflow::inst_write_effects;
 use super::ir_state::IrEmitter;
-use super::isa_helpers::{ResourceKey, TexDim, checked_sgpr_reg};
+use super::isa_helpers::{
+    ResourceKey, TexDim, checked_sgpr_reg, checked_vgpr_reg, mimg_addr_layout, mtbuf_storage_op,
+    mubuf_is_atomic, mubuf_storage_op,
+};
 
 /// Compact per-shader context carried on `ShaderPlan` and `IrEmitter`.
 #[derive(Debug, Clone, Default)]
@@ -451,6 +455,17 @@ pub(super) fn is_splatted_1ch_store(
     let (mut copy_src, mut clobbered) = ([None::<u16>; 4], [false; 4]);
     for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
         let Some(inst) = active.get(i) else { continue };
+        // Never look past an EXEC mask write or an SGPR overwrite of a tracked copy source.
+        let (writes_exec, sgpr_clobber) = inst_write_effects(inst);
+        if writes_exec
+            || (sgpr_clobber != 0
+                && copy_src
+                    .iter()
+                    .flatten()
+                    .any(|&s| s < 128 && (sgpr_clobber & (1u128 << s)) != 0))
+        {
+            break;
+        }
         // DXC splats 0 or -1 across 4 channels via two `v_lshrrev_b64 v[d], 0, 0|-1` pairs.
         if let Rdna2Detail::Vop3 {
             op: 0x300,
@@ -462,13 +477,19 @@ pub(super) fn is_splatted_1ch_store(
         } = &inst.detail
             && matches!(*src1, 128 | 193)
         {
+            let mut clobbered_src = false;
             for d in [*vdst, vdst.saturating_add(1)] {
                 if d >= vdata && d < vdata + 4 {
                     let ch = usize::from(d - vdata);
                     if !clobbered[ch] && copy_src[ch].is_none() {
                         copy_src[ch] = Some(*src1);
                     }
+                } else if copy_src.iter().any(|&s| s == Some(256u16 + u16::from(d))) {
+                    clobbered_src = true;
                 }
+            }
+            if clobbered_src {
+                break;
             }
             continue;
         }
@@ -506,24 +527,89 @@ pub(super) fn is_splatted_1ch_store(
             }
             continue;
         }
-        let dst = match &inst.detail {
-            Rdna2Detail::Vop1 { vdst, .. }
-            | Rdna2Detail::Vop2 { vdst, .. }
-            | Rdna2Detail::Vop3 { vdst, .. }
-            | Rdna2Detail::Vop3P { vdst, .. }
-            | Rdna2Detail::Ds { vdst, .. }
-            | Rdna2Detail::Flat { vdst, .. } => Some(*vdst),
+        let vgpr_dst_range: Option<(u8, u8)> = match &inst.detail {
+            Rdna2Detail::Vop1 { op, vdst, .. } if !matches!(*op, 0x00 | 0x02 | 0x1B | 0x41) => {
+                Some((*vdst, 1))
+            }
+            Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. } => Some((*vdst, 1)),
+            Rdna2Detail::Vop3 { op, vdst, .. } if *op > 0xFF && !matches!(*op, 0x182 | 0x360) => {
+                let cnt = if matches!(
+                    *op,
+                    0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x280 | 0x2FF..=0x301 | 0x367
+                ) {
+                    2
+                } else {
+                    1
+                };
+                Some((*vdst, cnt))
+            }
+            Rdna2Detail::Vintrp { vdst, .. } => Some((*vdst, 1)),
+            Rdna2Detail::Mimg { op, dmask, d16, glc, vdata: mv, .. } => {
+                let eff = if (*dmask & 0xF) == 0 { 0xF } else { *dmask & 0xF };
+                if *op == 0x0E {
+                    Some((*mv, eff.count_ones() as u8))
+                } else if matches!(*op, 0x0F..=0x1F) {
+                    (*glc).then_some((*mv, eff.count_ones().max(1) as u8))
+                } else if matches!(*op, 0xE6 | 0xE7) {
+                    Some((*mv, 4))
+                } else if let Some(layout) = mimg_addr_layout(*op) && !layout.is_store {
+                    let comps = if layout.is_gather4 { 4 } else { eff.count_ones() };
+                    let cnt = if *d16 { comps.div_ceil(2) } else { comps } as u8;
+                    Some((*mv, cnt))
+                } else {
+                    None
+                }
+            }
+            Rdna2Detail::Mubuf { op, glc, vdata: mv, .. } => {
+                if let Some(buf_op) = mubuf_storage_op(*op) && !buf_op.is_store() {
+                    Some((*mv, buf_op.vdata_count()))
+                } else if *glc && mubuf_is_atomic(*op) {
+                    Some((*mv, if *op >= 0x50 { 2 } else { 1 }))
+                } else {
+                    None
+                }
+            }
+            Rdna2Detail::Mtbuf { op, vdata: mv, .. } => {
+                mtbuf_storage_op(*op)
+                    .filter(|b| !b.is_store())
+                    .map(|b| (*mv, b.vdata_count()))
+            }
+            Rdna2Detail::Flat { op, glc, vdst, .. } => {
+                if matches!(*op, 0x08..=0x0F) {
+                    let cnt = match *op { 0x0D => 2u8, 0x0F => 3, 0x0E => 4, _ => 1 };
+                    Some((*vdst, cnt))
+                } else if *glc && matches!(*op, 0x30..=0x60) {
+                    Some((*vdst, if *op >= 0x50 { 2 } else { 1 }))
+                } else {
+                    None
+                }
+            }
+            Rdna2Detail::Ds { op, vdst, .. } => match *op {
+                0x37 | 0x38 | 0x76 => Some((*vdst, 2)),
+                0xFE => Some((*vdst, 3)),
+                0x77 | 0x78 | 0xFF => Some((*vdst, 4)),
+                0x20..=0x30 | 0x35..=0x3F | 0x55 | 0xA2..=0xA7 | 0xB1..=0xB6 => Some((*vdst, 1)),
+                _ => None,
+            },
             _ => None,
         };
-        if let Some(d) = dst {
-            if copy_src.iter().any(|&s| s == Some(256u16 + u16::from(d))) {
-                break;
-            }
-            if d >= vdata && d < vdata + 4 {
-                let ch = usize::from(d - vdata);
-                if copy_src[ch].is_none() {
-                    clobbered[ch] = true;
+        if let Some((base, cnt)) = vgpr_dst_range {
+            let mut clobbered_src = false;
+            for off in 0..cnt {
+                let Some(d) = checked_vgpr_reg(base, off) else { break };
+                if copy_src.iter().any(|&s| s == Some(256u16 + u16::from(d))) {
+                    clobbered_src = true;
+                    break;
                 }
+                if d >= vdata && d < vdata + 4 {
+                    let ch = usize::from(d - vdata);
+                    if copy_src[ch].is_none() {
+                        clobbered[ch] = true;
+                    }
+                }
+            }
+            if clobbered_src {
+                break;
             }
         }
     }

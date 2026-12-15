@@ -735,6 +735,13 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
                     };
                     state.set_vgpr(*vdst, cls);
                 }
+                0x2FF | 0x300 if *src0 == 128 && *src1 == 128 && literal.is_none() => {
+                    // DXC clears 64-bit VGPR pairs to 0 via `v_lshrrev_b64 v, 0, 0` (float or int).
+                    state.set_vgpr(*vdst, ScalarClass::Zero);
+                    if let Some(hi) = checked_vgpr_reg(*vdst, 1) {
+                        state.set_vgpr(hi, ScalarClass::Zero);
+                    }
+                }
                 _ => {
                     let cls = classify_vop3_fixed(*op, false);
                     state.set_vgpr(*vdst, cls);
@@ -884,6 +891,7 @@ struct SlotEvidence {
     union_dmask: u8,
     store_count: u32,
     d16_count: u32,
+    d16_wide_count: u32,
     splatted_1ch_count: u32,
     float_votes: u32,
     uint_votes: u32,
@@ -935,7 +943,7 @@ fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<StorageFormat> 
     // for provable 32-bit 4-ch integer splats (AMD DXC `RWTexture2D<uint>`).
     if (ev.union_dmask & 0xC) != 0 {
         if ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0
-            && (all_d16 || ev.union_dmask == 0x7 || dim == TexDim::D3)
+            && (ev.d16_wide_count > 0 || ev.union_dmask == 0x7 || dim == TexDim::D3)
         {
             return Some(StorageFormat::Rgba16Float);
         }
@@ -1399,6 +1407,9 @@ pub(super) fn resolve_storage_tex_formats(
                             ev.store_count = ev.store_count.saturating_add(1);
                             if *d16 {
                                 ev.d16_count = ev.d16_count.saturating_add(1);
+                                if (eff_mask & 0xC) != 0 {
+                                    ev.d16_wide_count = ev.d16_wide_count.saturating_add(1);
+                                }
                             }
                             if splatted_1ch {
                                 ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1);

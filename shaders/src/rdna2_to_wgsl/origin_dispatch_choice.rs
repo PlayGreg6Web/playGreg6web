@@ -1163,7 +1163,12 @@ pub(super) fn try_resolve_consumer_choice(
             }
         }
         Rdna2Detail::Mubuf { op, srsrc, .. } | Rdna2Detail::Mtbuf { op, srsrc, .. } => {
-            if collector.out.inst_storage_buf_keys.contains_key(&inst_idx) || collector.out.inst_storage_buf_dispatches.contains_key(&inst_idx) { return; }
+            if collector.out.inst_storage_buf_keys.contains_key(&inst_idx)
+                || collector.out.inst_storage_buf_dispatches.contains_key(&inst_idx)
+                || collector.out.vertex_fetch_vb_slots.contains_key(&inst_idx)
+            {
+                return;
+            }
             let is_mtbuf = matches!(inst.detail, Rdna2Detail::Mtbuf { .. });
             if is_mtbuf && mtbuf_storage_op(*op).is_none() { return; }
             let Some(rsrc_sgpr) = checked_descriptor_sgpr(*srsrc, 4) else { return };
@@ -1177,16 +1182,22 @@ pub(super) fn try_resolve_consumer_choice(
                 if stage == ShaderStage::Vertex && (is_mtbuf || mubuf_storage_op(*op).is_some()) { collector.out.vertex_storage_buf_insts.insert(inst_idx); }
                 return;
             }
-            let supports_multi = if is_mtbuf {
-                mtbuf_storage_op(*op).is_some_and(|b| (!b.is_store() || stage != ShaderStage::Vertex) && !matches!(b, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort))
+            let (supports_multi, is_write) = if is_mtbuf {
+                let op_kind = mtbuf_storage_op(*op);
+                let ok = op_kind.is_some_and(|b| (!b.is_store() || stage != ShaderStage::Vertex) && !matches!(b, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort));
+                (ok, op_kind.is_some_and(StorageBufOpKind::is_store))
             } else {
-                stage != ShaderStage::Vertex && (mubuf_storage_op(*op).is_some_and(|b| matches!(b, StorageBufOpKind::StoreDwords(_))) || mubuf_is_atomic(*op))
+                let op_kind = mubuf_storage_op(*op);
+                let is_atomic = mubuf_is_atomic(*op);
+                let ok = op_kind.is_some_and(|b| (!b.is_store() || stage != ShaderStage::Vertex) && !matches!(b, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort))
+                    || (stage != ShaderStage::Vertex && is_atomic);
+                (ok, op_kind.is_some_and(StorageBufOpKind::is_store) || is_atomic)
             };
-            if !supports_multi || (!is_mtbuf && is_cross_table_only(arms)) { return; }
+            if !supports_multi || (!is_mtbuf && is_write && is_cross_table_only(arms)) { return; }
             if let Some(d) = allocate_choice_dispatch(&set, &extra, inst_idx, choice_pool, cfg, active, collector, cache) {
                 collector.out.inst_storage_buf_dispatches.insert(inst_idx, d);
                 collector.out.inst_storage_buf_unresolved_reasons.remove(&inst_idx);
-                if is_mtbuf && stage == ShaderStage::Vertex { collector.out.vertex_storage_buf_insts.insert(inst_idx); }
+                if stage == ShaderStage::Vertex && (is_mtbuf || mubuf_storage_op(*op).is_some()) { collector.out.vertex_storage_buf_insts.insert(inst_idx); }
             }
         }
         _ => {}

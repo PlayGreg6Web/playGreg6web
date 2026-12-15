@@ -299,8 +299,9 @@ pub(super) fn step_vmem(
                             max_elems,
                             shift,
                             idx_shifted_by_2,
-                        } if (layout.is_store || layout.is_load)
-                            && (2..=MAX_BOUNDED_CBV_HEAP_ELEMS).contains(&max_elems)
+                        } if (((layout.is_store || layout.is_load)
+                            && (2..=MAX_BOUNDED_CBV_HEAP_ELEMS).contains(&max_elems))
+                            || (!layout.is_get_lod && max_elems == 2))
                             && shift < 32 =>
                         {
                             col.direct_descriptor_defs.insert(def_inst_idx);
@@ -328,6 +329,14 @@ pub(super) fn step_vmem(
                                 col.out.inst_storage_tex_dispatches.insert(
                                     inst_idx,
                                     StorageDispatch::BoundedIndexed { choice_id, keys },
+                                );
+                            } else if !layout.is_load && keys.len() == 2 {
+                                col.out.inst_tex_dispatches.insert(
+                                    inst_idx,
+                                    StorageDispatch::TwoWayChoice {
+                                        choice_id,
+                                        keys: [keys[0], keys[1]],
+                                    },
                                 );
                             } else {
                                 col.out.inst_tex_dispatches.insert(
@@ -777,11 +786,15 @@ pub(super) fn step_vmem(
                         user_sgpr,
                         offsets,
                         def_insts,
-                    } if stage != ShaderStage::Vertex
-                        && offsets[0] % 32 == 0
+                    } if offsets[0] % 32 == 0
                         && offsets[1] % 32 == 0
-                        && (mubuf_storage_op(*op).is_some_and(StorageBufOpKind::is_store)
-                            || mubuf_is_atomic(*op)) =>
+                        && (mubuf_storage_op(*op).is_some_and(|b| {
+                            (!b.is_store() || stage != ShaderStage::Vertex)
+                                && !matches!(
+                                    b,
+                                    StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort
+                                )
+                        }) || (stage != ShaderStage::Vertex && mubuf_is_atomic(*op))) =>
                     {
                         let choice_id = col.alloc_two_way_choice(user_sgpr, offsets, def_insts);
                         let keys = [
@@ -798,6 +811,9 @@ pub(super) fn step_vmem(
                             inst_idx,
                             StorageDispatch::TwoWayChoice { choice_id, keys },
                         );
+                        if stage == ShaderStage::Vertex && mubuf_storage_op(*op).is_some() {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
                     }
                     SgprOrigin::TableDescChoice { def_insts, .. } => {
                         col.raw_descriptor_defs.insert(def_insts[0]);
