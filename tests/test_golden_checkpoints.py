@@ -175,6 +175,25 @@ class GoldenCheckpointTests(unittest.TestCase):
         bright = bytes([200, 200, 200] * (32 * 9) + [0, 0, 0] * (32 * 9))
         self.assertFalse(gc.match_golden(bright, g)[0])
 
+    def test_dark_backdrop_and_exposure_rules(self) -> None:
+        n = 32 * 18
+        backdrop = gc.Golden(1, bytes([32, 32, 42] * n))  # flat dark logo backdrop
+        self.assertFalse(gc.match_golden(bytes(n * 3), backdrop)[0])  # black frame: no
+        stars = bytearray([32, 32, 42] * n)
+        for i in range(n // 2 - 3, n // 2 + 3):
+            stars[i * 3 : i * 3 + 3] = bytes([230, 120, 220])  # a few bright pixels: not flat any more
+        self.assertFalse(gc.match_golden(bytes(stars), backdrop)[0])  # plain backdrop golden lacks the logo
+        logo = gc.Golden(1, bytes(stars))
+        self.assertTrue(gc.match_golden(bytes(stars), logo)[0])
+        self.assertFalse(gc.match_golden(bytes([32, 32, 42] * n), logo)[0])  # empty backdrop, logo missing
+        # The same layout at ~60% exposure still matches (corr ~1, large MAD); a different layout does not.
+        layout = bytes(((x * 7 + y * 13) % 200) + 20 for y in range(18) for x in range(32) for _ in range(3))
+        dim = bytes(int(v * 0.6) for v in layout)
+        ok, d, corr = gc.match_golden(dim, gc.Golden(4, layout))
+        self.assertTrue(ok and d > 30 and corr > 0.99)
+        other = bytes(((x * 31 + y * 5) % 200) + 20 for y in range(18) for x in range(32) for _ in range(3))
+        self.assertFalse(gc.match_golden(other, gc.Golden(4, layout))[0])
+
     def test_checkpoint_names(self) -> None:
         self.assertEqual(gc.checkpoint_for_name("1_splash.png"), 1)
         self.assertEqual(gc.checkpoint_for_name("menu-02.png"), 4)

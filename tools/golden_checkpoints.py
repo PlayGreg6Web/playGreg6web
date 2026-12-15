@@ -55,8 +55,14 @@ MATCH_THRESHOLDS: dict[int, tuple[float, float]] = {
     4: (18.0, 0.75),
     5: (30.0, 0.50),
 }
-# Frames this flat cannot be told apart by layout (black / single colour): match on MAD alone.
+# Frames this flat cannot be told apart by layout (black / single colour): match on a tight MAD alone.
 FLAT_LUMA_STD = 3.0
+FLAT_MATCH_MAD = 6.0
+FLAT_EMPTY_STD = 0.5  # below this both sides are one plain colour
+# The same screen at another exposure (e.g. another shader pack / tone map): near-identical layout
+# matches with a much looser MAD; colour/gamma regressions are the audit's other metrics' job.
+SAME_LAYOUT_CORR = 0.95
+SAME_LAYOUT_MAD = 64.0
 
 # Pixel-only world rule (checkpoint 5 without a golden).
 WORLD_MIN_MEAN_LUMA = 12.0
@@ -145,10 +151,14 @@ def match_golden(thumb: bytes, golden: Golden) -> tuple[bool, float, float | Non
     d = mad(thumb, golden.thumb)
     corr = luma_correlation(thumb, golden.thumb)
     mad_max, corr_min = MATCH_THRESHOLDS[golden.checkpoint]
-    ok = d <= mad_max and (corr is None or corr >= corr_min)
     if corr is None:
-        # A flat golden only matches a flat frame (and vice versa): a black golden must not match a menu.
-        ok = ok and _std(_luma(thumb)) < FLAT_LUMA_STD and _std(_luma(golden.thumb)) < FLAT_LUMA_STD
+        # No layout to compare (a black / single-colour side): only a near-identical image matches, so a
+        # black golden never matches a menu and a dark logo backdrop never matches a black frame; the
+        # small content on it (a logo) must be there too, so an empty backdrop does not match either.
+        sa, sb = _std(_luma(thumb)), _std(_luma(golden.thumb))
+        same_spread = max(sa, sb) < FLAT_EMPTY_STD or min(sa, sb) >= 0.5 * max(sa, sb)
+        return d <= FLAT_MATCH_MAD and same_spread, d, corr
+    ok = (d <= mad_max and corr >= corr_min) or (d <= SAME_LAYOUT_MAD and corr >= SAME_LAYOUT_CORR)
     return ok, d, corr
 
 
