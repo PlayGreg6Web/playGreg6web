@@ -15,6 +15,9 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/cmd_encoder.h"
+#include "gpu/cube_array_heap.h"
+#include "gpu/dyn_index_join.h"
 #include "gpu/pipeline_pending_table.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/pipeline_prewarm_host.h"
@@ -43,6 +46,7 @@ bool wait_for_condition(Pred pred, std::chrono::milliseconds bound = std::chrono
     return true;
 }
 
+using namespace playgta6;
 using namespace playgta6::gpu;
 
 struct E {
@@ -1302,6 +1306,660 @@ void test_pending_table() {
     CHECK(t.json(1, [](uint64_t) { return std::string("x"); }).find("\"other\": 2") != std::string::npos);
 }
 
+void test_desc_codec_v4_group3_and_extended_bindings() {
+    // Intern a real joined index chain so encoding/decoding tests content-addressed re-interning.
+    dyn_index::JoinedChain chain{};
+    chain.sampler_heap = false;
+    chain.program.cbv_refs = 1;
+    chain.program.insns = {
+        {dyn_index::Op::Sgpr, 0},
+        {dyn_index::Op::Cbv, 0},
+        {dyn_index::Op::Const, 5},
+        {dyn_index::Op::Shl, 0},
+    };
+    chain.sgprs = {{1, 3}};
+    chain.cbvs = {{d3d12_state::HeapIndexSource::CbRootDescriptor, 0, 0, 0}};
+    const uint32_t chain_id = dyn_index::intern_joined_chain(chain);
+    CHECK(chain_id != 0);
+
+    PrewarmPipelineDesc d;
+    d.kind = kPrewarmKindCompute;
+    d.pack_key0 = 0x72800001ull;
+    d.has_layout = true;
+    d.layout.content_id = 0xAA55;
+
+    // Group 0: cube_array_lut + cube_array texture + extended ShaderBinding fields.
+    bridge::GroupLayoutDesc g0;
+    g0.content_id = 0x1001;
+    {
+        bridge::LayoutBinding b{};
+        b.entry.binding = 0;
+        b.entry.visibility = GpuShaderStageBits::Compute;
+        b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+        b.entry.view_dimension = cube_array_heap::kCubeArrayLutViewDimTag;
+        b.join.binding = 0;
+        b.join.register_class = d3d12_state::DescriptorRangeType::Srv;
+        b.join.shader_register = d3d12_state::kNoIndex;
+        b.join.register_space = d3d12_state::kNoIndex;
+        g0.bindings.push_back(b);
+    }
+    {
+        bridge::LayoutBinding b{};
+        b.entry.binding = 1;
+        b.entry.visibility = GpuShaderStageBits::Compute;
+        b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+        b.entry.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Float);
+        b.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::CubeArray);
+        b.entry.storage_format = cube_array_heap::kCubeArrayHeapStorageFormatTag;
+        b.join.binding = 1;
+        b.join.register_class = d3d12_state::DescriptorRangeType::Srv;
+        b.join.heap = d3d12_state::HeapAccess::Resource;
+        b.join.index_chain = chain_id;
+        g0.bindings.push_back(b);
+    }
+    {
+        bridge::LayoutBinding b{};
+        b.entry.binding = 2;
+        b.entry.visibility = GpuShaderStageBits::Compute;
+        b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::Uniform);
+        b.join.binding = 2;
+        b.join.register_class = d3d12_state::DescriptorRangeType::Cbv;
+        b.join.root_constants = true;
+        b.join.root_constants_dword_offset = 4;
+        b.join.unresolved_reason = 3;
+        g0.bindings.push_back(b);
+    }
+    {
+        bridge::LayoutBinding b{};
+        b.entry.binding = 3;
+        b.entry.visibility = GpuShaderStageBits::Compute;
+        b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+        b.join.binding = 3;
+        b.join.register_class = d3d12_state::DescriptorRangeType::Srv;
+        b.join.allow_any_readonly_buffer = true;
+        b.join.root_len_phase = true;
+        b.join.heap = d3d12_state::HeapAccess::Resource;
+        b.join.heap_index_source = d3d12_state::HeapIndexSource::CbTable;
+        b.join.cb_outer_source = d3d12_state::HeapIndexSource::CbRootDescriptor;
+        b.join.cb_outer_parameter = 2;
+        b.join.cb_outer_table_slot = 5;
+        b.join.cb_outer_byte_offset = 32;
+        b.join.cb_outer_bit_offset = 8;
+        b.join.cb_outer_mask = 0xFFFFu;
+        b.join.cb_outer_stride = 16;
+        b.join.cb_outer_index_parameter = 1;
+        b.join.cb_outer_index_dword = 2;
+        b.join.cb_outer_index_stride = 4;
+        g0.bindings.push_back(b);
+    }
+    d.layout.groups.push_back(g0);
+
+    // First verify standalone v4 binding fields without any runtime group 3 flags.
+    const std::vector<uint8_t> v4_plain = encode_prewarm_pipeline_desc(d);
+    CHECK(v4_plain[0] == kPrewarmDescVersionFullGroup3);
+    PrewarmPipelineDesc v4_plain_back;
+    CHECK(decode_prewarm_pipeline_desc(v4_plain.data(), v4_plain.size(), &v4_plain_back));
+    CHECK(!v4_plain_back.layout.ro_pack && !v4_plain_back.layout.st_spill && !v4_plain_back.layout.dyn_heap &&
+          !v4_plain_back.layout.rt_arena && !v4_plain_back.layout.mesh);
+    CHECK(v4_plain_back.layout.groups.size() == 1 && v4_plain_back.layout.groups[0].bindings.size() == 4);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(std::memcmp(&d.layout.groups[0].bindings[i].entry, &v4_plain_back.layout.groups[0].bindings[i].entry,
+                          sizeof(GpuBindGroupLayoutEntry)) == 0);
+        CHECK(d3d12_state::same_join(d.layout.groups[0].bindings[i].join,
+                                     v4_plain_back.layout.groups[0].bindings[i].join));
+    }
+    CHECK(encode_prewarm_pipeline_desc(v4_plain_back) == v4_plain);
+
+    // Now add ALL runtime group 3 features: rt_arena + ro_pack (+ direct alternates) + st_spill + dyn_heap + mesh.
+    d.layout.rt_arena = true;
+    rt_residency::AddressSource addr{};
+    addr.kind = rt_residency::SourceKind::RootConstants;
+    addr.index = 1;
+    addr.dword = 2;
+    addr.extent = 0x4000;
+    addr.bvh_root = true;
+    d.layout.rt_address_sources = {addr};
+
+    d.layout.ro_pack = true;
+    d.layout.ro_pack_visibility = GpuShaderStageBits::Compute;
+    d.layout.ro_pack_direct = 2;
+    {
+        bridge::LayoutBinding rb{};
+        rb.entry.binding = 0;
+        rb.entry.visibility = GpuShaderStageBits::Compute;
+        rb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        rb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+        rb.join.binding = 0;
+        rb.join.register_class = d3d12_state::DescriptorRangeType::Srv;
+        rb.join.table_parameter = 3;
+        rb.join.table_slot = 7;
+        rb.join.allow_any_readonly_buffer = true;
+        d.layout.ro_pack_entries.push_back(rb);
+    }
+
+    d.layout.st_spill = true;
+    d.layout.st_spill_visibility = GpuShaderStageBits::Compute;
+    {
+        bridge::LayoutBinding sb{};
+        sb.entry.binding = 0;
+        sb.entry.visibility = GpuShaderStageBits::Compute;
+        sb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+        sb.entry.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+        sb.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        sb.entry.storage_format = 18;  // rgba8unorm
+        sb.join.binding = 0;
+        sb.join.register_class = d3d12_state::DescriptorRangeType::Uav;
+        sb.join.table_parameter = 4;
+        sb.join.table_slot = 2;
+        d.layout.st_spill_entries.push_back(sb);
+    }
+
+    d.layout.dyn_heap = true;
+    d.layout.dyn_heap_extra_arenas = 2;
+    d.layout.dyn_heap_arena1 = true;
+
+    d.layout.mesh = true;
+    d.layout.mesh_visibility = GpuShaderStageBits::Compute;
+    d.layout.mesh_binding_type = static_cast<uint8_t>(GpuBufferBindingType::Storage);
+
+    const std::vector<uint8_t> full = encode_prewarm_pipeline_desc(d);
+    CHECK(full[0] == kPrewarmDescVersionFullGroup3);
+    PrewarmPipelineDesc back;
+    CHECK(decode_prewarm_pipeline_desc(full.data(), full.size(), &back));
+    CHECK(back.layout.rt_arena && back.layout.rt_address_sources.size() == 1);
+    CHECK(back.layout.ro_pack && back.layout.ro_pack_visibility == GpuShaderStageBits::Compute &&
+          back.layout.ro_pack_direct == 2 && back.layout.ro_pack_entries.size() == 1);
+    CHECK(d3d12_state::same_join(d.layout.ro_pack_entries[0].join, back.layout.ro_pack_entries[0].join));
+    CHECK(back.layout.st_spill && back.layout.st_spill_visibility == GpuShaderStageBits::Compute &&
+          back.layout.st_spill_entries.size() == 1);
+    CHECK(d3d12_state::same_join(d.layout.st_spill_entries[0].join, back.layout.st_spill_entries[0].join));
+    CHECK(back.layout.dyn_heap && back.layout.dyn_heap_extra_arenas == 2 && back.layout.dyn_heap_arena1);
+    CHECK(back.layout.mesh && back.layout.mesh_visibility == GpuShaderStageBits::Compute &&
+          back.layout.mesh_binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage));
+    CHECK(encode_prewarm_pipeline_desc(back) == full);
+
+    // Every truncation and trailing byte must fail cleanly.
+    for (size_t n = 0; n < full.size(); ++n) {
+        PrewarmPipelineDesc x;
+        CHECK(!decode_prewarm_pipeline_desc(full.data(), n, &x));
+    }
+    {
+        std::vector<uint8_t> extra = full;
+        extra.push_back(0);
+        PrewarmPipelineDesc x;
+        CHECK(!decode_prewarm_pipeline_desc(extra.data(), extra.size(), &x));
+    }
+    // Out-of-range dyn_heap_extra_arenas (last byte of `full`) must be rejected.
+    {
+        std::vector<uint8_t> bad_dyn = full;
+        bad_dyn.back() = 4;
+        PrewarmPipelineDesc x;
+        CHECK(!decode_prewarm_pipeline_desc(bad_dyn.data(), bad_dyn.size(), &x));
+    }
+    // Version 4 without a layout must be rejected.
+    {
+        PrewarmPipelineDesc none;
+        none.kind = kPrewarmKindCompute;
+        none.pack_key0 = 1;
+        std::vector<uint8_t> bad_v4 = encode_prewarm_pipeline_desc(none);
+        bad_v4[0] = kPrewarmDescVersionFullGroup3;
+        PrewarmPipelineDesc x;
+        CHECK(!decode_prewarm_pipeline_desc(bad_v4.data(), bad_v4.size(), &x));
+    }
+}
+
+void test_state_bridge_prewarm_rt_ro_pack_st_spill_dyn_heap_cube_lut() {
+    namespace d3d = d3d12_state;
+    constexpr uint64_t kCsId = 0x728A0001ull;
+    constexpr uint32_t kCsModule = 19;
+    constexpr uint64_t kPackKey = 0x728B0001ull;
+
+    // Build a compute layout combining cube_array_lut + index_chain + rt_arena + ro_pack (+ direct) +
+    // st_spill + dyn_heap (2 extra arenas) — representative of pass 728 / pass 812 RT compute shaders.
+    dyn_index::JoinedChain chain{};
+    chain.program.insns = {{dyn_index::Op::Const, 64}};
+    const uint32_t chain_id = dyn_index::intern_joined_chain(chain);
+    CHECK(chain_id != 0);
+
+    auto make_layout = [&]() {
+        bridge::PipelineLayoutDesc layout{};
+        bridge::GroupLayoutDesc g0{};
+        {
+            bridge::LayoutBinding b{};
+            b.entry.binding = 0;
+            b.entry.visibility = GpuShaderStageBits::Compute;
+            b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+            b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+            b.entry.view_dimension = cube_array_heap::kCubeArrayLutViewDimTag;
+            b.join.binding = 0;
+            b.join.register_class = d3d::DescriptorRangeType::Srv;
+            b.join.shader_register = d3d::kNoIndex;
+            b.join.register_space = d3d::kNoIndex;
+            g0.bindings.push_back(b);
+        }
+        {
+            bridge::LayoutBinding b{};
+            b.entry.binding = 1;
+            b.entry.visibility = GpuShaderStageBits::Compute;
+            b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+            b.entry.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Float);
+            b.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::CubeArray);
+            b.entry.storage_format = cube_array_heap::kCubeArrayHeapStorageFormatTag;
+            b.join.binding = 1;
+            b.join.register_class = d3d::DescriptorRangeType::Srv;
+            b.join.heap = d3d::HeapAccess::Resource;
+            b.join.index_chain = chain_id;
+            g0.bindings.push_back(b);
+        }
+        layout.groups.push_back(std::move(g0));
+        layout.rt_arena = true;
+        rt_residency::AddressSource addr{};
+        addr.kind = rt_residency::SourceKind::RootConstants;
+        addr.index = 0;
+        addr.dword = 0;
+        addr.extent = 4096;
+        layout.rt_address_sources = {addr};
+        layout.ro_pack = true;
+        layout.ro_pack_visibility = GpuShaderStageBits::Compute;
+        layout.ro_pack_direct = 2;
+        {
+            bridge::LayoutBinding rb{};
+            rb.entry.binding = 0;
+            rb.entry.visibility = GpuShaderStageBits::Compute;
+            rb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+            rb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+            rb.join.binding = 0;
+            rb.join.register_class = d3d::DescriptorRangeType::Srv;
+            rb.join.shader_register = 0;
+            rb.join.allow_any_readonly_buffer = true;
+            layout.ro_pack_entries.push_back(rb);
+        }
+        layout.st_spill = true;
+        layout.st_spill_visibility = GpuShaderStageBits::Compute;
+        {
+            bridge::LayoutBinding sb{};
+            sb.entry.binding = 0;
+            sb.entry.visibility = GpuShaderStageBits::Compute;
+            sb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+            sb.entry.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+            sb.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+            sb.entry.storage_format = 18;
+            sb.join.binding = 0;
+            sb.join.register_class = d3d::DescriptorRangeType::Uav;
+            sb.join.shader_register = 0;
+            layout.st_spill_entries.push_back(sb);
+        }
+        layout.dyn_heap = true;
+        layout.dyn_heap_extra_arenas = 2;
+        layout.dyn_heap_arena1 = true;
+        return layout;
+    };
+
+    auto make_rs = []() {
+        d3d::RootSignatureDesc rsd{};
+        d3d::RootParameterDesc p0{};
+        p0.parameter_type = d3d::RootParameterType::Constants32Bit;
+        p0.shader_register = 0;
+        p0.num_32bit_values = 4;
+        p0.shader_visibility = d3d::ShaderVisibility::All;
+        d3d::RootParameterDesc p1{};
+        p1.parameter_type = d3d::RootParameterType::Srv;
+        p1.shader_register = 0;
+        p1.shader_visibility = d3d::ShaderVisibility::All;
+        d3d::RootParameterDesc p2{};
+        p2.parameter_type = d3d::RootParameterType::Uav;
+        p2.shader_register = 0;
+        p2.shader_visibility = d3d::ShaderVisibility::All;
+        rsd.parameters = {p0, p1, p2};
+        d3d::RootSignature rs;
+        CHECK(d3d::RootSignature::build(rsd, &rs).ok());
+        return rs;
+    };
+
+    auto count_opcode = [](const CommandEncoder& enc, GpuOpcode want) {
+        size_t n = 0;
+        const uint8_t* p = enc.data();
+        const uint8_t* end = p + enc.size();
+        while (p + sizeof(GpuPacketHeader) <= end) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, p, sizeof(hdr));
+            if (hdr.opcode == static_cast<uint16_t>(want)) ++n;
+            const size_t pkt_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(hdr.payload_bytes);
+            if (p + pkt_bytes > end) break;
+            p += pkt_bytes;
+        }
+        return n;
+    };
+
+    auto count_compute_for_module = [](const CommandEncoder& enc, uint32_t module_id) {
+        size_t n = 0;
+        const uint8_t* p = enc.data();
+        const uint8_t* end = p + enc.size();
+        while (p + sizeof(GpuPacketHeader) <= end) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, p, sizeof(hdr));
+            const size_t pkt_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(hdr.payload_bytes);
+            if (p + pkt_bytes > end) break;
+            if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::CreateComputePipeline2) &&
+                hdr.payload_bytes >= sizeof(GpuCreateComputePipeline2Payload)) {
+                GpuCreateComputePipeline2Payload cp{};
+                std::memcpy(&cp, p + sizeof(GpuPacketHeader), sizeof(cp));
+                if (cp.cs_module_id == module_id) ++n;
+            }
+            p += pkt_bytes;
+        }
+        return n;
+    };
+
+    auto collect_layout_ids = [](const CommandEncoder& enc, GpuOpcode want) {
+        std::vector<uint32_t> ids;
+        const uint8_t* p = enc.data();
+        const uint8_t* end = p + enc.size();
+        while (p + sizeof(GpuPacketHeader) <= end) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, p, sizeof(hdr));
+            const size_t pkt_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(hdr.payload_bytes);
+            if (p + pkt_bytes > end) break;
+            if (hdr.opcode == static_cast<uint16_t>(want) && hdr.payload_bytes >= sizeof(uint32_t)) {
+                uint32_t id = 0;
+                std::memcpy(&id, p + sizeof(GpuPacketHeader), sizeof(id));
+                ids.push_back(id);
+            }
+            p += pkt_bytes;
+        }
+        return ids;
+    };
+
+    auto collect_group3_bindings = [](const CommandEncoder& enc) {
+        std::vector<uint32_t> bindings;
+        const uint8_t* p = enc.data();
+        const uint8_t* end = p + enc.size();
+        uint32_t group3_bgl_id = 0;
+        // First find the 4th bind group layout id from CreatePipelineLayout.
+        while (p + sizeof(GpuPacketHeader) <= end) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, p, sizeof(hdr));
+            const size_t pkt_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(hdr.payload_bytes);
+            if (p + pkt_bytes > end) break;
+            if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::CreatePipelineLayout) &&
+                hdr.payload_bytes >= sizeof(GpuCreatePipelineLayoutPayload) + 4 * sizeof(uint32_t)) {
+                GpuCreatePipelineLayoutPayload pl{};
+                std::memcpy(&pl, p + sizeof(GpuPacketHeader), sizeof(pl));
+                if (pl.bind_group_layout_count == 4) {
+                    std::memcpy(&group3_bgl_id,
+                                p + sizeof(GpuPacketHeader) + sizeof(pl) + 3 * sizeof(uint32_t), sizeof(uint32_t));
+                }
+            }
+            p += pkt_bytes;
+        }
+        if (group3_bgl_id == 0) return bindings;
+        p = enc.data();
+        while (p + sizeof(GpuPacketHeader) <= end) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, p, sizeof(hdr));
+            const size_t pkt_bytes = sizeof(GpuPacketHeader) + static_cast<size_t>(hdr.payload_bytes);
+            if (p + pkt_bytes > end) break;
+            if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::CreateBindGroupLayout) &&
+                hdr.payload_bytes >= sizeof(GpuCreateBindGroupLayoutPayload)) {
+                GpuCreateBindGroupLayoutPayload bgl{};
+                std::memcpy(&bgl, p + sizeof(GpuPacketHeader), sizeof(bgl));
+                if (bgl.id == group3_bgl_id) {
+                    for (uint32_t i = 0; i < bgl.entry_count; ++i) {
+                        GpuBindGroupLayoutEntry e{};
+                        std::memcpy(&e, p + sizeof(GpuPacketHeader) + sizeof(bgl) + i * sizeof(e), sizeof(e));
+                        bindings.push_back(e.binding);
+                    }
+                }
+            }
+            p += pkt_bytes;
+        }
+        return bindings;
+    };
+
+    const auto resolver = [](uint32_t m) { return m == kCsModule ? kPackKey : 0ull; };
+    const d3d::RootSignature rs = make_rs();
+
+    // Run 1: Title records the compute pipeline with full RT + ro_pack + st_spill + dyn_heap + cube_array_lut.
+    pipeline_prewarm().reset();
+    {
+        d3d::DescriptorHeapRegistry heaps;
+        bridge::BridgeOptions opts{};
+        opts.rt_enabled = true;
+        bridge::StateBridgeDevice dev(heaps, opts);
+        dev.set_module_pack_key_resolver(resolver);
+        dev.set_prewarm_sync(false);
+        dev.register_shader_module(kCsId, kCsModule);
+        dev.register_pipeline_layout(kCsId, 0, make_layout());
+        pso::D3D12ComputePsoDesc cdesc{};
+        cdesc.cs = kCsId;
+        auto pso = dev.create_compute_pipeline_state(cdesc, &rs);
+        CHECK(pso != nullptr);
+        CommandEncoder enc;
+        bridge::CommandListBridge list(dev, enc);
+        CHECK(list.SetComputeRootSignature(&rs) == d3d::Status::Ok);
+        list.SetComputePipelineState(pso.get());
+        list.RtRequireRange(0x1000, 1);
+        list.Dispatch(1, 1, 1);
+        CHECK(count_compute_for_module(enc, kCsModule) == 1);
+    }
+    CHECK(pipeline_prewarm().diagnostics().unrecorded_layout == 0);
+    const std::vector<uint8_t> warm = pipeline_prewarm().save_warm_list();
+
+    // Run 2: Replay warm list on a fresh StateBridgeDevice; title hits the prewarmed pipeline with 0 rebuilds!
+    pipeline_prewarm().reset();
+    CHECK(pipeline_prewarm().load_warm_list(warm.data(), warm.size(), nullptr));
+    PrewarmTask tasks[2] = {};
+    CHECK(pipeline_prewarm().take(tasks, 2) == 1);
+    const PrewarmDetail detail = pipeline_prewarm().detail_of(tasks[0].id);
+    PrewarmPipelineDesc desc;
+    CHECK(detail != nullptr && decode_prewarm_pipeline_desc(detail->data(), detail->size(), &desc));
+    if (detail == nullptr) return;
+    CHECK(desc.kind == kPrewarmKindCompute && desc.has_layout);
+    CHECK(desc.layout.rt_arena && desc.layout.ro_pack && desc.layout.ro_pack_direct == 2 && desc.layout.st_spill &&
+          desc.layout.dyn_heap && desc.layout.dyn_heap_extra_arenas == 2);
+
+    d3d::DescriptorHeapRegistry heaps2;
+    bridge::BridgeOptions opts2{};
+    opts2.rt_enabled = true;
+    bridge::StateBridgeDevice dev2(heaps2, opts2);
+    dev2.set_module_pack_key_resolver(resolver);
+    dev2.set_prewarm_sync(true);
+    dev2.register_shader_module(kCsId, kCsModule);
+    dev2.register_pipeline_layout(kCsId, 0, make_layout());
+
+    CommandEncoder prewarm_enc;
+    CHECK(dev2.prewarm_pipeline(desc, kCsModule, 0, tasks[0].id,
+                                [&](CommandEncoder& enc) {
+                                    prewarm_enc.append_raw(enc.data(), enc.size());
+                                }) == bridge::PrewarmPipelineResult::Built);
+    CHECK(count_opcode(prewarm_enc, GpuOpcode::CreatePipelineLayout) == 1);
+    CHECK(count_compute_for_module(prewarm_enc, kCsModule) == 1);
+    // Group 3 must carry ro_pack (5), ro_pack_direct (40, 41), st_spill (6), dyn_heap (24..28), rt_arena (16..21).
+    const std::vector<uint32_t> g3_bindings = collect_group3_bindings(prewarm_enc);
+    const std::vector<uint32_t> want_g3 = {5, 40, 41, 6, 24, 25, 26, 27, 28, 16, 17, 18, 19, 20, 21};
+    CHECK(g3_bindings == want_g3);
+    const std::vector<uint32_t> prewarm_pls = collect_layout_ids(prewarm_enc, GpuOpcode::CreatePipelineLayout);
+    const std::vector<uint32_t> prewarm_bgls = collect_layout_ids(prewarm_enc, GpuOpcode::CreateBindGroupLayout);
+    CHECK(pipeline_prewarm().complete(tasks[0].id, true, 1));
+
+    pso::D3D12ComputePsoDesc cdesc{};
+    cdesc.cs = kCsId;
+    auto pso2 = dev2.create_compute_pipeline_state(cdesc, &rs);
+    CHECK(pso2 != nullptr);
+    CommandEncoder title_enc;
+    bridge::CommandListBridge list2(dev2, title_enc);
+    CHECK(list2.SetComputeRootSignature(&rs) == d3d::Status::Ok);
+    list2.SetComputePipelineState(pso2.get());
+    list2.RtRequireRange(0x1000, 1);
+    list2.Dispatch(1, 1, 1);
+    // Title dispatch must NOT re-emit the title's compute pipeline or any prewarmed layout/BGL!
+    CHECK(count_compute_for_module(title_enc, kCsModule) == 0);
+    for (uint32_t id : collect_layout_ids(title_enc, GpuOpcode::CreatePipelineLayout)) {
+        CHECK(std::find(prewarm_pls.begin(), prewarm_pls.end(), id) == prewarm_pls.end());
+    }
+    for (uint32_t id : collect_layout_ids(title_enc, GpuOpcode::CreateBindGroupLayout)) {
+        CHECK(std::find(prewarm_bgls.begin(), prewarm_bgls.end(), id) == prewarm_bgls.end());
+    }
+    CHECK(pipeline_prewarm().diagnostics().layout_rebuilds == 0);
+    CHECK(pipeline_prewarm().use_stats().pipelines_hit == 1);
+    pipeline_prewarm().reset();
+}
+
+void test_state_bridge_prewarm_graphics_and_mesh_with_group3() {
+    namespace d3d = d3d12_state;
+    constexpr uint64_t kVsId = 0x728C0001ull;
+    constexpr uint64_t kFsId = 0x728C0002ull;
+    constexpr uint32_t kVsModule = 21;
+    constexpr uint32_t kFsModule = 22;
+    constexpr uint64_t kVsPackKey = 0x728D0001ull;
+    constexpr uint64_t kFsPackKey = 0x728D0002ull;
+
+    auto make_gfx_layout = []() {
+        bridge::PipelineLayoutDesc layout{};
+        bridge::GroupLayoutDesc g0{};
+        bridge::LayoutBinding b{};
+        b.entry.binding = 0;
+        b.entry.visibility = GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment;
+        b.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        b.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::Uniform);
+        b.join.binding = 0;
+        b.join.register_class = d3d::DescriptorRangeType::Cbv;
+        b.join.root_constants = true;
+        g0.bindings.push_back(b);
+        layout.groups.push_back(std::move(g0));
+        layout.ro_pack = true;
+        layout.ro_pack_visibility = GpuShaderStageBits::Fragment;
+        layout.ro_pack_direct = 1;
+        bridge::LayoutBinding rb{};
+        rb.entry.binding = 0;
+        rb.entry.visibility = GpuShaderStageBits::Fragment;
+        rb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        rb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+        rb.join.binding = 0;
+        rb.join.register_class = d3d::DescriptorRangeType::Srv;
+        rb.join.shader_register = 0;
+        layout.ro_pack_entries.push_back(rb);
+        return layout;
+    };
+
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc p0{};
+    p0.parameter_type = d3d::RootParameterType::Constants32Bit;
+    p0.shader_register = 0;
+    p0.num_32bit_values = 4;
+    p0.shader_visibility = d3d::ShaderVisibility::All;
+    d3d::RootParameterDesc p1{};
+    p1.parameter_type = d3d::RootParameterType::Srv;
+    p1.shader_register = 0;
+    p1.shader_visibility = d3d::ShaderVisibility::All;
+    rsd.parameters = {p0, p1};
+    d3d::RootSignature rs;
+    CHECK(d3d::RootSignature::build(rsd, &rs).ok());
+
+    const auto resolver = [](uint32_t m) -> uint64_t {
+        if (m == kVsModule) return kVsPackKey;
+        if (m == kFsModule) return kFsPackKey;
+        return 0ull;
+    };
+
+    auto make_rtv = [](d3d::DescriptorHeapRegistry& heaps, bridge::StateBridgeDevice& dev) {
+        d3d::DescriptorHeapDesc hd{};
+        hd.type = d3d::DescriptorHeapType::Rtv;
+        hd.num_descriptors = 1;
+        d3d::DescriptorHeap* rtv_heap = nullptr;
+        CHECK(heaps.create_heap(hd, &rtv_heap) == d3d::Status::Ok);
+        bridge::TextureInfo ti{};
+        ti.width = 4;
+        ti.height = 4;
+        ti.format = pso::DxgiFormat::R8G8B8A8_UNORM;
+        dev.register_texture(100, ti);
+        CHECK(heaps.create_render_target_view(100, nullptr, rtv_heap->cpu_start()) == d3d::Status::Ok);
+        return rtv_heap->cpu_start();
+    };
+
+    // Graphics pipeline with ro_pack + ro_pack_direct.
+    pipeline_prewarm().reset();
+    {
+        d3d::DescriptorHeapRegistry heaps;
+        bridge::StateBridgeDevice dev(heaps);
+        dev.set_module_pack_key_resolver(resolver);
+        dev.set_prewarm_sync(false);
+        dev.register_shader_module(kVsId, kVsModule);
+        dev.register_shader_module(kFsId, kFsModule);
+        dev.register_pipeline_layout(kVsId, kFsId, make_gfx_layout());
+        const d3d::CpuDescriptorHandle rtv = make_rtv(heaps, dev);
+        pso::D3D12GraphicsPsoDesc gd{};
+        gd.vs = kVsId;
+        gd.ps = kFsId;
+        gd.NumRenderTargets = 1;
+        gd.RTVFormats[0] = pso::DxgiFormat::R8G8B8A8_UNORM;
+        gd.PrimitiveTopologyType = pso::D3D12PrimitiveTopologyType::Triangle;
+        gd.SampleDesc.Count = 1;
+        gd.SampleMask = 0xFFFFFFFFu;
+        auto pso = dev.create_graphics_pipeline_state(gd, &rs);
+        CHECK(pso != nullptr);
+        CommandEncoder enc;
+        bridge::CommandListBridge list(dev, enc);
+        CHECK(list.SetGraphicsRootSignature(&rs) == d3d::Status::Ok);
+        const uint32_t rc[4] = {1, 2, 3, 4};
+        CHECK(list.SetGraphicsRoot32BitConstants(0, 4, rc, 0) == d3d::Status::Ok);
+        list.OMSetRenderTargets(1, &rtv, false, nullptr);
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        list.SetPipelineState(pso.get());
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    CHECK(pipeline_prewarm().diagnostics().unrecorded_layout == 0);
+    const std::vector<uint8_t> warm = pipeline_prewarm().save_warm_list();
+
+    pipeline_prewarm().reset();
+    CHECK(pipeline_prewarm().load_warm_list(warm.data(), warm.size(), nullptr));
+    PrewarmTask tasks[2] = {};
+    CHECK(pipeline_prewarm().take(tasks, 2) == 1);
+    const PrewarmDetail detail = pipeline_prewarm().detail_of(tasks[0].id);
+    PrewarmPipelineDesc desc;
+    CHECK(detail != nullptr && decode_prewarm_pipeline_desc(detail->data(), detail->size(), &desc));
+    if (detail == nullptr) return;
+    CHECK(desc.kind == kPrewarmKindGraphics && desc.has_layout && desc.layout.ro_pack && desc.layout.ro_pack_direct == 1);
+
+    d3d::DescriptorHeapRegistry heaps2;
+    bridge::StateBridgeDevice dev2(heaps2);
+    dev2.set_module_pack_key_resolver(resolver);
+    dev2.set_prewarm_sync(true);
+    dev2.register_shader_module(kVsId, kVsModule);
+    dev2.register_shader_module(kFsId, kFsModule);
+    dev2.register_pipeline_layout(kVsId, kFsId, make_gfx_layout());
+    const d3d::CpuDescriptorHandle rtv2 = make_rtv(heaps2, dev2);
+    CHECK(dev2.prewarm_pipeline(desc, kVsModule, kFsModule, tasks[0].id, [](CommandEncoder&) {}) ==
+          bridge::PrewarmPipelineResult::Built);
+    CHECK(pipeline_prewarm().complete(tasks[0].id, true, 1));
+
+    pso::D3D12GraphicsPsoDesc gd{};
+    gd.vs = kVsId;
+    gd.ps = kFsId;
+    gd.NumRenderTargets = 1;
+    gd.RTVFormats[0] = pso::DxgiFormat::R8G8B8A8_UNORM;
+    gd.PrimitiveTopologyType = pso::D3D12PrimitiveTopologyType::Triangle;
+    gd.SampleDesc.Count = 1;
+    gd.SampleMask = 0xFFFFFFFFu;
+    auto pso2 = dev2.create_graphics_pipeline_state(gd, &rs);
+    CHECK(pso2 != nullptr);
+    CommandEncoder enc2;
+    bridge::CommandListBridge list2(dev2, enc2);
+    CHECK(list2.SetGraphicsRootSignature(&rs) == d3d::Status::Ok);
+    const uint32_t rc[4] = {1, 2, 3, 4};
+    CHECK(list2.SetGraphicsRoot32BitConstants(0, 4, rc, 0) == d3d::Status::Ok);
+    list2.OMSetRenderTargets(1, &rtv2, false, nullptr);
+    list2.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+    list2.SetPipelineState(pso2.get());
+    list2.DrawInstanced(3, 1, 0, 0);
+    CHECK(pipeline_prewarm().diagnostics().layout_rebuilds == 0);
+    CHECK(pipeline_prewarm().use_stats().pipelines_hit == 1);
+    pipeline_prewarm().reset();
+}
+
 int main() {
     test_roundtrip_and_order();
     test_in_flight_cap_and_progress();
@@ -1322,6 +1980,9 @@ int main() {
     test_host_may_build_gate();
     test_lookahead_priority_ordering();
     test_desc_codec_runtime_groups();
+    test_desc_codec_v4_group3_and_extended_bindings();
+    test_state_bridge_prewarm_rt_ro_pack_st_spill_dyn_heap_cube_lut();
+    test_state_bridge_prewarm_graphics_and_mesh_with_group3();
     test_host_busy_build_rate_limit();
     test_v2_save_load_stress_256();
     test_shader_pack_v3_inspection();

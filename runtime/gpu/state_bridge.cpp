@@ -2217,7 +2217,7 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     const PipelineLayoutRecord* base = layout;
     if (layout->mesh_base != nullptr) {
         base = layout->mesh_base;
-        if (base->rt_arena || base->mesh_base != nullptr) {
+        if (base->mesh_base != nullptr) {
             return false;
         }
         desc->layout.mesh = true;
@@ -2226,18 +2226,35 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     }
     desc->layout.content_id = base->content_id;
     size_t group_count = base->groups.size();
-    if (base->ro_pack || base->st_spill || base->dyn_heap) {
-        return false;  // ro_pack / st_spill / dyn_heap layouts are not serialized in warm-list prewarm descriptors
-    }
-    if (base->rt_arena) {
-        // The last group is the runtime's arena group: replay interns it again from rt_arena (the groups
-        // before it, padding included, are recorded as they are).
+    if (base->rt_arena || base->ro_pack || base->st_spill || base->dyn_heap) {
+        // The last group is the runtime-owned group 3 (any combination of rt_arena, ro_pack,
+        // st_spill, dyn_heap): replay interns it again from the layout metadata (the groups before
+        // it, padding included, are recorded as they are).
         if (group_count == 0 || !base->groups[group_count - 1]->runtime_owned) {
             return false;
         }
         --group_count;
-        desc->layout.rt_arena = true;
-        desc->layout.rt_address_sources = base->rt_address_sources;
+        if (base->rt_arena) {
+            desc->layout.rt_arena = true;
+            desc->layout.rt_address_sources = base->rt_address_sources;
+        }
+        if (base->ro_pack) {
+            desc->layout.ro_pack = true;
+            desc->layout.ro_pack_visibility = base->ro_pack_visibility;
+            desc->layout.ro_pack_direct = base->ro_pack_direct;
+            desc->layout.ro_pack_entries = base->ro_pack_entries;
+        }
+        if (base->st_spill) {
+            desc->layout.st_spill = true;
+            desc->layout.st_spill_visibility = base->st_spill_visibility;
+            desc->layout.st_spill_entries = base->st_spill_entries;
+        }
+        if (base->dyn_heap) {
+            desc->layout.dyn_heap = true;
+            desc->layout.dyn_heap_extra_arenas =
+                std::max<uint8_t>(base->dyn_heap_extra_arenas, base->dyn_heap_arena1 ? 1u : 0u);
+            desc->layout.dyn_heap_arena1 = desc->layout.dyn_heap_extra_arenas >= 1u;
+        }
     }
     for (size_t i = 0; i < group_count; ++i) {
         const GroupLayoutRecord* g = base->groups[i];

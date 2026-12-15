@@ -22,6 +22,16 @@
 // otherwise, so older lists and builds stay readable) appends {u32 cb_index_parameter, u32
 // cb_index_dword, u32 cb_index_stride} to each binding and always writes the trailing runtime-group
 // flags word (0 when neither rt_arena nor mesh is present).
+//
+// Version 4 (written when the layout uses ro_pack, st_spill, or dyn_heap, or when any binding
+// carries v4 ShaderBinding fields such as root_constants_dword_offset, allow_any_readonly_buffer,
+// cb_outer_*, unresolved_reason, index_chain, or root_len_phase) extends each binding with
+// {u8 ext_flags, u8 unresolved_reason, [root_constants_dword_offset], [cb_outer_*], [index_chain]}
+// and extends the trailing layout flags word with 4 = ro_pack, 8 = st_spill, 16 = dyn_heap:
+//   [ro_pack: u32 visibility, u32 direct, u32 entry_count, per entry <v4 binding>]
+//   [st_spill: u32 visibility, u32 entry_count, per entry <v4 binding>]
+//   [dyn_heap: u8 extra_arenas]
+// Older v1/v2/v3 lists remain readable and unchanged.
 
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +46,7 @@ namespace playgta6::gpu {
 inline constexpr uint32_t kPrewarmDescVersion = 1;
 inline constexpr uint32_t kPrewarmDescVersionRuntimeGroups = 2;
 inline constexpr uint32_t kPrewarmDescVersionCbIndexOffset = 3;
+inline constexpr uint32_t kPrewarmDescVersionFullGroup3 = 4;
 
 struct PrewarmPipelineDesc {
     uint32_t kind = kPrewarmKindGraphics;
