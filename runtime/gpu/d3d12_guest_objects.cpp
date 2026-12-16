@@ -2137,11 +2137,25 @@ void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const
     }
 }
 
+bool Device::MemorySlotSource::buffer_va_and_size(const d3d::DescriptorHeap& heap, uint32_t index,
+                                                  uint64_t* gpu_va, uint64_t* byte_size) const {
+    uint32_t words[bridge::kViewSlotBytes / 4] = {};
+    if (index >= heap.capacity() || heap.increment() < bridge::kViewSlotBytes ||
+        !com::read_guest(heap.desc().cpu_address + uint64_t{index} * heap.increment(), words, bridge::kViewSlotBytes) ||
+        gfx10::classify_slot(words) != gfx10::SlotContent::Buffer) return false;
+    const gfx10::BufferResource b = gfx10::decode_buffer(words);
+    if (b.base == 0 || (b.oob_select == gfx10::Oob::NumRecords0 && b.num_records == 0u)) return false;
+    *gpu_va = b.base;
+    *byte_size = b.oob_select == gfx10::Oob::NumRecords0 ? 0ull : gfx10::buffer_byte_size(b);
+    return true;
+}
+
 bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
-    const uint64_t cpu_va = gpu_address != 0 ? device_.cpu_address_for_gpu(gpu_address) : 0;
-    return cpu_va != 0 && (com::read_guest(cpu_va, out, bytes) ||
-           (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_address, bytes) &&
-            streamed_residency::read_gpu_window_best_effort(gpu_address, cpu_va, static_cast<uint8_t*>(out), bytes)));
+    if (gpu_address == 0) return false;
+    const uint64_t cpu_va = device_.cpu_address_for_gpu(gpu_address);
+    if (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_address, bytes))
+        return streamed_residency::read_gpu_window_best_effort(gpu_address, cpu_va, static_cast<uint8_t*>(out), bytes);
+    return cpu_va != 0 && com::read_guest(cpu_va, out, bytes);
 }
 
 void Device::MemorySlotSource::note(uint32_t kind, uint32_t status, uint64_t address) const {
@@ -2230,24 +2244,12 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 uint32_t dxgi_format = gfx10::dxgi_format(img.format, img.dst_sel);
                 xbox::AddressTextureViewInfo view_info{};
                 if (xbox::lookup_address_texture_view(img.base, &view_info)) {
-                    if (view_info.dxgi_format != 0) {
-                        dxgi_format = view_info.dxgi_format;
-                    }
-                    if (view_info.d3d12_layout != 0) {
-                        d3d12_layout = view_info.d3d12_layout;
-                    }
-                    if (view_info.width != 0) {
-                        width = view_info.width;
-                    }
-                    if (view_info.height != 0) {
-                        height = view_info.height;
-                    }
-                    if (view_info.depth != 0) {
-                        depth = std::max<uint32_t>(min_depth, view_info.depth);
-                    }
-                    if (view_info.mip_levels != 0) {
-                        mip_levels = std::max<uint32_t>(mip_levels, view_info.mip_levels);
-                    }
+                    if (view_info.dxgi_format != 0) dxgi_format = view_info.dxgi_format;
+                    if (view_info.d3d12_layout != 0) d3d12_layout = view_info.d3d12_layout;
+                    if (view_info.width != 0) width = view_info.width;
+                    if (view_info.height != 0) height = view_info.height;
+                    if (view_info.depth != 0) depth = std::max<uint32_t>(min_depth, view_info.depth);
+                    if (view_info.mip_levels != 0) mip_levels = std::max<uint32_t>(mip_levels, view_info.mip_levels);
                 }
                 const bool uav = range == d3d::DescriptorRangeType::Uav;
                 if (dxgi_format != 0 &&
@@ -2264,11 +2266,10 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
         if (range == d3d::DescriptorRangeType::Cbv && status == bridge::DecodeStatus::UnresolvedAddress &&
             v.first_element_or_address != 0) {
             count_work(Work::CbvSlotsUnresolved);
-            const uint64_t size = std::clamp<uint64_t>(v.num_elements_or_size != 0 ? v.num_elements_or_size
-                                                                                    : bridge::kMaxUniformBindingSize,
-                                                       16u, bridge::kMaxUniformBindingSize);
-            uint32_t home_id = 0;
-            uint64_t home_offset = 0;
+            const uint64_t size = std::clamp<uint64_t>(
+                v.num_elements_or_size != 0 ? v.num_elements_or_size : bridge::kMaxUniformBindingSize, 16u,
+                bridge::kMaxUniformBindingSize);
+            uint32_t home_id = 0; uint64_t home_offset = 0;
             if (device_.relocate_uniform(v.first_element_or_address, size, 0, &home_id, &home_offset)) {
                 v.resource_id = home_id;
                 v.counter_offset_in_bytes = home_offset;

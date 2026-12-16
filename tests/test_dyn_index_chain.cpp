@@ -112,6 +112,23 @@ void test_evaluate() {
     CHECK(validate(two) == ProgramError::None);
     CHECK(evaluate(two, in, &off) == Fallback::None && off == 9u * 32u);
 
+    // 5-CBV and 8-CBV chains (kMaxCbvRefs = 8; e.g. layered PBR material chains).
+    FakeInputs deep_in;
+    for (uint32_t r = 0; r < kMaxCbvRefs; ++r) {
+        deep_in.cbvs.push_back({(r + 1u) * 4u, 77u + r});
+    }
+    Program five{{K(0), C(0), K(4), O(Op::Sub), C(1), K(8), O(Op::Sub), C(2), K(12), O(Op::Sub),
+                  C(3), K(16), O(Op::Sub), C(4), K(5), O(Op::Shl)},
+                 5};
+    CHECK(validate(five) == ProgramError::None);
+    CHECK(evaluate(five, deep_in, &off) == Fallback::None && off == (5u * 4u) << 5);
+    Program eight{{K(0), C(0), K(0), O(Op::And), C(1), K(0), O(Op::And), C(2), K(0), O(Op::And),
+                   C(3), K(0), O(Op::And), C(4), K(0), O(Op::And), C(5), K(0), O(Op::And),
+                   C(6), K(0), O(Op::And), C(7), K(5), O(Op::Shl)},
+                  kMaxCbvRefs};
+    CHECK(validate(eight) == ProgramError::None);
+    CHECK(evaluate(eight, deep_in, &off) == Fallback::None && off == (kMaxCbvRefs * 4u) << 5);
+
     // SALU semantics: wrap-around, shift amount & 31, bfe, ashr, unsigned min/max.
     CHECK(evaluate(Program{{K(0xffffffffu), K(2), O(Op::Add)}, 0}, in, &off) == Fallback::None && off == 1);
     CHECK(evaluate(Program{{K(1), K(33), O(Op::Shl)}, 0}, in, &off) == Fallback::None && off == 2);

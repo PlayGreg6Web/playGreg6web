@@ -1266,6 +1266,18 @@ public:
     virtual ViewDescriptor view(const DescriptorHeap& heap, uint32_t index, DescriptorRangeType range) const = 0;
     // The sampler slot `index` holds; false when none.
     virtual bool sampler(const DescriptorHeap& heap, uint32_t index, SamplerDesc* out) const = 0;
+    // Raw buffer descriptor (GPU VA and byte size; 0 = unbounded) for CPU-side CBV/index-chain
+    // dword reads without GPU uniform relocation or 64 KiB uniform binding clamping.
+    virtual bool buffer_va_and_size(const DescriptorHeap& heap, uint32_t index, uint64_t* gpu_va,
+                                    uint64_t* byte_size) const {
+        const ViewDescriptor v = view(heap, index, DescriptorRangeType::Cbv);
+        if (v.kind != DescriptorKind::Cbv || v.first_element_or_address == 0) {
+            return false;
+        }
+        *gpu_va = v.first_element_or_address;
+        *byte_size = v.num_elements_or_size;
+        return true;
+    }
     // `bytes` bytes of guest memory at GPU address `gpu_address` (constant-buffer contents for
     // CB-indexed heap bindings, HeapIndexSource); false when unreadable. Default: none readable.
     virtual bool read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {

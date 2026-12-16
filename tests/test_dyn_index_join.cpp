@@ -2,6 +2,7 @@
 // section 6.3 T2/T3): the `index_chain` source parse, the interning pools, the layout join with the
 // switch off (dummy, as before) and on (heap-indexed), and the bind-group compiler binding the heap slot
 // the chain names under synthetic root constants and constant-buffer contents, with its counters.
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -9,10 +10,14 @@
 #include <string>
 #include <vector>
 
+#include "gpu/d3d12_guest_objects.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/dyn_index_join.h"
+#include "gpu/gfx10_descriptors.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
+#include "guest/com_bridge.h"
+#include "os/vmem.h"
 
 namespace {
 int g_failures = 0;
@@ -309,12 +314,296 @@ void test_join_and_bind() {
     reg.destroy_heap(heap);
 }
 
+// Placed-heap DescriptorSlotSource whose GPU-binding `view(..., Cbv)` clamps size to 64 KiB
+// (like uniform relocation) while `buffer_va_and_size` exposes the true unclamped buffer size.
+class ClampingPlacedSource final : public d3d::DescriptorSlotSource {
+public:
+    struct SlotBuf {
+        uint64_t va = 0;
+        uint64_t size = 0;
+    };
+    std::map<uint32_t, SlotBuf> buffers;
+    std::map<uint32_t, d3d::ViewDescriptor> textures;
+    std::map<uint64_t, uint32_t> dwords;
+    mutable uint32_t view_cbv_calls = 0;
+    mutable uint32_t raw_buf_calls = 0;
+
+    bool reads(const d3d::DescriptorHeap&) const override { return true; }
+    bool snapshot(const d3d::DescriptorHeap& heap, uint32_t first, uint32_t count,
+                  std::vector<uint8_t>* out) const override {
+        out->assign(size_t{count} * heap.increment(), 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t tag = first + i;
+            std::memcpy(out->data() + size_t{i} * heap.increment(), &tag, sizeof(tag));
+        }
+        return true;
+    }
+    d3d::ViewDescriptor view(const d3d::DescriptorHeap&, uint32_t index,
+                             d3d::DescriptorRangeType range) const override {
+        if (range == d3d::DescriptorRangeType::Cbv) {
+            ++view_cbv_calls;
+            auto it = buffers.find(index);
+            if (it == buffers.end()) return {};
+            d3d::ViewDescriptor v{};
+            v.kind = d3d::DescriptorKind::Cbv;
+            v.first_element_or_address = it->second.va;
+            // Deliberately clamp to WebGPU's 64 KiB uniform binding size.
+            v.num_elements_or_size = static_cast<uint32_t>(std::min<uint64_t>(it->second.size, 65536u));
+            return v;
+        }
+        auto it = textures.find(index);
+        return it != textures.end() ? it->second : d3d::ViewDescriptor{};
+    }
+    bool buffer_va_and_size(const d3d::DescriptorHeap&, uint32_t index, uint64_t* gpu_va,
+                            uint64_t* byte_size) const override {
+        ++raw_buf_calls;
+        auto it = buffers.find(index);
+        if (it == buffers.end() || it->second.va == 0) return false;
+        *gpu_va = it->second.va;
+        *byte_size = it->second.size;
+        return true;
+    }
+    bool sampler(const d3d::DescriptorHeap&, uint32_t, d3d::SamplerDesc*) const override { return false; }
+    bool read_gpu_memory(uint64_t va, void* out, size_t bytes) const override {
+        auto it = dwords.find(va);
+        if (bytes != 4 || it == dwords.end()) return false;
+        std::memcpy(out, &it->second, 4);
+        return true;
+    }
+};
+
+void test_large_material_table_and_five_cbv_chains() {
+    // Root signature with 2 descriptor tables (like user_sgpr 8 = global SRV/material table,
+    // user_sgpr 9 = per-draw CBV table).
+    d3d::RootSignatureDesc desc;
+    for (uint32_t p = 0; p < 2; ++p) {
+        d3d::RootParameterDesc t;
+        t.parameter_type = d3d::RootParameterType::DescriptorTable;
+        d3d::DescriptorRangeDesc r;
+        r.range_type = d3d::DescriptorRangeType::Cbv;
+        r.base_shader_register = p * 32;
+        r.num_descriptors = 32;
+        t.ranges.push_back(r);
+        desc.parameters.push_back(t);
+    }
+    uint32_t s_global = UINT32_MAX, s_draw = UINT32_MAX;
+    for (uint32_t s = 0; s < 32; ++s) {
+        const int pi = root_parameter_for_user_sgpr(desc, true, s, 0);
+        if (pi == 0) s_global = s;
+        if (pi == 1) s_draw = s;
+    }
+    CHECK(s_global != UINT32_MAX && s_draw != UINT32_MAX && s_global != s_draw);
+
+    // 4 PBR material textures chaining s_draw+224 (slot 7) -> s_global+640 (slot 20, 2 MiB SRV buffer),
+    // plus a 5th binding chaining 5 distinct CBVs (verifying kMaxCbvRefs = 8 and 8-way CbvReadMemo).
+    const std::string sg = std::to_string(s_global);
+    const std::string sd = std::to_string(s_draw);
+    const std::string json =
+        R"({"schema": "playgta6-stage-reflection", "version": 3, "stages": {"0xf1": {"stage": "compute", "bindings": [)"
+        R"({"group": 0, "binding": 158, "kind": "texture", "view_dimension": "2d", "source": {"index_chain": {"version": 1, "heap": "resource", "cbvs": [{"user_sgpr": )" + sd + R"(, "table_byte_offset": 224}, {"user_sgpr": )" + sg + R"(, "table_byte_offset": 640}], "ops": [["const", 28], ["cbv", 0], ["cbv", 1], ["const", 5], "shl"]}}},)"
+        R"({"group": 0, "binding": 159, "kind": "texture", "view_dimension": "2d", "source": {"index_chain": {"version": 1, "heap": "resource", "cbvs": [{"user_sgpr": )" + sd + R"(, "table_byte_offset": 224}, {"user_sgpr": )" + sg + R"(, "table_byte_offset": 640}], "ops": [["const", 28], ["cbv", 0], ["const", 4], "add", ["cbv", 1], ["const", 5], "shl"]}}},)"
+        R"({"group": 0, "binding": 160, "kind": "texture", "view_dimension": "2d", "source": {"index_chain": {"version": 1, "heap": "resource", "cbvs": [{"user_sgpr": )" + sd + R"(, "table_byte_offset": 224}, {"user_sgpr": )" + sg + R"(, "table_byte_offset": 640}], "ops": [["const", 28], ["cbv", 0], ["const", 8], "add", ["cbv", 1], ["const", 5], "shl"]}}},)"
+        R"({"group": 0, "binding": 161, "kind": "texture", "view_dimension": "2d", "source": {"index_chain": {"version": 1, "heap": "resource", "cbvs": [{"user_sgpr": )" + sd + R"(, "table_byte_offset": 224}, {"user_sgpr": )" + sg + R"(, "table_byte_offset": 640}], "ops": [["const", 28], ["cbv", 0], ["const", 12], "add", ["cbv", 1], ["const", 5], "shl"]}}},)"
+        R"({"group": 0, "binding": 156, "kind": "texture", "view_dimension": "2d", "source": {"index_chain": {"version": 1, "heap": "resource", "cbvs": [{"user_sgpr": )" + sd + R"(, "table_byte_offset": 32}, {"user_sgpr": )" + sg + R"(, "table_byte_offset": 64}, {"user_sgpr": )" + sd + R"(, "table_byte_offset": 0}, {"user_sgpr": )" + sg + R"(, "table_byte_offset": 96}, {"user_sgpr": )" + sg + R"(, "table_byte_offset": 128}], "ops": [["const", 0], ["cbv", 0], ["cbv", 1], ["cbv", 2], ["cbv", 3], ["cbv", 4], ["const", 5], "shl"]}}})"
+        R"(]}}})";
+
+    StageReflectionIndex idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(json, &idx, &err));
+    di::reset_counters();
+    di::configure(di::Options{true});
+    bridge::PipelineLayoutDesc layout;
+    std::string report;
+    CHECK(join_pipeline_layout(desc, true, {{GpuShaderStageBits::Compute, &idx.at(0xf1)}}, &layout, &report));
+    CHECK(layout.groups.size() == 1 && layout.groups[0].bindings.size() == 5);
+    std::vector<d3d::ShaderBinding> joins;
+    for (const auto& lb : layout.groups[0].bindings) {
+        CHECK(lb.join.index_chain != 0 && lb.join.heap == d3d::HeapAccess::Resource);
+        joins.push_back(lb.join);
+    }
+
+    d3d::DescriptorHeapRegistry reg;
+    d3d::DescriptorHeapDesc hd;
+    hd.type = d3d::DescriptorHeapType::CbvSrvUav;
+    hd.num_descriptors = 128;
+    hd.flags = d3d::DescriptorHeapFlags::ShaderVisible;
+    d3d::DescriptorHeap* heap = nullptr;
+    CHECK(reg.create_heap(hd, &heap) == d3d::Status::Ok && heap != nullptr);
+
+    ClampingPlacedSource src;
+    // Table 0 base = 0, Table 1 base = 32.
+    constexpr uint64_t kDrawCbvVa = 0x100000ull;
+    constexpr uint64_t kMatTableVa = 0x2000000ull;
+    constexpr uint64_t kMatTableBytes = 2ull << 20;  // 2 MiB (> 64 KiB uniform limit!)
+    src.buffers[32 + 7] = {kDrawCbvVa, 4096};
+    src.buffers[0 + 20] = {kMatTableVa, kMatTableBytes};
+    // 5-CBV chain tables: slots (32+1, 0+2, 32+0, 0+3, 0+4), with intermediate large SRV buffers.
+    src.buffers[32 + 1] = {0x300000ull, 4096};
+    src.buffers[0 + 2] = {0x4000000ull, 1ull << 20};
+    src.buffers[32 + 0] = {0x310000ull, 4096};
+    src.buffers[0 + 3] = {0x5000000ull, 1ull << 20};
+    src.buffers[0 + 4] = {0x6000000ull, 1ull << 20};
+
+    auto make_tex = [](uint32_t res_id) {
+        d3d::ViewDescriptor v{};
+        v.kind = d3d::DescriptorKind::Srv;
+        v.dimension = static_cast<uint8_t>(d3d::ViewDimension::Texture2D);
+        v.resource_id = res_id;
+        return v;
+    };
+    src.textures[60] = make_tex(1001);
+    src.textures[61] = make_tex(1002);
+    src.textures[62] = make_tex(1003);
+    src.textures[63] = make_tex(1004);
+    src.textures[64] = make_tex(1005);
+
+    // Material offset = 0x20000 (128 KiB > 64 KiB!) in the 2 MiB material table.
+    src.dwords[kDrawCbvVa + 28] = 0x20000u;
+    src.dwords[kMatTableVa + 0x20000u + 0] = 60u;
+    src.dwords[kMatTableVa + 0x20000u + 4] = 61u;
+    src.dwords[kMatTableVa + 0x20000u + 8] = 62u;
+    src.dwords[kMatTableVa + 0x20000u + 12] = 63u;
+    // 5-CBV chain crossing > 64 KiB offsets on large SRV buffers -> slot 64.
+    src.dwords[0x300000ull + 0] = 0x30000u;
+    src.dwords[0x4000000ull + 0x30000u] = 16u;
+    src.dwords[0x310000ull + 16] = 0x40000u;
+    src.dwords[0x5000000ull + 0x40000u] = 0x50000u;
+    src.dwords[0x6000000ull + 0x50000u] = 64u;
+
+    d3d::RootSignature rs;
+    CHECK(d3d::RootSignature::build(desc, &rs).ok());
+    const d3d::BindGroupPlan plan = d3d::BindGroupPlan::build(rs, joins, d3d::WebGpuStage::Compute);
+    CHECK(plan.unresolved_count() == 0 && plan.entries().size() == 5);
+
+    d3d::RootArgumentState st;
+    d3d::BindGroupCache cache;
+    cache.set_slot_source(&src);
+    const d3d::BindPoint C = d3d::BindPoint::Compute;
+    d3d::DescriptorHeap* heaps[1] = {heap};
+    CHECK(st.set_descriptor_heaps(1, heaps) == d3d::Status::Ok);
+    CHECK(st.set_root_signature(C, &rs) == d3d::Status::Ok);
+    CHECK(st.set_descriptor_table(C, 0, heap->gpu_start()) == d3d::Status::Ok);
+    CHECK(st.set_descriptor_table(C, 1, d3d::GpuDescriptorHandle{heap->gpu_start().ptr + 32ull * heap->increment()}) ==
+          d3d::Status::Ok);
+
+    d3d::BindGroupLookup g = cache.get_or_build(st, C, plan, 1, no_va, nullptr);
+    CHECK(g.status == d3d::Status::Ok && g.bind_group != nullptr);
+    // Entries are sorted by binding: 156, 158, 159, 160, 161.
+    CHECK(g.bind_group->entries[0].binding == 156 && g.bind_group->entries[0].resource_id == 1005);
+    CHECK(g.bind_group->entries[1].binding == 158 && g.bind_group->entries[1].resource_id == 1001);
+    CHECK(g.bind_group->entries[2].binding == 159 && g.bind_group->entries[2].resource_id == 1002);
+    CHECK(g.bind_group->entries[3].binding == 160 && g.bind_group->entries[3].resource_id == 1003);
+    CHECK(g.bind_group->entries[4].binding == 161 && g.bind_group->entries[4].resource_id == 1004);
+    CHECK(src.view_cbv_calls == 0);   // never routed through 64 KiB-clamping view(..., Cbv)
+    CHECK(src.raw_buf_calls == 7);    // 7 distinct CbTable slots decoded once each (8-way memo!)
+    CHECK(di::counters().resolved == 5 && di::counters().unresolved == 0);
+
+    // Offset past the true 2 MiB buffer end still fails cleanly as CbvUnavailable.
+    src.dwords[kDrawCbvVa + 28] = static_cast<uint32_t>(kMatTableBytes);
+    d3d::BindGroupLookup oob = cache.get_or_build(st, C, plan, 1, no_va, nullptr);
+    CHECK(oob.status == d3d::Status::Ok && oob.bind_group != nullptr);
+    CHECK(oob.bind_group->entries[0].resource_id == 1005);  // 5-CBV chain unaffected
+    CHECK(oob.bind_group->entries[1].kind == d3d::BindResourceKind::Null);
+    CHECK(oob.bind_group->entries[4].kind == d3d::BindResourceKind::Null);
+    CHECK(di::counters().fallback[static_cast<size_t>(di::Fallback::CbvUnavailable)] == 4);
+
+    reg.destroy_heap(heap);
+}
+
+void test_memory_slot_source_buffer_va_and_size() {
+    namespace com = playgta6::guest::com;
+    namespace dg = playgta6::gpu::d3d12_guest;
+    os::VirtualMemoryArena arena(os::kDefaultArenaBase, uint64_t{64} << 20, os::ArenaPlacement::Anywhere);
+    com::set_guest_memory(&arena);
+    const uint64_t heap_va =
+        arena.virtual_alloc(0, 0x10000ull, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
+    const uint64_t buf_va =
+        arena.virtual_alloc(0, 0x200000ull, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
+    CHECK(heap_va != 0 && buf_va != 0);
+
+    {
+        dg::Device dev;
+        const d3d::DescriptorSlotSource* src = dev.state_bridge().options().slot_source;
+        CHECK(src != nullptr);
+
+        d3d::DescriptorHeapDesc hd;
+        hd.type = d3d::DescriptorHeapType::CbvSrvUav;
+        hd.num_descriptors = 16;
+        hd.flags = d3d::DescriptorHeapFlags::ShaderVisible;
+        hd.cpu_address = heap_va;
+        d3d::DescriptorHeap* heap = nullptr;
+        CHECK(dev.heaps().create_heap(hd, &heap) == d3d::Status::Ok && heap != nullptr);
+        CHECK(src->reads(*heap));
+
+        auto write_vsharp = [&](uint32_t slot, const gfx10::BufferResource& b) {
+            uint32_t w[8] = {};
+            gfx10::encode(b, w);
+            CHECK(arena.write(heap_va + uint64_t{slot} * heap->increment(), w, sizeof(w)));
+        };
+
+        // Slot 1: 2 MiB raw buffer V# (not registered as an ID3D12Resource).
+        gfx10::BufferResource raw{};
+        raw.base = buf_va;
+        raw.num_records = 2u << 20;
+        raw.format = gfx10::Fmt::F32;
+        raw.oob_select = gfx10::Oob::Complete;
+        write_vsharp(1, raw);
+
+        // Slot 2: Structured buffer V# (stride 16, 16384 records = 256 KiB > 64 KiB).
+        gfx10::BufferResource structured{};
+        structured.base = buf_va + 0x10000ull;
+        structured.stride = 16;
+        structured.num_records = 16384;
+        structured.format = gfx10::Fmt::F32;
+        structured.oob_select = gfx10::Oob::IndexAndOffset;
+        write_vsharp(2, structured);
+
+        // Slot 3: Oob::NumRecords0 with num_records != 0 -> unbounded (byte_size == 0).
+        gfx10::BufferResource unb{};
+        unb.base = buf_va + 0x20000ull;
+        unb.num_records = 1;
+        unb.format = gfx10::Fmt::F32;
+        unb.oob_select = gfx10::Oob::NumRecords0;
+        write_vsharp(3, unb);
+
+        // Slot 4: Oob::NumRecords0 with num_records == 0 -> empty/invalid (returns false).
+        gfx10::BufferResource empty_oob = unb;
+        empty_oob.num_records = 0;
+        write_vsharp(4, empty_oob);
+
+        const uint64_t unres_before = dg::work_total(dg::Work::CbvSlotsUnresolved);
+        const uint64_t reloc_before = dg::work_total(dg::Work::CbvSlotsRelocated);
+
+        uint64_t va = 0, sz = 0;
+        CHECK(src->buffer_va_and_size(*heap, 1, &va, &sz) && va == buf_va && sz == (2ull << 20));
+        CHECK(src->buffer_va_and_size(*heap, 2, &va, &sz) && va == buf_va + 0x10000ull && sz == 262144ull);
+        CHECK(src->buffer_va_and_size(*heap, 3, &va, &sz) && va == buf_va + 0x20000ull && sz == 0ull);
+        CHECK(!src->buffer_va_and_size(*heap, 4, &va, &sz));
+        CHECK(!src->buffer_va_and_size(*heap, 0, &va, &sz));   // zero words
+        CHECK(!src->buffer_va_and_size(*heap, 99, &va, &sz));  // out of range
+        // No GPU uniform relocation or CbvSlotsUnresolved work was triggered!
+        CHECK(dg::work_total(dg::Work::CbvSlotsUnresolved) == unres_before);
+        CHECK(dg::work_total(dg::Work::CbvSlotsRelocated) == reloc_before);
+
+        // Verify reading a dword past 64 KiB from buf_va succeeds via read_gpu_memory.
+        const uint32_t expected = 0x12345678u;
+        CHECK(arena.write(buf_va + 0x120000ull, &expected, sizeof(expected)));
+        uint32_t got = 0;
+        CHECK(src->read_gpu_memory(buf_va + 0x120000ull, &got, sizeof(got)) && got == expected);
+
+        dev.heaps().destroy_heap(heap);
+    }
+    com::set_guest_memory(nullptr);
+}
+
 }  // namespace
 
 int main() {
     test_parse();
     test_pools();
     test_join_and_bind();
+    test_large_material_table_and_five_cbv_chains();
+    test_memory_slot_source_buffer_va_and_size();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_index_join: %d failure(s)\n", g_failures);
         return 1;

@@ -48,7 +48,7 @@ struct Insn {
 constexpr uint32_t kMaxInsns = 48;
 constexpr uint32_t kMaxStack = 8;
 constexpr uint32_t kMaxCbvReads = 8;
-constexpr uint32_t kMaxCbvRefs = 4;
+constexpr uint32_t kMaxCbvRefs = 8;
 
 // One chain. Its result is the heap byte offset the stage's s_load reads the descriptor from (the
 // SMEM soffset plus the instruction's immediate offset).
