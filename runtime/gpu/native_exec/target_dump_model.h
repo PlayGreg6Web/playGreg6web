@@ -458,4 +458,96 @@ inline std::string input_range_stats_text(const uint8_t* p, size_t bytes, size_t
     return s;
 }
 
+// Target-dump budgets: decouple end-of-frame unique target caps from mid-frame run-end snapshots
+// so repeating early/mid-frame passes cannot starve late lighting/GI/bloom/tonemap targets, and
+// bound per-target run-end repeats so recycled scratch targets cannot exhaust the run-end budget
+// before the end of a multi-thousand-pass frame.
+struct TargetDumpBudgets {
+    size_t max_end_of_frame_targets = 512;  // unique colour + depth + storage targets at present
+    size_t max_bound_targets = 256;         // additional sampled/bound-only textures at present
+    size_t max_run_end_snapshots = 1024;    // total mid-frame run-end snapshots across all passes
+    size_t max_run_end_per_target = 12;     // max run-end snapshots per (tex_id, mip, layer, depth)
+    size_t max_storage_targets = 512;       // unique storage textures tracked across the frame
+    size_t max_run_storage_targets = 128;   // unique storage textures queued per pass run
+};
+
+struct TargetDumpSubresourceKey {
+    uint32_t id = 0;
+    uint32_t mip = 0;
+    uint32_t layer = 0;
+    bool depth = false;
+    bool operator==(const TargetDumpSubresourceKey& o) const noexcept {
+        return id == o.id && mip == o.mip && layer == o.layer && depth == o.depth;
+    }
+};
+
+struct TargetDumpSubresourceKeyHash {
+    size_t operator()(const TargetDumpSubresourceKey& k) const noexcept {
+        uint64_t h = (uint64_t{k.id} << 32) ^ (uint64_t{k.mip} << 16) ^ uint64_t{k.layer} ^
+                     (k.depth ? 0x80000000ull : 0ull);
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33;
+        return static_cast<size_t>(h);
+    }
+};
+
+class TargetDumpRunEndBudget {
+public:
+    explicit TargetDumpRunEndBudget(TargetDumpBudgets b = {}) : budgets_(b) {}
+
+    void reset() {
+        total_ = 0;
+        per_target_.clear();
+    }
+
+    bool try_take(uint32_t id, uint32_t mip, uint32_t layer, bool depth) {
+        if (total_ >= budgets_.max_run_end_snapshots) return false;
+        const TargetDumpSubresourceKey key{id, mip, layer, depth};
+        size_t& count = per_target_[key];
+        if (count >= budgets_.max_run_end_per_target) return false;
+        ++count;
+        ++total_;
+        return true;
+    }
+
+    size_t total() const noexcept { return total_; }
+    size_t count_for(uint32_t id, uint32_t mip, uint32_t layer, bool depth) const {
+        auto it = per_target_.find(TargetDumpSubresourceKey{id, mip, layer, depth});
+        return it != per_target_.end() ? it->second : 0;
+    }
+    const TargetDumpBudgets& budgets() const noexcept { return budgets_; }
+
+private:
+    TargetDumpBudgets budgets_;
+    size_t total_ = 0;
+    std::unordered_map<TargetDumpSubresourceKey, size_t, TargetDumpSubresourceKeyHash> per_target_;
+};
+
+class TargetDumpEndBudget {
+public:
+    explicit TargetDumpEndBudget(TargetDumpBudgets b = {}) : budgets_(b) {}
+
+    // Returns true if another unique end-of-frame target (decoupled from run-end snapshots) fits.
+    bool try_take(bool is_bound) noexcept {
+        if (is_bound) {
+            if (bound_ >= budgets_.max_bound_targets) return false;
+            ++bound_;
+            return true;
+        }
+        if (targets_ >= budgets_.max_end_of_frame_targets) return false;
+        ++targets_;
+        return true;
+    }
+
+    size_t targets() const noexcept { return targets_; }
+    size_t bound() const noexcept { return bound_; }
+    const TargetDumpBudgets& budgets() const noexcept { return budgets_; }
+
+private:
+    TargetDumpBudgets budgets_;
+    size_t targets_ = 0;
+    size_t bound_ = 0;
+};
+
 }  // namespace playgta6::gpu::native_exec

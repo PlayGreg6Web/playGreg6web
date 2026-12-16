@@ -3,6 +3,18 @@
 
 namespace playgta6::gpu::native_exec {
 
+namespace {
+TargetDumpRunEndBudget& dump_run_end_budget_for(const NativeExecutor::Impl* self) {
+    static std::unordered_map<const NativeExecutor::Impl*, TargetDumpRunEndBudget> map;
+    if (map.size() >= 64 && map.find(self) == map.end()) map.clear();
+    return map[self];
+}
+
+// Cap concurrent dump writer threads so dumping 500+ targets in one frame never spikes OS threads.
+constexpr uint32_t kMaxConcurrentDumpWriters = 16;
+std::atomic<uint32_t> g_active_dump_writers{0};
+}  // namespace
+
 DumpCounters NativeExecutor::Impl::dump_counters_now() const {
     DumpCounters c;
     c.draws = stats.draws;
@@ -58,8 +70,10 @@ void NativeExecutor::Impl::dump_note_run_end(wgpu::CommandEncoder& enc) {
     const uint32_t p = static_cast<uint32_t>(dump_passes.size() - 2);
     const DumpPass& d = dump_passes[p];
     if (d.same_targets(dump_passes.back())) return;
+    TargetDumpRunEndBudget& run_end_budget = dump_run_end_budget_for(this);
+    if (dump_run_ends.empty()) run_end_budget.reset();
     auto add = [&](const TargetRef& ref, const std::string& label, const char* kind, uint32_t slot) {
-        if (dump_run_ends.size() >= 512) return;
+        if (!run_end_budget.try_take(ref.id, ref.mip, ref.layer, ref.depth)) return;
         auto j = std::make_shared<DumpJob>();
         j->stem = "end-" + target_dump_stem(p, ref.id, kind, slot);
         encode_dump_job(enc, ref, kind, j.get());
@@ -83,16 +97,17 @@ void NativeExecutor::Impl::dump_note_dispatch(const Encoder& e) {
         if (!(e.want_mask & (1u << g)) || !e.want[g].usage) continue;
         for (const ResUse& u : e.want[g].usage->m.uses) {
             if (!u.texture || u.kind != UseKind::StorageTexWrite) continue;
+            const TargetDumpBudgets budgets{};
             bool seen = false;
             for (const DumpStorage& s : dump_storage)
                 seen = seen || (s.res == u.res && s.mip == u.mip_base && s.layer == u.layer_base);
-            if (!seen && dump_storage.size() < 256)
+            if (!seen && dump_storage.size() < budgets.max_storage_targets)
                 dump_storage.push_back(DumpStorage{u.res, u.mip_base, u.layer_base,
                                                    static_cast<uint32_t>(dump_passes.size())});
             bool pending = false;
             for (const DumpStorage& s : dump_run_storage)
                 pending = pending || (s.res == u.res && s.mip == u.mip_base && s.layer == u.layer_base);
-            if (!pending && dump_run_storage.size() < 64)
+            if (!pending && dump_run_storage.size() < budgets.max_run_storage_targets)
                 dump_run_storage.push_back(DumpStorage{u.res, u.mip_base, u.layer_base,
                                                        static_cast<uint32_t>(dump_passes.size())});
         }
@@ -134,6 +149,7 @@ std::shared_ptr<DumpFrame> NativeExecutor::Impl::encode_target_dump(wgpu::Comman
         bool operator==(const Key& o) const { return id == o.id && mip == o.mip && layer == o.layer && depth == o.depth; }
     };
     std::vector<std::pair<Key, size_t>> done;  // target -> job index
+    TargetDumpEndBudget end_budget;
     auto job_for = [&](const TargetRef& ref, const std::string& stem, const char* kind) -> std::string {
         const uint32_t want = ref.depth && *kind == 'd' ? kDumpDepth
                               : *kind == 's'            ? kDumpStorage
@@ -143,7 +159,13 @@ std::shared_ptr<DumpFrame> NativeExecutor::Impl::encode_target_dump(wgpu::Comman
         const Key k{ref.id, ref.mip, ref.layer, ref.depth};
         for (const auto& [dk, ji] : done)
             if (dk == k) return "@" + std::to_string(ji);
-        if (df->jobs.size() >= 128) return "not dumped (more than 128 targets)";
+        const bool is_bound = *kind == 'b';
+        if (!end_budget.try_take(is_bound)) {
+            return is_bound ? ("not dumped (more than " + std::to_string(end_budget.budgets().max_bound_targets) +
+                               " bound targets)")
+                            : ("not dumped (more than " +
+                               std::to_string(end_budget.budgets().max_end_of_frame_targets) + " targets)");
+        }
         const size_t ji = df->jobs.size();
         df->jobs.emplace_back();
         done.emplace_back(k, ji);
@@ -413,8 +435,7 @@ void NativeExecutor::Impl::dump_collect(const std::shared_ptr<DumpFrame>& df) {
                     std::vector<uint8_t> raw(mapped, mapped + sz);
                     jb.buf.Unmap();
                     jb.buf = nullptr;
-                    std::lock_guard<std::mutex> lock(s.shot_mu);
-                    s.shot_threads.emplace_back([&s, df = pd->df, i = pd->i, raw = std::move(raw)]() {
+                    auto write_raw = [&s, df = pd->df, i = pd->i, raw = std::move(raw)]() {
                         const DumpJob& j = df->jobs[i];
                         const UintDumpStats us = uint_dump_stats(raw.data(), j.row, j.w, j.h, j.raw_channels,
                                                                  j.raw_channel_bytes, j.raw_signed);
@@ -429,15 +450,24 @@ void NativeExecutor::Impl::dump_collect(const std::shared_ptr<DumpFrame>& df) {
                         df->results[i] = j.desc + ": " + uint_dump_stats_text(us) + " -> " +
                                          (ok ? p.filename().string() : std::string("(write failed)"));
                         s.dump_finish(df);
-                    });
+                    };
+                    if (g_active_dump_writers.fetch_add(1, std::memory_order_acq_rel) < kMaxConcurrentDumpWriters) {
+                        std::lock_guard<std::mutex> lock(s.shot_mu);
+                        s.shot_threads.emplace_back([fn = std::move(write_raw)]() mutable {
+                            fn();
+                            g_active_dump_writers.fetch_sub(1, std::memory_order_acq_rel);
+                        });
+                    } else {
+                        g_active_dump_writers.fetch_sub(1, std::memory_order_acq_rel);
+                        write_raw();
+                    }
                 } else if (st == wgpu::MapAsyncStatus::Success) {
                     const size_t sz = static_cast<size_t>(uint64_t{jb.row} * jb.h);
                     const auto* mapped = static_cast<const uint8_t*>(jb.buf.GetConstMappedRange(0, sz));
                     std::vector<float> px = dump_rgba16f_to_float(mapped, jb.row, jb.w, jb.h);
                     jb.buf.Unmap();
                     jb.buf = nullptr;
-                    std::lock_guard<std::mutex> lock(s.shot_mu);
-                    s.shot_threads.emplace_back([&s, df = pd->df, i = pd->i, px = std::move(px)]() {
+                    auto write_png = [&s, df = pd->df, i = pd->i, px = std::move(px)]() {
                         const DumpJob& j = df->jobs[i];
                         const TargetDumpStats ts = target_dump_stats(px.data(), size_t{j.w} * j.h);
                         const std::vector<uint8_t> rgb = target_dump_rgb8(px.data(), size_t{j.w} * j.h, ts.max_rgb);
@@ -450,7 +480,17 @@ void NativeExecutor::Impl::dump_collect(const std::shared_ptr<DumpFrame>& df) {
                         df->results[i] = j.desc + ": " + target_dump_stats_text(ts) + " -> " +
                                          (ok ? p.filename().string() : std::string("(write failed)"));
                         s.dump_finish(df);
-                    });
+                    };
+                    if (g_active_dump_writers.fetch_add(1, std::memory_order_acq_rel) < kMaxConcurrentDumpWriters) {
+                        std::lock_guard<std::mutex> lock(s.shot_mu);
+                        s.shot_threads.emplace_back([fn = std::move(write_png)]() mutable {
+                            fn();
+                            g_active_dump_writers.fetch_sub(1, std::memory_order_acq_rel);
+                        });
+                    } else {
+                        g_active_dump_writers.fetch_sub(1, std::memory_order_acq_rel);
+                        write_png();
+                    }
                 } else {
                     ++s.dump_failed;
                     pd->df->results[pd->i] = jb.desc + ": read-back map failed";

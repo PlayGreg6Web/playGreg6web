@@ -2047,10 +2047,12 @@ bool start_live_window() {
     }
     options.async_pipelines = !g_options.no_async_pipelines;
     options.pipeline_replay = g_options.pipeline_replay;
+    // Default to 0 (record-only): background pipeline replay competes with prewarm + dyn_heap for
+    // host RAM on 32 GiB systems; enable builders only when explicitly requested via --pipeline-replay-threads.
     if (g_options.pipeline_replay_threads >= 0) {
         options.pipeline_replay_threads = static_cast<uint32_t>(g_options.pipeline_replay_threads);
-    } else if (!g_options.shader_pack.empty() && g_options.pipeline_replay != "off" && !options.blob_cache_root.empty()) {
-        options.pipeline_replay_threads = 2;
+    } else {
+        options.pipeline_replay_threads = 0;
     }
     if (g_options.compile_concurrency >= 0) options.compile_concurrency = static_cast<int32_t>(std::min<int64_t>(g_options.compile_concurrency, 64));
     options.pipeline_wait_frame_ns = g_options.pipeline_wait_ns;

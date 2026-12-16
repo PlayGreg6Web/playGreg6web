@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_pass_encode.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/cube_array_pack.h"
 
 namespace playgta6::gpu::native_exec {
@@ -566,6 +567,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             ++stats.over_limit_binds_skipped;
             return;
         }
+        if (stats.v1_bind_groups > 0) alias_scratch_contents_for(this).mark_tracked_bg(bg->bind_group.Get());
         e.bind(bg->group, bg->bind_group, bg->offsets, bg->usage);
         if (bg->group == 0) e.group0_bound = true;
         if (bg->group < 8) e.bound_groups |= static_cast<uint8_t>(1u << bg->group);
@@ -594,6 +596,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             return;
         }
         if (b1->group < 32) e.invalid_binds &= ~(1u << b1->group);
+        alias_scratch_contents_for(this).mark_untracked_bg(bg.Get());
         e.bind(b1->group, bg, {}, nullptr);
         if (b1->group == 0) e.group0_bound = true;
         if (b1->group < 8) e.bound_groups |= static_cast<uint8_t>(1u << b1->group);
@@ -1112,7 +1115,7 @@ bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
     time_split_before(e, true);
     restore_compute_pipeline(e);
     bind_compute_fit_dummies(e);
-    if (!flush_binds(e)) {
+    if (!flush_binds_impl(e)) {
         ++stats.dispatches_skipped;
         return false;
     }
@@ -1121,6 +1124,7 @@ bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
         alias_post_dispatch(e);
         return false;
     }
+    note_bound_writes(e);
     return true;
 }
 

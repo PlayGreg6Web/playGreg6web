@@ -11,6 +11,7 @@
 
 #include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/alias_scratch_model.h"
+#include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 
 namespace {
@@ -536,6 +537,70 @@ void test_alias_scratch_content_cache() {
     CHECK(cache.size() == 1);
     cache.clear();
     CHECK(cache.size() == 0);
+
+    // Untracked legacy v1 bind-group tracking: v2/dummy groups with usage==nullptr are NOT untracked.
+    const int bg_v2_empty = 10, bg_v1 = 11, bg_dummy = 12;
+    CHECK(!cache.is_untracked_bg(nullptr));
+    CHECK(!cache.is_untracked_bg(&bg_v2_empty));
+    CHECK(!cache.is_untracked_bg(&bg_dummy));
+    cache.mark_untracked_bg(&bg_v1);
+    CHECK(cache.is_untracked_bg(&bg_v1));
+    CHECK(!cache.is_untracked_bg(&bg_v2_empty));
+    // Clearing content entries (e.g. mid-frame scratch trim) must NOT forget live v1 groups.
+    cache.clear();
+    CHECK(cache.is_untracked_bg(&bg_v1));
+    // Pointer reuse by a newly created v2 group clears the untracked mark.
+    cache.mark_tracked_bg(&bg_v1);
+    CHECK(!cache.is_untracked_bg(&bg_v1));
+    // Overflowing kMaxUntrackedBgs fails conservatively (treats unknown groups as untracked).
+    std::vector<int> many_v1(AliasScratchContentCache::kMaxUntrackedBgs + 2, 0);
+    for (const int& x : many_v1) cache.mark_untracked_bg(&x);
+    CHECK(cache.is_untracked_bg(&bg_v2_empty));
+    cache.clear_untracked_bgs();
+    CHECK(!cache.is_untracked_bg(&bg_v2_empty));
+}
+
+void test_target_dump_budgets() {
+    // Run-end budget: a repeating scratch target caps at max_run_end_per_target so late lighting/GI/bloom
+    // targets still get their run-end snapshots all the way to Present.
+    TargetDumpBudgets cfg;
+    cfg.max_run_end_snapshots = 30;
+    cfg.max_run_end_per_target = 4;
+    cfg.max_end_of_frame_targets = 8;
+    cfg.max_bound_targets = 3;
+    TargetDumpRunEndBudget run_b(cfg);
+    for (int i = 0; i < 20; ++i) {
+        const bool ok = run_b.try_take(/*id=*/7893, /*mip=*/0, /*layer=*/0, /*depth=*/false);
+        CHECK(ok == (i < 4));
+    }
+    CHECK(run_b.count_for(7893, 0, 0, false) == 4);
+    CHECK(run_b.total() == 4);
+    // Different mip/layer/depth of same texture ID has its own subresource quota.
+    CHECK(run_b.try_take(7893, 1, 0, false));
+    CHECK(run_b.try_take(7893, 0, 1, false));
+    CHECK(run_b.try_take(7893, 0, 0, true));
+    // Late lighting/tonemap targets still fit even after heavy earlier repetition.
+    CHECK(run_b.try_take(/*id=*/814, 0, 0, false));
+    CHECK(run_b.try_take(/*id=*/817, 0, 0, false));
+    // Global run-end cap is still enforced.
+    size_t extra = 0;
+    for (uint32_t id = 1000; id < 1100; ++id) {
+        if (run_b.try_take(id, 0, 0, false)) ++extra;
+    }
+    CHECK(run_b.total() == cfg.max_run_end_snapshots);
+    CHECK(extra == cfg.max_run_end_snapshots - 9);
+    // Reset cleanly starts a fresh frame.
+    run_b.reset();
+    CHECK(run_b.total() == 0);
+    CHECK(run_b.try_take(7893, 0, 0, false));
+
+    // End-of-frame budget: decoupled from run-end snapshots, and bound targets cannot starve colour/depth/storage.
+    TargetDumpEndBudget end_b(cfg);
+    for (size_t i = 0; i < 5; ++i) CHECK(end_b.try_take(/*is_bound=*/true) == (i < 3));
+    CHECK(end_b.bound() == 3);
+    CHECK(end_b.targets() == 0);
+    for (size_t i = 0; i < 10; ++i) CHECK(end_b.try_take(/*is_bound=*/false) == (i < 8));
+    CHECK(end_b.targets() == 8);
 }
 
 int main() {
@@ -548,6 +613,7 @@ int main() {
     test_upsized_reuse();
     test_2419_scene_start_burst();
     test_alias_scratch_content_cache();
+    test_target_dump_budgets();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -4,14 +4,6 @@
 
 namespace playgta6::gpu::native_exec {
 
-namespace {
-AliasScratchContentCache& alias_scratch_contents_for(const NativeExecutor::Impl* self) {
-    static std::unordered_map<const NativeExecutor::Impl*, AliasScratchContentCache> map;
-    if (map.size() >= 64) map.clear();
-    return map[self];
-}
-}  // namespace
-
 // Before a draw / dispatch: the fitted groups the pass has not bound get their dummies.
 // Every draw / dispatch: a group a padded pipeline bound over the stream's own is restored first
 // (unless this pipeline pads it too).
@@ -33,6 +25,7 @@ void NativeExecutor::Impl::bind_fit_dummies(Encoder& e, const FitDummies& fd) {
         if (!(fd.mask & bit) || !fd.groups[g]) continue;
         if (!force && (e.bound_groups & bit)) continue;
         if (force && (e.overridden & bit)) continue;  // still bound from the previous draw
+        if (stats.v1_bind_groups > 0) alias_scratch_contents_for(this).mark_tracked_bg(fd.groups[g].Get());
         e.bind(g, fd.groups[g], {}, nullptr);
         e.bound_groups |= bit;
         if (force) e.overridden |= bit;
@@ -723,7 +716,9 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     AliasScratchContentCache& scratch_contents = alias_scratch_contents_for(this);
     bool all_groups_tracked = true;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g)
-        if ((e.want_mask >> g & 1u) && !e.want[g].usage) { all_groups_tracked = false; break; }
+        if ((e.want_mask >> g & 1u) && !e.want[g].usage && scratch_contents.is_untracked_bg(e.want[g].group.Get())) {
+            all_groups_tracked = false; break;
+        }
     auto overlap_write = [&](const void* buf, uint64_t off, uint64_t sz, uint64_t seq) {
         auto wit = e.buf_writes.find(buf);
         if (wit == e.buf_writes.end()) return false;
@@ -742,7 +737,8 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             scratch_contents.is_valid(scratch.Get(), e.serial, lb.buffer.Get(), sc.offset, copy_bytes, overlap_write);
         bool cur_writes_overlap = false;
         for (const AliasBinding& ab : bs) {
-            if (ab.writable && ab.buffer == sc.buffer && ab.offset < sc.offset + copy_bytes &&
+            if (!ab.writable || (acc && acc->of(ab.group, ab.binding) != BindingAccess::Written)) continue;
+            if (ab.buffer == sc.buffer && ab.offset < sc.offset + copy_bytes &&
                 sc.offset < ab.offset + ab.size) { cur_writes_overlap = true; break; }
         }
         if (!reuse_hit) {
@@ -962,7 +958,10 @@ void NativeExecutor::Impl::note_bound_writes(Encoder& e) {
     bool acc_done = false;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
         if (!(e.want_mask >> g & 1u)) continue;
-        if (!e.want[g].usage) { alias_scratch_contents_for(this).clear(); continue; }
+        if (!e.want[g].usage) {
+            if (alias_scratch_contents_for(this).is_untracked_bg(e.want[g].group.Get())) alias_scratch_contents_for(this).clear();
+            continue;
+        }
         if (!e.want[g].usage->m.any_writable) continue;
         const BgUsage& u = *e.want[g].usage;
         for (const ResUse& r : u.m.uses) {
@@ -1369,6 +1368,7 @@ void NativeExecutor::Impl::bind_compute_fit_dummies(Encoder& e) {
 // RemappedSetBindGroupCommand.run: `if (!ctl.pass) return`.
 void NativeExecutor::Impl::apply_remapped(Encoder& e, const RemapResult& r) {
     if (!e.rpass && !e.cpass) return;
+    if (stats.v1_bind_groups > 0) alias_scratch_contents_for(this).mark_tracked_bg(r.group.Get());
     e.bind(0, r.group, {}, r.usage);
     e.invalid_binds &= ~1u;  // a valid group 0 replaces an invalid one
     if (e.rpass) e.group0_bound = true;  // _recordPassBindGroup

@@ -1,7 +1,66 @@
 // NativeExecutor::Impl translation unit: native_exec_pipeline_replay.cpp
 #include "gpu/native_exec/native_executor_impl.h"
 
+#include <list>
+
 namespace playgta6::gpu::native_exec {
+
+namespace {
+// Bound replay module & layout caches so background pipeline replay never pins thousands of
+// Tint ASTs (2.67+ GiB) or retained pipelines (7+ GiB) in host RAM while prewarm/dyn_heap run.
+constexpr size_t kReplayModuleLruMaxCount = 64;
+constexpr uint64_t kReplayModuleLruMaxWgslBytes = uint64_t{8} << 20;
+constexpr uint64_t kReplayModuleLruMaxSingleBytes = uint64_t{2} << 20;
+constexpr size_t kReplayLayoutCacheMaxCount = 256;
+constexpr size_t kReplayRetainedPipeCap = 256;
+
+struct ReplayModuleLru {
+    struct Entry {
+        uint64_t key = 0;
+        uint64_t wgsl_bytes = 0;
+    };
+    std::list<Entry> order;
+    std::unordered_map<uint64_t, std::list<Entry>::iterator> pos;
+    uint64_t total_wgsl_bytes = 0;
+    size_t render_cursor = 0;
+    size_t compute_cursor = 0;
+
+    void touch(uint64_t key) {
+        auto it = pos.find(key);
+        if (it == pos.end()) return;
+        order.splice(order.end(), order, it->second);
+    }
+
+    void insert_and_trim(uint64_t key, uint64_t wgsl_bytes, std::unordered_map<uint64_t, wgpu::ShaderModule>& modules) {
+        if (pos.find(key) != pos.end()) {
+            touch(key);
+            return;
+        }
+        order.push_back(Entry{key, wgsl_bytes});
+        auto lit = std::prev(order.end());
+        pos[key] = lit;
+        total_wgsl_bytes += wgsl_bytes;
+        while (!order.empty() &&
+               (modules.size() > kReplayModuleLruMaxCount ||
+                (total_wgsl_bytes > kReplayModuleLruMaxWgslBytes && modules.size() > 1))) {
+            const Entry ev = order.front();
+            order.pop_front();
+            pos.erase(ev.key);
+            total_wgsl_bytes -= std::min(total_wgsl_bytes, ev.wgsl_bytes);
+            modules.erase(ev.key);
+        }
+    }
+};
+
+std::mutex g_replay_lru_mu;
+std::unordered_map<const ReplayRun*, ReplayModuleLru> g_replay_lrus;
+
+void replay_lru_erase_run(const ReplayRun* run) {
+    if (!run) return;
+    std::lock_guard<std::mutex> lock(g_replay_lru_mu);
+    g_replay_lrus.erase(run);
+}
+}  // namespace
 
 std::string NativeExecutor::Impl::replay_key(const ReplayPipeline& p) {
     const std::vector<uint8_t> enc = encode_replay_pipeline(p);
@@ -214,6 +273,7 @@ void NativeExecutor::Impl::replay_begin() {
                 std::lock_guard<std::mutex> lock(run->mu);
                 run->modules.clear();
                 run->layouts.clear();
+                replay_lru_erase_run(run.get());
             }
         });
     }
@@ -274,7 +334,11 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
 wgpu::ShaderModule NativeExecutor::Impl::replay_module(ReplayRun& run, const ReplayModule& m) {
     {
         std::lock_guard<std::mutex> lock(run.mu);
-        if (auto it = run.modules.find(m.key); it != run.modules.end()) return it->second;
+        if (auto it = run.modules.find(m.key); it != run.modules.end()) {
+            std::lock_guard<std::mutex> llock(g_replay_lru_mu);
+            if (auto lit = g_replay_lrus.find(&run); lit != g_replay_lrus.end()) lit->second.touch(m.key);
+            return it->second;
+        }
     }
     std::string text;
     if (m.kind == kReplayModulePack) {
@@ -288,7 +352,8 @@ wgpu::ShaderModule NativeExecutor::Impl::replay_module(ReplayRun& run, const Rep
         text = m.text;
     }
     text = dawn_wgsl(text);  // as the title's creations hand it to Dawn: the same module in Dawn's cache
-    const uint64_t reserve = tint_peak_estimate(text.size());
+    const uint64_t wgsl_bytes = text.size();
+    const uint64_t reserve = tint_peak_estimate(wgsl_bytes);
     if (run.stop.load() || !acquire_compile_budget(reserve)) return nullptr;
     wgpu::ShaderSourceWGSL wgsl{};
     wgsl.code = {text.data(), text.size()};
@@ -297,8 +362,16 @@ wgpu::ShaderModule NativeExecutor::Impl::replay_module(ReplayRun& run, const Rep
     wgpu::ShaderModule sm = device.CreateShaderModule(&desc);
     g_budget.release(reserve);
     if (!sm) return nullptr;
+    // Giant shaders are returned directly to replay_build without pinning their Tint AST in run.modules.
+    if (wgsl_bytes > kReplayModuleLruMaxSingleBytes) return sm;
     std::lock_guard<std::mutex> lock(run.mu);
-    return run.modules.try_emplace(m.key, sm).first->second;
+    auto [it, inserted] = run.modules.try_emplace(m.key, sm);
+    wgpu::ShaderModule out = it->second;
+    std::lock_guard<std::mutex> llock(g_replay_lru_mu);
+    ReplayModuleLru& lru = g_replay_lrus[&run];
+    if (inserted) lru.insert_and_trim(m.key, wgsl_bytes, run.modules);
+    else lru.touch(m.key);
+    return out;
 }
 
 wgpu::PipelineLayout NativeExecutor::Impl::replay_layout(ReplayRun& run, const ReplayLayout& layout) {
@@ -327,6 +400,8 @@ wgpu::PipelineLayout NativeExecutor::Impl::replay_layout(ReplayRun& run, const R
     pd.immediateSize = layout.immediate_size;
     wgpu::PipelineLayout pl = device.CreatePipelineLayout(&pd);
     std::lock_guard<std::mutex> lock(run.mu);
+    if (run.layouts.size() >= kReplayLayoutCacheMaxCount && run.layouts.find(key) == run.layouts.end())
+        run.layouts.clear();
     return run.layouts.try_emplace(key, pl).first->second;
 }
 
@@ -396,8 +471,16 @@ int NativeExecutor::Impl::replay_build(ReplayRun& run, const ReplayPipeline& p, 
     join_table.finish(key, o);
     if (!o.ok) return 0;
     std::lock_guard<std::mutex> lock(run.mu);
-    if (state->render) run.render.push_back(std::move(state->render));
-    if (state->compute) run.compute.push_back(std::move(state->compute));
+    std::lock_guard<std::mutex> llock(g_replay_lru_mu);
+    ReplayModuleLru& lru = g_replay_lrus[&run];
+    if (state->render) {
+        if (run.render.size() < kReplayRetainedPipeCap) run.render.push_back(std::move(state->render));
+        else run.render[lru.render_cursor++ % kReplayRetainedPipeCap] = std::move(state->render);
+    }
+    if (state->compute) {
+        if (run.compute.size() < kReplayRetainedPipeCap) run.compute.push_back(std::move(state->compute));
+        else run.compute[lru.compute_cursor++ % kReplayRetainedPipeCap] = std::move(state->compute);
+    }
     return 1;
 }
 
@@ -433,6 +516,12 @@ void NativeExecutor::Impl::replay_maybe_save() {
 void NativeExecutor::Impl::replay_end() {
     if (replay_run) replay_run->stop = true;
     replay_wait();
+    if (replay_run) {
+        std::lock_guard<std::mutex> lock(replay_run->mu);
+        replay_run->modules.clear();
+        replay_run->layouts.clear();
+        replay_lru_erase_run(replay_run.get());
+    }
     join_table.clear("the pipeline replay ended");
     if (replay_save_thread.joinable()) replay_save_thread.join();
     replay_save(false);
