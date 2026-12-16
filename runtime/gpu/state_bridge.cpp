@@ -1949,45 +1949,44 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
         }
     }
     if (rt_dir_buffer_ == 0) {
-        const uint64_t arena_bytes = static_cast<uint64_t>(options_.rt_pages_per_arena) * rt_arena::kPageBytes;
-        const uint32_t arenas = std::min(std::max(options_.rt_arenas, 1u), rt_arena::kArenaCount);
-        for (uint32_t i = 0; i < arenas; ++i) {  // unused arenas stay unbound (null bindings)
-            const uint32_t id = (rt_buffers_[i] = allocate_id());
-            emit_device_object(id, encoder, [id, arena_bytes](CommandEncoder& dst) {
-                dst.create_buffer(id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, arena_bytes);
-            });
-        }
         const uint32_t dir_id = (rt_dir_buffer_ = allocate_id());
         const uint64_t dir_bytes = (static_cast<uint64_t>(rt_arena::kTopEntries) +
                                     static_cast<uint64_t>(rt_arena::kMaxL2Tables) * rt_arena::kL2Entries) * 4u;
-        emit_device_object(dir_id, encoder, [dir_id, dir_bytes](CommandEncoder& dst) {
-            dst.create_buffer(dir_id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, dir_bytes);
-        });
+        emit_device_object(dir_id, encoder, [dir_id, dir_bytes](CommandEncoder& dst) { dst.create_buffer(dir_id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, dir_bytes); });
         const uint32_t stats_id = (rt_stats_buffer_ = allocate_id());
-        emit_device_object(stats_id, encoder, [stats_id](CommandEncoder& dst) {
-            dst.create_buffer(stats_id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 256);
-        });
+        emit_device_object(stats_id, encoder, [stats_id](CommandEncoder& dst) { dst.create_buffer(stats_id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, 256); });
     }
-    if (rt_fault_words_ == nullptr) {
-        rt_fault_words_ = std::make_unique<uint32_t[]>(rt_residency::kStatsWords);
-    }
+    if (rt_fault_words_ == nullptr) { rt_fault_words_ = std::make_unique<uint32_t[]>(rt_residency::kStatsWords); }
     if (rt_fault_zero_pending_) {
         static const uint32_t zeros[rt_residency::kStatsWords - 1] = {};
         encoder.write_buffer(rt_stats_buffer_, 4u, zeros, sizeof(zeros));
         rt_fault_zero_pending_ = false;
     }
-    // Pages first, then the directory that points at them.
+    // Demand-allocate each RT arena on first actual page upload (untouched arenas stay 0 / dummy -> saves ~1.5 GiB).
+    const std::vector<rt_arena::Upload> uploads = arena.take_uploads();
+    if (!uploads.empty()) {
+        const uint64_t arena_bytes = static_cast<uint64_t>(options_.rt_pages_per_arena) * rt_arena::kPageBytes;
+        const uint32_t arenas = std::min(std::max(options_.rt_arenas, 1u), rt_arena::kArenaCount);
+        bool any_arena_created = false;
+        for (const rt_arena::Upload& u : uploads) {
+            if (u.arena < arenas && rt_buffers_[u.arena] == 0) {
+                const uint32_t id = (rt_buffers_[u.arena] = allocate_id());
+                emit_device_object(id, encoder, [id, arena_bytes](CommandEncoder& dst) { dst.create_buffer(id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, arena_bytes); });
+                any_arena_created = true;
+            }
+        }
+        if (any_arena_created) {
+            for (const auto& [lid, bg] : rt_groups_) { if (bg != 0) evicted.push_back(bg); }
+            rt_groups_.clear();
+            runtime_group3_cache_.erase_if([](const RuntimeGroup3BindGroupKey& k) { return k.rt_arena; }, &evicted);
+        }
+    }
     static thread_local std::vector<uint8_t> page;
     page.resize(rt_arena::kPageBytes);
-    for (const rt_arena::Upload& u : arena.take_uploads()) {
-        if (u.zero_fill) {
-            std::memset(page.data(), 0, page.size());
-        } else if (!rt_residency::read_arena_page_best_effort(options_.rt_page_reader, u.page << rt_arena::kPageShift,
-                                                              page.data(), page.size())) {
-            arena.note_unreadable();
-        }
-        encoder.write_buffer(rt_buffers_[u.arena], static_cast<uint32_t>(rt_arena::slot_byte_offset(u.slot)),
-                             page.data(), static_cast<uint32_t>(page.size()));
+    for (const rt_arena::Upload& u : uploads) {
+        if (u.zero_fill) { std::memset(page.data(), 0, page.size()); }
+        else if (!rt_residency::read_arena_page_best_effort(options_.rt_page_reader, u.page << rt_arena::kPageShift, page.data(), page.size())) { arena.note_unreadable(); }
+        encoder.write_buffer(rt_buffers_[u.arena], static_cast<uint32_t>(rt_arena::slot_byte_offset(u.slot)), page.data(), static_cast<uint32_t>(page.size()));
     }
     uint32_t first = 0, last = 0;
     if (arena.take_dir_dirty(&first, &last)) {
@@ -2106,15 +2105,17 @@ std::string StateBridgeDevice::rt_report_json() {
     }
     std::string out = rt_arena_->json();
     if (!out.empty() && out.back() == '}') {
+        uint32_t arenas_alloc = 0;
+        for (uint32_t b : rt_buffers_) arenas_alloc += b != 0 ? 1u : 0u;
         char buf[1024];
         std::snprintf(buf, sizeof buf,
-                      ", \"residency\": {\"plans\": %llu, \"unresolved_sources\": %llu, "
+                      ", \"arenas_allocated\": %u, \"residency\": {\"plans\": %llu, \"unresolved_sources\": %llu, "
                       "\"unresolved_by_reason\": {\"%s\": %llu, \"%s\": %llu, \"%s\": %llu, \"%s\": %llu, \"%s\": %llu}, "
                       "\"structures\": %llu, "
                       "\"tables_followed\": %llu, \"table_buffers\": %llu, "
                       "\"table_skips\": {\"%s\": %llu, \"%s\": %llu, \"%s\": %llu, \"%s\": %llu, \"%s\": %llu}, "
                       "\"bad_headers\": %llu, \"fault_readbacks_issued\": %u, \"fault\": ",
-                      (unsigned long long)rt_plans_, (unsigned long long)rt_unresolved_,
+                      arenas_alloc, (unsigned long long)rt_plans_, (unsigned long long)rt_unresolved_,
                       rt_residency::unresolved_name(rt_residency::Unresolved::NoInput),
                       (unsigned long long)rt_unresolved_by_reason_[0],
                       rt_residency::unresolved_name(rt_residency::Unresolved::Unbound),
@@ -7342,11 +7343,10 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                     pending_redirects_.push_back(r);
                     maybe_record_lossy_float_storage_hint(shader_hash != 0 ? shader_hash : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility), layout.visibility, group_index, layout.binding, info.format, r.format, r.storage_format);
                 } else if (e.resource_id != 0 && (!known || !info.storage)) {
-                    if (known && !format_ok && is_int_format(own) && layout.storage_format != 0 &&
-                        layout.storage_format != preferred_int_storage_intermediate_format(own)) {
-                        const uint64_t sh =
-                            shader_hash != 0 ? shader_hash
-                                             : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility);
+                    const uint8_t rec_fmt = known ? recommended_storage_hint_format(info.format, own, false, false) : 0u;
+                    if (known && !format_ok && layout.storage_format != 0 && rec_fmt != 0 && layout.storage_format != rec_fmt) {
+                        const uint64_t sh = shader_hash != 0 ? shader_hash
+                                                             : shader_hash_for_visibility(d3d::BindPoint::Compute, layout.visibility);
                         record_storage_format_hint(StorageFormatHintKind::FormatMismatch, sh, layout.visibility,
                                                    group_index, layout.binding, info.format, own,
                                                    layout.storage_format, false, false);

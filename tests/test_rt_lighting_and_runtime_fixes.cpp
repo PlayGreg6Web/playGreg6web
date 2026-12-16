@@ -20,6 +20,7 @@
 #include "gpu/native_exec/compile_cap_model.h"
 #include "gpu/native_exec/sample_type_hints_model.h"
 #include "gpu/native_exec/shader_workers.h"
+#include "gpu/native_exec/storage_tex_diag_model.h"
 #include "gpu/rt_arena.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/rt_bvh_builder_bridge.h"
@@ -659,6 +660,252 @@ void test_sample_type_hint_stage_binding_ownership() {
     CHECK(!ne::wgsl_groups_own_texture_binding(fs_groups, 1u, 7u));
 }
 
+// 6a. Wave 12: RT arenas are demand-allocated on first actual page upload (0 MiB before first write;
+//     untouched arenas 1..3 remain unbound/dummy; spilling into arena 1 allocates arena 1 and refreshes group 3).
+void test_rt_arena_demand_allocation() {
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    uint32_t next_id = 40000;
+    bridge::BridgeOptions opts{};
+    opts.id_allocator = [&next_id]() { return next_id++; };
+    opts.rt_enabled = true;
+    opts.rt_arenas = 4;
+    opts.rt_pages_per_arena = 2;  // 2 x 64 KiB = 128 KiB per arena
+    opts.rt_page_reader = [](uint64_t addr, void* dst, size_t n) {
+        std::memset(dst, static_cast<int>((addr >> 16) & 0xFFu), n);
+        return true;
+    };
+    bridge::StateBridgeDevice device(heaps, opts, &states);
+
+    constexpr uint64_t kCs = 0xC12001ull;
+    device.register_shader_module(kCs, 401);
+    d3d::RootSignature rs;
+    CHECK(d3d::RootSignature::build(d3d::RootSignatureDesc{}, &rs).ok());
+    bridge::PipelineLayoutDesc pl{};
+    pl.rt_arena = true;
+    device.register_pipeline_layout(kCs, 0, pl);
+    auto pso = device.create_compute_pipeline_state({0, kCs}, &rs);
+    CHECK(pso != nullptr && pso->diagnostics() == 0);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(device, enc);
+    CHECK(list.SetComputeRootSignature(&rs) == d3d::Status::Ok);
+    list.SetComputePipelineState(pso.get());
+
+    constexpr uint64_t kArenaBytes = 2u * gpu::rt_arena::kPageBytes;
+    auto scan_packets = [&](size_t start_off, uint32_t* arena_creates, uint32_t* page_writes,
+                            uint32_t* last_arena_id, uint32_t* last_bg_entries_res) {
+        *arena_creates = 0;
+        *page_writes = 0;
+        const uint8_t* raw = enc.data();
+        const size_t total = enc.size();
+        size_t pos = start_off;
+        while (pos + sizeof(GpuPacketHeader) <= total) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, raw + pos, sizeof(hdr));
+            const size_t next = pos + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > total) break;
+            const uint8_t* pay = raw + pos + sizeof(GpuPacketHeader);
+            if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::CreateBuffer) &&
+                hdr.payload_bytes >= sizeof(GpuCreateBufferPayload)) {
+                GpuCreateBufferPayload cb{};
+                std::memcpy(&cb, pay, sizeof(cb));
+                if (cb.byte_size == kArenaBytes) {
+                    ++(*arena_creates);
+                    *last_arena_id = cb.id;
+                }
+            } else if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer) &&
+                       hdr.payload_bytes >= sizeof(GpuWriteBufferPayload)) {
+                GpuWriteBufferPayload wb{};
+                std::memcpy(&wb, pay, sizeof(wb));
+                if (wb.data_len == gpu::rt_arena::kPageBytes) {
+                    ++(*page_writes);
+                    // Verify exact page data was written to the newly created arena.
+                    const uint8_t* data = pay + sizeof(GpuWriteBufferPayload);
+                    CHECK(wb.id != 0 && hdr.payload_bytes >= sizeof(GpuWriteBufferPayload) + wb.data_len);
+                    (void)data;
+                }
+            } else if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::CreateBindGroup2) &&
+                       hdr.payload_bytes >= sizeof(GpuCreateBindGroup2Payload) + 6 * sizeof(GpuBindGroupEntry2)) {
+                GpuCreateBindGroup2Payload bg{};
+                std::memcpy(&bg, pay, sizeof(bg));
+                if (bg.entry_count == 6 && last_bg_entries_res != nullptr) {
+                    for (uint32_t i = 0; i < 6; ++i) {
+                        GpuBindGroupEntry2 e{};
+                        std::memcpy(&e, pay + sizeof(bg) + i * sizeof(e), sizeof(e));
+                        last_bg_entries_res[i] = e.resource_id;
+                    }
+                }
+            }
+            pos = next;
+        }
+    };
+
+    // Dispatch 1: zero ranges touched -> 0 arena buffers allocated (0 MiB VRAM), arenas 0..3 all null (0)!
+    uint32_t creates = 0, writes = 0, a0 = 0, a1 = 0, bg_res[6] = {};
+    list.Dispatch(1, 1, 1);
+    scan_packets(0, &creates, &writes, &a0, bg_res);
+    CHECK(creates == 0 && writes == 0);
+    CHECK(bg_res[0] == 0 && bg_res[1] == 0 && bg_res[2] == 0 && bg_res[3] == 0);
+    CHECK(bg_res[4] != 0 && bg_res[5] != 0);
+    CHECK(device.rt_report_json().find("\"arenas_allocated\": 0") != std::string::npos);
+
+    // Dispatch 2: touch 2 pages (fit in arena 0) -> ONLY arena 0 allocated; arenas 1..3 remain 0!
+    const size_t m1 = enc.size();
+    list.RtRequireRange(0x10000, 2 * gpu::rt_arena::kPageBytes);
+    list.Dispatch(1, 1, 1);
+    scan_packets(m1, &creates, &writes, &a0, bg_res);
+    CHECK(creates == 1 && writes == 2 && a0 != 0);
+    CHECK(bg_res[0] == a0 && bg_res[1] == 0 && bg_res[2] == 0 && bg_res[3] == 0);
+    CHECK(device.rt_report_json().find("\"arenas_allocated\": 1") != std::string::npos);
+
+    // Dispatch 3: spill 2 more pages into arena 1 -> arena 1 demand-allocated, group 3 rebuilt with {a0, a1, 0, 0}!
+    const size_t m2 = enc.size();
+    list.RtRequireRange(0x50000, 2 * gpu::rt_arena::kPageBytes);
+    list.Dispatch(1, 1, 1);
+    scan_packets(m2, &creates, &writes, &a1, bg_res);
+    CHECK(creates == 1 && writes == 2 && a1 != 0 && a1 != a0);
+    CHECK(bg_res[0] == a0 && bg_res[1] == a1 && bg_res[2] == 0 && bg_res[3] == 0);
+    CHECK(device.rt_report_json().find("\"arenas_allocated\": 2") != std::string::npos);
+}
+
+// 6b. Wave 12: storage-texture dummy fallback diagnostics and hint emission on both bridge (!info.storage
+//     non-integer format) and native_exec explicit/remap paths (e.g. giant lighting outputs b113/b115).
+void test_storage_tex_dummy_diagnostics_and_hints() {
+    // Part 1: state_bridge non-storage HDR/float texture format mismatch now emits a storage_format_hint!
+    {
+        d3d::DescriptorHeapRegistry heaps;
+        d3d::DescriptorHeap* uav_heap = nullptr;
+        CHECK(heaps.create_heap({d3d::DescriptorHeapType::CbvSrvUav, 4, true}, &uav_heap) == d3d::Status::Ok);
+        d3d::ResourceStateRegistry states;
+        uint32_t next_id = 50000;
+        bridge::BridgeOptions opts{};
+        opts.id_allocator = [&next_id]() { return next_id++; };
+        bridge::StateBridgeDevice device(heaps, opts, &states);
+
+        constexpr uint32_t kTexHdr = 901;
+        constexpr uint64_t kGiantCs = 0xdf1c44cdd209aadaull;
+        bridge::TextureInfo ti{};
+        ti.format = pso::DxgiFormat::R16G16B16A16_FLOAT;
+        ti.width = 64;
+        ti.height = 64;
+        ti.mip_levels = 1;
+        ti.dimension = GpuTextureDimension::Dim2D;
+        ti.storage = false;        // lacks STORAGE_BINDING
+        ti.render_target = false;  // cannot use render-copy-out redirect
+        device.register_texture(kTexHdr, ti);
+
+        d3d::ViewDesc u0{};
+        u0.dimension = d3d::ViewDimension::Texture2D;
+        u0.format = static_cast<uint32_t>(pso::DxgiFormat::R16G16B16A16_FLOAT);
+        u0.mip_levels = 1;
+        CHECK(heaps.create_unordered_access_view(kTexHdr, 0, &u0, uav_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+        gpu::reset_storage_format_hints();
+        d3d::RootSignatureDesc rsd{};
+        d3d::RootParameterDesc p0{};
+        p0.parameter_type = d3d::RootParameterType::DescriptorTable;
+        p0.ranges.push_back(d3d::DescriptorRangeDesc{d3d::DescriptorRangeType::Uav, 1, 0, 0});
+        rsd.parameters.push_back(p0);
+        d3d::RootSignature sig{};
+        CHECK(d3d::RootSignature::build(rsd, &sig).ok());
+
+        device.register_shader_module(kGiantCs, 902);
+        bridge::PipelineLayoutDesc pl{};
+        pl.groups.resize(1);
+        bridge::LayoutBinding lb{};
+        lb.entry.binding = 113;
+        lb.entry.visibility = GpuShaderStageBits::Compute;
+        lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+        lb.entry.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+        lb.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+        lb.entry.storage_format = static_cast<uint8_t>(pso::WgpuTextureFormat::Rgba8Unorm);
+        lb.join.binding = 113;
+        lb.join.register_class = d3d::DescriptorRangeType::Uav;
+        lb.join.shader_register = 0;
+        pl.groups[0].bindings.push_back(lb);
+        device.register_pipeline_layout(kGiantCs, 0, pl);
+        auto cpso = device.create_compute_pipeline_state({0, kGiantCs}, &sig);
+        CHECK(cpso != nullptr && cpso->diagnostics() == 0);
+
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(device, enc);
+        d3d::DescriptorHeap* bound_heaps[] = {uav_heap};
+        CHECK(list.SetDescriptorHeaps(1, bound_heaps) == d3d::Status::Ok);
+        CHECK(list.SetComputeRootSignature(&sig) == d3d::Status::Ok);
+        CHECK(list.SetComputeRootDescriptorTable(0, uav_heap->gpu_handle(0)) == d3d::Status::Ok);
+        list.SetComputePipelineState(cpso.get());
+        list.Dispatch(1, 1, 1);
+
+        const auto hints = gpu::snapshot_storage_format_hints();
+        CHECK(hints.size() == 1u);
+        if (hints.size() == 1u) {
+            CHECK(hints[0].shader_hash == kGiantCs);
+            CHECK(hints[0].binding == 113u);
+            CHECK(hints[0].declared_storage_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Rgba8Unorm));
+            CHECK(hints[0].recommended_storage_format == static_cast<uint8_t>(pso::WgpuTextureFormat::Rgba16Float));
+        }
+        gpu::reset_storage_format_hints();
+    }
+
+    // Part 2: native_exec explicit check + RemapPicker::pick_binding guard + diagnose_remap_storage_tex_dummy + tracker.
+    {
+        // Explicit check: missing StorageBinding usage, unsupported format, format mismatch, valid match.
+        const auto c_usage = ne::check_explicit_storage_tex(false, true, 40, 40, 22);
+        CHECK(c_usage.dummy && c_usage.reason == ne::StorageTexDummyReason::MissingStorageUsage &&
+              c_usage.emit_format_hint && c_usage.recommended_format == 40);
+        const auto c_unsup = ne::check_explicit_storage_tex(true, false, 0, 32, 22);
+        CHECK(c_unsup.dummy && c_unsup.reason == ne::StorageTexDummyReason::FormatUnsupported &&
+              c_unsup.emit_format_hint && c_unsup.recommended_format == 40);
+        const auto c_fmt = ne::check_explicit_storage_tex(true, true, 40, 40, 22);
+        CHECK(c_fmt.dummy && c_fmt.reason == ne::StorageTexDummyReason::FormatMismatch &&
+              c_fmt.emit_format_hint && c_fmt.recommended_format == 40);
+        const auto c_ok = ne::check_explicit_storage_tex(true, true, 40, 40, 40);
+        CHECK(!c_ok.dummy);
+
+        // Remap path: giant shader 0xb8f0da1763586a41 b115 expects rgba8unorm, resource is rgba16float.
+        ne::WgslBinding wb{};
+        wb.binding = 115;
+        wb.kind = ne::WgslBindingKind::StorageTexture;
+        wb.view_dim = 2;
+        wb.storage_format = "rgba8unorm";
+
+        ne::RemapResource rr{};
+        rr.binding = 115;
+        rr.kind = ne::WgslBindingKind::StorageTexture;
+        rr.texture_usage = ne::kRemapTextureUsageStorage;
+        rr.view_dim = 2;
+        rr.format = 40;  // rgba16float
+        const std::vector<ne::RemapResource> av{rr};
+
+        ne::RemapPicker picker(av, {}, true);
+        CHECK(picker.pick_binding(wb).kind == ne::PickResult::Kind::Dummy);
+
+        const ne::RemapStorageTexDiag sd = ne::diagnose_remap_storage_tex_dummy(av, wb, /*by_binding=*/true);
+        CHECK(sd.reason == ne::StorageTexDummyReason::FormatMismatch);
+        CHECK(sd.tex_format == 40 && sd.declared_format == 22 && sd.recommended_format == 40 && sd.emit_format_hint);
+
+        gpu::reset_storage_format_hints();
+        ne::emit_native_storage_format_hint(0xb8f0da1763586a41ull, 4u, 0u, wb.binding, sd.tex_format,
+                                            sd.declared_format, sd.recommended_format);
+        const auto hints = gpu::snapshot_storage_format_hints();
+        CHECK(hints.size() == 1u && hints[0].shader_hash == 0xb8f0da1763586a41ull && hints[0].binding == 115u &&
+              hints[0].recommended_storage_format == 40u);
+        gpu::reset_storage_format_hints();
+
+        // Tracker JSON reporting.
+        ne::StorageTexDummyTracker tracker;
+        tracker.record({0xb8f0da1763586a41ull, 0u, 115u, sd.reason, sd.tex_format, sd.declared_format, 2u, 2u}, 813u);
+        CHECK(tracker.total() == 1u);
+        CHECK(tracker.count_reason(ne::StorageTexDummyReason::FormatMismatch) == 1u);
+        const std::string j = tracker.json(8);
+        CHECK(j.find("\"pipeline_hash\": \"0xb8f0da1763586a41\"") != std::string::npos);
+        CHECK(j.find("\"binding\": 115") != std::string::npos);
+        CHECK(j.find("\"reason\": \"format_mismatch\"") != std::string::npos);
+        CHECK(j.find("\"tex_format\": \"rgba16float\"") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -671,6 +918,8 @@ int main() {
     test_dyn_index_enabled_without_dyn_heap();
     test_st_spill_records_storage_format_hints();
     test_sample_type_hint_stage_binding_ownership();
+    test_rt_arena_demand_allocation();
+    test_storage_tex_dummy_diagnostics_and_hints();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

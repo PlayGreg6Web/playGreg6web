@@ -959,6 +959,13 @@ public:
             if (b.kind == WgslBindingKind::Texture && r.kind == WgslBindingKind::Texture && r.format &&
                 integer_view(*r.format) != (b.sample_type == WgslSampleType::Uint || b.sample_type == WgslSampleType::Sint))
                 return PickResult{PickResult::Kind::Dummy};
+            if (b.kind == WgslBindingKind::StorageTexture) {
+                if (r.kind != WgslBindingKind::StorageTexture ||
+                    (r.texture_usage && (*r.texture_usage & kRemapTextureUsageStorage) == 0) ||
+                    (r.view_dim && *r.view_dim != b.view_dim) ||
+                    (r.format && !b.storage_format.empty() && format_info(*r.format).name != b.storage_format))
+                    return PickResult{PickResult::Kind::Dummy};
+            }
             used_[i] = true;
             const bool r_buf = r.kind == WgslBindingKind::Uniform || r.kind == WgslBindingKind::Storage ||
                                r.kind == WgslBindingKind::ReadOnlyStorage;

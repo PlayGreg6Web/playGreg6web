@@ -713,6 +713,165 @@ void test_wave11_write_tracker_subrange_and_pool_matching() {
     CHECK(p.twin.size() == 1 && p.twin[0] == 2);
 }
 
+void test_wave12_alias_subrange_split_tracker_and_histogram() {
+    // 1. Exact interval splitting in BufferWriteTracker: a startup whole-buffer upload at seq=1
+    //    followed by disjoint small writes at seq=3,4 MUST NOT invalidate a cached RO slice [16M, 42M)
+    //    captured at seq=2; an overlapping write at seq=5 MUST invalidate it immediately.
+    BufferWriteTracker wt;
+    const int slab = 42;
+    wt.note_write(&slab, 0, 100 * kMiB);  // seq 1: initial full upload
+    const uint64_t snap_seq = wt.current_seq();
+    wt.note_write(&slab, 0, 4096);          // seq 2: disjoint write before RO slice
+    wt.note_write(&slab, 64 * kMiB, 4096);  // seq 3: disjoint write after RO slice
+    CHECK(!wt.has_overlapping_write(&slab, 16 * kMiB, 26 * kMiB, snap_seq));
+    CHECK(wt.has_overlapping_write(&slab, 0, 4096, snap_seq));
+    CHECK(wt.has_overlapping_write(&slab, 64 * kMiB, 4096, snap_seq));
+    // Overlapping write inside [16M, 42M) invalidates [16M, 42M) while leaving [4K, 16M) untouched.
+    wt.note_write(&slab, 20 * kMiB, 256);
+    CHECK(wt.has_overlapping_write(&slab, 16 * kMiB, 26 * kMiB, snap_seq));
+    CHECK(!wt.has_overlapping_write(&slab, 4096, 16 * kMiB - 4096, snap_seq));
+
+    // 2. Disjoint RW+RW sub-ranges skip alias copy completely (0 copies, 0 twins);
+    //    Disjoint RO+RW sub-ranges copy ONLY the RO slice [ro_offset, ro_offset + ro_size) on dispatch 1
+    //    and achieve 100% cache hit rate (0 bytes copied) on subsequent dispatches!
+    auto bind = [](uint32_t binding, uint64_t off, uint64_t size, bool w, bool nw = false) {
+        AliasBinding b;
+        b.buffer = 99;
+        b.binding = binding;
+        b.offset = off;
+        b.size = size;
+        b.writable = w;
+        b.never_written = nw;
+        return b;
+    };
+    {
+        const AliasPlan disjoint_rw = plan_alias_copies({
+            bind(0, 0, 4 * kMiB, true),
+            bind(1, 8 * kMiB, 4 * kMiB, true),
+        });
+        CHECK(disjoint_rw.copy.empty() && disjoint_rw.twin.empty());
+    }
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(0, 16 * kMiB, 2 * kMiB, false),  // 2 MiB RO sub-range of a 64 MiB buffer
+            bind(1, 0, 8 * kMiB, true),           // 8 MiB disjoint RW sub-range
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.twin.empty() && plan.copy.size() == 1 && plan.copy[0] == 0);
+        const std::vector<uint8_t> ov = compute_alias_write_overlaps(bs);
+        CHECK(ov[0] == 0u);
+        const std::vector<SharedCopy> runs = plan_shared_copies(bs, plan.copy, 256, &ov);
+        CHECK(runs.size() == 1 && runs[0].offset == 16 * kMiB && runs[0].size == 2 * kMiB);
+        uint64_t rw_off = 999, rw_sz = 999;
+        CHECK(!find_alias_writer_range(bs, 99, runs[0].offset, runs[0].size, &rw_off, &rw_sz));
+        CHECK(rw_off == 0 && rw_sz == 8 * kMiB);
+
+        // Simulate 5 consecutive dispatches: 1 cold copy (2 MiB), then 4 cache hits (0 bytes copied)!
+        AliasScratchPool<MockBuffer> pool;
+        MockFactory factory;
+        AliasScratchContentCache cache;
+        const int src = 99;
+        cache.write_tracker().note_write(&src, 0, 64 * kMiB);  // initial buffer fill
+        uint64_t gpu_copied_bytes = 0, cache_hits = 0;
+        for (uint64_t f = 1; f <= 5; ++f) {
+            pool.begin_dispatch();
+            MockBuffer s{};
+            uint64_t rel = 0;
+            const bool hit = pool.try_borrow_matching(
+                runs[0].size, f,
+                [&](const MockBuffer& b) {
+                    return cache.match_slice_global(reinterpret_cast<const void*>(b.id), &src, runs[0].offset,
+                                                    runs[0].size, 256, &rel);
+                },
+                &s);
+            if (hit) {
+                ++cache_hits;
+            } else {
+                s = pool.acquire_prefer_uncached(
+                    runs[0].size, f,
+                    [&](const MockBuffer& b) { return cache.is_live_global(reinterpret_cast<const void*>(b.id)); },
+                    factory);
+                gpu_copied_bytes += runs[0].size;
+                cache.record_global(reinterpret_cast<const void*>(s.id), &src, runs[0].offset, runs[0].size);
+            }
+            // Dispatch writes the disjoint RW range [0, 8 MiB) -> must NOT invalidate [16 MiB, 18 MiB)!
+            cache.write_tracker().note_write(&src, 0, 8 * kMiB);
+            pool.end_dispatch();
+        }
+        CHECK(gpu_copied_bytes == 2 * kMiB);
+        CHECK(cache_hits == 4);
+    }
+
+    // 3. Clean/dirty SharedCopy separation: adjacent clean RO1 [0, 20M) and dirty RO2 [20M, 6M)
+    //    must NOT merge into one 26M uncacheable copy!
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(0, 0, 20 * kMiB, false),         // clean RO (disjoint from writer)
+            bind(1, 20 * kMiB, 6 * kMiB, false),  // dirty RO (overlaps writer)
+            bind(2, 20 * kMiB, 6 * kMiB, true),   // writer
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        const std::vector<uint8_t> ov = compute_alias_write_overlaps(bs);
+        CHECK(ov[0] == 0u && ov[1] == 1u);
+        const std::vector<SharedCopy> runs = plan_shared_copies(bs, plan.copy, 256, &ov);
+        CHECK(runs.size() == 2);
+        CHECK(runs[0].offset == 0 && runs[0].size == 20 * kMiB);
+        CHECK(runs[1].offset == 20 * kMiB && runs[1].size == 6 * kMiB);
+    }
+
+    // 4. never_written writable binding overlapping an active writer uses cacheable `copy` (not `twin`).
+    {
+        const AliasPlan p = plan_alias_copies({
+            bind(0, 0, 26 * kMiB, true, /*never_written=*/true),
+            bind(1, 0, 26 * kMiB, true, /*never_written=*/false),
+        });
+        CHECK(p.twin.empty());
+        CHECK(p.copy.size() == 1 && p.copy[0] == 0);
+    }
+
+    // 5. Cache-aware pressure trim evicts uncached/stale buffers before live cached RO buffers.
+    {
+        AliasScratchPool<MockBuffer> pool;
+        MockFactory factory;
+        AliasScratchContentCache cache;
+        const int src_cached = 500;
+        pool.begin_dispatch();
+        const MockBuffer cached_buf = pool.acquire(48 * kMiB, 10, factory);
+        const MockBuffer stale_buf = pool.acquire(48 * kMiB, 10, factory);
+        cache.record_global(reinterpret_cast<const void*>(cached_buf.id), &src_cached, 0, 48 * kMiB);
+        pool.end_dispatch();
+        std::vector<uint64_t> destroyed;
+        const size_t n = pool.trim_idle_prefer_uncached(
+            /*frame=*/12, AliasScratchPolicy{64 * kMiB, 16, 2},
+            [&](const MockBuffer& b) { return cache.is_live_global(reinterpret_cast<const void*>(b.id)); },
+            [&](MockBuffer& b) { destroyed.push_back(b.id); });
+        CHECK(n == 1 && destroyed.size() == 1 && destroyed[0] == stale_buf.id);
+        CHECK(pool.live_count() == 1);
+    }
+
+    // 6. AliasCopyHistogram: bounded top-N sorting + JSON export.
+    {
+        AliasCopyHistogram hist;
+        const AliasCopyHotKey big{0xdeadbeef00000001ull, 105400u, 0u, 26 * kMiB, 0u, 26 * kMiB};
+        const AliasCopyHotKey small{0x1111222233334444ull, 42u, 256u, 4096u, 8192u, 4096u};
+        for (int i = 0; i < 10; ++i) hist.record(big, 26 * kMiB, AliasCopyOutcome::MissOverlap);
+        hist.record(small, 4096u, AliasCopyOutcome::MissCold);
+        for (int i = 0; i < 5; ++i) hist.record(small, 4096u, AliasCopyOutcome::Hit);
+        // Fill past kMaxEntries with tiny keys -> big offender must remain #1!
+        for (uint32_t id = 1000; id < 1000 + AliasCopyHistogram::kMaxEntries + 20; ++id) {
+            hist.record(AliasCopyHotKey{id, id, 0, 256, 0, 256}, 256, AliasCopyOutcome::MissCold);
+        }
+        CHECK(hist.size() <= AliasCopyHistogram::kMaxEntries);
+        const auto top = hist.top_n(4);
+        CHECK(!top.empty() && top[0].key == big && top[0].stat.copies == 10 && top[0].stat.overlap_misses == 10);
+        const std::string j = hist.json(4);
+        CHECK(j.find("\"pipeline_hash\": \"0xdeadbeef00000001\"") != std::string::npos);
+        CHECK(j.find("\"buffer_id\": 105400") != std::string::npos);
+        CHECK(j.find("\"ro_offset\": 0") != std::string::npos);
+        CHECK(j.find("\"rw_size\": 27262976") != std::string::npos);
+    }
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -725,6 +884,7 @@ int main() {
     test_alias_scratch_content_cache();
     test_target_dump_budgets();
     test_wave11_write_tracker_subrange_and_pool_matching();
+    test_wave12_alias_subrange_split_tracker_and_histogram();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

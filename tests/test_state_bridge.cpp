@@ -5917,32 +5917,33 @@ void test_rt_arena_dispatch() {
         const std::vector<Packet> p = decode(enc);
         const size_t dispatch = find_op(p, O::DispatchCompute);
         CHECK(dispatch < p.size());
-        // Four buffers (two arenas, directory, stats), then three page writes, one directory write, the
-        // bind group, group 3 set, the dispatch.
+        // Demand-allocated RT arenas: directory, stats, and arena 0 (3 pages fit in arena 0; arena 1 stays null
+        // until a 5th page spills into it), then three page writes, one directory write, the bind group, group 3 set.
         std::vector<uint32_t> created;
         size_t last_create = 0, first_write = p.size(), last_write = 0, pages = 0, dir_writes = 0;
-        uint32_t dir_id = 0;
+        uint32_t dir_id = 0, stats_id = 0, arena0_id = 0;
         for (size_t i = 0; i < dispatch; ++i) {
             if (p[i].opcode == O::CreateBuffer) {
-                created.push_back(pod<GpuCreateBufferPayload>(p[i]).id);
+                const auto cb = pod<GpuCreateBufferPayload>(p[i]);
+                created.push_back(cb.id);
                 last_create = i;
-                if (pod<GpuCreateBufferPayload>(p[i]).byte_size == (4096u + 56u * 4096u) * 4u) {
-                    dir_id = pod<GpuCreateBufferPayload>(p[i]).id;
-                }
+                if (cb.byte_size == (4096u + 56u * 4096u) * 4u) dir_id = cb.id;
+                else if (cb.byte_size == 256u) stats_id = cb.id;
+                else if (cb.byte_size == 4u * 65536u) arena0_id = cb.id;
             } else if (p[i].opcode == O::WriteBuffer) {
                 first_write = std::min(first_write, i);
                 last_write = i;
                 const auto w = pod<GpuWriteBufferPayload>(p[i]);
                 if (w.data_len == 65536) {
                     ++pages;
-                    CHECK(w.id == created[0] || w.id == created[1]);
+                    CHECK(w.id == arena0_id && arena0_id != 0);
                 } else {
                     ++dir_writes;
                     CHECK(w.id == dir_id && dir_id != 0);
                 }
             }
         }
-        CHECK(created.size() == 4 && pages == 3 && dir_writes == 1);
+        CHECK(created.size() == 3 && pages == 3 && dir_writes == 1 && arena0_id != 0 && dir_id != 0 && stats_id != 0);
         CHECK(last_create < first_write);
         const size_t group = find_op(p, O::CreateBindGroup2, last_write);
         CHECK(group < dispatch);
@@ -5950,8 +5951,8 @@ void test_rt_arena_dispatch() {
         CHECK(g.entry_count == 6);
         for (uint32_t i = 0; i < 6; ++i) {
             const auto e = pod<GpuBindGroupEntry2>(p[group], sizeof(GpuCreateBindGroup2Payload) + i * sizeof(GpuBindGroupEntry2));
-            // Arenas 2 and 3 do not exist with two arenas: null bindings; then directory and stats.
-            const uint32_t want = i < 2 ? created[i] : i < 4 ? 0u : created[i - 2];
+            // Only arena 0 has resident pages; arenas 1..3 stay null until first page touch; then directory and stats.
+            const uint32_t want = i == 0 ? arena0_id : i < 4 ? 0u : i == 4 ? dir_id : stats_id;
             CHECK(e.binding == 16 + i && e.resource_id == want);
         }
         const auto set = pod<GpuSetBindGroup2Payload>(p[dispatch - 1]);

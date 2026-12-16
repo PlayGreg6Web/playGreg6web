@@ -373,6 +373,7 @@ struct BgDesc {
 // with one of them swapped for a copy.
 struct BgBufInfo {
     uint32_t binding = 0;
+    uint32_t buffer_id = 0;
     wgpu::Buffer buffer;
     uint64_t offset = 0, size = 0;  // size explicit (kWholeSize resolved against the buffer)
     bool writable = false;

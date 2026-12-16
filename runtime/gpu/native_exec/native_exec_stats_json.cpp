@@ -1,5 +1,7 @@
 // NativeExecutor::Impl translation unit: native_exec_stats_json.cpp
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/native_executor_impl.h"
+#include "gpu/native_exec/storage_tex_diag_model.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -574,6 +576,8 @@ std::string NativeExecutor::stats_json() const {
     num("storage_alias_cache_miss_write", st.storage_alias_cache_miss_write);
     num("storage_alias_cache_miss_overlap", st.storage_alias_cache_miss_overlap);
     num("storage_alias_cache_miss_untracked", st.storage_alias_cache_miss_untracked);
+    j += "\"storage_alias_top\": " + alias_scratch_contents_for(impl_.get()).histogram().json(16) + ", ";
+    j += "\"storage_tex_dummies\": " + storage_tex_dummies_for(impl_.get()).json(16) + ", ";
     num("alias_scratch_live_count", st.alias_scratch_live_count);
     num("alias_scratch_live_mb", st.alias_scratch_live_bytes / (1ull << 20));
     num("alias_scratch_peak_mb", st.alias_scratch_peak_bytes / (1ull << 20));

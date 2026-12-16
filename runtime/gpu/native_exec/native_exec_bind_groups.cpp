@@ -2,6 +2,7 @@
 #include "gpu/cube_array_heap.h"
 #include "gpu/native_exec/cube_array_pack.h"
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/storage_tex_diag_model.h"
 #include "gpu/native_exec/twin_refresh_helpers.h"
 #include "gpu/native_exec/tex_bank_pack.h"
 
@@ -192,12 +193,9 @@ void NativeExecutor::Impl::create_bind_group1(const Packet& p) {
     }
     std::vector<wgpu::BindGroupEntry> wes(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
-        wes[i].binding = entries[i].binding;
-        wes[i].buffer = entries[i].buffer;
-        wes[i].offset = entries[i].offset;
-        wes[i].size = entries[i].size;
-        wes[i].sampler = entries[i].sampler;
-        wes[i].textureView = entries[i].view;
+        wes[i].binding = entries[i].binding; wes[i].buffer = entries[i].buffer;
+        wes[i].offset = entries[i].offset; wes[i].size = entries[i].size;
+        wes[i].sampler = entries[i].sampler; wes[i].textureView = entries[i].view;
     }
     wgpu::BindGroupDescriptor bd{};
     bd.layout = layout;
@@ -569,13 +567,12 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
         auto use_dummy = [&](const LayoutEntry& l) {
             mark_zero_dyn(l);
             const Dummy d = dummy_resource(l, h.layout_id);
-            pe.dummy = true;
-            pe.buffer = d.buffer;
-            pe.offset = 0;
-            pe.size = wgpu::kWholeSize;
-            pe.sampler = d.sampler;
-            pe.view = d.view;
-            have = true;
+            pe.dummy = true; pe.buffer = d.buffer; pe.offset = 0; pe.size = wgpu::kWholeSize;
+            pe.sampler = d.sampler; pe.view = d.view; have = true;
+        };
+        auto note_st_dummy = [&](StorageTexDummyReason r, uint8_t tf = 0, uint8_t td = 0) {
+            if (le && le->kind == 3)
+                storage_tex_dummies_for(this).record({0, h.layout_id, e.binding, r, tf, le->storage_format, td, le->view_dim}, e.resource_id);
         };
         if (le && le->kind == 2 && le->view_dim == 5 &&
             le->storage_format == cube_array_heap::kCubeArrayHeapStorageFormatTag) {
@@ -611,7 +608,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
             }
         } else if (tex_banks.try_bind(le, pe, have, rec_real, rm, rh, *desc, tex_use, use_dummy)) {
         } else if (e.resource_id == 0) {
-            if (le) use_dummy(*le);
+            if (le) { note_st_dummy(StorageTexDummyReason::NullResourceId); use_dummy(*le); }
         } else if (type == 0) {
             if (const BufferEntry* bp = buffer_ids.find(buffers, e.resource_id)) {
                 const BufferEntry& b = *bp;
@@ -660,6 +657,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                         }
                         rh.buffer = b.buffer;
                         if (kind_mismatch || usage_mismatch) {
+                            if (kind_mismatch) note_st_dummy(StorageTexDummyReason::KindMismatch);
                             use_dummy(*le);
                         } else {
                             // Into the device's binding-size rules (binding_fit_model.h): a uniform
@@ -811,6 +809,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                     return true;
                 };
                 if (range_unfixable) {
+                    note_st_dummy(StorageTexDummyReason::RangeUnfixable, tex_format, t.geom.dimension);
                     use_dummy(*le);
                 } else if (use_cube_twin && le && le->kind == 2 && tex_format) {
                     uint8_t cube_mode = 0;
@@ -830,20 +829,28 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                     }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 3 && tex_format) {
                     const StorageResolution sr = resolve_storage_format(tex_format, features);
-                    if (!sr.supported || !sr.storage_format) { use_dummy(*le); }
-                    else if (sr.linear_sibling) {
+                    const ExplicitStorageTexCheck chk = check_explicit_storage_tex(
+                        (t.usage & 0x8u) != 0, sr.supported, sr.storage_format, tex_format, le->storage_format);
+                    if (chk.dummy) {
+                        note_st_dummy(chk.reason, tex_format, t.geom.dimension);
+                        GpuTextureViewDesc sv = ev; sv.mip_level_count = 1;
+                        if (wgpu::TextureView rv = texture_view(t, ev.mip_level_count == 1 ? vd : &sv)) {
+                            rec_real = true; rec_format = tex_format; rh.view = rv;
+                            if (t.usage & 0x8u) { tex_use(t, e.view, true, UseKind::StorageTexWrite, tex_format); remap_only_use = true; }
+                        }
+                        use_dummy(*le);
+                    } else if (sr.linear_sibling) {
                         GpuTextureViewDesc lv = ev; lv.format = sr.storage_format; lv.mip_level_count = 1;
-                        pe.view = texture_view(t, &lv);
-                        have = static_cast<bool>(pe.view);
-                        if (!have) use_dummy(*le); else { rec_real = true; rec_format = sr.storage_format; rh.view = pe.view; }
+                        pe.view = texture_view(t, &lv); have = static_cast<bool>(pe.view);
+                        if (!have) { note_st_dummy(StorageTexDummyReason::ViewCreateFailed, tex_format, t.geom.dimension); use_dummy(*le); }
+                        else { rec_real = true; rec_format = sr.storage_format; rh.view = pe.view; }
                     } else {
                         GpuTextureViewDesc sv = ev; sv.mip_level_count = 1;
-                        pe.view = texture_view(t, ev.mip_level_count == 1 ? vd : &sv);
-                        have = static_cast<bool>(pe.view);
-                        if (have) { rec_real = true; rh.view = pe.view; }
+                        pe.view = texture_view(t, ev.mip_level_count == 1 ? vd : &sv); have = static_cast<bool>(pe.view);
+                        if (!have) { note_st_dummy(StorageTexDummyReason::ViewCreateFailed, tex_format, t.geom.dimension); use_dummy(*le); }
+                        else { rec_real = true; rh.view = pe.view; }
                     }
-                    if (have && rec_real)
-                        tex_use(t, e.view, true, le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite, rec_format);
+                    if (have && rec_real && !pe.dummy) tex_use(t, e.view, true, le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite, rec_format);
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && le->subtype <= 1 &&
                            t.geom.format == 14u && ev.format == 29u && rgb9e5_twin(e.resource_id, t)) {
                     const wgpu::TextureViewDescriptor vd2 = twin_view_desc(t, wgpu::TextureFormat::RGBA16Float, ev, "rgb9e5 twin view");
@@ -956,14 +963,17 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                     if (pe.view) {
                         rec_real = true; rh.view = pe.view;
                         const bool as_dummy = kind_mismatch || dim_unfixable;
-                        if (as_dummy) use_dummy(*le); else have = true;
+                        if (as_dummy) {
+                            note_st_dummy(kind_mismatch ? StorageTexDummyReason::KindMismatch : StorageTexDummyReason::DimUnfixable, tex_format, t.geom.dimension);
+                            use_dummy(*le);
+                        } else have = true;
                         if (t.usage & 0x8u) {
                             tex_use(t, e.view, false, UseKind::Sampled, tex_format);
                             remap_only_use = !(have && !as_dummy && le && le->kind == 2);
                         }
                     }
                 }
-                pe.tex_writable = !kind_mismatch && !dim_unfixable && le && le->kind == 3 && le->subtype != 1;
+                pe.tex_writable = !pe.dummy && !kind_mismatch && !dim_unfixable && le && le->kind == 3 && le->subtype != 1;
                 if (rec_real) {
                     if (!kind_mismatch && le && le->kind == 3) rm.kind = WgslBindingKind::StorageTexture;
                     else if (!kind_mismatch && le && le->kind == 2) rm.kind = WgslBindingKind::Texture;
@@ -987,6 +997,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                 rm.comparison = comparison_samplers.count(e.resource_id) != 0;
                 rh.sampler = sit->second;
                 if (kind_mismatch) {
+                    note_st_dummy(StorageTexDummyReason::KindMismatch);
                     use_dummy(*le);
                 } else {
                     pe.sampler = sit->second;
@@ -1015,12 +1026,9 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
     }
     std::vector<wgpu::BindGroupEntry> wes(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
-        wes[i].binding = entries[i].binding;
-        wes[i].buffer = entries[i].buffer;
-        wes[i].offset = entries[i].offset;
-        wes[i].size = entries[i].size;
-        wes[i].sampler = entries[i].sampler;
-        wes[i].textureView = entries[i].view;
+        wes[i].binding = entries[i].binding; wes[i].buffer = entries[i].buffer;
+        wes[i].offset = entries[i].offset; wes[i].size = entries[i].size;
+        wes[i].sampler = entries[i].sampler; wes[i].textureView = entries[i].view;
     }
     wgpu::BindGroupDescriptor bd{};
     bd.layout = rec.layout;
@@ -1043,14 +1051,12 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                 if (pe.dummy) dummies.emplace_back(pe.binding, pe.resource_id);
         register_bg_info(bind_groups[h.id], rec.layout, keep_wes ? wes : std::move(wes), [&](size_t i, BgBufInfo& bi) {
             if (!entries[i].real_buffer) return false;
-            bi.writable = entries[i].writable;
-            bi.dyn_rank = entries[i].dyn_rank;
+            bi.buffer_id = entries[i].resource_id; bi.writable = entries[i].writable; bi.dyn_rank = entries[i].dyn_rank;
             return true;
         }, tex_w, std::move(dummies));
     }
     bg_descs[h.id] = std::move(desc);
-    if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id);
-    else view_dim_dummy_bg_ids.erase(h.id);
+    if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id); else view_dim_dummy_bg_ids.erase(h.id);
     if (!st_dummies.empty())
         sample_type_dummy_bgs[h.id] = std::make_shared<const std::vector<SampleTypeDummy>>(std::move(st_dummies));
     else
@@ -1376,14 +1382,9 @@ RemapResult NativeExecutor::Impl::get_remapped(Encoder& e, bool compute, uint32_
                     ru->kind = b.kind == WgslBindingKind::StorageTexture ? UseKind::StorageTexWrite : UseKind::Sampled;
                     rs = hnd.tex_src;
                     const SynthLayoutEntry se = synth_layout_entry(b);
-                    LayoutEntry dle;
-                    dle.binding = se.binding;
-                    dle.kind = se.kind;
-                    dle.subtype = se.subtype;
-                    dle.view_dim = se.view_dim;
-                    dle.storage_format = se.storage_format;
-                    dle.multisampled = se.multisampled;
-                    dle.min_binding_size = se.min_binding_size;
+                    LayoutEntry dle; dle.binding = se.binding; dle.kind = se.kind; dle.subtype = se.subtype;
+                    dle.view_dim = se.view_dim; dle.storage_format = se.storage_format;
+                    dle.multisampled = se.multisampled; dle.min_binding_size = se.min_binding_size;
                     for (const LayoutEntry& x : meta.by_binding_entries)
                         if (x.binding == b.binding) dle = x;
                     rs.has_dummy_entry = true;
@@ -1400,18 +1401,20 @@ RemapResult NativeExecutor::Impl::get_remapped(Encoder& e, bool compute, uint32_
                 ++stats.remap_fallback_samplers;
             } else {
                 if (r.dyn_oob) ++stats.remap_dynamic_clamps;
-                if (b.kind == WgslBindingKind::Texture)
+                if (b.kind == WgslBindingKind::Texture) {
                     if (const auto k = picker.pick_integer_texture(b, meta.by_binding))
                         note_remap_sample_type_hint(compute, pipeline_id, b.binding, *av[*k].format);
+                } else if (b.kind == WgslBindingKind::StorageTexture) {
+                    const RemapStorageTexDiag sd = diagnose_remap_storage_tex_dummy(av, b, meta.by_binding);
+                    const uint64_t sh = compute ? compute_hash_of(pipeline_id)
+                                                : (render_pipelines.count(pipeline_id) ? render_pipelines.find(pipeline_id)->second.perf_hash : 0);
+                    storage_tex_dummies_for(this).record({sh, 0, b.binding, sd.reason, sd.tex_format, sd.declared_format, sd.tex_dim, b.view_dim}, 0);
+                    if (sd.emit_format_hint) emit_native_storage_format_hint(sh, compute ? 4u : 2u, 0u, b.binding, sd.tex_format, sd.declared_format, sd.recommended_format);
+                }
                 const SynthLayoutEntry se = synth_layout_entry(b);
-                LayoutEntry le;
-                le.binding = se.binding;
-                le.kind = se.kind;
-                le.subtype = se.subtype;
-                le.view_dim = se.view_dim;
-                le.storage_format = se.storage_format;
-                le.multisampled = se.multisampled;
-                le.min_binding_size = se.min_binding_size;
+                LayoutEntry le; le.binding = se.binding; le.kind = se.kind; le.subtype = se.subtype;
+                le.view_dim = se.view_dim; le.storage_format = se.storage_format;
+                le.multisampled = se.multisampled; le.min_binding_size = se.min_binding_size;
                 for (const LayoutEntry& x : meta.by_binding_entries)
                     if (x.binding == b.binding) {
                         le = x;

@@ -267,8 +267,11 @@ public:
     // Invokes `fn(T&)` once per evicted entry after detaching it from the pool.
     // Performs zero heap allocations on both no-op and eviction paths.
     // Returns the number of evicted buffers.
-    template <class OnDestroy>
-    size_t trim_idle(uint64_t current_frame, const AliasScratchPolicy& policy, OnDestroy&& fn) {
+    // Same as `trim_idle`, except Pass 2 (soft-budget pressure) prefers evicting entries where
+    // `!is_cached(const T&)` before live cached read-only scratch buffers of the same or newer age.
+    template <class IsCachedPred, class OnDestroy>
+    size_t trim_idle_prefer_uncached(uint64_t current_frame, const AliasScratchPolicy& policy,
+                                     IsCachedPred&& is_cached, OnDestroy&& fn) {
         size_t evicted = 0;
 
         auto evict_entry = [&](uint16_t bucket_idx, size_t entry_idx) {
@@ -291,7 +294,6 @@ public:
         };
 
         // Pass 1: age-based idle eviction across populated buckets.
-        // Backwards iteration keeps O(1) swap-remove in `populated_buckets_` visit-once safe.
         for (uint16_t p = populated_count_; p > 0; --p) {
             const uint16_t bucket_idx = populated_buckets_[p - 1];
             Bucket& b = buckets_[bucket_idx];
@@ -306,10 +308,10 @@ public:
             }
         }
 
-        // Pass 2: soft-budget pressure eviction (oldest non-borrowed eligible entry first;
-        // tie-break by largest class_bytes so giant spike buffers are shed before tiny ones).
+        // Pass 2: soft-budget pressure eviction (uncached entries first, then oldest, then largest).
         while (stats_.live_bytes > policy.soft_budget_bytes) {
             bool found = false;
+            bool best_cached = true;
             uint16_t best_bucket = 0;
             size_t best_entry = 0;
             uint64_t best_frame = 0;
@@ -323,12 +325,16 @@ public:
                     if (current_frame < e.last_used_frame) continue;
                     const uint64_t age = current_frame - e.last_used_frame;
                     if (age < policy.pressure_min_idle_frames) continue;
+                    const bool cached = static_cast<bool>(is_cached(e.handle));
                     const bool better =
-                        !found || e.last_used_frame < best_frame ||
-                        (e.last_used_frame == best_frame && e.bytes > best_bytes) ||
-                        (e.last_used_frame == best_frame && e.bytes == best_bytes && bucket_idx > best_bucket);
+                        !found || (!cached && best_cached) ||
+                        (cached == best_cached &&
+                         (e.last_used_frame < best_frame ||
+                          (e.last_used_frame == best_frame && e.bytes > best_bytes) ||
+                          (e.last_used_frame == best_frame && e.bytes == best_bytes && bucket_idx > best_bucket)));
                     if (better) {
                         found = true;
+                        best_cached = cached;
                         best_bucket = bucket_idx;
                         best_entry = i;
                         best_frame = e.last_used_frame;
@@ -343,6 +349,12 @@ public:
         }
 
         return evicted;
+    }
+
+    template <class OnDestroy>
+    size_t trim_idle(uint64_t current_frame, const AliasScratchPolicy& policy, OnDestroy&& fn) {
+        return trim_idle_prefer_uncached(
+            current_frame, policy, [](const T&) noexcept { return false; }, std::forward<OnDestroy>(fn));
     }
 
     template <class OnDestroy>

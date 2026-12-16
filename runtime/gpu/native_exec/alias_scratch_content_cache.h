@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -65,29 +67,38 @@ public:
             lo->seq = s;
             return;
         }
-        // Merge every range overlapping or adjacent to [off, end] with newer seq `s`.
-        // Wait: to avoid inflating older disjoint ranges' seq, only merge ranges that actually
-        // overlap `[off, end)` (strictly `w.off < end && off < w.end`), or exact-touching ranges
-        // with the same seq — keeping disjoint neighbors' older `seq` intact!
+        // Exact interval split: preserve older `seq` on non-overlapping left/right portions of any
+        // previously written enclosing range (e.g. a startup whole-buffer upload at seq=1 followed
+        // by a tiny 4 KiB write at seq=3 must NOT bump seq to 3 across untouched RO slices!).
         lo = std::lower_bound(v.begin(), v.end(), off,
                               [](const BufferWriteRange& w, uint64_t p) { return w.end <= p; });
-        uint64_t m_off = off;
-        uint64_t m_end = end;
         auto hi = lo;
-        while (hi != v.end() && hi->off < m_end) {
-            m_off = std::min(m_off, hi->off);
-            m_end = std::max(m_end, hi->end);
+        while (hi != v.end() && hi->off < end) {
             ++hi;
         }
         if (lo == hi) {
-            v.insert(lo, BufferWriteRange{m_off, m_end, s});
+            v.insert(lo, BufferWriteRange{off, end, s});
         } else {
-            lo->off = m_off;
-            lo->end = m_end;
-            lo->seq = s;
-            if (lo + 1 < hi) v.erase(lo + 1, hi);
+            BufferWriteRange repl[3];
+            size_t nrepl = 0;
+            if (lo->off < off) {
+                repl[nrepl++] = BufferWriteRange{lo->off, off, lo->seq};
+            }
+            repl[nrepl++] = BufferWriteRange{off, end, s};
+            const BufferWriteRange& last = *(hi - 1);
+            if (last.end > end) {
+                repl[nrepl++] = BufferWriteRange{end, last.end, last.seq};
+            }
+            const size_t existing = static_cast<size_t>(hi - lo);
+            if (nrepl <= existing) {
+                for (size_t k = 0; k < nrepl; ++k) lo[k] = repl[k];
+                if (nrepl < existing) v.erase(lo + static_cast<std::ptrdiff_t>(nrepl), hi);
+            } else {
+                for (size_t k = 0; k < existing; ++k) lo[k] = repl[k];
+                v.insert(hi, repl + existing, repl + nrepl);
+            }
         }
-        if (v.size() > kMaxRangesPerBuffer) {
+        while (v.size() > kMaxRangesPerBuffer) {
             // Merge the two adjacent ranges separated by the smallest gap (minimal false-overlap area).
             size_t best = 0;
             uint64_t best_gap = std::numeric_limits<uint64_t>::max();
@@ -146,6 +157,137 @@ private:
     std::unordered_map<const void*, std::vector<BufferWriteRange>> by_buf_;
     uint64_t seq_ = 0;
     uint64_t global_invalidate_seq_ = 0;
+};
+
+struct AliasCopyHotKey {
+    uint64_t pipeline_hash = 0;
+    uint32_t buffer_id = 0;
+    uint64_t ro_offset = 0;
+    uint64_t ro_size = 0;
+    uint64_t rw_offset = 0;
+    uint64_t rw_size = 0;
+
+    bool operator==(const AliasCopyHotKey&) const noexcept = default;
+};
+
+struct AliasCopyHotKeyHash {
+    size_t operator()(const AliasCopyHotKey& k) const noexcept {
+        uint64_t h = k.pipeline_hash * 0x9E3779B97F4A7C15ull;
+        auto mix = [&](uint64_t v) { h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); };
+        mix(k.buffer_id);
+        mix(k.ro_offset);
+        mix(k.ro_size);
+        mix(k.rw_offset);
+        mix(k.rw_size);
+        return static_cast<size_t>(h);
+    }
+};
+
+struct AliasCopyHotStat {
+    uint64_t copies = 0;
+    uint64_t copy_bytes = 0;
+    uint64_t hits = 0;
+    uint64_t hit_bytes = 0;
+    uint64_t overlap_misses = 0;
+    uint64_t write_misses = 0;
+    uint64_t cold_misses = 0;
+};
+
+struct AliasCopyHotEntry {
+    AliasCopyHotKey key;
+    AliasCopyHotStat stat;
+};
+
+enum class AliasCopyOutcome : uint8_t { Hit = 0, MissCold = 1, MissWrite = 2, MissOverlap = 3, MissUntracked = 4 };
+
+// Bounded top-N histogram of storage-alias copy sites (zero unbounded memory growth).
+class AliasCopyHistogram {
+public:
+    static constexpr size_t kMaxEntries = 256;
+
+    void record(const AliasCopyHotKey& key, uint64_t bytes, AliasCopyOutcome outcome) {
+        auto it = by_key_.find(key);
+        if (it == by_key_.end()) {
+            if (by_key_.size() >= kMaxEntries) {
+                auto victim = by_key_.begin();
+                uint64_t min_score = victim->second.copy_bytes + victim->second.hit_bytes;
+                for (auto cur = std::next(victim); cur != by_key_.end(); ++cur) {
+                    const uint64_t sc = cur->second.copy_bytes + cur->second.hit_bytes;
+                    if (sc < min_score) {
+                        min_score = sc;
+                        victim = cur;
+                    }
+                }
+                if (bytes <= min_score) {
+                    ++dropped_;
+                    return;
+                }
+                by_key_.erase(victim);
+            }
+            it = by_key_.emplace(key, AliasCopyHotStat{}).first;
+        }
+        AliasCopyHotStat& s = it->second;
+        if (outcome == AliasCopyOutcome::Hit) {
+            ++s.hits;
+            s.hit_bytes += bytes;
+        } else {
+            ++s.copies;
+            s.copy_bytes += bytes;
+            if (outcome == AliasCopyOutcome::MissOverlap) ++s.overlap_misses;
+            else if (outcome == AliasCopyOutcome::MissWrite) ++s.write_misses;
+            else if (outcome == AliasCopyOutcome::MissCold) ++s.cold_misses;
+        }
+    }
+
+    std::vector<AliasCopyHotEntry> top_n(size_t n = 16) const {
+        std::vector<AliasCopyHotEntry> out;
+        out.reserve(by_key_.size());
+        for (const auto& [k, s] : by_key_) out.push_back(AliasCopyHotEntry{k, s});
+        std::sort(out.begin(), out.end(), [](const AliasCopyHotEntry& a, const AliasCopyHotEntry& b) {
+            if (a.stat.copy_bytes != b.stat.copy_bytes) return a.stat.copy_bytes > b.stat.copy_bytes;
+            if (a.stat.hit_bytes != b.stat.hit_bytes) return a.stat.hit_bytes > b.stat.hit_bytes;
+            if (a.stat.copies != b.stat.copies) return a.stat.copies > b.stat.copies;
+            return a.key.pipeline_hash < b.key.pipeline_hash;
+        });
+        if (out.size() > n) out.resize(n);
+        return out;
+    }
+
+    std::string json(size_t n = 16) const {
+        const std::vector<AliasCopyHotEntry> rows = top_n(n);
+        std::string j = "[";
+        char buf[384];
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const AliasCopyHotKey& k = rows[i].key;
+            const AliasCopyHotStat& s = rows[i].stat;
+            std::snprintf(
+                buf, sizeof buf,
+                "%s{\"pipeline_hash\": \"0x%016llx\", \"buffer_id\": %u, \"ro_offset\": %llu, \"ro_size\": %llu, "
+                "\"rw_offset\": %llu, \"rw_size\": %llu, \"copies\": %llu, \"copy_bytes\": %llu, \"hits\": %llu, "
+                "\"hit_bytes\": %llu, \"overlap_misses\": %llu, \"write_misses\": %llu, \"cold_misses\": %llu}",
+                i ? ", " : "", static_cast<unsigned long long>(k.pipeline_hash), k.buffer_id,
+                static_cast<unsigned long long>(k.ro_offset), static_cast<unsigned long long>(k.ro_size),
+                static_cast<unsigned long long>(k.rw_offset), static_cast<unsigned long long>(k.rw_size),
+                static_cast<unsigned long long>(s.copies), static_cast<unsigned long long>(s.copy_bytes),
+                static_cast<unsigned long long>(s.hits), static_cast<unsigned long long>(s.hit_bytes),
+                static_cast<unsigned long long>(s.overlap_misses), static_cast<unsigned long long>(s.write_misses),
+                static_cast<unsigned long long>(s.cold_misses));
+            j += buf;
+        }
+        j += "]";
+        return j;
+    }
+
+    void clear() {
+        by_key_.clear();
+        dropped_ = 0;
+    }
+    size_t size() const noexcept { return by_key_.size(); }
+    uint64_t dropped() const noexcept { return dropped_; }
+
+private:
+    std::unordered_map<AliasCopyHotKey, AliasCopyHotStat, AliasCopyHotKeyHash> by_key_;
+    uint64_t dropped_ = 0;
 };
 
 struct AliasScratchContent {
@@ -258,6 +400,8 @@ public:
 
     BufferWriteTracker& write_tracker() noexcept { return writes_; }
     const BufferWriteTracker& write_tracker() const noexcept { return writes_; }
+    AliasCopyHistogram& histogram() noexcept { return histogram_; }
+    const AliasCopyHistogram& histogram() const noexcept { return histogram_; }
 
     // Track legacy v1 bind groups whose storage writes are not described by `BgUsage`.
     // Modern v2 groups, remapped groups, and layout-fit dummies with `usage == nullptr` contain
@@ -300,6 +444,7 @@ public:
 private:
     std::unordered_map<const void*, AliasScratchContent> entries_;
     BufferWriteTracker writes_;
+    AliasCopyHistogram histogram_;
     std::unordered_set<const void*> untracked_bgs_;
     bool untracked_overflow_ = false;
 };

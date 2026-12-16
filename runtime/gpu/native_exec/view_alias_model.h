@@ -137,10 +137,11 @@ struct AliasBinding {
     uint32_t group = 0, binding = 0;
     uint64_t offset = 0, size = 0;
     bool writable = false;
+    bool never_written = false;  // declared read_write in layout, but shader never writes through it
 };
 
 struct AliasPlan {
-    std::vector<size_t> copy;  // indexes of the read-only bindings to bind through a copy
+    std::vector<size_t> copy;  // indexes of read-only (or never-written) bindings to bind through a cacheable copy
     std::vector<size_t> twin;  // indexes of writable bindings bound through a scratch copy that is merged back
     uint32_t unfixable = 0;    // overlapping pairs the plan cannot separate
 };
@@ -154,6 +155,9 @@ inline bool ranges_overlap(const AliasBinding& a, const AliasBinding& b) {
 // another writable binding of the same buffer.
 //  - a read-only binding sharing a buffer with a writable one is bound through a copy of its range
 //    (or, when the writer is much smaller, the writer runs on a scratch copy instead);
+//  - a declared-writable binding that the shader never writes (`never_written`) overlapping another
+//    writable binding or forced off a larger read-only binding uses a cacheable read-only copy
+//    (`copy`, no copy2 / diff-merge) instead of a twin writer;
 //  - of several overlapping writable bindings the first stays on the buffer and every later one that overlaps
 //    a binding staying on the buffer is bound through a scratch copy whose changed words are merged back
 //    after the dispatch (`twin`).
@@ -175,17 +179,26 @@ inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
             if (prefer_writer_twin(v[ro].size, v[w].size)) forced[w] = true;
         }
     }
+    // Prefer keeping actually-written bindings direct over `never_written` ones when two writable bindings
+    // overlap, so the `never_written` side gets a cheap cacheable copy instead of an expensive twin merge.
+    std::vector<size_t> w_order;
+    w_order.reserve(v.size());
+    for (size_t j = 0; j < v.size(); ++j) if (v[j].writable && !v[j].never_written) w_order.push_back(j);
+    for (size_t j = 0; j < v.size(); ++j) if (v[j].writable && v[j].never_written) w_order.push_back(j);
     std::vector<size_t> direct;
-    for (size_t j = 0; j < v.size(); ++j) {
-        if (!v[j].writable) continue;
+    for (size_t j : w_order) {
         bool hit = forced[j];
         for (size_t d : direct)
             if (v[d].buffer == v[j].buffer && ranges_overlap(v[d], v[j])) hit = true;
-        if (hit) p.twin.push_back(j);
-        else direct.push_back(j);
+        if (hit) {
+            if (v[j].never_written) p.copy.push_back(j);
+            else p.twin.push_back(j);
+        } else {
+            direct.push_back(j);
+        }
     }
     // Only read-only bindings sharing a buffer with a writer that STAYS on the original buffer (`direct`)
-    // need a read-only copy: if every writer on that buffer was twinned onto scratch, no conflict remains.
+    // need a read-only copy: if every writer on that buffer was moved onto scratch, no conflict remains.
     for (size_t i = 0; i < v.size(); ++i) {
         if (v[i].writable) continue;
         for (size_t d : direct) {
@@ -195,6 +208,8 @@ inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
             }
         }
     }
+    std::sort(p.copy.begin(), p.copy.end());
+    std::sort(p.twin.begin(), p.twin.end());
     return p;
 }
 
@@ -202,7 +217,8 @@ inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
 // one big buffer next to the UAV that writes it): one copy can serve them all. All of them read the buffer as it is
 // before the dispatch and none of them writes, so binding a sub-range of one copy gives every binding the same bytes
 // as its own copy. A binding joins a copy when its range overlaps or touches the copy's (so the copy never spans a
-// gap nobody reads) and it starts a multiple of `align` bytes (minStorageBufferOffsetAlignment) after the copy.
+// gap nobody reads), starts a multiple of `align` bytes after the copy, and has the same write-overlap class
+// (when `overlaps_write` is given) so clean disjoint RO slices are never poisoned by write-overlapping ones.
 struct SharedCopy {
     uint64_t buffer = 0, offset = 0, size = 0;  // the range copied
     std::vector<size_t> members;                // indexes into the bindings, in offset order
@@ -210,7 +226,8 @@ struct SharedCopy {
 };
 
 inline std::vector<SharedCopy> plan_shared_copies(const std::vector<AliasBinding>& v, const std::vector<size_t>& copy,
-                                                  uint64_t align) {
+                                                  uint64_t align,
+                                                  const std::vector<uint8_t>* overlaps_write = nullptr) {
     std::vector<size_t> order = copy;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         if (v[a].buffer != v[b].buffer) return v[a].buffer < v[b].buffer;
@@ -218,18 +235,23 @@ inline std::vector<SharedCopy> plan_shared_copies(const std::vector<AliasBinding
         return a < b;
     });
     std::vector<SharedCopy> out;
+    std::vector<uint8_t> out_dirty;
     if (align == 0) align = 1;
     for (size_t i : order) {
         const AliasBinding& b = v[i];
+        const uint8_t dirty = (overlaps_write && i < overlaps_write->size()) ? (*overlaps_write)[i] : 0u;
         SharedCopy* hit = nullptr;
-        for (SharedCopy& s : out)  // the open copies of this buffer (few per dispatch)
-            if (s.buffer == b.buffer && b.offset >= s.offset && b.offset <= s.offset + s.size &&
-                (b.offset - s.offset) % align == 0) {
+        for (size_t oi = 0; oi < out.size(); ++oi) {  // the open copies of this buffer (few per dispatch)
+            SharedCopy& s = out[oi];
+            if (s.buffer == b.buffer && out_dirty[oi] == dirty && b.offset >= s.offset &&
+                b.offset <= s.offset + s.size && (b.offset - s.offset) % align == 0) {
                 hit = &s;
                 break;
             }
+        }
         if (!hit) {
             out.push_back({b.buffer, b.offset, 0, {}, {}});
+            out_dirty.push_back(dirty);
             hit = &out.back();
         }
         hit->members.push_back(i);
@@ -237,6 +259,52 @@ inline std::vector<SharedCopy> plan_shared_copies(const std::vector<AliasBinding
         hit->size = std::max(hit->size, b.offset + b.size - hit->offset);
     }
     return out;
+}
+
+// Per-binding flag: 1 when binding `i` overlaps any actually-written binding (`writable && !never_written`)
+// on the same buffer. Feeding this into `plan_shared_copies` keeps clean disjoint RO slices separate from
+// write-overlapping ones so the clean slices remain cacheable in `AliasScratchContentCache`.
+inline std::vector<uint8_t> compute_alias_write_overlaps(const std::vector<AliasBinding>& v) {
+    std::vector<uint8_t> out(v.size(), 0u);
+    for (size_t i = 0; i < v.size(); ++i) {
+        for (const AliasBinding& w : v) {
+            if (!w.writable || w.never_written || w.buffer != v[i].buffer) continue;
+            if (ranges_overlap(v[i], w)) {
+                out[i] = 1u;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// Finds the conflicting writable range on `buffer` for a SharedCopy `[off, off + size)` (preferring an
+// actually-written overlapping range, else the first writable range on `buffer`). Returns true if an
+// actually-written binding overlaps `[off, off + size)`.
+inline bool find_alias_writer_range(const std::vector<AliasBinding>& v, uint64_t buffer, uint64_t off, uint64_t size,
+                                    uint64_t* rw_off, uint64_t* rw_size) noexcept {
+    bool overlap = false;
+    bool have_any = false;
+    uint64_t first_off = 0, first_size = 0;
+    for (const AliasBinding& ab : v) {
+        if (!ab.writable || ab.buffer != buffer) continue;
+        if (!have_any) {
+            first_off = ab.offset;
+            first_size = ab.size;
+            have_any = true;
+        }
+        if (!ab.never_written && ab.offset < off + size && off < ab.offset + ab.size) {
+            if (rw_off) *rw_off = ab.offset;
+            if (rw_size) *rw_size = ab.size;
+            overlap = true;
+            break;
+        }
+    }
+    if (!overlap) {
+        if (rw_off) *rw_off = first_off;
+        if (rw_size) *rw_size = first_size;
+    }
+    return overlap;
 }
 
 // One texture binding of a dispatch (a subresource range of a texture, used as sampled / read-only storage
