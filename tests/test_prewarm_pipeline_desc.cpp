@@ -240,7 +240,7 @@ void test_compile_policy_capture_sync_and_starvation_rescue() {
     CHECK(ne::effective_cold_giant_cap(true, 6u) == 1u);
     CHECK(ne::effective_cold_huge_cap(false, 6u) == 0u);
     CHECK(ne::effective_cold_huge_cap(true, 2u) == 1u);
-    CHECK(ne::effective_cold_huge_cap(true, 6u) == 2u);
+    CHECK(ne::effective_cold_huge_cap(true, 6u) == 1u);
     CHECK(ne::effective_cold_heavy_prep_cap(2u) == 1u);
     CHECK(ne::effective_cold_heavy_prep_cap(6u) == 1u);
 

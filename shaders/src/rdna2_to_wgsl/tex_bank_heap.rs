@@ -349,11 +349,24 @@ pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2I
         .saturating_sub(count_replaced(&cand_samp));
 
     let req_tex_vec: Vec<_> = req_tex_kinds.into_iter().collect();
-    let req_samp_vec: Vec<_> = req_samp_kinds.into_iter().collect();
+    let giant_compute = emitter.stage == ShaderStage::Compute && active.len() >= 10_000;
+    // Giant (>= 10k-op, ~600-800 KiB) compute shaders trigger DXC/D3D12 E_OUTOFMEMORY if
+    // nested texture*sampler switches (pg6_tb_both_*) or wide K>=8 switches get inlined
+    // across 20+ call sites. Keep texture banks compact (K<=4) and skip co-banked samplers.
+    let req_samp_vec: Vec<_> = if giant_compute && !req_tex_vec.is_empty() {
+        Vec::new()
+    } else {
+        req_samp_kinds.into_iter().collect()
+    };
     let mut k_map = allocate_adaptive_k(
         &req_tex_vec,
         MAX_STAGE_SAMPLED_TEXTURES.saturating_sub(existing_tex),
     );
+    if giant_compute {
+        for v in k_map.values_mut() {
+            *v = (*v).min(4);
+        }
+    }
     k_map.extend(allocate_adaptive_k(
         &req_samp_vec,
         MAX_STAGE_SAMPLERS.saturating_sub(existing_samp),

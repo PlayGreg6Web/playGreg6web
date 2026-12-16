@@ -60,10 +60,9 @@ inline constexpr uint32_t effective_cold_giant_cap(bool allow_cold_heavy, uint32
     return kMaxGiantCompilesInflight;
 }
 
-inline constexpr uint32_t effective_cold_huge_cap(bool allow_cold_heavy, uint32_t gate_cap) noexcept {
+inline constexpr uint32_t effective_cold_huge_cap(bool allow_cold_heavy, uint32_t /*gate_cap*/) noexcept {
     if (!allow_cold_heavy) return 0u;
-    if (gate_cap > 0u && gate_cap < 4u) return 1u;
-    return kMaxHugeCompilesInflight;
+    return 1u;
 }
 
 inline constexpr uint32_t effective_cold_heavy_prep_cap(uint32_t /*gate_cap*/) noexcept {
