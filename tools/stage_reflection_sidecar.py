@@ -54,15 +54,13 @@ The sidecar is derived from the title's shaders: write it under work/, never int
 
 from __future__ import annotations
 
-import argparse
-import heapq
-import json
-import math
-import re
-import struct
-import sys
+import argparse, heapq, json, math, re, struct, sys
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable
+try:
+    from stage_reflection_sbuf_strides import normalize_sbuf_strides
+except ImportError:
+    from tools.stage_reflection_sbuf_strides import normalize_sbuf_strides
 
 SCHEMA = "playgta6-stage-reflection"
 VERSION = 1
@@ -910,22 +908,22 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
     out: dict[str, Any] = {"stage": stage, "bindings": out_bindings}
     if "rt_arena" in entry:
         rt_flag = entry["rt_arena"]
-        if not isinstance(rt_flag, bool):
-            return key, None, "malformed rt_arena flag"
-        if rt_flag is True:
-            out["rt_arena"] = True
+        if not isinstance(rt_flag, bool): return key, None, "malformed rt_arena flag"
+        if rt_flag is True: out["rt_arena"] = True
     if "rect_list_expanded" in entry:
         rect_flag = entry["rect_list_expanded"]
-        if not isinstance(rect_flag, bool):
-            return key, None, "malformed rect_list_expanded flag"
+        if not isinstance(rect_flag, bool): return key, None, "malformed rect_list_expanded flag"
         if rect_flag is True:
-            if stage != "vertex":
-                return key, None, "malformed rect_list_expanded flag"
+            if stage != "vertex": return key, None, "malformed rect_list_expanded flag"
             out["rect_list_expanded"] = True
     if entry.get("dyn_heap") is not None:
-        if (norm_dh := _normalize_dyn_heap(entry["dyn_heap"])) is None:
-            return key, None, "malformed dyn_heap"
+        norm_dh = _normalize_dyn_heap(entry["dyn_heap"])
+        if norm_dh is None: return key, None, "malformed dyn_heap"
         out["dyn_heap"] = norm_dh
+    if entry.get("sbuf_strides") is not None:
+        norm_ss = normalize_sbuf_strides(entry["sbuf_strides"])
+        if norm_ss is None: return key, None, "malformed sbuf_strides"
+        out["sbuf_strides"] = norm_ss
     raw_bindings = entry.get("bindings", [])
     if not isinstance(raw_bindings, list):
         return key, None, "malformed binding"
@@ -1699,6 +1697,8 @@ def _load_sidecar_doc(path: Path, *, label: str, allow_missing: bool) -> tuple[i
         if "address_sources" in v and v["address_sources"] is not None:
             if _normalize_address_sources(v["address_sources"]) is None:
                 raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed address_sources")
+        if v.get("sbuf_strides") is not None and normalize_sbuf_strides(v["sbuf_strides"]) is None:
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed sbuf_strides")
         validated[k] = v
     return version, validated
 
