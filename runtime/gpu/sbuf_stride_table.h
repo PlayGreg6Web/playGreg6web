@@ -16,6 +16,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <span>
 #include <string>
@@ -116,7 +117,7 @@ namespace detail {
 
 struct StageTablePool {
     std::mutex mu;
-    std::vector<Table> tables;  // 1-based externally (id - 1)
+    std::deque<Table> tables;  // 1-based externally (id - 1); deque keeps const Table* stable across push_back()
 };
 
 inline StageTablePool& stage_table_pool() {

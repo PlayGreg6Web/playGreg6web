@@ -28,12 +28,12 @@ inline constexpr uint64_t kMinUnpinnedShaderWgslBytes = 2ull << 20;
 // `live_pump` long enough to trip the guest watchdog.
 inline constexpr uint64_t kSyncPollSliceNs = 5ull * 1000000ull;           // 5 ms WaitAny/ProcessEvents slice
 inline constexpr uint64_t kSlotPollSliceMs = 2ull;                        // 2 ms slot-wait sleep slice
-inline constexpr uint64_t kCaptureSlotWaitMaxNs = 10ull * 1000000000ull;  // 10 s per compile slot wait on dump frame
-inline constexpr uint64_t kCaptureShaderWaitMaxNs = 8ull * 1000000000ull;
-inline constexpr uint64_t kCapturePipeWaitMaxNs = 12ull * 1000000000ull;  // 12 s per pipeline on dump frame
-inline constexpr uint64_t kCaptureFrameWaitMaxNs = 18ull * 1000000000ull; // 18 s total dump-frame wait cap
-inline constexpr uint64_t kScreenshotPipeWaitMaxNs = 8ull * 1000000000ull;
-inline constexpr uint64_t kScreenshotFrameWaitMaxNs = 16ull * 1000000000ull;
+inline constexpr uint64_t kCaptureSlotWaitMaxNs = 5ull * 1000000000ull;   // 5 s per compile slot wait on dump frame
+inline constexpr uint64_t kCaptureShaderWaitMaxNs = 6ull * 1000000000ull;
+inline constexpr uint64_t kCapturePipeWaitMaxNs = 6ull * 1000000000ull;   // 6 s per pipeline on dump frame
+inline constexpr uint64_t kCaptureFrameWaitMaxNs = 10ull * 1000000000ull; // 10 s total dump-frame wait cap (leaves 20 s for encode+dump < 30 s watchdog)
+inline constexpr uint64_t kScreenshotPipeWaitMaxNs = 5ull * 1000000000ull;
+inline constexpr uint64_t kScreenshotFrameWaitMaxNs = 8ull * 1000000000ull;
 
 // Multi-frame starvation escalation on normal live frames (never silent-skip across 15+ frames,
 // while staying bounded <= 500 ms/frame so startup UI never stalls for 40 s).
@@ -43,7 +43,13 @@ inline constexpr uint64_t kStarvationRescueFrameBudgetNs = 500ull * 1000000ull; 
 inline constexpr uint64_t kStarvationRescueSlotWaitCapNs = 200ull * 1000000ull;    // 200 ms cap waiting for Dawn slot
 
 // Per-frame ceiling for non-synthetic fast-sync compiles on the executor thread.
+// When Dawn's blob cache is warm (>= 85% hits, ~2-4 ms per pipeline load), allow a higher budget
+// and size ceiling so warm-cache pipelines load directly instead of piling up thousands of
+// deferred entries and burning 60-90 s in async_pipeline_wait_ns.
 inline constexpr uint64_t kFastSyncFrameBudgetNs = 150ull * 1000000ull;
+inline constexpr uint64_t kWarmFastSyncFrameBudgetNs = 400ull * 1000000ull;
+inline constexpr uint64_t kWarmFastSyncHotMaxBytes = 96ull * 1024ull;
+inline constexpr uint64_t kWarmFastSyncColdMaxBytes = 48ull * 1024ull;
 
 // Single source of truth for BOTH pipeline arrival (`create_*_pipeline2`) AND build (`build_*_pipeline2` /
 // `settle_budgeted`): guarantees arrival never bypasses `compile_gated()` only for `build_*_pipeline2` to
@@ -246,6 +252,7 @@ public:
             cur_present_ = present_index;
             rescue_spent_ns_ = 0u;
             screenshot_spent_ns_ = 0u;
+            fast_sync_spent_ns_ = 0u;
             last_fail_key_ = UINT64_MAX;
         }
     }
@@ -307,19 +314,23 @@ public:
         entries_.clear();
         rescue_spent_ns_ = 0u;
         screenshot_spent_ns_ = 0u;
+        fast_sync_spent_ns_ = 0u;
         last_fail_key_ = UINT64_MAX;
     }
 
     void charge_rescue(uint64_t ns) noexcept { rescue_spent_ns_ += ns; }
     void charge_screenshot(uint64_t ns) noexcept { screenshot_spent_ns_ += ns; }
+    void charge_fast_sync(uint64_t ns) noexcept { fast_sync_spent_ns_ += ns; }
     uint64_t rescue_spent_ns() const noexcept { return rescue_spent_ns_; }
     uint64_t screenshot_spent_ns() const noexcept { return screenshot_spent_ns_; }
+    uint64_t fast_sync_spent_ns() const noexcept { return fast_sync_spent_ns_; }
 
 private:
     std::unordered_map<uint64_t, Record> entries_;
     uint64_t cur_present_ = UINT64_MAX;
     uint64_t rescue_spent_ns_ = 0u;
     uint64_t screenshot_spent_ns_ = 0u;
+    uint64_t fast_sync_spent_ns_ = 0u;
     uint64_t last_fail_key_ = UINT64_MAX;
     uint64_t last_fail_present_ = UINT64_MAX;
     uint64_t last_fail_ended_ = 0u;

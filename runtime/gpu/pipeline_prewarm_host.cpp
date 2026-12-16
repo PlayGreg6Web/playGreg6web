@@ -129,7 +129,7 @@ void prewarm_host_start(PrewarmBuilder builder) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         PrewarmTask task{};
-        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : (b.build_pipeline ? 4u : 1u);
+        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : 1u;
         // In live full-pipeline mode (both build_pipeline and may_build set on a v2 list), drain
         // only reached full pipelines so unreached tail entries and module-only stubs never waste
         // compile slots or live-pump packets (save_warm_list() still preserves kept_unreached).
