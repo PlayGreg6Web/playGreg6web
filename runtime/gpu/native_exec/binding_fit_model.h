@@ -110,12 +110,27 @@ inline bool unfilterable_float_mismatch(uint8_t layout_sample_type, uint8_t form
     return format_is_norm16(format) || (format_is_float32(format) && !float32_filterable);
 }
 
+// True when an explicit SRV view_format requests a different non-depth, non-BC format than
+// tex_format (excluding native linear <-> sRGB siblings), which WebGPU forbids on CreateView
+// directly and must route through a same-bpp bitcast_twin.
+inline bool cross_type_view_needs_bitcast_twin(uint8_t tex_format, uint8_t view_format) noexcept {
+    if (!view_format || view_format == tex_format || !format_valid(tex_format) || !format_valid(view_format))
+        return false;
+    if (format_is_depth_or_stencil(tex_format) || format_is_depth_or_stencil(view_format)) return false;
+    if (format_is_bc(tex_format) || format_is_bc(view_format)) return false;
+    return srgb_sibling(tex_format) != view_format;
+}
+
 // Lossless same-bpp bit-exact reinterpret twin target format for cross-type integer <-> float/unorm
 // views that WebGPU forbids directly (0 = none; leave to sample-type dummy / hints):
 //   - If the D3D12 SRV already requested an explicit same-bpp non-depth non-BC view_format that
 //     satisfies layout_sample_type (and filterability), honor view_format directly (exact bitcast).
 //   - r8/rg8/rgba8/rgb10a2 uint/sint -> unorm/snorm on float/unfilterable-float entries
 //     (filtered textureSampleLevel on byte-packed textures cannot use --sample-type-hints).
+//   - r32/rg32/rgba32 uint/sint -> r32/rg32/rgba32 float on unfilterable-float entries (or filterable
+//     float when float32-filterable is active) so untyped RDNA2 image_load -> texture_*<f32> +
+//     bitcast<u32> (e.g. 32x32x64 3D r32uint volumetric lighting tables) receives exact raw 32-bit
+//     texel bits without binding a zero dummy.
 //   - non-depth, non-BC textures on uint (4) or sint (3) entries -> same-bpp r8/r16/r32/rg32/rgba32
 //     uint/sint so textureLoad + bitcast / packed-word reads receive exact raw texel bits.
 inline uint8_t bitcast_twin_target_format(uint8_t src_format, uint8_t layout_sample_type,
@@ -138,10 +153,19 @@ inline uint8_t bitcast_twin_target_format(uint8_t src_format, uint8_t layout_sam
             case 4u:  return 2u;   // r8sint -> r8snorm
             case 12u: return 10u;  // rg8uint -> rg8unorm
             case 13u: return 11u;  // rg8sint -> rg8snorm
+            case 14u:              // r32uint -> r32float
+            case 15u:              // r32sint -> r32float
+                return (layout_sample_type == 1u || float32_filterable) ? 16u : 0u;
             case 25u: return 22u;  // rgba8uint -> rgba8unorm
             case 26u: return 24u;  // rgba8sint -> rgba8snorm
             case 30u: return 31u;  // rgb10a2uint -> rgb10a2unorm
-            default:  return 0;    // r32uint/r16uint/etc. without float view_format stay on sample_type_hints
+            case 33u:              // rg32uint -> rg32float
+            case 34u:              // rg32sint -> rg32float
+                return (layout_sample_type == 1u || float32_filterable) ? 35u : 0u;
+            case 41u:              // rgba32uint -> rgba32float
+            case 42u:              // rgba32sint -> rgba32float
+                return (layout_sample_type == 1u || float32_filterable) ? 43u : 0u;
+            default:  return 0;    // r16uint/rg16uint/rgba16uint without float view_format stay on sample_type_hints
         }
     }
     if (layout_sample_type == 4) {

@@ -56,6 +56,28 @@ size_t latency_bucket_for_ns(uint64_t ns) noexcept {
     if (ns < 200'000'000ull) return 3;
     return 4;
 }
+
+// Extracts a unique fingerprint of (kind, pipeline_key_bytes) from a v1..v5 PrewarmPipelineDesc
+// detail blob so stale duplicate entries carrying an obsolete layout for the same PSO key are
+// pruned on both load_warm_list() and save_warm_list(). Returns false for opaque/non-desc blobs.
+bool pipeline_key_fingerprint(uint32_t kind, const PrewarmDetail& detail, std::string* out) {
+    if (!detail || detail->size() < 32u) return false;
+    const uint8_t* p = detail->data();
+    const uint32_t ver = get32(p);
+    const uint32_t blob_kind = get32(p + 4);
+    const uint32_t key_bytes = get32(p + 24);
+    if (ver < 1u || ver > 5u || blob_kind != kind || key_bytes < 16u ||
+        detail->size() - 28u < static_cast<size_t>(key_bytes) + 4u) {
+        return false;
+    }
+    const uint32_t has_layout = get32(p + 28u + key_bytes);
+    if (has_layout > 1u) return false;
+    out->clear();
+    out->reserve(1u + key_bytes);
+    out->push_back(static_cast<char>(kind));
+    out->append(reinterpret_cast<const char*>(p + 28u), key_bytes);
+    return true;
+}
 }  // namespace
 
 void PipelinePrewarm::adjust_state_counters(const Slot& s, State state, int32_t delta) noexcept {
@@ -164,12 +186,30 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
     std::lock_guard<std::mutex> lock(mu_);
     slots_.reserve(slots_.size() + parsed.size());
     by_identity_.reserve(by_identity_.size() + parsed.size());
+    std::unordered_set<std::string> seen_pipeline_keys;
+    seen_pipeline_keys.reserve(observed_.size() + slots_.size() + parsed.size());
+    std::string fp;
+    for (size_t i = 0; i < observed_.size(); ++i) {
+        if (pipeline_key_fingerprint(observed_[i].kind, observed_detail_[i], &fp)) {
+            seen_pipeline_keys.insert(fp);
+        }
+    }
+    for (const Slot& s : slots_) {
+        if (s.state != State::Failed && pipeline_key_fingerprint(s.id.kind, s.detail, &fp)) {
+            seen_pipeline_keys.insert(fp);
+        }
+    }
     uint32_t added = 0;
     std::vector<uint32_t> added_tasks;
     if (pack_sizes_) added_tasks.reserve(parsed.size());
     for (Parsed& p : parsed) {
         const Identity id = p.id;
         if (by_identity_.count(id) != 0) continue;
+        // First occurrence in the warm list wins for a given PSO key (observed entries from the
+        // latest run precede the unreached tail, so later duplicates carry superseded layouts).
+        if (pipeline_key_fingerprint(id.kind, p.detail, &fp) && !seen_pipeline_keys.insert(fp).second) {
+            continue;
+        }
         const bool seen = observed_set_.count(id) != 0;
         const bool can_resolve = seen || resolvable(id);
         const State initial_state = (seen || !can_resolve) ? State::Skipped : State::Queued;
@@ -248,13 +288,22 @@ std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
     std::vector<const PrewarmDetail*> details;
     ids.reserve(observed_.size());
     details.reserve(observed_.size());
+    std::unordered_set<std::string> seen_pipeline_keys;
+    seen_pipeline_keys.reserve(observed_.size() + slots_.size());
+    std::string fp;
     for (size_t i = 0; i < observed_.size(); ++i) {
+        if (pipeline_key_fingerprint(observed_[i].kind, observed_detail_[i], &fp)) {
+            seen_pipeline_keys.insert(fp);
+        }
         ids.push_back(&observed_[i]);
         details.push_back(&observed_detail_[i]);
     }
     for (const Slot& s : slots_) {
         if (ids.size() >= kPrewarmMaxEntries) break;
         if (!keep_unreached(s)) continue;
+        if (pipeline_key_fingerprint(s.id.kind, s.detail, &fp) && !seen_pipeline_keys.insert(fp).second) {
+            continue;
+        }
         ids.push_back(&s.id);
         details.push_back(&s.detail);
     }
@@ -528,9 +577,15 @@ PrewarmProvenance PipelinePrewarm::provenance_of(uint64_t key) const {
     return PrewarmProvenance::Unknown;
 }
 
-void PipelinePrewarm::note_layout_rebuild() {
+void PipelinePrewarm::note_layout_rebuild(uint32_t task_id) {
     std::lock_guard<std::mutex> lock(mu_);
     ++layout_rebuilds_;
+    if (task_id != 0 && task_id <= slots_.size()) {
+        Slot& s = slots_[task_id - 1];
+        if (s.state == State::Done) {
+            set_slot_state(s, State::Skipped);
+        }
+    }
 }
 
 bool PipelinePrewarm::complete_lost(uint32_t id) {

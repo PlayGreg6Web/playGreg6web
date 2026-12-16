@@ -109,6 +109,7 @@ void Plan::reset(size_t max_retained_capacity) {
     if (max_retained_capacity > 0 && ranges.capacity() > max_retained_capacity) {
         std::vector<std::pair<uint64_t, uint64_t>>().swap(ranges);
     }
+    zero_guard_pages = 0;
     unresolved = 0;
     std::memset(unresolved_by_reason, 0, sizeof(unresolved_by_reason));
     tables_followed = 0;
@@ -459,16 +460,16 @@ const char* table_skip_name(TableSkip r) {
 namespace {
 // Bounded zero-based guard pages staged for non-BVH SM 6.6 implicit resource heap sources:
 // shaders whose implicit heap SGPR lowered to 0u issue `pg6_load32(vec2<u32>((idx << 5) + off, 0u))`
-// into low unmapped pages 1..N across the bound CBV/SRV/UAV heap's index space. Pre-staging the
-// heap's zero-based span (default floor 32 pages = 2 MiB when unknown, capped at 512 pages = 32 MiB
-// = 1M 32-byte descriptors and arena capacity / 4; page 0 is short-circuited by pg6_resolve)
-// prevents first-dispatch GPU fault storms while async readbacks are in flight.
-constexpr uint64_t kImplicitHeapZeroBaseGuardMinPages = 32u;   // 2 MiB floor (65,536 x 32B descriptors)
-constexpr uint64_t kImplicitHeapZeroBaseGuardMaxPages = 512u;  // 32 MiB ceiling (1,048,576 x 32B descriptors)
+// into low unmapped pages 1..N across the bound CBV/SRV/UAV heap's index space (e.g. pages
+// 1500..1501 = ~93.75 MiB on Xbox). All guarded pages alias a single shared pinned 64 KiB zero
+// page in rt_arena (1 arena slot = 64 KiB VRAM total, 1 L2 table = 16 KiB dir) covering L2 table
+// 0's full 256 MiB span (pages 1..4095 = 8,388,608 x 32B descriptors; page 0 is short-circuited
+// by pg6_resolve) so first-dispatch GPU fault storms never happen and VRAM stays O(1).
+constexpr uint64_t kImplicitHeapZeroBaseGuardPages = rt_arena::kL2Entries - 1u;  // pages 1..4095 (256 MiB)
 
 // Follows `t` into buffer descriptors; true when the table could be walked at all.
 bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const DispatchInputs& in,
-                  const rt_arena::Arena* arena, Walker& walker, Plan& plan) {
+                  Walker& walker, Plan& plan) {
     if (!in.read_guest) return false;
     const bool has_table_mem = t.address != 0 && t.stride >= 32 && t.stride <= kMaxTableSlotBytes;
     if (!has_table_mem && !(t.is_implicit_heap && s.bvh_root && in.known_tlas_addresses)) return false;
@@ -484,14 +485,9 @@ bool follow_table(const DescriptorTableRef& t, const AddressSource& s, const Dis
     if (t.is_implicit_heap && !s.bvh_root) {
         const uint64_t heap_pages =
             t.heap_byte_size > rt_arena::kPageBytes ? ((t.heap_byte_size - 1u) >> rt_arena::kPageShift) : 0u;
-        uint64_t guard_pages =
-            std::clamp<uint64_t>(heap_pages, kImplicitHeapZeroBaseGuardMinPages, kImplicitHeapZeroBaseGuardMaxPages);
-        if (arena != nullptr) {
-            guard_pages = std::min<uint64_t>(guard_pages, arena->capacity_pages() / 4u);
-        }
-        if (guard_pages > 0u) {
-            plan.ranges.emplace_back(rt_arena::kPageBytes, guard_pages * rt_arena::kPageBytes);
-        }
+        const uint64_t guard_pages = std::max(heap_pages, kImplicitHeapZeroBaseGuardPages);
+        // Clamp to L2 table 0 (pages 1..4095 = 256 MiB) so guarding never consumes additional L2 tables.
+        plan.zero_guard_pages = std::max(plan.zero_guard_pages, std::min(guard_pages, kImplicitHeapZeroBaseGuardPages));
     }
     if (!has_table_mem) return true;
     const uint32_t count = std::min(t.count, kMaxTableDescriptors);
@@ -557,7 +553,7 @@ void plan_dispatch_into(const std::vector<AddressSource>& sources, const Dispatc
         if (why == Unresolved::Count && (addr & rt_bvh::kAddressMask) == 0u) why = Unresolved::Null;
         if (why == Unresolved::DescriptorTable && in.descriptor_table) {
             DescriptorTableRef table;
-            if (in.descriptor_table(s.index, &table) && follow_table(table, s, in, arena, walker, *out)) continue;
+            if (in.descriptor_table(s.index, &table) && follow_table(table, s, in, walker, *out)) continue;
         }
         if (why != Unresolved::Count) {
             ++out->unresolved;
@@ -596,7 +592,19 @@ Outcome prepare_dispatch(rt_arena::Arena& arena, const std::vector<AddressSource
     if (plan->structures_unavailable) {
         fail(rt_arena::SkipReason::StructuresUnavailable);
     } else {
+        bool failed = false;
+        if (plan->zero_guard_pages > 0u) {
+            const rt_arena::Ensure e = arena.ensure_zero_guard_range(1u, plan->zero_guard_pages);
+            if (e == rt_arena::Ensure::ArenaFull || e == rt_arena::Ensure::TableFull) {
+                fail(rt_arena::SkipReason::ArenaFull);
+                failed = true;
+            } else if (e == rt_arena::Ensure::OutOfRange) {
+                fail(rt_arena::SkipReason::NotResident);
+                failed = true;
+            }
+        }
         for (const auto& [addr, size] : plan->ranges) {
+            if (failed) break;
             const rt_arena::Ensure e = arena.ensure_range(addr, size);
             if (e == rt_arena::Ensure::ArenaFull || e == rt_arena::Ensure::TableFull) {
                 fail(rt_arena::SkipReason::ArenaFull);

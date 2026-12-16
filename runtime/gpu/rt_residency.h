@@ -94,6 +94,7 @@ constexpr uint32_t kMaxWalkedStructures = 8192u;
 
 struct Plan {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;  // (address, size) to make resident
+    uint64_t zero_guard_pages = 0;                      // pages 1..zero_guard_pages aliased to shared zero page
     uint32_t unresolved = 0;                            // sources the dispatch did not bind (or null)
     uint32_t unresolved_by_reason[static_cast<size_t>(Unresolved::Count)] = {};
     uint32_t tables_followed = 0;                       // descriptor tables walked (not counted unresolved)

@@ -174,8 +174,9 @@ public:
     // the observed list (for the next run) like a title creation.
     bool note_task_used(uint32_t task_id);
     // The title reached a pipeline the host built ahead with another layout than its own and creates it
-    // again (the build stays unused).
-    void note_layout_rebuild();
+    // again. When `task_id` is supplied, the superseded prewarm slot is retired so save_warm_list()
+    // drops the stale layout instead of replaying it on future runs.
+    void note_layout_rebuild(uint32_t task_id = 0);
 
     // The title created a pipeline that could not be recorded as a full entry (counted for the report).
     // `key0` / `key1`: the pack keys of its stages (0 = none); kept for the layout case, so the report can

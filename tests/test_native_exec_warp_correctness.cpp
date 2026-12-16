@@ -188,7 +188,8 @@ constexpr uint64_t kHashStep = 0x00c0de0000000001ull, kHashWriter = 0x00c0de0000
                    kHashInplace = 0x00c0de0000000003ull, kHashVs = 0x00c0de0000000004ull, kHashFs = 0x00c0de0000000005ull,
                    kHashShared = 0x00c0de0000000006ull, kHashRgb9e5Write = 0x00c0de0000000007ull,
                    kHashRgb9e5Read = 0x00c0de0000000008ull, kHashBitcastSample = 0x00c0de0000000009ull,
-                   kHashBitcastF32Write = 0x00c0de000000000aull, kHashBitcastU32Read = 0x00c0de000000000bull;
+                   kHashBitcastF32Write = 0x00c0de000000000aull, kHashBitcastU32Read = 0x00c0de000000000bull,
+                   kHashRadvolWrite = 0x00c0de000000000cull, kHashRadvolRead = 0x00c0de000000000dull;
 
 const char* kRgb9e5Write = R"(
 @group(0) @binding(0) var dst: texture_storage_2d<r32uint, write>;
@@ -232,6 +233,33 @@ const char* kBitcastU32Read = R"(
   out[0] = textureLoad(src, vec2i(0, 0), 0).x;
 }
 )";
+const char* kRadvolWrite = R"(
+@group(0) @binding(0) var dst: texture_storage_3d<r32uint, write>;
+@compute @workgroup_size(1) fn cs_main() {
+  textureStore(dst, vec3i(0, 0, 0), vec4u(1u, 0u, 0u, 0u));
+  textureStore(dst, vec3i(1, 0, 0), vec4u(42u, 0u, 0u, 0u));
+  textureStore(dst, vec3i(2, 0, 0), vec4u(0x0000FFFFu, 0u, 0u, 0u));
+  textureStore(dst, vec3i(3, 0, 0), vec4u(0x3F800000u, 0u, 0u, 0u));
+  textureStore(dst, vec3i(0, 1, 1), vec4u(0x80000000u, 0u, 0u, 0u));
+  textureStore(dst, vec3i(1, 1, 2), vec4u(0x7FC01234u, 0u, 0u, 0u));
+  textureStore(dst, vec3i(2, 2, 3), vec4u(0xDEADBEEFu, 0u, 0u, 0u));
+  textureStore(dst, vec3i(3, 3, 3), vec4u(0xFFFFFFFFu, 0u, 0u, 0u));
+}
+)";
+const char* kRadvolRead = R"(
+@group(0) @binding(0) var src: texture_3d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(1) fn cs_main() {
+  out[0] = bitcast<u32>(textureLoad(src, vec3i(0, 0, 0), 0).x);
+  out[1] = bitcast<u32>(textureLoad(src, vec3i(1, 0, 0), 0).x);
+  out[2] = bitcast<u32>(textureLoad(src, vec3i(2, 0, 0), 0).x);
+  out[3] = bitcast<u32>(textureLoad(src, vec3i(3, 0, 0), 0).x);
+  out[4] = bitcast<u32>(textureLoad(src, vec3i(0, 1, 1), 0).x);
+  out[5] = bitcast<u32>(textureLoad(src, vec3i(1, 1, 2), 0).x);
+  out[6] = bitcast<u32>(textureLoad(src, vec3i(2, 2, 3), 0).x);
+  out[7] = bitcast<u32>(textureLoad(src, vec3i(3, 3, 3), 0).x);
+}
+)";
 
 std::string hash_text(uint64_t h) {
     char b[24];
@@ -255,7 +283,9 @@ bool write_pack(const std::string& path) {
                     {kHashRgb9e5Read, 3, kRgb9e5Read},
                     {kHashBitcastSample, 3, kBitcastSample},
                     {kHashBitcastF32Write, 3, kBitcastF32Write},
-                    {kHashBitcastU32Read, 3, kBitcastU32Read}};
+                    {kHashBitcastU32Read, 3, kBitcastU32Read},
+                    {kHashRadvolWrite, 3, kRadvolWrite},
+                    {kHashRadvolRead, 3, kRadvolRead}};
     constexpr uint32_t kCount = static_cast<uint32_t>(sizeof(es) / sizeof(es[0]));
     std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0};
     append(pack, kCount);
@@ -1719,6 +1749,155 @@ void test_cold_heavy_prewarm_compiles_before_first_dispatch(int* skip) {
     ex.reset();
     std::filesystem::remove(pack_path, ec);
 }
+
+// End-to-end Dawn/WARP test: a 3D r32uint volume (matching live tex=14775 32x32x64 r32uint)
+// written via texture_storage_3d<r32uint, write> and bound to a texture_3d<f32> layout entry
+// (both with viewfmt=14 r32uint and explicit cross-type viewfmt=16 r32float) routes through
+// bitcast_twin (0 sample_type_dummies, 0 device_errors) and preserves every 32-bit pattern
+// bit-for-bit across subnormals, -0.0, qNaN, and 0xFFFFFFFF.
+void test_3d_r32uint_radiance_volume_bitcast_twin(int* skip) {
+    std::printf("-- 3D r32uint radiance volume bitcast twin\n");
+    ExecutorOptions opt;
+    opt.width = kW;
+    opt.height = kH;
+    opt.force_fallback_adapter = true;
+    NativeExecutor::CreateStatus status;
+    std::string err;
+    auto ex = NativeExecutor::create(opt, &status, &err);
+    if (!ex) {
+        *skip = 1;
+        return;
+    }
+    CHECK(ex->load_wgsl_pack(kPack, &err));
+
+    gpu::CommandEncoder f;
+    f.create_buffer(700, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 32);
+    f.create_buffer(701, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 32);
+    {
+        GpuCreateTexture2Payload td{};
+        td.id = 702;
+        td.width = 4;
+        td.height = 4;
+        td.depth_or_layers = 4;
+        td.mip_levels = 1;
+        td.sample_count = 1;
+        td.usage_flags = GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding | GpuTextureUsage::CopySrc;
+        td.dimension = static_cast<uint8_t>(GpuTextureDimension::Dim3D);
+        td.format = 14;  // r32uint
+        emit(f, GpuOpcode::CreateTexture2, bytes_of(td));
+    }
+    f.create_shader_module(710, GpuShaderStage::Compute, hash_text(kHashRadvolWrite));
+    f.create_shader_module(711, GpuShaderStage::Compute, hash_text(kHashRadvolRead));
+    // Writer layout: storage_3d<r32uint, write>
+    {
+        GpuBindGroupLayoutEntry le{};
+        le.binding = 0;
+        le.visibility = GpuShaderStageBits::Compute;
+        le.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+        le.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+        le.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim3D);
+        le.storage_format = 14;  // r32uint
+        create_layouts(f, 720, 721, {le});
+    }
+    // Reader layout: texture_3d<f32> (lsub=0 Float, matching live-40 sample_type_dummy) + storage out buf.
+    {
+        GpuBindGroupLayoutEntry le{};
+        le.binding = 0;
+        le.visibility = GpuShaderStageBits::Compute;
+        le.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+        le.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Float);
+        le.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim3D);
+        create_layouts(f, 722, 723, {le, layout_entry(1, GpuShaderStageBits::Compute, 1)});
+    }
+    compute_pipeline(f, 730, 710, 721);
+    compute_pipeline(f, 731, 711, 723);
+    // Writer bind group
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{740, 720, 1, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 702;
+        e0.view.format = 14;
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim3D);
+        append(v, e0);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    // Reader bind group A: viewfmt = 14 (r32uint) on lsub=0 (Float)
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{741, 722, 2, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 702;
+        e0.view.format = 14;  // r32uint
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim3D);
+        GpuBindGroupEntry2 e1{};
+        e1.binding = 1;
+        e1.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e1.resource_id = 700;
+        append(v, e0);
+        append(v, e1);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    // Reader bind group B: explicit cross-type viewfmt = 16 (r32float) on lsub=0 (Float)
+    {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroup2Payload{742, 722, 2, 0});
+        GpuBindGroupEntry2 e0{};
+        e0.binding = 0;
+        e0.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e0.resource_id = 702;
+        e0.view.format = 16;  // r32float explicit cross-type SRV view
+        e0.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim3D);
+        GpuBindGroupEntry2 e1{};
+        e1.binding = 1;
+        e1.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+        e1.resource_id = 701;
+        append(v, e0);
+        append(v, e1);
+        emit(f, GpuOpcode::CreateBindGroup2, v);
+    }
+    f.set_compute_pipeline(730);
+    set_bind_group2(f, 740);
+    f.dispatch_compute(1, 1, 1);
+    f.set_compute_pipeline(731);
+    set_bind_group2(f, 741);
+    f.dispatch_compute(1, 1, 1);
+    set_bind_group2(f, 742);
+    f.dispatch_compute(1, 1, 1);
+    f.present();
+
+    CHECK(ex->execute(f.data(), f.size()) == 1u);
+    ex->wait_idle();
+    ex->poll();
+    const ExecutorStats st = ex->stats();
+    CHECK(st.device_errors == 0);
+    CHECK(st.bind_group_sample_type_dummies == 0);
+    CHECK(st.bitcast_twin_binds >= 2);
+
+    const uint32_t expected[8] = {
+        1u, 42u, 0x0000FFFFu, 0x3F800000u, 0x80000000u, 0x7FC01234u, 0xDEADBEEFu, 0xFFFFFFFFu,
+    };
+    for (uint32_t buf_id : {700u, 701u}) {
+        std::vector<uint8_t> out_bytes;
+        CHECK(ex->read_buffer(buf_id, 0, sizeof(expected), &out_bytes, &err));
+        CHECK(out_bytes.size() == sizeof(expected));
+        if (out_bytes.size() == sizeof(expected)) {
+            uint32_t got[8] = {};
+            std::memcpy(got, out_bytes.data(), sizeof(got));
+            for (int i = 0; i < 8; ++i) {
+                if (got[i] != expected[i]) {
+                    std::fprintf(stderr, "radvol buf=%u word[%d]: got=0x%08x expected=0x%08x\n",
+                                 buf_id, i, got[i], expected[i]);
+                }
+                CHECK(got[i] == expected[i]);
+            }
+        }
+    }
+}
 }  // namespace
 
 int main() {
@@ -1736,6 +1915,7 @@ int main() {
     if (!skip) test_bitcast_reinterpret_twins(&skip);
     if (!skip) test_prewarm_rt_ro_pack_st_spill_dyn_heap_cube_lut_compute_pso(&skip);
     if (!skip) test_cold_heavy_prewarm_compiles_before_first_dispatch(&skip);
+    if (!skip) test_3d_r32uint_radiance_volume_bitcast_twin(&skip);
     std::error_code ec;
     std::filesystem::remove(kPack, ec);
     if (skip) return 77;

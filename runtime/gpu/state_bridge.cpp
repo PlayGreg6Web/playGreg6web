@@ -1978,8 +1978,10 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
     static thread_local std::vector<uint8_t> page;
     page.resize(rt_arena::kPageBytes);
     for (const rt_arena::Upload& u : arena.take_uploads()) {
-        if (!rt_residency::read_arena_page_best_effort(options_.rt_page_reader, u.page << rt_arena::kPageShift,
-                                                       page.data(), page.size())) {
+        if (u.zero_fill) {
+            std::memset(page.data(), 0, page.size());
+        } else if (!rt_residency::read_arena_page_best_effort(options_.rt_page_reader, u.page << rt_arena::kPageShift,
+                                                              page.data(), page.size())) {
             arena.note_unreadable();
         }
         encoder.write_buffer(rt_buffers_[u.arena], static_cast<uint32_t>(rt_arena::slot_byte_offset(u.slot)),
@@ -2210,7 +2212,7 @@ bool StateBridgeDevice::note_pipeline_reached(uint32_t pipeline_id, const Pipeli
         if (graphics_key != nullptr) {
             *graphics_key = built.graphics;
         }
-        pipeline_prewarm().note_layout_rebuild();
+        pipeline_prewarm().note_layout_rebuild(built.task);
         return true;
     }
     pipeline_prewarm().note_task_used(built.task);

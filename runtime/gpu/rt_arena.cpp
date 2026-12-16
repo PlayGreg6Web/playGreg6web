@@ -163,7 +163,7 @@ uint32_t Arena::find_linear_slot(uint64_t page) const noexcept {
     const uint32_t t = dir_[top_index(page)];
     if (t == 0) return kNoSlot;
     const uint32_t e = dir_[kTopEntries + (t - 1) * kL2Entries + l2_index(page)];
-    if (!entry_valid(e)) return kNoSlot;
+    if (!entry_valid(e) || (zero_guard_entry_ != 0 && e == zero_guard_entry_)) return kNoSlot;
     return entry_arena(e) * pages_per_arena_ + entry_slot(e);
 }
 
@@ -617,6 +617,9 @@ bool Arena::evict_one() {
         }
         evict_unlink(lslot);
         set_entry(m.page, 0);
+        if (m.page >= 1u && m.page <= zero_guard_high_water_) {
+            zero_guard_high_water_ = m.page - 1u;
+        }
         m.entry = 0;
         free_slots_.push_back(lslot);
         --resident_count_;
@@ -731,6 +734,62 @@ Ensure Arena::ensure_range(uint64_t addr, uint64_t size, bool pin) {
         if (e == Ensure::Uploaded) worst = e;
     }
     return worst;
+}
+
+Ensure Arena::ensure_zero_guard_range(uint64_t first_page, uint64_t page_count) {
+    if (page_count == 0u) return Ensure::Resident;
+    constexpr uint64_t kMaxPage = (1ull << (kAddressBits - kPageShift)) - 1ull;
+    if (first_page > kMaxPage || page_count - 1ull > kMaxPage - first_page) {
+        ++stats_.out_of_range;
+        return Ensure::OutOfRange;
+    }
+    const uint64_t last_page = first_page + page_count - 1ull;
+    if (first_page == 1u && zero_guard_entry_ != 0u && last_page <= zero_guard_high_water_) {
+        return Ensure::Resident;
+    }
+    bool allocated_now = false;
+    for (uint64_t p = first_page; p <= last_page; ++p) {
+        if (is_resident(p)) continue;
+        if (dir_[top_index(p)] == 0u && l2_used_ >= kMaxL2Tables) {
+            ++stats_.table_full;
+            return Ensure::TableFull;
+        }
+        if (zero_guard_entry_ == 0u) {
+            uint32_t lslot = 0, arena = 0, slot = 0;
+            while (!alloc_slot(&lslot, &arena, &slot)) {
+                if (!evict_one()) {
+                    ++stats_.arena_full;
+                    return Ensure::ArenaFull;
+                }
+            }
+            PageMeta& m = slot_meta_[lslot];
+            m.page = 0u;
+            m.entry = pack_entry(arena, slot);
+            m.last_frame = frame_;
+            m.epoch = epoch_;
+            m.pins = 1u;
+            m.gpu_owned = false;
+            m.dirty = false;
+            m.evict_prev = kNoSlot;
+            m.evict_next = kNoSlot;
+            m.in_evict = false;
+            zero_guard_entry_ = m.entry;
+            zero_guard_linear_slot_ = lslot;
+            ++resident_count_;
+            ++pinned_count_;
+            uploads_.push_back({0u, arena, slot, /*zero_fill=*/true});
+            ++stats_.uploads;
+            allocated_now = true;
+        }
+        if (!set_entry(p, zero_guard_entry_)) {
+            ++stats_.table_full;
+            return Ensure::TableFull;
+        }
+    }
+    if (first_page == 1u && last_page > zero_guard_high_water_) {
+        zero_guard_high_water_ = last_page;
+    }
+    return allocated_now ? Ensure::Uploaded : Ensure::Resident;
 }
 
 Ensure Arena::pin_structure(uint64_t id, uint64_t addr, uint64_t size) {
@@ -1074,7 +1133,12 @@ void Arena::mark_cpu_dirty(uint64_t page) {
     }
 }
 
-bool Arena::is_resident(uint64_t page) const { return find_linear_slot(page) != kNoSlot; }
+bool Arena::is_resident(uint64_t page) const {
+    if (page >> (kAddressBits - kPageShift)) return false;
+    const uint32_t t = dir_[top_index(page)];
+    if (t == 0) return false;
+    return entry_valid(dir_[kTopEntries + (t - 1) * kL2Entries + l2_index(page)]);
+}
 
 bool Arena::is_gpu_owned(uint64_t page) const {
     const uint32_t lslot = find_linear_slot(page);

@@ -723,15 +723,19 @@ void test_implicit_heap_zero_base_guard_and_unreadable_child_blas() {
     Plan p_big;
     CHECK(prepare_dispatch(big_arena, non_bvh, in, &p_big).ok);
     CHECK(!big_arena.is_resident(0u));  // page 0 is short-circuited by pg6_resolve
-    for (uint64_t pg = 1u; pg <= 32u; ++pg) {
+    CHECK(big_arena.stats().resident == 1u);  // single shared 64 KiB zero-guard slot
+    for (uint64_t pg : {1u, 32u, 512u, 1500u, 1501u, 4095u}) {
         CHECK(big_arena.is_resident(pg));
     }
+    CHECK(!big_arena.is_resident(4096u));
 
-    // Small arena caps guard pages to capacity/4 so it never triggers ArenaFull.
+    // Small arena shares the same single 64 KiB zero-guard slot so it never triggers ArenaFull.
     rt_arena::Arena tiny_arena(1, 16);
     Plan p_tiny;
     CHECK(prepare_dispatch(tiny_arena, non_bvh, in, &p_tiny).ok);
-    CHECK(tiny_arena.is_resident(1u) && tiny_arena.is_resident(4u) && !tiny_arena.is_resident(5u));
+    CHECK(tiny_arena.stats().resident == 1u);
+    CHECK(tiny_arena.is_resident(1u) && tiny_arena.is_resident(1500u) && tiny_arena.is_resident(4095u) &&
+          !tiny_arena.is_resident(4096u));
 
     // 2) Unreadable child BLAS inside a valid TLAS stages its header page as resident so rays
     // entering a stale instance AABB read zero cleanly instead of faulting.
@@ -814,8 +818,9 @@ void test_implicit_heap_guard_scales_with_heap_byte_size_and_fault_samples() {
     std::string err;
     CHECK(parse_address_sources(R"([{"kind":"user_data","index":10}])", &non_bvh, &err));
 
-    // 1) An 8 MiB implicit CBV/SRV/UAV heap (262,144 x 32B descriptors) stages pages 1..127
-    // (exceeding the 32-page default floor) so indices past 67,583 never first-dispatch fault.
+    // 1) An implicit CBV/SRV/UAV heap aliases L2 table 0 (pages 1..4095 = 256 MiB, including
+    // live Xbox pages 1500..1501 at 0x5DC0000..0x5DDFFFF) to a single shared pinned 64 KiB zero
+    // slot (1 VRAM slot + 1 zero_fill upload total, zero faults, zero unreadable_pages).
     DispatchInputs in = inputs(g);
     in.user_data_failure = [](uint32_t) { return Unresolved::DescriptorTable; };
     in.descriptor_table = [&](uint32_t idx, DescriptorTableRef* t) {
@@ -823,28 +828,58 @@ void test_implicit_heap_guard_scales_with_heap_byte_size_and_fault_samples() {
         t->address = table;
         t->count = 2;
         t->is_implicit_heap = true;
-        t->heap_byte_size = 8ull << 20;  // 128 pages -> pages 1..127
+        t->heap_byte_size = 8ull << 20;
         return true;
     };
     rt_arena::Arena arena(1, 2048);
     Plan plan;
     CHECK(prepare_dispatch(arena, non_bvh, in, &plan).ok);
     CHECK(!arena.is_resident(0u));
-    CHECK(arena.is_resident(1u) && arena.is_resident(33u) && arena.is_resident(127u));
-    CHECK(!arena.is_resident(128u));
+    CHECK(arena.is_resident(1u) && arena.is_resident(33u) && arena.is_resident(512u) &&
+          arena.is_resident(1500u) && arena.is_resident(1501u) && arena.is_resident(4095u));
+    CHECK(!arena.is_resident(4096u));
+    CHECK(arena.stats().resident == 1u && arena.stats().pinned == 1u);
+    const std::vector<rt_arena::Upload> ups = arena.take_uploads();
+    CHECK(ups.size() == 1u && ups[0].zero_fill);
 
-    // 2) Oversized heap_byte_size (64 MiB) clamps to 512 pages (and arena capacity / 4).
+    // Simulated GPU loads at pages 1500 & 1501 read zero with zero faults.
+    std::vector<uint32_t> backing(2048u * (rt_arena::kPageBytes / 4u), 0xDEADBEEFu);
+    std::memset(backing.data() + static_cast<size_t>(ups[0].slot) * (rt_arena::kPageBytes / 4u), 0,
+                rt_arena::kPageBytes);
+    const uint32_t* arenas_ptr[rt_arena::kArenaCount] = {backing.data(), nullptr, nullptr, nullptr};
+    uint64_t sim_faults = 0;
+    CHECK(arena.load32_simulated(1500ull << rt_arena::kPageShift, arenas_ptr, &sim_faults) == 0u);
+    CHECK(arena.load32_simulated((1501ull << rt_arena::kPageShift) + 0x100u, arenas_ptr, &sim_faults) == 0u);
+    CHECK(sim_faults == 0u);
+
+    // Subsequent ensure_page(1500) seamlessly upgrades page 1500 to its own dedicated slot while
+    // page 1501 stays mapped to the shared zero slot.
+    CHECK(arena.ensure_page(1500u) == rt_arena::Ensure::Uploaded);
+    CHECK(arena.stats().resident == 2u);
+    const std::vector<rt_arena::Upload> ups2 = arena.take_uploads();
+    CHECK(ups2.size() == 1u && !ups2[0].zero_fill && ups2[0].page == 1500u);
+    backing[static_cast<size_t>(ups2[0].slot) * (rt_arena::kPageBytes / 4u)] = 0x12345678u;
+    CHECK(arena.load32_simulated(1500ull << rt_arena::kPageShift, arenas_ptr, &sim_faults) == 0x12345678u);
+    CHECK(arena.load32_simulated(1501ull << rt_arena::kPageShift, arenas_ptr, &sim_faults) == 0u);
+    CHECK(sim_faults == 0u);
+
+    // 2) Oversized heap_byte_size (512 MiB) still clamps cleanly to L2 table 0 (pages 1..4095)
+    // and steady-state second dispatch is an O(1) no-op with zero additional uploads.
     in.descriptor_table = [&](uint32_t idx, DescriptorTableRef* t) {
         if (idx != 10) return false;
         t->address = table;
         t->count = 2;
         t->is_implicit_heap = true;
-        t->heap_byte_size = 64ull << 20;
+        t->heap_byte_size = 512ull << 20;
         return true;
     };
     rt_arena::Arena large_arena(1, 4096);
     CHECK(prepare_dispatch(large_arena, non_bvh, in, &plan).ok);
-    CHECK(large_arena.is_resident(512u) && !large_arena.is_resident(513u));
+    CHECK(large_arena.stats().resident == 1u);
+    CHECK(large_arena.is_resident(1500u) && large_arena.is_resident(4095u) && !large_arena.is_resident(4096u));
+    (void)large_arena.take_uploads();
+    CHECK(prepare_dispatch(large_arena, non_bvh, in, &plan).ok);
+    CHECK(large_arena.take_uploads().empty());
 
     // 3) FaultTracker records distinct faulted page samples in stats() and json(), and clears on reset().
     rt_arena::Arena f_arena(1, 64);

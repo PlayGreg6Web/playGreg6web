@@ -64,6 +64,7 @@ struct Upload {
     uint64_t page;
     uint32_t arena;
     uint32_t slot;
+    bool zero_fill = false;  // true for the shared read-only zero-guard slot (no guest read)
 };
 
 // Contiguous arena slice produced by stage_structure() for zero-alloc batched uploads into
@@ -148,6 +149,10 @@ public:
     // Makes every page overlapping [addr, addr+size) resident. Returns the first failure (pages made
     // resident before it stay). size 0 touches one page.
     Ensure ensure_range(uint64_t addr, uint64_t size, bool pin = false);
+    // Maps unmapped pages in [first_page, first_page + page_count) to a single shared pinned 64 KiB
+    // zero page (1 arena slot total). Existing real pages are never overwritten, and any subsequent
+    // ensure_page() seamlessly upgrades a guarded page to a dedicated resident slot.
+    Ensure ensure_zero_guard_range(uint64_t first_page, uint64_t page_count);
 
     // Structures: pin a page set while the structure is live; release unpins it.
     Ensure pin_structure(uint64_t id, uint64_t addr, uint64_t size);
@@ -297,6 +302,9 @@ private:
     uint64_t resident_count_ = 0;
     uint64_t pinned_count_ = 0;
     uint64_t gpu_owned_count_ = 0;
+    uint32_t zero_guard_entry_ = 0;
+    uint32_t zero_guard_linear_slot_ = kNoSlot;
+    uint64_t zero_guard_high_water_ = 0;
 
     // Flat open-addressing map: structure_id -> contiguous page range.
     std::vector<StructureSlot> structures_;

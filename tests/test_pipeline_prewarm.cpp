@@ -2265,6 +2265,74 @@ void test_pack_sizes_priority_ordering() {
     CHECK(t[5].key0 == 100);  // module-only last
 }
 
+// Rebuilding a prewarmed pipeline with a newer layout must retire the superseded slot, drop the
+// stale duplicate on save_warm_list(), and deduplicate any existing stale duplicates on load_warm_list().
+void test_stale_layout_dedup_on_load_save_and_rebuild_retire() {
+    auto make_compute_desc = [](uint64_t shader_hash, bool cube_lut) {
+        PrewarmPipelineDesc d;
+        d.kind = kPrewarmKindCompute;
+        d.pack_key0 = shader_hash;
+        d.compute.cs_shader = shader_hash;
+        d.compute.root_signature_id = 7;
+        d.has_layout = true;
+        bridge::GroupLayoutDesc g0;
+        bridge::LayoutBinding lb{};
+        lb.entry.binding = 0;
+        lb.entry.visibility = GpuShaderStageBits::Compute;
+        lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+        lb.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+        lb.join.binding = 0;
+        lb.join.cube_array_lut = cube_lut;
+        g0.bindings.push_back(lb);
+        d.layout.groups.push_back(std::move(g0));
+        return encode_prewarm_pipeline_desc(d);
+    };
+
+    constexpr uint64_t kHash = 0x778899aabbccddeeuLL;
+    const std::vector<uint8_t> old_detail = make_compute_desc(kHash, false);
+    const std::vector<uint8_t> new_detail = make_compute_desc(kHash, true);
+    CHECK(old_detail != new_detail);
+
+    // 1) Old warm list has stale layout; run prewarms it, title hits layout_rebuild(task.id) and
+    // records new_detail -> save_warm_list() must retain ONLY new_detail (no duplicate stale entry).
+    PipelinePrewarm seed;
+    seed.note_title_pipeline_full(kPrewarmKindCompute, kHash, 0, old_detail);
+    const std::vector<uint8_t> old_warm = seed.save_warm_list();
+
+    PipelinePrewarm run1;
+    uint32_t added = 0;
+    CHECK(run1.load_warm_list(old_warm.data(), old_warm.size(), nullptr, &added) && added == 1);
+    PrewarmTask t[2];
+    CHECK(run1.take(t, 2) == 1);
+    CHECK(run1.complete(t[0].id, true, 100));
+    run1.note_layout_rebuild(t[0].id);
+    CHECK(run1.diagnostics().layout_rebuilds == 1);
+    CHECK(run1.note_title_pipeline_full(kPrewarmKindCompute, kHash, 0, new_detail));
+
+    const std::vector<uint8_t> clean_warm = run1.save_warm_list();
+    PipelinePrewarm run2;
+    added = 0;
+    CHECK(run2.load_warm_list(clean_warm.data(), clean_warm.size(), nullptr, &added) && added == 1);
+    CHECK(run2.take(t, 2) == 1);
+    const PrewarmDetail loaded_det = run2.detail_of(t[0].id);
+    CHECK(loaded_det != nullptr && *loaded_det == new_detail);
+
+    // 2) Even if a warm list on disk already contains BOTH new_detail (observed first) and
+    // old_detail (stale unreached tail) for the exact same ComputePipelineKey, load_warm_list()
+    // keeps ONLY the first (newer) entry and drops the stale duplicate.
+    PipelinePrewarm dup_src;
+    dup_src.note_title_pipeline_full(kPrewarmKindCompute, kHash, 0, new_detail);
+    dup_src.note_title_pipeline_full(kPrewarmKindCompute, kHash, 0, old_detail);
+    const std::vector<uint8_t> dup_warm = dup_src.save_warm_list();
+
+    PipelinePrewarm run3;
+    added = 0;
+    CHECK(run3.load_warm_list(dup_warm.data(), dup_warm.size(), nullptr, &added) && added == 1);
+    CHECK(run3.take(t, 2) == 1);
+    const PrewarmDetail dedup_det = run3.detail_of(t[0].id);
+    CHECK(dedup_det != nullptr && *dedup_det == new_detail);
+}
+
 int main() {
     test_roundtrip_and_order();
     test_in_flight_cap_and_progress();
@@ -2291,6 +2359,7 @@ int main() {
     test_prewarm_before_title_layout_and_cube_lut_telemetry();
     test_mesh_draw_v5_prewarm_roundtrip_and_zero_rebuilds();
     test_pack_sizes_priority_ordering();
+    test_stale_layout_dedup_on_load_save_and_rebuild_retire();
     test_host_busy_build_rate_limit();
     test_v2_save_load_stress_256();
     test_shader_pack_v3_inspection();

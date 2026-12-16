@@ -2166,12 +2166,11 @@ void test_binding_fit() {
     CHECK(bitcast_twin_target_format(25, 0) == 22 && bitcast_twin_target_format(25, 1) == 22 && bitcast_twin_target_format(26, 0) == 24);
     CHECK(bitcast_twin_target_format(3, 0) == 1 && bitcast_twin_target_format(4, 0) == 2 && bitcast_twin_target_format(12, 0) == 10 &&
           bitcast_twin_target_format(13, 0) == 11 && bitcast_twin_target_format(30, 0) == 31);
-    CHECK(bitcast_twin_target_format(14, 0) == 0 && bitcast_twin_target_format(7, 0) == 0 && bitcast_twin_target_format(14, 1, 16, false) == 16 &&
-          bitcast_twin_target_format(14, 0, 16, false) == 0 && bitcast_twin_target_format(14, 0, 16, true) == 16 && bitcast_twin_target_format(38, 0, 40, false) == 40);
-    CHECK(bitcast_twin_target_format(16, 4) == 14 && bitcast_twin_target_format(16, 3) == 15 && bitcast_twin_target_format(22, 4) == 14 &&
-          bitcast_twin_target_format(22, 3) == 15 && bitcast_twin_target_format(14, 3) == 15 && bitcast_twin_target_format(15, 4) == 14);
-    CHECK(bitcast_twin_target_format(9, 4) == 7 && bitcast_twin_target_format(1, 4) == 3 && bitcast_twin_target_format(40, 4) == 33 &&
-          bitcast_twin_target_format(43, 4) == 41 && bitcast_twin_target_format(48, 4) == 0 && bitcast_twin_target_format(50, 4) == 0);
+    CHECK(bitcast_twin_target_format(14, 0) == 0 && bitcast_twin_target_format(14, 1) == 16 && bitcast_twin_target_format(14, 0, 14, true) == 16 && bitcast_twin_target_format(15, 0, 0, true) == 16 && bitcast_twin_target_format(7, 0) == 0);
+    CHECK(bitcast_twin_target_format(14, 1, 16, false) == 16 && bitcast_twin_target_format(14, 0, 16, false) == 0 && bitcast_twin_target_format(14, 0, 16, true) == 16 && bitcast_twin_target_format(38, 0, 40, false) == 40 && bitcast_twin_target_format(33, 0, 33, true) == 35 && bitcast_twin_target_format(41, 1) == 43);
+    CHECK(cross_type_view_needs_bitcast_twin(14, 16) && !cross_type_view_needs_bitcast_twin(14, 14) && !cross_type_view_needs_bitcast_twin(22, 23) && bitcast_twin_target_format(16, 4) == 14 && bitcast_twin_target_format(16, 3) == 15 && bitcast_twin_target_format(22, 4) == 14);
+    CHECK(bitcast_twin_target_format(22, 3) == 15 && bitcast_twin_target_format(14, 3) == 15 && bitcast_twin_target_format(15, 4) == 14 && bitcast_twin_target_format(9, 4) == 7 && bitcast_twin_target_format(1, 4) == 3 && bitcast_twin_target_format(40, 4) == 33);
+    CHECK(bitcast_twin_target_format(43, 4) == 41 && bitcast_twin_target_format(48, 4) == 0 && bitcast_twin_target_format(50, 4) == 0 && bitcast_twin_target_format(14, 2, 14, true) == 0 && bitcast_twin_target_format(33, 0, 33, false) == 0);
 }
 
 void test_device_error_kinds() {

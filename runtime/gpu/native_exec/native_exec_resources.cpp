@@ -1234,7 +1234,8 @@ wgpu::TextureView NativeExecutor::Impl::texture_view(TextureEntry& t, const GpuT
     uint32_t base_mip = d ? d->base_mip_level : 0, mip_count = d ? d->mip_level_count : 0;
     uint32_t base_layer = d ? d->base_array_layer : 0, layer_count = d ? d->array_layer_count : 0;
     if (fmt && t.bc3d_fallback && format_is_bc(fmt)) fmt = t.geom.format;
-    if (fmt == 29u && t.geom.format == 14u) fmt = t.geom.format;
+    if (fmt && fmt != t.geom.format && !format_is_depth_or_stencil(t.geom.format) && srgb_sibling(t.geom.format) != fmt)
+        fmt = t.geom.format;
     if (dim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) {  // explicit 1d view of a 2d / promoted texture
         dim = 2;
         base_layer = 0;
