@@ -213,7 +213,8 @@ void test_host_busy_burst_drains_full_pipelines_fast_and_respects_gate() {
         return true;
     };
     b.busy_interval_ms = 25;
-    // busy_burst == 0 -> auto 4 for full pipelines; 8 tasks should complete in 1 interval (~25ms), not 7 intervals (~175ms).
+    b.busy_burst = 4;
+    // Explicit busy_burst == 4 drains 8 tasks in 1 interval (~25ms) while re-checking may_build_busy before each task.
     const auto t0 = std::chrono::steady_clock::now();
     prewarm_host_start(b);
     prewarm_host_wait();
@@ -233,15 +234,15 @@ void test_compile_policy_capture_sync_and_starvation_rescue() {
     CHECK(!ne::scheduled_capture_frame_active(dump_targets, 16212u, true, 4u, kSceneBit));
     CHECK(ne::scheduled_capture_frame_active(dump_targets, 16213u, true, 5u, kSceneBit));
 
-    // Cold heavy compile caps use both Dawn threads when gate_cap >= 4 and zero hot pipelines wait.
+    // Cold giant compiles stay serialized at 1 in-flight to prevent DXC D3D12 E_OUTOFMEMORY.
     CHECK(ne::effective_cold_giant_cap(false, 6u) == 0u);
     CHECK(ne::effective_cold_giant_cap(true, 2u) == 1u);
-    CHECK(ne::effective_cold_giant_cap(true, 6u) == 2u);
+    CHECK(ne::effective_cold_giant_cap(true, 6u) == 1u);
     CHECK(ne::effective_cold_huge_cap(false, 6u) == 0u);
     CHECK(ne::effective_cold_huge_cap(true, 2u) == 1u);
     CHECK(ne::effective_cold_huge_cap(true, 6u) == 2u);
     CHECK(ne::effective_cold_heavy_prep_cap(2u) == 1u);
-    CHECK(ne::effective_cold_heavy_prep_cap(6u) == 2u);
+    CHECK(ne::effective_cold_heavy_prep_cap(6u) == 1u);
 
     // Hot giant shader prep cap prevents materializing 150+ giant shaders ahead of Dawn's 2 threads.
     CHECK(ne::can_prepare_hot_giant_shader(0u, false));

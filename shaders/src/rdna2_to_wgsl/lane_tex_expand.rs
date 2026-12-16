@@ -35,7 +35,7 @@ use super::origin_analysis::inst_written_sgpr_mask;
 use super::origin_lattice::DescriptorAnalysis;
 
 const MAX_LAYER_COUNT: u32 = 16;
-const MAX_EXPANDED_SAMPLED_TEXTURES: usize = 96;
+const MAX_EXPANDED_SAMPLED_TEXTURES: usize = 48;
 const MAX_BLOCK_VISITS: u8 = 8;
 const TRACKED_SGPRS: usize = 106;
 const TRACKED_VGPRS: usize = 256;

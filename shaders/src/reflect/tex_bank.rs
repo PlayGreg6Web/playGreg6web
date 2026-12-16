@@ -91,12 +91,14 @@ impl TexBankKind {
     }
 
     /// Default adaptive bank size `K` when the stage has sufficient headroom.
+    /// Sized to fit comfortably within Dawn D3D12's 48 sampled-textures-per-stage limit
+    /// and avoid excessive switch fan-out during DXC compilation of large lighting shaders.
     #[inline]
     pub const fn default_k(self) -> usize {
         match self {
-            Self::Tex2d => 32,
-            Self::Tex2dArray | Self::Depth2dArray => 16,
-            Self::Sampler | Self::ComparisonSampler => 8,
+            Self::Tex2d => 16,
+            Self::Tex2dArray | Self::Depth2dArray => 8,
+            Self::Sampler | Self::ComparisonSampler => 4,
         }
     }
 

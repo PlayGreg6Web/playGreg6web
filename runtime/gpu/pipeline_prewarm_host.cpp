@@ -129,7 +129,7 @@ void prewarm_host_start(PrewarmBuilder builder) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         PrewarmTask task{};
-        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : (b.build_pipeline ? 4u : 1u);
+        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : 1u;
         uint32_t busy_burst_remaining = 0u;
         std::chrono::steady_clock::time_point last_busy_build{};
         bool have_busy_build = false;

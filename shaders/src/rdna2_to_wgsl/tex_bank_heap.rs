@@ -30,8 +30,9 @@ use super::isa_helpers::{
 use super::origin_lattice::decode_inline_u32_src;
 use super::types::{WgslBindingInfo, WgslBindingSource};
 
-/// Maximum sampled textures allowed per shader stage after bank expansion (Dawn / D3D12 Tier 2).
-const MAX_STAGE_SAMPLED_TEXTURES: usize = 128;
+/// Maximum sampled textures allowed per shader stage after bank expansion
+/// (matches Dawn D3D12's `maxSampledTexturesPerShaderStage = 48` adapter limit).
+const MAX_STAGE_SAMPLED_TEXTURES: usize = 48;
 
 /// Maximum samplers allowed per shader stage after bank expansion (WebGPU / Dawn `maxSamplersPerShaderStage`).
 const MAX_STAGE_SAMPLERS: usize = 16;

@@ -180,7 +180,7 @@ fn tex_bank_2d_fragment_sample_and_level_emits_lut_and_32_slots() {
             _ => None,
         })
         .collect();
-    assert_eq!(slots, (0..32u32).collect::<Vec<_>>());
+    assert_eq!(slots, (0..16u32).collect::<Vec<_>>());
 
     // Compact helpers emitted (SampleGrad for implicit LOD + SampleLevel for explicit LOD).
     assert!(out.wgsl.contains("fn pg6_tb_2d_sg("), "WGSL:\n{}", out.wgsl);
@@ -213,7 +213,7 @@ fn tex_bank_2d_fragment_sample_and_level_emits_lut_and_32_slots() {
         "JSON:\n{json}"
     );
     assert!(
-        json.contains("\"tex_bank_slot\": {\"kind\": \"2d\", \"slot\": 31}"),
+        json.contains("\"tex_bank_slot\": {\"kind\": \"2d\", \"slot\": 15}"),
         "JSON:\n{json}"
     );
     let parsed = StageReflectionSidecar::parse_json(&json).expect("parse sidecar JSON");
@@ -282,8 +282,8 @@ fn tex_bank_2d_array_and_depth_2d_array_shadow_split() {
             ) && b.sample_type == Some("depth")
         })
         .count();
-    assert_eq!(n_2da, 16);
-    assert_eq!(n_d2da, 16);
+    assert_eq!(n_2da, 8);
+    assert_eq!(n_d2da, 8);
     assert!(out.wgsl.contains("textureSampleCompare("), "WGSL:\n{}", out.wgsl);
 }
 
@@ -333,7 +333,7 @@ fn tex_bank_both_texture_and_sampler_uses_o_kt_plus_ks_helpers() {
             )
         })
         .count();
-    assert_eq!(n_samp_slots, 8);
+    assert_eq!(n_samp_slots, 4);
     // Two-level O(K_t + K_s) composition: outer sampler helper calls inner texture helper!
     assert!(out.wgsl.contains("fn pg6_tb_both_2d_s_sl("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("fn pg6_tb_2d_sl("), "WGSL:\n{}", out.wgsl);
@@ -347,28 +347,28 @@ fn tex_bank_both_texture_and_sampler_uses_o_kt_plus_ks_helpers() {
 
 #[test]
 fn tex_bank_adaptive_k_respects_stage_limits() {
-    // Full headroom defaults.
-    let k1 = allocate_adaptive_k(&[TexBankKind::Tex2d], 128);
-    assert_eq!(k1[&TexBankKind::Tex2d], 32);
-    let k2 = allocate_adaptive_k(&[TexBankKind::Tex2dArray, TexBankKind::Depth2dArray], 100);
-    assert_eq!(k2[&TexBankKind::Tex2dArray], 16);
-    assert_eq!(k2[&TexBankKind::Depth2dArray], 16);
+    // Full headroom defaults (sized for Dawn D3D12 48 sampled-textures/stage limit).
+    let k1 = allocate_adaptive_k(&[TexBankKind::Tex2d], 48);
+    assert_eq!(k1[&TexBankKind::Tex2d], 16);
+    let k2 = allocate_adaptive_k(&[TexBankKind::Tex2dArray, TexBankKind::Depth2dArray], 48);
+    assert_eq!(k2[&TexBankKind::Tex2dArray], 8);
+    assert_eq!(k2[&TexBankKind::Depth2dArray], 8);
     let k3 = allocate_adaptive_k(&[TexBankKind::Sampler], 16);
-    assert_eq!(k3[&TexBankKind::Sampler], 8);
+    assert_eq!(k3[&TexBankKind::Sampler], 4);
 
-    // 110 existing textures -> avail = 18 -> Tex2d capped to 18 (110 + 18 == 128).
-    let tight_tex = allocate_adaptive_k(&[TexBankKind::Tex2d], 18);
-    assert_eq!(tight_tex[&TexBankKind::Tex2d], 18);
+    // 38 existing textures -> avail = 10 -> Tex2d capped to 10 (38 + 10 == 48).
+    let tight_tex = allocate_adaptive_k(&[TexBankKind::Tex2d], 10);
+    assert_eq!(tight_tex[&TexBankKind::Tex2d], 10);
 
-    // 12 existing samplers -> avail = 4 -> Sampler capped to 4 (12 + 4 == 16).
-    let tight_samp = allocate_adaptive_k(&[TexBankKind::Sampler], 4);
-    assert_eq!(tight_samp[&TexBankKind::Sampler], 4);
+    // 14 existing samplers -> avail = 2 -> Sampler capped to 2 (14 + 2 == 16).
+    let tight_samp = allocate_adaptive_k(&[TexBankKind::Sampler], 2);
+    assert_eq!(tight_samp[&TexBankKind::Sampler], 2);
 
-    // Two texture banks sharing 20 slots -> 10 + 10 == 20.
-    let split = allocate_adaptive_k(&[TexBankKind::Tex2d, TexBankKind::Tex2dArray], 20);
-    assert_eq!(split.values().sum::<usize>(), 20);
-    assert_eq!(split[&TexBankKind::Tex2d], 10);
-    assert_eq!(split[&TexBankKind::Tex2dArray], 10);
+    // Two texture banks sharing 12 slots -> 6 + 6 == 12.
+    let split = allocate_adaptive_k(&[TexBankKind::Tex2d, TexBankKind::Tex2dArray], 12);
+    assert_eq!(split.values().sum::<usize>(), 12);
+    assert_eq!(split[&TexBankKind::Tex2d], 6);
+    assert_eq!(split[&TexBankKind::Tex2dArray], 6);
 
     // Zero headroom -> empty (never overflows).
     assert!(allocate_adaptive_k(&[TexBankKind::Sampler], 0).is_empty());

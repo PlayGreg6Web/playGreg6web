@@ -52,13 +52,12 @@ inline bool scheduled_capture_frame_active(const std::vector<uint64_t>& targets,
     return false;
 }
 
-// Cold prewarm giant/huge compile caps when zero hot deferred pipelines are waiting: use both
-// Dawn AsyncWorkerThreadPool threads whenever gate_cap allows (>= 4 or unbounded), keeping
-// loading-phase prewarm 2x faster while still dropping to 0 the instant any hot pipeline waits.
-inline constexpr uint32_t effective_cold_giant_cap(bool allow_cold_heavy, uint32_t gate_cap) noexcept {
+// Keep cold prewarm giant compiles serialized at 1 in-flight to prevent DXC D3D12
+// E_OUTOFMEMORY spikes and loading-screen command-queue starvation when compiling
+// multiple 512+ KiB deferred-lighting shaders concurrently.
+inline constexpr uint32_t effective_cold_giant_cap(bool allow_cold_heavy, uint32_t /*gate_cap*/) noexcept {
     if (!allow_cold_heavy) return 0u;
-    if (gate_cap > 0u && gate_cap < 4u) return kMaxGiantCompilesInflight;
-    return kMaxGiantCompilesWhenIdle;
+    return kMaxGiantCompilesInflight;
 }
 
 inline constexpr uint32_t effective_cold_huge_cap(bool allow_cold_heavy, uint32_t gate_cap) noexcept {
@@ -67,9 +66,8 @@ inline constexpr uint32_t effective_cold_huge_cap(bool allow_cold_heavy, uint32_
     return kMaxHugeCompilesInflight;
 }
 
-inline constexpr uint32_t effective_cold_heavy_prep_cap(uint32_t gate_cap) noexcept {
-    if (gate_cap > 0u && gate_cap < 4u) return kMaxColdHeavyShadersPrepared;
-    return 2u;
+inline constexpr uint32_t effective_cold_heavy_prep_cap(uint32_t /*gate_cap*/) noexcept {
+    return kMaxColdHeavyShadersPrepared;
 }
 
 inline constexpr bool can_prepare_hot_giant_shader(uint32_t prepared_hot_giants, bool sync_required) noexcept {
