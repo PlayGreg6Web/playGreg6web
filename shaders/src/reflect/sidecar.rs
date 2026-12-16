@@ -20,6 +20,7 @@ use super::bindless::{
     validate_bindless_array_strides, validate_bindless_binding_strides,
 };
 use super::manifest::write_hash_object;
+use super::tex_bank::{TexBankKind, parse_tex_bank_source_json, validate_tex_bank_lut_binding, validate_tex_bank_slot_binding};
 
 /// Stage-reflection sidecar schema identifier (`runtime/gpu/stage_reflection.h`).
 pub const STAGE_REFLECTION_SCHEMA: &str = "playgta6-stage-reflection";
@@ -195,7 +196,7 @@ pub enum SidecarBindingSource {
     RtArena,
     RoPack,
     StSpill,
-    CubeArrayLut,
+    CubeArrayLut, TexBankLut(TexBankKind), TexBankSlot { kind: TexBankKind, slot: u32 },
     Unresolved { reason: Option<String> },
 }
 
@@ -281,9 +282,10 @@ impl From<WgslBindingSource> for SidecarBindingSource {
                 cbv_index_offset,
                 cbv_index_stride,
             },
-            WgslBindingSource::RoPack => Self::RoPack,
-            WgslBindingSource::StSpill => Self::StSpill,
+            WgslBindingSource::RoPack => Self::RoPack, WgslBindingSource::StSpill => Self::StSpill,
             WgslBindingSource::CubeArrayLut => Self::CubeArrayLut,
+            WgslBindingSource::TexBankLut(k) => Self::TexBankLut(k),
+            WgslBindingSource::TexBankSlot { kind, slot } => Self::TexBankSlot { kind, slot },
             // The pack's reflection carries the chain (tools/stage_reflection_sidecar.py); here unresolved.
             WgslBindingSource::IndexChain(_) => Self::Unresolved { reason: Some("dynamic_offset_unbounded".into()) },
             WgslBindingSource::DynHeap(_) => Self::Unresolved { reason: Some("dyn_heap".into()) }, // pack reflection carries it
@@ -513,10 +515,10 @@ impl SidecarBindingSource {
                 }
                 out.push_str("}}");
             }
-            Self::RtArena => out.push_str("{\"rt_arena\": true}"),
-            Self::RoPack => out.push_str("{\"ro_pack\": true}"),
-            Self::StSpill => out.push_str("{\"st_spill\": true}"),
-            Self::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
+            Self::RtArena => out.push_str("{\"rt_arena\": true}"), Self::RoPack => out.push_str("{\"ro_pack\": true}"),
+            Self::StSpill => out.push_str("{\"st_spill\": true}"), Self::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
+            Self::TexBankLut(k) => k.write_lut_json(out),
+            Self::TexBankSlot { kind, slot } => kind.write_slot_json(*slot, out),
             Self::Unresolved { reason } => {
                 if let Some(label) = reason.as_deref().filter(|r| is_safe_sidecar_label(r)) {
                     out.push_str("{\"unresolved\": ");
@@ -1346,11 +1348,9 @@ impl StageReflectionSidecar {
                             ));
                         }
                     }
-                    SidecarBindingSource::CubeArrayLut => {
-                        if b.kind != SidecarBindingKind::ReadOnlyStorage {
-                            errors.push(format!("stage {hash_hex}: cube_array_lut must be read_only_storage"));
-                        }
-                    }
+                    SidecarBindingSource::CubeArrayLut => { if b.kind != SidecarBindingKind::ReadOnlyStorage { errors.push(format!("stage {hash_hex}: cube_array_lut must be read_only_storage")); } }
+                    SidecarBindingSource::TexBankLut(kind) => validate_tex_bank_lut_binding(&hash_hex, b, *kind, &mut errors),
+                    SidecarBindingSource::TexBankSlot { kind, slot } => validate_tex_bank_slot_binding(&hash_hex, b, *kind, *slot, &mut errors),
                     SidecarBindingSource::SamplerHeap {
                         stride,
                         index_shift,
@@ -1855,7 +1855,7 @@ impl StageReflectionSidecar {
                     match &re.source {
                         SidecarBindingSource::RoPack
                         | SidecarBindingSource::StSpill
-                        | SidecarBindingSource::CubeArrayLut
+                        | SidecarBindingSource::CubeArrayLut | SidecarBindingSource::TexBankLut(_) | SidecarBindingSource::TexBankSlot { .. }
                         | SidecarBindingSource::RtArena
                         | SidecarBindingSource::StaticSampler { .. }
                         | SidecarBindingSource::InlineSampler { .. }
@@ -2047,7 +2047,7 @@ impl StageReflectionSidecar {
                     if let Some(ref src) = se.source {
                         match src {
                             SidecarBindingSource::StSpill
-                            | SidecarBindingSource::RoPack
+                            | SidecarBindingSource::RoPack | SidecarBindingSource::CubeArrayLut | SidecarBindingSource::TexBankLut(_) | SidecarBindingSource::TexBankSlot { .. }
                             | SidecarBindingSource::RtArena
                             | SidecarBindingSource::Unresolved { .. }
                             | SidecarBindingSource::StaticSampler { .. }
@@ -3086,6 +3086,7 @@ fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBi
     }
     if val.get("st_spill").and_then(SidecarJson::as_bool) == Some(true) { return Ok(SidecarBindingSource::StSpill); }
     if val.get("cube_array_lut").and_then(SidecarJson::as_bool) == Some(true) { return Ok(SidecarBindingSource::CubeArrayLut); }
+    if let Some(res) = parse_tex_bank_source_json(val) { return res; }
     if val.get("rt_arena").and_then(SidecarJson::as_bool) == Some(true) {
         return Ok(SidecarBindingSource::RtArena);
     }

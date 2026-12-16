@@ -1853,7 +1853,7 @@ fn detect_vccnz_vgpr_guard(slice: &[Rdna2Instruction]) -> Option<BlockGuardKind>
 
 #[cfg(test)]
 mod tests {
-    use crate::rdna2_to_wgsl::types::{DEFAULT_LANE_INDEXED_WINDOW, LaneIndexedHeapSource, WgslBindingSource};
+    use crate::rdna2_to_wgsl::types::WgslBindingSource;
     use crate::rdna2_to_wgsl::{
         Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl,
     };
@@ -2002,18 +2002,10 @@ mod tests {
         );
         assert!(
             out.bindings.iter().any(|b| {
-                b.kind == "texture_2d"
-                    && b.source
-                        == Some(WgslBindingSource::LaneIndexedResourceHeap(
-                            LaneIndexedHeapSource {
-                                max_count: DEFAULT_LANE_INDEXED_WINDOW,
-                                shift: 5,
-                                stride: 32,
-                                window_base: None,
-                            }
-                        ))
+                b.kind == "read-only-storage"
+                    && b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))
             }),
-            "expected LaneIndexedResourceHeap texture_2d: {:?}",
+            "expected TexBankLut(Tex2d) after lane-indexed resolution: {:?}",
             out.bindings
         );
         assert_naga_roundtrip(&out.wgsl);
@@ -2185,18 +2177,10 @@ mod tests {
         );
         assert!(
             out.bindings.iter().any(|b| {
-                b.kind == "texture_2d"
-                    && b.source
-                        == Some(WgslBindingSource::LaneIndexedResourceHeap(
-                            LaneIndexedHeapSource {
-                                max_count: DEFAULT_LANE_INDEXED_WINDOW,
-                                shift: 5,
-                                stride: 32,
-                                window_base: None,
-                            }
-                        ))
+                b.kind == "read-only-storage"
+                    && b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))
             }),
-            "expected LaneIndexedResourceHeap texture_2d: {:?}",
+            "expected TexBankLut(Tex2d) after lane-indexed resolution: {:?}",
             out.bindings
         );
         assert_naga_roundtrip(&out.wgsl);

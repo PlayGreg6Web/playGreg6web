@@ -194,6 +194,9 @@ fn every_reflection_field_round_trips_exactly() {
         WgslBindingSource::LaneIndexedSamplerHeapWithCbvOffset { heap: lane, cbv_index_offset: cbv, cbv_index_stride: 8 },
         WgslBindingSource::RoPack,
         WgslBindingSource::StSpill,
+        WgslBindingSource::CubeArrayLut,
+        WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d),
+        WgslBindingSource::TexBankSlot { kind: crate::reflect::TexBankKind::Depth2dArray, slot: 7 },
         WgslBindingSource::IndexChain("chain_tag"),
         WgslBindingSource::DynHeap(DynHeapBinding::Arena),
     ];

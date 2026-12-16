@@ -2150,36 +2150,24 @@ fn s63_lane_indexed_resource_and_sampler_heap_waterfall_and_window_base() {
         out.bindings
     );
 
-    let tex = out.bindings.iter().find(|b| b.kind == "texture_2d").unwrap();
-    assert_eq!(
-        tex.source,
-        Some(WgslBindingSource::LaneIndexedResourceHeap(
-            LaneIndexedHeapSource {
-                max_count: DEFAULT_LANE_INDEXED_WINDOW,
-                shift: 5,
-                stride: 32,
-                window_base: None,
-            }
-        ))
+    assert!(
+        out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))),
+        "expected TexBankLut(Tex2d): {:?}",
+        out.bindings
     );
-
-    let samp = out.bindings.iter().find(|b| b.kind == "sampler").unwrap();
-    assert_eq!(
-        samp.source,
-        Some(WgslBindingSource::LaneIndexedSamplerHeap(
-            LaneIndexedHeapSource {
-                max_count: 16,
-                shift: 4,
-                stride: 16,
-                window_base: None,
-            }
-        ))
+    assert!(
+        out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Sampler))),
+        "expected TexBankLut(Sampler): {:?}",
+        out.bindings
     );
 
     let sbuf = out
         .bindings
         .iter()
-        .find(|b| b.kind == "read-only-storage")
+        .find(|b| {
+            b.kind == "read-only-storage"
+                && matches!(b.source, Some(WgslBindingSource::LaneIndexedResourceHeap(_)))
+        })
         .unwrap();
     assert_eq!(
         sbuf.source,
@@ -2228,15 +2216,11 @@ fn s63_lane_indexed_resource_and_sampler_heap_waterfall_and_window_base() {
 
     let json = out.to_json();
     assert!(
-        json.contains(
-            "\"source\": {\"lane_indexed_resource_heap\": {\"max_count\": 64, \"shift\": 5, \"stride\": 32}}"
-        ),
+        json.contains("\"source\": {\"tex_bank_lut\": \"2d\"}"),
         "JSON:\n{json}"
     );
     assert!(
-        json.contains(
-            "\"source\": {\"lane_indexed_sampler_heap\": {\"max_count\": 16, \"shift\": 4, \"stride\": 16}}"
-        ),
+        json.contains("\"source\": {\"tex_bank_lut\": \"sampler\"}"),
         "JSON:\n{json}"
     );
     assert!(
@@ -2355,27 +2339,13 @@ fn s63_lane_indexed_heap_compute_waterfall_loop_mul_stride_and_cbv_guard() {
         out.bindings
     );
     assert!(
-        sources.contains(&WgslBindingSource::LaneIndexedSamplerHeap(
-            LaneIndexedHeapSource {
-                max_count: DEFAULT_LANE_INDEXED_WINDOW,
-                shift: 4,
-                stride: 16,
-                window_base: None,
-            }
-        )),
-        "expected s_lshl4_add_u32 lane-indexed sampler: {:?}",
+        sources.contains(&WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Sampler)),
+        "expected s_lshl4_add_u32 lane-indexed sampler banked via TexBank: {:?}",
         out.bindings
     );
     assert!(
-        sources.contains(&WgslBindingSource::LaneIndexedResourceHeap(
-            LaneIndexedHeapSource {
-                max_count: 32,
-                shift: 5,
-                stride: 32,
-                window_base: None,
-            }
-        )),
-        "expected v_bfe_u32 + v_lshl_add_u32 lane-indexed texture: {:?}",
+        sources.contains(&WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d)),
+        "expected v_bfe_u32 + v_lshl_add_u32 lane-indexed texture banked via TexBank: {:?}",
         out.bindings
     );
     assert!(

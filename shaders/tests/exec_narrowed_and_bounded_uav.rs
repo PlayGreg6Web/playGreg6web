@@ -10,8 +10,8 @@
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use playgta6_shaders::rdna2_to_wgsl::{
-    CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, Rdna2StageOverride,
-    Rdna2TranslateOptions, Rdna2WgslOutput, WgslBindingSource, translate_rdna2_to_wgsl,
+    CbvIndexedHeapSource, CbvRefSource, Rdna2StageOverride, Rdna2TranslateOptions, Rdna2WgslOutput,
+    WgslBindingSource, translate_rdna2_to_wgsl,
 };
 
 const BASELINE_WEBGPU_CAPABILITIES: Capabilities =
@@ -230,20 +230,12 @@ fn exec_narrowed_predicated_v_mov_sentinel_preserves_lane_provenance_and_blocks_
         }
     }
 
-    // 3. Both texture loads resolve as LaneIndexedResourceHeap (stride 32, shift 5).
+    // 3. Both texture loads resolve as lane-indexed and lower via TexBankLut(Tex2d).
     assert!(
         out.bindings.iter().any(|b| {
-            b.kind == "texture_2d"
-                && matches!(
-                    b.source,
-                    Some(WgslBindingSource::LaneIndexedResourceHeap(LaneIndexedHeapSource {
-                        shift: 5,
-                        stride: 32,
-                        ..
-                    }))
-                )
+            b.source == Some(WgslBindingSource::TexBankLut(playgta6_shaders::reflect::TexBankKind::Tex2d))
         }),
-        "expected LaneIndexedResourceHeap texture binding, got: {:?}",
+        "expected TexBankLut(Tex2d) binding, got: {:?}",
         out.bindings
     );
 
@@ -303,17 +295,9 @@ fn execz_scratch_vgpr_merge_does_not_leak_scaled_lane_index_shift() {
     );
     assert!(
         out.bindings.iter().any(|b| {
-            b.kind == "texture_2d"
-                && matches!(
-                    b.source,
-                    Some(WgslBindingSource::LaneIndexedResourceHeap(LaneIndexedHeapSource {
-                        shift: 5,
-                        stride: 32,
-                        ..
-                    }))
-                )
+            b.source == Some(WgslBindingSource::TexBankLut(playgta6_shaders::reflect::TexBankKind::Tex2d))
         }),
-        "expected shift=5, stride=32 LaneIndexedResourceHeap texture, got: {:?}",
+        "expected shift=5, stride=32 lane-indexed texture lowered via TexBankLut(Tex2d), got: {:?}",
         out.bindings
     );
 }

@@ -686,26 +686,18 @@ fn lane_indexed_resource_heap_with_cbv2_window_base_emits_and_roundtrips() {
     let out = translate_compute(&words);
     let sidecar = verify_sidecar_roundtrip(&out, ShaderStage::Compute);
     assert!(
-        out.bindings.iter().any(|b| matches!(
-            b.source,
-            Some(WgslBindingSource::LaneIndexedResourceHeapWithCbvOffset {
-                heap,
-                cbv_index_stride: 16,
-                ..
-            }) if heap.shift == 5 && heap.max_count == 16 && heap.window_base.is_some()
-        )),
-        "expected LaneIndexedResourceHeapWithCbvOffset(shift=5, max_count=16, cbv_index_stride=16): {:#?}",
+        out.bindings.iter().any(|b| {
+            b.source == Some(WgslBindingSource::TexBankLut(playgta6_shaders::reflect::TexBankKind::Tex2d))
+        }),
+        "expected TexBankLut(Tex2d) after LaneIndexedResourceHeapWithCbvOffset resolution: {:#?}",
         out.bindings
     );
     assert!(
         sidecar.stages[&out.hash_fnv1a64].bindings.iter().any(|b| matches!(
             b.source,
-            SidecarBindingSource::LaneIndexedResourceHeapWithCbvOffset {
-                cbv_index_stride: 16,
-                ..
-            }
+            SidecarBindingSource::TexBankLut(playgta6_shaders::reflect::TexBankKind::Tex2d)
         )),
-        "sidecar must emit LaneIndexedResourceHeapWithCbvOffset"
+        "sidecar must emit TexBankLut(Tex2d)"
     );
 }
 
@@ -1006,20 +998,12 @@ fn c7_mutually_exclusive_guarded_in_place_shift_reuse_recovers_cube_and_2d_array
             "C7 (provable={provable_guards}) must resolve BOTH cube and 2d-array with 0 unresolved: {:#?}",
             out.bindings
         );
-        let lane_tex_count = out
-            .bindings
-            .iter()
-            .filter(|b| {
-                matches!(
-                    b.source,
-                    Some(WgslBindingSource::LaneIndexedResourceHeap(h))
-                        if h.shift == 5 && h.window_base.is_some()
-                )
-            })
-            .count();
+        let has_2da_bank = out.bindings.iter().any(|b| {
+            b.source == Some(WgslBindingSource::TexBankLut(playgta6_shaders::reflect::TexBankKind::Tex2dArray))
+        });
         assert!(
-            lane_tex_count >= 1,
-            "C7 (provable={provable_guards}) must preserve LaneIndexedResourceHeap(shift=5, window_base): {:#?}",
+            has_2da_bank,
+            "C7 (provable={provable_guards}) must preserve 2d-array via TexBankLut(Tex2dArray): {:#?}",
             out.bindings
         );
         assert!(

@@ -17,7 +17,7 @@ use crate::rdna2_to_wgsl::{
 };
 use crate::reflect::{
     RoPackEntry, RtAddressSource, RtAddressSourceKind, SidecarBindingKind, SidecarBindingSource,
-    StSpillEntry, StageRoPack, StageStSpill,
+    StSpillEntry, StageRoPack, StageStSpill, TexBankKind,
 };
 
 use super::batch::TranslatedStageData;
@@ -361,6 +361,8 @@ macro_rules! codec_binding_source {
                     Self::RoPack => $out.push(15),
                     Self::StSpill => $out.push(16),
                     Self::CubeArrayLut => $out.push(19),
+                    Self::TexBankLut(k) => { $out.push(20); $out.push(k.to_u8()); }
+                    Self::TexBankSlot { kind, slot } => { $out.push(21); $out.push(kind.to_u8()); slot.enc($out); }
                     $($own)*
                 }
             }
@@ -405,6 +407,8 @@ macro_rules! codec_binding_source {
                     15 => Self::RoPack,
                     16 => Self::StSpill,
                     19 => Self::CubeArrayLut,
+                    20 => Self::TexBankLut(TexBankKind::from_u8(u8::dec($d)?)?),
+                    21 => Self::TexBankSlot { kind: TexBankKind::from_u8(u8::dec($d)?)?, slot: u32::dec($d)? },
                     $($own_dec)*
                     _ => return None,
                 })

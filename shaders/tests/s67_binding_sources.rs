@@ -881,23 +881,17 @@ fn s67_inline_sampler_const_fold_bitreplicate_valu_and_guarded_low_sgprs() {
         "expected constant-folded inline sampler: {:?}",
         samp
     );
-    let tex = out
-        .bindings
-        .iter()
-        .find(|b| b.kind == "texture_2d")
-        .unwrap();
-    assert_eq!(
-        tex.source,
-        Some(WgslBindingSource::LaneIndexedResourceHeap(
-            LaneIndexedHeapSource {
-                max_count: 12,
-                shift: 0,
-                stride: 24,
-                window_base: None,
-            }
-        )),
-        "expected waterfall lane-indexed texture with max_count=12 stride=24: {:?}",
-        tex
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.source == Some(WgslBindingSource::TexBankLut(playgta6_shaders::reflect::TexBankKind::Tex2d))
+        }),
+        "expected waterfall lane-indexed texture lowered via TexBankLut(Tex2d): {:?}",
+        out.bindings
+    );
+    assert!(
+        out.wgsl.contains("/ 24u"),
+        "expected stride=24 division in slot capture:\n{}",
+        out.wgsl
     );
 }
 

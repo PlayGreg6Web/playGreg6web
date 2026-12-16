@@ -8,6 +8,7 @@ use crate::binding_pack::BindingPackStats;
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::IrOptStats;
 use crate::pack::write_json_string;
+use crate::reflect::TexBankKind;
 use crate::wave_emul::WaveEmulMode;
 
 pub use super::dyn_heap::{DynHeapBinding, StageDynHeap};
@@ -811,9 +812,7 @@ pub enum WgslBindingSource {
         cbv_index_offset: CbvDwordSource,
         cbv_index_stride: u32,
     },
-    RoPack,
-    StSpill,
-    CubeArrayLut,
+    RoPack, StSpill, CubeArrayLut, TexBankLut(TexBankKind), TexBankSlot { kind: TexBankKind, slot: u32 },
     /// `{"index_chain": ...}` JSON of a per-draw heap offset chain (`index_chain.rs`, #2419 N4).
     IndexChain(&'static str),
     /// Runtime-owned dynamic descriptor heap view (`@group(3)` bindings 24-26, #2419).
@@ -1140,6 +1139,7 @@ pub(crate) fn write_wgsl_bindings_json(
                 WgslBindingSource::RoPack => out.push_str("{\"ro_pack\": true}"),
                 WgslBindingSource::StSpill => out.push_str("{\"st_spill\": true}"),
                 WgslBindingSource::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
+                WgslBindingSource::TexBankLut(k) => k.write_lut_json(out), WgslBindingSource::TexBankSlot { kind, slot } => kind.write_slot_json(slot, out),
                 WgslBindingSource::IndexChain(json) => out.push_str(json),
                 WgslBindingSource::DynHeap(part) => { let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str()); }
             }

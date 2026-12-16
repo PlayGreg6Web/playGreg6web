@@ -874,6 +874,7 @@ pub fn translate_rdna2_to_wgsl(
     let active = &instructions[..plan.active_inst_count];
     if dyn_plan.is_some() { super::dyn_heap::reserve_dyn_sgprs(&mut plan, active); }
     super::cube_array_heap::reserve_sgprs(&mut plan, active);
+    super::tex_bank_heap::reserve_sgprs(&mut plan, active);
     if plan.stage == ShaderStage::Compute
         && plan.uses_lds
         && let Some(hw_lds_bytes) = options
@@ -896,6 +897,7 @@ pub fn translate_rdna2_to_wgsl(
     let mut emitter = IrEmitter::new(&plan);
     emitter.dyn_heap = dyn_plan;
     super::cube_array_heap::init(&mut emitter, &plan, active);
+    super::tex_bank_heap::init(&mut emitter, &plan, active);
     emitter.mubuf_format_narrow_insts =
         super::mubuf_format_width::analyze_narrow_mubuf_format_insts(bytes, active, &cfg, &plan);
     emitter.sbuf_idxen_strides = super::sbuf_idxen_stride::analyze_sbuf_idxen_strides(

@@ -144,6 +144,7 @@ impl IrEmitter {
                 ..
             } => {
                 self.record_cube_array_tsharp_fetch(inst_idx, *op, *sdata, *soffset, *offset);
+                self.record_tex_bank_desc_fetch(inst_idx, *op, *sdata, *soffset, *offset);
                 self.translate_smem(inst_idx, *op, *sdata, *sbase, *soffset, *offset)
             }
             Rdna2Detail::Vop1 {
@@ -300,6 +301,11 @@ impl IrEmitter {
                         *srsrc,
                     )
                 } else if let Some(handled) = self.try_translate_cube_array_heap_mimg(
+                    inst_idx, *op, *dmask, *dim, *a16, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
+                    *srsrc, *ssamp,
+                ) {
+                    handled
+                } else if let Some(handled) = self.try_translate_tex_bank_heap_mimg(
                     inst_idx, *op, *dmask, *dim, *a16, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
                     *srsrc, *ssamp,
                 ) {

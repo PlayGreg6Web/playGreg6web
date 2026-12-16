@@ -1183,7 +1183,7 @@ pub(super) fn resolve_waterfall_lane_base_sload(
 mod tests {
     use super::*;
     use crate::rdna2_to_wgsl::types::{
-        DEFAULT_LANE_INDEXED_WINDOW, MAX_LANE_INDEXED_WINDOW, WgslBindingSource,
+        DEFAULT_LANE_INDEXED_WINDOW, WgslBindingSource,
     };
     use crate::rdna2_to_wgsl::{
         Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl,
@@ -1389,21 +1389,10 @@ mod tests {
         let out = translate_compute(&w);
         assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
         assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-        let tex = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "texture_2d")
-            .expect("expected texture_2d binding");
-        assert_eq!(
-            tex.source,
-            Some(WgslBindingSource::LaneIndexedResourceHeap(
-                LaneIndexedHeapSource {
-                    max_count: DEFAULT_LANE_INDEXED_WINDOW,
-                    shift: 5,
-                    stride: 32,
-                    window_base: None,
-                }
-            ))
+        assert!(
+            out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))),
+            "expected TexBankLut(Tex2d): {:?}",
+            out.bindings
         );
         assert_naga_roundtrip(&out.wgsl);
     }
@@ -1451,21 +1440,10 @@ mod tests {
         let out = translate_compute(&w);
         assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
         assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-        let tex = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "texture_2d")
-            .expect("expected texture_2d binding");
-        assert_eq!(
-            tex.source,
-            Some(WgslBindingSource::LaneIndexedResourceHeap(
-                LaneIndexedHeapSource {
-                    max_count: MAX_LANE_INDEXED_WINDOW,
-                    shift: 5,
-                    stride: 32,
-                    window_base: None,
-                }
-            ))
+        assert!(
+            out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))),
+            "expected TexBankLut(Tex2d): {:?}",
+            out.bindings
         );
         assert_naga_roundtrip(&out.wgsl);
     }
@@ -1748,6 +1726,7 @@ mod tests {
         w.push(enc_sopk(0x10, 23, 32)); // s_mulk_i32 s23, 32
         w.extend_from_slice(&enc_smem(0x02, 44, 6, 23, 0)); // s_load_dwordx4 s[44:47], s[12:13], s23
         w.extend_from_slice(&enc_mubuf(0x0C, true, 0, 8, 11, 0x80)); // buffer_load_dword v8, v0, s[44:47], 0
+        w.extend_from_slice(&enc_mubuf(0x1C, true, 0, 8, 12, 0x80)); // buffer_store_dword v8, v0, s[48:51], 0 (keeps v8 live)
         w.push(enc_sopp(0x01, 0));
 
         let out = translate_compute(&w);
@@ -1759,42 +1738,23 @@ mod tests {
             "expected 0 dynamic_offset_unbounded bindings: {:?}",
             out.bindings
         );
-        let tex = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "texture_2d")
-            .expect("expected texture_2d");
-        assert_eq!(
-            tex.source,
-            Some(WgslBindingSource::LaneIndexedResourceHeap(
-                LaneIndexedHeapSource {
-                    max_count: 64,
-                    shift: 5,
-                    stride: 32,
-                    window_base: None,
-                }
-            ))
+        assert!(
+            out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))),
+            "expected TexBankLut(Tex2d): {:?}",
+            out.bindings
         );
-        let samp = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "sampler")
-            .expect("expected sampler");
-        assert_eq!(
-            samp.source,
-            Some(WgslBindingSource::LaneIndexedSamplerHeap(
-                LaneIndexedHeapSource {
-                    max_count: 64,
-                    shift: 4,
-                    stride: 16,
-                    window_base: None,
-                }
-            ))
+        assert!(
+            out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Sampler))),
+            "expected TexBankLut(Sampler): {:?}",
+            out.bindings
         );
         let ro = out
             .bindings
             .iter()
-            .find(|b| b.kind == "read-only-storage")
+            .find(|b| {
+                b.kind == "read-only-storage"
+                    && matches!(b.source, Some(WgslBindingSource::LaneIndexedResourceHeap(_)))
+            })
             .expect("expected read-only-storage");
         assert_eq!(
             ro.source,
@@ -1851,6 +1811,7 @@ mod tests {
         w.extend_from_slice(&enc_smem(0x02, 40, 6, 25, 0)); // V# from v_mov + v_swap + v_readfirstlane restore
         w.extend_from_slice(&enc_mimg_load(0, 4, 8));
         w.extend_from_slice(&enc_mubuf(0x0C, true, 0, 8, 10, 0x80));
+        w.extend_from_slice(&enc_mubuf(0x1C, true, 0, 8, 12, 0x80)); // buffer_store_dword v8, v0, s[48:51], 0 (keeps v8 live)
         w.push(enc_sopp(0x01, 0));
 
         w[br_skip_idx] = enc_sopp(0x08, ((merge_word as i32 - br_skip_idx as i32 - 1) as i16) as u16);
@@ -1873,10 +1834,8 @@ mod tests {
             },
         ));
         assert!(
-            out.bindings
-                .iter()
-                .any(|b| b.kind == "texture_2d" && b.source == expected_src),
-            "expected v_readlane-restored texture_2d to resolve: {:?}",
+            out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))),
+            "expected v_readlane-restored texture_2d to resolve via TexBank: {:?}",
             out.bindings
         );
         assert!(
@@ -1925,21 +1884,8 @@ mod tests {
 
         let out = translate_compute(&w);
         assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
-        let tex = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "texture_2d")
-            .expect("expected texture_2d");
-        assert_eq!(
-            tex.source,
-            Some(WgslBindingSource::LaneIndexedResourceHeap(
-                LaneIndexedHeapSource {
-                    max_count: DEFAULT_LANE_INDEXED_WINDOW,
-                    shift: 5,
-                    stride: 32,
-                    window_base: None,
-                }
-            )),
+        assert!(
+            out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))),
             "swapped lane-derived s21 must resolve: {:?}",
             out.bindings
         );
@@ -1989,21 +1935,10 @@ mod tests {
             "expected 0 dynamic_offset_unbounded bindings: {:?}",
             out.bindings
         );
-        let tex = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "texture_2d")
-            .expect("expected texture_2d");
-        assert_eq!(
-            tex.source,
-            Some(WgslBindingSource::LaneIndexedResourceHeap(
-                LaneIndexedHeapSource {
-                    max_count: DEFAULT_LANE_INDEXED_WINDOW,
-                    shift: 5,
-                    stride: 32,
-                    window_base: None,
-                }
-            ))
+        assert!(
+            out.bindings.iter().any(|b| b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))),
+            "expected TexBankLut(Tex2d): {:?}",
+            out.bindings
         );
         assert_naga_roundtrip(&out.wgsl);
     }

@@ -126,6 +126,7 @@ mod multistage;
 mod naga_ir;
 mod pipeline;
 mod sidecar;
+mod tex_bank;
 mod types;
 
 #[cfg(test)]
@@ -168,6 +169,7 @@ pub use self::sidecar::{
     SidecarStageEntry, SidecarStageInput, StSpillEntry, StageReflectionSidecar, StageRoPack,
     StageStSpill,
 };
+pub use self::tex_bank::TexBankKind;
 pub(crate) use self::types::pipeline_layout_hash;
 pub use self::types::{
     BindGroupLayoutDesc, BindingArraySize, BindingLayout, BindingSide, BufferBindingType,

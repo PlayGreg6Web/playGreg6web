@@ -55,6 +55,8 @@ mod shadow_split;
 mod srv_swizzle;
 mod storage_format_infer;
 mod subgroup_exec;
+mod tex_bank_heap;
+mod tex_bank_helpers;
 mod tsharp_dims;
 mod types;
 mod unresolved_reason;
@@ -95,8 +97,10 @@ mod tests_lane_tex_expand;
 mod tests_dyn_heap;
 #[cfg(test)]
 mod tests_mip_deriv_pkrtz;
+#[cfg(test)]
+mod tests_tex_bank_heap;
 
-pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};
+pub use crate::reflect::{RtAddressSource, RtAddressSourceKind, TexBankKind};
 pub use crate::wave_emul::WaveEmulMode;
 
 pub use self::types::{

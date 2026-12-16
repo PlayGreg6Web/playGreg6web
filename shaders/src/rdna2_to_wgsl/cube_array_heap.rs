@@ -346,7 +346,15 @@ impl IrEmitter {
             .get(&inst_idx)
             .copied()
             .unwrap_or(ResourceKey::RawSlot(ssamp));
-        let &(samp_global, _) = self.samp_globals.get(&skey)?;
+        let samp_is_banked = self
+            .tex_bank_heap
+            .as_ref()
+            .is_some_and(|tb| tb.is_banked_sampler(skey));
+        let samp_global = if samp_is_banked {
+            None
+        } else {
+            Some(self.samp_globals.get(&skey)?.0)
+        };
         if dmask == 0 {
             return Some(true);
         }
@@ -467,7 +475,7 @@ impl IrEmitter {
 
         // Look up dynamic heap slot index -> packed cube array layer via `pg6_cube_lut`.
         let image = self.raw_expr(Expression::GlobalVariable(tex_global));
-        let sampler = self.raw_expr(Expression::GlobalVariable(samp_global));
+        let sampler = samp_global.map(|sg| self.raw_expr(Expression::GlobalVariable(sg)));
         let slot_idx = match slot_local {
             Some(local) => self.load_local(local),
             None => self.lit_u32(u32::MAX),
@@ -567,17 +575,28 @@ impl IrEmitter {
             SampleLevel::Exact(self.lit_f32(0.0))
         };
 
-        let raw_sample = self.emit_expr(Expression::ImageSample {
-            image,
-            sampler,
-            gather: None,
-            coordinate: dir,
-            array_index: Some(safe_layer_i),
-            offset: None,
-            level,
-            depth_ref: None,
-            clamp_to_edge: false,
-        });
+        let raw_sample = if let Some(sampler) = sampler {
+            self.emit_expr(Expression::ImageSample {
+                image,
+                sampler,
+                gather: None,
+                coordinate: dir,
+                array_index: Some(safe_layer_i),
+                offset: None,
+                level,
+                depth_ref: None,
+                clamp_to_edge: false,
+            })
+        } else {
+            self.try_emit_cube_array_with_banked_sampler(
+                tex_global,
+                skey,
+                ssamp,
+                dir,
+                safe_layer_i,
+                level,
+            )?
+        };
         let zero_f = self.lit_f32(0.0);
         let zero_vec4 = self.emit_expr(Expression::Splat {
             size: VectorSize::Quad,

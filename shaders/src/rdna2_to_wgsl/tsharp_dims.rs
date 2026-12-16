@@ -174,6 +174,10 @@ enum TsharpTarget {
         global: Handle<GlobalVariable>,
         dim: TexDim,
     },
+    BankedTexture {
+        bank: crate::reflect::TexBankKind,
+        dim: TexDim,
+    },
 }
 
 impl IrEmitter {
@@ -194,6 +198,17 @@ impl IrEmitter {
             }
             None
         } else {
+            if let Some(bank) = self
+                .tex_bank_heap
+                .as_ref()
+                .and_then(|tb| tb.primary_tex_bank(key))
+            {
+                let dim = match bank {
+                    crate::reflect::TexBankKind::Tex2d => TexDim::D2,
+                    _ => TexDim::D2Array,
+                };
+                return Some(TsharpTarget::BankedTexture { bank, dim });
+            }
             if let Some(&(global, dim, _)) = self.tex_globals.get(&key) {
                 return Some(TsharpTarget::Texture { global, dim, is_storage: false });
             }
@@ -258,34 +273,50 @@ impl IrEmitter {
     }
 
     fn emit_gfx103_tsharp_words(&mut self, base_reg: u8, target: TsharpTarget) {
-        let (tex_dim, is_storage, width_raw, height_raw, texture_dims_and_image) = match target {
-            TsharpTarget::Texture {
-                global,
-                dim,
-                is_storage,
-            } => {
-                let image = self.raw_expr(Expression::GlobalVariable(global));
-                let dims = self.emit_expr(Expression::ImageQuery {
-                    image,
-                    query: ImageQuery::Size { level: None },
-                });
-                let width_raw = self.emit_expr(Expression::AccessIndex {
-                    base: dims,
-                    index: 0,
-                });
-                let height_raw = self.emit_expr(Expression::AccessIndex {
-                    base: dims,
-                    index: 1,
-                });
-                (dim, is_storage, width_raw, height_raw, Some((dims, image)))
-            }
-            TsharpTarget::AtomicShadowBuffer { global, dim } => {
-                let buf_ptr = self.raw_expr(Expression::GlobalVariable(global));
-                let width_raw = self.emit_atomic_header_load(buf_ptr, 0);
-                let height_raw = self.emit_atomic_header_load(buf_ptr, 1);
-                (dim, true, width_raw, height_raw, None)
-            }
-        };
+        let (tex_dim, is_storage, width_raw, height_raw, texture_dims_and_image, banked_dims) =
+            match target {
+                TsharpTarget::Texture {
+                    global,
+                    dim,
+                    is_storage,
+                } => {
+                    let image = self.raw_expr(Expression::GlobalVariable(global));
+                    let dims = self.emit_expr(Expression::ImageQuery {
+                        image,
+                        query: ImageQuery::Size { level: None },
+                    });
+                    let width_raw = self.emit_expr(Expression::AccessIndex {
+                        base: dims,
+                        index: 0,
+                    });
+                    let height_raw = self.emit_expr(Expression::AccessIndex {
+                        base: dims,
+                        index: 1,
+                    });
+                    (dim, is_storage, width_raw, height_raw, Some((dims, image)), None)
+                }
+                TsharpTarget::AtomicShadowBuffer { global, dim } => {
+                    let buf_ptr = self.raw_expr(Expression::GlobalVariable(global));
+                    let width_raw = self.emit_atomic_header_load(buf_ptr, 0);
+                    let height_raw = self.emit_atomic_header_load(buf_ptr, 1);
+                    (dim, true, width_raw, height_raw, None, None)
+                }
+                TsharpTarget::BankedTexture { bank, dim } => {
+                    let zero_u = self.lit_u32(0);
+                    let Some(dims4) = self.emit_tex_bank_dims(bank, base_reg / 4, zero_u) else {
+                        return;
+                    };
+                    let width_raw = self.emit_expr(Expression::AccessIndex {
+                        base: dims4,
+                        index: 0,
+                    });
+                    let height_raw = self.emit_expr(Expression::AccessIndex {
+                        base: dims4,
+                        index: 1,
+                    });
+                    (dim, false, width_raw, height_raw, None, Some(dims4))
+                }
+            };
         let one = self.lit_u32(1);
         let width_clamped = self.emit_math(MathFunction::Max, width_raw, Some(one), None);
         let height_clamped = self.emit_math(MathFunction::Max, height_raw, Some(one), None);
@@ -354,6 +385,18 @@ impl IrEmitter {
                 let last_masked = self.emit_bin(BinaryOperator::And, last_lvl, mask4);
                 let last_shifted = self.emit_bin(BinaryOperator::ShiftLeft, last_masked, sh16);
                 self.emit_bin(BinaryOperator::InclusiveOr, last_shifted, type_bits)
+            } else if let Some(dims4) = banked_dims {
+                let num_levels = self.emit_expr(Expression::AccessIndex {
+                    base: dims4,
+                    index: 3,
+                });
+                let levels_clamped = self.emit_math(MathFunction::Max, num_levels, Some(one), None);
+                let last_lvl = self.emit_bin(BinaryOperator::Subtract, levels_clamped, one);
+                let mask4 = self.lit_u32(0xF);
+                let sh16 = self.lit_u32(16);
+                let last_masked = self.emit_bin(BinaryOperator::And, last_lvl, mask4);
+                let last_shifted = self.emit_bin(BinaryOperator::ShiftLeft, last_masked, sh16);
+                self.emit_bin(BinaryOperator::InclusiveOr, last_shifted, type_bits)
             } else {
                 type_bits
             };
@@ -376,6 +419,20 @@ impl IrEmitter {
                         let dm1 = self.emit_bin(BinaryOperator::Subtract, depth_clamped, one);
                         self.emit_bin(BinaryOperator::And, dm1, mask13)
                     }
+                },
+                TsharpTarget::BankedTexture { dim, .. } => match dim {
+                    TexDim::D2Array => {
+                        let dims4 = banked_dims.expect("banked texture target has dims4");
+                        let layers = self.emit_expr(Expression::AccessIndex {
+                            base: dims4,
+                            index: 2,
+                        });
+                        let layers_clamped =
+                            self.emit_math(MathFunction::Max, layers, Some(one), None);
+                        let lm1 = self.emit_bin(BinaryOperator::Subtract, layers_clamped, one);
+                        self.emit_bin(BinaryOperator::And, lm1, mask13)
+                    }
+                    _ => self.lit_u32(0),
                 },
                 TsharpTarget::Texture { .. } => {
                     let (dims, image) = texture_dims_and_image.expect("texture target has dims");

@@ -477,7 +477,7 @@ impl IrEmitter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn unpack_mimg_a16_float_coords(
+    pub(super) fn unpack_mimg_a16_float_coords(
         &mut self,
         dim: u8,
         uv_base: Option<u8>,
@@ -619,7 +619,7 @@ impl IrEmitter {
         self.emit_rdna2_cube_face_vec(face_u, s, t, true)
     }
 
-    fn reconstruct_rdna2_cube_grad(
+    pub(super) fn reconstruct_rdna2_cube_grad(
         &mut self,
         face_u: Handle<Expression>,
         du: Handle<Expression>,

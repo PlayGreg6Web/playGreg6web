@@ -1386,7 +1386,7 @@ pub(super) fn pack_over_limit_readonly_buffers(
                 AddressSpace::Storage { access }
                     if access == StorageAccess::LOAD && binfo.kind == "read-only-storage" =>
                 {
-                    if matches!(binfo.source, Some(WgslBindingSource::CubeArrayLut)) {
+                    if matches!(binfo.source, Some(WgslBindingSource::CubeArrayLut | WgslBindingSource::TexBankLut(_))) {
                         continue;
                     }
                     let (shape, min_bytes) =

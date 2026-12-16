@@ -239,11 +239,19 @@ fn keeps_unbounded_lane_indexed_texture_unexpanded() {
         .iter()
         .filter(|b| b.kind.starts_with("texture"))
         .collect();
-    assert_eq!(tex_bindings.len(), 1);
     assert!(
-        matches!(tex_bindings[0].source, Some(WgslBindingSource::LaneIndexedResourceHeap(_))),
-        "unbounded texture must stay LaneIndexedResourceHeap, got {:?}",
-        tex_bindings[0].source
+        !tex_bindings
+            .iter()
+            .any(|b| matches!(b.source, Some(WgslBindingSource::IndexChain(_)))),
+        "unbounded texture must NOT be lane_tex_expand IndexChain-expanded, got {:?}",
+        tex_bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.source == Some(WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d))
+        }),
+        "unbounded lane-indexed 2D texture lowers via TexBankLut(Tex2d): {:?}",
+        out.bindings
     );
 }
 
