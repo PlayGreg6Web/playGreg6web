@@ -126,6 +126,7 @@ bool NativeExecutor::Impl::dispatch_op(const Packet& p) {
             ++stats.present_packets;
             present();
             pipe_budget.begin_frame();
+            pump_deferred();
             replay_maybe_save();
             break;
         case GpuOpcode::DestroyResource:
@@ -315,6 +316,7 @@ bool NativeExecutor::Impl::dispatch_op(const Packet& p) {
             break;
         case kGpuOpcodeSubmitSplit:
             submit_split_now();
+            pump_deferred();
             break;
         case kGpuOpcodeCopyBuffer:
             if (n >= sizeof(GpuCopyBufferPayload)) {

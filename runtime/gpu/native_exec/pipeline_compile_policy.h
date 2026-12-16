@@ -1,0 +1,322 @@
+// Pure C++20 policy helpers for deferred pipeline compilation, capture-frame sync-wait,
+// multi-frame starvation rescue, and shader-module LRU unpinned headroom.
+// Zero Dawn/WebGPU headers so every branch is directly unit-testable on all platforms.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include "gpu/native_exec/compile_cap_model.h"
+
+namespace playgta6::gpu::native_exec {
+
+// Maximum hot giant (>= 512 KiB) shaders kept materialized in shader_module_lru ahead of
+// Dawn's 2-thread async pipeline pool. Prevents 150+ giant shaders from pinning ~75 MiB WGSL
+// (~4.8 GiB Tint AST RAM) while Dawn can only compile 2 at a time.
+inline constexpr uint32_t kMaxPreparedHotGiantShaders = 4u;
+
+// Minimum unpinned shader-module headroom preserved in ShaderModuleLru whenever deferred
+// pipelines are holding pinned modules, preventing instant thrashing eviction of shared shaders.
+inline constexpr size_t kMinUnpinnedLiveShaderModules = 16u;
+inline constexpr uint64_t kMinUnpinnedShaderWgslBytes = 2ull << 20;
+
+// Bounded deadlock-free wait ceilings (nanoseconds).
+inline constexpr uint64_t kSyncPollSliceNs = 5ull * 1000000ull;           // 5 ms WaitAny/ProcessEvents slice
+inline constexpr uint64_t kSlotPollSliceMs = 2ull;                        // 2 ms slot-wait sleep slice
+inline constexpr uint64_t kCaptureSlotWaitMaxNs = 60ull * 1000000000ull;  // 60 s per compile slot wait on dump frame
+inline constexpr uint64_t kCaptureShaderWaitMaxNs = 30ull * 1000000000ull;
+inline constexpr uint64_t kCapturePipeWaitMaxNs = 90ull * 1000000000ull;  // 90 s per pipeline on dump frame
+inline constexpr uint64_t kScreenshotPipeWaitMaxNs = 30ull * 1000000000ull;
+inline constexpr uint64_t kScreenshotFrameWaitMaxNs = 120ull * 1000000000ull;
+
+// Multi-frame starvation escalation on normal live frames (never silent-skip across 15+ frames).
+inline constexpr uint32_t kStarvationSkipFrameThreshold = 2u;
+inline constexpr uint64_t kStarvationRescueWaitPerPipeNs = 2000ull * 1000000ull;   // 2 s per escalated pipe
+inline constexpr uint64_t kStarvationRescueFrameBudgetNs = 4000ull * 1000000ull;   // 4 s cap per normal frame
+inline constexpr uint64_t kStarvationRescueSlotWaitCapNs = 1000ull * 1000000ull;   // 1 s cap waiting for Dawn slot
+
+// Read-only match against a sorted `--dump-targets-at` or `--screenshot-at` schedule (never
+// mutates shot_next or consumes interactive screenshot requests).
+inline bool scheduled_capture_frame_active(const std::vector<uint64_t>& targets, uint64_t frame_count,
+                                           bool scene_entered, uint64_t scene_frames_seen,
+                                           uint64_t scene_frame_bit) noexcept {
+    if (targets.empty()) return false;
+    if (std::binary_search(targets.begin(), targets.end(), frame_count)) return true;
+    if (scene_entered) {
+        const uint64_t next_scene_key = scene_frame_bit | (scene_frames_seen + 1u);
+        if (std::binary_search(targets.begin(), targets.end(), next_scene_key)) return true;
+    }
+    return false;
+}
+
+// Cold prewarm giant/huge compile caps when zero hot deferred pipelines are waiting: use both
+// Dawn AsyncWorkerThreadPool threads whenever gate_cap allows (>= 4 or unbounded), keeping
+// loading-phase prewarm 2x faster while still dropping to 0 the instant any hot pipeline waits.
+inline constexpr uint32_t effective_cold_giant_cap(bool allow_cold_heavy, uint32_t gate_cap) noexcept {
+    if (!allow_cold_heavy) return 0u;
+    if (gate_cap > 0u && gate_cap < 4u) return kMaxGiantCompilesInflight;
+    return kMaxGiantCompilesWhenIdle;
+}
+
+inline constexpr uint32_t effective_cold_huge_cap(bool allow_cold_heavy, uint32_t gate_cap) noexcept {
+    if (!allow_cold_heavy) return 0u;
+    if (gate_cap > 0u && gate_cap < 4u) return 1u;
+    return kMaxHugeCompilesInflight;
+}
+
+inline constexpr uint32_t effective_cold_heavy_prep_cap(uint32_t gate_cap) noexcept {
+    if (gate_cap > 0u && gate_cap < 4u) return kMaxColdHeavyShadersPrepared;
+    return 2u;
+}
+
+inline constexpr bool can_prepare_hot_giant_shader(uint32_t prepared_hot_giants, bool sync_required) noexcept {
+    return sync_required || prepared_hot_giants < kMaxPreparedHotGiantShaders;
+}
+
+struct ShaderLruEffectiveCap {
+    size_t max_live = 0;
+    uint64_t max_wgsl_bytes = 0;
+};
+
+// Computes effective LRU limits so pinned deferred shaders never force thrashing eviction of
+// active/recently-used unpinned shader modules. When nothing is pinned, returns exact inputs.
+inline constexpr ShaderLruEffectiveCap effective_shader_lru_cap(size_t base_max_live, uint64_t base_max_wgsl_bytes,
+                                                                size_t pinned_live_count,
+                                                                uint64_t pinned_live_bytes) noexcept {
+    ShaderLruEffectiveCap out{base_max_live, base_max_wgsl_bytes};
+    if (pinned_live_count == 0u) return out;
+    const size_t min_live = pinned_live_count + kMinUnpinnedLiveShaderModules;
+    if (min_live > out.max_live) out.max_live = min_live;
+    if (base_max_wgsl_bytes != 0u && pinned_live_bytes > 0u) {
+        const uint64_t min_bytes = pinned_live_bytes + kMinUnpinnedShaderWgslBytes;
+        if (min_bytes > out.max_wgsl_bytes) out.max_wgsl_bytes = min_bytes;
+    }
+    return out;
+}
+
+enum class PipeWaitMode : uint8_t {
+    Normal = 0,
+    StarvationRescue = 1,
+    ScreenshotSync = 2,
+    CaptureSync = 3,
+};
+
+struct PipeWaitDecision {
+    PipeWaitMode mode = PipeWaitMode::Normal;
+    uint64_t wait_ns = 0;
+    uint64_t slot_wait_ns = 0;
+    bool sync_required = false;
+};
+
+inline PipeWaitDecision decide_pipe_wait(bool dump_active, bool screenshot_active, uint64_t screenshot_frame_spent_ns,
+                                         bool priority_slot, uint64_t allowance_ns, uint64_t frame_spent_ns,
+                                         bool others_waiting, uint32_t prior_timeouts, uint32_t skipped_frames,
+                                         uint64_t rescue_frame_spent_ns) noexcept {
+    PipeWaitDecision d{};
+    if (dump_active) {
+        d.mode = PipeWaitMode::CaptureSync;
+        d.wait_ns = kCapturePipeWaitMaxNs;
+        d.slot_wait_ns = kCaptureSlotWaitMaxNs;
+        d.sync_required = true;
+        return d;
+    }
+    const bool wait_explicitly_disabled = (allowance_ns == 0u && frame_spent_ns == 0u);
+    if (screenshot_active && !wait_explicitly_disabled && screenshot_frame_spent_ns < kScreenshotFrameWaitMaxNs) {
+        const uint64_t rem = kScreenshotFrameWaitMaxNs - screenshot_frame_spent_ns;
+        d.mode = PipeWaitMode::ScreenshotSync;
+        d.wait_ns = std::min(kScreenshotPipeWaitMaxNs, rem);
+        d.slot_wait_ns = std::min(kCaptureSlotWaitMaxNs, d.wait_ns);
+        d.sync_required = true;
+        return d;
+    }
+    if (wait_explicitly_disabled) {
+        return d;
+    }
+    if (skipped_frames >= kStarvationSkipFrameThreshold && rescue_frame_spent_ns < kStarvationRescueFrameBudgetNs) {
+        const uint64_t rem = kStarvationRescueFrameBudgetNs - rescue_frame_spent_ns;
+        d.mode = PipeWaitMode::StarvationRescue;
+        d.wait_ns = std::min(kStarvationRescueWaitPerPipeNs, rem);
+        d.slot_wait_ns = std::min(kStarvationRescueSlotWaitCapNs, d.wait_ns);
+        d.sync_required = false;
+        return d;
+    }
+    d.mode = PipeWaitMode::Normal;
+    d.wait_ns = effective_async_pipe_wait_ns(allowance_ns, priority_slot, others_waiting, prior_timeouts);
+    d.slot_wait_ns = 0u;
+    d.sync_required = false;
+    return d;
+}
+
+// Bounded executor-thread tracker of how many distinct presents a pending/deferred pipeline has
+// been skipped on, plus per-frame rescue / screenshot sync budgets.
+class PipeStarvationTracker {
+public:
+    static constexpr size_t kMaxEntries = 4096u;
+
+    struct Record {
+        uint64_t last_skip_present = UINT64_MAX;
+        uint32_t skipped_frames = 0u;
+        uint8_t wait_timeouts = 0u;
+    };
+
+    void begin_frame(uint64_t present_index) noexcept {
+        if (cur_present_ != present_index) {
+            cur_present_ = present_index;
+            rescue_spent_ns_ = 0u;
+            screenshot_spent_ns_ = 0u;
+        }
+    }
+
+    uint32_t skipped_frames(uint64_t key) const noexcept {
+        auto it = entries_.find(key);
+        return it != entries_.end() ? it->second.skipped_frames : 0u;
+    }
+
+    uint32_t wait_timeouts(uint64_t key) const noexcept {
+        auto it = entries_.find(key);
+        return it != entries_.end() ? it->second.wait_timeouts : 0u;
+    }
+
+    uint32_t note_skip(uint64_t key, uint64_t present_index) {
+        if (entries_.size() >= kMaxEntries && entries_.find(key) == entries_.end()) {
+            entries_.clear();
+        }
+        Record& r = entries_[key];
+        if (r.last_skip_present != present_index) {
+            r.last_skip_present = present_index;
+            if (r.skipped_frames < UINT32_MAX) ++r.skipped_frames;
+        }
+        return r.skipped_frames;
+    }
+
+    uint32_t note_timeout(uint64_t key) {
+        if (entries_.size() >= kMaxEntries && entries_.find(key) == entries_.end()) {
+            entries_.clear();
+        }
+        Record& r = entries_[key];
+        if (r.wait_timeouts < 255u) ++r.wait_timeouts;
+        return r.wait_timeouts;
+    }
+
+    void erase(uint64_t key) noexcept { entries_.erase(key); }
+    void clear() noexcept {
+        entries_.clear();
+        rescue_spent_ns_ = 0u;
+        screenshot_spent_ns_ = 0u;
+    }
+
+    void charge_rescue(uint64_t ns) noexcept { rescue_spent_ns_ += ns; }
+    void charge_screenshot(uint64_t ns) noexcept { screenshot_spent_ns_ += ns; }
+    uint64_t rescue_spent_ns() const noexcept { return rescue_spent_ns_; }
+    uint64_t screenshot_spent_ns() const noexcept { return screenshot_spent_ns_; }
+
+private:
+    std::unordered_map<uint64_t, Record> entries_;
+    uint64_t cur_present_ = UINT64_MAX;
+    uint64_t rescue_spent_ns_ = 0u;
+    uint64_t screenshot_spent_ns_ = 0u;
+};
+
+// Stable tracking key for an AsyncSlot: deferred slots key by (compute, deferred_id);
+// compiling slots key by PendingPipe pointer (non-overlapping high bit 63 = 1).
+inline uint64_t deferred_slot_track_key(bool compute, uint32_t deferred_id) noexcept {
+    return (compute ? (uint64_t{1} << 32) : 0ull) | uint64_t{deferred_id};
+}
+
+inline uint64_t pending_pipe_track_key(const void* pending_ptr) noexcept {
+    return (uint64_t{1} << 63) | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pending_ptr));
+}
+
+inline constexpr bool compile_slots_busy_for_bytes(uint64_t bytes, uint32_t gate_cap, bool gate_full,
+                                                   uint32_t hot_pipe_cap, uint32_t async_inflight,
+                                                   uint32_t giant_inflight, uint32_t giant_cap,
+                                                   uint32_t huge_inflight, uint32_t huge_cap,
+                                                   uint64_t huge_bytes, uint64_t giant_bytes) noexcept {
+    if (gate_cap != 0u && gate_full) return true;
+    if (hot_pipe_cap != 0u && async_inflight >= hot_pipe_cap) return true;
+    if (bytes >= giant_bytes && giant_inflight >= giant_cap) return true;
+    if (bytes >= huge_bytes && huge_inflight >= huge_cap) return true;
+    return false;
+}
+
+template <class Budget>
+inline void charge_wait_decision(PipeWaitMode mode, Budget& pipe_budget, PipeStarvationTracker& tracker,
+                                 bool priority_slot, uint64_t dt) noexcept {
+    if (mode == PipeWaitMode::Normal) pipe_budget.charge(priority_slot, dt);
+    else if (mode == PipeWaitMode::ScreenshotSync) tracker.charge_screenshot(dt);
+    else if (mode == PipeWaitMode::StarvationRescue) tracker.charge_rescue(dt);
+}
+
+// Deadlock-free bounded sliced wait loop: runs `step(slice_ns)` until `done()`, `stop()`,
+// or `max_ns` elapses. Returns elapsed nanoseconds.
+template <class DoneFn, class StopFn, class StepFn, class NowFn>
+inline uint64_t run_bounded_wait_slices(uint64_t max_ns, uint64_t slice_ns, DoneFn&& done, StopFn&& stop,
+                                        StepFn&& step, NowFn&& now_fn) {
+    const uint64_t t0 = now_fn();
+    while (!done() && !stop()) {
+        const uint64_t elapsed = now_fn() - t0;
+        if (elapsed >= max_ns) break;
+        const uint64_t slice = std::min(slice_ns, max_ns - elapsed);
+        step(slice);
+    }
+    return now_fn() - t0;
+}
+
+struct HotDeferredSummary {
+    bool dirty = true;
+    size_t render_count = 0;
+    size_t compute_count = 0;
+    bool has_hot_sub_giant = false;
+    bool has_hot_small = false;
+    uint32_t prepared_hot_giants = 0;
+};
+
+template <class RenderMap, class ComputeMap, class BytesFn>
+inline void refresh_hot_deferred_summary(HotDeferredSummary& s, const RenderMap& dr, const ComputeMap& dc,
+                                         uint64_t huge_bytes, uint64_t giant_bytes, BytesFn&& wgsl_bytes) {
+    if (!s.dirty && s.render_count == dr.size() && s.compute_count == dc.size()) return;
+    s.has_hot_sub_giant = false;
+    s.has_hot_small = false;
+    s.prepared_hot_giants = 0;
+    auto scan = [&](const auto& m) {
+        for (const auto& [id, d] : m) {
+            if (!d.hot) continue;
+            const uint64_t b = wgsl_bytes(d.a) + wgsl_bytes(d.b);
+            if (b < giant_bytes) s.has_hot_sub_giant = true;
+            else if ((!d.a || !d.a->pending) && (!d.b || !d.b->pending)) ++s.prepared_hot_giants;
+            if (b < huge_bytes) s.has_hot_small = true;
+        }
+    };
+    scan(dr);
+    scan(dc);
+    s.render_count = dr.size();
+    s.compute_count = dc.size();
+    s.dirty = false;
+}
+
+struct DeferredCand {
+    uint64_t bytes = 0;
+    uint32_t hot_hits = 0;
+    bool compute = false;
+    uint32_t id = 0;
+};
+
+inline void sort_deferred_candidates(std::vector<DeferredCand>& cands, bool want_hot, uint64_t huge_bytes,
+                                     uint64_t cold_defer_huge_bytes, uint64_t giant_bytes) {
+    std::sort(cands.begin(), cands.end(), [=](const DeferredCand& a, const DeferredCand& b) {
+        if (want_hot) {
+            if (deferred_hot_precedes(a.bytes, a.hot_hits, b.bytes, b.hot_hits, huge_bytes, giant_bytes)) return true;
+            if (deferred_hot_precedes(b.bytes, b.hot_hits, a.bytes, a.hot_hits, huge_bytes, giant_bytes)) return false;
+        } else {
+            if (deferred_cold_precedes(a.bytes, b.bytes, cold_defer_huge_bytes)) return true;
+            if (deferred_cold_precedes(b.bytes, a.bytes, cold_defer_huge_bytes)) return false;
+        }
+        if (a.compute != b.compute) return a.compute < b.compute;
+        return a.id < b.id;
+    });
+}
+
+}  // namespace playgta6::gpu::native_exec

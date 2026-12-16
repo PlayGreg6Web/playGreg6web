@@ -61,6 +61,9 @@ struct PrewarmBuilder {
     // pump always waits for idle.
     std::function<bool()> may_build_busy;
     uint32_t busy_interval_ms = 50;
+    // Tasks admitted per busy_interval_ms while may_build_busy stays true (re-checked before every
+    // task so the live pump backlog stays bounded). 0 = auto (4 when build_pipeline is set, else 1).
+    uint32_t busy_burst = 0;
 };
 void prewarm_host_start(PrewarmBuilder builder);
 void prewarm_host_wait();  // blocks until the queue is drained (then the thread has ended)

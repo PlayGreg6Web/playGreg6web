@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_shaders.cpp
 #include "gpu/native_exec/native_executor_impl.h"
+#include "gpu/native_exec/pipeline_compile_policy.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -426,6 +427,21 @@ void NativeExecutor::Impl::evict_cold_shader_modules() {
     for (const auto& [pid, d] : deferred_compute) {
         if (d.a && d.a->id != 0) shader_lru_pinned_scratch.insert(d.a->id);
     }
+    // Reserve unpinned working-set headroom above pinned deferred modules so pinned giant shaders
+    // never force instant thrashing eviction of active/recently-used shared shaders.
+    size_t pinned_live_count = 0;
+    uint64_t pinned_live_bytes = 0;
+    for (uint32_t pid : shader_lru_pinned_scratch) {
+        if (!shader_module_lru.contains(pid)) continue;
+        ++pinned_live_count;
+        auto it = shaders.find(pid);
+        if (it != shaders.end() && it->second) pinned_live_bytes += it->second->worker_code_bytes;
+    }
+    const ShaderLruEffectiveCap lru_cap = effective_shader_lru_cap(
+        kMaxLivePackShaderModules, shader_lru_max_wgsl_bytes, pinned_live_count, pinned_live_bytes);
+    if (shader_module_lru.size() <= lru_cap.max_live &&
+        (lru_cap.max_wgsl_bytes == 0 || shader_module_lru.total_weight() <= lru_cap.max_wgsl_bytes))
+        return;
     auto can_evict = [&](uint32_t id) -> bool {
         if (shader_lru_pinned_scratch.count(id) != 0) return false;
         auto it = shaders.find(id);
@@ -455,7 +471,8 @@ void NativeExecutor::Impl::evict_cold_shader_modules() {
         ++shader_modules_evicted_count;
         ++stats.shader_modules_evicted;
     };
-    const size_t evicted = shader_module_lru.evict_oldest(kMaxLivePackShaderModules, can_evict, on_evict, shader_lru_max_wgsl_bytes);
+    const size_t evicted =
+        shader_module_lru.evict_oldest(lru_cap.max_live, can_evict, on_evict, lru_cap.max_wgsl_bytes);
     stats.shader_modules_live = shader_module_lru.size();
     stats.shader_live_wgsl_bytes = shader_module_lru.total_weight();
     if (evicted > 0) {
@@ -490,7 +507,9 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
     shader_lru_pinned_scratch.clear();
     bool any_hot_unready = false;
     bool any_hot_deferred = false;
+    uint32_t hot_giants_prepared = 0;
     uint32_t cold_heavy_prepared = 0;
+    const uint32_t cold_heavy_prep_cap = effective_cold_heavy_prep_cap(g_gate.cap());
     struct KickCand {
         uint64_t bytes;
         uint32_t hot_hits;
@@ -518,7 +537,11 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
             if (d.hot) {
                 any_hot_deferred = true;
                 if (!shader_ready_for_deferred(d.a) || !shader_ready_for_deferred(d.b)) any_hot_unready = true;
-                if (a_pend || b_pend) hot_cands.push_back({bytes, d.hot_hits, &d});
+                if (a_pend || b_pend) {
+                    hot_cands.push_back({bytes, d.hot_hits, &d});
+                } else if (bytes >= kGiantShaderBytes) {
+                    ++hot_giants_prepared;
+                }
             } else if (cold_heavy) {
                 if (a_pend || b_pend) {
                     cold_heavy_cands.push_back({bytes, 0u, &d});
@@ -543,6 +566,10 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
         const bool a_pend = d.a && d.a->pending;
         const bool b_pend = d.b && d.b->pending;
         if (!a_pend && !b_pend) continue;
+        if (c.bytes >= kGiantShaderBytes && !can_prepare_hot_giant_shader(hot_giants_prepared, false)) {
+            any_pending_left = true;
+            continue;
+        }
         const bool half_kicked = (a_pend != b_pend) && d.a && d.b;
         const size_t inflight_now = static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed));
         if (!half_kicked && inflight_now >= kMaxShaderWorkerBacklog) {
@@ -557,6 +584,7 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
             shader_on_worker(d.b, /*priority=*/true);
             ++budgeted;
         }
+        if (c.bytes >= kGiantShaderBytes) ++hot_giants_prepared;
     }
     // Kick cold prewarm shaders whenever no hot shaders still need shader_workers, capped to a
     // shallow `kMaxColdShaderWorkerBacklog` (4) so cold prewarm drains continuously during loading
@@ -567,7 +595,7 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
         return;
     }
     if (!cold_heavy_cands.empty()) {
-        if (any_hot_deferred || cold_heavy_prepared >= kMaxColdHeavyShadersPrepared) {
+        if (any_hot_deferred || cold_heavy_prepared >= cold_heavy_prep_cap) {
             any_pending_left = true;
         } else {
             std::sort(cold_heavy_cands.begin(), cold_heavy_cands.end(),
@@ -578,7 +606,7 @@ void NativeExecutor::Impl::kick_deferred_shaders() {
                 const bool b_pend = d.b && d.b->pending;
                 if (!a_pend && !b_pend) continue;
                 const size_t inflight_now = static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed));
-                if (cold_heavy_prepared >= kMaxColdHeavyShadersPrepared || inflight_now >= kMaxColdShaderWorkerBacklog) {
+                if (cold_heavy_prepared >= cold_heavy_prep_cap || inflight_now >= kMaxColdShaderWorkerBacklog) {
                     any_pending_left = true;
                     continue;
                 }

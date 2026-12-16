@@ -57,9 +57,10 @@ size_t latency_bucket_for_ns(uint64_t ns) noexcept {
     return 4;
 }
 
-// Extracts a unique fingerprint of (kind, pipeline_key_bytes) from a v1..v5 PrewarmPipelineDesc
-// detail blob so stale duplicate entries carrying an obsolete layout for the same PSO key are
-// pruned on both load_warm_list() and save_warm_list(). Returns false for opaque/non-desc blobs.
+// Extracts a canonical fingerprint of (kind, pack_key0, pack_key1, non-shader PSO state) from a
+// v1..v5 PrewarmPipelineDesc detail blob so stale duplicates carrying an obsolete layout or
+// superseded DXIL-vs-native shader identity for the same pack shader + state are pruned on both
+// load_warm_list() and save_warm_list(). Returns false for opaque/non-desc blobs.
 bool pipeline_key_fingerprint(uint32_t kind, const PrewarmDetail& detail, std::string* out) {
     if (!detail || detail->size() < 32u) return false;
     const uint8_t* p = detail->data();
@@ -73,9 +74,31 @@ bool pipeline_key_fingerprint(uint32_t kind, const PrewarmDetail& detail, std::s
     const uint32_t has_layout = get32(p + 28u + key_bytes);
     if (has_layout > 1u) return false;
     out->clear();
-    out->reserve(1u + key_bytes);
-    out->push_back(static_cast<char>(kind));
-    out->append(reinterpret_cast<const char*>(p + 28u), key_bytes);
+    if (kind == kPrewarmKindCompute) {
+        // ComputePipelineKey = {u64 cs_shader (volatile), u64 root_signature_id, ...}.
+        // Replace volatile cs_shader with stable pack_key0 (bytes 8..16 of desc).
+        out->reserve(1u + key_bytes);
+        out->push_back(static_cast<char>(kind));
+        out->append(reinterpret_cast<const char*>(p + 8u), 8u);
+        out->append(reinterpret_cast<const char*>(p + 28u + 8u), key_bytes - 8u);
+    } else if (ver == 5u) {
+        // v5 mesh-draw graphics pipeline: pack_key0 = fragment pack key, key[0..8] = mesh_draw_vs identity
+        // (encodes mesh output layout + interstage remap), key[8..16] = volatile ps_shader, key[16..] = state.
+        out->reserve(2u + key_bytes);
+        out->push_back(static_cast<char>(kind));
+        out->push_back(static_cast<char>(1));
+        out->append(reinterpret_cast<const char*>(p + 8u), 8u);
+        out->append(reinterpret_cast<const char*>(p + 28u), 8u);
+        out->append(reinterpret_cast<const char*>(p + 28u + 16u), key_bytes - 16u);
+    } else {
+        // v1..v4 graphics pipeline: key[0..16] = volatile (vs_shader, ps_shader); replace with
+        // stable (pack_key0, pack_key1) from bytes 8..24 of desc, keeping all state bytes [16..key_bytes].
+        out->reserve(2u + key_bytes);
+        out->push_back(static_cast<char>(kind));
+        out->push_back(static_cast<char>(0));
+        out->append(reinterpret_cast<const char*>(p + 8u), 16u);
+        out->append(reinterpret_cast<const char*>(p + 28u + 16u), key_bytes - 16u);
+    }
     return true;
 }
 }  // namespace
@@ -155,11 +178,16 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
         return fail("warm list unsupported version");
     }
     const uint32_t count = get32(data + 8);
+    const uint32_t header_reached = get32(data + 12);
     if (count > kPrewarmMaxEntries) return fail("warm list too many entries");
     if (size < kPrewarmListHeaderBytes + uint64_t{count} * kPrewarmListEntryBytes) return fail("warm list truncated");
+    const uint32_t reached_limit =
+        (version == kPrewarmListVersionPipelines && header_reached > 0u && header_reached < count) ? header_reached
+                                                                                                   : count;
     struct Parsed {
         Identity id;
         PrewarmDetail detail;
+        bool reached = true;
     };
     std::vector<Parsed> parsed;
     parsed.reserve(count);
@@ -168,7 +196,7 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
         if (size - pos < kPrewarmListEntryBytes) return fail("warm list truncated");
         const uint8_t* e = data + pos;
         pos += kPrewarmListEntryBytes;
-        Parsed p{Identity{e[0], get64(e + 8), get64(e + 16), 0}, nullptr};
+        Parsed p{Identity{e[0], get64(e + 8), get64(e + 16), 0}, nullptr, i < reached_limit};
         if (p.id.kind > kPrewarmKindCompute || p.id.k0 == 0) return fail("warm list bad entry");
         if (version == kPrewarmListVersionPipelines) {
             const uint32_t detail_len = get32(e + 4);
@@ -199,8 +227,12 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
             seen_pipeline_keys.insert(fp);
         }
     }
+    struct AddedTask {
+        uint32_t task;
+        bool reached;
+    };
     uint32_t added = 0;
-    std::vector<uint32_t> added_tasks;
+    std::vector<AddedTask> added_tasks;
     if (pack_sizes_) added_tasks.reserve(parsed.size());
     for (Parsed& p : parsed) {
         const Identity id = p.id;
@@ -223,7 +255,7 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
         }
         if (seen) continue;
         if (pack_sizes_) {
-            added_tasks.push_back(task);
+            added_tasks.push_back({task, p.reached});
         } else {
             queue_.push_back(task);
         }
@@ -245,31 +277,42 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
             uint32_t kind;
             size_t order;
         };
-        std::vector<HeavyTask> heavy_full;
-        std::vector<uint32_t> other_full;
-        std::vector<uint32_t> mod_only;
+        std::vector<HeavyTask> reached_heavy_full;
+        std::vector<uint32_t> reached_other_full;
+        std::vector<HeavyTask> unreached_heavy_full;
+        std::vector<uint32_t> unreached_other_full;
+        std::vector<uint32_t> mod_only_reached;
+        std::vector<uint32_t> mod_only_unreached;
         for (size_t idx = 0; idx < added_tasks.size(); ++idx) {
-            const uint32_t task = added_tasks[idx];
+            const uint32_t task = added_tasks[idx].task;
+            const bool reached = added_tasks[idx].reached;
             const Identity& id = slots_[task - 1].id;
             if (id.k2 == 0) {
-                mod_only.push_back(task);
+                (reached ? mod_only_reached : mod_only_unreached).push_back(task);
             } else {
                 const uint64_t bytes = combined_bytes(id);
                 if (bytes >= kHeavyShaderBytes) {
-                    heavy_full.push_back({task, bytes, id.kind, idx});
+                    (reached ? reached_heavy_full : unreached_heavy_full).push_back({task, bytes, id.kind, idx});
                 } else {
-                    other_full.push_back(task);
+                    (reached ? reached_other_full : unreached_other_full).push_back(task);
                 }
             }
         }
-        std::sort(heavy_full.begin(), heavy_full.end(), [](const HeavyTask& a, const HeavyTask& b) {
-            if (a.bytes != b.bytes) return a.bytes > b.bytes;
-            if (a.kind != b.kind) return a.kind > b.kind;  // compute before graphics
-            return a.order < b.order;
-        });
-        for (const HeavyTask& h : heavy_full) queue_.push_back(h.task);
-        for (uint32_t t : other_full) queue_.push_back(t);
-        for (uint32_t t : mod_only) queue_.push_back(t);
+        auto sort_heavy = [](std::vector<HeavyTask>& v) {
+            std::sort(v.begin(), v.end(), [](const HeavyTask& a, const HeavyTask& b) {
+                if (a.bytes != b.bytes) return a.bytes > b.bytes;
+                if (a.kind != b.kind) return a.kind > b.kind;  // compute before graphics
+                return a.order < b.order;
+            });
+        };
+        sort_heavy(reached_heavy_full);
+        sort_heavy(unreached_heavy_full);
+        for (const HeavyTask& h : reached_heavy_full) queue_.push_back(h.task);
+        for (uint32_t t : reached_other_full) queue_.push_back(t);
+        for (const HeavyTask& h : unreached_heavy_full) queue_.push_back(h.task);
+        for (uint32_t t : unreached_other_full) queue_.push_back(t);
+        for (uint32_t t : mod_only_reached) queue_.push_back(t);
+        for (uint32_t t : mod_only_unreached) queue_.push_back(t);
     }
     if (queued) *queued = added;
     return true;
@@ -298,6 +341,7 @@ std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
         ids.push_back(&observed_[i]);
         details.push_back(&observed_detail_[i]);
     }
+    const size_t observed_end = ids.size();
     for (const Slot& s : slots_) {
         if (ids.size() >= kPrewarmMaxEntries) break;
         if (!keep_unreached(s)) continue;
@@ -318,6 +362,7 @@ std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
     keep.reserve(ids.size());
     bool any_detail = false;
     size_t detail_bytes_total = 0;
+    uint32_t reached_kept = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
         const Identity& id = *ids[i];
         if (id.k2 == 0 && full.find(ShaderTriple{id.kind, id.k0, id.k1}) != full.end()) continue;
@@ -325,6 +370,7 @@ std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
             any_detail = true;
             if (*details[i]) detail_bytes_total += (*details[i])->size();
         }
+        if (i < observed_end) ++reached_kept;
         keep.push_back(i);
     }
     const size_t total_bytes =
@@ -334,7 +380,9 @@ std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
     std::memcpy(dst, "PG6W", 4);
     put32(dst + 4, any_detail ? kPrewarmListVersionPipelines : kPrewarmListVersionModules);
     put32(dst + 8, static_cast<uint32_t>(keep.size()));
-    put32(dst + 12, 0);
+    // Header word 3 carries the reached/observed prefix count on v2 lists when an unreached tail
+    // follows (0 = legacy / all reached, keeping v1 and all-reached v2 binaries unchanged).
+    put32(dst + 12, (any_detail && reached_kept > 0u && reached_kept < keep.size()) ? reached_kept : 0u);
     dst += kPrewarmListHeaderBytes;
     for (size_t i : keep) {
         const Identity& id = *ids[i];
