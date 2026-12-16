@@ -18,7 +18,7 @@ use crate::ir_opt::{
     optimize_module_with_config, sanitize_module_float_literals_and_const_bitcasts,
     validate_module_expression_scopes,
 };
-use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
+use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program, detect_non_rdna2_container};
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, structure_cfg};
 use crate::wave_emul::WGSL_SUBGROUPS_ENABLE;
 
@@ -862,6 +862,11 @@ pub fn translate_rdna2_to_wgsl(
     bytes: &[u8],
     options: &Rdna2TranslateOptions,
 ) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
+    if let Some(container) = detect_non_rdna2_container(bytes) {
+        return Err(Rdna2TranslateError::InvalidInput(format!(
+            "input is a {container} container, not raw RDNA2 microcode"
+        )));
+    }
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
     let mut plan = plan_program(bytes, &summary, &instructions, options);
@@ -917,6 +922,7 @@ pub fn translate_rdna2_to_wgsl(
 
     let entry_point = plan.entry_point.clone();
     let dyn_plan = emitter.dyn_heap.take();
+    let fallback_stats = emitter.fallback_stats;
     let (
         mut module,
         translated_op_count,
@@ -1128,6 +1134,9 @@ pub fn translate_rdna2_to_wgsl(
         raw_wgsl.push_str(WGSL_SUBGROUPS_ENABLE);
         raw_wgsl.push_str("diagnostic(off, subgroup_uniformity);\n");
     }
+    if plan.stage == ShaderStage::Fragment {
+        raw_wgsl.push_str("diagnostic(off, derivative_uniformity);\n");
+    }
     raw_wgsl.push('\n');
     raw_wgsl.push_str(&wgsl_body);
 
@@ -1278,5 +1287,6 @@ pub fn translate_rdna2_to_wgsl(
         ir_opt,
         barriers_split,
         barriers_dropped,
+        fallback_stats,
     })
 }

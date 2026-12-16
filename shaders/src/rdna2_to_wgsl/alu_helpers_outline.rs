@@ -24,6 +24,7 @@ const FN_BFE_I32: &str = "pg6_bfe_i32";
 const FN_FREXP_EXP_F32: &str = "pg6_frexp_exp_f32";
 const FN_FREXP_MANT_F32: &str = "pg6_frexp_mant_f32";
 const FN_CUBE_FACE_VEC: &str = "pg6_cube_face_vec";
+const FN_PKRTZ_F16_F32: &str = "pg6_pkrtz_f16_f32";
 
 /// Small builder for straight-line pure module-scope helper functions.
 struct PureHelperBuilder {
@@ -782,5 +783,64 @@ impl IrEmitter {
         let m = self.lit_f32(if is_position { 1.0 } else { 0.0 });
         let helper = self.ensure_helper_cube_face_vec();
         self.call_outlined_helper(helper, vec![face_u, s, t, m])
+    }
+
+    /// Build `fn pg6_pkrtz_f16_f32(a: f32, b: f32) -> u32`:
+    /// Exact AMD RDNA2 `v_cvt_pkrtz_f16_f32` saturation + `pack2x16float`.
+    /// Clamps finite inputs with `|x| > 65504.0` (`0x477fe000`) to `±65504.0` so finite values
+    /// never overflow to `±Inf` under WGSL `pack2x16float`, while preserving true `±Inf`, `NaN`,
+    /// `-0.0`, and all `|x| <= 65504.0` verbatim.
+    fn ensure_helper_pkrtz_f16_f32(&mut self) -> Handle<Function> {
+        if let Some(h) = self.find_outlined_helper(FN_PKRTZ_F16_F32) {
+            return h;
+        }
+        let f32_ty = self.types.f32_ty;
+        let u32_ty = self.types.u32_ty;
+        let vec2_f32_ty = self.types.vec2_f32_ty;
+        let mut b = PureHelperBuilder::new(
+            FN_PKRTZ_F16_F32,
+            vec![("a", f32_ty), ("b", f32_ty)],
+            u32_ty,
+        );
+        let arg_a = b.arg(0);
+        let arg_b = b.arg(1);
+        let abs_mask = b.lit_u32(0x7fff_ffff);
+        let sign_mask = b.lit_u32(0x8000_0000);
+        let max_f16_bits = b.lit_u32(0x477f_e000); // 65504.0f
+        let inf_bits = b.lit_u32(0x7f80_0000); // +Inf
+
+        let clamp_finite = |b: &mut PureHelperBuilder, x: Handle<Expression>| -> Handle<Expression> {
+            let bits = b.as_expr(x, ScalarKind::Uint, None);
+            let abs_b = b.bin(BinaryOperator::And, bits, abs_mask);
+            let gt_max = b.bin(BinaryOperator::Greater, abs_b, max_f16_bits);
+            let lt_inf = b.bin(BinaryOperator::Less, abs_b, inf_bits);
+            let fin_ovf = b.bin(BinaryOperator::And, gt_max, lt_inf);
+            let sign = b.bin(BinaryOperator::And, bits, sign_mask);
+            let sat_bits = b.bin(BinaryOperator::InclusiveOr, sign, max_f16_bits);
+            let sat_f = b.as_expr(sat_bits, ScalarKind::Float, None);
+            b.sel(fin_ovf, sat_f, x)
+        };
+
+        let a_sat = clamp_finite(&mut b, arg_a);
+        let b_sat = clamp_finite(&mut b, arg_b);
+        let pair = b.emit(Expression::Compose {
+            ty: vec2_f32_ty,
+            components: vec![a_sat, b_sat],
+        });
+        let packed = b.math1(MathFunction::Pack2x16float, pair);
+        let func = b.finish(packed);
+        self.module.functions.append(func, Span::UNDEFINED)
+    }
+
+    /// Lower `v_cvt_pkrtz_f16_f32` via `pg6_pkrtz_f16_f32(a, b)` so finite `|x| > 65504.0`
+    /// saturates to `±65504.0` (`0x7BFF`/`0xFBFF`) instead of producing `±Inf`, while true
+    /// `±Inf`, `NaN`, and `-0.0` are preserved bit-exactly.
+    pub(super) fn emit_cvt_pkrtz_f16_f32(
+        &mut self,
+        a: Handle<Expression>,
+        b: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let helper = self.ensure_helper_pkrtz_f16_f32();
+        self.call_outlined_helper(helper, vec![a, b])
     }
 }

@@ -2,8 +2,9 @@
 //! the runtime's dynamic descriptor heap view (`runtime/gpu/dyn_heap_bridge.h`, #2419, ROADMAP N2/N4)
 //! instead of a zero dummy binding: the GPU-driven cull stages pick their buffers per workgroup from
 //! heap indices in buffer memory, which no per-draw index chain (`index_chain.rs`) can express.
-//! Native packs only ([`Rdna2TranslateOptions::dyn_heap`], `pack-rdna2 --target native`); compute
-//! stages without rt_arena or mesh output, the shape the runtime joins.
+//! Native packs only ([`Rdna2TranslateOptions::dyn_heap`], `pack-rdna2 --target native`); compute,
+//! mesh-compute, and RT-arena compute stages (group 3 bindings 24..29 are disjoint from ms_out=0,
+//! ro_pack=5, st_spill=6, and rt_arena=16..21).
 //!
 //! * `s_load_dword*` from a root-descriptor CBV whose user SGPR is also a descriptor heap / table
 //!   base in the stage (today a 256-byte `root_descriptor` uniform clamped to 64 dwords) reads the
@@ -264,7 +265,7 @@ fn source_base_sgpr(source: &WgslBindingSource) -> Option<u32> {
 pub(super) fn plan_dyn_heap(plan: &ProgramPlan) -> Option<DynHeapPlan> {
     // The runtime joins a dyn_heap stage on compute, mesh-compute, and RT-arena compute pipelines
     // (`stage_reflection.cpp`, `state_bridge.cpp`, `state_bridge_mesh_indirect.cpp`). Group 3 slots
-    // are disjoint: ms_out=0, ro_pack=5, st_spill=6, rt_arena=16..21, dyn_heap=24..27.
+    // are disjoint: ms_out=0, ro_pack=5, st_spill=6, rt_arena=16..21, dyn_heap=24..29.
     if plan.stage != crate::convert::ShaderStage::Compute {
         return None;
     }

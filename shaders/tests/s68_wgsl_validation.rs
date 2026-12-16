@@ -348,8 +348,9 @@ fn s68_fragment_nonuniform_cf_lowers_sample_and_sample_bias_to_explicit_level() 
     // 1. Uniform-CF `image_sample_b` before any branch (allowed to emit `textureSampleBias` with clamped bias)
     // 2. Divergent conditional branch (`v_cmp_lt_f32` -> `s_cbranch_vccz`) containing BOTH
     //    `image_sample` (0x20) and `image_sample_b` (0x25) on D2 and D3 textures.
-    //    Inside non-uniform control flow, both MUST lower to `textureSampleLevel` so WebGPU/Naga
-    //    uniformity analysis succeeds!
+    //    With standard WGSL 1.0 `diagnostic(off, derivative_uniformity);`, Fragment implicit-LOD
+    //    `textureSample` and `textureSampleBias` are preserved inside nested control flow (never
+    //    downgraded to level 0).
     let mut words = Vec::new();
     // Interpolate UV into v2, v3
     words.push(enc_vintrp(0, 2, 0, 0, 0));
@@ -376,13 +377,18 @@ fn s68_fragment_nonuniform_cf_lowers_sample_and_sample_bias_to_explicit_level() 
     let out = translate_and_validate(&words, Rdna2StageOverride::Pixel);
     assert_eq!(out.stage, ShaderStage::Fragment);
     assert!(
-        out.wgsl.contains("textureSampleBias("),
-        "uniform-CF image_sample_b should emit textureSampleBias:\n{}",
+        out.wgsl.contains("diagnostic(off, derivative_uniformity);"),
+        "fragment WGSL must emit diagnostic(off, derivative_uniformity);:\n{}",
         out.wgsl
     );
     assert!(
-        out.wgsl.contains("textureSampleLevel("),
-        "non-uniform-CF image_sample / image_sample_b must fall back to textureSampleLevel:\n{}",
+        out.wgsl.contains("textureSample(") && out.wgsl.contains("textureSampleBias("),
+        "fragment nested-CF image_sample / image_sample_b must preserve implicit mipmaps:\n{}",
+        out.wgsl
+    );
+    assert!(
+        !out.wgsl.contains("textureSampleLevel("),
+        "fragment implicit-LOD/bias samples must NOT downgrade to level-0:\n{}",
         out.wgsl
     );
 }
@@ -478,13 +484,18 @@ fn s68_post_loop_nonuniform_lowers_texture_sample_and_suppresses_workgroup_barri
         ps_out.wgsl
     );
     assert!(
-        !ps_out.wgsl.contains("textureSample(") && !ps_out.wgsl.contains("textureSampleBias("),
-        "post-loop implicit-derivative sampling violates WGSL §16.4 uniformity:\n{}",
+        ps_out.wgsl.contains("diagnostic(off, derivative_uniformity);"),
+        "expected derivative_uniformity diagnostic in fragment WGSL:\n{}",
         ps_out.wgsl
     );
     assert!(
-        ps_out.wgsl.contains("textureSampleLevel("),
-        "post-loop sampling must lower to textureSampleLevel:\n{}",
+        ps_out.wgsl.contains("textureSample(") && ps_out.wgsl.contains("textureSampleBias("),
+        "post-loop fragment sampling must preserve implicit-LOD textureSample and textureSampleBias:\n{}",
+        ps_out.wgsl
+    );
+    assert!(
+        !ps_out.wgsl.contains("textureSampleLevel("),
+        "post-loop fragment sampling must NOT downgrade to level-0:\n{}",
         ps_out.wgsl
     );
 

@@ -276,10 +276,10 @@ fn fragment_quad_swizzle_broadcast_row_col_identity_and_bitmode_quad() {
 }
 
 #[test]
-fn fragment_quad_swizzle_in_nonuniform_cf_falls_back_without_derivatives() {
+fn fragment_quad_swizzle_in_nonuniform_cf_emits_derivatives_under_diagnostic() {
     // Per-lane divergent branch (`v_cmp_lt_f32` -> `s_cbranch_vccz`) around `ds_swizzle_b32`:
-    // WGSL §16.4 forbids derivatives in non-uniform control flow, so lowering must fall back
-    // to self-lane and emit zero `dpdxFine`/`dpdyFine` calls inside the branch.
+    // Fragment modules emit `diagnostic(off, derivative_uniformity);`, so quad swizzle lowering
+    // preserves true `dpdxFine`/`dpdyFine` derivatives instead of collapsing to self-lane 0.0.
     let mut words = vec![
         enc_vintrp(0, 2, 0, 0, 0),
         enc_vintrp(1, 2, 0, 0, 1),
@@ -300,8 +300,13 @@ fn fragment_quad_swizzle_in_nonuniform_cf_falls_back_without_derivatives() {
     assert!(out.naga_validated);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert!(
-        !out.wgsl.contains("dpdxFine(") && !out.wgsl.contains("dpdyFine("),
-        "must NOT emit derivatives in non-uniform CF:\n{}",
+        out.wgsl.contains("diagnostic(off, derivative_uniformity);"),
+        "expected derivative_uniformity diagnostic:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("dpdxFine("),
+        "must emit dpdxFine in nested fragment CF under diagnostic(off, derivative_uniformity):\n{}",
         out.wgsl
     );
     assert_webgpu10_wgsl_roundtrip(&out.wgsl);

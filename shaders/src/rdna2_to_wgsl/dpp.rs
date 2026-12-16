@@ -106,6 +106,47 @@ pub(super) const fn decode_dpp8(src0: u16, w1: u32) -> Dpp8Info {
     }
 }
 
+/// Decode a DPP16 `dpp_ctrl` code as a strictly intra-quad 4-lane permutation `[l0, l1, l2, l3]`
+/// whenever every lane stays inside its 2x2 fragment pixel quad:
+/// - `QUAD_PERM` (`0x000..=0x0FF`): direct 4x2-bit quad lane selectors.
+/// - `ROW_XMASK(0..=3)` (`0x160..=0x163`): intra-quad XOR (`lane ^ k` with `k in 0..=3`).
+#[inline]
+pub(super) const fn decode_dpp16_fragment_quad(ctrl: u16) -> Option<[u8; 4]> {
+    match ctrl {
+        0x000..=0x0FF => Some([
+            (ctrl & 3) as u8,
+            ((ctrl >> 2) & 3) as u8,
+            ((ctrl >> 4) & 3) as u8,
+            ((ctrl >> 6) & 3) as u8,
+        ]),
+        0x160..=0x163 => {
+            let k = (ctrl - 0x160) as u8;
+            Some([k, 1 ^ k, 2 ^ k, 3 ^ k])
+        }
+        _ => None,
+    }
+}
+
+/// Decode a DPP8/DPP8FI selector table as a strictly intra-quad 4-lane permutation when both
+/// 4-lane quads of the 8-lane group apply the same intra-quad remapping (`sel[i] < 4` and
+/// `sel[i + 4] == sel[i] + 4` for `i in 0..4`).
+#[inline]
+pub(super) const fn decode_dpp8_fragment_quad(sel: [u8; 8]) -> Option<[u8; 4]> {
+    if sel[0] < 4
+        && sel[1] < 4
+        && sel[2] < 4
+        && sel[3] < 4
+        && sel[4] == sel[0] + 4
+        && sel[5] == sel[1] + 4
+        && sel[6] == sel[2] + 4
+        && sel[7] == sel[3] + 4
+    {
+        Some([sel[0], sel[1], sel[2], sel[3]])
+    } else {
+        None
+    }
+}
+
 /// Active cross-lane shuffle backend for a DPP16/DPP8 operation.
 #[derive(Clone, Copy)]
 enum DppShuffleBackend {
@@ -408,6 +449,17 @@ impl IrEmitter {
     fn emit_dpp16_src_u32(&mut self, dpp: Dpp16Info) -> DppSrcValue {
         let raw_u = self.read_src_u32(256 + u16::from(dpp.vsrc0), None);
         let Some(backend) = self.begin_dpp_backend() else {
+            if self.stage == ShaderStage::Fragment
+                && let Some(lanes) = decode_dpp16_fragment_quad(dpp.dpp_ctrl)
+                && let Some(permuted) = self.emit_fragment_quad_perm_u32(raw_u, lanes)
+            {
+                return DppSrcValue {
+                    val_u32: permuted,
+                    in_bounds: None,
+                    lane: None,
+                };
+            }
+            self.fallback_stats.dpp_self_lane_fallbacks += 1;
             return DppSrcValue {
                 val_u32: raw_u,
                 in_bounds: None,
@@ -633,6 +685,17 @@ impl IrEmitter {
     fn emit_dpp8_src_u32(&mut self, dpp: Dpp8Info) -> DppSrcValue {
         let raw_u = self.read_src_u32(256 + u16::from(dpp.vsrc0), None);
         let Some(backend) = self.begin_dpp_backend() else {
+            if self.stage == ShaderStage::Fragment
+                && let Some(lanes) = decode_dpp8_fragment_quad(dpp.sel)
+                && let Some(permuted) = self.emit_fragment_quad_perm_u32(raw_u, lanes)
+            {
+                return DppSrcValue {
+                    val_u32: permuted,
+                    in_bounds: None,
+                    lane: None,
+                };
+            }
+            self.fallback_stats.dpp_self_lane_fallbacks += 1;
             return DppSrcValue {
                 val_u32: raw_u,
                 in_bounds: None,

@@ -226,8 +226,9 @@ fn s72_fragment_exp_null_vm_and_branchless_mrt_vm_emit_discard() {
     );
 
     // 5. Straight-line fragment shader with mid-shader EXP NULL vm BEFORE image_sample:
-    //    must mark subsequent CF non-uniform so image_sample lowers to explicit textureSampleLevel
-    //    for WGSL §16.4 uniformity (Dawn/Tint compliance).
+    //    WGSL `discard;` demotes to helper invocation and fragment modules emit
+    //    `diagnostic(off, derivative_uniformity);`, so post-discard `image_sample` preserves
+    //    implicit-LOD mipmaps (`textureSample`) instead of downgrading to level 0.
     let mut mid_discard_sample = Vec::new();
     mid_discard_sample.push(enc_vintrp(0, 2, 0, 0, 0));
     mid_discard_sample.push(enc_vintrp(0, 3, 0, 1, 0));
@@ -240,13 +241,18 @@ fn s72_fragment_exp_null_vm_and_branchless_mrt_vm_emit_discard() {
     let out_mid = translate_and_validate(&mid_discard_sample, Rdna2StageOverride::Pixel);
     assert!(out_mid.wgsl.contains("discard;"), "WGSL:\n{}", out_mid.wgsl);
     assert!(
-        out_mid.wgsl.contains("textureSampleLevel("),
-        "post-discard straight-line image_sample must use textureSampleLevel for WGSL §16.4 uniformity:\n{}",
+        out_mid.wgsl.contains("diagnostic(off, derivative_uniformity);"),
+        "fragment WGSL must emit derivative_uniformity diagnostic:\n{}",
         out_mid.wgsl
     );
     assert!(
-        !out_mid.wgsl.contains("textureSample("),
-        "post-discard image_sample must not emit implicit-derivative textureSample:\n{}",
+        out_mid.wgsl.contains("textureSample("),
+        "post-discard image_sample must preserve implicit-LOD textureSample:\n{}",
+        out_mid.wgsl
+    );
+    assert!(
+        !out_mid.wgsl.contains("textureSampleLevel("),
+        "post-discard image_sample must NOT downgrade to level 0:\n{}",
         out_mid.wgsl
     );
 

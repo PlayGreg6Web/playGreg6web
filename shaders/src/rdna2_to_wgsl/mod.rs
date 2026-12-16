@@ -93,6 +93,8 @@ mod tests_index_chain;
 mod tests_lane_tex_expand;
 #[cfg(test)]
 mod tests_dyn_heap;
+#[cfg(test)]
+mod tests_mip_deriv_pkrtz;
 
 pub use crate::reflect::{RtAddressSource, RtAddressSourceKind};
 pub use crate::wave_emul::WaveEmulMode;
@@ -113,6 +115,7 @@ pub(crate) use self::types::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
     write_wgsl_vertex_inputs_json,
 };
+pub use self::frag_quad_rgb9e5::TranslateFallbackStats;
 pub use self::dyn_heap::{DYN_HEAP_PRELUDE_WGSL, DYN_HEAP_VERSION, StageDynHeap};
 pub use self::rectlist_expand::expand_rectlist_vertex_shader;
 pub use self::srv_swizzle::{D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, SrvChannel, SrvComponentMapping, SrvSwizzleOverrides};

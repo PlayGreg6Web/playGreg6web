@@ -239,8 +239,8 @@ pub(super) struct IrEmitter {
     pub(super) translated_op_count: usize,
     pub(super) unsupported_op_count: usize,
     pub(super) unsupported_comments: Vec<String>,
-    /// Sanitized informational comments for ops translated as deliberate no-ops.
-    pub(super) note_comments: Vec<String>,
+    /// Sanitized informational comments for ops translated as deliberate no-ops, plus fallback stats.
+    pub(super) note_comments: Vec<String>, pub(super) fallback_stats: super::frag_quad_rgb9e5::TranslateFallbackStats,
 }
 
 pub(super) fn align_up(value: u32, align: u32) -> u32 {
@@ -1912,7 +1912,7 @@ impl IrEmitter {
             translated_op_count: 0,
             unsupported_op_count: 0,
             unsupported_comments: Vec::new(),
-            note_comments: Vec::new(),
+            note_comments: Vec::new(), fallback_stats: Default::default(),
         };
 
         emitter.emit_prologue();

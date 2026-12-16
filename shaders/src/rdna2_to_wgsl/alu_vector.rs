@@ -1429,23 +1429,13 @@ impl IrEmitter {
                 self.store_vgpr_f32(vdst, out);
                 true
             }
-            // v_cvt_pkrtz_f16_f32: pack2x16float(vec2<f32>(src0, src1))
+            // v_cvt_pkrtz_f16_f32: RTZ f32->f16 pack (saturates finite |x|>65504 to ±65504, preserves ±Inf/NaN/-0.0)
             0x2F => {
                 let a_raw = self.read_src_f32(src0, literal, abs0, neg0);
                 let b_raw = self.read_src_f32(src1, literal, abs1, neg1);
                 let a = self.apply_float_out_mods(a_raw, omod, clamp);
                 let b = self.apply_float_out_mods(b_raw, omod, clamp);
-                let pair = self.emit_expr(Expression::Compose {
-                    ty: self.types.vec2_f32_ty,
-                    components: vec![a, b],
-                });
-                let packed = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Pack2x16float,
-                    arg: pair,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
+                let packed = self.emit_cvt_pkrtz_f16_f32(a, b);
                 self.store_vgpr_u32(vdst, packed);
                 true
             }

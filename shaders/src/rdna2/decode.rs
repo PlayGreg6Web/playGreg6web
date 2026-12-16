@@ -181,11 +181,33 @@ pub fn rdna2_code_start_offset(bytes: &[u8]) -> usize {
     0
 }
 
+/// Detect well-known non-RDNA2 shader container formats (`"DXBC"`, `"SPIR-V"`) so callers
+/// never silently misdecode container headers / LLVM bitcode / SPIR-V bytecode as raw RDNA2 ISA.
+pub fn detect_non_rdna2_container(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= crate::dxbc::DXBC_HEADER_BYTES
+        && bytes[..4] == crate::dxbc::DXBC_MAGIC
+        && crate::dxbc::parse_dxbc(bytes).is_ok()
+    {
+        return Some("DXBC");
+    }
+    if bytes.len() >= crate::convert::SPIRV_HEADER_BYTES
+        && bytes.len().is_multiple_of(4)
+        && read_u32_le(bytes, 0) == Some(crate::convert::SPIRV_MAGIC)
+        && read_u32_le(bytes, 16) == Some(0)
+    {
+        return Some("SPIR-V");
+    }
+    None
+}
+
 /// Decode all RDNA2 instructions in `bytes` up to `max_instructions` (capped by
 /// [`DEFAULT_MAX_INSTRUCTIONS`]).
 ///
 /// Decoding starts at [`rdna2_code_start_offset`] (skipping the Xbox Series preamble when
 /// present); instruction offsets stay absolute within `bytes`.
+///
+/// Returns an empty vector when `bytes` is a recognized non-RDNA2 container (`DXBC` or `SPIR-V`),
+/// preventing silent misdecoding of DXIL/SPIR-V bytes into bogus/unknown instructions.
 ///
 /// Enforces checked instruction-word stepping, monotonic forward progress, and bounded
 /// iteration so empty, odd-length, truncated, or malformed buffers can never panic or loop.
@@ -193,6 +215,9 @@ pub fn decode_program_limited(
     bytes: &[u8],
     max_instructions: Option<usize>,
 ) -> Vec<Rdna2Instruction> {
+    if detect_non_rdna2_container(bytes).is_some() {
+        return Vec::new();
+    }
     let mut offset = rdna2_code_start_offset(bytes);
     if offset >= bytes.len() {
         return Vec::new();

@@ -510,7 +510,7 @@ impl IrEmitter {
             convert: Some(4),
         });
 
-        let allow_implicit_deriv = self.stage == ShaderStage::Fragment && !self.in_nonuniform_cf();
+        let allow_implicit_deriv = self.stage == ShaderStage::Fragment;
         let level = if layout.is_zero_lod {
             SampleLevel::Exact(self.lit_f32(0.0))
         } else if layout.lod_off.is_some() {
@@ -557,11 +557,13 @@ impl IrEmitter {
                 });
                 SampleLevel::Bias(clamped_bias)
             } else {
+                self.fallback_stats.sample_lod0_downgrades += 1;
                 SampleLevel::Exact(self.lit_f32(0.0))
             }
         } else if allow_implicit_deriv {
             SampleLevel::Auto
         } else {
+            self.fallback_stats.sample_lod0_downgrades += 1;
             SampleLevel::Exact(self.lit_f32(0.0))
         };
 

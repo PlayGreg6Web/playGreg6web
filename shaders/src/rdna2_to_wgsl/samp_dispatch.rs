@@ -320,7 +320,6 @@ impl IrEmitter {
         F: Fn(&mut Self, u8, u8) -> Handle<Expression>,
     {
         if !(self.stage == ShaderStage::Fragment
-            && !self.in_nonuniform_cf()
             && !layout.is_gather4
             && layout.compare_off.is_none()
             && !layout.is_zero_lod

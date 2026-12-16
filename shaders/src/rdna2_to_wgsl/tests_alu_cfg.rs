@@ -1034,7 +1034,8 @@ fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validatio
     );
     assert_naga_wgsl_valid(&out.wgsl);
 
-    // Fragment: `image_sample` inside a runtime-dynamic branch must use an explicit LOD.
+    // Fragment: `image_sample` inside a runtime-dynamic branch keeps implicit-LOD mipmaps via
+    // standard WGSL 1.0 `diagnostic(off, derivative_uniformity);` (never downgraded to level 0).
     let mut words = vec![
         enc_vintrp(0, 2, 0, 0, 0),
         enc_vintrp(1, 2, 0, 0, 1),
@@ -1049,11 +1050,16 @@ fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validatio
     let out = translate_as(&words, Rdna2StageOverride::Pixel);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert!(
-        out.wgsl.contains("textureSampleLevel("),
+        out.wgsl.contains("diagnostic(off, derivative_uniformity);"),
         "WGSL:\n{}",
         out.wgsl
     );
-    assert!(!out.wgsl.contains("textureSample("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("textureSample("), "WGSL:\n{}", out.wgsl);
+    assert!(
+        !out.wgsl.contains("textureSampleLevel("),
+        "WGSL:\n{}",
+        out.wgsl
+    );
     assert_naga_wgsl_valid(&out.wgsl);
 }
 

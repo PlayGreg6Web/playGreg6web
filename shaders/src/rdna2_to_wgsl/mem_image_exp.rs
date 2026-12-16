@@ -1820,8 +1820,10 @@ impl IrEmitter {
                 );
             }
 
-            let allow_implicit_deriv =
-                emitter.stage == ShaderStage::Fragment && !emitter.in_nonuniform_cf();
+            // Fragment modules emit `diagnostic(off, derivative_uniformity);`, so implicit-LOD
+            // `textureSample` / `textureSampleBias` / `textureSampleCompare` are valid in ALL
+            // fragment control flow; Vertex and Compute stages must still use explicit level-0.
+            let allow_implicit_deriv = emitter.stage == ShaderStage::Fragment;
             let hw_depth_compare = layout.compare_off.is_some() && tex_is_depth && samp_is_cmp;
 
             if tex_is_depth
@@ -1891,8 +1893,10 @@ impl IrEmitter {
                 let cmp_level = if layout.is_zero_lod
                     || layout.lod_off.is_some()
                     || layout.grad_off.is_some()
-                    || !allow_implicit_deriv
                 {
+                    SampleLevel::Zero
+                } else if !allow_implicit_deriv {
+                    emitter.fallback_stats.sample_lod0_downgrades += 1;
                     SampleLevel::Zero
                 } else {
                     SampleLevel::Auto
@@ -2002,11 +2006,13 @@ impl IrEmitter {
                         });
                         SampleLevel::Bias(clamped_bias)
                     } else {
+                        emitter.fallback_stats.sample_lod0_downgrades += 1;
                         SampleLevel::Exact(emitter.lit_f32(0.0))
                     }
                 } else if allow_implicit_deriv {
                     SampleLevel::Auto
                 } else {
+                    emitter.fallback_stats.sample_lod0_downgrades += 1;
                     SampleLevel::Exact(emitter.lit_f32(0.0))
                 };
 
@@ -2517,9 +2523,10 @@ impl IrEmitter {
         (local_idx, guard)
     }
 
-    /// Emit `if (exec_mask == 0u) { discard; }` in fragment shaders that track `exec_mask`,
-    /// marking subsequent control flow non-uniform per WGSL §16.4 so any later texture sample
-    /// avoids implicit derivatives.
+    /// Emit `if (exec_mask == 0u) { discard; }` in fragment shaders that track `exec_mask`.
+    /// WGSL `discard;` demotes invocations to helper invocations (matching D3D12/RDNA2 kill
+    /// semantics) and does NOT break derivative uniformity (`diagnostic(off, derivative_uniformity);`
+    /// is emitted for all fragment modules).
     pub(super) fn emit_fragment_exec_discard(&mut self) {
         if self.stage != ShaderStage::Fragment || self.exec_local.is_none() {
             return;
@@ -2534,7 +2541,6 @@ impl IrEmitter {
             accept,
             reject: naga::Block::new(),
         });
-        self.cf_nonuniform_return = true;
     }
 
     #[allow(clippy::too_many_arguments)]

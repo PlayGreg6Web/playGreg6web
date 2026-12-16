@@ -37,7 +37,7 @@ pub use self::analysis::{analyze_instructions, analyze_program};
 pub use self::classify::extract_mesh_metadata;
 pub use self::decode::{
     XBOX_SHADER_PREAMBLE_LEN, XBOX_SHADER_SHORT_PREAMBLE_LEN, decode_instruction, decode_program,
-    decode_program_limited, rdna2_code_start_offset,
+    decode_program_limited, detect_non_rdna2_container, rdna2_code_start_offset,
 };
 pub use self::format::{format_disasm, format_disasm_with_summary, to_json, to_json_with_disasm};
 pub use self::opcodes::{mimg_addr_vgpr, mimg_bvh_addr_vgpr_count};

@@ -4,16 +4,48 @@
 //! + `@builtin(position)` parity, and lossless `RGB9E5_SHAREDEXP` packing for 3-channel
 //! (`dmask=0x7`) float `image_store` writes to `r32uint`-aliased storage textures.
 
+use std::fmt::Write as _;
+
 use naga::{
     BinaryOperator, DerivativeAxis, DerivativeControl, Expression, Function, FunctionArgument,
     FunctionResult, Handle, Literal, MathFunction, Range, ScalarKind, Span, Statement, Type,
-    UnaryOperator,
+    UnaryOperator, VectorSize,
 };
 
 use crate::rdna2::{Rdna2SwizzleMode, decode_ds_swizzle_offset};
 
 use super::ir_state::IrEmitter;
 use super::isa_helpers::checked_vgpr_reg;
+
+/// Diagnostic counters for translation fallbacks that could otherwise hide degraded quality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TranslateFallbackStats {
+    /// Implicit-LOD / bias / compare texture samples downgraded to explicit level 0 (non-fragment stages).
+    pub sample_lod0_downgrades: usize,
+    /// DPP16/DPP8 instructions that fell back to self-lane (`raw_u`) because no cross-lane backend applied.
+    pub dpp_self_lane_fallbacks: usize,
+    /// Fragment `ds_swizzle_b32` instructions that fell back to self-lane (e.g. missing `@builtin(position)`).
+    pub swizzle_self_lane_fallbacks: usize,
+}
+
+impl TranslateFallbackStats {
+    #[inline]
+    pub const fn is_zero(self) -> bool {
+        self.sample_lod0_downgrades == 0
+            && self.dpp_self_lane_fallbacks == 0
+            && self.swizzle_self_lane_fallbacks == 0
+    }
+
+    pub(crate) fn write_json(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "  \"fallback_stats\": {{\"sample_lod0_downgrades\": {}, \"dpp_self_lane_fallbacks\": {}, \"swizzle_self_lane_fallbacks\": {}}},",
+            self.sample_lod0_downgrades,
+            self.dpp_self_lane_fallbacks,
+            self.swizzle_self_lane_fallbacks
+        );
+    }
+}
 
 const FN_PACK_RGB9E5: &str = "pg6_pack_rgb9e5";
 
@@ -46,31 +78,24 @@ pub(super) const fn decode_fragment_quad_swizzle(imm16: u16) -> Option<[u8; 4]> 
 }
 
 impl IrEmitter {
-    /// Lower a Fragment-stage intra-quad `ds_swizzle_b32` without `subgroups` using core
-    /// WebGPU 1.0 `dpdxFine` / `dpdyFine` and `@builtin(position)` quad parity.
+    /// Lower any 32-bit Fragment-stage intra-quad lane permutation (`lanes[q]` for `q in 0..4`)
+    /// without `subgroups` using core WebGPU 1.0 `dpdxFine` / `dpdyFine` and `@builtin(position)`
+    /// quad parity.
     ///
-    /// For a 2x2 pixel quad (`lane = (py << 1) | px`, `px = u32(frag_pos.x) & 1u`,
-    /// `py = u32(frag_pos.y) & 1u`), `dpdxFine(v)` equals `v1 - v0` (top row) / `v3 - v2`
-    /// (bottom row) and `dpdyFine(v)` equals `v2 - v0` (left col) / `v3 - v1` (right col):
-    /// - horizontal neighbor (`q ^ 1`): `v + select(dx, -dx, px != 0u)`
-    /// - vertical neighbor (`q ^ 2`): `v + select(dy, -dy, py != 0u)`
-    /// - diagonal neighbor (`q ^ 3`): `other_x + select(dy_ox, -dy_ox, py != 0u)` where
-    ///   `dy_ox = dpdyFine(other_x)`
+    /// Splits `val_u32` into two exact 16-bit integer lanes `vec2<f32>(f32(u & 0xFFFFu), f32(u >> 16u))`
+    /// before taking derivatives and repacks the result to `u32`. Because every integer in
+    /// `-65535..=+65535` is exact in IEEE-754 `f32`, this is 100% bit-exact for ALL 32-bit
+    /// bit patterns — including `f16` in low 16 bits (`0x0000XXXX`, which would otherwise flush
+    /// to zero as an `f32` subnormal under GPU FTZ!), packed `2xf16`, `f32` (including `NaN`/`Inf`/`-0.0`),
+    /// and integer registers.
     ///
-    /// Per WGSL §16.4 uniformity, derivatives are only emitted in uniform control flow
-    /// (`!self.in_nonuniform_cf()`); non-uniform control flow safely falls back to self-lane.
-    pub(super) fn translate_fragment_quad_swizzle(
+    /// Fragment modules emit `diagnostic(off, derivative_uniformity);`, so derivatives remain valid
+    /// in ALL fragment control flow (uniform, nested `if`/`loop`, and post-`discard`).
+    pub(super) fn emit_fragment_quad_perm_u32(
         &mut self,
-        offset0: u8,
-        offset1: u8,
-        addr: u8,
-        vdst: u8,
-    ) -> bool {
-        let imm16 = u16::from(offset0) | (u16::from(offset1) << 8);
-        let Some(lanes) = decode_fragment_quad_swizzle(imm16) else {
-            return false;
-        };
-        let val = self.load_vgpr_f32(addr);
+        val_u32: Handle<Expression>,
+        lanes: [u8; 4],
+    ) -> Option<Handle<Expression>> {
         let rels = [
             lanes[0] ^ 0,
             lanes[1] ^ 1,
@@ -78,17 +103,28 @@ impl IrEmitter {
             lanes[3] ^ 3,
         ];
         if rels == [0, 0, 0, 0] {
-            self.store_vgpr_f32(vdst, val);
-            return true;
+            return Some(val_u32);
         }
-        let Some(pos_arg) = self.frag_pos_arg else {
-            self.store_vgpr_f32(vdst, val);
-            return true;
-        };
-        if self.in_nonuniform_cf() {
-            self.store_vgpr_f32(vdst, val);
-            return true;
-        }
+        let pos_arg = self.frag_pos_arg?;
+
+        let mask16 = self.lit_u32(0xFFFF);
+        let sh16 = self.lit_u32(16);
+        let lo_u = self.emit_bin(BinaryOperator::And, val_u32, mask16);
+        let hi_u = self.emit_bin(BinaryOperator::ShiftRight, val_u32, sh16);
+        let lo_f = self.emit_expr(Expression::As {
+            expr: lo_u,
+            kind: ScalarKind::Float,
+            convert: Some(4),
+        });
+        let hi_f = self.emit_expr(Expression::As {
+            expr: hi_u,
+            kind: ScalarKind::Float,
+            convert: Some(4),
+        });
+        let val = self.emit_expr(Expression::Compose {
+            ty: self.types.vec2_f32_ty,
+            components: vec![lo_f, hi_f],
+        });
 
         let needs_x = rels.iter().any(|&r| r == 1 || r == 3);
         let needs_y = rels.iter().any(|&r| r == 2);
@@ -211,7 +247,65 @@ impl IrEmitter {
             self.emit_select(is_odd_y.unwrap(), bot, top)
         };
 
-        self.store_vgpr_f32(vdst, res);
+        let zero_f = self.lit_f32(0.0);
+        let max16_f = self.lit_f32(65535.0);
+        let zero_v = self.emit_expr(Expression::Splat {
+            size: VectorSize::Bi,
+            value: zero_f,
+        });
+        let max16_v = self.emit_expr(Expression::Splat {
+            size: VectorSize::Bi,
+            value: max16_f,
+        });
+        let clamped = self.emit_expr(Expression::Math {
+            fun: MathFunction::Clamp,
+            arg: res,
+            arg1: Some(zero_v),
+            arg2: Some(max16_v),
+            arg3: None,
+        });
+        let res_lo_f = self.emit_expr(Expression::AccessIndex {
+            base: clamped,
+            index: 0,
+        });
+        let res_hi_f = self.emit_expr(Expression::AccessIndex {
+            base: clamped,
+            index: 1,
+        });
+        let res_lo_u = self.emit_expr(Expression::As {
+            expr: res_lo_f,
+            kind: ScalarKind::Uint,
+            convert: Some(4),
+        });
+        let res_hi_u = self.emit_expr(Expression::As {
+            expr: res_hi_f,
+            kind: ScalarKind::Uint,
+            convert: Some(4),
+        });
+        let res_hi_sh = self.emit_bin(BinaryOperator::ShiftLeft, res_hi_u, sh16);
+        Some(self.emit_bin(BinaryOperator::InclusiveOr, res_lo_u, res_hi_sh))
+    }
+
+    /// Lower a Fragment-stage intra-quad `ds_swizzle_b32` without `subgroups` using core
+    /// WebGPU 1.0 `dpdxFine` / `dpdyFine` and `@builtin(position)` quad parity.
+    pub(super) fn translate_fragment_quad_swizzle(
+        &mut self,
+        offset0: u8,
+        offset1: u8,
+        addr: u8,
+        vdst: u8,
+    ) -> bool {
+        let imm16 = u16::from(offset0) | (u16::from(offset1) << 8);
+        let Some(lanes) = decode_fragment_quad_swizzle(imm16) else {
+            return false;
+        };
+        let raw_u = self.load_vgpr_offset_u32(addr, 0);
+        if let Some(res_u) = self.emit_fragment_quad_perm_u32(raw_u, lanes) {
+            self.store_vgpr_u32(vdst, res_u);
+        } else {
+            self.fallback_stats.swizzle_self_lane_fallbacks += 1;
+            self.store_vgpr_u32(vdst, raw_u);
+        }
         true
     }
 

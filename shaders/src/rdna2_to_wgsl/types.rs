@@ -1289,6 +1289,7 @@ pub struct Rdna2WgslOutput {
     /// `s_barrier`s skipped because their control flow is not proven workgroup-uniform
     /// (always 0 with [`Rdna2TranslateOptions::strict_barrier_uniformity`]).
     pub barriers_dropped: usize,
+    pub fallback_stats: super::frag_quad_rgb9e5::TranslateFallbackStats,
 }
 
 impl Rdna2WgslOutput {
@@ -1438,6 +1439,7 @@ impl Rdna2WgslOutput {
                 self.barriers_split, self.barriers_dropped
             );
         }
+        if !self.fallback_stats.is_zero() { self.fallback_stats.write_json(&mut out); }
 
         // binding_summary
         let bs = &self.binding_summary;
@@ -1486,6 +1488,7 @@ impl Rdna2WgslOutput {
 /// Errors produced during RDNA2 -> WGSL translation or Naga verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rdna2TranslateError {
+    InvalidInput(String),
     NagaValidation(String),
     WgslEmit(String),
     WgslParse(String),
@@ -1494,6 +1497,7 @@ pub enum Rdna2TranslateError {
 impl fmt::Display for Rdna2TranslateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidInput(msg) => write!(f, "invalid RDNA2 shader input: {msg}"),
             Self::NagaValidation(msg) => write!(f, "Naga WGSL validation failed: {msg}"),
             Self::WgslEmit(msg) => write!(f, "Naga WGSL emission failed: {msg}"),
             Self::WgslParse(msg) => write!(f, "Naga WGSL parse check failed: {msg}"),

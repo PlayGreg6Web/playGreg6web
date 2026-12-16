@@ -1053,20 +1053,43 @@ pub(super) fn resolve_fragment_inputs(
         if !reachable_inst.get(i).copied().unwrap_or(false) || inst.truncated {
             return false;
         }
-        let Rdna2Detail::Ds {
-            op,
-            offset0,
-            offset1,
-            ..
-        } = &inst.detail
-        else {
-            return false;
-        };
-        if ds_lds_op(*op) != Some(DsLdsOp::Swizzle) {
-            return false;
+        match &inst.detail {
+            Rdna2Detail::Ds {
+                op,
+                offset0,
+                offset1,
+                ..
+            } => {
+                if ds_lds_op(*op) != Some(DsLdsOp::Swizzle) {
+                    return false;
+                }
+                let imm16 = u16::from(*offset0) | (u16::from(*offset1) << 8);
+                decode_fragment_quad_swizzle(imm16).is_some_and(|lanes| lanes != [0, 1, 2, 3])
+            }
+            Rdna2Detail::Vop1 {
+                src0,
+                literal: Some(w1),
+                ..
+            }
+            | Rdna2Detail::Vop2 {
+                src0,
+                literal: Some(w1),
+                ..
+            }
+            | Rdna2Detail::Vopc {
+                src0,
+                literal: Some(w1),
+                ..
+            } if super::dpp::is_dpp_src0(*src0) => {
+                let lanes = if *src0 == 0xFA {
+                    super::dpp::decode_dpp16_fragment_quad(super::dpp::decode_dpp16(*w1).dpp_ctrl)
+                } else {
+                    super::dpp::decode_dpp8_fragment_quad(super::dpp::decode_dpp8(*src0, *w1).sel)
+                };
+                lanes.is_some_and(|l| l != [0, 1, 2, 3])
+            }
+            _ => false,
         }
-        let imm16 = u16::from(*offset0) | (u16::from(*offset1) << 8);
-        decode_fragment_quad_swizzle(imm16).is_some_and(|lanes| lanes != [0, 1, 2, 3])
     });
 
     let static_plan = FragInputPlan::from_filtered_seeds(seeds, live_in_mask);

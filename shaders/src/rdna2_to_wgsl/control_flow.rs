@@ -976,16 +976,10 @@ impl IrEmitter {
                     continuing: naga::Block::new(),
                     break_if: None,
                 });
-                // WGSL §15.1 / §16.4 (Tint + Naga): in Compute/Mesh, `CF_after` of a return-free
-                // `loop` reconverges and inherits `CF_start` uniformity (matching
-                // `wave_emul::ir_analysis::BarrierWalker`), so downstream top-level `pg6_wave_lds`
-                // DPP/permlane/readlane reductions and cross-warp LDS barriers stay valid. Any
-                // nested `return` (or fragment `discard`) already sets `cf_nonuniform_return`.
-                // In Fragment, keep conservatively marking post-loop CF non-uniform so implicit-
-                // derivative `textureSample` / `textureSampleBias` lower to `textureSampleLevel`.
-                if self.stage == ShaderStage::Fragment {
-                    self.cf_nonuniform_return = true;
-                }
+                // WGSL §15.1 / §16.4 (Tint + Naga): `CF_after` of a return-free `loop` reconverges
+                // and inherits `CF_start` uniformity (matching `wave_emul::ir_analysis::BarrierWalker`).
+                // Any nested `return` already sets `cf_nonuniform_return` for Compute/Mesh barriers;
+                // Fragment modules emit `diagnostic(off, derivative_uniformity);`.
             }
             StructuredNode::Breakable { body } => {
                 // Runs once from entry; afterwards only facts the body cannot change survive
@@ -1036,12 +1030,7 @@ impl IrEmitter {
                         continuing: naga::Block::new(),
                         break_if: None,
                     });
-                    // Like `StructuredNode::Loop`, a `Breakable` lowered as `Statement::Loop`
-                    // reconverges in Compute/Mesh unless a nested `return` set
-                    // `cf_nonuniform_return`; stay conservative for Fragment implicit derivatives.
-                    if self.stage == ShaderStage::Fragment {
-                        self.cf_nonuniform_return = true;
-                    }
+                    // Like `StructuredNode::Loop`, a return-free `Breakable` reconverges cleanly.
                 }
             }
             StructuredNode::SetSel(v) => {
@@ -1116,11 +1105,7 @@ impl IrEmitter {
                     exec_cfg,
                     exec_state,
                 );
-                // Like `StructuredNode::Loop`, a return-free `Dispatch` loop reconverges in
-                // Compute/Mesh; stay conservative for Fragment implicit derivatives.
-                if self.stage == ShaderStage::Fragment {
-                    self.cf_nonuniform_return = true;
-                }
+                // Like `StructuredNode::Loop`, a return-free `Dispatch` loop reconverges cleanly.
             }
         }
     }
