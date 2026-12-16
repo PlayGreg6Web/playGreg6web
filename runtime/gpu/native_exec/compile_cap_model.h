@@ -385,4 +385,90 @@ inline constexpr uint64_t effective_async_pipe_wait_ns(uint64_t allowance_ns, bo
     return allowance_ns < kAsyncPipeFirstWaitMaxNs ? allowance_ns : kAsyncPipeFirstWaitMaxNs;
 }
 
+// ---- Wave 12: Decoupled Warm/Small Fast-Lane vs. Cold-Giant DXC Lane ----
+// Cold >500 KiB DXC misses (and unverified >=256 KiB heavy compiles) MUST NEVER starve warm-cache
+// hits or small (<256 KiB) pipelines. Dawn's AsyncWorkerThreadPool has 2 worker threads:
+//   - Cold/unverified heavy/giant lane: capped at 1 in-flight (`kMaxColdHeavyLaneInflight = 1`)
+//     so Dawn's 2nd worker thread ALWAYS stays free for warm/small async pipelines, and gated
+//     below `cold_giant_gate_ceiling(gate_cap)` so reserved fast-lane slots stay open.
+//   - Warm/small fast-lane pool: reserved slots (`effective_fast_lane_cap_for_gate`) that cold
+//     giants can NEVER occupy, allowing <256 KiB pipelines and verified-warm pipelines of any
+//     size to drain even when cold giants + shader workers have filled the main `CompileGate`.
+inline constexpr uint64_t kFastLaneSmallBytes = 256u * 1024u;
+inline constexpr uint64_t kFastLanePrioritySmallBytes = 64u * 1024u;
+inline constexpr uint32_t kMaxColdHeavyLaneInflight = 1u;
+inline constexpr uint32_t kFastLaneReservedSlots = 2u;
+inline constexpr uint32_t kFastLaneMaxInflight = 4u;
+
+inline constexpr bool is_fast_lane_pipeline(uint64_t total_bytes, bool warm_cache, bool verified_warm) noexcept {
+    if (total_bytes < kFastLaneSmallBytes) return true;
+    return warm_cache && verified_warm;
+}
+
+inline constexpr bool is_cold_heavy_pipeline(uint64_t total_bytes, bool warm_cache, bool verified_warm,
+                                             uint64_t cold_defer_huge_bytes, uint64_t giant_bytes) noexcept {
+    const uint64_t threshold = cold_defer_huge_bytes < giant_bytes ? cold_defer_huge_bytes : giant_bytes;
+    if (total_bytes < threshold) return false;
+    return !(warm_cache && verified_warm);
+}
+
+inline constexpr uint32_t effective_fast_lane_cap(uint32_t gate_cap) noexcept {
+    if (gate_cap == 0u) return 0u;
+    if (gate_cap <= 2u) return 2u;
+    if (gate_cap <= 4u) return 3u;
+    return kFastLaneMaxInflight;
+}
+
+inline constexpr uint32_t effective_fast_lane_cap_for_gate(int64_t gate_inflight, uint32_t gate_cap) noexcept {
+    if (gate_cap == 0u) return 0u;
+    const uint32_t base = effective_fast_lane_cap(gate_cap);
+    if (gate_inflight >= static_cast<int64_t>(gate_cap)) {
+        return kFastLaneReservedSlots < base ? kFastLaneReservedSlots : base;
+    }
+    return base;
+}
+
+inline constexpr uint32_t cold_giant_gate_ceiling(uint32_t gate_cap) noexcept {
+    if (gate_cap == 0u) return 0u;
+    const uint32_t reserve = gate_cap < 4u ? 1u : kFastLaneReservedSlots;
+    return gate_cap > reserve ? (gate_cap - reserve) : 1u;
+}
+
+inline constexpr bool prewarm_has_compile_headroom_decoupled(int64_t gate_inflight, uint32_t gate_cap,
+                                                             int64_t compile_pending,
+                                                             int64_t allowed_shader_backlog,
+                                                             uint32_t cold_heavy_inflight) noexcept {
+    const int64_t ceiling = gate_cap > 0u ? static_cast<int64_t>(cold_giant_gate_ceiling(gate_cap))
+                                          : static_cast<int64_t>(kBrowserCompileBudget);
+    if (cold_heavy_inflight >= kMaxColdHeavyLaneInflight && gate_inflight >= ceiling) return false;
+    const int64_t base_limit =
+        gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
+    const int64_t pending_limit = base_limit + (allowed_shader_backlog > 0 ? allowed_shader_backlog : 0);
+    return gate_inflight < ceiling && compile_pending < pending_limit;
+}
+
+inline constexpr bool compile_slots_busy_decoupled(uint64_t bytes, bool warm_cache, bool verified_warm,
+                                                   int64_t gate_inflight, uint32_t gate_cap,
+                                                   uint32_t fast_lane_inflight, uint32_t cold_heavy_inflight,
+                                                   uint32_t async_pipe_cap, uint32_t async_inflight,
+                                                   uint32_t giant_inflight, uint32_t giant_cap,
+                                                   uint32_t huge_inflight, uint32_t huge_cap,
+                                                   uint64_t huge_bytes, uint64_t cold_defer_huge_bytes,
+                                                   uint64_t giant_bytes) noexcept {
+    if (is_fast_lane_pipeline(bytes, warm_cache, verified_warm)) {
+        const uint32_t fl_cap = effective_fast_lane_cap_for_gate(gate_inflight, gate_cap);
+        return fl_cap != 0u && fast_lane_inflight >= fl_cap;
+    }
+    if (is_cold_heavy_pipeline(bytes, warm_cache, verified_warm, cold_defer_huge_bytes, giant_bytes)) {
+        if (cold_heavy_inflight >= kMaxColdHeavyLaneInflight) return true;
+        const uint32_t ceiling = cold_giant_gate_ceiling(gate_cap);
+        if (ceiling != 0u && gate_inflight >= static_cast<int64_t>(ceiling)) return true;
+    }
+    if (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(gate_cap)) return true;
+    if (async_pipe_cap != 0u && async_inflight >= async_pipe_cap) return true;
+    if (bytes >= giant_bytes && giant_inflight >= giant_cap) return true;
+    if (bytes >= huge_bytes && huge_inflight >= huge_cap) return true;
+    return false;
+}
+
 }  // namespace playgta6::gpu::native_exec

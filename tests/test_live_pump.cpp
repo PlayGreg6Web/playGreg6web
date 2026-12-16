@@ -13,6 +13,7 @@
 #include "gpu/native_exec/compile_cap_model.h"
 #include "gpu/native_exec/journal_queue_model.h"
 #include "gpu/native_exec/live_pump.h"
+#include "gpu/native_exec/pipeline_compile_policy.h"
 #include "gpu/native_exec/pipeline_replay_model.h"
 
 namespace {
@@ -546,6 +547,141 @@ void test_replay_cross_pack_fallback_and_filter() {
     fs::remove_all(dir, ec);
 }
 
+void test_wave12_zero_skip_warm_pipeline_scheduling() {
+    constexpr uint64_t kH = 128u * 1024u, kC = 256u * 1024u, kG = 512u * 1024u;
+
+    // (a) Full cold-giant slots + oversubscribed g_gate (live-69: inflight=8 > cap=6) MUST NEVER
+    // starve warm/small (<256 KiB) mesh/lighting/fog/exposure/tonemap pipelines or verified-warm giants.
+    CHECK(is_fast_lane_pipeline(10u * 1024u, false, false));
+    CHECK(is_fast_lane_pipeline(180u * 1024u, true, false));
+    CHECK(is_fast_lane_pipeline(600u * 1024u, true, true));
+    CHECK(!is_fast_lane_pipeline(600u * 1024u, true, false));
+    CHECK(is_cold_heavy_pipeline(600u * 1024u, true, false, kC, kG));
+    CHECK(is_cold_heavy_pipeline(300u * 1024u, true, false, kC, kG));
+    CHECK(!is_cold_heavy_pipeline(600u * 1024u, true, true, kC, kG));
+    CHECK(!is_cold_heavy_pipeline(28u * 1024u, false, false, kC, kG));
+
+    // Even with g_gate=8 (cap=6), async=4 (cap=4), giant=2 (cap=2), cold_heavy=1 (cap=1),
+    // reserved fast-lane slots admit <256 KiB and verified-warm pipelines up to kFastLaneReservedSlots (2).
+    CHECK(!compile_slots_busy_decoupled(15u * 1024u, true, false, 8, 6u, 0u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(15u * 1024u, true, false, 8, 6u, 1u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(15u * 1024u, true, false, 8, 6u, 2u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
+    // Under normal gate occupancy (< cap=6), fast-lane expands up to kFastLaneMaxInflight (4).
+    CHECK(!compile_slots_busy_decoupled(180u * 1024u, true, true, 3, 6u, 3u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(180u * 1024u, true, true, 3, 6u, 4u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    // Cold unverified giant is blocked when 1 cold heavy is already in flight OR gate reached ceiling (4 of 6).
+    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, false, 3, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
+
+    // (b) Strictly per-pipeline-key is_recent_settle_fail() isolation:
+    // a cold giant failing settle NEVER suppresses unrelated warm pipelines, and two independent keys
+    // do not overwrite each other's settle-fail records.
+    PipeStarvationTracker tr;
+    const uint64_t giant_key = deferred_slot_track_key(true, 1001u);
+    const uint64_t mesh_key = deferred_slot_track_key(true, 2002u);
+    const uint64_t lighting_key = deferred_slot_track_key(false, 3003u);
+    tr.begin_frame(42u);
+    tr.note_settle_fail(giant_key, 42u, 10u, 20u);
+    CHECK(tr.is_recent_settle_fail(giant_key, 42u, 10u, 20u));
+    CHECK(!tr.is_recent_settle_fail(mesh_key, 42u, 10u, 20u));
+    CHECK(!tr.is_recent_settle_fail(lighting_key, 42u, 10u, 20u));
+    tr.note_settle_fail(lighting_key, 42u, 10u, 20u);
+    CHECK(tr.is_recent_settle_fail(giant_key, 42u, 10u, 20u));  // not clobbered by lighting_key
+    CHECK(tr.is_recent_settle_fail(lighting_key, 42u, 10u, 20u));
+    CHECK(!tr.is_recent_settle_fail(mesh_key, 42u, 10u, 20u));
+    tr.clear_settle_fail(lighting_key);
+    CHECK(tr.is_recent_settle_fail(giant_key, 42u, 10u, 20u));
+    CHECK(!tr.is_recent_settle_fail(lighting_key, 42u, 10u, 20u));
+    CHECK(!tr.is_recent_settle_fail(giant_key, 42u, 11u, 20u));  // gate completion invalidates
+    CHECK(!tr.is_recent_settle_fail(giant_key, 43u, 10u, 20u));  // next present invalidates
+
+    // (c) Capture-frame warm drain separated from cold-giant wait cap:
+    // 2 stuck cold giants burning 100% of kCaptureColdGiantFrameWaitMaxNs (3s) MUST NOT touch
+    // warm_spent_ns, so 1,000+ warm 2ms pipelines still get full CaptureSync drain without skips!
+    struct FakeBudget {
+        uint64_t normal = 0, prio = 0;
+        void charge(bool p, uint64_t ns) noexcept { (p ? prio : normal) += ns; }
+    } fb;
+    tr.begin_frame(70u);
+    for (int i = 0; i < 2; ++i) {
+        const auto d_cold = decide_pipe_wait_classified(
+            /*dump=*/true, false, /*is_cold_giant=*/true, tr.capture_budgets(), false, 0u, 500000000ull, true, 0u, 0u, 0u);
+        CHECK(d_cold.mode == PipeWaitMode::CaptureSync && !d_cold.sync_required);
+        CHECK(d_cold.wait_ns == kCaptureColdGiantPipeWaitMaxNs);
+        CHECK(d_cold.slot_wait_ns == kCaptureColdGiantSlotWaitMaxNs);
+        charge_wait_decision_classified(d_cold.mode, fb, tr, false, /*is_cold_giant=*/true, d_cold.wait_ns);
+    }
+    CHECK(tr.capture_cold_giant_spent_ns() == kCaptureColdGiantFrameWaitMaxNs);
+    CHECK(tr.capture_warm_spent_ns() == 0u);
+    // 3rd stuck cold giant fails fast (0 ns wait) instead of stalling capture frame.
+    const auto d_cold3 = decide_pipe_wait_classified(true, false, true, tr.capture_budgets(), false, 0u, 500000000ull, true, 0u, 0u, 0u);
+    CHECK(d_cold3.mode == PipeWaitMode::Normal && d_cold3.wait_ns == 0u && !d_cold3.sync_required);
+    // Meanwhile 1,000 warm 2ms pipelines ALL get full CaptureSync drain (2s total < 12s budget)!
+    for (int i = 0; i < 1000; ++i) {
+        const auto d_warm = decide_pipe_wait_classified(true, false, /*is_cold_giant=*/false, tr.capture_budgets(), true, 0u, 500000000ull, true, 0u, 0u, 0u);
+        CHECK(d_warm.mode == PipeWaitMode::CaptureSync && d_warm.sync_required && d_warm.wait_ns > 0u);
+        charge_wait_decision_classified(d_warm.mode, fb, tr, true, /*is_cold_giant=*/false, 2ull * 1000000ull);
+    }
+    CHECK(tr.capture_warm_spent_ns() == 2000ull * 1000000ull);
+    CHECK(tr.capture_warm_spent_ns() < kCaptureWarmFrameWaitMaxNs);
+
+    // (d) TDR-safe fast-sync: tiny hot mesh shaders (<=64 KiB) and verified-warm >96 KiB lighting/fog
+    // shaders fast-sync even after cold arrivals burn 100% of cold fast-sync budget; unverified cold
+    // giants (>=256 KiB / >=512 KiB) NEVER fast-sync; slow-miss backoff drops >64 KiB back to async.
+    CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 15u * 1024u, /*warm=*/true, false, true,
+                                     false, 1u, 1u, 8, 6u, /*cold_spent=*/kWarmColdFastSyncFrameBudgetNs, 0u, 0u,
+                                     kFastSyncFrameBudgetNs, kH));
+    CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 180u * 1024u, /*warm=*/true, /*vw=*/true,
+                                     true, false, 1u, 1u, 8, 6u, kWarmColdFastSyncFrameBudgetNs, 0u, 0u,
+                                     kFastSyncFrameBudgetNs, kH));
+    CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 580u * 1024u, /*warm=*/true, /*vw=*/true,
+                                     /*shaders_ready=*/true, false, 1u, 1u, 8, 6u, 0u, 0u, 0u, 0u, kH));
+    // Unverified >=256 KiB / >=512 KiB cold giant NEVER fast-syncs (even on capture frame!).
+    CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, /*capture=*/true, 580u * 1024u, true,
+                                      /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+    CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, /*capture=*/true, 300u * 1024u, true,
+                                      /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+    // Slow-miss backoff disables >64 KiB sync while keeping tiny <=64 KiB mesh compute fast-sync alive.
+    CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 180u * 1024u, true, true, true,
+                                      /*slow_miss_backoff=*/true, 1u, 1u, 6, 6u, 0u, 0u, 0u, 0u, kH));
+    CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 28u * 1024u, true, false, true,
+                                     /*slow_miss_backoff=*/true, 1u, 1u, 6, 6u, 0u, 0u, 0u, 0u, kH));
+
+    // (e) Priority ordering: small mesh compute (<=64 KiB) & warm deferred lighting/tonemap sort ahead
+    // of 140 unverified cold giants in BOTH hot and cold deferred queues.
+    std::vector<DeferredCand> hot_q;
+    for (uint32_t i = 1; i <= 140; ++i) hot_q.push_back({600u * 1024u, 50u, true, i, 0u, false, false, false});
+    hot_q.push_back({15u * 1024u, 1u, true, 500u, 0u, /*mesh=*/true, false, false});       // tiny mesh compute
+    hot_q.push_back({40u * 1024u, 1u, false, 501u, 0u, false, /*fullscreen=*/true, true}); // tonemap fullscreen
+    hot_q.push_back({320u * 1024u, 20u, false, 502u, 0u, false, true, /*vw=*/true});       // warm deferred lighting
+    sort_deferred_candidates_v2(hot_q, /*want_hot=*/true, /*warm_cache=*/true, kH);
+    CHECK(hot_q[0].id == 500u);  // tiny mesh compute FIRST
+    CHECK(hot_q[1].id == 501u);  // fullscreen tonemap SECOND
+    CHECK(hot_q[2].id == 502u);  // warm deferred lighting THIRD (ahead of all 140 cold giants!)
+    CHECK(hot_q[3].id <= 140u);
+
+    std::vector<DeferredCand> cold_q;
+    for (uint32_t i = 1; i <= 140; ++i) cold_q.push_back({600u * 1024u, 0u, true, i, 0u, false, false, false});
+    cold_q.push_back({28u * 1024u, 0u, true, 600u, 0u, true, false, false});
+    cold_q.push_back({180u * 1024u, 0u, false, 601u, 0u, false, true, true});
+    sort_deferred_candidates_v2(cold_q, /*want_hot=*/false, /*warm_cache=*/true, kH);
+    CHECK(cold_q[0].id == 600u);  // small mesh compute beats all 140 cold giants
+    CHECK(cold_q[1].id == 601u);  // medium warm lighting beats all 140 cold giants
+
+    // (f) ExecLaneCounters resets cleanly on device recovery without touching old shared_ptrs.
+    ExecLaneCounters lanes;
+    int dev1 = 1, dev2 = 2;
+    CHECK(lanes.ensure(&dev1, 0u));
+    auto old_fl = lanes.fast_lane;
+    old_fl->fetch_add(2u);
+    CHECK(lanes.fast_lane_count() == 2u);
+    CHECK(lanes.ensure(&dev2, 1u));
+    CHECK(lanes.fast_lane_count() == 0u);
+    old_fl->fetch_sub(2u);  // late callback from lost dev1 does not corrupt dev2
+    CHECK(lanes.fast_lane_count() == 0u);
+}
+
 int main() {
     test_order_and_threads();
     test_backpressure_blocks_and_counts();
@@ -562,6 +698,7 @@ int main() {
     test_journal_queue_fence();
     test_low_backlog_and_prewarm_compile_policies();
     test_replay_cross_pack_fallback_and_filter();
+    test_wave12_zero_skip_warm_pipeline_scheduling();
     if (g_failures == 0) std::printf("test_live_pump: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

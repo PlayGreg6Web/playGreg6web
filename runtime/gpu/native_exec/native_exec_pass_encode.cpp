@@ -2,6 +2,7 @@
 #include "gpu/native_exec/native_executor_encoder.h"
 #include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/cube_array_pack.h"
+#include "gpu/native_exec/pipeline_compile_policy.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -14,16 +15,9 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
 @group(0) @binding(3) var<storage, read> slots: array<u32>;
 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= arrayLength(&entries)) { return; }
-  let e = entries[id.x];
-  var lo = 0u;
-  var hi = 0u;
+  let e = entries[id.x]; var lo = 0u; var hi = 0u;
   if ((e.flags & 1u) == 0u) { lo = results[e.dst].x; hi = results[e.dst].y; }
-  for (var i = 0u; i < e.count; i++) {
-let v = pool[slots[e.first + i]];
-let s = lo + v.x;
-hi = hi + v.y + select(0u, 1u, s < lo);
-lo = s;
-  }
+  for (var i = 0u; i < e.count; i++) { let v = pool[slots[e.first + i]]; let s = lo + v.x; hi = hi + v.y + select(0u, 1u, s < lo); lo = s; }
   if ((e.flags & 2u) != 0u) { lo = select(0u, 1u, lo != 0u || hi != 0u); hi = 0u; }
   results[e.dst] = vec2<u32>(lo, hi);
 }
@@ -252,6 +246,18 @@ wgpu::Texture NativeExecutor::Impl::attachment_proxy(uint8_t format, uint8_t vie
 }
 
 void NativeExecutor::Impl::run_cmd(Encoder& e, const PassCmd& cmd) {
+    if (e.idx == 0 && e.cmds && (!deferred_render.empty() || !deferred_compute.empty()) &&
+        (dump_wanted_now() || scheduled_capture_frame_active(options.screenshot_at, frame_count, scene_entered, scene_frames_seen, kSceneFrameBit))) {
+        auto sz = [](const ShaderRef& s) -> uint64_t { return !s ? 0u : (s->worker_code_bytes ? s->worker_code_bytes : s->code.size()); };
+        auto kick = [&](const ShaderRef& s) { return use_shader_workers && shader_on_worker(s, /*priority=*/true); };
+        prekick_capture_frame_warm_pipelines(*e.cmds, kMaxShaderWorkerBacklog, [&](const PassCmd& c) -> bool {
+            if (const auto* sp = std::get_if<SetPipelineCmd>(&c)) return prekick_capture_deferred_slot(deferred_render, sp->id, sz, kick);
+            if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) return prekick_capture_deferred_slot(deferred_compute, sc->id, sz, kick);
+            return false;
+        });
+        deferred_pump_dirty = true;
+        pump_deferred();
+    }
     const uint64_t t0 = now_ns();
     run_cmd_body(e, cmd);
     const size_t k = cmd.index();

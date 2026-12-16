@@ -4,8 +4,10 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -51,6 +53,26 @@ inline constexpr uint64_t kWarmFastSyncFrameBudgetNs = 400ull * 1000000ull;
 inline constexpr uint64_t kWarmFastSyncHotMaxBytes = 96ull * 1024ull;
 inline constexpr uint64_t kWarmFastSyncColdMaxBytes = 48ull * 1024ull;
 
+// Wave 12: Separate warm fast-sync budgets (cold arrivals vs. hot draws/dispatches vs. capture)
+// and TDR-safe slow-miss backoff so cold arrivals never starve hot mesh/lighting/tonemap shaders,
+// while unverified >= 256 KiB / >= 512 KiB cold giants NEVER run synchronously.
+inline constexpr uint64_t kWarmColdFastSyncFrameBudgetNs = 200ull * 1000000ull;
+inline constexpr uint64_t kWarmHotFastSyncFrameBudgetNs = 1500ull * 1000000ull;
+inline constexpr uint64_t kWarmFastSyncSlowMissNs = 250ull * 1000000ull;
+inline constexpr uint64_t kWarmSmallShaderWaitNs = 500ull * 1000000ull;
+inline constexpr uint64_t kWarmVerifiedFastSyncMaxBytes = 2ull * 1024ull * 1024ull;
+
+// Wave 12: Separated capture-frame budgets (cold giants vs. warm/small drain).
+// Worst-case combined (3 s + 12 s = 15 s) stays safely below the 30 s guest render-thread watchdog.
+inline constexpr uint64_t kCaptureColdGiantSlotWaitMaxNs = 500ull * 1000000ull;
+inline constexpr uint64_t kCaptureColdGiantPipeWaitMaxNs = 1500ull * 1000000ull;
+inline constexpr uint64_t kCaptureColdGiantFrameWaitMaxNs = 3000ull * 1000000ull;
+inline constexpr uint64_t kScreenshotColdGiantFrameWaitMaxNs = 2000ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmSlotWaitMaxNs = 500ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmPipeWaitMaxNs = 2000ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmFrameWaitMaxNs = 12000ull * 1000000ull;
+inline constexpr uint64_t kScreenshotWarmFrameWaitMaxNs = 8000ull * 1000000ull;
+
 // Single source of truth for BOTH pipeline arrival (`create_*_pipeline2`) AND build (`build_*_pipeline2` /
 // `settle_budgeted`): guarantees arrival never bypasses `compile_gated()` only for `build_*_pipeline2` to
 // flip `fast_sync` to false and flood `g_gate` with ungated async compiles.
@@ -62,6 +84,47 @@ inline constexpr bool fast_sync_allowed_now(bool async_pipelines, bool replaying
     if (!async_pipelines || replaying) return false;
     if (!synthetic && normal_pipe_budget_spent_ns >= fast_sync_frame_budget_ns) return false;
     return should_fast_sync_for_state(synthetic, hot, total_bytes, huge_bytes, huge_inflight, gate_inflight, gate_cap);
+}
+
+// Wave 12: Decoupled fast-sync policy with separate cold/hot/capture budgets and TDR-safe giant guard.
+// Unverified >= 256 KiB heavy/giant compiles NEVER fast-sync; tiny/small (<= 64 KiB) hot mesh/world
+// shaders and verified-warm pipelines (even > 96 KiB when warm & shaders ready) resolve immediately
+// without sitting behind cold giants in Dawn's 2-thread async FIFO.
+inline constexpr bool should_fast_sync_decoupled(
+    bool async_pipelines, bool replaying, bool synthetic, bool hot, bool capture_frame,
+    uint64_t total_bytes, bool warm_cache, bool verified_warm, bool shaders_ready,
+    bool slow_miss_backoff, uint32_t huge_inflight, uint32_t cold_heavy_inflight,
+    int64_t gate_inflight, uint32_t gate_cap,
+    uint64_t cold_fast_sync_spent_ns, uint64_t hot_fast_sync_spent_ns,
+    uint64_t capture_warm_spent_ns, uint64_t normal_pipe_budget_spent_ns,
+    uint64_t huge_bytes) noexcept {
+    if (!async_pipelines || replaying) return false;
+    if (synthetic) {
+        return should_fast_sync_for_state(true, hot, total_bytes, huge_bytes, huge_inflight, gate_inflight, gate_cap);
+    }
+    if (total_bytes >= kFastLaneSmallBytes && !(warm_cache && verified_warm && shaders_ready && !slow_miss_backoff)) {
+        return false;
+    }
+    if (hot) {
+        const uint64_t budget = capture_frame ? kCaptureWarmFrameWaitMaxNs : kWarmHotFastSyncFrameBudgetNs;
+        const uint64_t spent = capture_frame ? capture_warm_spent_ns : hot_fast_sync_spent_ns;
+        if (spent >= budget) return false;
+        if (total_bytes <= kFastLanePrioritySmallBytes) {
+            return warm_cache || capture_frame || huge_inflight > 0u || cold_heavy_inflight > 0u ||
+                   (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(cold_giant_gate_ceiling(gate_cap)));
+        }
+        if (total_bytes < kFastLaneSmallBytes) {
+            return warm_cache && !slow_miss_backoff && (verified_warm || shaders_ready || capture_frame);
+        }
+        return warm_cache && verified_warm && shaders_ready && !slow_miss_backoff &&
+               total_bytes <= kWarmVerifiedFastSyncMaxBytes;
+    }
+    if (warm_cache && !slow_miss_backoff && cold_fast_sync_spent_ns < kWarmColdFastSyncFrameBudgetNs) {
+        if (total_bytes <= kWarmFastSyncColdMaxBytes) return true;
+        if (verified_warm && shaders_ready && total_bytes <= kFastLanePrioritySmallBytes) return true;
+    }
+    return fast_sync_allowed_now(async_pipelines, replaying, false, false, total_bytes, huge_bytes, huge_inflight,
+                                 gate_inflight, gate_cap, normal_pipe_budget_spent_ns);
 }
 
 // True once Dawn's persistent blob cache has proven >= 85% hits over >= 32 lookups.
@@ -235,8 +298,69 @@ inline PipeWaitDecision decide_pipe_wait(bool dump_active, bool screenshot_activ
     return d;
 }
 
+struct CaptureBudgetState {
+    uint64_t warm_spent_ns = 0;
+    uint64_t cold_giant_spent_ns = 0;
+};
+
+// Wave 12: Capture-frame wait decision separating the cold-giant wait cap from the warm/small
+// pipeline drain budget so 2 stuck cold giants can NEVER burn the capture budget and cascade-drop
+// 1,000+ warm 2 ms mesh/G-buffer/lighting/fog/exposure/tonemap pipelines.
+inline PipeWaitDecision decide_pipe_wait_classified(bool dump_active, bool screenshot_active, bool is_cold_giant,
+                                                    const CaptureBudgetState& capture_budgets, bool priority_slot,
+                                                    uint64_t allowance_ns, uint64_t frame_spent_ns, bool others_waiting,
+                                                    uint32_t prior_timeouts, uint32_t skipped_frames,
+                                                    uint64_t rescue_frame_spent_ns) noexcept {
+    PipeWaitDecision d{};
+    const bool wait_explicitly_disabled = (allowance_ns == 0u && frame_spent_ns == 0u);
+    if (dump_active) {
+        if (is_cold_giant) {
+            if (capture_budgets.cold_giant_spent_ns < kCaptureColdGiantFrameWaitMaxNs) {
+                const uint64_t rem = kCaptureColdGiantFrameWaitMaxNs - capture_budgets.cold_giant_spent_ns;
+                d.mode = PipeWaitMode::CaptureSync;
+                d.wait_ns = std::min(kCaptureColdGiantPipeWaitMaxNs, rem);
+                d.slot_wait_ns = std::min(kCaptureColdGiantSlotWaitMaxNs, d.wait_ns);
+                d.sync_required = false;
+                return d;
+            }
+            return d;  // cold-giant capture cap exhausted: fail fast without stalling warm pipelines
+        }
+        if (capture_budgets.warm_spent_ns < kCaptureWarmFrameWaitMaxNs) {
+            const uint64_t rem = kCaptureWarmFrameWaitMaxNs - capture_budgets.warm_spent_ns;
+            d.mode = PipeWaitMode::CaptureSync;
+            d.wait_ns = std::min(kCaptureWarmPipeWaitMaxNs, rem);
+            d.slot_wait_ns = std::min(kCaptureWarmSlotWaitMaxNs, d.wait_ns);
+            d.sync_required = true;
+            return d;
+        }
+    }
+    if (screenshot_active && !wait_explicitly_disabled) {
+        if (is_cold_giant) {
+            if (capture_budgets.cold_giant_spent_ns < kScreenshotColdGiantFrameWaitMaxNs) {
+                const uint64_t rem = kScreenshotColdGiantFrameWaitMaxNs - capture_budgets.cold_giant_spent_ns;
+                d.mode = PipeWaitMode::ScreenshotSync;
+                d.wait_ns = std::min(kCaptureColdGiantPipeWaitMaxNs, rem);
+                d.slot_wait_ns = std::min(kCaptureColdGiantSlotWaitMaxNs, d.wait_ns);
+                d.sync_required = false;
+                return d;
+            }
+            return d;
+        }
+        if (capture_budgets.warm_spent_ns < kScreenshotWarmFrameWaitMaxNs) {
+            const uint64_t rem = kScreenshotWarmFrameWaitMaxNs - capture_budgets.warm_spent_ns;
+            d.mode = PipeWaitMode::ScreenshotSync;
+            d.wait_ns = std::min(kCaptureWarmPipeWaitMaxNs, rem);
+            d.slot_wait_ns = std::min(kCaptureWarmSlotWaitMaxNs, d.wait_ns);
+            d.sync_required = true;
+            return d;
+        }
+    }
+    return decide_pipe_wait(false, false, 0u, priority_slot, allowance_ns, frame_spent_ns, others_waiting,
+                            prior_timeouts, skipped_frames, rescue_frame_spent_ns);
+}
+
 // Bounded executor-thread tracker of how many distinct presents a pending/deferred pipeline has
-// been skipped on, plus per-frame rescue / screenshot sync budgets.
+// been skipped on, plus per-key settle-fail isolation and per-frame rescue / capture / fast-sync budgets.
 class PipeStarvationTracker {
 public:
     static constexpr size_t kMaxEntries = 4096u;
@@ -245,6 +369,9 @@ public:
         uint64_t last_skip_present = UINT64_MAX;
         uint32_t skipped_frames = 0u;
         uint8_t wait_timeouts = 0u;
+        uint64_t fail_present = UINT64_MAX;
+        uint64_t fail_ended = 0u;
+        uint64_t fail_completed = 0u;
     };
 
     void begin_frame(uint64_t present_index) noexcept {
@@ -252,30 +379,41 @@ public:
             cur_present_ = present_index;
             rescue_spent_ns_ = 0u;
             screenshot_spent_ns_ = 0u;
+            capture_warm_spent_ns_ = 0u;
+            capture_cold_giant_spent_ns_ = 0u;
             fast_sync_spent_ns_ = 0u;
-            last_fail_key_ = UINT64_MAX;
+            cold_fast_sync_spent_ns_ = 0u;
+            hot_fast_sync_spent_ns_ = 0u;
+            slow_miss_backoff_ = false;
         }
     }
 
-    // Suppresses back-to-back duplicate `settle_budgeted()` sleeps when `SetPipeline` /
-    // `SetComputePipeline` calls `settle_budgeted()` and then `resolve_budgeted()` -> `await_pipe()`
-    // immediately retries the exact same still-deferred slot with zero intervening completions.
+    // Strictly per-pipeline-key settle-fail suppression: prevents duplicate back-to-back sleeps on
+    // the exact same still-deferred key while NEVER suppressing unrelated warm pipelines when a
+    // different giant timed out.
     void note_settle_fail(uint64_t key, uint64_t present_index, uint64_t gate_ended,
-                          uint64_t workers_completed) noexcept {
-        last_fail_key_ = key;
-        last_fail_present_ = present_index;
-        last_fail_ended_ = gate_ended;
-        last_fail_completed_ = workers_completed;
+                          uint64_t workers_completed) {
+        if (entries_.size() >= kMaxEntries && entries_.find(key) == entries_.end()) {
+            entries_.clear();
+        }
+        Record& r = entries_[key];
+        r.fail_present = present_index;
+        r.fail_ended = gate_ended;
+        r.fail_completed = workers_completed;
     }
 
     void clear_settle_fail(uint64_t key) noexcept {
-        if (last_fail_key_ == key) last_fail_key_ = UINT64_MAX;
+        auto it = entries_.find(key);
+        if (it != entries_.end()) it->second.fail_present = UINT64_MAX;
     }
 
     bool is_recent_settle_fail(uint64_t key, uint64_t present_index, uint64_t gate_ended,
                                uint64_t workers_completed) const noexcept {
-        return last_fail_key_ == key && last_fail_present_ == present_index && last_fail_ended_ == gate_ended &&
-               last_fail_completed_ == workers_completed;
+        auto it = entries_.find(key);
+        if (it == entries_.end()) return false;
+        const Record& r = it->second;
+        return r.fail_present == present_index && r.fail_ended == gate_ended &&
+               r.fail_completed == workers_completed;
     }
 
     uint32_t skipped_frames(uint64_t key) const noexcept {
@@ -314,27 +452,55 @@ public:
         entries_.clear();
         rescue_spent_ns_ = 0u;
         screenshot_spent_ns_ = 0u;
+        capture_warm_spent_ns_ = 0u;
+        capture_cold_giant_spent_ns_ = 0u;
         fast_sync_spent_ns_ = 0u;
-        last_fail_key_ = UINT64_MAX;
+        cold_fast_sync_spent_ns_ = 0u;
+        hot_fast_sync_spent_ns_ = 0u;
+        slow_miss_backoff_ = false;
     }
 
     void charge_rescue(uint64_t ns) noexcept { rescue_spent_ns_ += ns; }
     void charge_screenshot(uint64_t ns) noexcept { screenshot_spent_ns_ += ns; }
+    void charge_capture_warm(uint64_t ns) noexcept {
+        capture_warm_spent_ns_ += ns;
+        screenshot_spent_ns_ += ns;
+    }
+    void charge_capture_cold_giant(uint64_t ns) noexcept { capture_cold_giant_spent_ns_ += ns; }
     void charge_fast_sync(uint64_t ns) noexcept { fast_sync_spent_ns_ += ns; }
+    void charge_cold_fast_sync(uint64_t ns) noexcept {
+        cold_fast_sync_spent_ns_ += ns;
+        fast_sync_spent_ns_ += ns;
+    }
+    void charge_hot_fast_sync(uint64_t ns) noexcept {
+        hot_fast_sync_spent_ns_ += ns;
+        fast_sync_spent_ns_ += ns;
+    }
+    void note_slow_miss() noexcept { slow_miss_backoff_ = true; }
+
     uint64_t rescue_spent_ns() const noexcept { return rescue_spent_ns_; }
     uint64_t screenshot_spent_ns() const noexcept { return screenshot_spent_ns_; }
+    uint64_t capture_warm_spent_ns() const noexcept { return capture_warm_spent_ns_; }
+    uint64_t capture_cold_giant_spent_ns() const noexcept { return capture_cold_giant_spent_ns_; }
+    CaptureBudgetState capture_budgets() const noexcept {
+        return CaptureBudgetState{capture_warm_spent_ns_, capture_cold_giant_spent_ns_};
+    }
     uint64_t fast_sync_spent_ns() const noexcept { return fast_sync_spent_ns_; }
+    uint64_t cold_fast_sync_spent_ns() const noexcept { return cold_fast_sync_spent_ns_; }
+    uint64_t hot_fast_sync_spent_ns() const noexcept { return hot_fast_sync_spent_ns_; }
+    bool slow_miss_backoff() const noexcept { return slow_miss_backoff_; }
 
 private:
     std::unordered_map<uint64_t, Record> entries_;
     uint64_t cur_present_ = UINT64_MAX;
     uint64_t rescue_spent_ns_ = 0u;
     uint64_t screenshot_spent_ns_ = 0u;
+    uint64_t capture_warm_spent_ns_ = 0u;
+    uint64_t capture_cold_giant_spent_ns_ = 0u;
     uint64_t fast_sync_spent_ns_ = 0u;
-    uint64_t last_fail_key_ = UINT64_MAX;
-    uint64_t last_fail_present_ = UINT64_MAX;
-    uint64_t last_fail_ended_ = 0u;
-    uint64_t last_fail_completed_ = 0u;
+    uint64_t cold_fast_sync_spent_ns_ = 0u;
+    uint64_t hot_fast_sync_spent_ns_ = 0u;
+    bool slow_miss_backoff_ = false;
 };
 
 // Stable tracking key for an AsyncSlot: deferred slots key by (compute, deferred_id);
@@ -365,6 +531,19 @@ inline void charge_wait_decision(PipeWaitMode mode, Budget& pipe_budget, PipeSta
     if (mode == PipeWaitMode::Normal) pipe_budget.charge(priority_slot, dt);
     else if (mode == PipeWaitMode::ScreenshotSync || mode == PipeWaitMode::CaptureSync) tracker.charge_screenshot(dt);
     else if (mode == PipeWaitMode::StarvationRescue) tracker.charge_rescue(dt);
+}
+
+template <class Budget>
+inline void charge_wait_decision_classified(PipeWaitMode mode, Budget& pipe_budget, PipeStarvationTracker& tracker,
+                                            bool priority_slot, bool is_cold_giant, uint64_t dt) noexcept {
+    if (mode == PipeWaitMode::Normal) {
+        pipe_budget.charge(priority_slot, dt);
+    } else if (mode == PipeWaitMode::ScreenshotSync || mode == PipeWaitMode::CaptureSync) {
+        if (is_cold_giant) tracker.charge_capture_cold_giant(dt);
+        else tracker.charge_capture_warm(dt);
+    } else if (mode == PipeWaitMode::StarvationRescue) {
+        tracker.charge_rescue(dt);
+    }
 }
 
 // Deadlock-free bounded sliced wait loop: runs `step(slice_ns)` until `done()`, `stop()`,
@@ -420,6 +599,60 @@ struct DeferredCand {
     bool compute = false;
     uint32_t id = 0;
     uint32_t skipped_frames = 0;
+    bool mesh_output = false;
+    bool fullscreen = false;
+    bool verified_warm = false;
+};
+
+struct PendingPipeMeta {
+    uint64_t total_bytes = 0;
+    bool cold_heavy = false;
+    bool fast_lane = false;
+    bool verified_warm = false;
+};
+
+class PendingPipeMetaTable {
+public:
+    static constexpr size_t kMaxEntries = 8192u;
+    void put(const void* key, PendingPipeMeta m) {
+        if (!key) return;
+        if (map_.size() >= kMaxEntries && map_.find(key) == map_.end()) map_.clear();
+        map_[key] = m;
+    }
+    const PendingPipeMeta* find(const void* key) const noexcept {
+        if (!key) return nullptr;
+        auto it = map_.find(key);
+        return it != map_.end() ? &it->second : nullptr;
+    }
+    void erase(const void* key) noexcept {
+        if (key) map_.erase(key);
+    }
+    void clear() noexcept { map_.clear(); }
+    size_t size() const noexcept { return map_.size(); }
+
+private:
+    std::unordered_map<const void*, PendingPipeMeta> map_;
+};
+
+class WarmProvenanceCache {
+public:
+    static constexpr size_t kMaxEntries = 4096u;
+    template <class ProbeFn>
+    bool check(uint64_t hash, ProbeFn&& probe) {
+        if (hash == 0u) return true;
+        auto it = cache_.find(hash);
+        if (it != cache_.end()) return it->second;
+        const bool ok = probe(hash);
+        if (ok) {  // cache positive warm-list hits; unverified hashes may become prewarmed later
+            if (cache_.size() >= kMaxEntries) cache_.clear();
+            cache_[hash] = true;
+        }
+        return ok;
+    }
+    void clear() noexcept { cache_.clear(); }
+
+private:
+    std::unordered_map<uint64_t, bool> cache_;
 };
 
 // Starvation-aware hot candidate band:
@@ -467,6 +700,122 @@ inline void sort_deferred_candidates(std::vector<DeferredCand>& cands, bool want
         if (a.compute != b.compute) return a.compute < b.compute;
         return a.id < b.id;
     });
+}
+
+// Wave 12 priority ordering:
+//   Hot:
+//     0: Small priority/mesh/compute shaders (<= 64 KiB, mesh_output || fullscreen || compute)
+//     1: Critically starved (> 2 frames) fast-lane pipelines (< 256 KiB or warm+verified)
+//     2: Remaining Tier-0 small shaders (< 128 KiB)
+//     3: Medium / verified-warm world/lighting/fog/exposure/tonemap fast-lane pipelines
+//     4: Critically starved (> 2 frames) cold heavy/giant shaders
+//     5: Starved (2 frames) cold heavy/giant shaders
+//     6: Unverified cold heavy/giant shaders (always LAST)
+//   Cold:
+//     0: Small <= 64 KiB (mesh/fullscreen first, then shortest)
+//     1: Medium < 256 KiB or verified-warm fast-lane (shortest first)
+//     2: Cold heavy/giant >= 256 KiB (always LAST, never blocking small/warm shaders)
+inline constexpr int deferred_hot_priority_band(const DeferredCand& c, bool warm_cache, uint64_t huge_bytes) noexcept {
+    if (c.bytes <= kFastLanePrioritySmallBytes && (c.mesh_output || c.fullscreen || c.compute)) return 0;
+    const bool fast_lane = is_fast_lane_pipeline(c.bytes, warm_cache, c.verified_warm);
+    if (fast_lane && c.skipped_frames > kStarvationSkipFrameThreshold) return 1;
+    if (c.bytes < huge_bytes) return 2;
+    if (fast_lane) return 3;
+    if (c.skipped_frames > kStarvationSkipFrameThreshold) return 4;
+    if (c.skipped_frames >= kStarvationSkipFrameThreshold) return 5;
+    return 6;
+}
+
+inline constexpr bool deferred_hot_precedes_priority(const DeferredCand& a, const DeferredCand& b, bool warm_cache,
+                                                     uint64_t huge_bytes) noexcept {
+    const int ba = deferred_hot_priority_band(a, warm_cache, huge_bytes);
+    const int bb = deferred_hot_priority_band(b, warm_cache, huge_bytes);
+    if (ba != bb) return ba < bb;
+    const bool pa = a.mesh_output || a.fullscreen;
+    const bool pb = b.mesh_output || b.fullscreen;
+    if ((ba == 0 || ba == 2 || ba == 3) && pa != pb) return pa;
+    if (a.skipped_frames != b.skipped_frames) return a.skipped_frames > b.skipped_frames;
+    if ((ba == 1 || ba >= 3) && a.hot_hits != b.hot_hits) return a.hot_hits > b.hot_hits;
+    return a.bytes < b.bytes;
+}
+
+inline constexpr int deferred_cold_priority_band(const DeferredCand& c, bool warm_cache) noexcept {
+    if (c.bytes <= kFastLanePrioritySmallBytes) return 0;
+    if (is_fast_lane_pipeline(c.bytes, warm_cache, c.verified_warm)) return 1;
+    return 2;
+}
+
+inline constexpr bool deferred_cold_precedes_fast_first(const DeferredCand& a, const DeferredCand& b,
+                                                        bool warm_cache) noexcept {
+    const int ba = deferred_cold_priority_band(a, warm_cache);
+    const int bb = deferred_cold_priority_band(b, warm_cache);
+    if (ba != bb) return ba < bb;
+    const bool pa = a.mesh_output || a.fullscreen;
+    const bool pb = b.mesh_output || b.fullscreen;
+    if (ba == 0 && pa != pb) return pa;
+    return a.bytes < b.bytes;
+}
+
+inline void sort_deferred_candidates_v2(std::vector<DeferredCand>& cands, bool want_hot, bool warm_cache,
+                                        uint64_t huge_bytes) {
+    std::sort(cands.begin(), cands.end(), [=](const DeferredCand& a, const DeferredCand& b) {
+        if (want_hot) {
+            if (deferred_hot_precedes_priority(a, b, warm_cache, huge_bytes)) return true;
+            if (deferred_hot_precedes_priority(b, a, warm_cache, huge_bytes)) return false;
+        } else {
+            if (deferred_cold_precedes_fast_first(a, b, warm_cache)) return true;
+            if (deferred_cold_precedes_fast_first(b, a, warm_cache)) return false;
+        }
+        if (a.compute != b.compute) return a.compute < b.compute;
+        return a.id < b.id;
+    });
+}
+
+// Per-device decoupled lane counters (device-loss safe: late callbacks only decrement their own
+// shared_ptr, never poisoning a recreated device).
+struct ExecLaneCounters {
+    std::shared_ptr<std::atomic<uint32_t>> fast_lane;
+    std::shared_ptr<std::atomic<uint32_t>> cold_heavy;
+    const void* device_key = nullptr;
+    uint64_t recovery_epoch = 0;
+
+    bool ensure(const void* dev, uint64_t epoch) {
+        if (!fast_lane || !cold_heavy || device_key != dev || recovery_epoch != epoch) {
+            fast_lane = std::make_shared<std::atomic<uint32_t>>(0u);
+            cold_heavy = std::make_shared<std::atomic<uint32_t>>(0u);
+            device_key = dev;
+            recovery_epoch = epoch;
+            return true;
+        }
+        return false;
+    }
+    uint32_t fast_lane_count() const noexcept { return fast_lane ? fast_lane->load(std::memory_order_relaxed) : 0u; }
+    uint32_t cold_heavy_count() const noexcept { return cold_heavy ? cold_heavy->load(std::memory_order_relaxed) : 0u; }
+};
+
+template <class DeferredMap, class BytesFn, class KickFn>
+inline bool prekick_capture_deferred_slot(DeferredMap& dm, uint32_t id, BytesFn&& bytes_fn, KickFn&& kick_fn) {
+    auto it = dm.find(id);
+    if (it == dm.end()) return false;
+    if (bytes_fn(it->second.a) + bytes_fn(it->second.b) >= kFastLaneSmallBytes) return false;
+    it->second.hot = true;
+    bool kicked = false;
+    if (it->second.a && it->second.a->pending) kicked |= kick_fn(it->second.a);
+    if (it->second.b && it->second.b->pending) kicked |= kick_fn(it->second.b);
+    return kicked;
+}
+
+// Capture-frame warm pre-kick: scans a frame's commands before pass 0 and priority-kicks pending
+// shaders of fast-lane (< 256 KiB or verified-warm) deferred pipelines so Tint parses them in
+// parallel on background workers while earlier passes encode.
+template <class Cmds, class VisitFn>
+inline size_t prekick_capture_frame_warm_pipelines(const Cmds& cmds, size_t max_kicks, VisitFn&& visit) {
+    size_t kicked = 0;
+    for (const auto& cmd : cmds) {
+        if (kicked >= max_kicks) break;
+        if (visit(cmd)) ++kicked;
+    }
+    return kicked;
 }
 
 }  // namespace playgta6::gpu::native_exec

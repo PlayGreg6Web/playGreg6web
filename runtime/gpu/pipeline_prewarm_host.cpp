@@ -140,10 +140,16 @@ void prewarm_host_start(PrewarmBuilder builder) {
         std::chrono::steady_clock::time_point last_busy_build{};
         bool have_busy_build = false;
         bool busy_build = false;
+        bool saw_live_busy = false;
         while (!g_stop) {
             busy_build = false;
-            if (b.may_build && !b.may_build()) {
-                if (busy_burst_remaining > 0u && b.may_build_busy && b.may_build_busy()) {
+            const bool may_idle = !b.may_build || b.may_build();
+            if (!may_idle) saw_live_busy = true;
+            // Once live mode has observed a busy pump, also require compile headroom (`may_build_busy`)
+            // while momentarily idle between frames so prewarm never floods cold giants into a full gate.
+            const bool gate_open = may_idle && (!saw_live_busy || !b.may_build_busy || b.may_build_busy());
+            if (!gate_open) {
+                if (!may_idle && busy_burst_remaining > 0u && b.may_build_busy && b.may_build_busy()) {
                     busy_build = true;
                     --busy_burst_remaining;
                 } else {
@@ -151,10 +157,12 @@ void prewarm_host_start(PrewarmBuilder builder) {
                     const auto y0 = std::chrono::steady_clock::now();
                     const auto interval = std::chrono::milliseconds(b.busy_interval_ms);
                     while (!g_stop) {
-                        if (b.may_build()) break;
+                        const bool idle_now = !b.may_build || b.may_build();
+                        if (!idle_now) saw_live_busy = true;
+                        if (idle_now && (!saw_live_busy || !b.may_build_busy || b.may_build_busy())) break;
                         const auto now = std::chrono::steady_clock::now();
                         const bool ready_interval = !have_busy_build || (now - last_busy_build >= interval);
-                        if (b.may_build_busy && ready_interval && b.may_build_busy()) {
+                        if (!idle_now && b.may_build_busy && ready_interval && b.may_build_busy()) {
                             busy_build = true;
                             busy_burst_remaining = effective_burst > 1u ? (effective_burst - 1u) : 0u;
                             break;
