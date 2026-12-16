@@ -2155,22 +2155,21 @@ bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, 
     const uint64_t cpu_va = device_.cpu_address_for_gpu(gpu_address);
     if (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_address, bytes))
         return streamed_residency::read_gpu_window_best_effort(gpu_address, cpu_va, static_cast<uint8_t*>(out), bytes);
-    return (cpu_va != 0 && com::read_guest(cpu_va, out, bytes)) ||
-           (cpu_va != gpu_address && com::read_guest(gpu_address, out, bytes));
+    return (cpu_va != 0 && com::read_guest(cpu_va, out, bytes)) || (cpu_va != gpu_address && com::read_guest(gpu_address, out, bytes));
 }
-
 void Device::MemorySlotSource::note(uint32_t kind, uint32_t status, uint64_t address) const {
     device_.slot_reads_[kind][status].fetch_add(1, std::memory_order_relaxed);
-    if (status == static_cast<uint32_t>(bridge::DecodeStatus::Ok)) {
-        return;
-    }
+    if (status == static_cast<uint32_t>(bridge::DecodeStatus::Ok)) return;
     const uint32_t bit = 1u << (kind * 7 + status);
     if ((device_.slot_reads_reported_.fetch_or(bit) & bit) == 0) {
         static constexpr const char* kKinds[4] = {"CBV", "SRV", "UAV", "sampler"};
-        os::log(std::string("d3d12_xs: root table ") + kKinds[kind] + " slot at " + hex(address) + " read from descriptor memory: " +
-                bridge::decode_status_name(static_cast<bridge::DecodeStatus>(status)) +
-                " (bound as null; first of its kind)");
+        os::log(std::string("d3d12_xs: root table ") + kKinds[kind] + " slot at " + hex(address) + " read from descriptor memory: " + bridge::decode_status_name(static_cast<bridge::DecodeStatus>(status)) + " (bound as null; first of its kind)");
     }
+}
+d3d::ViewDescriptor Device::MemorySlotSource::view_existing(const d3d::DescriptorHeap& heap, uint32_t index, d3d::DescriptorRangeType range) const {
+    uint32_t words[bridge::kViewSlotBytes / 4] = {}; d3d::ViewDescriptor v;
+    if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(heap.desc().cpu_address + uint64_t{index} * heap.increment(), words, bridge::kViewSlotBytes)) (void)bridge::decode_view_words(*device_.bridge_, words, range, &v);
+    return v;
 }
 
 d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& heap, uint32_t index,

@@ -1846,6 +1846,7 @@ private:
         // All windows with one guest memory lock acquisition (com::read_guest_many, #663).
         void snapshot_batch(d3d::SlotWindowBatch* batch) const override;
         d3d::ViewDescriptor view(const d3d::DescriptorHeap& heap, uint32_t index, d3d::DescriptorRangeType range) const override;
+        d3d::ViewDescriptor view_existing(const d3d::DescriptorHeap& heap, uint32_t index, d3d::DescriptorRangeType range) const override;
         bool sampler(const d3d::DescriptorHeap& heap, uint32_t index, d3d::SamplerDesc* out) const override;
         bool buffer_va_and_size(const d3d::DescriptorHeap& heap, uint32_t index, uint64_t* gpu_va, uint64_t* byte_size) const override;
         // CB/index-chain guest memory read (cpu_address_for_gpu + XMem GPU page table).

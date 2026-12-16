@@ -480,14 +480,14 @@ inline void scan_bound_heaps_impl(const StateT& state, const SlotSourceT* slot_s
                     s2d.reserve(cand_2d.size());
                     s2da.reserve(cand_2da.size());
                     for (uint32_t idx : cand_2d) {
-                        const auto v = slot_source->view(*tex_heap, idx, srv_range);
+                        const auto v = slot_source->view_existing(*tex_heap, idx, srv_range);
                         if (v.kind == srv_kind && v.resource_id != 0 && v.dimension == dim_2d) {
                             s2d.push_back({idx, v.resource_id, v.format, v.first_mip, v.mip_levels,
                                            v.first_array_slice, v.array_size, false});
                         }
                     }
                     for (uint32_t idx : cand_2da) {
-                        const auto v = slot_source->view(*tex_heap, idx, srv_range);
+                        const auto v = slot_source->view_existing(*tex_heap, idx, srv_range);
                         if (v.kind == srv_kind && v.resource_id != 0 && v.dimension == dim_2da) {
                             s2da.push_back({idx, v.resource_id, v.format, v.first_mip, v.mip_levels,
                                             v.first_array_slice, v.array_size, true});

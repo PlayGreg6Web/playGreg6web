@@ -1264,6 +1264,8 @@ public:
     // The view slot `index` holds for a binding of `range` (kind of the binding; resource 0 /
     // address 0 when nothing binds).
     virtual ViewDescriptor view(const DescriptorHeap& heap, uint32_t index, DescriptorRangeType range) const = 0;
+    // Read-only view lookup that never creates/uploads speculative address textures (used by TexBank heap scans).
+    virtual ViewDescriptor view_existing(const DescriptorHeap& heap, uint32_t index, DescriptorRangeType range) const { return view(heap, index, range); }
     // The sampler slot `index` holds; false when none.
     virtual bool sampler(const DescriptorHeap& heap, uint32_t index, SamplerDesc* out) const = 0;
     // Raw buffer descriptor (GPU VA and byte size; 0 = unbounded) for CPU-side CBV/index-chain

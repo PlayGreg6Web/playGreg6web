@@ -303,7 +303,7 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
         }
     }
     if (affects_cube_heap) cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
-    tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
+    if (info.depth_or_array_size > 1u) tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
     if (replaced) {
         retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
         {
@@ -469,8 +469,10 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
             }
         }
     }
-    if (retired_cube_texture) cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
-    if (retired_any_texture) tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
+    if (retired_cube_texture) {
+        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
+        tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
+    }
     {
         std::lock_guard lock(retire_mutex_);
         for (const uint32_t resource_id : ids) {
