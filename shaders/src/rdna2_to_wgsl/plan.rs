@@ -631,6 +631,13 @@ pub(super) fn plan_program(
         }
     }
     super::index_chain::attach_index_chains(active, stage, is_mesh, &mut desc_analysis);
+    super::samp_dispatch::filter_samp_dispatches_for_limit(
+        active,
+        &reachable_inst,
+        &desc_analysis.inst_samp_keys,
+        &mut desc_analysis.inst_samp_dispatches,
+        &mut desc_analysis.inst_samp_unresolved_reasons,
+    );
     let vsharp_fetch_insts = desc_analysis.vsharp_fetch_insts;
     let rodata_smem_const_loads = desc_analysis.rodata_smem_const_loads;
     let mut rodata_pools: Vec<RodataPoolPlan> = Vec::new();
@@ -1528,36 +1535,22 @@ pub(super) fn plan_program(
                                 }
                             }
                             if !layout.is_load {
-                                let skey = desc_analysis
-                                    .inst_samp_keys
-                                    .get(&inst_idx)
-                                    .copied()
-                                    .unwrap_or(ResourceKey::RawSlot(*ssamp));
-                                if is_reachable {
-                                    samp_rsrc_set.insert(skey);
-                                    if skey.to_source().is_none()
-                                        && let Some(&reason) = desc_analysis
-                                            .inst_samp_unresolved_reasons
-                                            .get(&inst_idx)
-                                    {
-                                        samp_unresolved_reasons
-                                            .entry(skey)
-                                            .and_modify(|cur| {
-                                                *cur = join_unresolved_reason(*cur, reason)
-                                            })
-                                            .or_insert(reason);
-                                    }
-                                    if layout.compare_off.is_some() {
-                                        samp_has_compare.insert(skey);
-                                        for &k in keys {
-                                            compare_tex_samp_pairs.insert((k, skey));
-                                        }
-                                    } else {
-                                        samp_has_non_compare.insert(skey);
-                                    }
-                                } else {
-                                    dead_samp_rsrc_set.insert(skey);
-                                }
+                                super::samp_dispatch::record_mimg_sampler_usage(
+                                    inst_idx,
+                                    *ssamp,
+                                    is_reachable,
+                                    layout.compare_off.is_some(),
+                                    keys,
+                                    &desc_analysis.inst_samp_keys,
+                                    &desc_analysis.inst_samp_dispatches,
+                                    &desc_analysis.inst_samp_unresolved_reasons,
+                                    &mut samp_rsrc_set,
+                                    &mut dead_samp_rsrc_set,
+                                    &mut samp_unresolved_reasons,
+                                    &mut samp_has_compare,
+                                    &mut samp_has_non_compare,
+                                    &mut compare_tex_samp_pairs,
+                                );
                             }
                         } else {
                             let key = desc_analysis
@@ -1586,32 +1579,27 @@ pub(super) fn plan_program(
                                     tex_has_non_compare.insert(key);
                                 } else {
                                     tex_has_sample.insert(key);
-                                    let skey = desc_analysis
-                                        .inst_samp_keys
-                                        .get(&inst_idx)
-                                        .copied()
-                                        .unwrap_or(ResourceKey::RawSlot(*ssamp));
-                                    samp_rsrc_set.insert(skey);
-                                    if skey.to_source().is_none()
-                                        && let Some(&reason) = desc_analysis
-                                            .inst_samp_unresolved_reasons
-                                            .get(&inst_idx)
-                                    {
-                                        samp_unresolved_reasons
-                                            .entry(skey)
-                                            .and_modify(|cur| {
-                                                *cur = join_unresolved_reason(*cur, reason)
-                                            })
-                                            .or_insert(reason);
-                                    }
                                     if layout.compare_off.is_some() {
                                         tex_has_compare.insert(key);
-                                        samp_has_compare.insert(skey);
-                                        compare_tex_samp_pairs.insert((key, skey));
                                     } else {
                                         tex_has_non_compare.insert(key);
-                                        samp_has_non_compare.insert(skey);
                                     }
+                                    super::samp_dispatch::record_mimg_sampler_usage(
+                                        inst_idx,
+                                        *ssamp,
+                                        true,
+                                        layout.compare_off.is_some(),
+                                        &[key],
+                                        &desc_analysis.inst_samp_keys,
+                                        &desc_analysis.inst_samp_dispatches,
+                                        &desc_analysis.inst_samp_unresolved_reasons,
+                                        &mut samp_rsrc_set,
+                                        &mut dead_samp_rsrc_set,
+                                        &mut samp_unresolved_reasons,
+                                        &mut samp_has_compare,
+                                        &mut samp_has_non_compare,
+                                        &mut compare_tex_samp_pairs,
+                                    );
                                 }
                             } else {
                                 dead_tex_dims
@@ -1619,12 +1607,22 @@ pub(super) fn plan_program(
                                     .and_modify(|d| *d = d.merge(tex_dim))
                                     .or_insert(tex_dim);
                                 if !layout.is_load {
-                                    let skey = desc_analysis
-                                        .inst_samp_keys
-                                        .get(&inst_idx)
-                                        .copied()
-                                        .unwrap_or(ResourceKey::RawSlot(*ssamp));
-                                    dead_samp_rsrc_set.insert(skey);
+                                    super::samp_dispatch::record_mimg_sampler_usage(
+                                        inst_idx,
+                                        *ssamp,
+                                        false,
+                                        layout.compare_off.is_some(),
+                                        &[key],
+                                        &desc_analysis.inst_samp_keys,
+                                        &desc_analysis.inst_samp_dispatches,
+                                        &desc_analysis.inst_samp_unresolved_reasons,
+                                        &mut samp_rsrc_set,
+                                        &mut dead_samp_rsrc_set,
+                                        &mut samp_unresolved_reasons,
+                                        &mut samp_has_compare,
+                                        &mut samp_has_non_compare,
+                                        &mut compare_tex_samp_pairs,
+                                    );
                                 }
                             }
                         }
@@ -2684,6 +2682,7 @@ pub(super) fn plan_program(
                 &desc_analysis.inst_storage_buf_dispatches,
                 &desc_analysis.inst_storage_tex_dispatches,
                 &desc_analysis.inst_tex_dispatches,
+                &desc_analysis.inst_samp_dispatches,
             )
         } else {
             (Vec::new(), None)
@@ -2749,6 +2748,7 @@ pub(super) fn plan_program(
     let mut inst_storage_buf_dispatches = desc_analysis.inst_storage_buf_dispatches;
     let mut inst_storage_tex_dispatches = desc_analysis.inst_storage_tex_dispatches;
     let mut inst_tex_dispatches = desc_analysis.inst_tex_dispatches;
+    let mut inst_samp_dispatches = desc_analysis.inst_samp_dispatches;
     let mut duplicate_bindings_folded = 0usize;
 
     // 1. Canonicalize CBV keys sharing an identical canonical `WgslBindingSource`.
@@ -2892,6 +2892,11 @@ pub(super) fn plan_program(
             *sk = map_s(*sk);
         }
     }
+    super::samp_dispatch::canonicalize_and_collapse_samp_dispatches(
+        &samp_remap,
+        &mut inst_samp_dispatches,
+        &mut inst_samp_keys,
+    );
 
     // 3. Canonicalize storage buffers and collapse trivial identical dispatches.
     let sbuf_key_list: Vec<ResourceKey> = storage_buf_usage.keys().copied().collect();
@@ -3212,6 +3217,7 @@ pub(super) fn plan_program(
         &inst_storage_buf_dispatches,
         &inst_storage_tex_dispatches,
         &inst_tex_dispatches,
+        &inst_samp_dispatches,
     );
     for block in &scalar_root_const_blocks {
         for &(reg, _) in &block.seeded_sgprs {
@@ -3258,6 +3264,7 @@ pub(super) fn plan_program(
         inst_storage_buf_dispatches,
         inst_storage_tex_dispatches,
         inst_tex_dispatches,
+        inst_samp_dispatches,
         bounded_choice_shifted_by_2: desc_analysis.bounded_choice_shifted_by_2,
         choice_def_writes: desc_analysis.choice_def_writes,
         choice_count: desc_analysis.choice_count,

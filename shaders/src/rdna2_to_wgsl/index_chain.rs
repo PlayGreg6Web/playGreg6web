@@ -984,6 +984,7 @@ pub(super) fn attach_index_chains(
         }
         if eligible(analysis.inst_samp_unresolved_reasons.get(&inst))
             && !analysis.inst_samp_keys.contains_key(&inst)
+            && !analysis.inst_samp_dispatches.contains_key(&inst)
         {
             if let Some(first) = checked_descriptor_sgpr(*ssamp, 4) {
                 queries.push(Query { inst, first, words: 4, sampler: true });

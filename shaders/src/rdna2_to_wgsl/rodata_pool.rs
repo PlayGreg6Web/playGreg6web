@@ -27,7 +27,7 @@ use crate::rdna2_cfg::{BlockId, ControlFlowGraph};
 
 use super::ir_state::IrEmitter;
 use super::isa_helpers::{CbvKey, ProgramPlan, checked_sgpr_reg, smem_load_dword_count};
-use super::origin_lattice::{decode_inline_u32_src, sop1_writes_pair};
+use super::origin_lattice::{decode_const_lane_index, decode_inline_u32_src, sop1_writes_pair};
 
 /// Upper bound on bytes extracted into a single inline WGSL `.rodata` pool (`64 KiB` =
 /// `16_384` `u32` words), preventing malformed V# `num_records` or degenerate shader tails from
@@ -189,6 +189,9 @@ struct PcRelState {
     /// `(sdst_lo, const_base, has_dynamic)` of the most recent PC-relative low-word add that
     /// updated SCC, used to propagate `const_base`/`has_dynamic` into the matching `s_addc_u32`.
     last_carry_lo: Option<(u8, i64, bool)>,
+    /// Per-`(vgpr, lane)` constant-lane SGPR spills (`v_writelane_b32` / `v_readlane_b32`),
+    /// sparse so only non-`Unknown` PC-relative / constant spilled lanes are stored.
+    spill_lanes: BTreeMap<(u8, u8), PcRelVal>,
 }
 
 impl PcRelState {
@@ -196,6 +199,22 @@ impl PcRelState {
         Self {
             regs: [PcRelVal::Unknown; TRACKED_SGPR_COUNT],
             last_carry_lo: None,
+            spill_lanes: BTreeMap::new(),
+        }
+    }
+
+    #[inline]
+    fn kill_vgpr(&mut self, vgpr: u8) {
+        if !self.spill_lanes.is_empty() {
+            self.spill_lanes.retain(|&(v, _), _| v != vgpr);
+        }
+    }
+
+    #[inline]
+    fn kill_vgpr_range(&mut self, base: u8, count: u8) {
+        if !self.spill_lanes.is_empty() {
+            let end = base.saturating_add(count);
+            self.spill_lanes.retain(|&(v, _), _| v < base || v >= end);
         }
     }
 
@@ -344,6 +363,27 @@ fn join_states(dst: &mut PcRelState, incoming: &PcRelState, code_end: i64) -> bo
     if dst.last_carry_lo != incoming.last_carry_lo && dst.last_carry_lo.is_some() {
         dst.last_carry_lo = None;
         changed = true;
+    }
+    if !dst.spill_lanes.is_empty() {
+        let mut to_remove = Vec::new();
+        for (&key, cur) in dst.spill_lanes.iter_mut() {
+            let inc = incoming
+                .spill_lanes
+                .get(&key)
+                .copied()
+                .unwrap_or(PcRelVal::Unknown);
+            let joined = join_pc_rel_val(*cur, inc, code_end);
+            if joined == PcRelVal::Unknown {
+                to_remove.push(key);
+                changed = true;
+            } else if joined != *cur {
+                *cur = joined;
+                changed = true;
+            }
+        }
+        for key in to_remove {
+            dst.spill_lanes.remove(&key);
+        }
     }
     changed
 }
@@ -922,25 +962,48 @@ fn step_pc_rel_inst(
                 }
             }
         }
-        // v_readfirstlane_b32 (VOP1 op=0x02) writes an SGPR destination (`vdst`).
-        Rdna2Detail::Vop1 { op: 0x02, vdst, .. } => {
-            state.set(*vdst, PcRelVal::Unknown);
+        Rdna2Detail::Vop1 { op, vdst, .. } => {
+            if *op == 0x02 { state.set(*vdst, PcRelVal::Unknown); } else { state.kill_vgpr(*vdst); }
         }
-        // VOP3 ops that write an SGPR (`sdst` carry-out / compare mask, or
-        // `v_readfirstlane_b32_e64` 0x182 / `v_readlane_b32` 0x360 writing `vdst` as SGPR).
-        Rdna2Detail::Vop3 {
-            op, vdst, sdst, ..
-        } => {
+        Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vintrp { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. } => state.kill_vgpr(*vdst),
+        // VOP3 scalar-dest (`sdst`, `v_readfirstlane_b32_e64` 0x182, `v_readlane_b32` 0x360) and `v_writelane_b32` (0x361) spill tracking.
+        Rdna2Detail::Vop3 { op, vdst, sdst, src0, src1, literal, .. } => {
             if let Some(sd) = *sdst {
                 state.set(sd, PcRelVal::Unknown);
-                if sd <= MAX_SGPR_PAIR {
-                    state.set(sd + 1, PcRelVal::Unknown);
-                }
+                if sd <= MAX_SGPR_PAIR { state.set(sd + 1, PcRelVal::Unknown); }
             }
-            if matches!(*op, 0x182 | 0x360) {
+            if *op == 0x361 {
+                if let Some(lane) = decode_const_lane_index(*src1, *literal) {
+                    let src_val = if *src0 <= u16::from(MAX_SGPR) {
+                        state.get(*src0 as u8)
+                    } else if let Some(v) = decode_inline_u32_src(*src0, *literal) {
+                        PcRelVal::Const(v as u32)
+                    } else {
+                        PcRelVal::Unknown
+                    };
+                    if src_val == PcRelVal::Unknown { state.spill_lanes.remove(&(*vdst, lane)); }
+                    else { state.spill_lanes.insert((*vdst, lane), src_val); }
+                } else {
+                    state.kill_vgpr(*vdst);
+                }
+            } else if *op == 0x360 {
+                let restored = if (256..=511).contains(src0)
+                    && let Some(lane) = decode_const_lane_index(*src1, *literal)
+                {
+                    state.spill_lanes.get(&((*src0 - 256) as u8, lane)).copied().unwrap_or(PcRelVal::Unknown)
+                } else {
+                    PcRelVal::Unknown
+                };
+                state.set(*vdst, restored);
+            } else if *op == 0x182 {
                 state.set(*vdst, PcRelVal::Unknown);
+            } else if *op > 0xFF {
+                state.kill_vgpr(*vdst);
             }
         }
+        Rdna2Detail::Mimg { vdata, dmask, .. } => state.kill_vgpr_range(*vdata, dmask.count_ones().max(1) as u8),
+        Rdna2Detail::Mubuf { vdata, .. } | Rdna2Detail::Mtbuf { vdata, .. } => state.kill_vgpr_range(*vdata, 4),
+        Rdna2Detail::Flat { vdst, .. } | Rdna2Detail::Ds { vdst, .. } => state.kill_vgpr_range(*vdst, 4),
         _ => {}
     }
 }

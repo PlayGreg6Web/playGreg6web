@@ -1580,6 +1580,7 @@ fn step_demand_backward(
         }
         Rdna2Detail::Mimg {
             op,
+            r128,
             a16,
             srsrc,
             ssamp,
@@ -1590,10 +1591,15 @@ fn step_demand_backward(
                     state.add_ptr_range(base_reg, 4);
                 }
             } else {
+                let rsrc_words = if *r128 { 4 } else { 8 };
                 if let Some(base_reg) = checked_descriptor_sgpr(*srsrc, 4) {
-                    state.add_ptr_range(base_reg, 8);
+                    state.add_ptr_range(base_reg, rsrc_words);
                 }
-                if let Some(samp_reg) = checked_descriptor_sgpr(*ssamp, 4) {
+                let uses_sampler = mimg_addr_layout(*op)
+                    .is_some_and(|l| !l.is_load && !l.is_store && !l.is_atomic);
+                if uses_sampler
+                    && let Some(samp_reg) = checked_descriptor_sgpr(*ssamp, 4)
+                {
                     state.add_ptr_range(samp_reg, 4);
                 }
             }
@@ -1842,6 +1848,7 @@ pub(super) fn infer_scalar_root_const_blocks(
         inst_storage_buf_dispatches,
         inst_storage_tex_dispatches,
         &EMPTY_DISPATCHES,
+        &EMPTY_DISPATCHES,
     )
 }
 
@@ -1866,6 +1873,7 @@ pub(super) fn infer_scalar_root_const_blocks_with_tex_dispatches(
     inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_samp_dispatches: &BTreeMap<usize, StorageDispatch>,
 ) -> Vec<ScalarRootConstBlock> {
     if active.is_empty() {
         return Vec::new();
@@ -1923,6 +1931,7 @@ pub(super) fn infer_scalar_root_const_blocks_with_tex_dispatches(
         .values()
         .chain(inst_storage_tex_dispatches.values())
         .chain(inst_tex_dispatches.values())
+        .chain(inst_samp_dispatches.values())
         .flat_map(|d| match d {
             StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
             StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),

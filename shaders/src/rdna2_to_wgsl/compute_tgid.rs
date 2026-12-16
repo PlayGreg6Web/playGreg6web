@@ -19,7 +19,8 @@ use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
 
 use super::isa_helpers::{
     CbvKey, ResourceKey, StorageDispatch, checked_descriptor_sgpr, checked_sgpr_reg,
-    checked_vgpr_reg, mtbuf_load_components, mubuf_load_components, smem_load_dword_count,
+    checked_vgpr_reg, mimg_addr_layout, mtbuf_load_components, mubuf_load_components,
+    smem_load_dword_count,
 };
 use super::origin_lattice::{DescriptorAnalysis, sop1_reads_pair, sop1_writes_pair};
 use super::types::{CbvRefSource, WgslBindingSource};
@@ -1048,6 +1049,7 @@ fn collect_user_sgpr_masks(
     inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_samp_dispatches: &BTreeMap<usize, StorageDispatch>,
 ) -> (u32, u32) {
     let mut occupied_user_mask: u32 = smem_rbw_mask;
     let mut pointer_user_mask: u32 = smem_rbw_mask;
@@ -1059,6 +1061,7 @@ fn collect_user_sgpr_masks(
         .values()
         .chain(inst_storage_tex_dispatches.values())
         .chain(inst_tex_dispatches.values())
+        .chain(inst_samp_dispatches.values())
         .flat_map(|d| match d {
             StorageDispatch::TwoWayChoice { keys, .. } => keys.as_slice(),
             StorageDispatch::BoundedIndexed { keys, .. } => keys.as_slice(),
@@ -1272,15 +1275,26 @@ fn scan_compute_user_rbw_sgprs(active: &[Rdna2Instruction]) -> (BTreeSet<u8>, u3
                 }
                 mark_read(u16::from(*soffset), written, &mut rbw);
             }
-            Rdna2Detail::Mimg { srsrc, ssamp, .. } => {
+            Rdna2Detail::Mimg {
+                op,
+                r128,
+                srsrc,
+                ssamp,
+                ..
+            } => {
+                let rsrc_words = if *r128 { 4u8 } else { 8u8 };
                 if let Some(base) = checked_descriptor_sgpr(*srsrc, 4) {
-                    for k in 0..8u8 {
+                    for k in 0..rsrc_words {
                         if let Some(r) = checked_sgpr_reg(base, k) {
                             mark_read(u16::from(r), written, &mut rbw);
                         }
                     }
                 }
-                if let Some(base) = checked_descriptor_sgpr(*ssamp, 4) {
+                let uses_sampler = mimg_addr_layout(*op)
+                    .is_some_and(|l| !l.is_load && !l.is_store && !l.is_atomic);
+                if uses_sampler
+                    && let Some(base) = checked_descriptor_sgpr(*ssamp, 4)
+                {
                     for k in 0..4u8 {
                         if let Some(r) = checked_sgpr_reg(base, k) {
                             mark_read(u16::from(r), written, &mut rbw);
@@ -1344,6 +1358,7 @@ pub(super) fn detect_speculative_tgid_overlap_mask(
         &desc_analysis.inst_storage_buf_dispatches,
         &desc_analysis.inst_storage_tex_dispatches,
         &desc_analysis.inst_tex_dispatches,
+        &desc_analysis.inst_samp_dispatches,
     );
     let spec_mask = full_no_smem & !ptr_no_smem;
     if spec_mask == 0 {
@@ -1361,6 +1376,7 @@ pub(super) fn detect_speculative_tgid_overlap_mask(
         &desc_analysis.inst_storage_buf_dispatches,
         &desc_analysis.inst_storage_tex_dispatches,
         &desc_analysis.inst_tex_dispatches,
+        &desc_analysis.inst_samp_dispatches,
     );
     let max_pointer = if pointer_user_mask == 0 {
         None
@@ -1446,6 +1462,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     inst_storage_buf_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_storage_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
     inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
+    inst_samp_dispatches: &BTreeMap<usize, StorageDispatch>,
 ) -> (Vec<(u8, u32)>, Option<u8>) {
     let mut seeded = Vec::new();
     if let Some(wg_base) = explicit_wg_base {
@@ -1475,6 +1492,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
         inst_storage_buf_dispatches,
         inst_storage_tex_dispatches,
         inst_tex_dispatches,
+        inst_samp_dispatches,
     );
 
     if is_mesh {

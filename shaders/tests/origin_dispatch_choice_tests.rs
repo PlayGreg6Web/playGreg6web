@@ -892,21 +892,31 @@ fn negative_soundness_guards_preserve_unresolved_cfg_join_conflict() {
         );
     }
 
-    // (e) Distinct samplers across if/else -> MUST stay unresolved `cfg_join_conflict`
+    // (e) 3-way distinct samplers across if/else-if/else -> MUST stay unresolved `cfg_join_conflict`
+    // (2-way sampler choice is lowered cleanly via `inst_samp_dispatches`; 3+ distinct arms are not).
     {
         let mut w = Vec::new();
         w.extend_from_slice(&enc_smem(0x03, 16, 4 / 2, 0x7D, 0x20, false, false));
         w.push(enc_sopc(0x06, 6, 128));
-        let cbr = w.len();
+        let cbr0 = w.len();
         w.push(0);
         w.extend_from_slice(&enc_smem(0x02, 40, 4 / 2, 0x7D, 0x100, false, false));
-        let br = w.len();
+        let br0 = w.len();
         w.push(0);
-        let else_off = w.len() * 4;
+        let arm1 = w.len() * 4;
+        w.push(enc_sopc(0x06, 6, 128 + 1));
+        let cbr1 = w.len();
+        w.push(0);
         w.extend_from_slice(&enc_smem(0x02, 40, 4 / 2, 0x7D, 0x120, false, false));
+        let br1 = w.len();
+        w.push(0);
+        let arm2 = w.len() * 4;
+        w.extend_from_slice(&enc_smem(0x02, 40, 4 / 2, 0x7D, 0x140, false, false));
         let merge = w.len() * 4;
-        w[cbr] = enc_sopp(0x04, branch_simm(cbr * 4, else_off));
-        w[br] = enc_sopp(0x02, branch_simm(br * 4, merge));
+        w[cbr0] = enc_sopp(0x04, branch_simm(cbr0 * 4, arm1));
+        w[br0] = enc_sopp(0x02, branch_simm(br0 * 4, merge));
+        w[cbr1] = enc_sopp(0x04, branch_simm(cbr1 * 4, arm2));
+        w[br1] = enc_sopp(0x02, branch_simm(br1 * 4, merge));
         w.extend_from_slice(&enc_mimg(0x25, 0xF, 1, 0, 4, 16 / 4, 40 / 4));
         w.push(enc_sopp(0x01, 0));
 
@@ -915,7 +925,7 @@ fn negative_soundness_guards_preserve_unresolved_cfg_join_conflict() {
             .bindings
             .iter()
             .find(|b| b.kind == "sampler" && b.source.is_none())
-            .expect("distinct samplers must stay unresolved");
+            .expect("3-way distinct samplers must stay unresolved");
         assert_eq!(unres.unresolved_reason, Some("cfg_join_conflict"));
     }
 }

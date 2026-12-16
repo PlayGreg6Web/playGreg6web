@@ -109,18 +109,18 @@ pub(super) struct IrEmitter {
     pub(super) inst_storage_buf_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_storage_tex_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_tex_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) inst_samp_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) bounded_choice_shifted_by_2: BTreeSet<usize>,
     pub(super) choice_def_writes: BTreeMap<usize, Vec<(usize, ChoiceWrite)>>,
     pub(super) choice_sel_locals: Vec<Handle<LocalVariable>>,
     pub(super) vertex_storage_buf_insts: BTreeSet<usize>,
     pub(super) vertex_fetch_vb_slots: BTreeMap<usize, u32>,
     pub(super) cb_globals: BTreeMap<CbvKey, CbvGlobalTarget>,
-    /// Shared storage buffer target for dynamic-offset `s_buffer_load*` on a CBV that also has
-    /// static loads kept on a `uniform` `cbN` binding (`#2350`).
+    /// Shared storage buffer target for dynamic-offset `s_buffer_load*` on a CBV (`#2350`).
     pub(super) cb_dynamic_storage_globals: BTreeMap<CbvKey, Handle<GlobalVariable>>,
     pub(super) tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)>,
     pub(super) tex_compare_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)>,
-    /// `texture_*<u32|i32>` globals: their `textureLoad` is bitcast back to `vec4<f32>` registers.
+    /// `texture_*<u32|i32>` globals (`textureLoad` bitcast back to `vec4<f32>`).
     pub(super) int_tex_globals: BTreeSet<Handle<GlobalVariable>>,
     pub(super) tex_swizzles: BTreeMap<Handle<GlobalVariable>, super::srv_swizzle::SrvComponentMapping>,
     pub(super) samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
@@ -1817,6 +1817,7 @@ impl IrEmitter {
             inst_storage_buf_dispatches: plan.inst_storage_buf_dispatches.clone(),
             inst_storage_tex_dispatches: plan.inst_storage_tex_dispatches.clone(),
             inst_tex_dispatches: plan.inst_tex_dispatches.clone(),
+            inst_samp_dispatches: plan.inst_samp_dispatches.clone(),
             bounded_choice_shifted_by_2: plan.bounded_choice_shifted_by_2.clone(),
             choice_def_writes: plan.choice_def_writes.clone(),
             choice_sel_locals,
@@ -1971,7 +1972,6 @@ impl IrEmitter {
             let z = self.lit_u32(0);
             self.store_local(m0, z);
         }
-
         // Seed scalar-read console user-data SGPRs from their `RootConstants` uniform buffers.
         if !self.scalar_root_const_seeds.is_empty() {
             let seeds = self.scalar_root_const_seeds.clone();

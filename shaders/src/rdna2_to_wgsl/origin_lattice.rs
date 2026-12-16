@@ -532,6 +532,7 @@ pub(super) struct DescriptorAnalysis {
     pub(super) inst_storage_buf_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_storage_tex_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) inst_tex_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) inst_samp_dispatches: BTreeMap<usize, StorageDispatch>,
     pub(super) bounded_choice_shifted_by_2: BTreeSet<usize>,
     pub(super) choice_def_writes: BTreeMap<usize, Vec<(usize, ChoiceWrite)>>,
     pub(super) choice_count: usize,
@@ -2729,7 +2730,7 @@ pub(super) fn join_cfg_origin_with_pool(
                 addr_offset: 0,
                 ..
             },
-        ) if u1 == u2 && o1 != o2 && o1 % 4 == 0 && (o1 % 32) == (o2 % 32) => {
+        ) if u1 == u2 && o1 != o2 && o1 % 4 == 0 && (o1 % 16) == (o2 % 16) => {
             if o1 < o2 {
                 SgprOrigin::TableDescChoice {
                     user_sgpr: u1,

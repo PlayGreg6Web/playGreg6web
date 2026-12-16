@@ -517,14 +517,38 @@ pub(super) fn step_vmem(
                                 }
                             }
                             SgprOrigin::TableDescChoice { def_insts, .. } => {
-                                col.raw_descriptor_defs.insert(def_insts[0]);
-                                col.raw_descriptor_defs.insert(def_insts[1]);
-                                if !layout.is_get_lod {
-                                    col.out
-                                        .inst_samp_unresolved_reasons
-                                        .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                                if !super::super::samp_dispatch::try_record_samp_choice_dispatch(
+                                    samp_origin,
+                                    inst_idx,
+                                    layout.is_get_lod,
+                                    cbv2_pool,
+                                    col,
+                                ) {
+                                    col.raw_descriptor_defs.insert(def_insts[0]);
+                                    col.raw_descriptor_defs.insert(def_insts[1]);
+                                    if !layout.is_get_lod {
+                                        col.out
+                                            .inst_samp_unresolved_reasons
+                                            .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                                    }
                                 }
                             }
+                            SgprOrigin::CbvIndexedHeapDescChoice { .. }
+                                if super::super::samp_dispatch::try_record_samp_choice_dispatch(
+                                    samp_origin,
+                                    inst_idx,
+                                    layout.is_get_lod,
+                                    cbv2_pool,
+                                    col,
+                                ) => {}
+                            SgprOrigin::BoundedCbvIndexedHeapDesc { max_elems: 2, .. }
+                                if super::super::samp_dispatch::try_record_samp_choice_dispatch(
+                                    samp_origin,
+                                    inst_idx,
+                                    layout.is_get_lod,
+                                    cbv2_pool,
+                                    col,
+                                ) => {}
                             SgprOrigin::BoundedCbvIndexedHeapDesc {
                                 def_inst_idx,
                                 cbv,
