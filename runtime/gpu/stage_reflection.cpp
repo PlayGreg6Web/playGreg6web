@@ -2,6 +2,7 @@
 
 #include "gpu/descriptor_words.h"
 #include "gpu/cube_array_heap.h"
+#include "gpu/tex_bank_heap.h"
 #include "gpu/dyn_heap_arena.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/ro_pack_bridge.h"
@@ -1086,6 +1087,7 @@ struct ParsedSource {
     size_t member_count = 0;
 
     bool rt_arena = false; bool ro_pack = false; bool st_spill = false; bool cube_array_lut = false;
+    bool has_tex_bank_lut = false, has_tex_bank_slot = false, tex_bank_slot_ok = false; uint8_t tex_bank_lut_kind = 0, tex_bank_slot_kind = 0, tex_bank_slot_index = 0;
     uint8_t dyn_heap_part = 0;  // 1 meta, 2 arena, 3 ctx (bindings 24..26); 0 none / unknown
 
     bool has_sampler_heap = false;
@@ -1464,15 +1466,10 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                 }
                 return true;
             }
-            if (key == "ro_pack" && (seen & (1u << 14)) == 0) {
-                seen |= (1u << 14); if (!rd.read_bool_field(depth + 1, &src->ro_pack)) { *syn = true; return false; } return true;
-            }
-            if (key == "st_spill" && (seen & (1u << 15)) == 0) {
-                seen |= (1u << 15); if (!rd.read_bool_field(depth + 1, &src->st_spill)) { *syn = true; return false; } return true;
-            }
-            if (key == "cube_array_lut" && (seen & (1u << 18)) == 0) {
-                seen |= (1u << 18); if (!rd.read_bool_field(depth + 1, &src->cube_array_lut)) { *syn = true; return false; } return true;
-            }
+            if (key == "ro_pack" && (seen & (1u << 14)) == 0) { seen |= (1u << 14); if (!rd.read_bool_field(depth + 1, &src->ro_pack)) { *syn = true; return false; } return true; }
+            if (key == "st_spill" && (seen & (1u << 15)) == 0) { seen |= (1u << 15); if (!rd.read_bool_field(depth + 1, &src->st_spill)) { *syn = true; return false; } return true; }
+            if (key == "cube_array_lut" && (seen & (1u << 18)) == 0) { seen |= (1u << 18); if (!rd.read_bool_field(depth + 1, &src->cube_array_lut)) { *syn = true; return false; } return true; }
+            if (tex_bank_heap::try_parse_source_key(rd, depth, key, seen, scratch, *src, syn)) return !*syn;
             if (key == "sampler_heap" && (seen & (1u << 6)) == 0) {
                 seen |= (1u << 6);
                 src->has_sampler_heap = true;
@@ -1626,10 +1623,8 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
 }
 
 bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, ReflectedBinding* r, std::string* err) {
-    if (psrc.cube_array_lut) {
-        if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::ReadOnlyStorage) { *err = "cube_array_lut must stand alone on read_only_storage"; return false; }
-        r->source = ReflectedSource::CubeArrayLut; return true;
-    }
+    if (psrc.cube_array_lut) { if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::ReadOnlyStorage) { *err = "cube_array_lut must stand alone on read_only_storage"; return false; } r->source = ReflectedSource::CubeArrayLut; return true; }
+    if (const int tb = tex_bank_heap::try_apply_parsed_source(psrc, r, err, ReflectedSource::TexBankLut, ReflectedSource::TexBankSlot, ReflectedBindingKind::ReadOnlyStorage); tb != 0) return tb > 0;
     if (psrc.has_index_chain) {  // a dynamic_offset_unbounded texture / sampler with its index chain
         if (version < kStageReflectionVersionUnresolved || psrc.member_count != 1 ||
             (r->kind != ReflectedBindingKind::Texture && r->kind != ReflectedBindingKind::Sampler &&
@@ -3049,6 +3044,7 @@ std::string binding_key(const ReflectedBinding& b) {
                  " heap[(" + base_str + " + lane)" + heap_scale_str(b) + "] x " + std::to_string(b.lane_max_count());
             break;
         }
+        case ReflectedSource::CubeArrayLut: k += " <- cube_array_lut"; break; case ReflectedSource::TexBankLut: k += " <- tex_bank_lut"; break; case ReflectedSource::TexBankSlot: k += " <- tex_bank_slot"; break;
         case ReflectedSource::Unresolved:
             k += " <- unresolved";
             if (const std::string_view reason = b.unresolved_reason(); !reason.empty()) {
@@ -3729,7 +3725,7 @@ ShiftedBaseCandidates collect_shifted_user_data_bases(const d3d::RootSignatureDe
                 min_sgpr = std::min(min_sgpr, ext != nullptr ? ext->heap_index_sgpr : 0u);
                 break;
             case ReflectedSource::StaticSampler:
-            case ReflectedSource::InlineSampler:
+            case ReflectedSource::InlineSampler: case ReflectedSource::CubeArrayLut: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                 break;
             case ReflectedSource::Unresolved:
                 if (const dyn_index::ReflectedChain* ch = dyn_index::reflected_chain(b.index_chain()); ch != nullptr) {
@@ -4115,9 +4111,11 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                     is_unresolved = false;
                 }
             }
-        } else if (b.source == ReflectedSource::CubeArrayLut) {
-            if (b.kind != ReflectedBindingKind::ReadOnlyStorage) { fail(b, "cube_array_lut must be read_only_storage"); continue; }
+        } else if (b.source == ReflectedSource::CubeArrayLut || b.source == ReflectedSource::TexBankLut) {
+            if (b.kind != ReflectedBindingKind::ReadOnlyStorage) { fail(b, "bank lut must be read_only_storage"); continue; }
             cls = d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
+        } else if (b.source == ReflectedSource::TexBankSlot) {
+            cls = (b.kind == ReflectedBindingKind::Sampler || b.kind == ReflectedBindingKind::ComparisonSampler) ? d3d::DescriptorRangeType::Sampler : d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
             const d3d::StaticSamplerDesc* ss = d3d::pick_static_sampler(
@@ -4298,7 +4296,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 case ReflectedSource::SamplerHeap:
                 case ReflectedSource::ResourceHeap:
                 case ReflectedSource::InlineSampler:
-                case ReflectedSource::CubeArrayLut:
+                case ReflectedSource::CubeArrayLut: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                 case ReflectedSource::CbvIndexedSamplerHeap:
                 case ReflectedSource::CbvIndexedResourceHeap:
                 case ReflectedSource::LaneIndexedSamplerHeap:
@@ -4369,6 +4367,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 lb.entry.binding_type = static_cast<uint8_t>(GpuSamplerBindingType::Comparison);
                 break;
         }
+        if (b.source == ReflectedSource::TexBankLut) lb.entry.storage_format = tex_bank_heap::lut_tag_for_kind(static_cast<tex_bank_heap::BankKind>(b.tex_bank_kind()));
+        else if (b.source == ReflectedSource::TexBankSlot) lb.entry.storage_format = tex_bank_heap::encode_slot_tag(b.tex_bank_slot());
         out_bindings->push_back(StageJoinedBinding{{b.group, b.binding},
                                                    &b,
                                                    lb,
@@ -4626,7 +4626,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                         break;
                     case ReflectedSource::StaticSampler:
                     case ReflectedSource::InlineSampler:
-                case ReflectedSource::CubeArrayLut:
+                case ReflectedSource::CubeArrayLut: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                     case ReflectedSource::Unresolved:
                         break;
                 }

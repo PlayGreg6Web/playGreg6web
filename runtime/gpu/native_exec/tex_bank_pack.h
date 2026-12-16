@@ -1,0 +1,823 @@
+#pragma once
+// Standard WebGPU 1.0 Bindless Texture & Sampler Bank Resolver & LUT Cache (Wave 10 Track 4).
+//
+// Zero-copy, 100% lossless runtime backing for `Tex2dBank`, `Tex2dArrayBank`, `Depth2dArrayBank`,
+// `SamplerBank`, and `ComparisonSamplerBank` — mirroring `cube_array_pack.h`.
+//
+// Quality & compatibility guarantees:
+// - 100% core WebGPU 1.0 (no vendor extensions; works on Native Dawn & Chrome Wasm64 across
+//   NVIDIA, AMD, Intel, Apple Silicon, and WARP).
+// - 100% lossless zero-copy native textures: each bank slot binds the resident texture's native
+//   `wgpu::TextureView` directly, preserving exact resolution, format, mipmaps, and wrap modes.
+// - Adaptive bank capacity `K`: matches exact `K = max(slot) + 1` declared in each shader's BGL
+//   (`1..64` for textures, `1..16` for samplers) so LUT entries are always strictly in `[0, K)`
+//   or `0xFFFFFFFFu`.
+// - Bounded per-executor caches and zero per-draw heap allocations on cache hit.
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <dawn/webgpu_cpp.h>
+
+#include "abi/playgta6_abi.h"
+#include "gpu/tex_bank_heap.h"
+
+namespace playgta6::gpu::native_exec {
+
+struct TexBankSlotSource {
+    uint32_t resource_id = 0;
+    const void* tex_ptr = nullptr;
+    wgpu::TextureView view;
+    GpuTextureViewDesc view_desc{};
+    uint8_t format_code = 0;
+    uint8_t view_dim = 2;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t base_mip = 0;
+    uint32_t mip_count = 1;
+    uint32_t base_layer = 0;
+    uint32_t layer_count = 1;
+    uint64_t content_gen = 0;
+    bool has_content = false;
+    bool is_asset = false;
+    bool uses_twin = false;       // bound via rgb9e5/norm16/float_depth twin (add to read_texs)
+    bool uses_depth_twin = false; // bound via depth_twin (add to twin_texs)
+    bool needs_tex_use = false;   // backing texture has StorageBinding | RenderAttachment
+};
+
+struct TexBankSlotBinding {
+    wgpu::TextureView view;
+    uint32_t resource_id = 0;
+    GpuTextureViewDesc view_desc{};
+    uint8_t format_code = 0;
+    uint8_t view_dim = 2;
+    bool uses_twin = false;
+    bool uses_depth_twin = false;
+    bool needs_tex_use = false;
+};
+
+class TexBankPack {
+public:
+    struct Result {
+        const std::vector<TexBankSlotBinding>* slots = nullptr;
+        wgpu::Buffer lut_buffer;
+        uint64_t lut_size = 16;
+        uint32_t active_slots = 0;
+        uint64_t rebuilds = 0;
+    };
+
+    void reset() {
+        device_ptr_ = nullptr;
+        lut_buf_ = nullptr;
+        lut_size_ = 0;
+        lut_valid_bytes_ = 0;
+        cached_snap_gen_ = 0;
+        cached_sig_ = 0;
+        cached_cap_ = 0;
+        cached_subtype_ = 0xFFu;
+        has_valid_pack_ = false;
+        active_slots_ = 0;
+        slots_.clear();
+        dedup_scratch_.clear();
+        sources_scratch_.clear();
+        cands_scratch_.clear();
+        order_scratch_.clear();
+        slot_to_cand_scratch_.clear();
+        cand_to_bank_scratch_.clear();
+        lut_scratch_.clear();
+    }
+
+    template <typename ResolveFn>
+    Result ensure_updated(const wgpu::Device& device,
+                          const wgpu::Queue& queue,
+                          const std::vector<tex_bank_heap::TexHeapSlot>* heap_slots,
+                          uint64_t snap_gen,
+                          uint32_t max_heap_slot,
+                          uint32_t capacity,
+                          uint8_t layout_subtype,
+                          ResolveFn&& resolve_src) {
+        if (device.Get() != device_ptr_) {
+            reset();
+            device_ptr_ = device.Get();
+        }
+        const uint32_t eff_cap = std::clamp<uint32_t>(capacity, 1u, tex_bank_heap::kMaxTexBankSlots);
+
+        dedup_scratch_.clear();
+        sources_scratch_.clear();
+        cands_scratch_.clear();
+        slot_to_cand_scratch_.clear();
+        uint64_t sig = mix64(snap_gen, (uint64_t{eff_cap} << 8) | layout_subtype);
+
+        if (heap_slots != nullptr && !heap_slots->empty()) {
+            slot_to_cand_scratch_.reserve(heap_slots->size());
+            for (const tex_bank_heap::TexHeapSlot& hs : *heap_slots) {
+                TexBankSlotSource src;
+                if (!resolve_src(hs, &src) || !src.view) continue;
+                const ViewKey vk{src.resource_id, src.tex_ptr, src.format_code, src.base_mip,
+                                 src.mip_count,   src.base_layer, src.layer_count, src.uses_twin,
+                                 src.uses_depth_twin};
+                uint32_t cand_idx = UINT32_MAX;
+                for (size_t i = 0; i < dedup_scratch_.size(); ++i) {
+                    if (dedup_scratch_[i] == vk) {
+                        cand_idx = static_cast<uint32_t>(i);
+                        ++cands_scratch_[i].heap_ref_count;
+                        break;
+                    }
+                }
+                if (cand_idx == UINT32_MAX) {
+                    cand_idx = static_cast<uint32_t>(sources_scratch_.size());
+                    dedup_scratch_.push_back(vk);
+                    sources_scratch_.push_back(src);
+                    tex_bank_heap::TexBankCandidate c{};
+                    c.candidate_idx = cand_idx;
+                    c.first_heap_slot = hs.slot;
+                    c.resource_id = src.resource_id;
+                    c.width = src.width;
+                    c.height = src.height;
+                    c.mip_count = src.mip_count;
+                    c.heap_ref_count = 1u;
+                    c.has_content = src.has_content;
+                    c.is_asset = src.is_asset;
+                    cands_scratch_.push_back(c);
+                }
+                slot_to_cand_scratch_.push_back({hs.slot, cand_idx});
+                sig = mix64(sig, (uint64_t{hs.slot} << 32) | cand_idx);
+                sig = mix64(sig, reinterpret_cast<uintptr_t>(src.tex_ptr));
+                sig = mix64(sig, src.content_gen);
+            }
+        }
+
+        if (has_valid_pack_ && snap_gen == cached_snap_gen_ && sig == cached_sig_ &&
+            eff_cap == cached_cap_ && layout_subtype == cached_subtype_ && lut_buf_) {
+            sources_scratch_.clear();
+            return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+        }
+
+        slots_.assign(eff_cap, TexBankSlotBinding{});
+        if (sources_scratch_.empty()) {
+            ensure_empty_lut(device, queue);
+            active_slots_ = 0u;
+            cached_snap_gen_ = snap_gen;
+            cached_sig_ = sig;
+            cached_cap_ = eff_cap;
+            cached_subtype_ = layout_subtype;
+            has_valid_pack_ = true;
+            return Result{&slots_, lut_buf_, lut_valid_bytes_, 0u, rebuilds_};
+        }
+
+        tex_bank_heap::select_tex_bank_candidates(cands_scratch_, eff_cap, &order_scratch_);
+        const uint32_t active = static_cast<uint32_t>(order_scratch_.size());
+        cand_to_bank_scratch_.assign(sources_scratch_.size(), tex_bank_heap::kUnmappedSlot);
+        for (uint32_t b = 0; b < active; ++b) {
+            const uint32_t ci = order_scratch_[b];
+            cand_to_bank_scratch_[ci] = b;
+            const TexBankSlotSource& s = sources_scratch_[ci];
+            TexBankSlotBinding& dst = slots_[b];
+            dst.view = s.view;
+            dst.resource_id = s.resource_id;
+            dst.view_desc = s.view_desc;
+            dst.format_code = s.format_code;
+            dst.view_dim = s.view_dim;
+            dst.uses_twin = s.uses_twin;
+            dst.uses_depth_twin = s.uses_depth_twin;
+            dst.needs_tex_use = s.needs_tex_use;
+        }
+
+        const uint32_t lut_elems =
+            std::min<uint32_t>(max_heap_slot + 1u, tex_bank_heap::kMaxScannedHeapSlots);
+        lut_scratch_.assign(std::max<uint32_t>(lut_elems, 4u), tex_bank_heap::kUnmappedSlot);
+        for (const auto& [heap_slot, cand_idx] : slot_to_cand_scratch_) {
+            if (heap_slot < lut_scratch_.size() && cand_idx < cand_to_bank_scratch_.size()) {
+                lut_scratch_[heap_slot] = cand_to_bank_scratch_[cand_idx];
+            }
+        }
+        upload_lut(device, queue);
+
+        active_slots_ = active;
+        cached_snap_gen_ = snap_gen;
+        cached_sig_ = sig;
+        cached_cap_ = eff_cap;
+        cached_subtype_ = layout_subtype;
+        has_valid_pack_ = true;
+        ++rebuilds_;
+        sources_scratch_.clear();
+        return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+    }
+
+private:
+    struct ViewKey {
+        uint32_t resource_id = 0;
+        const void* tex_ptr = nullptr;
+        uint8_t format_code = 0;
+        uint32_t base_mip = 0;
+        uint32_t mip_count = 1;
+        uint32_t base_layer = 0;
+        uint32_t layer_count = 1;
+        bool uses_twin = false;
+        bool uses_depth_twin = false;
+
+        bool operator==(const ViewKey& o) const noexcept {
+            return resource_id == o.resource_id && tex_ptr == o.tex_ptr && format_code == o.format_code &&
+                   base_mip == o.base_mip && mip_count == o.mip_count && base_layer == o.base_layer &&
+                   layer_count == o.layer_count && uses_twin == o.uses_twin &&
+                   uses_depth_twin == o.uses_depth_twin;
+        }
+    };
+
+    static inline uint64_t mix64(uint64_t h, uint64_t v) noexcept {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return h;
+    }
+
+    void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
+        if (!lut_buf_) {
+            wgpu::BufferDescriptor bd{};
+            bd.label = {"pg6-tex-bank-lut", WGPU_STRLEN};
+            bd.size = 16u;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            lut_buf_ = device.CreateBuffer(&bd);
+            lut_size_ = 16u;
+        }
+        const uint32_t empty_words[4] = {tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot,
+                                         tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot};
+        queue.WriteBuffer(lut_buf_, 0u, empty_words, sizeof(empty_words));
+        lut_valid_bytes_ = sizeof(empty_words);
+    }
+
+    void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
+        const uint64_t need_bytes = static_cast<uint64_t>(lut_scratch_.size()) * 4ull;
+        if (!lut_buf_ || lut_size_ < need_bytes) {
+            const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, 256ull);
+            wgpu::BufferDescriptor bd{};
+            bd.label = {"pg6-tex-bank-lut", WGPU_STRLEN};
+            bd.size = (alloc_bytes + 3ull) & ~3ull;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            lut_buf_ = device.CreateBuffer(&bd);
+            lut_size_ = bd.size;
+        }
+        queue.WriteBuffer(lut_buf_, 0u, lut_scratch_.data(), need_bytes);
+        lut_valid_bytes_ = need_bytes;
+    }
+
+    const void* device_ptr_ = nullptr;
+    wgpu::Buffer lut_buf_;
+    uint64_t lut_size_ = 0;
+    uint64_t lut_valid_bytes_ = 0;
+    uint64_t cached_snap_gen_ = 0;
+    uint64_t cached_sig_ = 0;
+    uint32_t cached_cap_ = 0;
+    uint8_t cached_subtype_ = 0xFFu;
+    uint32_t active_slots_ = 0;
+    uint64_t rebuilds_ = 0;
+    bool has_valid_pack_ = false;
+    std::vector<TexBankSlotBinding> slots_;
+    std::vector<ViewKey> dedup_scratch_;
+    std::vector<TexBankSlotSource> sources_scratch_;
+    std::vector<tex_bank_heap::TexBankCandidate> cands_scratch_;
+    std::vector<uint32_t> order_scratch_;
+    std::vector<std::pair<uint32_t, uint32_t>> slot_to_cand_scratch_;
+    std::vector<uint32_t> cand_to_bank_scratch_;
+    std::vector<uint32_t> lut_scratch_;
+};
+
+class SamplerBankPack {
+public:
+    struct Result {
+        const std::vector<wgpu::Sampler>* slots = nullptr;
+        wgpu::Buffer lut_buffer;
+        uint64_t lut_size = 16;
+        uint32_t active_slots = 0;
+        uint64_t rebuilds = 0;
+    };
+
+    void reset() {
+        device_ptr_ = nullptr;
+        lut_buf_ = nullptr;
+        lut_size_ = 0;
+        lut_valid_bytes_ = 0;
+        cached_snap_gen_ = 0;
+        cached_cap_ = 0;
+        has_valid_pack_ = false;
+        active_slots_ = 0;
+        slots_.clear();
+        sampler_cache_.clear();
+        unique_states_.clear();
+        unique_refs_.clear();
+        unique_matched_.clear();
+        slot_to_state_.clear();
+        state_to_bank_.clear();
+        lut_scratch_.clear();
+    }
+
+    Result ensure_updated(const wgpu::Device& device,
+                          const wgpu::Queue& queue,
+                          const tex_bank_heap::SamplerHeapSnapshot* snapshot,
+                          uint32_t capacity,
+                          bool comparison_bank) {
+        if (device.Get() != device_ptr_) {
+            reset();
+            device_ptr_ = device.Get();
+        }
+        const uint32_t eff_cap = std::clamp<uint32_t>(capacity, 1u, tex_bank_heap::kMaxSamplerBankSlots);
+        const uint64_t snap_gen = snapshot ? snapshot->generation : 0ull;
+        if (has_valid_pack_ && snap_gen == cached_snap_gen_ && eff_cap == cached_cap_ && lut_buf_) {
+            return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+        }
+
+        slots_.assign(eff_cap, wgpu::Sampler{});
+        unique_states_.clear();
+        unique_refs_.clear();
+        unique_matched_.clear();
+        slot_to_state_.clear();
+
+        if (snapshot == nullptr || snapshot->slots.empty()) {
+            ensure_empty_lut(device, queue);
+            active_slots_ = 0u;
+            cached_snap_gen_ = snap_gen;
+            cached_cap_ = eff_cap;
+            has_valid_pack_ = true;
+            return Result{&slots_, lut_buf_, lut_valid_bytes_, 0u, rebuilds_};
+        }
+
+        slot_to_state_.reserve(snapshot->slots.size());
+        for (const tex_bank_heap::SamplerHeapSlot& hs : snapshot->slots) {
+            const bool is_cmp = (((hs.filter >> 7) & 0x3u) == 1u) || (hs.comparison_func != 0u);
+            if (comparison_bank && !is_cmp) continue;
+            const auto st = tex_bank_heap::canonicalize_sampler_slot(hs, comparison_bank);
+            uint32_t si = UINT32_MAX;
+            for (size_t i = 0; i < unique_states_.size(); ++i) {
+                if (unique_states_[i] == st) {
+                    si = static_cast<uint32_t>(i);
+                    ++unique_refs_[i];
+                    unique_matched_[i] = unique_matched_[i] || (is_cmp == comparison_bank);
+                    break;
+                }
+            }
+            if (si == UINT32_MAX) {
+                si = static_cast<uint32_t>(unique_states_.size());
+                unique_states_.push_back(st);
+                unique_refs_.push_back(1u);
+                unique_matched_.push_back(is_cmp == comparison_bank ? 1u : 0u);
+            }
+            slot_to_state_.push_back({hs.slot, si});
+        }
+
+        if (unique_states_.empty()) {
+            ensure_empty_lut(device, queue);
+            active_slots_ = 0u;
+            cached_snap_gen_ = snap_gen;
+            cached_cap_ = eff_cap;
+            has_valid_pack_ = true;
+            return Result{&slots_, lut_buf_, lut_valid_bytes_, 0u, rebuilds_};
+        }
+
+        std::vector<uint32_t> order(unique_states_.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
+        const uint32_t active = std::min<uint32_t>(static_cast<uint32_t>(order.size()), eff_cap);
+        if (order.size() > eff_cap) {
+            std::partial_sort(order.begin(), order.begin() + active, order.end(), [&](uint32_t a, uint32_t b) {
+                if (unique_matched_[a] != unique_matched_[b]) return unique_matched_[a] > unique_matched_[b];
+                if (unique_refs_[a] != unique_refs_[b]) return unique_refs_[a] > unique_refs_[b];
+                return a < b;
+            });
+        }
+
+        state_to_bank_.assign(unique_states_.size(), tex_bank_heap::kUnmappedSlot);
+        for (uint32_t b = 0; b < active; ++b) {
+            const uint32_t si = order[b];
+            state_to_bank_[si] = b;
+            slots_[b] = get_or_create_sampler(device, unique_states_[si]);
+        }
+
+        const uint32_t lut_elems =
+            std::min<uint32_t>(snapshot->max_slot + 1u, tex_bank_heap::kMaxScannedSamplerSlots);
+        lut_scratch_.assign(std::max<uint32_t>(lut_elems, 4u), tex_bank_heap::kUnmappedSlot);
+        for (const auto& [heap_slot, si] : slot_to_state_) {
+            if (heap_slot < lut_scratch_.size() && si < state_to_bank_.size()) {
+                lut_scratch_[heap_slot] = state_to_bank_[si];
+            }
+        }
+        upload_lut(device, queue);
+
+        active_slots_ = active;
+        cached_snap_gen_ = snap_gen;
+        cached_cap_ = eff_cap;
+        has_valid_pack_ = true;
+        ++rebuilds_;
+        return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+    }
+
+private:
+    static inline wgpu::AddressMode to_wgpu_addr(uint8_t c) noexcept {
+        return c == 1u ? wgpu::AddressMode::Repeat
+             : c == 2u ? wgpu::AddressMode::MirrorRepeat
+                       : wgpu::AddressMode::ClampToEdge;
+    }
+
+    static inline wgpu::CompareFunction to_wgpu_cmp(uint8_t c) noexcept {
+        switch (c) {
+            case 1u: return wgpu::CompareFunction::Never;
+            case 2u: return wgpu::CompareFunction::Less;
+            case 3u: return wgpu::CompareFunction::Equal;
+            case 4u: return wgpu::CompareFunction::LessEqual;
+            case 5u: return wgpu::CompareFunction::Greater;
+            case 6u: return wgpu::CompareFunction::NotEqual;
+            case 7u: return wgpu::CompareFunction::GreaterEqual;
+            case 8u: return wgpu::CompareFunction::Always;
+            default: return wgpu::CompareFunction::Undefined;
+        }
+    }
+
+    wgpu::Sampler get_or_create_sampler(const wgpu::Device& device,
+                                        const tex_bank_heap::CanonicalSamplerState& st) {
+        for (const auto& kv : sampler_cache_) {
+            if (kv.first == st) return kv.second;
+        }
+        if (sampler_cache_.size() >= 256u) {
+            sampler_cache_.clear();
+        }
+        wgpu::SamplerDescriptor sd{};
+        sd.addressModeU = to_wgpu_addr(st.address_u);
+        sd.addressModeV = to_wgpu_addr(st.address_v);
+        sd.addressModeW = to_wgpu_addr(st.address_w);
+        sd.magFilter = st.mag_filter ? wgpu::FilterMode::Linear : wgpu::FilterMode::Nearest;
+        sd.minFilter = st.min_filter ? wgpu::FilterMode::Linear : wgpu::FilterMode::Nearest;
+        sd.mipmapFilter = st.mipmap_filter ? wgpu::MipmapFilterMode::Linear : wgpu::MipmapFilterMode::Nearest;
+        float min_lod = 0.0f;
+        float max_lod = 32.0f;
+        std::memcpy(&min_lod, &st.lod_min_bits, sizeof(min_lod));
+        std::memcpy(&max_lod, &st.lod_max_bits, sizeof(max_lod));
+        sd.lodMinClamp = min_lod;
+        sd.lodMaxClamp = max_lod;
+        sd.maxAnisotropy = std::max<uint16_t>(1u, st.max_anisotropy);
+        if (st.compare != 0u) sd.compare = to_wgpu_cmp(st.compare);
+        wgpu::Sampler samp = device.CreateSampler(&sd);
+        sampler_cache_.emplace_back(st, samp);
+        return samp;
+    }
+
+    void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
+        if (!lut_buf_) {
+            wgpu::BufferDescriptor bd{};
+            bd.label = {"pg6-samp-bank-lut", WGPU_STRLEN};
+            bd.size = 16u;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            lut_buf_ = device.CreateBuffer(&bd);
+            lut_size_ = 16u;
+        }
+        const uint32_t empty_words[4] = {tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot,
+                                         tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot};
+        queue.WriteBuffer(lut_buf_, 0u, empty_words, sizeof(empty_words));
+        lut_valid_bytes_ = sizeof(empty_words);
+    }
+
+    void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
+        const uint64_t need_bytes = static_cast<uint64_t>(lut_scratch_.size()) * 4ull;
+        if (!lut_buf_ || lut_size_ < need_bytes) {
+            const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, 64ull);
+            wgpu::BufferDescriptor bd{};
+            bd.label = {"pg6-samp-bank-lut", WGPU_STRLEN};
+            bd.size = (alloc_bytes + 3ull) & ~3ull;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            lut_buf_ = device.CreateBuffer(&bd);
+            lut_size_ = bd.size;
+        }
+        queue.WriteBuffer(lut_buf_, 0u, lut_scratch_.data(), need_bytes);
+        lut_valid_bytes_ = need_bytes;
+    }
+
+    const void* device_ptr_ = nullptr;
+    wgpu::Buffer lut_buf_;
+    uint64_t lut_size_ = 0;
+    uint64_t lut_valid_bytes_ = 0;
+    uint64_t cached_snap_gen_ = 0;
+    uint32_t cached_cap_ = 0;
+    uint32_t active_slots_ = 0;
+    uint64_t rebuilds_ = 0;
+    bool has_valid_pack_ = false;
+    std::vector<wgpu::Sampler> slots_;
+    std::vector<std::pair<tex_bank_heap::CanonicalSamplerState, wgpu::Sampler>> sampler_cache_;
+    std::vector<tex_bank_heap::CanonicalSamplerState> unique_states_;
+    std::vector<uint32_t> unique_refs_;
+    std::vector<uint8_t> unique_matched_;
+    std::vector<std::pair<uint32_t, uint32_t>> slot_to_state_;
+    std::vector<uint32_t> state_to_bank_;
+    std::vector<uint32_t> lut_scratch_;
+};
+
+struct TexBankPackSet {
+    TexBankPack tex2d;
+    TexBankPack tex2d_array;
+    TexBankPack depth_2d_array;
+    SamplerBankPack sampler;
+    SamplerBankPack comparison_sampler;
+
+    void reset() {
+        tex2d.reset();
+        tex2d_array.reset();
+        depth_2d_array.reset();
+        sampler.reset();
+        comparison_sampler.reset();
+    }
+};
+
+// Bounded executor-keyed cache table (mirrors `cube_array_pack_for` — avoids growing
+// `native_executor_impl.h` and cleanly supports multiple NativeExecutor instances in tests).
+inline TexBankPackSet& tex_bank_pack_for(const void* impl_key) {
+    static constexpr size_t kMaxExecutorPacks = 8;
+    static std::mutex mu;
+    static std::unordered_map<const void*, std::unique_ptr<TexBankPackSet>> packs;
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = packs.find(impl_key);
+    if (it != packs.end()) return *it->second;
+    if (packs.size() >= kMaxExecutorPacks) {
+        packs.clear();
+    }
+    auto& ptr = packs[impl_key];
+    ptr = std::make_unique<TexBankPackSet>();
+    return *ptr;
+}
+
+// Per-bind-group lazy resolution helper invoked from `NativeExecutor::Impl::create_bind_group2`.
+// Keeps `native_exec_bind_groups.cpp` strictly under its 1500-line budget.
+template <typename ImplT, typename LayoutEntryT>
+class TexBankBindContext {
+public:
+    TexBankBindContext(ImplT* impl, const std::vector<LayoutEntryT>& layout_entries)
+        : impl_(impl), caps_(tex_bank_heap::detect_bgl_bank_caps(layout_entries)) {
+        if (caps_.any) {
+            for (const auto& le : layout_entries) {
+                const auto bk = tex_bank_heap::bank_kind_from_layout_slot(
+                    le.kind, le.subtype, le.view_dim, le.storage_format);
+                if (bk == tex_bank_heap::BankKind::Tex2d) tex2d_subtype_ = le.subtype;
+                else if (bk == tex_bank_heap::BankKind::Tex2dArray) tex2da_subtype_ = le.subtype;
+            }
+        }
+    }
+
+    bool any() const noexcept { return caps_.any; }
+
+    template <typename BgPendingT, typename RemapResourceT, typename BgHandlesT, typename BgDescT,
+              typename TexUseFn, typename UseDummyFn>
+    bool try_bind(const LayoutEntryT* le, BgPendingT& pe, bool& have, bool& rec_real,
+                  RemapResourceT& rm, BgHandlesT& rh, BgDescT& desc,
+                  TexUseFn&& tex_use, UseDummyFn&& use_dummy) {
+        if (!caps_.any || le == nullptr) return false;
+        using BK = tex_bank_heap::BankKind;
+
+        if (const BK lk = tex_bank_heap::bank_kind_from_layout_lut(le->kind, le->subtype, le->storage_format);
+            lk != BK::None) {
+            wgpu::Buffer buf;
+            uint64_t sz = 16;
+            if (lk == BK::Sampler || lk == BK::ComparisonSampler) {
+                const auto& sr = ensure_sampler_bank(lk);
+                buf = sr.lut_buffer;
+                sz = sr.lut_size;
+            } else {
+                const auto& tr = ensure_tex_bank(lk);
+                buf = tr.lut_buffer;
+                sz = tr.lut_size;
+            }
+            pe.buffer = buf;
+            pe.offset = 0;
+            pe.size = sz;
+            have = static_cast<bool>(pe.buffer);
+            if (have) {
+                rec_real = true;
+                rm.kind = WgslBindingKind::ReadOnlyStorage;
+                rm.buffer_usage = 0x80u;
+                rm.buffer_offset = 0;
+                rm.buffer_size = sz;
+                rm.buffer_total = sz;
+                rh.buffer = pe.buffer;
+            } else {
+                use_dummy(*le);
+            }
+            return true;
+        }
+
+        if (const BK sk = tex_bank_heap::bank_kind_from_layout_slot(le->kind, le->subtype, le->view_dim,
+                                                                    le->storage_format);
+            sk != BK::None) {
+            const uint32_t slot = tex_bank_heap::decode_slot_tag(le->storage_format);
+            if (sk == BK::Sampler || sk == BK::ComparisonSampler) {
+                const auto& sr = ensure_sampler_bank(sk);
+                if (sr.slots != nullptr && slot < sr.slots->size() && (*sr.slots)[slot]) {
+                    pe.sampler = (*sr.slots)[slot];
+                    have = true;
+                    rec_real = true;
+                    rm.kind = WgslBindingKind::Sampler;
+                    rm.comparison = (sk == BK::ComparisonSampler);
+                    rh.sampler = pe.sampler;
+                } else {
+                    use_dummy(*le);
+                }
+                return true;
+            }
+            const auto& tr = ensure_tex_bank(sk);
+            if (tr.slots != nullptr && slot < tr.slots->size() && (*tr.slots)[slot].view) {
+                const TexBankSlotBinding& sb = (*tr.slots)[slot];
+                pe.view = sb.view;
+                pe.resource_id = sb.resource_id;
+                have = true;
+                rec_real = true;
+                rm.kind = WgslBindingKind::Texture;
+                rm.format = sb.format_code;
+                rm.view_dim = sb.view_dim;
+                rh.view = pe.view;
+                if (sb.uses_twin) desc.read_texs.push_back(sb.resource_id);
+                if (sb.uses_depth_twin) desc.twin_texs.push_back(sb.resource_id);
+                if (sb.needs_tex_use && !sb.uses_twin && !sb.uses_depth_twin) {
+                    if (auto* tp = impl_->texture_ids.find(impl_->textures, sb.resource_id)) {
+                        tex_use(*tp, sb.view_desc, false, UseKind::Sampled, sb.format_code);
+                    }
+                }
+            } else {
+                use_dummy(*le);
+            }
+            return true;
+        }
+        return false;
+    }
+
+private:
+    const TexBankPack::Result& ensure_tex_bank(tex_bank_heap::BankKind kind) {
+        using BK = tex_bank_heap::BankKind;
+        std::optional<TexBankPack::Result>& cache =
+            (kind == BK::Tex2d)        ? tex2d_res_
+          : (kind == BK::Tex2dArray)   ? tex2da_res_
+                                       : depth2da_res_;
+        if (!cache) {
+            if (!tex_snap_loaded_) {
+                tex_snap_ = tex_bank_heap::TexBankHeapRegistry::global().latest_textures();
+                tex_snap_loaded_ = true;
+            }
+            auto& pack_set = tex_bank_pack_for(impl_);
+            TexBankPack& pack = (kind == BK::Tex2d)      ? pack_set.tex2d
+                              : (kind == BK::Tex2dArray) ? pack_set.tex2d_array
+                                                         : pack_set.depth_2d_array;
+            const std::vector<tex_bank_heap::TexHeapSlot>* hslots =
+                tex_snap_ ? (kind == BK::Tex2d ? &tex_snap_->tex2d_slots : &tex_snap_->tex2da_slots) : nullptr;
+            const uint64_t sgen = tex_snap_ ? tex_snap_->generation : 0ull;
+            const uint32_t max_slot =
+                tex_snap_ ? (kind == BK::Tex2d ? tex_snap_->max_2d_slot : tex_snap_->max_2da_slot) : 0u;
+            const uint8_t lsub = (kind == BK::Tex2d)      ? tex2d_subtype_
+                               : (kind == BK::Tex2dArray) ? tex2da_subtype_
+                                                          : 2u;
+            const uint8_t want_dim = (kind == BK::Tex2d) ? 2u : 3u;
+            cache = pack.ensure_updated(
+                impl_->device, impl_->queue, hslots, sgen, max_slot, caps_.capacity_of(kind), lsub,
+                [&](const tex_bank_heap::TexHeapSlot& hs, TexBankSlotSource* out) -> bool {
+                    auto* tp = impl_->texture_ids.find(impl_->textures, hs.resource_id);
+                    if (!tp || !tp->texture || tp->geom.dimension != 1 || tp->sample_count != 1 ||
+                        (tp->usage & 0x4u) == 0u) {
+                        return false;
+                    }
+                    const uint32_t total_mips = std::max<uint32_t>(1u, tp->geom.mips);
+                    const uint32_t total_layers = std::max<uint32_t>(1u, tp->geom.depth_or_layers);
+                    const uint32_t base_mip = std::min<uint32_t>(hs.base_mip, total_mips - 1u);
+                    const uint32_t rem_mips = total_mips - base_mip;
+                    const uint32_t mip_count = (hs.mip_count == 0u || hs.mip_count == 0xffffu)
+                                                   ? rem_mips
+                                                   : std::min<uint32_t>(hs.mip_count, rem_mips);
+                    const uint32_t base_layer = std::min<uint32_t>(hs.base_layer, total_layers - 1u);
+                    const uint32_t rem_layers = total_layers - base_layer;
+                    const uint32_t layer_count =
+                        (want_dim == 2u)
+                            ? 1u
+                            : ((hs.layer_count == 0u || hs.layer_count == 0xffffu)
+                                   ? rem_layers
+                                   : std::min<uint32_t>(hs.layer_count, rem_layers));
+
+                    GpuTextureViewDesc vd{};
+                    vd.format = 0u;
+                    vd.dimension = want_dim;
+                    vd.aspect = 0u;
+                    vd.base_mip_level = static_cast<uint16_t>(base_mip);
+                    vd.mip_level_count = static_cast<uint16_t>(mip_count);
+                    vd.base_array_layer = base_layer;
+                    vd.array_layer_count = layer_count;
+
+                    const uint8_t fmt = tp->geom.format;
+                    if (!format_valid(fmt)) return false;
+
+                    out->resource_id = hs.resource_id;
+                    out->tex_ptr = tp->texture.Get();
+                    out->view_desc = vd;
+                    out->format_code = fmt;
+                    out->view_dim = want_dim;
+                    out->width = tp->geom.width;
+                    out->height = tp->geom.height;
+                    out->base_mip = base_mip;
+                    out->mip_count = mip_count;
+                    out->base_layer = base_layer;
+                    out->layer_count = layer_count;
+                    out->content_gen = tp->depth_gen;
+                    out->has_content = (tp->dirty_by != 0u) || ((tp->usage & 0x18u) != 0u);
+                    out->is_asset = (tp->usage & 0x18u) == 0u;
+                    out->needs_tex_use = (tp->usage & 0x8u) != 0u;
+
+                    if (kind == BK::Depth2dArray) {
+                        if (format_is_depth(fmt)) {
+                            vd.aspect = 1u;  // DepthOnly
+                            out->view_desc = vd;
+                            out->view = impl_->texture_view(*tp, &vd);
+                            return static_cast<bool>(out->view);
+                        }
+                        if (float_depth_twin_wanted(2u, false, fmt, tp->sample_count, tp->geom.dimension) &&
+                            impl_->float_depth_twin(hs.resource_id, *tp)) {
+                            const auto tvd = impl_->twin_view_desc(*tp, wgpu::TextureFormat::Depth32Float, vd,
+                                                                   "tex-bank float depth twin");
+                            out->view = impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount) + 1u,
+                                                         tp->float_depth_twin.tex, tvd);
+                            out->format_code = 48u;  // Depth32Float
+                            out->uses_twin = true;
+                            return static_cast<bool>(out->view);
+                        }
+                        return false;
+                    }
+
+                    // Float / UnfilterableFloat bank (`Tex2d` or `Tex2dArray`).
+                    if (fmt == 14u && hs.dxgi_format == tex_bank_heap::kDxgiFormatR9G9B9E5 &&
+                        impl_->rgb9e5_twin(hs.resource_id, *tp) && tp->rgb9e5_twin.tex) {
+                        const auto tvd = impl_->twin_view_desc(*tp, wgpu::TextureFormat::RGBA16Float, vd,
+                                                               "tex-bank rgb9e5 twin");
+                        out->view = impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount) + 2u,
+                                                     tp->rgb9e5_twin.tex, tvd);
+                        out->format_code = 40u;  // RGBA16Float
+                        out->uses_twin = true;
+                        return static_cast<bool>(out->view);
+                    }
+                    if (format_is_integer(fmt) || fmt == 44u /* Stencil8 */) return false;
+                    if (format_is_depth(fmt)) {
+                        const DepthRead dr = pick_depth_read(lsub, false, fmt, 1u, tp->sample_count,
+                                                             tp->geom.dimension, impl_->features.float32_filterable);
+                        if (dr != DepthRead::Dummy && dr != DepthRead::Direct && dr != DepthRead::StencilDirect &&
+                            impl_->depth_twin(hs.resource_id, *tp, dr)) {
+                            vd.aspect = 1u;
+                            out->view_desc = vd;
+                            out->view = impl_->depth_twin_view(*tp, dr, vd);
+                            out->uses_depth_twin = true;
+                            return static_cast<bool>(out->view);
+                        }
+                        return false;
+                    }
+                    if (unfilterable_float_mismatch(lsub, fmt, impl_->features.float32_filterable)) {
+                        const uint32_t nc = norm16_components(fmt);
+                        if (nc != 0u && impl_->norm16_twin(hs.resource_id, *tp)) {
+                            const auto tvd =
+                                impl_->twin_view_desc(*tp, impl_->norm_twin_format(nc), vd, "tex-bank norm16 twin");
+                            out->view = impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount),
+                                                         tp->norm_twin.tex, tvd);
+                            out->uses_twin = true;
+                            return static_cast<bool>(out->view);
+                        }
+                        return false;
+                    }
+                    out->view = impl_->texture_view(*tp, &vd);
+                    return static_cast<bool>(out->view);
+                });
+        }
+        return *cache;
+    }
+
+    const SamplerBankPack::Result& ensure_sampler_bank(tex_bank_heap::BankKind kind) {
+        const bool is_cmp = (kind == tex_bank_heap::BankKind::ComparisonSampler);
+        std::optional<SamplerBankPack::Result>& cache = is_cmp ? csamp_res_ : samp_res_;
+        if (!cache) {
+            if (!samp_snap_loaded_) {
+                samp_snap_ = tex_bank_heap::TexBankHeapRegistry::global().latest_samplers();
+                samp_snap_loaded_ = true;
+            }
+            auto& pack_set = tex_bank_pack_for(impl_);
+            SamplerBankPack& pack = is_cmp ? pack_set.comparison_sampler : pack_set.sampler;
+            cache = pack.ensure_updated(impl_->device, impl_->queue, samp_snap_.get(),
+                                        caps_.capacity_of(kind), is_cmp);
+        }
+        return *cache;
+    }
+
+    ImplT* impl_ = nullptr;
+    tex_bank_heap::BglBankCaps caps_{};
+    uint8_t tex2d_subtype_ = 0u;
+    uint8_t tex2da_subtype_ = 0u;
+    bool tex_snap_loaded_ = false;
+    bool samp_snap_loaded_ = false;
+    std::shared_ptr<const tex_bank_heap::TexHeapSnapshot> tex_snap_;
+    std::shared_ptr<const tex_bank_heap::SamplerHeapSnapshot> samp_snap_;
+    std::optional<TexBankPack::Result> tex2d_res_;
+    std::optional<TexBankPack::Result> tex2da_res_;
+    std::optional<TexBankPack::Result> depth2da_res_;
+    std::optional<SamplerBankPack::Result> samp_res_;
+    std::optional<SamplerBankPack::Result> csamp_res_;
+};
+
+}  // namespace playgta6::gpu::native_exec

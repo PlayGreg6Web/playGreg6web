@@ -956,9 +956,11 @@ struct SourceInfo {
     enum class Kind : uint8_t {
         Table, RootConstants, RootDescriptor, StaticSampler, SamplerHeap, ResourceHeap, InlineSampler,
         CbvIndexedSamplerHeap, CbvIndexedResourceHeap, LaneIndexedSamplerHeap, LaneIndexedResourceHeap,
-        Unresolved, RtArena, RoPack, StSpill, DynHeap, CubeArrayLut
+        Unresolved, RtArena, RoPack, StSpill, DynHeap, CubeArrayLut, TexBankLut, TexBankSlot
     } kind = Kind::Table;
     uint32_t dyn_heap_part = 0;  // DynHeap: 0 meta, 1 arena, 2 ctx
+    uint8_t tex_bank_kind = 0;   // TexBankLut / TexBankSlot: 1..5
+    uint8_t tex_bank_slot = 0;   // TexBankSlot: 0..63
 };
 
 inline SourceInfo parse_binding_source(const Json& src, const std::string& path, uint32_t version, const std::string& binding_kind) {
@@ -970,11 +972,12 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
     const bool lane_s = has(src, "lane_indexed_sampler_heap"), lane_r = has(src, "lane_indexed_resource_heap");
     const bool inline_s = has(src, "inline_sampler"), unresolved = has(src, "unresolved"), rt_arena = has(src, "rt_arena");
     const bool ro_pack = has(src, "ro_pack"), st_spill = has(src, "st_spill"), cube_array_lut = has(src, "cube_array_lut");
+    const bool tex_bank_lut = has(src, "tex_bank_lut"), tex_bank_slot = has(src, "tex_bank_slot");
     const bool static_s = has(src, "static_sampler"), user_sgpr = has(src, "user_sgpr"), table_off = has(src, "table_byte_offset");
     const bool root_c = has(src, "root_constants"), root_d = has(src, "root_descriptor");
 
     if (sampler_heap && resource_heap) fail("binding source cannot define both sampler_heap and resource_heap", path);
-    const bool v2v3 = cbv_s || cbv_r || lane_s || lane_r || unresolved || rt_arena || ro_pack || st_spill || cube_array_lut;
+    const bool v2v3 = cbv_s || cbv_r || lane_s || lane_r || unresolved || rt_arena || ro_pack || st_spill || cube_array_lut || tex_bank_lut || tex_bank_slot;
 
     const Json* rh = src.get("resource_heap");
     if (resource_heap && rh->t == Json::T::Bool && rh->b) {
@@ -1069,6 +1072,35 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
         if (!binding_kind.empty() && binding_kind != "read_only_storage")
             fail("cube_array_lut must stand alone on read_only_storage", path);
         return {K::CubeArrayLut};
+    }
+    if (tex_bank_lut) {
+        if (src.o.size() != 1)
+            fail("tex_bank_lut source cannot be combined with other binding source fields", path);
+        const Json* v = src.get("tex_bank_lut");
+        const uint8_t bk = !is_str(v) ? 0u : v->s == "2d" ? 1u : v->s == "2d-array" ? 2u : v->s == "sampler" ? 3u : v->s == "comparison-sampler" ? 4u : v->s == "depth-2d-array" ? 5u : 0u;
+        if (bk == 0u) fail("tex_bank_lut must be \"2d\", \"2d-array\", \"depth-2d-array\", \"sampler\", or \"comparison-sampler\"", path + ".tex_bank_lut");
+        if (!binding_kind.empty() && binding_kind != "read_only_storage")
+            fail("tex_bank_lut must stand alone on read_only_storage", path);
+        SourceInfo si{K::TexBankLut};
+        si.tex_bank_kind = bk;
+        return si;
+    }
+    if (tex_bank_slot) {
+        if (src.o.size() != 1)
+            fail("tex_bank_slot source cannot be combined with other binding source fields", path);
+        const Json* obj = src.get("tex_bank_slot");
+        const std::string tp = path + ".tex_bank_slot";
+        if (!obj || !obj->is_obj()) fail("tex_bank_slot must be an object", tp);
+        const Json* kv = obj->get("kind");
+        const uint8_t bk = !is_str(kv) ? 0u : kv->s == "2d" ? 1u : kv->s == "2d-array" ? 2u : kv->s == "sampler" ? 3u : kv->s == "comparison-sampler" ? 4u : kv->s == "depth-2d-array" ? 5u : 0u;
+        if (bk == 0u) fail("tex_bank_slot.kind must be \"2d\", \"2d-array\", \"depth-2d-array\", \"sampler\", or \"comparison-sampler\"", tp + ".kind");
+        const Json* sv = obj->get("slot");
+        const uint32_t max_s = (bk == 3u || bk == 4u) ? 16u : 64u;
+        if (!is_u32_int(sv) || as_u32(sv) >= max_s) fail("tex_bank_slot.slot out of range", tp + ".slot");
+        SourceInfo si{K::TexBankSlot};
+        si.tex_bank_kind = bk;
+        si.tex_bank_slot = static_cast<uint8_t>(as_u32(sv));
+        return si;
     }
     if (has(src, "dyn_heap")) {
         const Json* v = src.get("dyn_heap");
@@ -1383,6 +1415,16 @@ inline void parse_single_sidecar_stage_into(
         } else if (si.kind == SourceInfo::Kind::CubeArrayLut) {
             if (sb.kind != "read_only_storage")
                 fail("a cube_array_lut binding must have kind \"read_only_storage\"", bp + ".kind");
+        } else if (si.kind == SourceInfo::Kind::TexBankLut) {
+            if (sb.kind != "read_only_storage")
+                fail("a tex_bank_lut binding must have kind \"read_only_storage\"", bp + ".kind");
+        } else if (si.kind == SourceInfo::Kind::TexBankSlot) {
+            const bool want_tex = si.tex_bank_kind == 1u || si.tex_bank_kind == 2u || si.tex_bank_kind == 5u;
+            const bool want_samp = si.tex_bank_kind == 3u;
+            const bool want_csamp = si.tex_bank_kind == 4u;
+            if ((want_tex && sb.kind != "texture") || (want_samp && sb.kind != "sampler") ||
+                (want_csamp && sb.kind != "comparison_sampler"))
+                fail("tex_bank_slot kind does not match binding kind", bp + ".kind");
         }
 
         const Json* mbs = first_defined(b.get("min_binding_size_bytes"), b.get("minBindingSizeBytes"));

@@ -3,6 +3,7 @@
 #include "gpu/native_exec/cube_array_pack.h"
 #include "gpu/native_exec/native_executor_encoder.h"
 #include "gpu/native_exec/twin_refresh_helpers.h"
+#include "gpu/native_exec/tex_bank_pack.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -477,6 +478,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
         }
         return *cube_pack_res;
     };
+    TexBankBindContext tex_banks(this, rec.entries);
     for (uint32_t i = 0; i < h.entry_count; ++i) {
         const auto e = read_payload<GpuBindGroupEntry2>(p, 16 + size_t{i} * 48);
         if (e.binding < 256) {
@@ -607,6 +609,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
             } else {
                 use_dummy(*le);
             }
+        } else if (tex_banks.try_bind(le, pe, have, rec_real, rm, rh, *desc, tex_use, use_dummy)) {
         } else if (e.resource_id == 0) {
             if (le) use_dummy(*le);
         } else if (type == 0) {

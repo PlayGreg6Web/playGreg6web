@@ -14,6 +14,7 @@
 #include "gpu/bind_group_trace.h"
 #include "gpu/bind_group_create_log.h"
 #include "gpu/cube_array_heap.h"
+#include "gpu/tex_bank_heap.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/empty_pass_elision.h"
@@ -301,9 +302,8 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
             textures_by_va_.add_or_promote(info.gpu_va, resource_id);
         }
     }
-    if (affects_cube_heap) {
-        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
-    }
+    if (affects_cube_heap) cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
+    tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
     if (replaced) {
         retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
         {
@@ -445,12 +445,13 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
     }
     // Each lock once and each object map walked once for the whole batch (#2419): an LRU reclaim
     // unregisters up to a few thousand textures, and a walk of every map per texture was its cost.
-    bool retired_cube_texture = false;
+    bool retired_cube_texture = false, retired_any_texture = false;
     {
         std::unique_lock lock(resources_mutex_);
         for (const uint32_t resource_id : ids) {
             bool known = false;
             if (auto it = textures_.find(resource_id); it != textures_.end()) {
+                retired_any_texture = true;
                 if (it->second.depth_or_array_size >= 6u) retired_cube_texture = true;
                 textures_by_va_.remove(it->second.gpu_va, resource_id);
                 textures_.erase(it);
@@ -468,9 +469,8 @@ void StateBridgeDevice::unregister_resources_quiet(std::span<const uint32_t> res
             }
         }
     }
-    if (retired_cube_texture) {
-        cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
-    }
+    if (retired_cube_texture) cube_array_heap::CubeHeapRegistry::global().invalidate_placed_scan();
+    if (retired_any_texture) tex_bank_heap::TexBankHeapRegistry::global().invalidate_placed_scan();
     {
         std::lock_guard lock(retire_mutex_);
         for (const uint32_t resource_id : ids) {

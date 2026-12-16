@@ -1,4 +1,5 @@
 #include "gpu/cube_array_heap.h"
+#include "gpu/tex_bank_heap.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/buffer_view_format.h"
 #include "gpu/dyn_index_join.h"
@@ -2513,7 +2514,7 @@ BindGroupPlan BindGroupPlan::build(
             plan.entries_.push_back(e);
             continue;
         }
-        if (b.cube_array_lut) { e.source = PlanSource::CubeArrayLut; plan.entries_.push_back(e); continue; }
+        if (b.cube_array_lut) { e.source = PlanSource::CubeArrayLut; plan.has_heap_indexed_ = true; plan.entries_.push_back(e); continue; }
         if (b.heap != HeapAccess::None && b.index_chain != 0) {
             // Index chain (#2419): joined against this root signature already. Its reads degrade to a
             // counted miss (null entry), so none of its parameters joins parameter_mask_.
@@ -3542,11 +3543,11 @@ BindGroupLookup BindGroupCache::get_or_build(
     // selects. Resolved slots are stashed in scratch_heap_slots_ to avoid redundant CB memory reads.
     scratch_heap_slots_.clear();
     if (plan.has_heap_indexed()) {
+        bool scanned_tex_banks = false;
         CbvReadMemo cb_memo{};
         for (const PlanEntry& p : plan.entries()) {
-            if (p.source != PlanSource::HeapIndexed) {
-                continue;
-            }
+            if (p.source == PlanSource::CubeArrayLut) { if (!scanned_tex_banks) { scanned_tex_banks = true; tex_bank_heap::scan_bound_heaps_impl<RootArgumentState, DescriptorSlotSource, DescriptorHeapType, DescriptorRangeType, DescriptorKind, SamplerDesc>(state, slot_source_, DescriptorHeapType::CbvSrvUav, DescriptorHeapType::Sampler, DescriptorRangeType::Srv, DescriptorKind::Srv, DescriptorKind::Sampler, ViewDimension::Texture2D, ViewDimension::Texture2DArray, &scratch_key_); } continue; }
+            if (p.source != PlanSource::HeapIndexed) continue;
             DescriptorHeap* heap = state.bound_heap(
                 p.register_class == DescriptorRangeType::Sampler ? DescriptorHeapType::Sampler : DescriptorHeapType::CbvSrvUav);
             uint64_t byte_offset = 0;

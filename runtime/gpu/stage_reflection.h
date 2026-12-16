@@ -470,6 +470,8 @@ enum class ReflectedSource : uint8_t {
     LaneIndexedSamplerHeap,  // per-lane index into a window of the heap (lane_*), G62
     LaneIndexedResourceHeap,
     CubeArrayLut,  // standard WebGPU 1.0 cubemap array slot->layer LUT (pg6_cube_lut)
+    TexBankLut,    // standard WebGPU 1.0 bindless texture/sampler bank LUT (pg6_*_lut)
+    TexBankSlot,   // standard WebGPU 1.0 bindless texture/sampler bank slot (0..K-1)
     Unresolved,  // origin not traced by the translator: bound as the default (version >= 3), G62
 };
 
@@ -651,7 +653,8 @@ struct ReflectedBinding {
             return detail::lookup_binding_ext(payload0_).user_sgpr;
         }
         if (ext_kind_ == kExtInline && source != ReflectedSource::Unresolved &&
-            source != ReflectedSource::StaticSampler) {
+            source != ReflectedSource::StaticSampler && source != ReflectedSource::TexBankLut &&
+            source != ReflectedSource::TexBankSlot) {
             return payload1_;
         }
         return 0;
@@ -673,7 +676,8 @@ struct ReflectedBinding {
             return detail::lookup_binding_ext(payload0_).table_byte_offset;
         }
         if (ext_kind_ == kExtInline && source != ReflectedSource::StaticSampler &&
-            source != ReflectedSource::Unresolved) {
+            source != ReflectedSource::Unresolved && source != ReflectedSource::TexBankLut &&
+            source != ReflectedSource::TexBankSlot) {
             return payload0_;
         }
         return 0;
@@ -959,6 +963,26 @@ struct ReflectedBinding {
             return unresolved_reason_kind_name(unresolved_reason_kind);
         }
         return {};
+    }
+
+    uint8_t tex_bank_kind() const noexcept {
+        if (ext_kind_ == kExtInline && source == ReflectedSource::TexBankLut) return static_cast<uint8_t>(payload0_ & 0xffu);
+        if (ext_kind_ == kExtInline && source == ReflectedSource::TexBankSlot) return static_cast<uint8_t>((payload0_ >> 8) & 0xffu);
+        return 0u;
+    }
+    uint8_t tex_bank_slot() const noexcept {
+        if (ext_kind_ == kExtInline && source == ReflectedSource::TexBankSlot) return static_cast<uint8_t>(payload0_ & 0xffu);
+        return 0u;
+    }
+    void set_tex_bank_lut(uint8_t bank_kind) noexcept {
+        ext_kind_ = kExtInline;
+        payload0_ = bank_kind;
+        payload1_ = 0;
+    }
+    void set_tex_bank_slot(uint8_t bank_kind, uint8_t slot) noexcept {
+        ext_kind_ = kExtInline;
+        payload0_ = (static_cast<uint32_t>(bank_kind) << 8) | slot;
+        payload1_ = 0;
     }
 
     uint32_t index_chain() const noexcept {

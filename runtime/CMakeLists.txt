@@ -441,6 +441,10 @@ else()
     target_link_libraries(test_descriptor_heap PRIVATE playgta6_core)
     add_test(NAME descriptor_heap_tests COMMAND test_descriptor_heap)
 
+    add_executable(test_tex_bank_heap ../tests/test_tex_bank_heap.cpp)
+    target_link_libraries(test_tex_bank_heap PRIVATE playgta6_core)
+    add_test(NAME tex_bank_heap_tests COMMAND test_tex_bank_heap)
+
     add_executable(test_gfx10_descriptors ../tests/test_gfx10_descriptors.cpp)
     target_link_libraries(test_gfx10_descriptors PRIVATE playgta6_core)
     add_test(NAME gfx10_descriptors_tests COMMAND test_gfx10_descriptors)
