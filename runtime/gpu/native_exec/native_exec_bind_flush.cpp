@@ -1,7 +1,16 @@
 // NativeExecutor::Impl translation unit: native_exec_bind_flush.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 
 namespace playgta6::gpu::native_exec {
+
+namespace {
+AliasScratchContentCache& alias_scratch_contents_for(const NativeExecutor::Impl* self) {
+    static std::unordered_map<const NativeExecutor::Impl*, AliasScratchContentCache> map;
+    if (map.size() >= 64) map.clear();
+    return map[self];
+}
+}  // namespace
 
 // Before a draw / dispatch: the fitted groups the pass has not bound get their dummies.
 // Every draw / dispatch: a group a padded pipeline bound over the stream's own is restored first
@@ -84,9 +93,10 @@ void NativeExecutor::Impl::trim_alias_scratch(bool include_tex_pool) {
     });
     uint64_t buf_freed = 0;
     if (evicted > 0) {
-        // Drop cached copy/merge bind groups so none retain references to destroyed scratch buffers
-        // (or collide on a newly allocated buffer at the same pointer address).
+        // Drop cached copy/merge bind groups and RO scratch content tags so none retain references
+        // to destroyed scratch buffers (or collide on a new buffer at the same pointer address).
         alias_kernel_groups.clear();
+        alias_scratch_contents_for(this).clear();
         const uint64_t live_after = alias_scratch_pool.live_bytes();
         buf_freed = live_before > live_after ? (live_before - live_after) : 0;
     }
@@ -120,7 +130,9 @@ void NativeExecutor::Impl::trim_alias_scratch(bool include_tex_pool) {
         for (auto& kv : alias_tex_used) kv.second = 0;
     }
     if (buf_freed + tex_freed >= kAliasScratchTrimDawnMinFreedBytes) {
-        maybe_trim_dawn_slack(true, true);
+        // Mid-frame submits only force a synchronous GPU queue drain under VRAM pressure.
+        const bool urgent_trim = include_tex_pool || ensure_pressure_bytes() >= kAliasScratchVramPressureBytes;
+        maybe_trim_dawn_slack(urgent_trim, urgent_trim);
     }
 }
 
@@ -136,6 +148,13 @@ void NativeExecutor::Impl::maybe_trim_alias_scratch_midframe() {
                                             alias_merges.size() + alias_tex_merges.size(),
                                             alias_snaps.size())) {
         return;
+    }
+    // Avoid thrashing active working-set scratch buffers (<= 256 MiB) mid-frame across spill/split
+    // submits when VRAM is not under pressure; present() still trims everything at frame end.
+    constexpr uint64_t kMidframeTrimForceBytes = uint64_t{256} << 20;
+    if (alias_scratch_pool.live_bytes() <= kMidframeTrimForceBytes) {
+        const uint64_t alloc = dawn::native::GetAllocatorMemoryInfo(device.Get()).totalAllocatedMemory;
+        if (alloc < kAliasScratchVramPressureBytes) return;
     }
     trim_alias_scratch(/*include_tex_pool=*/false);
 }
@@ -701,16 +720,42 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             stats.storage_alias_shareable_bytes += bs[sc.members[m]].size;
         }
     alias_snaps.clear();
+    AliasScratchContentCache& scratch_contents = alias_scratch_contents_for(this);
+    bool all_groups_tracked = true;
+    for (uint32_t g = 0; g < Encoder::kBindSlots; ++g)
+        if ((e.want_mask >> g & 1u) && !e.want[g].usage) { all_groups_tracked = false; break; }
+    auto overlap_write = [&](const void* buf, uint64_t off, uint64_t sz, uint64_t seq) {
+        auto wit = e.buf_writes.find(buf);
+        if (wit == e.buf_writes.end()) return false;
+        for (const Encoder::WriteRange& w : wit->second)
+            if (w.seq > seq && w.off < off + sz && off < w.end) return true;
+        return false;
+    };
     for (const SharedCopy& sc : runs) {
-        if (!kernels) ensure_alias_kernels();
-        kernels = true;
         const size_t lead = sc.members.front();
         const BgBufInfo& lb = refs[lead].info->bufs[refs[lead].buf];
         const uint64_t words = sc.size / 4;
         const uint64_t copy_bytes = words * 4;
         wgpu::Buffer scratch = alias_scratch_buffer((sc.size + 3) / 4 * 4);
-        alias_run_kernel(e, ak.copy1, {{lb.buffer, sc.offset, copy_bytes}, {scratch, 0, copy_bytes}}, words);
-        stats.storage_alias_copy_bytes += copy_bytes;
+        const bool reuse_hit =
+            all_groups_tracked &&
+            scratch_contents.is_valid(scratch.Get(), e.serial, lb.buffer.Get(), sc.offset, copy_bytes, overlap_write);
+        bool cur_writes_overlap = false;
+        for (const AliasBinding& ab : bs) {
+            if (ab.writable && ab.buffer == sc.buffer && ab.offset < sc.offset + copy_bytes &&
+                sc.offset < ab.offset + ab.size) { cur_writes_overlap = true; break; }
+        }
+        if (!reuse_hit) {
+            if (!kernels) ensure_alias_kernels();
+            kernels = true;
+            alias_run_kernel(e, ak.copy1, {{lb.buffer, sc.offset, copy_bytes}, {scratch, 0, copy_bytes}}, words);
+            stats.storage_alias_copy_bytes += copy_bytes;
+            if (all_groups_tracked && !cur_writes_overlap)
+                scratch_contents.record(scratch.Get(), e.serial, lb.buffer.Get(), sc.offset, copy_bytes, e.write_seq);
+            else scratch_contents.erase(scratch.Get());
+        } else if (cur_writes_overlap) {
+            scratch_contents.erase(scratch.Get());
+        }
         alias_snaps.push_back({sc.buffer, sc.offset, copy_bytes, scratch});
         const AliasCopyKey key{sc.buffer, sc.offset, sc.size};
         if (std::find(alias_prev_copies.begin(), alias_prev_copies.end(), key) != alias_prev_copies.end()) {
@@ -746,6 +791,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         const BgBufInfo& b = refs[c].info->bufs[refs[c].buf];
         const uint64_t twin_bytes = words * 4;
         wgpu::Buffer cur = alias_scratch_buffer((ab.size + 3) / 4 * 4);
+        if (cur) scratch_contents.erase(cur.Get());
         wgpu::Buffer base;
         uint64_t base_offset = 0;
         for (const AliasSnap& snap : alias_snaps) {
@@ -761,6 +807,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             alias_run_kernel(e, ak.copy1, {{b.buffer, ab.offset, twin_bytes}, {cur, 0, twin_bytes}}, words);
         } else {
             base = alias_scratch_buffer((ab.size + 3) / 4 * 4);
+            if (base) scratch_contents.erase(base.Get());
             alias_run_kernel(
                 e, ak.copy2, {{b.buffer, ab.offset, twin_bytes}, {cur, 0, twin_bytes}, {base, 0, twin_bytes}},
                 words);
@@ -914,7 +961,9 @@ void NativeExecutor::Impl::note_bound_writes(Encoder& e) {
     const ShaderBindingAccess* acc = nullptr;
     bool acc_done = false;
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
-        if (!(e.want_mask >> g & 1u) || !e.want[g].usage || !e.want[g].usage->m.any_writable) continue;
+        if (!(e.want_mask >> g & 1u)) continue;
+        if (!e.want[g].usage) { alias_scratch_contents_for(this).clear(); continue; }
+        if (!e.want[g].usage->m.any_writable) continue;
         const BgUsage& u = *e.want[g].usage;
         for (const ResUse& r : u.m.uses) {
             if (r.texture || !use_writable(r.kind)) continue;

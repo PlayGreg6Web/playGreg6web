@@ -309,4 +309,52 @@ inline constexpr bool deferred_cold_precedes(uint64_t a_bytes, uint64_t b_bytes,
     return a_bytes < b_bytes;
 }
 
+// Fast-sync threshold when a huge (>= 128 KiB) DXC compile occupies Dawn's 2-thread async pool:
+// small/medium shaders (<= 96 KiB, or any hot < 128 KiB shader, or any < 128 KiB shader while both
+// Dawn worker threads are occupied by huge compiles) compile directly instead of queueing behind a
+// 15-30 s giant DXC compile in Dawn's FIFO (#3380).
+inline constexpr uint64_t kFastSyncWhenHugeBytes = 96u * 1024u;
+
+inline constexpr bool should_fast_sync_for_state(bool synthetic, bool hot, uint64_t total_bytes,
+                                                 uint64_t huge_bytes, uint32_t huge_inflight,
+                                                 int64_t gate_inflight, uint32_t gate_cap) noexcept {
+    if (synthetic) {
+        const int64_t half_cap = static_cast<int64_t>(gate_cap) / 2;
+        const int64_t thresh = half_cap > 2 ? half_cap : 2;
+        return huge_inflight > 0u || gate_inflight >= thresh;
+    }
+    if (huge_inflight == 0u) return false;
+    if (hot && total_bytes < huge_bytes) return true;
+    if (huge_inflight >= 2u && total_bytes < huge_bytes) return true;
+    return total_bytes <= kFastSyncWhenHugeBytes;
+}
+
+// True when background pipeline prewarm may submit another pipeline without oversubscribing the
+// compile gate (replaces strict `compile_pending == 0` which starved prewarm for 415 s whenever a
+// single giant shader was compiling).
+inline constexpr bool prewarm_has_compile_headroom(int64_t gate_inflight, uint32_t gate_cap,
+                                                   int64_t compile_pending) noexcept {
+    const int64_t limit = gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
+    return gate_inflight < limit && compile_pending < limit;
+}
+
+// Per-pipeline WaitAny slice in await_pipe(): first wait allows up to 150 ms (or full allowance
+// for fullscreen / lone compiles) so blob-cache hits and fast compiles finish with zero skips;
+// once a compiling pipeline has already timed out a wait (proving a multi-second cold DXC compile),
+// subsequent draws/dispatches poll non-blockingly (0 ns normal, <= 5 ms fullscreen) instead of
+// re-burning 150 ms every frame while it compiles in the background.
+inline constexpr uint64_t kAsyncPipeFirstWaitMaxNs = 150ull * 1000000ull;
+inline constexpr uint64_t kAsyncPipeBackoffFullscreenNs = 5ull * 1000000ull;
+
+inline constexpr uint64_t effective_async_pipe_wait_ns(uint64_t allowance_ns, bool fullscreen, bool others_waiting,
+                                                       uint32_t prior_timeouts) noexcept {
+    if (allowance_ns == 0u || allowance_ns == ~uint64_t{0}) return allowance_ns;
+    if (prior_timeouts > 0u) {
+        if (!fullscreen) return 0u;
+        return allowance_ns < kAsyncPipeBackoffFullscreenNs ? allowance_ns : kAsyncPipeBackoffFullscreenNs;
+    }
+    if (fullscreen || !others_waiting) return allowance_ns;
+    return allowance_ns < kAsyncPipeFirstWaitMaxNs ? allowance_ns : kAsyncPipeFirstWaitMaxNs;
+}
+
 }  // namespace playgta6::gpu::native_exec

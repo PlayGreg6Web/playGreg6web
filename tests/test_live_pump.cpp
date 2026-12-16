@@ -10,8 +10,10 @@
 #include <thread>
 #include <vector>
 
+#include "gpu/native_exec/compile_cap_model.h"
 #include "gpu/native_exec/journal_queue_model.h"
 #include "gpu/native_exec/live_pump.h"
+#include "gpu/native_exec/pipeline_replay_model.h"
 
 namespace {
 int g_failures = 0;
@@ -443,6 +445,97 @@ void test_journal_queue_fence() {
     CHECK(q.idle() && !q.take(rest));
 }
 
+void test_low_backlog_and_prewarm_compile_policies() {
+    // LivePump::low_backlog tracks queued batches cleanly while busy.
+    Shared sh;
+    sh.gate = false;
+    Pump pump;
+    CHECK(start(pump, sh));
+    CHECK(pump.low_backlog(2));
+    submit_byte(pump, 1);  // picked up by execute() and blocked on sh.gate
+    CHECK(wait_until([&] { return sh.entered_execute.load() == 1; }));
+    CHECK(!pump.idle());
+    CHECK(pump.low_backlog(2));  // 0 queued while 1 executing
+    submit_byte(pump, 2);
+    submit_byte(pump, 3);
+    CHECK(pump.low_backlog(2));  // 2 queued <= 2
+    submit_byte(pump, 4);
+    CHECK(!pump.low_backlog(2));  // 3 queued > 2
+    sh.gate = true;
+    pump.stop();
+
+    // should_fast_sync_for_state: hot <128 KiB and <=96 KiB shaders bypass Dawn's FIFO while huge
+    // compiles are active, without bypassing normal async compilation when no huge compile runs.
+    constexpr uint64_t kHuge = 128u * 1024u;
+    CHECK(!should_fast_sync_for_state(false, false, 40u * 1024u, kHuge, 0u, 1, 6u));
+    CHECK(!should_fast_sync_for_state(false, true, 40u * 1024u, kHuge, 0u, 1, 6u));
+    CHECK(should_fast_sync_for_state(false, false, 40u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(should_fast_sync_for_state(false, false, 96u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(!should_fast_sync_for_state(false, false, 110u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(should_fast_sync_for_state(false, true, 110u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(should_fast_sync_for_state(false, false, 110u * 1024u, kHuge, 2u, 2, 6u));
+    CHECK(!should_fast_sync_for_state(false, true, 150u * 1024u, kHuge, 2u, 2, 6u));
+    CHECK(should_fast_sync_for_state(true, false, 1024u, kHuge, 0u, 3, 6u));
+
+    // prewarm_has_compile_headroom: stays true when 1 compile is active under cap=6, false at cap.
+    CHECK(prewarm_has_compile_headroom(1, 6u, 1));
+    CHECK(prewarm_has_compile_headroom(5, 6u, 5));
+    CHECK(!prewarm_has_compile_headroom(6, 6u, 5));
+    CHECK(!prewarm_has_compile_headroom(5, 6u, 6));
+    CHECK(prewarm_has_compile_headroom(2, 0u, 2));
+    CHECK(!prewarm_has_compile_headroom(2, 0u, static_cast<int64_t>(kBrowserCompileBudget)));
+
+    // effective_async_pipe_wait_ns: first wait gets 150 ms cap when others wait; after timeout,
+    // non-fullscreen polls at 0 ns and fullscreen caps at 5 ms; unlimited stays unlimited.
+    constexpr uint64_t k500ms = 500ull * 1000000ull;
+    CHECK(effective_async_pipe_wait_ns(k500ms, false, true, 0u) == kAsyncPipeFirstWaitMaxNs);
+    CHECK(effective_async_pipe_wait_ns(k500ms, false, false, 0u) == k500ms);
+    CHECK(effective_async_pipe_wait_ns(k500ms, true, true, 0u) == k500ms);
+    CHECK(effective_async_pipe_wait_ns(k500ms, false, true, 1u) == 0u);
+    CHECK(effective_async_pipe_wait_ns(k500ms, true, true, 1u) == kAsyncPipeBackoffFullscreenNs);
+    CHECK(effective_async_pipe_wait_ns(~uint64_t{0}, false, true, 5u) == ~uint64_t{0});
+    CHECK(effective_async_pipe_wait_ns(0u, true, false, 0u) == 0u);
+}
+
+void test_replay_cross_pack_fallback_and_filter() {
+    namespace fs = std::filesystem;
+    ReplayFile src;
+    src.pack_id = 0x1111222233334444ull;
+    ReplayModule m_keep{replay_pack_module_key(0xaaa1ull, 0), kReplayModulePack, 0xaaa1ull, 0, {}};
+    ReplayModule m_drop{replay_pack_module_key(0xbbb2ull, 0), kReplayModulePack, 0xbbb2ull, 0, {}};
+    src.modules = {m_keep, m_drop};
+    ReplayPipeline p_keep;
+    p_keep.kind = kReplayCompute;
+    p_keep.stage = {m_keep.key, 0, "main"};
+    ReplayPipeline p_drop;
+    p_drop.kind = kReplayCompute;
+    p_drop.stage = {m_drop.key, 0, "main"};
+    src.records = {encode_replay_pipeline(p_keep), encode_replay_pipeline(p_drop)};
+    const std::vector<uint8_t> encoded = encode_replay_file(src);
+
+    // Exact decode rejects another pack_id; fallback decode accepts it and filters by pack hash.
+    ReplayFile out;
+    std::string err;
+    CHECK(!decode_replay_file(encoded.data(), encoded.size(), 0x9999ull, &out, &err, true));
+    CHECK(decode_replay_file(encoded.data(), encoded.size(), 0x9999ull, &out, &err, false));
+    CHECK(out.records.size() == 2);
+    const size_t kept = filter_replay_file_for_pack(&out, [](uint64_t h) { return h == 0xaaa1ull; });
+    CHECK(kept == 1 && out.records.size() == 1 && out.modules.size() == 1 && out.modules[0].pack_hash == 0xaaa1ull);
+
+    // find_fallback_replay_file locates sibling replay file in temp dir and ignores .tmp / exact.
+    const fs::path dir = fs::temp_directory_path() / "pg6_test_replay_fallback";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string prev = (dir / "pipeline-replay-1111222233334444.pg6r").string();
+    const std::string cur = (dir / "pipeline-replay-9999888877776666.pg6r").string();
+    const std::string tmp = (dir / "pipeline-replay-ffffffffffffffff.pg6r.tmp").string();
+    CHECK(write_replay_file(prev, encoded));
+    CHECK(write_replay_file(tmp, encoded));
+    CHECK(find_fallback_replay_file(cur) == prev);
+    fs::remove_all(dir, ec);
+}
+
 int main() {
     test_order_and_threads();
     test_backpressure_blocks_and_counts();
@@ -457,6 +550,8 @@ int main() {
     test_headless_live_executor();
     test_retained_batches_handed_over();
     test_journal_queue_fence();
+    test_low_backlog_and_prewarm_compile_policies();
+    test_replay_cross_pack_fallback_and_filter();
     if (g_failures == 0) std::printf("test_live_pump: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

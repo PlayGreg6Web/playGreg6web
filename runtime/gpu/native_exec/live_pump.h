@@ -185,6 +185,12 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return queue_.empty() && !busy_;
     }
+    // True when at most `max_queued` batches are waiting in the queue (so low-rate prewarm can
+    // continue during active loading without piling up behind a saturated ring).
+    bool low_backlog(size_t max_queued = 2) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return queue_.size() <= max_queued;
+    }
     LivePumpStats stats() const {
         std::lock_guard<std::mutex> lock(mutex_);
         LivePumpStats s = stats_;

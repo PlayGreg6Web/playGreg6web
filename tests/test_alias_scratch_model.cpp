@@ -9,6 +9,7 @@
 #include <set>
 #include <vector>
 
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/alias_scratch_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 
@@ -493,6 +494,50 @@ void test_2419_scene_start_burst() {
     CHECK(scratch_peak_2419(true) == 192 * kMiB);
 }
 
+void test_alias_scratch_content_cache() {
+    AliasScratchContentCache cache;
+    const int scratch_a = 1, scratch_b = 2, src_buf = 3, other_buf = 4;
+    struct Write {
+        const void* buf;
+        uint64_t off, end, seq;
+    };
+    std::vector<Write> writes;
+    auto overlaps = [&](const void* b, uint64_t off, uint64_t sz, uint64_t seq) {
+        for (const Write& w : writes)
+            if (w.buf == b && w.seq > seq && w.off < off + sz && off < w.end) return true;
+        return false;
+    };
+
+    // Empty cache misses.
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    cache.record(&scratch_a, 10, &src_buf, 0, 1024, /*seq=*/5);
+    // Exact match with no writes hits.
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Different encoder serial, buffer, offset, or size misses.
+    CHECK(!cache.is_valid(&scratch_a, 11, &src_buf, 0, 1024, overlaps));
+    CHECK(!cache.is_valid(&scratch_a, 10, &other_buf, 0, 1024, overlaps));
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 256, 1024, overlaps));
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 512, overlaps));
+    // Disjoint write to same buffer after seq still hits!
+    writes.push_back({&src_buf, 4096, 8192, 6});
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Overlapping write BEFORE or AT seq still hits (happened before copy).
+    writes.push_back({&src_buf, 512, 768, 5});
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Overlapping write AFTER seq invalidates!
+    writes.push_back({&src_buf, 512, 768, 7});
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    // Re-recording at seq 8 hits again until erased or cleared.
+    cache.record(&scratch_a, 10, &src_buf, 0, 1024, /*seq=*/8);
+    CHECK(cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    cache.erase(&scratch_a);
+    CHECK(!cache.is_valid(&scratch_a, 10, &src_buf, 0, 1024, overlaps));
+    cache.record(&scratch_b, 10, &src_buf, 2048, 256, /*seq=*/8);
+    CHECK(cache.size() == 1);
+    cache.clear();
+    CHECK(cache.size() == 0);
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -502,6 +547,7 @@ int main() {
     test_device_loss_clear();
     test_upsized_reuse();
     test_2419_scene_start_burst();
+    test_alias_scratch_content_cache();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -174,7 +174,23 @@ void NativeExecutor::Impl::replay_begin() {
     ReplayFile file;
     std::string err;
     if (!read_replay_file(replay_path, &bytes)) {
-        replay_status = "no file yet";
+        // Delta shader packs keep ~99% of shaders unchanged: reuse the newest compatible replay
+        // file from the same title cache dir (filtered to hashes present in this pack), and save
+        // to the new pack's exact path once recorded.
+        const std::string fallback = options.pipeline_replay.empty() ? find_fallback_replay_file(replay_path) : std::string();
+        if (!fallback.empty() && read_replay_file(fallback, &bytes) &&
+            decode_replay_file(bytes.data(), bytes.size(), replay_pack_id, &file, &err, /*require_pack_match=*/false)) {
+            const size_t kept = filter_replay_file_for_pack(&file, [&](uint64_t h) { return pack->has(h); });
+            if (kept > 0) {
+                replay_loaded = kept;
+                replay_rec->load(std::move(file));
+                replay_status = "loaded (fallback)";
+            } else {
+                replay_status = "no file yet";
+            }
+        } else {
+            replay_status = "no file yet";
+        }
     } else if (!decode_replay_file(bytes.data(), bytes.size(), replay_pack_id, &file, &err)) {
         replay_status = "ignored: " + err;  // replaced by this run's save
     } else {
@@ -215,11 +231,33 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
             replay_rec->mark_loaded(i, 3);
             continue;
         }
+        uint64_t total_bytes = 0;
+        for (const ReplayModule& m : mods) {
+            if (m.kind == kReplayModulePack && run.pack) total_bytes += run.pack->entry_length(m.pack_hash);
+            else total_bytes += m.text.size();
+        }
+        const bool is_huge = total_bytes >= kHugeShaderBytes;
+        const bool is_giant = total_bytes >= kGiantShaderBytes;
         replay_rec->mark_loaded(i, 1);
-        while (!run.stop.load() && !g_gate.try_begin()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        while (!run.stop.load()) {
+            // Keep at least 1 gate slot free for title compiles when active, and cap replay
+            // giants to 1 so two replay threads never occupy both Dawn worker threads at once.
+            const uint32_t cap = g_gate.cap();
+            const bool reserve_for_title =
+                cap >= 3u && g_compile_pending.load(std::memory_order_relaxed) > 0 &&
+                g_gate.inflight() + 1 >= static_cast<int64_t>(cap);
+            const bool giant_busy =
+                is_giant && g_giant_compiles_inflight.load(std::memory_order_relaxed) >= kMaxGiantCompilesInflight;
+            if (!reserve_for_title && !giant_busy && g_gate.try_begin()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
         if (run.stop.load()) break;
+        if (is_huge) g_huge_compiles_inflight.fetch_add(1, std::memory_order_relaxed);
+        if (is_giant) g_giant_compiles_inflight.fetch_add(1, std::memory_order_relaxed);
         const uint64_t t0 = now_ns();
         const int r = replay_build(run, p, mods);  // 1 built, 0 failed, 2 the title created it first, -1 stopped
+        if (is_giant) g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
+        if (is_huge) g_huge_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
         g_gate.end();
         if (r < 0) break;
         run.build_ns += now_ns() - t0;

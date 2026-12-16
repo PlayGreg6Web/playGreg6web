@@ -692,11 +692,15 @@ void NativeExecutor::Impl::flush_readbacks_now() {
     }
     const uint64_t tb = now_ns();
     stats.ns_flush_acquire += tb - ta;
-    const auto split = pass_cmds.begin() + static_cast<std::ptrdiff_t>(last + 1);
     std::vector<PassCmd>& head = flush_head;
     head.clear();
-    head.insert(head.end(), std::make_move_iterator(pass_cmds.begin()), std::make_move_iterator(split));
-    pass_cmds.erase(pass_cmds.begin(), split);  // the tail stays queued, in place
+    if (last + 1 == pass_cmds.size()) {
+        head.swap(pass_cmds);  // O(1): avoids AddRef/Release moves of every Dawn handle when readback is last
+    } else {
+        const auto split = pass_cmds.begin() + static_cast<std::ptrdiff_t>(last + 1);
+        head.insert(head.end(), std::make_move_iterator(pass_cmds.begin()), std::make_move_iterator(split));
+        pass_cmds.erase(pass_cmds.begin(), split);  // the tail stays queued, in place
+    }
     Encoder e{*this, *frame_target, device.CreateCommandEncoder()};
     {
         HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::PendingClear);
@@ -1218,6 +1222,94 @@ bool NativeExecutor::read_buffer(uint32_t id, uint64_t offset, uint64_t size, st
     out->assign(mapped, mapped + size);
     staging.Unmap();
     return true;
+}
+
+// spill_isolate (#3380): the dispatches of spill-heavy compute pipelines get compute passes and, with Submit,
+// command lists of their own: the work before a run of them is ended and submitted (spill_isolate_before),
+// and so is the run right after its last dispatch (spill_isolate_after).
+void NativeExecutor::Impl::spill_isolate_split(Encoder& e) {
+    e.splitting_compute = true;
+    e.end_segment();
+    e.splitting_compute = false;
+    if (spill_isolate == SpillIsolate::Submit) e.submit_now();
+    e.resume_compute(true, e.cpass_key);
+    e.spill_fresh = true;
+}
+
+static bool spill_heavy_bound(const std::unordered_map<uint32_t, ComputePipelineEntry>& pipes,
+                              const std::optional<uint32_t>& id) {
+    if (!id) return false;
+    auto it = pipes.find(*id);
+    return it != pipes.end() && it->second.spill_heavy;
+}
+
+bool NativeExecutor::Impl::spill_next_heavy(const Encoder& e) const {
+    if (!e.cmds) return false;
+    std::optional<uint32_t> pipe = e.active_compute;
+    const std::vector<PassCmd>& cmds = *e.cmds;
+    const size_t end = std::min(cmds.size(), e.idx + 65);
+    for (size_t i = e.idx + 1; i < end; ++i) {
+        const PassCmd& c = cmds[i];
+        if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) pipe = sc->id;
+        else if (std::holds_alternative<DispatchCmd>(c)) return spill_heavy_bound(compute_pipelines, pipe);
+        else if (const auto* in = std::get_if<IndirectCmd>(&c))
+            return in->kind == 2 && spill_heavy_bound(compute_pipelines, pipe);
+        else if (!std::holds_alternative<SetBindGroup2Cmd>(c) && !std::holds_alternative<SetBindGroup1Cmd>(c))
+            return false;
+    }
+    return false;
+}
+
+void NativeExecutor::Impl::spill_isolate_before(Encoder& e) {
+    if (spill_isolate == SpillIsolate::Off || !e.cpass) return;
+    const bool heavy = spill_heavy_bound(compute_pipelines, e.active_compute);
+    if (heavy && !e.spill_fresh && !e.spill_heavy_run) spill_isolate_split(e);
+    e.spill_fresh = e.spill_heavy_run = false;
+}
+
+void NativeExecutor::Impl::spill_isolate_after(Encoder& e) {
+    if (spill_isolate == SpillIsolate::Off || !spill_heavy_bound(compute_pipelines, e.active_compute)) return;
+    ++stats.spill_isolated_dispatches;
+    if (e.cpass && spill_next_heavy(e)) {
+        e.spill_heavy_run = true;
+        return;
+    }
+    if (e.cpass) {
+        bool next_compute = false;
+        if (e.cmds && e.idx + 1 < e.cmds->size()) {
+            const PassCmd& nx = (*e.cmds)[e.idx + 1];
+            const auto* in = std::get_if<IndirectCmd>(&nx);
+            next_compute = std::holds_alternative<SetComputePipelineCmd>(nx) ||
+                           std::holds_alternative<DispatchCmd>(nx) || (in && in->kind == 2) ||
+                           std::holds_alternative<SetBindGroup2Cmd>(nx) || std::holds_alternative<SetBindGroup1Cmd>(nx);
+        }
+        if (next_compute) {
+            spill_isolate_split(e);
+        } else {
+            e.splitting_compute = true;
+            e.end_segment();
+            e.splitting_compute = false;
+            if (spill_isolate == SpillIsolate::Submit) e.submit_now();
+            e.keep_kind = 2;
+        }
+    } else if (spill_isolate == SpillIsolate::Submit && !e.rpass) {
+        e.submit_now();
+    }
+}
+
+void NativeExecutor::Impl::spill_isolate_choose(const AdapterIdentity& a) {
+    spill_isolate = a.backend == "d3d12" && a.vendor_id == 0x10de ? SpillIsolate::Submit : SpillIsolate::Off;
+    if (const char* v = std::getenv("PG6_SPILL_ISOLATE")) {
+        const std::string s = v;
+        spill_isolate =
+            s == "pass" ? SpillIsolate::Pass : s == "0" || s == "off" ? SpillIsolate::Off : SpillIsolate::Submit;
+    }
+    if (const char* kb = std::getenv("PG6_SPILL_ISOLATE_KB"))
+        spill_heavy_bytes = std::strtoull(kb, nullptr, 10) * 1024u;
+    if (spill_isolate != SpillIsolate::Off)
+        std::fprintf(stderr, "[native_exec] spill isolate: %s, compute shaders of >= %llu KiB\n",
+                     spill_isolate == SpillIsolate::Submit ? "own submit" : "own pass",
+                     static_cast<unsigned long long>(spill_heavy_bytes / 1024u));
 }
 
 }  // namespace playgta6::gpu::native_exec

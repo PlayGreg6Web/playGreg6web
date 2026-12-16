@@ -268,17 +268,26 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         e.had_explicit_compute = false;
         e.compute_valid = false;
     } else if (const auto* sp = std::get_if<SetPipelineCmd>(&cmd)) {
-        // A pipeline still waiting for its shaders is built first (within the budget): the remap
-        // state below reads what the build decides.
-        if (auto dit = render_pipelines.find(sp->id); dit != render_pipelines.end()) settle_budgeted(dit->second);
+        auto it = render_pipelines.find(sp->id);
+        if (it != render_pipelines.end() && it->second.deferred) {
+            settle_budgeted(it->second);
+            it = render_pipelines.find(sp->id);
+        }
         remap_set_render_pipeline(sp->id);
         e.ensure_render();
         e.active_pipeline = sp->id;
         e.dirty_binds |= e.drop_applied;
         e.had_explicit_compute = false;
         e.compute_valid = false;
-        auto it = render_pipelines.find(sp->id);
-        const wgpu::RenderPipeline* plp = it != render_pipelines.end() ? resolve_budgeted(it->second) : &sp->at_packet;
+        const wgpu::RenderPipeline* plp = &sp->at_packet;
+        if (it != render_pipelines.end()) {
+            if (!it->second.pending && !it->second.failed) {
+                note_pipe_use(it->second);
+                plp = &it->second.pipeline;
+            } else {
+                plp = resolve_budgeted(it->second);
+            }
+        }
         e.variant_blocked = false;
         if (plp && *plp && it != render_pipelines.end() && e.pass_fmt.known) {
             // The pipeline must have the attachment state of the pass it is drawn into.
@@ -410,13 +419,16 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             ++sub_indirect;
         }
     } else if (const auto* sc = std::get_if<SetComputePipelineCmd>(&cmd)) {
-        if (auto dit = compute_pipelines.find(sc->id); dit != compute_pipelines.end()) settle_budgeted(dit->second);
+        auto it = compute_pipelines.find(sc->id);
+        if (it != compute_pipelines.end() && it->second.deferred) {
+            settle_budgeted(it->second);
+            it = compute_pipelines.find(sc->id);
+        }
         remap_set_compute_pipeline(sc->id);
         e.ensure_compute();
         e.active_compute = sc->id;
         e.dirty_binds |= e.drop_applied;
         e.had_explicit_compute = true;
-        auto it = compute_pipelines.find(sc->id);
         e.compute_valid = it != compute_pipelines.end();
         e.compute_pending_hash = 0;
         e.compute_pending = false;
@@ -428,7 +440,14 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                 e.compute_quarantined_hash = qh->second;
         }
         if (e.compute_valid) {
-            if (const wgpu::ComputePipeline* cp = resolve_budgeted(it->second)) {
+            const wgpu::ComputePipeline* cp = nullptr;
+            if (!it->second.pending && !it->second.failed) {
+                note_pipe_use(it->second);
+                cp = &it->second.pipeline;
+            } else {
+                cp = resolve_budgeted(it->second);
+            }
+            if (cp) {
                 e.set_compute_pipeline(*cp);
                 e.cur_cpipe = *cp;
             } else {
@@ -578,11 +597,13 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         e.end_for_copy();
         HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::TitleCopy);
         record_buffer_copy(e.enc, *cb);
+        if (cb->dst.buffer) e.note_write(cb->dst.buffer.Get(), cb->copy.dst_offset, cb->copy.size);
     } else if (const auto* qc = std::get_if<QueryCmd>(&cmd)) {
         run_query(e, *qc);
     } else if (const auto* rq = std::get_if<ResolveQueryCmd>(&cmd)) {
         e.end_active();
         resolve_query(e, *rq);
+        if (rq->dst) e.note_write(rq->dst.Get(), rq->r.dst_offset, uint64_t{rq->r.count} * 8);
     }
 }
 
@@ -1145,72 +1166,7 @@ void NativeExecutor::Impl::compute_pass_split_before(Encoder& e) {
     e.resume_compute(true, e.cpass_key);
 }
 
-// spill_isolate (#3380): the dispatches of spill-heavy compute pipelines get compute passes and, with Submit,
-// command lists of their own: the work before a run of them is ended and submitted (spill_isolate_before),
-// and so is the run right after its last dispatch (spill_isolate_after). A run is the spill-heavy dispatches
-// that follow each other in the pass commands with only state changes between them (spill_next_heavy), so
-// they share one command list. The new pass continues with the same state, like compute_pass_split_before.
-void NativeExecutor::Impl::spill_isolate_split(Encoder& e) {
-    e.splitting_compute = true;
-    e.end_segment();
-    e.splitting_compute = false;
-    if (spill_isolate == SpillIsolate::Submit) e.submit_now();
-    e.resume_compute(true, e.cpass_key);
-    e.spill_fresh = true;
-}
-
-static bool spill_heavy_bound(const std::unordered_map<uint32_t, ComputePipelineEntry>& pipes, const std::optional<uint32_t>& id) {
-    if (!id) return false;
-    auto it = pipes.find(*id);
-    return it != pipes.end() && it->second.spill_heavy;
-}
-
-// Whether the next work after the command at e.idx (skipping state changes) is a dispatch of a spill-heavy pipeline.
-bool NativeExecutor::Impl::spill_next_heavy(const Encoder& e) const {
-    if (!e.cmds) return false;
-    std::optional<uint32_t> pipe = e.active_compute;
-    const std::vector<PassCmd>& cmds = *e.cmds;
-    const size_t end = std::min(cmds.size(), e.idx + 65);
-    for (size_t i = e.idx + 1; i < end; ++i) {
-        const PassCmd& c = cmds[i];
-        if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) pipe = sc->id;
-        else if (std::holds_alternative<DispatchCmd>(c)) return spill_heavy_bound(compute_pipelines, pipe);
-        else if (const auto* in = std::get_if<IndirectCmd>(&c)) return in->kind == 2 && spill_heavy_bound(compute_pipelines, pipe);
-        else if (!std::holds_alternative<SetBindGroup2Cmd>(c) && !std::holds_alternative<SetBindGroup1Cmd>(c)) return false;
-    }
-    return false;
-}
-
-void NativeExecutor::Impl::spill_isolate_before(Encoder& e) {
-    if (spill_isolate == SpillIsolate::Off || !e.cpass) return;
-    const bool heavy = spill_heavy_bound(compute_pipelines, e.active_compute);
-    if (heavy && !e.spill_fresh && !e.spill_heavy_run) spill_isolate_split(e);
-    e.spill_fresh = e.spill_heavy_run = false;
-}
-
-void NativeExecutor::Impl::spill_isolate_after(Encoder& e) {
-    if (spill_isolate == SpillIsolate::Off || !spill_heavy_bound(compute_pipelines, e.active_compute)) return;
-    ++stats.spill_isolated_dispatches;
-    if (e.cpass && spill_next_heavy(e)) {
-        e.spill_heavy_run = true;
-        return;
-    }
-    if (e.cpass) spill_isolate_split(e);
-    else if (spill_isolate == SpillIsolate::Submit && !e.rpass) e.submit_now();  // (the pass was ended after it)
-}
-
-void NativeExecutor::Impl::spill_isolate_choose(const AdapterIdentity& a) {
-    spill_isolate = a.backend == "d3d12" && a.vendor_id == 0x10de ? SpillIsolate::Submit : SpillIsolate::Off;
-    if (const char* v = std::getenv("PG6_SPILL_ISOLATE")) {
-        const std::string s = v;
-        spill_isolate = s == "pass" ? SpillIsolate::Pass : s == "0" || s == "off" ? SpillIsolate::Off : SpillIsolate::Submit;
-    }
-    if (const char* kb = std::getenv("PG6_SPILL_ISOLATE_KB")) spill_heavy_bytes = std::strtoull(kb, nullptr, 10) * 1024u;
-    if (spill_isolate != SpillIsolate::Off)
-        std::fprintf(stderr, "[native_exec] spill isolate: %s, compute shaders of >= %llu KiB\n",
-                     spill_isolate == SpillIsolate::Submit ? "own submit" : "own pass",
-                     static_cast<unsigned long long>(spill_heavy_bytes / 1024u));
-}
+// spill_isolate_* lives in native_exec_present_readback.cpp (submit-split helpers).
 
 // --gpu-time-per-dispatch: before a dispatch (compute) or a draw (render), ends the open pass and begins a
 // timed one keyed to the shader about to run, so the pass timestamps land on single shaders. The commands and

@@ -437,8 +437,10 @@ inline std::vector<uint8_t> encode_replay_file(const ReplayFile& f) {
     return out;
 }
 
-// False + *error for a foreign / damaged file, another version or another pack (`pack_id`).
-inline bool decode_replay_file(const uint8_t* data, size_t size, uint64_t pack_id, ReplayFile* out, std::string* error) {
+// False + *error for a foreign / damaged file, another version or another pack (`pack_id`, unless
+// `require_pack_match` is false for cross-delta-pack fallback reuse by shader hash).
+inline bool decode_replay_file(const uint8_t* data, size_t size, uint64_t pack_id, ReplayFile* out, std::string* error,
+                               bool require_pack_match = true) {
     using namespace replay_detail;
     auto fail = [&](const char* m) {
         if (error) *error = m;
@@ -457,7 +459,7 @@ inline bool decode_replay_file(const uint8_t* data, size_t size, uint64_t pack_i
     r.get(&f.pack_id);
     if (fmt != kReplayFormatVersion) return fail("other format version");
     if (layout != kReplayLayoutVersion) return fail("other runtime layout version");
-    if (f.pack_id != pack_id) return fail("recorded with another shader pack");
+    if (require_pack_match && f.pack_id != pack_id) return fail("recorded with another shader pack");
     if (!r.count(&modules, 1u << 20) || !r.count(&records, static_cast<uint32_t>(kReplayMaxRecords)))
         return fail("bad counts");
     f.modules.resize(modules);
@@ -480,6 +482,78 @@ inline bool decode_replay_file(const uint8_t* data, size_t size, uint64_t pack_i
     if (!r.done()) return fail("trailing bytes");
     *out = std::move(f);
     return true;
+}
+
+// Finds the most recently modified `pipeline-replay-*.pg6r` sibling in the same directory as
+// `exact_path`, so a new delta shader pack can reuse the ~99% unchanged pipeline descriptors from
+// the previous pack instead of starting cold.
+inline std::string find_fallback_replay_file(const std::string& exact_path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path exact(exact_path);
+    const fs::path dir = exact.parent_path();
+    if (dir.empty() || !fs::is_directory(dir, ec)) return {};
+    const std::string exact_name = exact.filename().string();
+    fs::path best;
+    fs::file_time_type best_time{};
+    bool found = false;
+    for (const fs::directory_entry& de : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!de.is_regular_file(ec)) continue;
+        const std::string name = de.path().filename().string();
+        if (name == exact_name) continue;
+        constexpr const char kPrefix[] = "pipeline-replay-";
+        constexpr const char kSuffix[] = ".pg6r";
+        if (name.size() <= sizeof(kPrefix) - 1 + sizeof(kSuffix) - 1) continue;
+        if (name.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0) continue;
+        if (name.compare(name.size() - (sizeof(kSuffix) - 1), sizeof(kSuffix) - 1, kSuffix) != 0) continue;
+        const auto mtime = de.last_write_time(ec);
+        if (ec) { ec.clear(); continue; }
+        if (!found || mtime > best_time || (mtime == best_time && name > best.filename().string())) {
+            best = de.path();
+            best_time = mtime;
+            found = true;
+        }
+    }
+    return found ? best.string() : std::string();
+}
+
+// Filters a fallback ReplayFile to records whose pack-shader dependencies all exist in the active
+// pack (`has_pack_hash(hash) == true`) and drops unreferenced modules. Returns kept record count.
+template <class HasPackHash>
+inline size_t filter_replay_file_for_pack(ReplayFile* f, HasPackHash&& has_pack_hash) {
+    if (!f) return 0;
+    std::unordered_map<uint64_t, const ReplayModule*> by_key;
+    by_key.reserve(f->modules.size());
+    for (const ReplayModule& m : f->modules) by_key.emplace(m.key, &m);
+    std::vector<std::vector<uint8_t>> kept;
+    kept.reserve(f->records.size());
+    std::unordered_set<uint64_t> used_keys;
+    for (auto& rec : f->records) {
+        ReplayPipeline p;
+        if (!decode_replay_pipeline(rec.data(), rec.size(), &p)) continue;
+        const std::vector<uint64_t> keys = replay_module_keys(p);
+        bool ok = true;
+        for (uint64_t k : keys) {
+            auto it = by_key.find(k);
+            if (it == by_key.end()) { ok = false; break; }
+            if (it->second->kind == kReplayModulePack && !has_pack_hash(it->second->pack_hash)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        for (uint64_t k : keys) used_keys.insert(k);
+        kept.push_back(std::move(rec));
+    }
+    std::vector<ReplayModule> kept_mods;
+    kept_mods.reserve(used_keys.size());
+    for (ReplayModule& m : f->modules) {
+        if (used_keys.count(m.key)) kept_mods.push_back(std::move(m));
+    }
+    f->records = std::move(kept);
+    f->modules = std::move(kept_mods);
+    return f->records.size();
 }
 
 // Writes through a temporary file and a rename (a crash never leaves a torn file); creates the directory.
