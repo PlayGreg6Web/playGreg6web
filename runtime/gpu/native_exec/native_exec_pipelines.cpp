@@ -1226,6 +1226,17 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
     if (auto_meta.remap) raise_remap_min_sizes_from_wgsl(auto_meta.bindings, &auto_meta.min_sizes);
     cd.layout = fitted_pl ? fitted_pl : reflected_pl ? reflected_pl : auto_layout || auto_meta.remap ? nullptr : layout;
     const bool layout_invalid = !fitted_pl && !reflected_pl && !auto_layout && !auto_meta.remap && pl->invalid;
+    std::string cs_label;
+    if (cs.hash != 0) {
+        cs_label = "cs:" + hash_hex(cs.hash) + ":" + std::to_string(cs.worker_code_bytes ? cs.worker_code_bytes : cs.code.size());
+    } else {
+        std::string head = cs.code.substr(0, std::min<size_t>(48, cs.code.size()));
+        for (char& ch : head) {
+            if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+        }
+        cs_label = "cs:synth:" + std::to_string(cs.code.size()) + ":" + head;
+    }
+    cd.label = {cs_label.data(), cs_label.size()};
     cd.compute.module = cs.module;
     cd.compute.entryPoint = {ep.data(), ep.size()};
     ComputePipelineEntry ce;

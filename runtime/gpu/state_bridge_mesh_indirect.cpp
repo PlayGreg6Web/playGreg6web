@@ -256,31 +256,20 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // records the output buffer holds; the translated stage indexes its record by the linear
         // group x + nx * (y + ny * z)). y, then z, are cut first, as for dispatches. A zero dimension
         // is no work. The draw that follows covers index_limit (max primitives * 3) vertices per group.
-        // Clamped non-zero mesh dispatches are recorded in stats[36] (count) and stats[37] (max requested groups).
-        let rx = dst[out];
-        let ry = dst[out + 1u];
-        let rz = dst[out + 2u];
         let total = min(p.group_limit, MAX_GROUPS);
-        var x = min(min(rx, MAX_DIM), total);
-        var y = min(ry, MAX_DIM);
-        var z = min(rz, MAX_DIM);
+        var x = min(min(dst[out], MAX_DIM), total);
+        var y = min(dst[out + 1u], MAX_DIM);
+        var z = min(dst[out + 2u], MAX_DIM);
         if (x == 0u || y == 0u || z == 0u) {
             x = 0u;
             y = 1u;
             z = 1u;
-        } else {
-            if (y > total / x) {
-                y = max(total / x, 1u);
-            }
-            if (z > total / (x * y)) {
-                z = max(total / (x * y), 1u);
-            }
-            if ((x < rx || y < ry || z < rz) && arrayLength(&stats) >= 38u) {
-                atomicAdd(&stats[36], 1u);
-                let req_xy = select(0xFFFFFFFFu, rx * ry, rx <= 0xFFFFFFFFu / ry);
-                let req_total = select(0xFFFFFFFFu, req_xy * rz, req_xy <= 0xFFFFFFFFu / rz);
-                atomicMax(&stats[37], req_total);
-            }
+        }
+        if (x != 0u && y > total / x) {
+            y = max(total / x, 1u);
+        }
+        if (x != 0u && z > total / (x * y)) {
+            z = max(total / (x * y), 1u);
         }
         dst[out] = x;
         dst[out + 1u] = y;
