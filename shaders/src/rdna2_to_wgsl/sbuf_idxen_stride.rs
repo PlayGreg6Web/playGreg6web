@@ -76,8 +76,12 @@ impl IdxenStrideAcc {
     }
 
     fn finalize(self) -> Option<u32> {
-        // Single-access offset 0 needs no struct-stride override (per-op width is already exact).
-        if self.access_count <= 1 && self.max_offset == 0 {
+        // Only infer a common multi-field struct stride when at least one access uses a non-zero
+        // field offset. When every `idxen` access has `offset == 0`, mixing a coalesced `dwordx4`
+        // store at idx=0 on an `RWBuffer<uint>` (e.g. indirect-args clear shaders) with scalar
+        // `dword` stores at idx=1..4 must keep each op's natural stride instead of promoting scalar
+        // writes to stride 16 (which skips clearing `instanceCount` at dword 1 and triggers TDR).
+        if self.max_offset == 0 {
             return None;
         }
         // Preserve single-op formatted MTBUF with sub-element static byte offset (e.g.
@@ -376,6 +380,27 @@ mod tests {
         assert!(
             out.wgsl.contains("* 60u"),
             "expected 60-byte struct stride (`* 60u`) in WGSL:\n{}",
+            out.wgsl
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn idxen_offset_zero_mixed_dwordx4_and_dword_preserves_scalar_stride() {
+        // Mirrors indirect-args clear CS: buffer_store_dwordx4 @ idx=0 offset:0 followed by
+        // buffer_store_dword @ idx=v1 offset:0 on the same RWBuffer<uint>. With max_offset == 0,
+        // scalar writes MUST keep stride 4 (not be promoted to stride 16 `<< 4u`).
+        let mut w = Vec::new();
+        w.extend_from_slice(&enc_mubuf(0x1E, 0, false, true, 0, 4, 1, 0x80)); // store_dwordx4 idx=v0 off:0
+        w.extend_from_slice(&enc_mubuf(0x1C, 0, false, true, 1, 2, 1, 0x80)); // store_dword   idx=v1 off:0
+        w.push(enc_sopp(0x01, 0));
+
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&w), &Rdna2TranslateOptions::default())
+            .expect("offset-0 mixed dwordx4+dword CS must translate cleanly");
+        assert!(out.naga_validated);
+        assert!(
+            !out.wgsl.contains("<< 4u") || out.wgsl.contains("& 1073741823u"),
+            "scalar store_dword at offset:0 must keep dword stride, got:\n{}",
             out.wgsl
         );
         assert_naga_wgsl_valid(&out.wgsl);

@@ -23,20 +23,24 @@ inline constexpr uint32_t kMaxPreparedHotGiantShaders = 4u;
 inline constexpr size_t kMinUnpinnedLiveShaderModules = 16u;
 inline constexpr uint64_t kMinUnpinnedShaderWgslBytes = 2ull << 20;
 
-// Bounded deadlock-free wait ceilings (nanoseconds).
+// Bounded deadlock-free wait ceilings (nanoseconds). Kept safely below the guest's 30 s
+// render-thread hang watchdog (`sub_1423CF620`) so cold capture/screenshot frames never stall
+// `live_pump` long enough to trip the guest watchdog.
 inline constexpr uint64_t kSyncPollSliceNs = 5ull * 1000000ull;           // 5 ms WaitAny/ProcessEvents slice
 inline constexpr uint64_t kSlotPollSliceMs = 2ull;                        // 2 ms slot-wait sleep slice
-inline constexpr uint64_t kCaptureSlotWaitMaxNs = 60ull * 1000000000ull;  // 60 s per compile slot wait on dump frame
-inline constexpr uint64_t kCaptureShaderWaitMaxNs = 30ull * 1000000000ull;
-inline constexpr uint64_t kCapturePipeWaitMaxNs = 90ull * 1000000000ull;  // 90 s per pipeline on dump frame
-inline constexpr uint64_t kScreenshotPipeWaitMaxNs = 30ull * 1000000000ull;
-inline constexpr uint64_t kScreenshotFrameWaitMaxNs = 120ull * 1000000000ull;
+inline constexpr uint64_t kCaptureSlotWaitMaxNs = 10ull * 1000000000ull;  // 10 s per compile slot wait on dump frame
+inline constexpr uint64_t kCaptureShaderWaitMaxNs = 8ull * 1000000000ull;
+inline constexpr uint64_t kCapturePipeWaitMaxNs = 12ull * 1000000000ull;  // 12 s per pipeline on dump frame
+inline constexpr uint64_t kCaptureFrameWaitMaxNs = 18ull * 1000000000ull; // 18 s total dump-frame wait cap
+inline constexpr uint64_t kScreenshotPipeWaitMaxNs = 8ull * 1000000000ull;
+inline constexpr uint64_t kScreenshotFrameWaitMaxNs = 16ull * 1000000000ull;
 
-// Multi-frame starvation escalation on normal live frames (never silent-skip across 15+ frames).
+// Multi-frame starvation escalation on normal live frames (never silent-skip across 15+ frames,
+// while staying bounded <= 500 ms/frame so startup UI never stalls for 40 s).
 inline constexpr uint32_t kStarvationSkipFrameThreshold = 2u;
-inline constexpr uint64_t kStarvationRescueWaitPerPipeNs = 2000ull * 1000000ull;   // 2 s per escalated pipe
-inline constexpr uint64_t kStarvationRescueFrameBudgetNs = 4000ull * 1000000ull;   // 4 s cap per normal frame
-inline constexpr uint64_t kStarvationRescueSlotWaitCapNs = 1000ull * 1000000ull;   // 1 s cap waiting for Dawn slot
+inline constexpr uint64_t kStarvationRescueWaitPerPipeNs = 250ull * 1000000ull;    // 250 ms per escalated pipe
+inline constexpr uint64_t kStarvationRescueFrameBudgetNs = 500ull * 1000000ull;    // 500 ms cap per normal frame
+inline constexpr uint64_t kStarvationRescueSlotWaitCapNs = 200ull * 1000000ull;    // 200 ms cap waiting for Dawn slot
 
 // Read-only match against a sorted `--dump-targets-at` or `--screenshot-at` schedule (never
 // mutates shot_next or consumes interactive screenshot requests).
@@ -113,10 +117,11 @@ inline PipeWaitDecision decide_pipe_wait(bool dump_active, bool screenshot_activ
                                          bool others_waiting, uint32_t prior_timeouts, uint32_t skipped_frames,
                                          uint64_t rescue_frame_spent_ns) noexcept {
     PipeWaitDecision d{};
-    if (dump_active) {
+    if (dump_active && screenshot_frame_spent_ns < kCaptureFrameWaitMaxNs) {
+        const uint64_t rem = kCaptureFrameWaitMaxNs - screenshot_frame_spent_ns;
         d.mode = PipeWaitMode::CaptureSync;
-        d.wait_ns = kCapturePipeWaitMaxNs;
-        d.slot_wait_ns = kCaptureSlotWaitMaxNs;
+        d.wait_ns = std::min(kCapturePipeWaitMaxNs, rem);
+        d.slot_wait_ns = std::min(kCaptureSlotWaitMaxNs, d.wait_ns);
         d.sync_required = true;
         return d;
     }
@@ -243,7 +248,7 @@ template <class Budget>
 inline void charge_wait_decision(PipeWaitMode mode, Budget& pipe_budget, PipeStarvationTracker& tracker,
                                  bool priority_slot, uint64_t dt) noexcept {
     if (mode == PipeWaitMode::Normal) pipe_budget.charge(priority_slot, dt);
-    else if (mode == PipeWaitMode::ScreenshotSync) tracker.charge_screenshot(dt);
+    else if (mode == PipeWaitMode::ScreenshotSync || mode == PipeWaitMode::CaptureSync) tracker.charge_screenshot(dt);
     else if (mode == PipeWaitMode::StarvationRescue) tracker.charge_rescue(dt);
 }
 

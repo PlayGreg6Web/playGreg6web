@@ -139,7 +139,7 @@ constexpr uint64_t kColdDeferHugeBytes = 256u * 1024u;
 constexpr uint64_t kGiantShaderBytes = 512u * 1024u;
 // Tiny / synthetic (hash == 0) helper pipelines compile synchronously when the async pool is
 // busy with huge DXC compiles so StorageRedirect copy-outs and tiny shaders never starve.
-constexpr uint64_t kTinySyncShaderBytes = 32u * 1024u;
+constexpr uint64_t kTinySyncShaderBytes = 8u * 1024u;
 constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
 constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
 extern CompileBudget g_budget;

@@ -425,8 +425,9 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
         const uint64_t total_bytes = (vs.worker_code_bytes ? vs.worker_code_bytes : vs.code.size()) +
                                      (fs ? (fs->worker_code_bytes ? fs->worker_code_bytes : fs->code.size()) : 0u);
         const bool synthetic = vs.hash == 0 && (!fs || fs->hash == 0);
-        const bool fast_sync =
-            !replaying && should_fast_sync_pipeline(synthetic, total_bytes, /*hot=*/g_building_hot_deferred || ov != nullptr);
+        const bool fast_sync = !replaying &&
+            (synthetic || pipe_budget.spent(false) < 500ull * 1000000ull) &&
+            should_fast_sync_pipeline(synthetic, total_bytes, /*hot=*/g_building_hot_deferred || ov != nullptr);
         create_render_async(rd, &e, total_bytes, fast_sync);
     } else if (!created_valid([&] {
                    SyncCompileScope compiling;
@@ -477,6 +478,7 @@ void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescrip
         return;
     }
     if (fast_sync) {
+        const uint64_t t0 = now_ns();
         if (!created_valid([&] {
                 SyncCompileScope compiling;
                 e->pipeline = device.CreateRenderPipeline(&rd);
@@ -487,6 +489,7 @@ void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescrip
         } else if (cap && replay_rec) {
             replay_commit(*replay_rec, *cap);
         }
+        pipe_budget.charge(false, now_ns() - t0);
         return;
     }
     AsyncCompileToken tok =
@@ -516,6 +519,7 @@ void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescr
         return;
     }
     if (fast_sync) {
+        const uint64_t t0 = now_ns();
         if (!created_valid([&] {
                 SyncCompileScope compiling;
                 e->pipeline = device.CreateComputePipeline(&cd);
@@ -526,6 +530,7 @@ void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescr
         } else if (cap && replay_rec) {
             replay_commit(*replay_rec, *cap);
         }
+        pipe_budget.charge(false, now_ns() - t0);
         return;
     }
     AsyncCompileToken tok = AsyncCompileToken::begin(async_pipes_counter(), total_bytes, e->vs_hash, "compute");
@@ -605,7 +610,7 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
     const bool fast_hot_sync =
         dit != dm.end() &&
         (synthetic ||
-         (shaders_ready &&
+         (shaders_ready && pipe_budget.spent(false) < 500ull * 1000000ull &&
           (total_bytes <= kTinySyncShaderBytes || should_fast_sync_pipeline(false, total_bytes, /*hot=*/true))));
     if (dit != dm.end()) {
         if (!dit->second.hot) {
@@ -1256,7 +1261,9 @@ bool NativeExecutor::Impl::build_compute_pipeline2(const GpuCreateComputePipelin
         ce.pipeline = error_compute_placeholder();
         ++stats.invalid_pipelines;
     } else if (options.async_pipelines) {
-        const bool fast_sync = !replaying && should_fast_sync_pipeline(cs.hash == 0, cs_bytes, /*hot=*/g_building_hot_deferred);
+        const bool fast_sync = !replaying &&
+            (cs.hash == 0 || pipe_budget.spent(false) < 500ull * 1000000ull) &&
+            should_fast_sync_pipeline(cs.hash == 0, cs_bytes, /*hot=*/g_building_hot_deferred);
         create_compute_async(cd, &ce, cs_bytes, fast_sync);
     } else if (!created_valid([&] {
                    SyncCompileScope compiling;

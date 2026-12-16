@@ -309,11 +309,13 @@ inline constexpr bool deferred_cold_precedes(uint64_t a_bytes, uint64_t b_bytes,
     return a_bytes < b_bytes;
 }
 
-// Fast-sync threshold when a huge (>= 128 KiB) DXC compile occupies Dawn's 2-thread async pool:
-// small/medium shaders (<= 96 KiB, or any hot < 128 KiB shader, or any < 128 KiB shader while both
-// Dawn worker threads are occupied by huge compiles) compile directly instead of queueing behind a
-// 15-30 s giant DXC compile in Dawn's FIFO (#3380).
-inline constexpr uint64_t kFastSyncWhenHugeBytes = 96u * 1024u;
+// Fast-sync threshold when a huge (>= 128 KiB) DXC compile occupies Dawn's async worker pool:
+// - Tiny (<= 16 KiB) shaders (startup/UI/blit) and synthetic helpers always bypass Dawn's FIFO so
+//   startup never stalls 45s behind cold giant prewarm compiles.
+// - Hot <= 64 KiB shaders bypass Dawn's FIFO up to the caller's 500 ms/frame `pipe_budget` cap.
+// - Cold > 16 KiB and any > 64 KiB shaders stay strictly async so Frame 1 never trips the 30s watchdog.
+inline constexpr uint64_t kFastSyncColdTinyBytes = 24u * 1024u;
+inline constexpr uint64_t kFastSyncWhenHugeBytes = 64u * 1024u;
 
 inline constexpr bool should_fast_sync_for_state(bool synthetic, bool hot, uint64_t total_bytes,
                                                  uint64_t huge_bytes, uint32_t huge_inflight,
@@ -323,10 +325,9 @@ inline constexpr bool should_fast_sync_for_state(bool synthetic, bool hot, uint6
         const int64_t thresh = half_cap > 2 ? half_cap : 2;
         return huge_inflight > 0u || gate_inflight >= thresh;
     }
-    if (huge_inflight == 0u) return false;
-    if (hot && total_bytes < huge_bytes) return true;
-    if (huge_inflight >= 2u && total_bytes < huge_bytes) return true;
-    return total_bytes <= kFastSyncWhenHugeBytes;
+    if (huge_inflight == 0u || total_bytes >= huge_bytes) return false;
+    if (total_bytes <= kFastSyncColdTinyBytes) return true;
+    return hot && total_bytes <= kFastSyncWhenHugeBytes;
 }
 
 // True when background pipeline prewarm may submit another pipeline without oversubscribing the

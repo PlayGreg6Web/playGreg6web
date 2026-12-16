@@ -33,12 +33,23 @@
 namespace playgta6::gpu::native_exec {
 
 struct TexBankSlotSource {
+    enum class ViewMode : uint8_t {
+        Direct = 0,
+        DepthOnly = 1,
+        FloatDepthTwin = 2,
+        Rgb9e5Twin = 3,
+        DepthTwin = 4,
+        Norm16Twin = 5,
+    };
+
     uint32_t resource_id = 0;
     const void* tex_ptr = nullptr;
-    wgpu::TextureView view;
     GpuTextureViewDesc view_desc{};
     uint8_t format_code = 0;
     uint8_t view_dim = 2;
+    ViewMode view_mode = ViewMode::Direct;
+    uint8_t depth_read_mode = 0;
+    uint8_t norm16_nc = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t base_mip = 0;
@@ -76,17 +87,8 @@ public:
 
     void reset() {
         device_ptr_ = nullptr;
-        lut_buf_ = nullptr;
-        lut_size_ = 0;
-        lut_valid_bytes_ = 0;
-        cached_snap_gen_ = 0;
-        cached_sig_ = 0;
-        cached_cap_ = 0;
-        cached_subtype_ = 0xFFu;
-        has_valid_pack_ = false;
-        active_slots_ = 0;
-        slots_.clear();
-        dedup_scratch_.clear();
+        variants_.clear();
+        dedup_map_.clear();
         sources_scratch_.clear();
         cands_scratch_.clear();
         order_scratch_.clear();
@@ -95,7 +97,7 @@ public:
         lut_scratch_.clear();
     }
 
-    template <typename ResolveFn>
+    template <typename ProbeFn, typename MaterializeFn>
     Result ensure_updated(const wgpu::Device& device,
                           const wgpu::Queue& queue,
                           const std::vector<tex_bank_heap::TexHeapSlot>* heap_slots,
@@ -103,38 +105,53 @@ public:
                           uint32_t max_heap_slot,
                           uint32_t capacity,
                           uint8_t layout_subtype,
-                          ResolveFn&& resolve_src) {
+                          uint64_t tex_created,
+                          uint64_t tex_destroyed,
+                          uint64_t frame_count,
+                          ProbeFn&& probe_src,
+                          MaterializeFn&& materialize_view) {
         if (device.Get() != device_ptr_) {
             reset();
             device_ptr_ = device.Get();
         }
         const uint32_t eff_cap = std::clamp<uint32_t>(capacity, 1u, tex_bank_heap::kMaxTexBankSlots);
+        Variant& v = find_or_create_variant(eff_cap, layout_subtype);
 
-        dedup_scratch_.clear();
+        // O(1) fast-path cache hit: zero heap-slot scanning, zero Dawn API calls.
+        const bool maybe_new_resident =
+            v.had_unresolved_slots && (tex_created >= v.cached_tex_created + 16u);
+        if (v.valid && v.lut_buf && snap_gen == v.cached_snap_gen &&
+            tex_destroyed == v.cached_tex_destroyed && frame_count == v.cached_frame_count &&
+            !maybe_new_resident) {
+            return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, v.active_slots, rebuilds_};
+        }
+
+        // Phase 1: O(N) metadata-only scan with hash deduplication (no Dawn view/twin creation).
+        dedup_map_.clear();
         sources_scratch_.clear();
         cands_scratch_.clear();
         slot_to_cand_scratch_.clear();
         uint64_t sig = mix64(snap_gen, (uint64_t{eff_cap} << 8) | layout_subtype);
+        bool any_unresolved = false;
 
         if (heap_slots != nullptr && !heap_slots->empty()) {
             slot_to_cand_scratch_.reserve(heap_slots->size());
             for (const tex_bank_heap::TexHeapSlot& hs : *heap_slots) {
                 TexBankSlotSource src;
-                if (!resolve_src(hs, &src) || !src.view) continue;
-                const ViewKey vk{src.resource_id, src.tex_ptr, src.format_code, src.base_mip,
-                                 src.mip_count,   src.base_layer, src.layer_count, src.uses_twin,
-                                 src.uses_depth_twin};
-                uint32_t cand_idx = UINT32_MAX;
-                for (size_t i = 0; i < dedup_scratch_.size(); ++i) {
-                    if (dedup_scratch_[i] == vk) {
-                        cand_idx = static_cast<uint32_t>(i);
-                        ++cands_scratch_[i].heap_ref_count;
-                        break;
-                    }
+                bool missing_tex = false;
+                if (!probe_src(hs, &src, &missing_tex)) {
+                    if (missing_tex) any_unresolved = true;
+                    continue;
                 }
-                if (cand_idx == UINT32_MAX) {
-                    cand_idx = static_cast<uint32_t>(sources_scratch_.size());
-                    dedup_scratch_.push_back(vk);
+                const ViewKey vk{src.resource_id, src.tex_ptr, src.format_code, src.base_mip,
+                                 src.mip_count,   src.base_layer, src.layer_count,
+                                 static_cast<uint8_t>(src.view_mode), src.depth_read_mode,
+                                 src.uses_twin, src.uses_depth_twin};
+                auto [it, inserted] = dedup_map_.emplace(vk, static_cast<uint32_t>(sources_scratch_.size()));
+                uint32_t cand_idx = it->second;
+                if (!inserted) {
+                    ++cands_scratch_[cand_idx].heap_ref_count;
+                } else {
                     sources_scratch_.push_back(src);
                     tex_bank_heap::TexBankCandidate c{};
                     c.candidate_idx = cand_idx;
@@ -155,33 +172,42 @@ public:
             }
         }
 
-        if (has_valid_pack_ && snap_gen == cached_snap_gen_ && sig == cached_sig_ &&
-            eff_cap == cached_cap_ && layout_subtype == cached_subtype_ && lut_buf_) {
-            sources_scratch_.clear();
-            return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+        if (v.valid && v.lut_buf && sig == v.cached_sig &&
+            tex_destroyed == v.cached_tex_destroyed) {
+            v.cached_snap_gen = snap_gen;
+            v.cached_tex_created = tex_created;
+            v.cached_frame_count = frame_count;
+            v.had_unresolved_slots = any_unresolved;
+            return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, v.active_slots, rebuilds_};
         }
 
-        slots_.assign(eff_cap, TexBankSlotBinding{});
+        v.slots.assign(eff_cap, TexBankSlotBinding{});
         if (sources_scratch_.empty()) {
-            ensure_empty_lut(device, queue);
-            active_slots_ = 0u;
-            cached_snap_gen_ = snap_gen;
-            cached_sig_ = sig;
-            cached_cap_ = eff_cap;
-            cached_subtype_ = layout_subtype;
-            has_valid_pack_ = true;
-            return Result{&slots_, lut_buf_, lut_valid_bytes_, 0u, rebuilds_};
+            ensure_empty_lut(device, queue, v);
+            v.active_slots = 0u;
+            v.cached_snap_gen = snap_gen;
+            v.cached_sig = sig;
+            v.cached_tex_created = tex_created;
+            v.cached_tex_destroyed = tex_destroyed;
+            v.cached_frame_count = frame_count;
+            v.had_unresolved_slots = any_unresolved;
+            v.valid = true;
+            return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, 0u, rebuilds_};
         }
 
+        // Phase 2: Select top <= eff_cap winners and materialize Dawn views/twins ONLY for winners.
         tex_bank_heap::select_tex_bank_candidates(cands_scratch_, eff_cap, &order_scratch_);
-        const uint32_t active = static_cast<uint32_t>(order_scratch_.size());
         cand_to_bank_scratch_.assign(sources_scratch_.size(), tex_bank_heap::kUnmappedSlot);
-        for (uint32_t b = 0; b < active; ++b) {
-            const uint32_t ci = order_scratch_[b];
-            cand_to_bank_scratch_[ci] = b;
+        uint32_t active = 0u;
+        for (const uint32_t ci : order_scratch_) {
+            if (active >= eff_cap) break;
             const TexBankSlotSource& s = sources_scratch_[ci];
-            TexBankSlotBinding& dst = slots_[b];
-            dst.view = s.view;
+            wgpu::TextureView view = materialize_view(s);
+            if (!view) continue;
+            const uint32_t b = active++;
+            cand_to_bank_scratch_[ci] = b;
+            TexBankSlotBinding& dst = v.slots[b];
+            dst.view = std::move(view);
             dst.resource_id = s.resource_id;
             dst.view_desc = s.view_desc;
             dst.format_code = s.format_code;
@@ -199,20 +225,40 @@ public:
                 lut_scratch_[heap_slot] = cand_to_bank_scratch_[cand_idx];
             }
         }
-        upload_lut(device, queue);
+        upload_lut(device, queue, v);
 
-        active_slots_ = active;
-        cached_snap_gen_ = snap_gen;
-        cached_sig_ = sig;
-        cached_cap_ = eff_cap;
-        cached_subtype_ = layout_subtype;
-        has_valid_pack_ = true;
+        v.active_slots = active;
+        v.cached_snap_gen = snap_gen;
+        v.cached_sig = sig;
+        v.cached_tex_created = tex_created;
+        v.cached_tex_destroyed = tex_destroyed;
+        v.cached_frame_count = frame_count;
+        v.had_unresolved_slots = any_unresolved;
+        v.valid = true;
         ++rebuilds_;
-        sources_scratch_.clear();
-        return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+        return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, v.active_slots, rebuilds_};
     }
 
 private:
+    static constexpr size_t kMaxVariants = 16;
+
+    struct Variant {
+        uint32_t cap = 0;
+        uint8_t subtype = 0xFFu;
+        wgpu::Buffer lut_buf;
+        uint64_t lut_size = 0;
+        uint64_t lut_valid_bytes = 0;
+        uint64_t cached_snap_gen = 0;
+        uint64_t cached_sig = 0;
+        uint64_t cached_tex_created = 0;
+        uint64_t cached_tex_destroyed = 0;
+        uint64_t cached_frame_count = UINT64_MAX;
+        uint32_t active_slots = 0;
+        bool had_unresolved_slots = false;
+        bool valid = false;
+        std::vector<TexBankSlotBinding> slots;
+    };
+
     struct ViewKey {
         uint32_t resource_id = 0;
         const void* tex_ptr = nullptr;
@@ -221,14 +267,30 @@ private:
         uint32_t mip_count = 1;
         uint32_t base_layer = 0;
         uint32_t layer_count = 1;
+        uint8_t view_mode = 0;
+        uint8_t depth_read_mode = 0;
         bool uses_twin = false;
         bool uses_depth_twin = false;
 
         bool operator==(const ViewKey& o) const noexcept {
             return resource_id == o.resource_id && tex_ptr == o.tex_ptr && format_code == o.format_code &&
                    base_mip == o.base_mip && mip_count == o.mip_count && base_layer == o.base_layer &&
-                   layer_count == o.layer_count && uses_twin == o.uses_twin &&
+                   layer_count == o.layer_count && view_mode == o.view_mode &&
+                   depth_read_mode == o.depth_read_mode && uses_twin == o.uses_twin &&
                    uses_depth_twin == o.uses_depth_twin;
+        }
+    };
+
+    struct ViewKeyHash {
+        size_t operator()(const ViewKey& k) const noexcept {
+            uint64_t h = mix64(k.resource_id, reinterpret_cast<uintptr_t>(k.tex_ptr));
+            h = mix64(h, (uint64_t{k.format_code} << 48) | (uint64_t{k.view_mode} << 40) |
+                             (uint64_t{k.depth_read_mode} << 32) | (uint64_t{k.base_mip} << 16) |
+                             k.mip_count);
+            h = mix64(h, (uint64_t{k.base_layer} << 32) | k.layer_count |
+                             (k.uses_twin ? (1ull << 62) : 0ull) |
+                             (k.uses_depth_twin ? (1ull << 63) : 0ull));
+            return static_cast<size_t>(h);
         }
     };
 
@@ -237,49 +299,55 @@ private:
         return h;
     }
 
-    void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
-        if (!lut_buf_) {
+    Variant& find_or_create_variant(uint32_t eff_cap, uint8_t subtype) {
+        for (auto& vp : variants_) {
+            if (vp->cap == eff_cap && vp->subtype == subtype) return *vp;
+        }
+        if (variants_.size() >= kMaxVariants) {
+            variants_.erase(variants_.begin());
+        }
+        auto vp = std::make_unique<Variant>();
+        vp->cap = eff_cap;
+        vp->subtype = subtype;
+        Variant& ref = *vp;
+        variants_.push_back(std::move(vp));
+        return ref;
+    }
+
+    void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
+        if (!v.lut_buf) {
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-tex-bank-lut", WGPU_STRLEN};
             bd.size = 16u;
             bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
-            lut_buf_ = device.CreateBuffer(&bd);
-            lut_size_ = 16u;
+            v.lut_buf = device.CreateBuffer(&bd);
+            v.lut_size = 16u;
         }
         const uint32_t empty_words[4] = {tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot,
                                          tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot};
-        queue.WriteBuffer(lut_buf_, 0u, empty_words, sizeof(empty_words));
-        lut_valid_bytes_ = sizeof(empty_words);
+        queue.WriteBuffer(v.lut_buf, 0u, empty_words, sizeof(empty_words));
+        v.lut_valid_bytes = sizeof(empty_words);
     }
 
-    void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
+    void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
         const uint64_t need_bytes = static_cast<uint64_t>(lut_scratch_.size()) * 4ull;
-        if (!lut_buf_ || lut_size_ < need_bytes) {
+        if (!v.lut_buf || v.lut_size < need_bytes) {
             const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, 256ull);
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-tex-bank-lut", WGPU_STRLEN};
             bd.size = (alloc_bytes + 3ull) & ~3ull;
             bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
-            lut_buf_ = device.CreateBuffer(&bd);
-            lut_size_ = bd.size;
+            v.lut_buf = device.CreateBuffer(&bd);
+            v.lut_size = bd.size;
         }
-        queue.WriteBuffer(lut_buf_, 0u, lut_scratch_.data(), need_bytes);
-        lut_valid_bytes_ = need_bytes;
+        queue.WriteBuffer(v.lut_buf, 0u, lut_scratch_.data(), need_bytes);
+        v.lut_valid_bytes = need_bytes;
     }
 
     const void* device_ptr_ = nullptr;
-    wgpu::Buffer lut_buf_;
-    uint64_t lut_size_ = 0;
-    uint64_t lut_valid_bytes_ = 0;
-    uint64_t cached_snap_gen_ = 0;
-    uint64_t cached_sig_ = 0;
-    uint32_t cached_cap_ = 0;
-    uint8_t cached_subtype_ = 0xFFu;
-    uint32_t active_slots_ = 0;
     uint64_t rebuilds_ = 0;
-    bool has_valid_pack_ = false;
-    std::vector<TexBankSlotBinding> slots_;
-    std::vector<ViewKey> dedup_scratch_;
+    std::vector<std::unique_ptr<Variant>> variants_;
+    std::unordered_map<ViewKey, uint32_t, ViewKeyHash> dedup_map_;
     std::vector<TexBankSlotSource> sources_scratch_;
     std::vector<tex_bank_heap::TexBankCandidate> cands_scratch_;
     std::vector<uint32_t> order_scratch_;
@@ -300,14 +368,7 @@ public:
 
     void reset() {
         device_ptr_ = nullptr;
-        lut_buf_ = nullptr;
-        lut_size_ = 0;
-        lut_valid_bytes_ = 0;
-        cached_snap_gen_ = 0;
-        cached_cap_ = 0;
-        has_valid_pack_ = false;
-        active_slots_ = 0;
-        slots_.clear();
+        variants_.clear();
         sampler_cache_.clear();
         unique_states_.clear();
         unique_refs_.clear();
@@ -328,23 +389,23 @@ public:
         }
         const uint32_t eff_cap = std::clamp<uint32_t>(capacity, 1u, tex_bank_heap::kMaxSamplerBankSlots);
         const uint64_t snap_gen = snapshot ? snapshot->generation : 0ull;
-        if (has_valid_pack_ && snap_gen == cached_snap_gen_ && eff_cap == cached_cap_ && lut_buf_) {
-            return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+        Variant& v = find_or_create_variant(eff_cap);
+        if (v.valid && snap_gen == v.cached_snap_gen && v.lut_buf) {
+            return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, v.active_slots, rebuilds_};
         }
 
-        slots_.assign(eff_cap, wgpu::Sampler{});
+        v.slots.assign(eff_cap, wgpu::Sampler{});
         unique_states_.clear();
         unique_refs_.clear();
         unique_matched_.clear();
         slot_to_state_.clear();
 
         if (snapshot == nullptr || snapshot->slots.empty()) {
-            ensure_empty_lut(device, queue);
-            active_slots_ = 0u;
-            cached_snap_gen_ = snap_gen;
-            cached_cap_ = eff_cap;
-            has_valid_pack_ = true;
-            return Result{&slots_, lut_buf_, lut_valid_bytes_, 0u, rebuilds_};
+            ensure_empty_lut(device, queue, v);
+            v.active_slots = 0u;
+            v.cached_snap_gen = snap_gen;
+            v.valid = true;
+            return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, 0u, rebuilds_};
         }
 
         slot_to_state_.reserve(snapshot->slots.size());
@@ -371,12 +432,11 @@ public:
         }
 
         if (unique_states_.empty()) {
-            ensure_empty_lut(device, queue);
-            active_slots_ = 0u;
-            cached_snap_gen_ = snap_gen;
-            cached_cap_ = eff_cap;
-            has_valid_pack_ = true;
-            return Result{&slots_, lut_buf_, lut_valid_bytes_, 0u, rebuilds_};
+            ensure_empty_lut(device, queue, v);
+            v.active_slots = 0u;
+            v.cached_snap_gen = snap_gen;
+            v.valid = true;
+            return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, 0u, rebuilds_};
         }
 
         std::vector<uint32_t> order(unique_states_.size());
@@ -394,7 +454,7 @@ public:
         for (uint32_t b = 0; b < active; ++b) {
             const uint32_t si = order[b];
             state_to_bank_[si] = b;
-            slots_[b] = get_or_create_sampler(device, unique_states_[si]);
+            v.slots[b] = get_or_create_sampler(device, unique_states_[si]);
         }
 
         const uint32_t lut_elems =
@@ -405,17 +465,43 @@ public:
                 lut_scratch_[heap_slot] = state_to_bank_[si];
             }
         }
-        upload_lut(device, queue);
+        upload_lut(device, queue, v);
 
-        active_slots_ = active;
-        cached_snap_gen_ = snap_gen;
-        cached_cap_ = eff_cap;
-        has_valid_pack_ = true;
+        v.active_slots = active;
+        v.cached_snap_gen = snap_gen;
+        v.valid = true;
         ++rebuilds_;
-        return Result{&slots_, lut_buf_, lut_valid_bytes_, active_slots_, rebuilds_};
+        return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, v.active_slots, rebuilds_};
     }
 
 private:
+    static constexpr size_t kMaxVariants = 16;
+
+    struct Variant {
+        uint32_t cap = 0;
+        wgpu::Buffer lut_buf;
+        uint64_t lut_size = 0;
+        uint64_t lut_valid_bytes = 0;
+        uint64_t cached_snap_gen = 0;
+        uint32_t active_slots = 0;
+        bool valid = false;
+        std::vector<wgpu::Sampler> slots;
+    };
+
+    Variant& find_or_create_variant(uint32_t eff_cap) {
+        for (auto& vp : variants_) {
+            if (vp->cap == eff_cap) return *vp;
+        }
+        if (variants_.size() >= kMaxVariants) {
+            variants_.erase(variants_.begin());
+        }
+        auto vp = std::make_unique<Variant>();
+        vp->cap = eff_cap;
+        Variant& ref = *vp;
+        variants_.push_back(std::move(vp));
+        return ref;
+    }
+
     static inline wgpu::AddressMode to_wgpu_addr(uint8_t c) noexcept {
         return c == 1u ? wgpu::AddressMode::Repeat
              : c == 2u ? wgpu::AddressMode::MirrorRepeat
@@ -464,46 +550,39 @@ private:
         return samp;
     }
 
-    void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
-        if (!lut_buf_) {
+    void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
+        if (!v.lut_buf) {
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-samp-bank-lut", WGPU_STRLEN};
             bd.size = 16u;
             bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
-            lut_buf_ = device.CreateBuffer(&bd);
-            lut_size_ = 16u;
+            v.lut_buf = device.CreateBuffer(&bd);
+            v.lut_size = 16u;
         }
         const uint32_t empty_words[4] = {tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot,
                                          tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot};
-        queue.WriteBuffer(lut_buf_, 0u, empty_words, sizeof(empty_words));
-        lut_valid_bytes_ = sizeof(empty_words);
+        queue.WriteBuffer(v.lut_buf, 0u, empty_words, sizeof(empty_words));
+        v.lut_valid_bytes = sizeof(empty_words);
     }
 
-    void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue) {
+    void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
         const uint64_t need_bytes = static_cast<uint64_t>(lut_scratch_.size()) * 4ull;
-        if (!lut_buf_ || lut_size_ < need_bytes) {
+        if (!v.lut_buf || v.lut_size < need_bytes) {
             const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, 64ull);
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-samp-bank-lut", WGPU_STRLEN};
             bd.size = (alloc_bytes + 3ull) & ~3ull;
             bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
-            lut_buf_ = device.CreateBuffer(&bd);
-            lut_size_ = bd.size;
+            v.lut_buf = device.CreateBuffer(&bd);
+            v.lut_size = bd.size;
         }
-        queue.WriteBuffer(lut_buf_, 0u, lut_scratch_.data(), need_bytes);
-        lut_valid_bytes_ = need_bytes;
+        queue.WriteBuffer(v.lut_buf, 0u, lut_scratch_.data(), need_bytes);
+        v.lut_valid_bytes = need_bytes;
     }
 
     const void* device_ptr_ = nullptr;
-    wgpu::Buffer lut_buf_;
-    uint64_t lut_size_ = 0;
-    uint64_t lut_valid_bytes_ = 0;
-    uint64_t cached_snap_gen_ = 0;
-    uint32_t cached_cap_ = 0;
-    uint32_t active_slots_ = 0;
     uint64_t rebuilds_ = 0;
-    bool has_valid_pack_ = false;
-    std::vector<wgpu::Sampler> slots_;
+    std::vector<std::unique_ptr<Variant>> variants_;
     std::vector<std::pair<tex_bank_heap::CanonicalSamplerState, wgpu::Sampler>> sampler_cache_;
     std::vector<tex_bank_heap::CanonicalSamplerState> unique_states_;
     std::vector<uint32_t> unique_refs_;
@@ -675,9 +754,14 @@ private:
             const uint8_t want_dim = (kind == BK::Tex2d) ? 2u : 3u;
             cache = pack.ensure_updated(
                 impl_->device, impl_->queue, hslots, sgen, max_slot, caps_.capacity_of(kind), lsub,
-                [&](const tex_bank_heap::TexHeapSlot& hs, TexBankSlotSource* out) -> bool {
+                impl_->stats.textures_created, impl_->stats.textures_destroyed, impl_->frame_count,
+                [&](const tex_bank_heap::TexHeapSlot& hs, TexBankSlotSource* out, bool* missing_tex) -> bool {
                     auto* tp = impl_->texture_ids.find(impl_->textures, hs.resource_id);
-                    if (!tp || !tp->texture || tp->geom.dimension != 1 || tp->sample_count != 1 ||
+                    if (!tp || !tp->texture) {
+                        *missing_tex = true;
+                        return false;
+                    }
+                    if (tp->geom.dimension != 1 || tp->sample_count != 1 ||
                         (tp->usage & 0x4u) == 0u) {
                         return false;
                     }
@@ -729,61 +813,93 @@ private:
                         if (format_is_depth(fmt)) {
                             vd.aspect = 1u;  // DepthOnly
                             out->view_desc = vd;
-                            out->view = impl_->texture_view(*tp, &vd);
-                            return static_cast<bool>(out->view);
+                            out->view_mode = TexBankSlotSource::ViewMode::DepthOnly;
+                            return true;
                         }
-                        if (float_depth_twin_wanted(2u, false, fmt, tp->sample_count, tp->geom.dimension) &&
-                            impl_->float_depth_twin(hs.resource_id, *tp)) {
-                            const auto tvd = impl_->twin_view_desc(*tp, wgpu::TextureFormat::Depth32Float, vd,
-                                                                   "tex-bank float depth twin");
-                            out->view = impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount) + 1u,
-                                                         tp->float_depth_twin.tex, tvd);
+                        if (float_depth_twin_wanted(2u, false, fmt, tp->sample_count, tp->geom.dimension)) {
                             out->format_code = 48u;  // Depth32Float
                             out->uses_twin = true;
-                            return static_cast<bool>(out->view);
+                            out->view_mode = TexBankSlotSource::ViewMode::FloatDepthTwin;
+                            return true;
                         }
                         return false;
                     }
 
                     // Float / UnfilterableFloat bank (`Tex2d` or `Tex2dArray`).
-                    if (fmt == 14u && hs.dxgi_format == tex_bank_heap::kDxgiFormatR9G9B9E5 &&
-                        impl_->rgb9e5_twin(hs.resource_id, *tp) && tp->rgb9e5_twin.tex) {
-                        const auto tvd = impl_->twin_view_desc(*tp, wgpu::TextureFormat::RGBA16Float, vd,
-                                                               "tex-bank rgb9e5 twin");
-                        out->view = impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount) + 2u,
-                                                     tp->rgb9e5_twin.tex, tvd);
+                    if (fmt == 14u && hs.dxgi_format == tex_bank_heap::kDxgiFormatR9G9B9E5) {
                         out->format_code = 40u;  // RGBA16Float
                         out->uses_twin = true;
-                        return static_cast<bool>(out->view);
+                        out->view_mode = TexBankSlotSource::ViewMode::Rgb9e5Twin;
+                        return true;
                     }
                     if (format_is_integer(fmt) || fmt == 44u /* Stencil8 */) return false;
                     if (format_is_depth(fmt)) {
                         const DepthRead dr = pick_depth_read(lsub, false, fmt, 1u, tp->sample_count,
                                                              tp->geom.dimension, impl_->features.float32_filterable);
-                        if (dr != DepthRead::Dummy && dr != DepthRead::Direct && dr != DepthRead::StencilDirect &&
-                            impl_->depth_twin(hs.resource_id, *tp, dr)) {
+                        if (dr != DepthRead::Dummy && dr != DepthRead::Direct && dr != DepthRead::StencilDirect) {
                             vd.aspect = 1u;
                             out->view_desc = vd;
-                            out->view = impl_->depth_twin_view(*tp, dr, vd);
                             out->uses_depth_twin = true;
-                            return static_cast<bool>(out->view);
+                            out->view_mode = TexBankSlotSource::ViewMode::DepthTwin;
+                            out->depth_read_mode = static_cast<uint8_t>(dr);
+                            return true;
                         }
                         return false;
                     }
                     if (unfilterable_float_mismatch(lsub, fmt, impl_->features.float32_filterable)) {
                         const uint32_t nc = norm16_components(fmt);
-                        if (nc != 0u && impl_->norm16_twin(hs.resource_id, *tp)) {
-                            const auto tvd =
-                                impl_->twin_view_desc(*tp, impl_->norm_twin_format(nc), vd, "tex-bank norm16 twin");
-                            out->view = impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount),
-                                                         tp->norm_twin.tex, tvd);
+                        if (nc != 0u) {
                             out->uses_twin = true;
-                            return static_cast<bool>(out->view);
+                            out->view_mode = TexBankSlotSource::ViewMode::Norm16Twin;
+                            out->norm16_nc = static_cast<uint8_t>(nc);
+                            return true;
                         }
                         return false;
                     }
-                    out->view = impl_->texture_view(*tp, &vd);
-                    return static_cast<bool>(out->view);
+                    out->view_mode = TexBankSlotSource::ViewMode::Direct;
+                    return true;
+                },
+                [&](const TexBankSlotSource& s) -> wgpu::TextureView {
+                    auto* tp = impl_->texture_ids.find(impl_->textures, s.resource_id);
+                    if (!tp || !tp->texture) return {};
+                    const GpuTextureViewDesc vd = s.view_desc;
+                    switch (s.view_mode) {
+                        case TexBankSlotSource::ViewMode::Direct:
+                        case TexBankSlotSource::ViewMode::DepthOnly:
+                            return impl_->texture_view(*tp, &vd);
+                        case TexBankSlotSource::ViewMode::FloatDepthTwin:
+                            if (impl_->float_depth_twin(s.resource_id, *tp)) {
+                                const auto tvd = impl_->twin_view_desc(*tp, wgpu::TextureFormat::Depth32Float, vd,
+                                                                       "tex-bank float depth twin");
+                                return impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount) + 1u,
+                                                        tp->float_depth_twin.tex, tvd);
+                            }
+                            return {};
+                        case TexBankSlotSource::ViewMode::Rgb9e5Twin:
+                            if (impl_->rgb9e5_twin(s.resource_id, *tp) && tp->rgb9e5_twin.tex) {
+                                const auto tvd = impl_->twin_view_desc(*tp, wgpu::TextureFormat::RGBA16Float, vd,
+                                                                       "tex-bank rgb9e5 twin");
+                                return impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount) + 2u,
+                                                        tp->rgb9e5_twin.tex, tvd);
+                            }
+                            return {};
+                        case TexBankSlotSource::ViewMode::DepthTwin: {
+                            const auto dr = static_cast<DepthRead>(s.depth_read_mode);
+                            if (impl_->depth_twin(s.resource_id, *tp, dr)) {
+                                return impl_->depth_twin_view(*tp, dr, vd);
+                            }
+                            return {};
+                        }
+                        case TexBankSlotSource::ViewMode::Norm16Twin:
+                            if (impl_->norm16_twin(s.resource_id, *tp)) {
+                                const auto tvd = impl_->twin_view_desc(*tp, impl_->norm_twin_format(s.norm16_nc), vd,
+                                                                       "tex-bank norm16 twin");
+                                return impl_->twin_view(*tp, static_cast<uint32_t>(kDepthReadCount),
+                                                        tp->norm_twin.tex, tvd);
+                            }
+                            return {};
+                    }
+                    return {};
                 });
         }
         return *cache;

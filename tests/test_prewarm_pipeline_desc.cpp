@@ -271,9 +271,10 @@ void test_compile_policy_capture_sync_and_starvation_rescue() {
     }
     // 3. Screenshot frame -> ScreenshotSync bounded by remaining frame budget.
     {
-        const auto d = ne::decide_pipe_wait(false, true, 100ull * 1000000000ull, false, 500000000ull, 0u, true, 2u, 0u, 0u);
+        const auto d = ne::decide_pipe_wait(false, true, ne::kScreenshotFrameWaitMaxNs - 4ull * 1000000000ull, false,
+                                            500000000ull, 0u, true, 2u, 0u, 0u);
         CHECK(d.mode == ne::PipeWaitMode::ScreenshotSync && d.sync_required);
-        CHECK(d.wait_ns == 20ull * 1000000000ull);
+        CHECK(d.wait_ns == 4ull * 1000000000ull);
     }
     // 4. Multi-frame skipped normal pipeline -> StarvationRescue bounded per frame.
     {

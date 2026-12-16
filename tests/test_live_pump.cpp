@@ -464,16 +464,17 @@ void test_low_backlog_and_prewarm_compile_policies() {
     sh.gate = true;
     pump.stop();
 
-    // should_fast_sync_for_state: hot <128 KiB and <=96 KiB shaders bypass Dawn's FIFO while huge
-    // compiles are active, without bypassing normal async compilation when no huge compile runs.
+    // should_fast_sync_for_state: synthetic helpers, tiny <=16 KiB, and hot <=64 KiB shaders bypass
+    // Dawn's FIFO when huge compiles run; cold >16 KiB and >64 KiB shaders always stay async.
     constexpr uint64_t kHuge = 128u * 1024u;
     CHECK(!should_fast_sync_for_state(false, false, 40u * 1024u, kHuge, 0u, 1, 6u));
     CHECK(!should_fast_sync_for_state(false, true, 40u * 1024u, kHuge, 0u, 1, 6u));
-    CHECK(should_fast_sync_for_state(false, false, 40u * 1024u, kHuge, 1u, 1, 6u));
-    CHECK(should_fast_sync_for_state(false, false, 96u * 1024u, kHuge, 1u, 1, 6u));
-    CHECK(!should_fast_sync_for_state(false, false, 110u * 1024u, kHuge, 1u, 1, 6u));
-    CHECK(should_fast_sync_for_state(false, true, 110u * 1024u, kHuge, 1u, 1, 6u));
-    CHECK(should_fast_sync_for_state(false, false, 110u * 1024u, kHuge, 2u, 2, 6u));
+    CHECK(should_fast_sync_for_state(false, false, 16u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(!should_fast_sync_for_state(false, false, 40u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(should_fast_sync_for_state(false, true, 40u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(should_fast_sync_for_state(false, true, 64u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(!should_fast_sync_for_state(false, true, 96u * 1024u, kHuge, 1u, 1, 6u));
+    CHECK(should_fast_sync_for_state(false, false, 16u * 1024u, kHuge, 2u, 2, 6u));
     CHECK(!should_fast_sync_for_state(false, true, 150u * 1024u, kHuge, 2u, 2, 6u));
     CHECK(should_fast_sync_for_state(true, false, 1024u, kHuge, 0u, 3, 6u));
 

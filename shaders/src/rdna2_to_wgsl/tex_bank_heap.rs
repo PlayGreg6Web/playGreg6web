@@ -37,6 +37,10 @@ const MAX_STAGE_SAMPLED_TEXTURES: usize = 48;
 /// Maximum samplers allowed per shader stage after bank expansion (WebGPU / Dawn `maxSamplersPerShaderStage`).
 const MAX_STAGE_SAMPLERS: usize = 16;
 
+/// Maximum storage buffers allowed per shader stage (Dawn D3D12 `maxStorageBuffersPerShaderStage = 16`).
+/// Each active bank adds one read-only storage LUT buffer.
+const MAX_STAGE_STORAGE_BUFFERS: usize = 16;
+
 /// Allocated bank LUT + `K` individual slot globals for one [`TexBankKind`].
 #[derive(Debug, Clone)]
 pub(super) struct BankSlotSet {
@@ -335,42 +339,27 @@ pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2I
             .map(|&(n, c)| if n.is_some() && c.is_some() && n != c { 2 } else { 1 })
             .sum::<usize>()
     };
-    let existing_tex = emitter
-        .emitted_bindings
-        .iter()
-        .filter(|b| is_sampled_tex_binding_kind(b.kind))
-        .count()
-        .saturating_sub(count_replaced(&cand_tex));
-    let existing_samp = emitter
-        .emitted_bindings
-        .iter()
-        .filter(|b| is_sampler_binding_kind(b.kind))
-        .count()
-        .saturating_sub(count_replaced(&cand_samp));
+    let count_kind = |pred: fn(&str) -> bool| {
+        emitter.emitted_bindings.iter().filter(|b| pred(b.kind)).count()
+    };
+    let existing_tex = count_kind(is_sampled_tex_binding_kind).saturating_sub(count_replaced(&cand_tex));
+    let existing_samp = count_kind(is_sampler_binding_kind).saturating_sub(count_replaced(&cand_samp));
+    let existing_storage = count_kind(|k| matches!(k, "storage" | "read-only-storage"));
+    let avail_luts = MAX_STAGE_STORAGE_BUFFERS.saturating_sub(existing_storage);
+    if avail_luts == 0 { return; }
 
-    let req_tex_vec: Vec<_> = req_tex_kinds.into_iter().collect();
+    let req_tex_vec: Vec<_> = req_tex_kinds.into_iter().take(avail_luts).collect();
     let giant_compute = emitter.stage == ShaderStage::Compute && active.len() >= 10_000;
-    // Giant (>= 10k-op, ~600-800 KiB) compute shaders trigger DXC/D3D12 E_OUTOFMEMORY if
-    // nested texture*sampler switches (pg6_tb_both_*) or wide K>=8 switches get inlined
-    // across 20+ call sites. Keep texture banks compact (K<=4) and skip co-banked samplers.
-    let req_samp_vec: Vec<_> = if giant_compute && !req_tex_vec.is_empty() {
+    // Giant (>= 10k-op) compute shaders keep texture banks compact (K<=4) without co-banked samplers.
+    let mut k_map = allocate_adaptive_k(&req_tex_vec, MAX_STAGE_SAMPLED_TEXTURES.saturating_sub(existing_tex));
+    if giant_compute { k_map.values_mut().for_each(|v| *v = (*v).min(4)); }
+    let rem_luts = avail_luts.saturating_sub(k_map.len());
+    let req_samp_vec: Vec<_> = if (giant_compute && !req_tex_vec.is_empty()) || rem_luts == 0 {
         Vec::new()
     } else {
-        req_samp_kinds.into_iter().collect()
+        req_samp_kinds.into_iter().take(rem_luts).collect()
     };
-    let mut k_map = allocate_adaptive_k(
-        &req_tex_vec,
-        MAX_STAGE_SAMPLED_TEXTURES.saturating_sub(existing_tex),
-    );
-    if giant_compute {
-        for v in k_map.values_mut() {
-            *v = (*v).min(4);
-        }
-    }
-    k_map.extend(allocate_adaptive_k(
-        &req_samp_vec,
-        MAX_STAGE_SAMPLERS.saturating_sub(existing_samp),
-    ));
+    k_map.extend(allocate_adaptive_k(&req_samp_vec, MAX_STAGE_SAMPLERS.saturating_sub(existing_samp)));
 
     let tex_key_banks: BTreeMap<_, _> = cand_tex
         .into_iter()
