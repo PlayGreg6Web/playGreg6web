@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -465,13 +466,28 @@ inline void scan_bound_heaps_impl(const StateT& state, const SlotSourceT* slot_s
                                   RangeTypeEnum srv_range, DescKindEnum srv_kind, DescKindEnum sampler_kind,
                                   uint32_t dim_2d, uint32_t dim_2da, std::vector<uint64_t>* scratch_key) {
     auto& reg = TexBankHeapRegistry::global();
+    const auto now_ns = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
     if (auto* tex_heap = state.bound_heap(cbv_srv_uav_type); tex_heap != nullptr) {
         const uint32_t cap = std::min<uint32_t>(tex_heap->capacity(), kMaxScannedHeapSlots);
         if (slot_source != nullptr && slot_source->reads(*tex_heap)) {
+            static thread_local uint32_t last_tex_serial = 0u;
+            static thread_local int64_t last_tex_scan_ns = 0;
+            constexpr int64_t kLargeHeapMinScanIntervalNs = 100ll * 1000000ll;  // 100 ms throttle for >1024-slot placed heaps
+            const int64_t t_now = cap > 1024u ? now_ns() : 0;
+            const bool throttled = cap > 1024u && last_tex_serial == tex_heap->serial() &&
+                                   last_tex_scan_ns != 0 && (t_now - last_tex_scan_ns) < kLargeHeapMinScanIntervalNs;
             thread_local std::vector<uint8_t> raw_snap;
             thread_local std::vector<uint32_t> cand_2d;
             thread_local std::vector<uint32_t> cand_2da;
-            if (slot_source->snapshot(*tex_heap, 0u, cap, &raw_snap) && tex_heap->increment() >= 32u) {
+            if (!throttled && slot_source->snapshot(*tex_heap, 0u, cap, &raw_snap) && tex_heap->increment() >= 32u) {
+                if (cap > 1024u) {
+                    last_tex_serial = tex_heap->serial();
+                    last_tex_scan_ns = t_now;
+                }
                 const uint64_t th =
                     hash_tex_tsharp_words(raw_snap.data(), cap, tex_heap->increment(), &cand_2d, &cand_2da);
                 if (!reg.tex_placed_hash_matches(tex_heap->serial(), th)) {
@@ -518,9 +534,19 @@ inline void scan_bound_heaps_impl(const StateT& state, const SlotSourceT* slot_s
     if (auto* samp_heap = state.bound_heap(sampler_type); samp_heap != nullptr) {
         const uint32_t cap = std::min<uint32_t>(samp_heap->capacity(), kMaxScannedSamplerSlots);
         if (slot_source != nullptr && slot_source->reads(*samp_heap)) {
+            static thread_local uint32_t last_samp_serial = 0u;
+            static thread_local int64_t last_samp_scan_ns = 0;
+            constexpr int64_t kLargeSampMinScanIntervalNs = 100ll * 1000000ll;
+            const int64_t t_now_s = cap > 256u ? now_ns() : 0;
+            const bool samp_throttled = cap > 256u && last_samp_serial == samp_heap->serial() &&
+                                        last_samp_scan_ns != 0 && (t_now_s - last_samp_scan_ns) < kLargeSampMinScanIntervalNs;
             thread_local std::vector<uint8_t> raw_samp;
             thread_local std::vector<uint32_t> cand_samp;
-            if (slot_source->snapshot(*samp_heap, 0u, cap, &raw_samp) && samp_heap->increment() >= 16u) {
+            if (!samp_throttled && slot_source->snapshot(*samp_heap, 0u, cap, &raw_samp) && samp_heap->increment() >= 16u) {
+                if (cap > 256u) {
+                    last_samp_serial = samp_heap->serial();
+                    last_samp_scan_ns = t_now_s;
+                }
                 const uint64_t sh =
                     hash_sampler_ssharp_words(raw_samp.data(), cap, samp_heap->increment(), &cand_samp);
                 if (!reg.samp_placed_hash_matches(samp_heap->serial(), sh)) {
