@@ -3527,7 +3527,8 @@ bool join_single_cbv_ref(const d3d::RootSignatureDesc& rs, bool compute, Reflect
     };
     switch (cbv) {
         case ReflectedCbv::RootDescriptor:
-            if (p.parameter_type == d3d::RootParameterType::Cbv) {
+            if (p.parameter_type == d3d::RootParameterType::Cbv ||
+                p.parameter_type == d3d::RootParameterType::Srv || p.parameter_type == d3d::RootParameterType::Uav) {
                 *from = d3d::HeapIndexSource::CbRootDescriptor;
             } else if (p.parameter_type == d3d::RootParameterType::DescriptorTable && !is_sampler_table()) {
                 const uint32_t table_off = root_table_offset_given ? table_byte_offset : 0u;
@@ -3729,7 +3730,12 @@ ShiftedBaseCandidates collect_shifted_user_data_bases(const d3d::RootSignatureDe
                 break;
             case ReflectedSource::StaticSampler:
             case ReflectedSource::InlineSampler:
+                break;
             case ReflectedSource::Unresolved:
+                if (const dyn_index::ReflectedChain* ch = dyn_index::reflected_chain(b.index_chain()); ch != nullptr) {
+                    for (const dyn_index::Insn& in : ch->program.insns) if (in.op == dyn_index::Op::Sgpr) min_sgpr = std::min(min_sgpr, in.arg);
+                    for (const dyn_index::ReflectedCbvRef& c : ch->cbvs) min_sgpr = std::min(min_sgpr, c.user_sgpr);
+                }
                 break;
         }
     };

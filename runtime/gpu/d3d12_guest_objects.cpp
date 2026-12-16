@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "gpu/bind_group_trace.h"
+#include "gpu/cbv_slot_read.h"
 #include "gpu/depth_twin_helpers.h"
 #include "gpu/ffx_upscale_bridge.h"
 #include "gpu/device_generation.h"
@@ -2139,15 +2140,14 @@ void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const
 
 bool Device::MemorySlotSource::buffer_va_and_size(const d3d::DescriptorHeap& heap, uint32_t index,
                                                   uint64_t* gpu_va, uint64_t* byte_size) const {
-    uint32_t words[bridge::kViewSlotBytes / 4] = {};
-    if (index >= heap.capacity() || heap.increment() < bridge::kViewSlotBytes ||
-        !com::read_guest(heap.desc().cpu_address + uint64_t{index} * heap.increment(), words, bridge::kViewSlotBytes) ||
-        gfx10::classify_slot(words) != gfx10::SlotContent::Buffer) return false;
-    const gfx10::BufferResource b = gfx10::decode_buffer(words);
-    if (b.base == 0 || (b.oob_select == gfx10::Oob::NumRecords0 && b.num_records == 0u)) return false;
-    *gpu_va = b.base;
-    *byte_size = b.oob_select == gfx10::Oob::NumRecords0 ? 0ull : gfx10::buffer_byte_size(b);
-    return true;
+    uint32_t words[gfx10::kBufferDwords] = {};
+    if (index >= heap.capacity() || heap.increment() < bridge::kCbvWordBytes) return false;
+    const uint64_t off = uint64_t{index} * heap.increment();
+    const uint64_t cpu_slot = heap.desc().cpu_address != 0 ? heap.desc().cpu_address + off : 0ull;
+    const uint64_t gpu_slot = cpu_slot != 0 ? cpu_slot : 0ull;
+    const bool ok = (cpu_slot != 0 && com::read_guest(cpu_slot, words, sizeof(words))) ||
+                    read_gpu_memory(gpu_slot, words, sizeof(words));
+    return ok && cbv_slot_read::decode_smem_buffer_va_and_size(words, gpu_va, byte_size);
 }
 
 bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
@@ -2155,7 +2155,8 @@ bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, 
     const uint64_t cpu_va = device_.cpu_address_for_gpu(gpu_address);
     if (os::xmem_windows::has_gpu_page_mappings_in_range(gpu_address, bytes))
         return streamed_residency::read_gpu_window_best_effort(gpu_address, cpu_va, static_cast<uint8_t*>(out), bytes);
-    return cpu_va != 0 && com::read_guest(cpu_va, out, bytes);
+    return (cpu_va != 0 && com::read_guest(cpu_va, out, bytes)) ||
+           (cpu_va != gpu_address && com::read_guest(gpu_address, out, bytes));
 }
 
 void Device::MemorySlotSource::note(uint32_t kind, uint32_t status, uint64_t address) const {

@@ -2544,7 +2544,8 @@ BindGroupPlan BindGroupPlan::build(
                                b.cb_byte_offset / 4 < ip.num_32bit_values;
                     break;
                 case HeapIndexSource::CbRootDescriptor:
-                    index_ok = ip.type == RootParameterType::Cbv && b.cb_byte_offset % 4 == 0;
+                    index_ok = (ip.type == RootParameterType::Cbv || ip.type == RootParameterType::Srv ||
+                                ip.type == RootParameterType::Uav) && b.cb_byte_offset % 4 == 0;
                     break;
                 case HeapIndexSource::CbTable:
                     index_ok = ip.type == RootParameterType::DescriptorTable &&
@@ -2585,7 +2586,8 @@ BindGroupPlan BindGroupPlan::build(
                                        b.cb_outer_byte_offset / 4 < op.num_32bit_values;
                             break;
                         case HeapIndexSource::CbRootDescriptor:
-                            outer_ok = op.type == RootParameterType::Cbv;
+                            outer_ok = op.type == RootParameterType::Cbv || op.type == RootParameterType::Srv ||
+                                       op.type == RootParameterType::Uav;
                             break;
                         case HeapIndexSource::CbTable:
                             outer_ok = op.type == RootParameterType::DescriptorTable &&
@@ -2822,10 +2824,10 @@ BindGroupPlan BindGroupPlan::build(
 
 namespace {
 
-// Stack-allocated 8-way memoization across entries of a single BindGroupCache::get_or_build call:
+// Stack-allocated memoization across entries of a single BindGroupCache::get_or_build call:
 // eliminates redundant CbTable buffer descriptor decodes (`source->buffer_va_and_size`) and guest
 // dword reads (`source->read_gpu_memory`) across LaneIndexed windows, up to 8-CBV index chains,
-// and multi-texture PBR material lookups sharing the same base CBV/material tables.
+// and bounded lane_indexed expansions (16 tables / 32 dwords) sharing base CBV/material tables.
 struct CbvReadMemo {
     struct TableEntry {
         bool valid = false;
@@ -2844,9 +2846,9 @@ struct CbvReadMemo {
         bool ok = false;
         uint32_t val = 0;
     };
-    TableEntry tables[8]{};
+    TableEntry tables[16]{};
     uint8_t next_table = 0;
-    DwordEntry dwords[8]{};
+    DwordEntry dwords[32]{};
     uint8_t next_dword = 0;
 };
 
@@ -2916,8 +2918,8 @@ bool read_cbv_dword_at(const RootArgumentState& state, BindPoint bind_point, Hea
                         eff_byte_offset <= UINT64_MAX - arg.gpu_address &&
                         source->read_gpu_memory(arg.gpu_address + eff_byte_offset, &val, 4);
         if (memo != nullptr) {
-            auto& slot = memo->dwords[memo->next_dword & 7u];
-            memo->next_dword = static_cast<uint8_t>((memo->next_dword + 1u) & 7u);
+            auto& slot = memo->dwords[memo->next_dword & 31u];
+            memo->next_dword = static_cast<uint8_t>((memo->next_dword + 1u) & 31u);
             slot.valid = true;
             slot.source = HeapIndexSource::CbRootDescriptor;
             slot.param = param;
@@ -2983,8 +2985,8 @@ bool read_cbv_dword_at(const RootArgumentState& state, BindPoint bind_point, Hea
                 }
             }
             if (memo != nullptr) {
-                auto& tslot = memo->tables[memo->next_table & 7u];
-                memo->next_table = static_cast<uint8_t>((memo->next_table + 1u) & 7u);
+                auto& tslot = memo->tables[memo->next_table & 15u];
+                memo->next_table = static_cast<uint8_t>((memo->next_table + 1u) & 15u);
                 tslot = {true, table_ok, param, table_offset, gpu_va, byte_size};
             }
         }
@@ -2994,8 +2996,8 @@ bool read_cbv_dword_at(const RootArgumentState& state, BindPoint bind_point, Hea
                         eff_byte_offset <= UINT64_MAX - gpu_va && source != nullptr &&
                         source->read_gpu_memory(gpu_va + eff_byte_offset, &val, 4);
         if (memo != nullptr) {
-            auto& dslot = memo->dwords[memo->next_dword & 7u];
-            memo->next_dword = static_cast<uint8_t>((memo->next_dword + 1u) & 7u);
+            auto& dslot = memo->dwords[memo->next_dword & 31u];
+            memo->next_dword = static_cast<uint8_t>((memo->next_dword + 1u) & 31u);
             dslot = {true, HeapIndexSource::CbTable, param, table_offset, eff_byte_offset, ok, val};
         }
         if (ok) {
