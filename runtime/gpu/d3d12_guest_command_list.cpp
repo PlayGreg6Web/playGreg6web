@@ -2087,6 +2087,12 @@ CommandList::~CommandList() {
     device_->command_lists.fetch_sub(1);
 }
 
+void CommandList::on_bridge_reset() {
+    rect_buffers_.clear();
+    rect_buffers_used_ = 0;
+    pinned_.clear();
+}
+
 void CommandList::note(const std::string& message) {
     ++diag_count_;
     device_->note_bad_argument(message);

@@ -756,9 +756,9 @@ void test_mesh_output_128mib_clamp_stats_and_flat_interpolation() {
     CHECK(bridge::mesh_max_groups(typical) == expected_groups && expected_groups >= 4100u);
 
     const std::string clamp_wgsl = bridge::indirect_clamp_wgsl_for_kind(3u);
-    CHECK(contains(clamp_wgsl, "arrayLength(&stats) >= 38u"));
-    CHECK(contains(clamp_wgsl, "atomicAdd(&stats[36], 1u)"));
-    CHECK(contains(clamp_wgsl, "atomicMax(&stats[37], req_total)"));
+    CHECK(contains(clamp_wgsl, "const EXPECT_KIND: u32 = 3u;"));
+    CHECK(contains(clamp_wgsl, "let total = min(p.group_limit, MAX_GROUPS);"));
+    CHECK(!contains(clamp_wgsl, "arrayLength(&stats)"));
 
     const char* ps_struct_wgsl = R"(
 struct FragIn {

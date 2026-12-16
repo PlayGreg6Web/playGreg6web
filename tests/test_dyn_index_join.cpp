@@ -167,6 +167,7 @@ d3d::ShaderBinding join_stage(const d3d::RootSignatureDesc& rs, const StageRefle
 class CbMemory final : public d3d::DescriptorSlotSource {
 public:
     std::map<uint64_t, uint32_t> dwords;
+    mutable uint32_t read_mem_calls = 0;
     bool reads(const d3d::DescriptorHeap&) const override { return false; }
     bool snapshot(const d3d::DescriptorHeap&, uint32_t, uint32_t, std::vector<uint8_t>* out) const override {
         out->clear();

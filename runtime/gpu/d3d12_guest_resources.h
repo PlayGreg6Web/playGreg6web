@@ -399,6 +399,7 @@ public:
     static constexpr uint64_t kComPayloadSize = 0x580;
     CommandList(com::Ref<Device> device, uint32_t type);
     ~CommandList() override;
+    void on_bridge_reset() override;
 
     // ---- IGraphicsCommandListHost ----
     uint32_t GetType() override { return type_; }

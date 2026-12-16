@@ -6407,7 +6407,7 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     CHECK(s.view_dim_coerced == before.view_dim_coerced + 6);
     CHECK(s.view_dim_unfixable == before.view_dim_unfixable);
 
-    // A cube entry over a 2-layer texture cannot be satisfied: counted, not coerced.
+    // A cube entry over a 2-layer 2D texture is promoted via a 6-layer cube twin (no error, not unfixable).
     gpu::CommandEncoder two;
     GpuCreateTexture2Payload t2 = texture2(9650, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22);
     t2.depth_or_layers = 2;
@@ -6422,7 +6422,9 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     run(ex, two);
     ex.wait_idle();
     ex.poll();
-    CHECK(ex.stats().view_dim_unfixable == before.view_dim_unfixable + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().invalid_bind_groups == before.invalid_bind_groups);
+    CHECK(ex.stats().view_dim_unfixable == before.view_dim_unfixable);
 
     // A volume meeting 2d / 2d-array entries (the title's default SRV of a 3d texture, a texture_2d binding) and
     // a 2d texture meeting a 3d entry: no view has the entry's dimension, so the entry is its dummy and the
@@ -6448,7 +6450,7 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     const ExecutorStats& sv = ex.stats();
     CHECK(sv.device_errors == before.device_errors);
     CHECK(sv.invalid_bind_groups == before.invalid_bind_groups);
-    CHECK(sv.view_dim_unfixable == before.view_dim_unfixable + 4);
+    CHECK(sv.view_dim_unfixable == before.view_dim_unfixable + 3);
     CHECK(sv.view_dim_unfixable_kinds.at("3d->2d") >= 1);
     CHECK(sv.view_dim_unfixable_kinds.at("3d->2d-array") >= 1);
     CHECK(sv.view_dim_unfixable_kinds.at("2d-array->3d") >= 1);

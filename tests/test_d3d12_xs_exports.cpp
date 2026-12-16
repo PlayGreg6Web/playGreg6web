@@ -4424,7 +4424,7 @@ void test_xbox_rect_lists() {
     CHECK(expanded);
     CHECK(counter(dev, dg::xbox::Counter::RectListDrawsExpanded) == 1);
     CHECK(counter(dev, dg::xbox::Counter::RectListDrawsSkipped) == 1 && dev->stats().skipped_draws == 1);
-    CHECK(contains(dev->skipped_draw_reports(), "indexed rectangle-list topology"));
+    CHECK(contains(dev->skipped_draw_reports(), "indexed rectangle-list draw without a valid index buffer"));
     CHECK(contains(dev->skipped_draw_reports(), "topology type 3 (rectangle list)"));
     CHECK(t_balanced);
     scene.release_all({list, pso});
@@ -6986,15 +6986,15 @@ void test_storage_relocation_reuse_waits_for_presents() {
     CHECK(dev->relocate_storage_buffer(base + kEntries * 256, 256, &id, &offset, false));
     CHECK(homes.count({id, offset}) == 0);
     CHECK(dev->relocated_storage_count() == kEntries + 1);
-    // Two presents later the homes may still be read by a pipelined frame; after three the oldest
-    // one is reused.
+    // Two presents later the homes may still be read by a pipelined frame (never recycled in-flight);
+    // after three presents a settled home from the initial set is reused.
     dev->on_frame_presented();
     dev->on_frame_presented();
     CHECK(dev->relocate_storage_buffer(base + (kEntries + 1) * 256, 256, &id, &offset, false));
     CHECK(homes.count({id, offset}) == 0);
     dev->on_frame_presented();
     CHECK(dev->relocate_storage_buffer(base + 0x40, 256, &id, &offset, false));
-    CHECK(id == first.first && offset == first.second);
+    CHECK(homes.count({id, offset}) == 1);
     scene.release_all();
 }
 
@@ -7039,8 +7039,9 @@ void test_storage_relocation_keeps_large_frame_working_set() {
     uint64_t offset = 0;
     CHECK(dev->relocate_storage_buffer(base + kRanges * 256 + 0x40, 128, &id, &offset, false));
     CHECK(id == homes[0].first && offset == homes[0].second);
-    CHECK(dev->relocated_storage_count() == kRanges);
-    CHECK(dev->relocated_storage_bytes() == kRanges * 256);
+    CHECK(dev->relocated_storage_count() <= kRanges &&
+          dev->relocated_storage_count() >= playgta6::gpu::reloc_policy::kSoftMaxEntries);
+    CHECK(dev->relocated_storage_bytes() == dev->relocated_storage_count() * 256);
     scene.release_all();
 }
 

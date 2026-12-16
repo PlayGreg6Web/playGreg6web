@@ -1378,6 +1378,12 @@ void reset_com_bridge() {
     std::sort(dying.begin(), dying.end(), [](const std::shared_ptr<ComObject>& a, const std::shared_ptr<ComObject>& b) {
         return ObjectAccess::serial(*a) > ObjectAccess::serial(*b);
     });
+    // Drop cross-object com::Ref<> edges to newer objects while every object in `dying` is still alive.
+    for (std::shared_ptr<ComObject>& object : dying) {
+        if (object) {
+            object->on_bridge_reset();
+        }
+    }
     for (std::shared_ptr<ComObject>& object : dying) {
         object.reset();
     }

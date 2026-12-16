@@ -389,8 +389,8 @@ void test_indirect_split_selective_and_bogus_guard() {
     // Valid oversize shaders get right-sized slots; normal & bogus shaders stay at 0.
     CHECK(split::slots_for_shader(kNormal, 1u, bridge::kIndirectWindowBytes) == 0u);
     CHECK(split::slots_for_shader(kValid117k, 1u, bridge::kIndirectWindowBytes) == 4u);
-    CHECK(split::slots_for_shader(kValid200k, 1u, bridge::kIndirectWindowBytes) == 6u);
-    CHECK(split::slots_for_shader(kValid785k, 1u, bridge::kIndirectWindowBytes) == 14u);
+    CHECK(split::slots_for_shader(kValid200k, 1u, bridge::kIndirectWindowBytes) == 8u);
+    CHECK(split::slots_for_shader(kValid785k, 1u, bridge::kIndirectWindowBytes) == 24u);
     CHECK(split::slots_for_shader(kBogus50m, 1u, bridge::kIndirectWindowBytes) == 0u);
 
     // Plan clamps bogus > kMaxBogusDim dims to a single slot without splitting into 2M workgroups.

@@ -1028,7 +1028,7 @@ void test_indexed_rect_list_expansion_unit_and_e2e() {
     CHECK(static_cast<int32_t>(
               h.vcall(dev_va, 10, {h.put(gdesc), h.put(dg::IID_ID3D12PipelineState), pso_out})) == 0);
     uint64_t pso_va = 0;
-    CHECK(com::read_guest(pso_out, pso_va) && object_of<dg::PipelineState>(pso_va)->resolved());
+    CHECK(com::read_guest(pso_out, pso_va) && pso_va != 0 && object_of<dg::PipelineState>(pso_va)->resolved());
 
     const uint64_t alloc_out = h.put_u64(0);
     CHECK(static_cast<int32_t>(h.vcall(dev_va, 9, {0, h.put(dg::IID_ID3D12CommandAllocator), alloc_out})) == 0);

@@ -415,6 +415,10 @@ class ComObject {
 public:
     ComObject() = default;
     virtual ~ComObject() = default;
+    // Called by reset_com_bridge() on every still-live object before any destructor runs, so
+    // older objects holding com::Ref<> to newer objects (e.g. CommandList -> Resource) can drop
+    // them safely before newest-first teardown deletes the targets.
+    virtual void on_bridge_reset() {}
     ComObject(const ComObject&) = delete;
     ComObject& operator=(const ComObject&) = delete;
 
