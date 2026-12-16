@@ -1,6 +1,7 @@
 // NativeExecutor::Impl translation unit: native_exec_resources.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
 #include "gpu/native_exec/cube_array_pack.h"
+#include "gpu/native_exec/twin_refresh_helpers.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -533,12 +534,19 @@ void NativeExecutor::Impl::fit_range_to_texture(const TextureEntry& t, uint8_t v
 // texture_view would make them, so a twin never takes a range the texture itself could not.
 wgpu::TextureViewDescriptor NativeExecutor::Impl::twin_view_desc(const TextureEntry& t, wgpu::TextureFormat format,
                                                const GpuTextureViewDesc& d, const char* what) {
+    uint8_t dim = d.dimension;
     uint32_t base_mip = d.base_mip_level, mip_count = d.mip_level_count;
     uint32_t base_layer = d.base_array_layer, layer_count = d.array_layer_count;
-    fit_range_to_texture(t, d.dimension, base_mip, mip_count, base_layer, layer_count, what);
+    if (dim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) {
+        dim = 2;
+        base_layer = 0;
+        layer_count = 1;
+        if (t.promoted_1d || t.geom.mips == 1) { base_mip = 0; mip_count = 1; }
+    }
+    fit_range_to_texture(t, dim, base_mip, mip_count, base_layer, layer_count, what);
     wgpu::TextureViewDescriptor vd{};
     vd.format = format;
-    if (d.dimension) vd.dimension = wgpu_view_dim(d.dimension);
+    if (dim) vd.dimension = wgpu_view_dim(dim);
     vd.baseMipLevel = base_mip;
     if (mip_count) vd.mipLevelCount = mip_count;
     vd.baseArrayLayer = base_layer;
@@ -560,8 +568,15 @@ wgpu::TextureView NativeExecutor::Impl::twin_view(TextureEntry& t, uint32_t slot
                a.mipLevelCount == vd.mipLevelCount && a.baseArrayLayer == vd.baseArrayLayer &&
                a.arrayLayerCount == vd.arrayLayerCount && a.aspect == vd.aspect && a.usage == vd.usage;
     };
-    for (const TextureEntry::TwinView& tv : t.twin_views)
-        if (tv.slot == slot && same(tv.desc)) return tv.view;
+    const bool multi_tex_slot = (slot == static_cast<uint32_t>(kDepthReadCount) + 3u);
+    for (const TextureEntry::TwinView& tv : t.twin_views) {
+        if (tv.slot != slot || !same(tv.desc)) continue;
+        if (multi_tex_slot) {
+            auto vm = view_meta.find(tv.view.Get());
+            if (vm == view_meta.end() || vm->second.tex.Get() != twin.Get()) continue;
+        }
+        return tv.view;
+    }
     wgpu::TextureView v = twin.CreateView(&vd);
     if (!v) return v;
     record_view_meta(v, twin, &vd);
@@ -658,7 +673,9 @@ void NativeExecutor::Impl::refresh_depth_twins(wgpu::CommandEncoder& enc, const 
             TwinSlot& slot = t.twins[ki];
             if (!slot.tex || slot.gen == t.depth_gen) continue;
             const DepthRead k = static_cast<DepthRead>(ki);
-            wgpu::RenderPipeline pipe = depth_copy_pipeline_for(k, t.geom.format);
+            wgpu::RenderPipeline pipe =
+                t.sample_count > 1 ? depth_ms_copy_pipeline_for(device, twin_helpers_for(this), k, t.geom.format, twin_format(k))
+                                   : depth_copy_pipeline_for(k, t.geom.format);
             if (!pipe) continue;
             const wgpu::BindGroupLayout bgl = pipe.GetBindGroupLayout(0);
             for (uint32_t m = 0; m < t.geom.mips; ++m) {
@@ -892,8 +909,7 @@ wgpu::Texture NativeExecutor::Impl::float_depth_twin(uint32_t id, TextureEntry& 
     return t.float_depth_twin.tex;
 }
 
-// Before every pass begins (no pass open): re-copy each stale float -> depth twin, one depth-only pass per
-// mip / layer whose fragment depth is the source texel (float_depth_twin_wgsl).
+// Before every pass begins (no pass open): re-copy each stale float/BC/int/MSAA -> depth twin.
 void NativeExecutor::Impl::refresh_float_depth_twins(wgpu::CommandEncoder& enc, Encoder* timer) {
     for (auto sit = float_depth_twin_sources.begin(); sit != float_depth_twin_sources.end();) {
         auto tit = textures.find(*sit);
@@ -901,73 +917,9 @@ void NativeExecutor::Impl::refresh_float_depth_twins(wgpu::CommandEncoder& enc, 
         ++sit;
         TextureEntry& t = tit->second;
         if (!t.float_depth_twin.tex || t.float_depth_twin.gen == t.depth_gen) continue;
-        if (!float_depth_copy_pipeline) {
-            wgpu::ShaderSourceWGSL wgsl{};
-            wgsl.code = float_depth_twin_wgsl();
-            wgpu::ShaderModuleDescriptor md{};
-            md.nextInChain = &wgsl;
-            wgpu::ShaderModule mod = device.CreateShaderModule(&md);
-            wgpu::BindGroupLayoutEntry le{};
-            le.binding = 0;
-            le.visibility = wgpu::ShaderStage::Fragment;
-            le.texture.sampleType = wgpu::TextureSampleType::UnfilterableFloat;
-            le.texture.viewDimension = wgpu::TextureViewDimension::e2D;
-            wgpu::BindGroupLayoutDescriptor bgld{};
-            bgld.entryCount = 1;
-            bgld.entries = &le;
-            wgpu::BindGroupLayout bgl = make_bgl(bgld);
-            wgpu::PipelineLayoutDescriptor pld{};
-            pld.bindGroupLayoutCount = 1;
-            pld.bindGroupLayouts = &bgl;
-            wgpu::DepthStencilState ds{};
-            ds.format = wgpu::TextureFormat::Depth32Float;
-            ds.depthWriteEnabled = wgpu::OptionalBool::True;
-            ds.depthCompare = wgpu::CompareFunction::Always;
-            wgpu::FragmentState fs{};
-            fs.module = mod;
-            fs.entryPoint = "fs";
-            wgpu::RenderPipelineDescriptor pd{};
-            pd.layout = make_pl(pld);
-            pd.vertex.module = mod;
-            pd.vertex.entryPoint = "vs";
-            pd.fragment = &fs;
-            pd.depthStencil = &ds;
-            float_depth_copy_pipeline = device.CreateRenderPipeline(&pd);
-            if (!float_depth_copy_pipeline) return;
-        }
-        const wgpu::BindGroupLayout bgl = float_depth_copy_pipeline.GetBindGroupLayout(0);
-        for (uint32_t m = 0; m < t.geom.mips; ++m) {
-            for (uint32_t l = 0; l < t.geom.depth_or_layers; ++l) {
-                wgpu::TextureViewDescriptor sv{};
-                sv.dimension = wgpu::TextureViewDimension::e2D;
-                sv.baseMipLevel = m; sv.mipLevelCount = 1;
-                sv.baseArrayLayer = l; sv.arrayLayerCount = 1;
-                wgpu::TextureViewDescriptor dv = sv;
-                dv.format = wgpu::TextureFormat::Depth32Float;
-                wgpu::BindGroupEntry be{};
-                be.binding = 0;
-                be.textureView = t.texture.CreateView(&sv);
-                wgpu::BindGroupDescriptor bd{};
-                bd.layout = bgl;
-                bd.entryCount = 1;
-                bd.entries = &be;
-                wgpu::RenderPassDepthStencilAttachment da{};
-                da.view = t.float_depth_twin.tex.CreateView(&dv);
-                da.depthLoadOp = wgpu::LoadOp::Clear;
-                da.depthStoreOp = wgpu::StoreOp::Store;
-                da.depthClearValue = 1.0f;
-                wgpu::RenderPassDescriptor rp{};
-                rp.depthStencilAttachment = &da;
-                wgpu::PassTimestampWrites tw{};
-                if (helper_pass(timer, d3d12_guest::GpuHelper::DepthTwin, d3d12_guest::GpuPassKind::Render, &tw))
-                    rp.timestampWrites = &tw;
-                wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
-                pass.SetPipeline(float_depth_copy_pipeline);
-                pass.SetBindGroup(0, device.CreateBindGroup(&bd));
-                pass.Draw(3);
-                pass.End();
-            }
-        }
+        refresh_float_depth_twin_any(device, twin_helpers_for(this), enc, t, [&](wgpu::PassTimestampWrites* tw) {
+            return helper_pass(timer, d3d12_guest::GpuHelper::DepthTwin, d3d12_guest::GpuPassKind::Render, tw);
+        });
         t.float_depth_twin.gen = t.depth_gen;
         ++stats.float_depth_twin_copies;
     }
@@ -1100,21 +1052,27 @@ void NativeExecutor::Impl::refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encod
     }
 }
 
-// Lossless same-bpp bit-exact reinterpret twin (rgba8uint -> rgba8unorm, float/unorm -> uint/sint)
-// refreshed via CopyTextureToBuffer + CopyBufferToTexture (standard WebGPU 1.0, zero shaders).
+// Lossless same-bpp bit-exact reinterpret twin (untagged 0x00) and tagged extended twins
+// (kNorm16ConvertTag, kCubeTwinTag, kStencilConvertTag), refreshed on depth_gen changes.
 wgpu::Texture NativeExecutor::Impl::bitcast_twin(uint32_t id, TextureEntry& t, uint8_t target_format) {
     if (t.bitcast_twin.tex && t.bitcast_twin_fmt == target_format) return t.bitcast_twin.tex;
     for (const auto& eb : t.extra_bitcast_twins)
         if (eb.fmt == target_format && eb.slot.tex) return eb.slot.tex;
-    if (!target_format || t.sample_count != 1 || t.geom.dimension == 0) return nullptr;
-    if (format_info(t.geom.format).bytes != format_info(target_format).bytes) return nullptr;
-    wgpu::TextureDescriptor td{};
-    td.dimension = t.geom.dimension == 2 ? wgpu::TextureDimension::e3D : wgpu::TextureDimension::e2D;
-    td.size = {t.geom.width, t.geom.height, t.geom.depth_or_layers};
-    td.format = wgpu_format(target_format);
-    td.mipLevelCount = t.geom.mips;
-    td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::CopySrc;
-    wgpu::Texture tex = device.CreateTexture(&td);
+    if (!target_format) return nullptr;
+    wgpu::Texture tex;
+    if ((target_format & kTwinTagMask) != 0) {
+        tex = create_tagged_twin(device, features, twin_helpers_for(this), id, t, target_format);
+    } else {
+        if (t.sample_count != 1 || t.geom.dimension == 0) return nullptr;
+        if (format_info(t.geom.format).bytes != format_info(target_format).bytes) return nullptr;
+        wgpu::TextureDescriptor td{};
+        td.dimension = t.geom.dimension == 2 ? wgpu::TextureDimension::e3D : wgpu::TextureDimension::e2D;
+        td.size = {t.geom.width, t.geom.height, t.geom.depth_or_layers};
+        td.format = wgpu_format(target_format);
+        td.mipLevelCount = t.geom.mips;
+        td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::CopySrc;
+        tex = device.CreateTexture(&td);
+    }
     if (!tex) return nullptr;
     if (!t.bitcast_twin.tex) {
         t.bitcast_twin = {tex, 0};
@@ -1130,52 +1088,67 @@ wgpu::Texture NativeExecutor::Impl::bitcast_twin(uint32_t id, TextureEntry& t, u
 
 void NativeExecutor::Impl::refresh_bitcast_twins(wgpu::CommandEncoder& enc) {
     for (auto sit = bitcast_twin_sources.begin(); sit != bitcast_twin_sources.end();) {
-        auto tit = textures.find(*sit);
+        const uint32_t id = *sit;
+        auto tit = textures.find(id);
         if (tit == textures.end()) { sit = bitcast_twin_sources.erase(sit); continue; }
         ++sit;
         TextureEntry& t = tit->second;
-        TwinSlot* stale[8];
-        size_t stale_n = 0;
-        if (t.bitcast_twin.tex && t.bitcast_twin.gen != t.depth_gen) stale[stale_n++] = &t.bitcast_twin;
-        for (auto& eb : t.extra_bitcast_twins)
-            if (eb.slot.tex && eb.slot.gen != t.depth_gen && stale_n < 8) stale[stale_n++] = &eb.slot;
-        if (stale_n == 0) continue;
-        const uint32_t bpp = format_info(t.geom.format).bytes;
-        if (bpp == 0) continue;
-        const bool vol = t.geom.dimension == 2;
-        const uint32_t row0 = (t.geom.width * bpp + 255u) & ~255u;
-        const uint64_t need = uint64_t{row0} * t.geom.height;
-        if (need == 0) continue;
-        if (!bitcast_twin_scratch || bitcast_twin_scratch_bytes < need) {
-            wgpu::BufferDescriptor bd{};
-            bd.size = need;
-            bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::CopySrc;
-            bitcast_twin_scratch = device.CreateBuffer(&bd);
-            bitcast_twin_scratch_bytes = bitcast_twin_scratch ? need : 0;
-            if (!bitcast_twin_scratch) continue;
-        }
-        for (uint32_t m = 0; m < t.geom.mips; ++m) {
-            const uint32_t mw = std::max(1u, t.geom.width >> m);
-            const uint32_t mh = std::max(1u, t.geom.height >> m);
-            const uint32_t slices = vol ? std::max(1u, t.geom.depth_or_layers >> m) : t.geom.depth_or_layers;
-            const uint32_t bpr = (mw * bpp + 255u) & ~255u;
-            wgpu::TexelCopyBufferInfo bi{};
-            bi.buffer = bitcast_twin_scratch;
-            bi.layout.bytesPerRow = bpr;
-            bi.layout.rowsPerImage = mh;
-            const wgpu::Extent3D ext{mw, mh, 1u};
-            for (uint32_t l = 0; l < slices; ++l) {
-                wgpu::TexelCopyTextureInfo src{};
-                src.texture = t.texture; src.mipLevel = m; src.origin = {0, 0, l};
-                enc.CopyTextureToBuffer(&src, &bi, &ext);
-                for (size_t si = 0; si < stale_n; ++si) {
-                    wgpu::TexelCopyTextureInfo dst{};
-                    dst.texture = stale[si]->tex; dst.mipLevel = m; dst.origin = {0, 0, l};
-                    enc.CopyBufferToTexture(&bi, &dst, &ext);
+        TwinSlot* raw_stale[8];
+        size_t raw_n = 0;
+        std::pair<TwinSlot*, uint8_t> tag_stale[8];
+        size_t tag_n = 0;
+        auto enqueue = [&](TwinSlot* slot, uint8_t fmt) {
+            if (!slot->tex || slot->gen == t.depth_gen) return;
+            if ((fmt & kTwinTagMask) != 0) { if (tag_n < 8) tag_stale[tag_n++] = {slot, fmt}; }
+            else if (raw_n < 8) raw_stale[raw_n++] = slot;
+        };
+        enqueue(&t.bitcast_twin, t.bitcast_twin_fmt);
+        for (auto& eb : t.extra_bitcast_twins) enqueue(&eb.slot, eb.fmt);
+        if (raw_n > 0) {
+            const uint32_t bpp = format_info(t.geom.format).bytes;
+            const bool vol = t.geom.dimension == 2;
+            const uint32_t row0 = (t.geom.width * bpp + 255u) & ~255u;
+            const uint64_t need = uint64_t{row0} * t.geom.height;
+            if (bpp != 0 && need != 0) {
+                if (!bitcast_twin_scratch || bitcast_twin_scratch_bytes < need) {
+                    wgpu::BufferDescriptor bd{};
+                    bd.size = need;
+                    bd.usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::CopySrc;
+                    bitcast_twin_scratch = device.CreateBuffer(&bd);
+                    bitcast_twin_scratch_bytes = bitcast_twin_scratch ? need : 0;
+                }
+                if (bitcast_twin_scratch) {
+                    for (uint32_t m = 0; m < t.geom.mips; ++m) {
+                        const uint32_t mw = std::max(1u, t.geom.width >> m);
+                        const uint32_t mh = std::max(1u, t.geom.height >> m);
+                        const uint32_t slices = vol ? std::max(1u, t.geom.depth_or_layers >> m) : t.geom.depth_or_layers;
+                        const uint32_t bpr = (mw * bpp + 255u) & ~255u;
+                        wgpu::TexelCopyBufferInfo bi{};
+                        bi.buffer = bitcast_twin_scratch;
+                        bi.layout.bytesPerRow = bpr;
+                        bi.layout.rowsPerImage = mh;
+                        const wgpu::Extent3D ext{mw, mh, 1u};
+                        for (uint32_t l = 0; l < slices; ++l) {
+                            wgpu::TexelCopyTextureInfo src{};
+                            src.texture = t.texture; src.mipLevel = m; src.origin = {0, 0, l};
+                            enc.CopyTextureToBuffer(&src, &bi, &ext);
+                            for (size_t si = 0; si < raw_n; ++si) {
+                                wgpu::TexelCopyTextureInfo dst{};
+                                dst.texture = raw_stale[si]->tex; dst.mipLevel = m; dst.origin = {0, 0, l};
+                                enc.CopyBufferToTexture(&bi, &dst, &ext);
+                            }
+                        }
+                    }
+                    for (size_t si = 0; si < raw_n; ++si) { raw_stale[si]->gen = t.depth_gen; ++stats.bitcast_twin_copies; }
                 }
             }
         }
-        for (size_t si = 0; si < stale_n; ++si) { stale[si]->gen = t.depth_gen; ++stats.bitcast_twin_copies; }
+        for (size_t ti = 0; ti < tag_n; ++ti) {
+            refresh_tagged_twin(device, features, twin_helpers_for(this), enc, id, t, tag_stale[ti].second,
+                                tag_stale[ti].first->tex, bitcast_twin_scratch, bitcast_twin_scratch_bytes);
+            tag_stale[ti].first->gen = t.depth_gen;
+            ++stats.bitcast_twin_copies;
+        }
     }
 }
 

@@ -782,21 +782,23 @@ inline DepthRead pick_depth_read(uint8_t layout_sample_type, bool layout_multisa
     const bool stencil_plane = aspect == 2 || (aspect == 0 && has_stencil && layout_sample_type == 4);
     if (stencil_plane) {
         if (!has_stencil || layout_sample_type != 4) return DepthRead::Dummy;
-        if (sample_count == 1 && dimension == 1 && !layout_multisampled) return DepthRead::TwinStencilRG8;
+        if (dimension == 1 && !layout_multisampled) return DepthRead::TwinStencilRG8;
         return DepthRead::StencilDirect;
     }
     if (layout_sample_type == 4)  // depth plane through an integer view: raw stored bits
-        return sample_count == 1 && dimension == 1 ? DepthRead::TwinU32 : DepthRead::Dummy;
+        return dimension == 1 && !layout_multisampled ? DepthRead::TwinU32 : DepthRead::Dummy;
     switch (layout_sample_type) {
         case 1:
-        case 2: return DepthRead::Direct;
+            return (sample_count > 1 && !layout_multisampled && dimension == 1) ? DepthRead::TwinF32 : DepthRead::Direct;
+        case 2:
+            return (sample_count > 1 && !layout_multisampled) ? DepthRead::Dummy : DepthRead::Direct;
         case 0:
-            if (sample_count != 1 || dimension != 1) return DepthRead::Dummy;
+            if (dimension != 1 || layout_multisampled) return DepthRead::Dummy;
             return float32_filterable ? DepthRead::TwinF32 : DepthRead::TwinF16;
         default: break;  // 3: sint
     }
     // sint: the depth plane's raw value through an integer view (not defined for multisampled r32 targets)
-    if (layout_sample_type == 3 && sample_count == 1 && dimension == 1) return DepthRead::TwinS32;
+    if (layout_sample_type == 3 && dimension == 1 && !layout_multisampled) return DepthRead::TwinS32;
     return DepthRead::Dummy;
 }
 
@@ -841,9 +843,9 @@ inline std::string depth_twin_wgsl(DepthRead kind, uint8_t src_format) {
 // 2 depth, 3 sint, 4 uint; dimension: the texture's (1 = 2d).
 inline bool float_depth_twin_wanted(uint8_t layout_sample_type, bool layout_multisampled, uint8_t format,
                                     uint32_t sample_count, uint8_t dimension) {
-    if (layout_sample_type != 2 || layout_multisampled || sample_count != 1 || dimension != 1) return false;
-    return format_valid(format) && !format_is_depth_or_stencil(format) && !format_is_integer(format) &&
-           !format_is_bc(format);
+    if (layout_sample_type != 2 || layout_multisampled || dimension != 1) return false;
+    if (!format_valid(format) || format_is_depth_or_stencil(format)) return false;
+    return sample_count == 1 || !format_is_bc(format);
 }
 
 // The float -> depth twin copy shader: one fullscreen triangle per mip / layer whose fragment depth is the

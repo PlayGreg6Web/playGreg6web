@@ -915,7 +915,8 @@ void test_layout_remap() {
     // pick_depth_read(layout type, layout ms, format, aspect, samples, dim, float32_filterable)
     CHECK(pick_depth_read(0, false, 48, 0, 1, 1, true) == DepthRead::TwinF32);  // float entry, filterable r32float
     CHECK(pick_depth_read(0, false, 48, 0, 1, 1, false) == DepthRead::TwinF16);  // no float32-filterable: r16float
-    CHECK(pick_depth_read(0, false, 48, 0, 4, 1, true) == DepthRead::Dummy);  // non-ms entry vs ms texture
+    CHECK(pick_depth_read(0, false, 48, 0, 4, 1, true) == DepthRead::TwinF32 && pick_depth_read(1, false, 48, 0, 4, 1, true) == DepthRead::TwinF32 &&
+          pick_depth_read(2, false, 48, 0, 4, 1, true) == DepthRead::Dummy && pick_depth_read(4, false, 47, 2, 4, 1, true) == DepthRead::TwinStencilRG8);
     CHECK(pick_depth_read(0, true, 48, 0, 4, 1, true) == DepthRead::Direct);  // ms float entry is created unfilterable
     CHECK(pick_depth_read(1, true, 49, 1, 4, 1, false) == DepthRead::Direct &&
           pick_depth_read(2, false, 45, 0, 1, 1, false) == DepthRead::Direct);
@@ -931,13 +932,13 @@ void test_layout_remap() {
     CHECK(pick_depth_read(4, false, 48, 2, 1, 1, true) == DepthRead::Dummy);  // depth32float has no stencil plane
     CHECK(pick_depth_read(0, false, 22, 0, 1, 1, true) == DepthRead::Dummy &&
           pick_depth_read(0, false, 48, 0, 1, 2, true) == DepthRead::Dummy);
-    // float_depth_twin_wanted(layout type, layout ms, format, samples, dim): a depth entry meets a float colour texture
+    // float_depth_twin_wanted: depth entry meets non-depth 2D texture (float/norm16/BC/int, single-sample or non-BC MSAA)
     CHECK(float_depth_twin_wanted(2, false, 16, 1, 1) && float_depth_twin_wanted(2, false, 9, 1, 1) &&
-          float_depth_twin_wanted(2, false, 5, 1, 1));  // r32float, r16float, r16unorm
-    CHECK(!float_depth_twin_wanted(0, false, 16, 1, 1) && !float_depth_twin_wanted(1, false, 16, 1, 1));  // float entries
-    CHECK(!float_depth_twin_wanted(2, false, 48, 1, 1) && !float_depth_twin_wanted(2, false, 14, 1, 1) &&
-          !float_depth_twin_wanted(2, false, 50, 1, 1));  // depth32float (direct), r32uint, bc1
-    CHECK(!float_depth_twin_wanted(2, true, 16, 4, 1) && !float_depth_twin_wanted(2, false, 16, 4, 1) &&
+          float_depth_twin_wanted(2, false, 5, 1, 1) && float_depth_twin_wanted(2, false, 14, 1, 1) &&
+          float_depth_twin_wanted(2, false, 50, 1, 1) && float_depth_twin_wanted(2, false, 16, 4, 1));
+    CHECK(!float_depth_twin_wanted(0, false, 16, 1, 1) && !float_depth_twin_wanted(1, false, 16, 1, 1) &&
+          !float_depth_twin_wanted(2, false, 48, 1, 1) && !float_depth_twin_wanted(2, false, 44, 1, 1) &&
+          !float_depth_twin_wanted(2, true, 16, 4, 1) && !float_depth_twin_wanted(2, false, 50, 4, 1) &&
           !float_depth_twin_wanted(2, false, 16, 1, 2) && !float_depth_twin_wanted(2, false, 0, 1, 1));
     CHECK(std::string(float_depth_twin_wgsl()).find("@builtin(frag_depth) f32") != std::string::npos &&
           std::string(float_depth_twin_wgsl()).find("texture_2d<f32>") != std::string::npos);
@@ -1979,6 +1980,11 @@ void test_view_alias_model() {
     CHECK(f.fit == ViewFit::Unfixable);
     f = fit_view_to_entry(0, 1, 0, 0, 0, 6);  // nor of a 1d one
     CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(1, 6, 2, 0, 1, 5);  // 1-layer 2d view over 6-layer texture -> cube-array of 6
+    CHECK(f.fit == ViewFit::Coerced && f.dim == 5 && f.layer_count == 6);
+    CHECK(needs_cube_twin(1, 64, 64, 1, 1, 0, 4) && needs_cube_twin(1, 64, 64, 3, 1, 0, 4) && needs_cube_twin(1, 64, 64, 1, 1, 0, 5) &&
+          needs_cube_twin(1, 64, 32, 6, 1, 0, 4) && needs_cube_twin(1, 64, 64, 6, 1, 2, 4) && !needs_cube_twin(1, 64, 64, 6, 1, 0, 4) &&
+          !needs_cube_twin(2, 64, 64, 1, 1, 0, 4) && !needs_cube_twin(1, 64, 64, 1, 4, 0, 4) && !needs_cube_twin(1, 64, 64, 1, 1, 0, 2));
     f = fit_view_to_entry(0, 1, 0, 0, 0, 1);  // 1d entries are not constrained
     CHECK(f.fit == ViewFit::Same);
 
@@ -2106,22 +2112,11 @@ void test_view_alias_model() {
 
 void test_binding_fit() {
     // whole 128 KiB uniform buffer -> cut to 64 KiB; a 1 KiB range stays as is
-    BufferBindingFit f = fit_buffer_binding(false, 131072, 0, 0, 0, 65536);
-    CHECK(f.ok && f.size == 65536 && f.clamped);
-    f = fit_buffer_binding(false, 131072, 256, 1024, 0, 65536);
-    CHECK(f.ok && f.size == 1024 && !f.clamped);
-    // requested past the end -> the remainder; offset past the end -> no fit
-    f = fit_buffer_binding(false, 4096, 3840, 1024, 0, 65536);
-    CHECK(f.ok && f.size == 256);
-    CHECK(!fit_buffer_binding(false, 4096, 4096, 0, 0, 65536).ok);
-    // storage: a multiple of 4
-    f = fit_buffer_binding(true, 1030, 0, 0, 0, 1u << 27);
-    CHECK(f.ok && f.size == 1028 && f.clamped);
-    CHECK(!fit_buffer_binding(true, 2, 0, 0, 0, 1u << 27).ok);
-    // under minBindingSize: grown when the buffer has room, else no fit
-    f = fit_buffer_binding(false, 4096, 0, 64, 256, 65536);
-    CHECK(f.ok && f.size == 256 && f.extended && !f.padded);
-    CHECK(!fit_buffer_binding(false, 128, 0, 0, 256, 65536).ok);
+    BufferBindingFit f = fit_buffer_binding(false, 131072, 0, 0, 0, 65536); CHECK(f.ok && f.size == 65536 && f.clamped);
+    f = fit_buffer_binding(false, 131072, 256, 1024, 0, 65536); CHECK(f.ok && f.size == 1024 && !f.clamped);
+    f = fit_buffer_binding(false, 4096, 3840, 1024, 0, 65536); CHECK(f.ok && f.size == 256 && !fit_buffer_binding(false, 4096, 4096, 0, 0, 65536).ok);
+    f = fit_buffer_binding(true, 1030, 0, 0, 0, 1u << 27); CHECK(f.ok && f.size == 1028 && f.clamped && !fit_buffer_binding(true, 2, 0, 0, 0, 1u << 27).ok);
+    f = fit_buffer_binding(false, 4096, 0, 64, 256, 65536); CHECK(f.ok && f.size == 256 && f.extended && !f.padded && !fit_buffer_binding(false, 128, 0, 0, 256, 65536).ok);
     // ... with allow_pad (the remap of a compacted stage's block): a zero-padded twin of min bytes holding
     // the rest of the buffer, the copy in whole words
     f = fit_buffer_binding(false, 128, 0, 0, 256, 65536, true);
@@ -2146,21 +2141,13 @@ void test_binding_fit() {
     f = fit_buffer_binding(false, 0, 0, 0, 0, 65536);
     CHECK(f.ok && f.size == 0);
     // integer formats vs sample types (0 float, 1 unfilterable, 2 depth, 3 sint, 4 uint)
-    CHECK(integer_sample_type_mismatch(0, 14));   // r32uint on float
-    CHECK(integer_sample_type_mismatch(1, 15));   // r32sint on unfilterable-float
-    CHECK(!integer_sample_type_mismatch(4, 14));  // r32uint on uint
-    CHECK(integer_sample_type_mismatch(3, 14));   // r32uint on sint
-    CHECK(integer_sample_type_mismatch(4, 22));   // rgba8unorm on uint
-    CHECK(!integer_sample_type_mismatch(0, 22));  // rgba8unorm on float
-    CHECK(!integer_sample_type_mismatch(1, 16));  // r32float on unfilterable-float
+    CHECK(integer_sample_type_mismatch(0, 14) && integer_sample_type_mismatch(1, 15) && !integer_sample_type_mismatch(4, 14));
+    CHECK(integer_sample_type_mismatch(3, 14) && integer_sample_type_mismatch(4, 22) && !integer_sample_type_mismatch(0, 22) && !integer_sample_type_mismatch(1, 16));
     // unfilterable-float-only views on a float entry: norm16 always, float32 without float32-filterable
-    CHECK(unfilterable_float_mismatch(0, format_code_by_name("rg16unorm"), true));
-    CHECK(unfilterable_float_mismatch(0, format_code_by_name("r16snorm"), true));
-    CHECK(unfilterable_float_mismatch(0, format_code_by_name("rgba16unorm"), false));
-    CHECK(!unfilterable_float_mismatch(1, format_code_by_name("rg16unorm"), true));  // unfilterable entry takes it
-    CHECK(!unfilterable_float_mismatch(0, 22, true));                                   // rgba8unorm
-    CHECK(!unfilterable_float_mismatch(0, format_code_by_name("depth16unorm"), true));  // depth: pick_depth_read
-    CHECK(unfilterable_float_mismatch(0, 16, false) && !unfilterable_float_mismatch(0, 16, true));  // r32float
+    CHECK(unfilterable_float_mismatch(0, format_code_by_name("rg16unorm"), true) && unfilterable_float_mismatch(0, format_code_by_name("r16snorm"), true));
+    CHECK(unfilterable_float_mismatch(0, format_code_by_name("rgba16unorm"), false) && !unfilterable_float_mismatch(1, format_code_by_name("rg16unorm"), true));
+    CHECK(!unfilterable_float_mismatch(0, 22, true) && !unfilterable_float_mismatch(0, format_code_by_name("depth16unorm"), true));
+    CHECK(unfilterable_float_mismatch(0, 16, false) && !unfilterable_float_mismatch(0, 16, true));
     CHECK(norm16_components(format_code_by_name("r16snorm")) == 1 && norm16_components(format_code_by_name("rg16unorm")) == 2 &&
           norm16_components(format_code_by_name("rgba16unorm")) == 4 && norm16_components(22) == 0 && norm16_components(16) == 0);
     // bit-exact reinterpret twin target formats (8-bit/10a2 uint/sint->unorm/snorm, explicit SRV view_format, same-bpp uint/sint)
@@ -2172,6 +2159,10 @@ void test_binding_fit() {
     CHECK(cross_type_view_needs_bitcast_twin(14, 16) && !cross_type_view_needs_bitcast_twin(14, 14) && !cross_type_view_needs_bitcast_twin(22, 23) && bitcast_twin_target_format(16, 4) == 14 && bitcast_twin_target_format(16, 3) == 15 && bitcast_twin_target_format(22, 4) == 14);
     CHECK(bitcast_twin_target_format(22, 3) == 15 && bitcast_twin_target_format(14, 3) == 15 && bitcast_twin_target_format(15, 4) == 14 && bitcast_twin_target_format(9, 4) == 7 && bitcast_twin_target_format(1, 4) == 3 && bitcast_twin_target_format(40, 4) == 33);
     CHECK(bitcast_twin_target_format(43, 4) == 41 && bitcast_twin_target_format(48, 4) == 0 && bitcast_twin_target_format(50, 4) == 0 && bitcast_twin_target_format(14, 2, 14, true) == 0 && bitcast_twin_target_format(33, 0, 33, false) == 0);
+    CHECK(bitcast_twin_target_format(7, 1, 5, false, true) == 5 && bitcast_twin_target_format(7, 1, 5, false, false) == 0 && norm16_cross_type_target_format(7, 0, 5, true) == 5 && norm16_cross_type_target_format(7, 1, 5, false) == 5 && norm16_cross_type_target_format(7, 1, 5, true) == 0 && norm16_cross_type_target_format(39, 0, 37, true) == 37 && norm16_cross_type_target_format(7, 0, 0, true) == 0);
+    CHECK(norm16_twin_format_code(5, true) == 16 && norm16_twin_format_code(5, false) == 9 && norm16_twin_format_code(17, true) == 35 && norm16_twin_format_code(37, false) == 40);
+    CHECK(float_depth_twin_wgsl_for(14, 1).find("bitcast<f32>(v)") != std::string::npos && float_depth_twin_wgsl_for(49, 4).find("texture_depth_multisampled_2d") != std::string::npos && depth_twin_ms_wgsl(DepthRead::TwinStencilRG8, 49).find("texture_multisampled_2d<u32>") != std::string::npos);
+    CHECK(norm16_convert_wgsl(7, 6, false).find("bitcast<vec4i>") != std::string::npos && stencil_convert_wgsl(20, false).find("vec2i(s, s)") != std::string::npos && cube_blit_wgsl(44, 10).find("vec4f(f, f, 0.0, 1.0)") != std::string::npos);
 }
 
 void test_device_error_kinds() {

@@ -2362,6 +2362,99 @@ struct PsOut { @location(0) c: vec4<f32>, @builtin(frag_depth) d: f32 }
         CHECK(std::abs(d5 - 0.75f) < 0.01f);
     }
 }
+
+// End-to-end Dawn/WARP test: 2D->Cube twins, r16uint/r16unorm convert twin, r32uint->depth & stencil->float twins.
+void test_zero_dummy_twins_cube_norm16_depth(int* skip) {
+    std::printf("-- zero-dummy twins: 2d->cube, r16uint/r16unorm, r32uint->depth, stencil->float\n");
+    ExecutorOptions opt; opt.width = 16; opt.height = 16; opt.force_fallback_adapter = true;
+    NativeExecutor::CreateStatus st_c; std::string err;
+    auto ex = NativeExecutor::create(opt, &st_c, &err);
+    if (!ex) { *skip = 1; return; }
+    gpu::CommandEncoder f; f.begin_frame();
+    auto mk_tex = [&](uint32_t id, uint32_t w, uint32_t h, uint8_t fmt, uint32_t usage) {
+        GpuCreateTexture2Payload ct{};
+        ct.id = id; ct.width = w; ct.height = h; ct.depth_or_layers = 1; ct.mip_levels = 1; ct.sample_count = 1;
+        ct.dimension = static_cast<uint8_t>(GpuTextureDimension::Dim2D); ct.format = fmt; ct.usage_flags = usage;
+        emit(f, GpuOpcode::CreateTexture2, bytes_of(ct));
+    };
+    const uint32_t kSampDst = GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst;
+    mk_tex(940, 4, 4, 22, kSampDst); mk_tex(941, 4, 2, 22, kSampDst);
+    mk_tex(942, 2, 2, 7, kSampDst); mk_tex(943, 2, 2, 14, kSampDst);
+    mk_tex(944, 2, 2, 49, GpuTextureUsage::RenderAttachment | GpuTextureUsage::TextureBinding);
+    std::vector<uint8_t> sq_px(64), ns_px(32);
+    for (size_t i = 0; i < 64; i += 4) { sq_px[i] = 64; sq_px[i + 1] = 128; sq_px[i + 2] = 192; sq_px[i + 3] = 255; }
+    for (size_t i = 0; i < 32; i += 4) { ns_px[i] = 32; ns_px[i + 1] = 96; ns_px[i + 2] = 160; ns_px[i + 3] = 255; }
+    f.write_texture(940, 0, 0, 0, 0, 4, 4, 1, 16, 4, sq_px.data(), 64);
+    f.write_texture(941, 0, 0, 0, 0, 4, 2, 1, 16, 2, ns_px.data(), 32);
+    const uint16_t u16_px[4] = {0x8000u, 0x8000u, 0x8000u, 0x8000u};
+    f.write_texture(942, 0, 0, 0, 0, 2, 2, 1, 4, 2, u16_px, sizeof u16_px);
+    const uint32_t d_bits[4] = {0x3E800000u, 0x3E800000u, 0x3E800000u, 0x3E800000u};
+    f.write_texture(943, 0, 0, 0, 0, 2, 2, 1, 8, 2, d_bits, sizeof d_bits);
+    GpuBeginRenderPassPayload cl{};
+    cl.depth_stencil.texture_id = 944; cl.depth_stencil.depth_load_op = 2; cl.depth_stencil.depth_store_op = 1;
+    cl.depth_stencil.depth_clear_value = 0.5f; cl.depth_stencil.stencil_load_op = 2; cl.depth_stencil.stencil_store_op = 1;
+    cl.depth_stencil.stencil_clear_value = 128u; cl.depth_stencil.view.format = 49; cl.depth_stencil.view.dimension = 2;
+    cl.depth_stencil.view.mip_level_count = 1; cl.depth_stencil.view.array_layer_count = 1;
+    emit(f, GpuOpcode::BeginRenderPass, bytes_of(cl)); emit(f, GpuOpcode::EndRenderPass, {});
+    GpuCreateSampler2Payload sp{}; sp.id = 945; sp.mag_filter = 1; sp.min_filter = 1; sp.mipmap_filter = 1; sp.max_anisotropy = 1;
+    emit(f, GpuOpcode::CreateSampler2, bytes_of(sp));
+    f.create_buffer(946, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 32);
+    f.create_shader_module(947, GpuShaderStage::Compute, R"(
+@group(0) @binding(0) var c_sq: texture_cube<f32>; @group(0) @binding(1) var c_ns: texture_cube<f32>;
+@group(0) @binding(2) var n16: texture_2d<f32>; @group(0) @binding(3) var d_u32: texture_depth_2d;
+@group(0) @binding(4) var st_f: texture_2d<f32>; @group(0) @binding(5) var smp: sampler;
+@group(0) @binding(6) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(1) fn cs_main() {
+    let a = textureSampleLevel(c_sq, smp, vec3f(1.0, 0.0, 0.0), 0.0);
+    let b = textureSampleLevel(c_ns, smp, vec3f(0.0, -1.0, 0.0), 0.0);
+    let n = textureSampleLevel(n16, smp, vec2f(0.5, 0.5), 0.0);
+    out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.z;
+    out[4] = n.x; out[5] = textureLoad(d_u32, vec2i(0, 0), 0); out[6] = textureLoad(st_f, vec2i(0, 0), 0).y;
+}
+)");
+    auto tle = [](uint32_t b, GpuTextureSampleType st, GpuTextureViewDimension vd) {
+        GpuBindGroupLayoutEntry e{};
+        e.binding = b; e.visibility = GpuShaderStageBits::Compute; e.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+        e.binding_type = static_cast<uint8_t>(st); e.view_dimension = static_cast<uint8_t>(vd); return e;
+    };
+    GpuBindGroupLayoutEntry sle{};
+    sle.binding = 5; sle.visibility = GpuShaderStageBits::Compute; sle.type = static_cast<uint8_t>(GpuBindingLayoutType::Sampler);
+    sle.binding_type = static_cast<uint8_t>(GpuSamplerBindingType::Filtering);
+    create_layouts(f, 948, 949, {
+        tle(0, GpuTextureSampleType::Float, GpuTextureViewDimension::Cube),
+        tle(1, GpuTextureSampleType::Float, GpuTextureViewDimension::Cube),
+        tle(2, GpuTextureSampleType::Float, GpuTextureViewDimension::Dim2D),
+        tle(3, GpuTextureSampleType::Depth, GpuTextureViewDimension::Dim2D),
+        tle(4, GpuTextureSampleType::Float, GpuTextureViewDimension::Dim2D),
+        sle, layout_entry(6, GpuShaderStageBits::Compute, static_cast<uint8_t>(GpuBufferBindingType::Storage))});
+    compute_pipeline(f, 950, 947, 949);
+    auto te = [](uint32_t b, uint32_t id, uint8_t fmt, uint8_t asp = 0) {
+        GpuBindGroupEntry2 e{}; e.binding = b; e.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+        e.resource_id = id; e.view.format = fmt; e.view.dimension = 2; e.view.aspect = asp; return e;
+    };
+    std::vector<uint8_t> bgv;
+    append(bgv, GpuCreateBindGroup2Payload{951, 948, 7, 0});
+    append(bgv, te(0, 940, 22)); append(bgv, te(1, 941, 22)); append(bgv, te(2, 942, 5));
+    append(bgv, te(3, 943, 14)); append(bgv, te(4, 944, 49, 2));
+    GpuBindGroupEntry2 se{}; se.binding = 5; se.resource_type = static_cast<uint32_t>(GpuBindResourceType::Sampler); se.resource_id = 945;
+    GpuBindGroupEntry2 be{}; be.binding = 6; be.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer); be.resource_id = 946;
+    append(bgv, se); append(bgv, be);
+    emit(f, GpuOpcode::CreateBindGroup2, bgv);
+    f.set_compute_pipeline(950); set_bind_group2(f, 951); f.dispatch_compute(1, 1, 1);
+    f.present();
+    CHECK(ex->execute(f.data(), f.size()) == 1u);
+    ex->wait_idle(); ex->poll();
+    const ExecutorStats st = ex->stats();
+    CHECK(st.device_errors == 0 && st.view_dim_unfixable == 0 && st.bind_group_sample_type_dummies == 0 && st.bind_group_depth_layout_dummies == 0);
+    std::vector<uint8_t> raw;
+    CHECK(ex->read_buffer(946, 0, 28, &raw, &err) && raw.size() == 28);
+    if (raw.size() == 28) {
+        float v[7]; std::memcpy(v, raw.data(), sizeof v);
+        CHECK(std::abs(v[0] - 64.0f / 255.0f) < 0.01f && std::abs(v[1] - 128.0f / 255.0f) < 0.01f);
+        CHECK(std::abs(v[2] - 32.0f / 255.0f) < 0.01f && std::abs(v[3] - 160.0f / 255.0f) < 0.01f);
+        CHECK(std::abs(v[4] - 32768.0f / 65535.0f) < 0.005f && std::abs(v[5] - 0.25f) < 0.005f && std::abs(v[6] - 128.0f / 255.0f) < 0.01f);
+    }
+}
 }  // namespace
 
 int main() {
@@ -2384,6 +2477,7 @@ int main() {
     if (!skip) test_multi_format_bitcast_twins_same_texture(&skip);
     if (!skip) test_f16_interp_pre_rasterization_unpack(&skip);
     if (!skip) test_depth_proxy_preserves_full_color_viewport(&skip);
+    if (!skip) test_zero_dummy_twins_cube_norm16_depth(&skip);
     std::error_code ec;
     std::filesystem::remove(kPack, ec);
     if (skip) return 77;

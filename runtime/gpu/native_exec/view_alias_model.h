@@ -60,11 +60,24 @@ inline EntryViewFit fit_view_to_entry(uint8_t tex_dim, uint32_t tex_layers, uint
             r.layer_count = 6;
             break;
         case 5:
-            if (want < 6) { r.fit = ViewFit::Unfixable; return r; }
-            r.layer_count = want / 6 * 6;
+            if (avail < 6) { r.fit = ViewFit::Unfixable; return r; }
+            r.layer_count = (want >= 6 ? want : avail) / 6 * 6;
             break;
     }
     return r;
+}
+
+// Whether a single-sample 2D texture bound to a sampled Cube (4) or CubeArray (5) layout entry
+// cannot create a valid WebGPU cube view directly (fewer than 6 available layers, or non-square
+// extent width != height) and must instead bind through a 6-layer square Cube twin copying
+// available slices (clamped) across all mip levels.
+inline bool needs_cube_twin(uint8_t tex_dim, uint32_t width, uint32_t height, uint32_t tex_layers,
+                            uint32_t sample_count, uint32_t base_layer, uint8_t entry_dim) {
+    if (tex_dim != 1 || sample_count != 1 || (entry_dim != 4 && entry_dim != 5)) return false;
+    if (width == 0 || height == 0) return false;
+    const uint32_t avail = tex_layers > base_layer ? tex_layers - base_layer : 0;
+    if (avail == 0) return false;
+    return avail < 6 || width != height;
 }
 
 // A view's subresource range must lie inside the texture it is created on (Dawn: "Texture view array layer

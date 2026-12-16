@@ -2,6 +2,7 @@
 #include "gpu/cube_array_heap.h"
 #include "gpu/native_exec/cube_array_pack.h"
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/twin_refresh_helpers.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -726,110 +727,145 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
             const GpuTextureViewDesc* vd = &ev;
             if (tp) {
                 TextureEntry& t = *tp;
-                // The view must have the layout entry's viewDimension (Dawn: "Dimension (CubeArray) ... doesn't
-                // match the expected dimension"): a cube-array view of a BC texture meeting a 2d entry becomes a
-                // single-slice 2d view, a cube view meeting a 2d-array entry a 2d-array view, ... (cached per
-                // texture / dimension / range by texture_view).
-                // No view of the texture has the entry's dimension (a volume meeting a texture_2d entry, a cube
-                // entry over < 6 layers): the entry's dummy, so the group (and its draws) stay valid.
+                // Fit view dimension to layout entry (coerce when possible; 2D -> Cube/CubeArray via cube twin).
                 bool dim_unfixable = false;
-                if (!kind_mismatch && le && (le->kind == 2 || le->kind == 3) && !t.promoted_1d) {
+                bool use_cube_twin = false;
+                if (!kind_mismatch && le && (le->kind == 2 || le->kind == 3)) {
                     const uint8_t entry_dim = le->kind == 3 && (le->view_dim == 4 || le->view_dim == 5) ? 3 : le->view_dim;
-                    const EntryViewFit vf = fit_view_to_entry(t.geom.dimension, t.geom.depth_or_layers, ev.dimension,
-                                                              ev.base_array_layer, ev.array_layer_count, entry_dim);
-                    if (vf.fit == ViewFit::Coerced) {
-                        ev.dimension = vf.dim;
-                        ev.base_array_layer = vf.base_layer;
-                        ev.array_layer_count = vf.layer_count;
-                        ++stats.view_dim_coerced;
-                    } else if (vf.fit == ViewFit::Unfixable) {
-                        ++stats.view_dim_unfixable;
-                        dim_unfixable = true;
-                        view_dim_dummied = true;
-                        const uint8_t tex_vdim = t.geom.dimension == 2 ? 6
-                                                 : ev.dimension ? ev.dimension
-                                                 : t.geom.dimension == 0 ? 1
-                                                 : t.geom.depth_or_layers > 1 ? 3 : 2;
-                        const std::string kind = std::string(reflect::view_dim_name(tex_vdim)) + "->" + reflect::view_dim_name(entry_dim);
-                        if (stats.view_dim_unfixable_kinds.size() < 16 || stats.view_dim_unfixable_kinds.count(kind))
-                            ++stats.view_dim_unfixable_kinds[kind];
+                    if (le->kind == 2 && needs_cube_twin(t.geom.dimension, t.geom.width, t.geom.height,
+                                                         t.geom.depth_or_layers, t.sample_count, ev.base_array_layer,
+                                                         entry_dim)) {
+                        use_cube_twin = true;
+                    } else if (!t.promoted_1d) {
+                        const EntryViewFit vf = fit_view_to_entry(t.geom.dimension, t.geom.depth_or_layers, ev.dimension,
+                                                                  ev.base_array_layer, ev.array_layer_count, entry_dim);
+                        if (vf.fit == ViewFit::Coerced) {
+                            ev.dimension = vf.dim; ev.base_array_layer = vf.base_layer; ev.array_layer_count = vf.layer_count;
+                            ++stats.view_dim_coerced;
+                        } else if (vf.fit == ViewFit::Unfixable) {
+                            ++stats.view_dim_unfixable;
+                            dim_unfixable = true;
+                            view_dim_dummied = true;
+                            const uint8_t tex_vdim = t.geom.dimension == 2 ? 6 : ev.dimension ? ev.dimension
+                                                     : t.geom.dimension == 0 ? 1 : t.geom.depth_or_layers > 1 ? 3 : 2;
+                            const std::string kind =
+                                std::string(reflect::view_dim_name(tex_vdim)) + "->" + reflect::view_dim_name(entry_dim);
+                            if (stats.view_dim_unfixable_kinds.size() < 16 || stats.view_dim_unfixable_kinds.count(kind))
+                                ++stats.view_dim_unfixable_kinds[kind];
+                        }
                     }
                 }
                 bool range_unfixable = false;
                 if (!kind_mismatch && !dim_unfixable && le && (le->kind == 2 || le->kind == 3)) {
-                    uint8_t rdim = ev.dimension;
-                    uint32_t rbm = ev.base_mip_level, rmc = ev.mip_level_count;
-                    uint32_t rbl = ev.base_array_layer, rlc = ev.array_layer_count;
-                    if (rdim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) {
-                        rdim = 2;
-                        rbl = 0;
-                        rlc = 1;
-                        if (t.promoted_1d || t.geom.mips == 1) { rbm = 0; rmc = 1; }
-                    }
-                    if (fit_view_range(t.geom.dimension, t.geom.depth_or_layers, t.geom.mips, rdim, rbm, rmc, rbl, rlc)
-                            .fit == RangeFit::Unfixable) {
-                        ++stats.view_range_unfixable;
-                        range_unfixable = true;
+                    if (use_cube_twin) {
+                        if (ev.base_mip_level >= std::max(1u, t.geom.mips) ||
+                            ev.base_array_layer >= std::max(1u, t.geom.depth_or_layers)) {
+                            ++stats.view_range_unfixable;
+                            range_unfixable = true;
+                        }
+                    } else {
+                        uint8_t rdim = ev.dimension;
+                        uint32_t rbm = ev.base_mip_level, rmc = ev.mip_level_count, rbl = ev.base_array_layer, rlc = ev.array_layer_count;
+                        if (rdim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) {
+                            rdim = 2; rbl = 0; rlc = 1;
+                            if (t.promoted_1d || t.geom.mips == 1) { rbm = 0; rmc = 1; }
+                        }
+                        if (fit_view_range(t.geom.dimension, t.geom.depth_or_layers, t.geom.mips, rdim, rbm, rmc, rbl, rlc).fit ==
+                            RangeFit::Unfixable) {
+                            ++stats.view_range_unfixable;
+                            range_unfixable = true;
+                        }
                     }
                 }
                 uint8_t tex_format = ev.format ? ev.format : t.geom.format;
-                uint8_t rec_format = 0;  // the descriptor's textureFormat (0 = unknown)
                 if (ev.format && t.bc3d_fallback && format_is_bc(ev.format)) tex_format = t.geom.format;
-                rec_format = tex_format;
+                if (format_is_depth(t.geom.format) && ev.format && !format_is_depth(ev.format)) {
+                    if (ev.format == 44u) ev.aspect = 2;
+                    tex_format = t.geom.format;
+                }
+                if (format_is_depth(tex_format) && ev.aspect == 2 && !(tex_format == 47u || tex_format == 49u)) ev.aspect = 1;
+                uint8_t rec_format = tex_format;
+                bool single_sample_twin = false;
+                auto bind_float_depth_twin = [&]() -> bool {
+                    if (!float_depth_twin(e.resource_id, t)) return false;
+                    const wgpu::TextureViewDescriptor vd2 = twin_view_desc(t, wgpu::TextureFormat::Depth32Float, ev, "float depth twin view");
+                    pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 1u, t.float_depth_twin.tex, vd2);
+                    if (!pe.view) return false;
+                    have = true; single_sample_twin = true; ++stats.float_depth_twin_binds;
+                    desc->read_texs.push_back(e.resource_id);
+                    return true;
+                };
+                auto bind_stencil_twin = [&](uint8_t sf, bool as_depth) -> bool {
+                    wgpu::Texture bt = bitcast_twin(e.resource_id, t, static_cast<uint8_t>(kStencilConvertTag | sf));
+                    if (!bt) return false;
+                    const wgpu::TextureViewDescriptor vd2 = twin_view_desc(t, wgpu_format(sf), ev, "stencil convert twin view");
+                    pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 3u, bt, vd2);
+                    if (!pe.view) return false;
+                    have = true; single_sample_twin = true;
+                    if (as_depth) { ++stats.float_depth_twin_binds; }
+                    else { rec_real = true; rec_format = sf; rh.view = pe.view; ++stats.depth_stencil_direct_binds; }
+                    desc->read_texs.push_back(e.resource_id);
+                    return true;
+                };
                 if (range_unfixable) {
                     use_dummy(*le);
+                } else if (use_cube_twin && le && le->kind == 2 && tex_format) {
+                    uint8_t cube_mode = 0;
+                    const uint8_t cf = pick_cube_twin_target(t, ev, le->subtype, features.float32_filterable, features.tier1, &cube_mode);
+                    const uint8_t tagged = cf ? static_cast<uint8_t>(kCubeTwinTag | cf) : 0u;
+                    if (tagged) twin_helpers_for(this).note_cube_meta(e.resource_id, tagged, ev.base_array_layer, cube_mode);
+                    if (wgpu::Texture bt = tagged ? bitcast_twin(e.resource_id, t, tagged) : nullptr) {
+                        const wgpu::TextureViewDescriptor vd2 = cube_twin_view_desc(t, cf, ev, le->view_dim);
+                        pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 3u, bt, vd2);
+                        have = static_cast<bool>(pe.view);
+                        if (have) { rec_real = true; rec_format = cf; rh.view = pe.view; ev.dimension = le->view_dim; ++stats.view_dim_coerced; desc->read_texs.push_back(e.resource_id); }
+                    }
+                    if (!have) {
+                        if (integer_sample_type_mismatch(le->subtype, tex_format)) { ++stats.bind_group_sample_type_dummies; st_dummies.push_back(SampleTypeDummy{e.binding, tex_format}); }
+                        else { ++stats.view_dim_unfixable; view_dim_dummied = true; }
+                        use_dummy(*le);
+                    }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 3 && tex_format) {
                     const StorageResolution sr = resolve_storage_format(tex_format, features);
-                    if (!sr.supported || !sr.storage_format) {
-                        use_dummy(*le);
-                    } else if (sr.linear_sibling) {
-                        GpuTextureViewDesc lv = ev;
-                        lv.format = sr.storage_format;
-                        lv.mip_level_count = 1;
+                    if (!sr.supported || !sr.storage_format) { use_dummy(*le); }
+                    else if (sr.linear_sibling) {
+                        GpuTextureViewDesc lv = ev; lv.format = sr.storage_format; lv.mip_level_count = 1;
                         pe.view = texture_view(t, &lv);
                         have = static_cast<bool>(pe.view);
-                        if (!have) use_dummy(*le);
-                        else { rec_real = true; rec_format = sr.storage_format; rh.view = pe.view; }
+                        if (!have) use_dummy(*le); else { rec_real = true; rec_format = sr.storage_format; rh.view = pe.view; }
                     } else {
-                        GpuTextureViewDesc sv = ev;
-                        sv.mip_level_count = 1;
+                        GpuTextureViewDesc sv = ev; sv.mip_level_count = 1;
                         pe.view = texture_view(t, ev.mip_level_count == 1 ? vd : &sv);
                         have = static_cast<bool>(pe.view);
                         if (have) { rec_real = true; rh.view = pe.view; }
                     }
                     if (have && rec_real)
-                        tex_use(t, e.view, true, le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite,
-                                rec_format);
+                        tex_use(t, e.view, true, le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite, rec_format);
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && le->subtype <= 1 &&
                            t.geom.format == 14u && ev.format == 29u && rgb9e5_twin(e.resource_id, t)) {
-                    // Xbox R32_UINT texture sampled as R9G9B9E5_SHAREDEXP (sky cubemap / volumetric 3D):
-                    // read the lossless rgba16float unpacked twin instead of a zero dummy (#3380).
-                    const wgpu::TextureViewDescriptor vd2 =
-                        twin_view_desc(t, wgpu::TextureFormat::RGBA16Float, ev, "rgb9e5 twin view");
+                    const wgpu::TextureViewDescriptor vd2 = twin_view_desc(t, wgpu::TextureFormat::RGBA16Float, ev, "rgb9e5 twin view");
                     pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 2u, t.rgb9e5_twin.tex, vd2);
                     have = static_cast<bool>(pe.view);
-                    if (have) {
-                        rec_real = true;
-                        rec_format = 40u;  // Rgba16Float (filterable float)
-                        rh.view = pe.view;
-                        ++stats.rgb9e5_twin_binds;
-                        desc->read_texs.push_back(e.resource_id);
-                    } else {
-                        use_dummy(*le);
-                    }
-                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
+                    if (have) { rec_real = true; rec_format = 40u; rh.view = pe.view; ++stats.rgb9e5_twin_binds; desc->read_texs.push_back(e.resource_id); }
+                    else use_dummy(*le);
+                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && le->subtype != 2 && tex_format &&
                            (integer_sample_type_mismatch(le->subtype, tex_format) ||
                             cross_type_view_needs_bitcast_twin(t.geom.format, ev.format))) {
-                    const uint8_t bt_fmt = bitcast_twin_target_format(t.geom.format, le->subtype, ev.format, features.float32_filterable);
-                    if (wgpu::Texture bt = bt_fmt ? bitcast_twin(e.resource_id, t, bt_fmt) : nullptr) {
-                        const wgpu::TextureViewDescriptor vd2 =
-                            twin_view_desc(t, wgpu_format(bt_fmt), ev, "bitcast twin view");
-                        pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 3u, bt, vd2);
-                        have = static_cast<bool>(pe.view);
-                        if (have) {
-                            rec_real = true; rec_format = bt_fmt; rh.view = pe.view;
-                            ++stats.bitcast_twin_binds;
-                            desc->read_texs.push_back(e.resource_id);
+                    uint8_t bt_tag = 0, view_fmt_code = 0;
+                    if (t.geom.format == 44u && !le->multisampled && (le->subtype <= 1u || le->subtype == 3u)) {
+                        bind_stencil_twin(le->subtype == 3u ? 20u : 10u, false);
+                    } else {
+                        if (const uint8_t bt_fmt = bitcast_twin_target_format(t.geom.format, le->subtype, ev.format, features.float32_filterable, features.tier1)) {
+                            bt_tag = bt_fmt; view_fmt_code = bt_fmt;
+                        } else if (const uint8_t n16 = norm16_cross_type_target_format(t.geom.format, le->subtype, ev.format, features.tier1)) {
+                            bt_tag = static_cast<uint8_t>(kNorm16ConvertTag | n16);
+                            view_fmt_code = norm16_twin_format_code(n16, features.float32_filterable);
+                        }
+                        if (wgpu::Texture bt = bt_tag ? bitcast_twin(e.resource_id, t, bt_tag) : nullptr) {
+                            const wgpu::TextureViewDescriptor vd2 = twin_view_desc(t, wgpu_format(view_fmt_code), ev, "bitcast twin view");
+                            pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 3u, bt, vd2);
+                            have = static_cast<bool>(pe.view);
+                            if (have) { rec_real = true; rec_format = view_fmt_code; rh.view = pe.view; ++stats.bitcast_twin_binds; desc->read_texs.push_back(e.resource_id); }
                         }
                     }
                     if (!have) {
@@ -840,120 +876,86 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                                          (unsigned)t.geom.dimension, (unsigned)e.view.dimension, t.geom.width, t.geom.height,
                                          t.geom.depth_or_layers, e.binding);
                         st_dummies.push_back(SampleTypeDummy{e.binding, tex_format});
-                        // The view is still recorded for the remap: an auto-layout group 0 binds it where the WGSL
-                        // declares the slot integer, and records the hint where it does not (get_remapped).
                         pe.view = texture_view(t, vd);
                         if (pe.view) {
-                            rec_real = true;
-                            rh.view = pe.view;
-                            if (t.usage & 0x8u) {
-                                tex_use(t, e.view, false, UseKind::Sampled, tex_format);
-                                remap_only_use = true;
-                            }
+                            rec_real = true; rh.view = pe.view;
+                            if (t.usage & 0x8u) { tex_use(t, e.view, false, UseKind::Sampled, tex_format); remap_only_use = true; }
                         }
                         use_dummy(*le);
                     }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                            unfilterable_float_mismatch(le->subtype, tex_format, features.float32_filterable)) {
-                    // norm16: a float copy (norm16_twin); the dummy only when no twin can exist
                     const uint32_t nc = norm16_components(tex_format);
                     if (nc != 0 && tex_format == t.geom.format && norm16_twin(e.resource_id, t)) {
-                        // ev: the view fitted to the layout entry above (the title's own range can be
-                        // longer than the texture when the entry took a single slice of it)
-                        const wgpu::TextureViewDescriptor vd2 =
-                            twin_view_desc(t, norm_twin_format(nc), ev, "norm16 twin view");
+                        const wgpu::TextureViewDescriptor vd2 = twin_view_desc(t, norm_twin_format(nc), ev, "norm16 twin view");
                         pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount), t.norm_twin.tex, vd2);
                         have = static_cast<bool>(pe.view);
-                        if (have) {
-                            ++stats.norm16_twin_binds;
-                            desc->read_texs.push_back(e.resource_id);
-                        }
+                        if (have) { ++stats.norm16_twin_binds; desc->read_texs.push_back(e.resource_id); }
                     }
                     if (!have) {
                         ++stats.bind_group_unfilterable_dummies;
                         if (nc == 0) ++stats.unfilterable_dummy_not_norm16;
                         else if (tex_format != t.geom.format) ++stats.unfilterable_dummy_view_format;
                         else ++stats.unfilterable_dummy_no_twin;
-                        if (stats.bind_group_unfilterable_dummies <= 40 && std::getenv("PG6_LOG_UNFILTERABLE"))
-                            std::fprintf(stderr, "unfilterable_dummy tex=%u texfmt=%u viewfmt=%u dim=%u vdim=%u mips=%u layers=%u samples=%u promoted1d=%d vmip=%u+%u vlayer=%u+%u\n",
-                                         e.resource_id, (unsigned)t.geom.format, (unsigned)e.view.format, (unsigned)t.geom.dimension,
-                                         (unsigned)e.view.dimension, t.geom.mips, t.geom.depth_or_layers, t.sample_count,
-                                         (int)t.promoted_1d, (unsigned)e.view.base_mip_level, (unsigned)e.view.mip_level_count,
-                                         (unsigned)e.view.base_array_layer, (unsigned)e.view.array_layer_count);
                         use_dummy(*le);
                     }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format && format_is_depth(tex_format) &&
                            pick_depth_read(le->subtype, le->multisampled, tex_format, ev.aspect,
-                                           t.sample_count, t.geom.dimension, features.float32_filterable) !=
-                               DepthRead::Direct) {
+                                           t.sample_count, t.geom.dimension, features.float32_filterable) != DepthRead::Direct) {
                     const DepthRead dr = pick_depth_read(le->subtype, le->multisampled, tex_format, ev.aspect,
                                                          t.sample_count, t.geom.dimension, features.float32_filterable);
                     if (dr == DepthRead::StencilDirect) {
-                        GpuTextureViewDesc sv = ev;
-                        sv.aspect = 2;  // the stencil plane (a uint entry); Dawn rejects an all-aspect view
+                        GpuTextureViewDesc sv = ev; sv.aspect = 2;
                         pe.view = texture_view(t, &sv);
                         have = static_cast<bool>(pe.view);
-                        if (have) {
-                            ++stats.depth_stencil_direct_binds;
-                            desc->read_texs.push_back(e.resource_id);
-                        }
+                        if (have) { ++stats.depth_stencil_direct_binds; desc->read_texs.push_back(e.resource_id); }
                     } else if (dr != DepthRead::Dummy && depth_twin(e.resource_id, t, dr)) {
                         pe.view = depth_twin_view(t, dr, ev);
                         have = static_cast<bool>(pe.view);
                         if (have) {
+                            single_sample_twin = true;
                             desc->twin_texs.push_back(e.resource_id);
-                            if (dr == DepthRead::TwinStencilRG8) {
-                                rec_real = true;
-                                rec_format = 12u;  // RG8Uint (uint sample type for remap parity)
-                                rh.view = pe.view;
-                                ++stats.depth_stencil_direct_binds;
-                            }
+                            if (dr == DepthRead::TwinStencilRG8) { rec_real = true; rec_format = 12u; rh.view = pe.view; ++stats.depth_stencil_direct_binds; }
                         }
+                    } else if (dr == DepthRead::Dummy && le->subtype == 2) {
+                        if ((t.sample_count > 1) == le->multisampled) {
+                            GpuTextureViewDesc sv = ev; sv.aspect = 1;
+                            pe.view = texture_view(t, &sv);
+                            have = static_cast<bool>(pe.view);
+                            if (have) { rec_real = true; rh.view = pe.view; }
+                        } else if (t.sample_count > 1 && !le->multisampled) { bind_float_depth_twin(); }
+                    } else if (dr == DepthRead::Dummy && ev.aspect == 2 && (tex_format == 47u || tex_format == 49u) &&
+                               !le->multisampled && (le->subtype <= 1u || le->subtype == 3u)) {
+                        bind_stencil_twin(le->subtype == 3u ? 20u : 10u, false);
                     }
                     if (!have) {
                         ++stats.bind_group_depth_layout_dummies;
-                        if (dr == DepthRead::Dummy && ev.aspect == 2 && le->subtype <= 1) {
-                            st_dummies.push_back(SampleTypeDummy{e.binding, /*r8uint=*/3u});
-                        }
+                        log_depth_layout_dummy_if_enabled(stats.bind_group_depth_layout_dummies, "depth", e.resource_id, t, e.view, ev.aspect, le->subtype, le->multisampled, e.binding);
+                        if (dr == DepthRead::Dummy && ev.aspect == 2 && le->subtype <= 1) st_dummies.push_back(SampleTypeDummy{e.binding, 3u});
                         use_dummy(*le);
                     }
-                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format == t.geom.format &&
-                           !t.promoted_1d &&
-                           float_depth_twin_wanted(le->subtype, le->multisampled, tex_format, t.sample_count,
-                                                   t.geom.dimension)) {
-                    // a float texture read as depth (a shadow map kept as r32float): its depth32float twin
-                    if (float_depth_twin(e.resource_id, t)) {
-                        wgpu::TextureViewDescriptor vd2 =
-                            twin_view_desc(t, wgpu::TextureFormat::Depth32Float, ev, "float depth twin view");
-                        pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 1u, t.float_depth_twin.tex, vd2);
-                        have = static_cast<bool>(pe.view);
-                        if (have) {
-                            ++stats.float_depth_twin_binds;
-                            desc->read_texs.push_back(e.resource_id);
-                        }
-                    }
-                    if (!have) {
+                } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 &&
+                           float_depth_twin_wanted(le->subtype, le->multisampled, t.geom.format, t.sample_count, t.geom.dimension)) {
+                    if (!bind_float_depth_twin()) {
                         ++stats.bind_group_depth_layout_dummies;
+                        log_depth_layout_dummy_if_enabled(stats.bind_group_depth_layout_dummies, "float_depth", e.resource_id, t, e.view, ev.aspect, le->subtype, le->multisampled, e.binding);
                         use_dummy(*le);
                     }
                 } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                            le->subtype == 2 && !format_is_depth(tex_format)) {
-                    // Non-depth texture not eligible for float_depth_twin (e.g. RGBA8/R8/1D placeholder)
-                    // bound to TextureSampleType::Depth: bind a valid Depth32Float dummy so Dawn does
-                    // not invalidate the entire bind group (#3380).
-                    ++stats.bind_group_depth_layout_dummies;
-                    use_dummy(*le);
+                    if (!(t.geom.format == 44u && !le->multisampled && bind_stencil_twin(48u, true))) {
+                        ++stats.bind_group_depth_layout_dummies;
+                        log_depth_layout_dummy_if_enabled(stats.bind_group_depth_layout_dummies, "non_depth", e.resource_id, t, e.view, ev.aspect, le->subtype, le->multisampled, e.binding);
+                        use_dummy(*le);
+                    }
                 } else {
                     pe.view = texture_view(t, vd);
                     if (pe.view) {
-                        rec_real = true;
-                        rh.view = pe.view;
+                        rec_real = true; rh.view = pe.view;
                         const bool as_dummy = kind_mismatch || dim_unfixable;
-                        if (as_dummy) use_dummy(*le);
-                        else have = true;
+                        if (as_dummy) use_dummy(*le); else have = true;
                         if (t.usage & 0x8u) {
                             tex_use(t, e.view, false, UseKind::Sampled, tex_format);
-                            // bound as a dummy here: the record only serves the remap (BgHandles::tex_use)
                             remap_only_use = !(have && !as_dummy && le && le->kind == 2);
                         }
                     }
@@ -962,25 +964,16 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                 if (rec_real) {
                     if (!kind_mismatch && le && le->kind == 3) rm.kind = WgslBindingKind::StorageTexture;
                     else if (!kind_mismatch && le && le->kind == 2) rm.kind = WgslBindingKind::Texture;
-                    else
-                        rm.kind = (t.usage & 0x8u) && !(t.usage & 0x4u) ? WgslBindingKind::StorageTexture
-                                                                         : WgslBindingKind::Texture;
+                    else rm.kind = (t.usage & 0x8u) && !(t.usage & 0x4u) ? WgslBindingKind::StorageTexture : WgslBindingKind::Texture;
                     rm.texture_usage = t.usage;
                     if (rec_format) rm.format = rec_format;
-                    // textureViewDimension: the view's, with the 1d <-> 2d promotion rules, else the texture's
                     const uint8_t vdim = ev.dimension;
                     const bool actual_1d = t.geom.dimension == 0;
                     uint8_t dim;
-                    if (vdim != 0) {
-                        if (vdim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) dim = 2;
-                        else if (actual_1d && vdim != 1) dim = 1;
-                        else dim = vdim;
-                    } else {
-                        const uint8_t base = t.geom.dimension == 0 ? 1 : t.geom.dimension == 2 ? 6 : 2;
-                        dim = base == 2 && t.geom.depth_or_layers > 1 ? 3 : base;
-                    }
+                    if (vdim != 0) dim = (vdim == 1 && (t.geom.dimension == 1 || t.promoted_1d)) ? 2 : (actual_1d && vdim != 1) ? 1 : vdim;
+                    else { const uint8_t base = t.geom.dimension == 0 ? 1 : t.geom.dimension == 2 ? 6 : 2; dim = base == 2 && t.geom.depth_or_layers > 1 ? 3 : base; }
                     rm.view_dim = dim;
-                    rm.multisampled = t.sample_count > 1;
+                    rm.multisampled = t.sample_count > 1 && !single_sample_twin;
                 }
             }
         } else if (type == 2) {
