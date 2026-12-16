@@ -24,6 +24,7 @@
 #include "gpu/descriptor_words.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
+#include "gpu/indirect_dispatch_split.h"
 #include "gpu/indirect_skip_table.h"
 #include "gpu/indirect_view_args.h"
 #include "gpu/indirect_writer_trace.h"
@@ -2768,7 +2769,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
             const uint32_t max_count = static_cast<uint32_t>(ctx.int_arg(2));
             const auto out = indirect_view_args::execute_cpu_view_indirect(
                 {*this, cls, sig_args, e.kind, signature->byte_stride(), max_count, args, args_offset, count_pointer,
-                 count, count_offset, pso, rect_list_unsupported,
+                 count, count_offset, pso, /*rect_list_unsupported=*/false,
                  [this](const indirect_view_args::DispatchArgs& d) { (void)bridge_.DispatchMesh(d.x, d.y, d.z); }});
             if (out.status == indirect_view_args::CpuIndirectOutcome::Status::ZeroCount) {
                 device_->count(xbox::Counter::IndirectZeroCount);
@@ -2821,7 +2822,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         invalid = IndirectSkipReason::CountMisaligned;
     } else if (pso != nullptr && !pso->resolved()) {
         invalid = IndirectSkipReason::PipelineUnresolved;
-    } else if (rect_list_unsupported) {
+    } else if (rect_list_unsupported && e.kind != bridge::IndirectKind::DrawIndexed) {
         invalid = IndirectSkipReason::RectListPerVertex;
     }
     if (invalid != IndirectSkipReason::None) {
@@ -2833,6 +2834,40 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         device_->count(xbox::Counter::IndirectZeroCount);
         return;
     }
+    ExpandedRectBindings rect_binds{};
+    if (rect_list_unsupported && e.kind == bridge::IndirectKind::DrawIndexed) {
+        int32_t base_vertex = 0;
+        if (args->cpu_address() != 0 && !args->gpu_written() && e.max_count == 1u) {
+            const uint64_t bv_va = args->cpu_address() + args_offset + uint64_t{work_word} * 4u + 12u;
+            if (args_offset + uint64_t{work_word} * 4u + 16u <= args->desc().Width) {
+                (void)com::read_guest(bv_va, &base_vertex, sizeof(base_vertex));
+            }
+        }
+        std::string rect_why;
+        if (!prepare_rect_list_indexed_indirect(base_vertex, &rect_binds, &rect_why)) {
+            skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::RectListPerVertex);
+            return;
+        }
+        e.rect_list_indexed_expand = true;
+    }
+    struct RectVbRestoreGuard {
+        bridge::CommandListBridge& bridge;
+        const std::array<d3d12_xs::D3D12VertexBufferView, 32>& saved;
+        const ExpandedRectBindings& binds;
+        bool active = false;
+        ~RectVbRestoreGuard() {
+            if (!active) { return; }
+            for (uint32_t pi = 0; pi < binds.count; ++pi) {
+                bridge.IASetVertexBuffers(binds.slots[pi], 1, &saved[binds.slots[pi]]);
+            }
+        }
+    } rect_vb_guard{bridge_, bridge_vb_views_, rect_binds, false};
+    if (e.rect_list_indexed_expand && rect_binds.count != 0) {
+        for (uint32_t pi = 0; pi < rect_binds.count; ++pi) {
+            bridge_.IASetVertexBuffers(rect_binds.slots[pi], 1, &rect_binds.views[pi]);
+        }
+        rect_vb_guard.active = true;
+    }
     e.stride = signature->byte_stride();
     e.args_buffer = args->id();
     e.args_offset = args_offset;
@@ -2841,6 +2876,31 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     pinned_.push_back(com::Ref<com::ComObject>::share(args));
     if (count != nullptr) {
         pinned_.push_back(com::Ref<com::ComObject>::share(count));
+    }
+    if (e.kind == bridge::IndirectKind::Dispatch && args->cpu_address() != 0 && !args->gpu_written() &&
+        pso != nullptr && !pso->shader_identities().empty()) {
+        uint32_t peek_count = std::min<uint32_t>(e.max_count, 64u);
+        if (count != nullptr && count->cpu_address() != 0 && !count->gpu_written() &&
+            count_offset + 4u <= count->desc().Width) {
+            uint32_t cval = peek_count;
+            if (com::read_guest(count->cpu_address() + count_offset, &cval, sizeof(cval))) {
+                peek_count = std::min(peek_count, cval);
+            }
+        }
+        uint32_t max_x = 0;
+        constexpr uint32_t kMaxBogusDim = 16777216u;
+        for (uint32_t i = 0; i < peek_count; ++i) {
+            const uint64_t off = args_offset + uint64_t{i} * e.stride + uint64_t{work_word} * 4u;
+            if (off + 4u > args->desc().Width) { break; }
+            uint32_t x = 0;
+            if (com::read_guest(args->cpu_address() + off, &x, sizeof(x)) && x > indirect_split::kMaxDim &&
+                x <= kMaxBogusDim && x > max_x) {
+                max_x = x;
+            }
+        }
+        if (max_x > indirect_split::kMaxDim) {
+            indirect_split::note_observed_oversize(pso->shader_identities().front(), max_x);
+        }
     }
     if (writer_trace::global().enabled() && args->cpu_address() != 0) [[unlikely]] {
         uint32_t words[3] = {0, 0, 0};  // #2419: the guest CPU view of the record (indirect_writer_trace.h)
@@ -2871,6 +2931,9 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
                                                       : IndirectSkipKind::DispatchMesh,
         bridge_.stats().indirect_commands - reuse_before.indirect_commands,
         bridge_.stats().indirect_truncated - reuse_before.indirect_truncated);
+    if (e.rect_list_indexed_expand) {
+        device_->count(xbox::Counter::RectListDrawsExpanded);
+    }
     device_->count(xbox::Counter::IndirectExecuted);
     if (e.constant_count != 0) {
         device_->count(xbox::Counter::IndirectConstantExecuted);

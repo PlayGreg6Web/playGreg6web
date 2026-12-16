@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,11 +16,13 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/indirect_view_args.h"
+#include "gpu/rect_list_expand.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/rt_tlas_descriptor.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
+#include "gpu/wide_storage_coalesce.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "os/vmem.h"
@@ -946,6 +949,254 @@ void test_per_command_list_depth_bounds_and_vrs() {
           vrs_a.image_va == rt);
 }
 
+// 6. Wave 8 Track 3: Lossless indexed RectList expansion (unit math + direct DrawIndexedInstanced +
+//    GPU-indirect ExecuteIndirect(DrawIndexed) with per-vertex input layout).
+void test_indexed_rect_list_expansion_unit_and_e2e() {
+    // 6a. Unit test: rect_list::expand_indexed_rects (uint16 + base_vertex + implied corner v3 = v0 + v2 - v1).
+    struct Vert { float x, y, z, u, v; };
+    const Vert src_verts[4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f},  // idx 0 (unused due to base_vertex = 1)
+        {1.0f, 2.0f, 0.5f, 0.0f, 0.0f},  // v0 = idx 1
+        {5.0f, 2.0f, 0.5f, 1.0f, 0.0f},  // v1 = idx 2
+        {5.0f, 6.0f, 0.5f, 1.0f, 1.0f},  // v2 = idx 3 -> implied v3 = (1, 6, 0.5, 0, 1)
+    };
+    const uint16_t indices[3] = {0u, 1u, 2u};  // + base_vertex 1 => verts 1, 2, 3
+    const std::vector<std::pair<uint32_t, uint32_t>> elems = {{0u, 6u /* R32G32B32_FLOAT */}, {12u, 16u /* R32G32_FLOAT */}};
+    std::vector<uint8_t> out_bytes, v3_heap;
+    gpu::rect_list::expand_indexed_rects(
+        reinterpret_cast<const uint8_t*>(indices), 2u,
+        reinterpret_cast<const uint8_t*>(src_verts), sizeof(src_verts), /*base_vertex=*/1,
+        /*rects=*/1u, sizeof(Vert), elems, &out_bytes, &v3_heap);
+    CHECK(out_bytes.size() == 6u * sizeof(Vert));
+    Vert expanded[6]{};
+    std::memcpy(expanded, out_bytes.data(), sizeof(expanded));
+    // Expected triangles: (v0, v1, v2) and (v2, v3, v0).
+    CHECK(expanded[0].x == 1.0f && expanded[0].y == 2.0f);
+    CHECK(expanded[1].x == 5.0f && expanded[1].y == 2.0f);
+    CHECK(expanded[2].x == 5.0f && expanded[2].y == 6.0f);
+    CHECK(expanded[3].x == 5.0f && expanded[3].y == 6.0f);
+    CHECK(expanded[4].x == 1.0f && expanded[4].y == 6.0f && expanded[4].u == 0.0f && expanded[4].v == 1.0f);
+    CHECK(expanded[5].x == 1.0f && expanded[5].y == 2.0f);
+
+    // 6b. End-to-end: ExecuteIndirect(DrawIndexed) & DrawIndexedInstanced on kTopologyRectList (17)
+    //     with per-vertex input layout -> expands cleanly instead of skipping RectListPerVertex.
+    GuestHarness h;
+    const std::array<uint8_t, 16> vs_bytes = {'R', 'L', 'V', 'S', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::array<uint8_t, 16> ps_bytes = {'R', 'L', 'P', 'S', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const uint64_t vs_va = h.put_bytes(vs_bytes.data(), vs_bytes.size());
+    const uint64_t ps_va = h.put_bytes(ps_bytes.data(), ps_bytes.size());
+    const uint64_t vs_id = dg::shader_identity(vs_bytes.data(), vs_bytes.size());
+    const uint64_t ps_id = dg::shader_identity(ps_bytes.data(), ps_bytes.size());
+
+    auto pack = std::make_shared<gpu::ShaderPackIndex>();
+    pack->emplace(vs_id, gpu::PackStage::Vertex);
+    pack->emplace(ps_id, gpu::PackStage::Fragment);
+
+    dg::DeviceOptions opts{};
+    opts.defer_gpu_objects = false;
+    opts.shader_pack = pack;
+    const uint64_t dev_va = h.create_device(opts);
+    auto* dev = object_of<dg::Device>(dev_va);
+    CHECK(dev != nullptr);
+
+    d3d::RootSignatureDesc rsd{};
+    auto rs_obj = std::make_unique<d3d::RootSignature>();
+    CHECK(d3d::RootSignature::build(rsd, rs_obj.get()).ok());
+    auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature), dg::device_ref(dev),
+                                                    std::move(rs_obj));
+    bridge::PipelineLayoutDesc pl{};
+    dev->state_bridge().register_pipeline_layout(vs_id, ps_id, pl);
+
+    const uint64_t pos_str = h.put_bytes("POSITION\0", 9);
+    const uint64_t uv_str = h.put_bytes("TEXCOORD\0", 9);
+    const dg::GuestInputElementDesc iels[2] = {
+        {pos_str, 0, 6 /* R32G32B32_FLOAT */, 0, 0, 0 /* PerVertex */, 0},
+        {uv_str, 0, 16 /* R32G32_FLOAT */, 0, 12, 0 /* PerVertex */, 0},
+    };
+    dg::GuestGraphicsPipelineStateDesc gdesc{};
+    gdesc.pRootSignature = rs->identity();
+    gdesc.VS = {vs_va, vs_bytes.size()};
+    gdesc.PS = {ps_va, ps_bytes.size()};
+    gdesc.SampleMask = 0xFFFFFFFFu;
+    gdesc.InputLayout.pInputElementDescs = h.put_bytes(iels, sizeof(iels));
+    gdesc.InputLayout.NumElements = 2;
+    gdesc.PrimitiveTopologyType = 3;  // Triangle
+    gdesc.NumRenderTargets = 1;
+    gdesc.RTVFormats[0] = 28;
+    gdesc.SampleCount = 1;
+    const uint64_t pso_out = h.put_u64(0);
+    CHECK(static_cast<int32_t>(
+              h.vcall(dev_va, 10, {h.put(gdesc), h.put(dg::IID_ID3D12PipelineState), pso_out})) == 0);
+    uint64_t pso_va = 0;
+    CHECK(com::read_guest(pso_out, pso_va) && object_of<dg::PipelineState>(pso_va)->resolved());
+
+    const uint64_t alloc_out = h.put_u64(0);
+    CHECK(static_cast<int32_t>(h.vcall(dev_va, 9, {0, h.put(dg::IID_ID3D12CommandAllocator), alloc_out})) == 0);
+    uint64_t alloc_va = 0;
+    CHECK(com::read_guest(alloc_out, alloc_va));
+    const uint64_t list_out = h.put_u64(0);
+    CHECK(static_cast<int32_t>(
+              h.vcall(dev_va, 12, {0, 0, alloc_va, 0, h.put(dg::IID_ID3D12GraphicsCommandList), list_out})) == 0);
+    uint64_t list_va = 0;
+    CHECK(com::read_guest(list_out, list_va));
+    auto* cl = object_of<dg::CommandList>(list_va);
+
+    const uint64_t rt_va = h.create_rt(dev_va, 64, 64);
+    d3d::DescriptorHeapDesc rtv_hd{};
+    rtv_hd.type = d3d::DescriptorHeapType::Rtv;
+    rtv_hd.num_descriptors = 1;
+    d3d::DescriptorHeap* rtv_heap = nullptr;
+    CHECK(dev->heaps().create_heap(rtv_hd, &rtv_heap) == d3d::Status::Ok);
+    CHECK(dev->heaps().create_render_target_view(object_of<dg::Resource>(rt_va)->id(), nullptr, rtv_heap->cpu_handle(0)) ==
+          d3d::Status::Ok);
+
+    const uint64_t vb_va = h.create_buffer(dev_va, dg::HeapType::Upload, sizeof(src_verts));
+    const uint64_t ib_va = h.create_buffer(dev_va, dg::HeapType::Upload, sizeof(indices));
+    const uint64_t args_va = h.create_buffer(dev_va, dg::HeapType::Default, 64);
+    auto* vb_res = object_of<dg::Resource>(vb_va);
+    auto* ib_res = object_of<dg::Resource>(ib_va);
+    const uint16_t raw_ib[3] = {1u, 2u, 3u};
+    CHECK(com::write_guest(vb_res->cpu_address(), src_verts, sizeof(src_verts)));
+    CHECK(com::write_guest(ib_res->cpu_address(), raw_ib, sizeof(raw_ib)));
+
+    const uint32_t sig_words[4] = {dg::CommandSignature::kIndirectArgDrawIndexed, 0, 0, 0};
+    dg::GuestCommandSignatureDesc csdesc{20u, 1u, h.put_bytes(sig_words, sizeof(sig_words)), 0};
+    const uint64_t sig_out = h.put_u64(0);
+    CHECK(static_cast<int32_t>(
+              h.vcall(dev_va, 41, {h.put(csdesc), 0, h.put(dg::IID_ID3D12CommandSignature), sig_out})) == 0);
+    uint64_t sig_va = 0;
+    CHECK(com::read_guest(sig_out, sig_va));
+
+    const dg::GuestVertexBufferView vbv{vb_res->gpu_va(), sizeof(src_verts), sizeof(Vert)};
+    const dg::GuestIndexBufferView ibv{ib_res->gpu_va(), sizeof(raw_ib), 57u /* R16_UINT */};
+    h.vcall(list_va, 50 /* OMSetRenderTargets */, {1, h.put_u64(rtv_heap->cpu_handle(0).ptr), 0, 0});
+    h.vcall(list_va, 20 /* IASetPrimitiveTopology */, {xb::kTopologyRectList});
+    h.vcall(list_va, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+    h.vcall(list_va, 25 /* SetPipelineState */, {pso_va});
+    h.vcall(list_va, 48 /* IASetVertexBuffers */, {0, 1, h.put(vbv)});
+    h.vcall(list_va, 47 /* IASetIndexBuffer */, {h.put(ibv)});
+
+    // Direct DrawIndexedInstanced on RectList expands to 6-vertex Draw (TriangleList).
+    const size_t mark1 = cl->encoder().size();
+    h.vcall(list_va, 13 /* DrawIndexedInstanced */, {3, 2, 0, 0, 0});
+    const auto p1 = decode_bytes(cl->encoder().data(), cl->encoder().size(), mark1);
+    CHECK(count_op(p1, GpuOpcode::Draw) == 1);
+    CHECK(dev->counter(xb::Counter::RectListDrawsExpanded) == 1);
+    CHECK(dev->counter(xb::Counter::RectListDrawsSkipped) == 0);
+
+    // GPU-written ExecuteIndirect(DrawIndexed) on RectList emits clamp kind 6 + DrawIndirect (0 skips).
+    const size_t mark2 = cl->encoder().size();
+    h.vcall(list_va, 61 /* ExecuteIndirect */, {sig_va, 1, args_va, 0, 0, 0});
+    const auto p2 = decode_bytes(cl->encoder().data(), cl->encoder().size(), mark2);
+    CHECK(count_op(p2, GpuOpcode::DrawIndirect) == 1);
+    CHECK(count_op(p2, GpuOpcode::DrawIndexedIndirect) == 0);
+    CHECK(dev->counter(xb::Counter::RectListDrawsExpanded) == 2);
+    CHECK(dev->counter(xb::Counter::IndirectExecuted) == 1);
+    CHECK(dev->counter(xb::Counter::IndirectSkipped) == 0);
+
+    // Close + append_submission uploads the expanded 6-vertex buffer containing implied corner v3.
+    CHECK(static_cast<int32_t>(h.vcall(list_va, 9 /* Close */, {})) == 0);
+    gpu::CommandEncoder sub;
+    cl->append_submission(sub, nullptr);
+    const auto sub_pkts = decode_bytes(sub.data(), sub.size(), 0);
+    bool saw_expanded_v3 = false;
+    for (const Packet& pkt : sub_pkts) {
+        if (pkt.opcode == GpuOpcode::WriteBuffer &&
+            pkt.payload.size() == sizeof(GpuWriteBufferPayload) + 6u * sizeof(Vert)) {
+            Vert uploaded[6]{};
+            std::memcpy(uploaded, pkt.payload.data() + sizeof(GpuWriteBufferPayload), sizeof(uploaded));
+            if (uploaded[4].x == 1.0f && uploaded[4].y == 6.0f && uploaded[4].u == 0.0f && uploaded[4].v == 1.0f) {
+                saw_expanded_v3 = true;
+            }
+        }
+    }
+    CHECK(saw_expanded_v3);
+}
+
+// 7. Wave 8 Track 3: Wide storage adaptive 8 MiB->10 MiB dense coalescing & multi-tier eviction.
+void test_wide_storage_coalescing_and_eviction() {
+    struct FakeKey {
+        uint64_t va = 0, size = 0;
+        bool dedicated = true;
+        bool operator<(const FakeKey& o) const noexcept {
+            if (va != o.va) return va < o.va;
+            if (size != o.size) return size < o.size;
+            return dedicated < o.dedicated;
+        }
+    };
+    struct FakeNode { uint64_t last_used_present = 0; };
+    struct FakeEntry {
+        uint64_t va = 0, size = 0, slot_capacity = 0;
+        FakeNode lru_node{};
+    };
+    namespace ws = gpu::wide_storage;
+    std::map<FakeKey, FakeEntry> map;
+    std::vector<FakeKey> keys;
+    constexpr uint64_t k2M = uint64_t{2u} << 20;
+    constexpr uint64_t k4M = uint64_t{4u} << 20;
+    constexpr uint64_t k8M = uint64_t{8u} << 20;
+    constexpr uint64_t k10M = uint64_t{10u} << 20;
+
+    auto add = [&](uint64_t va, uint64_t sz, uint64_t used_present) {
+        FakeKey k{va, sz, true};
+        map[k] = FakeEntry{va, sz, sz, FakeNode{used_present}};
+        keys.push_back(k);
+    };
+
+    // Sparse first hit in [0x10000000, +8 MiB) stays 4 MiB.
+    const uint64_t base = 0x10000000ull;
+    const auto t0 = ws::choose_wide_target(map, keys, base + k2M, k4M);
+    CHECK(!t0.coalesced && t0.va == base + k2M && t0.size == k4M);
+    add(base + k2M, k4M, 10u);
+
+    // Second hit in the same 8 MiB block promotes to 10 MiB [base, base + 10 MiB).
+    const auto t1 = ws::choose_wide_target(map, keys, base + 2u * k2M, k4M);
+    CHECK(t1.coalesced && t1.va == base && t1.size == k10M);
+    const auto ev_retire = ws::plan_wide_eviction(map, keys, t1.va, t1.size, k10M, 10u, 3u, uint64_t{64u} << 20);
+    CHECK(ev_retire.allowed && ev_retire.retire_subhomes.size() == 1u && ev_retire.evict_victims.empty());
+
+    // Budget full of prior-frame homes (used = present - 1 < present, NOT >= 3 presents old):
+    // Tier 3 defer-destroys oldest prior-frame homes instead of refusing!
+    map.clear();
+    keys.clear();
+    add(base + 0u * k8M, k10M, 9u);   // prior frame (present=10, age=1)
+    add(base + 1u * k8M, k10M, 10u);  // current frame (protected!)
+    const auto ev_t3 = ws::plan_wide_eviction(map, keys, base + 2u * k8M, k4M, k4M, 10u, 3u, 2u * k10M);
+    CHECK(ev_t3.allowed && ev_t3.reuse_victim == map.end() && ev_t3.evict_victims.size() == 1u &&
+          ev_t3.evict_victims[0]->first.va == base);
+
+    // Budget full of ONLY current-frame homes -> still refuses safely (no same-frame thrash).
+    map[FakeKey{base, k10M, true}].lru_node.last_used_present = 10u;
+    const auto ev_refuse = ws::plan_wide_eviction(map, keys, base + 2u * k8M, k4M, k4M, 10u, 3u, 2u * k10M);
+    CHECK(!ev_refuse.allowed);
+
+    // End-to-end Device::relocate_storage_buffer: two adjacent 2 MiB-aligned 4 MiB windows coalesce
+    // into one 10 MiB home, returning exact sub-offsets 0 and 2 MiB on the same buffer id!
+    GuestHarness h;
+    dg::DeviceOptions opts{};
+    opts.defer_gpu_objects = false;
+    const uint64_t dev_va = h.create_device(opts);
+    auto* dev = object_of<dg::Device>(dev_va);
+    const uint64_t arena = com::guest_memory().virtual_alloc(0, uint64_t{24u} << 20, os::kMemReserve | os::kMemCommit,
+                                                             os::PageProtect::ReadWrite);
+    CHECK(arena != 0);
+    const uint64_t blk = (arena + k8M - 1u) & ~(k8M - 1u);
+    CHECK(blk + k10M <= arena + (uint64_t{24u} << 20));
+    uint32_t b0 = 0, b1 = 0, b2 = 0;
+    uint64_t o0 = 0, o1 = 0, o2 = 0;
+    CHECK(dev->relocate_storage_buffer(blk, k4M, &b0, &o0, false));
+    CHECK(b0 != 0 && o0 == 0u);
+    CHECK(dev->relocate_storage_buffer(blk + k2M, k4M, &b1, &o1, false));
+    CHECK(b1 != 0 && b1 != b0 && o1 == k2M);  // promoted to coalesced 10 MiB home at sub-offset 2 MiB
+    // Third slot [blk + 4 MiB, blk + 8 MiB) hits the coalesced 10 MiB home directly!
+    CHECK(dev->relocate_storage_buffer(blk + 2u * k2M, k4M, &b2, &o2, false));
+    CHECK(b2 == b1 && o2 == 2u * k2M);
+    // Re-querying slot 0 also hits the coalesced 10 MiB home at offset 0!
+    CHECK(dev->relocate_storage_buffer(blk, k4M, &b0, &o0, false));
+    CHECK(b0 == b1 && o0 == 0u);
+    com::guest_memory().release(arena);
+}
+
 }  // namespace
 
 int main() {
@@ -954,6 +1205,8 @@ int main() {
     test_indirect_view_args_parser_unit();
     test_execute_indirect_cpu_view_args_e2e();
     test_per_command_list_depth_bounds_and_vrs();
+    test_indexed_rect_list_expansion_unit_and_e2e();
+    test_wide_storage_coalescing_and_eviction();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_xbox105_and_indirect_view_args: %d failure(s)\n", g_failures);
         return 1;

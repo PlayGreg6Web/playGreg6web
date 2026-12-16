@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "gpu/cube_array_heap.h"
+#include "gpu/dxbc_input_signature.h"
 #include "gpu/pso_cache.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/stage_reflection.h"
@@ -5866,6 +5867,58 @@ void test_cube_array_heap_sidecar_join_and_registry() {
     cah::CubeHeapRegistry::global().reset();
 }
 
+void test_dxbc_isg1_reordered_positional_vertex_join() {
+    struct Entry { const char* name; uint32_t idx, sv, reg; uint8_t rw; };
+    const Entry entries[] = {
+        {"POSITION", 0, 0, 0, 0x7}, {"COLOR", 0, 0, 1, 0xF}, {"NORMAL", 0, 0, 2, 0x7},
+        {"TANGENT", 0, 0, 3, 0xF}, {"TEXCOORD", 0, 0, 4, 0x3}, {"BLENDWEIGHT", 0, 0, 5, 0xF},
+        {"BLENDINDICES", 0, 0, 6, 0xF}, {"TEXCOORD", 1, 0, 7, 0x0}, {"SV_VertexID", 0, 6, 8, 0x1},
+    };
+    const uint32_t n = static_cast<uint32_t>(std::size(entries));
+    std::vector<uint8_t> chunk(8u + n * 32u, 0);
+    auto put32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) { std::memcpy(b.data() + off, &v, 4); };
+    put32(chunk, 0, n);
+    put32(chunk, 4, 8u);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t name_off = static_cast<uint32_t>(chunk.size());
+        chunk.insert(chunk.end(), entries[i].name, entries[i].name + std::strlen(entries[i].name) + 1);
+        const size_t base = 8u + i * 32u;
+        put32(chunk, base + 4, name_off); put32(chunk, base + 8, entries[i].idx);
+        put32(chunk, base + 12, entries[i].sv); put32(chunk, base + 20, entries[i].reg);
+        chunk[base + 24] = 0xF; chunk[base + 25] = entries[i].rw;
+    }
+    std::vector<uint8_t> dxbc(44u + chunk.size(), 0);
+    std::memcpy(dxbc.data(), "DXBC", 4);
+    put32(dxbc, 24, static_cast<uint32_t>(dxbc.size())); put32(dxbc, 28, 1u); put32(dxbc, 32, 36u);
+    std::memcpy(dxbc.data() + 36, "ISG1", 4); put32(dxbc, 40, static_cast<uint32_t>(chunk.size()));
+    std::memcpy(dxbc.data() + 44, chunk.data(), chunk.size());
+    std::vector<ReflectedInputSemantic> sem;
+    CHECK(dxbc_isg::parse_dxbc_input_signature(dxbc.data(), dxbc.size(), &sem));
+    CHECK(sem.size() == 7u && sem[1].name == "COLOR" && sem[4].name == "TEXCOORD" && sem[6].name == "BLENDINDICES");
+    StageReflection vs;
+    for (uint16_t loc = 0; loc < 7u; ++loc) {
+        ReflectedVertexInput vi{}; vi.location = loc; vi.positional = true;
+        vi.component_type = (loc == 6u) ? ReflectedComponentType::U32 : ReflectedComponentType::F32;
+        vi.components = static_cast<uint8_t>((loc == 4u) ? 2u : (loc == 0u || loc == 2u ? 3u : 4u));
+        vs.vertex_inputs.push_back(vi);
+    }
+    const pso::D3D12InputElementDesc els[7] = {
+        {"POSITION", 0, pso::DxgiFormat::R32G32B32_FLOAT, 0, 0, pso::D3D12InputClassification::PerVertexData, 0},
+        {"NORMAL", 0, pso::DxgiFormat::R32G32B32_FLOAT, 0, 12, pso::D3D12InputClassification::PerVertexData, 0},
+        {"TANGENT", 0, pso::DxgiFormat::R32G32B32A32_FLOAT, 0, 24, pso::D3D12InputClassification::PerVertexData, 0},
+        {"BLENDWEIGHT", 0, pso::DxgiFormat::R8G8B8A8_UNORM, 0, 40, pso::D3D12InputClassification::PerVertexData, 0},
+        {"BLENDINDICES", 0, pso::DxgiFormat::R8G8B8A8_UINT, 0, 44, pso::D3D12InputClassification::PerVertexData, 0},
+        {"COLOR", 0, pso::DxgiFormat::R8G8B8A8_UNORM, 0, 48, pso::D3D12InputClassification::PerVertexData, 0},
+        {"TEXCOORD", 0, pso::DxgiFormat::R32G32_FLOAT, 0, 52, pso::D3D12InputClassification::PerVertexData, 0},
+    };
+    std::vector<pso::VertexInputFetch> fetches;
+    std::string err;
+    CHECK(!join_vertex_inputs(vs, els, 7u, &fetches, &err));
+    CHECK(join_vertex_inputs(vs, els, 7u, &fetches, &err, nullptr, sem.data(), static_cast<uint32_t>(sem.size())));
+    CHECK(fetches.size() == 7u && fetches[1].offset == 48u && fetches[4].offset == 52u && fetches[6].offset == 44u);
+    CHECK(fetches[4].format == pso::WgpuVertexFormat::Float32x2 && fetches[6].format == pso::WgpuVertexFormat::Uint8x4);
+}
+
 int main() {
     test_cube_array_heap_sidecar_join_and_registry();
     test_mesh_compute_dyn_heap_layout_join();
@@ -5910,6 +5963,7 @@ int main() {
     test_cbv_root_index_offset();
     test_cbv_root_index_offset_byte_stride();
     test_compact_stage_reflection_memory_and_concurrency();
+    test_dxbc_isg1_reordered_positional_vertex_join();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_stage_reflection: %d failure(s)\n", g_failures);
         return 1;

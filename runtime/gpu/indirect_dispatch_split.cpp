@@ -19,6 +19,7 @@ std::atomic<uint64_t> g_readbacks{0};
 std::atomic<uint64_t> g_split_executions{0};
 std::atomic<uint64_t> g_split_dispatches{0};
 std::atomic<bool> g_has_oversize_shaders{false};
+std::atomic<uint64_t> g_discovery_epoch{0};
 
 struct ShaderRegistry {
     std::mutex mu;
@@ -61,7 +62,18 @@ uint32_t register_shader(uint64_t shader_hash) {
     const uint32_t tag = static_cast<uint32_t>(reg.tag_to_hash.size());
     reg.tag_to_hash.push_back(shader_hash);
     reg.hash_to_tag.emplace(shader_hash, tag);
+    g_discovery_epoch.fetch_add(1, std::memory_order_release);
     return tag;
+}
+
+void note_observed_oversize(uint64_t shader_hash, uint32_t max_x) {
+    if (shader_hash == 0u || max_x <= kMaxDim || max_x > kMaxBogusDim) return;
+    register_shader(shader_hash);
+    ShaderRegistry& reg = shader_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    uint32_t& prev = reg.oversize_max_x[shader_hash];
+    if (max_x > prev) prev = max_x;
+    g_has_oversize_shaders.store(true, std::memory_order_release);
 }
 
 uint32_t pack_dispatch_index_limit(uint64_t shader_hash, uint32_t split_slots) {
@@ -102,7 +114,7 @@ uint32_t slots_for_shader(uint64_t shader_hash, uint32_t count, uint32_t window_
     if (max_x <= kMaxDim || max_x > kMaxBogusDim) return 0u;
     const uint32_t clamped_x = std::min(max_x, kMaxSplitGroups);
     const uint32_t needed = (clamped_x + kMaxDim - 1u) / kMaxDim;
-    const uint32_t with_headroom = std::max<uint32_t>(needed + 2u, 4u);
+    const uint32_t with_headroom = std::max<uint32_t>(needed * 2u, 4u);
     return std::min(fit, std::max<uint32_t>(with_headroom, 2u));
 }
 
@@ -163,20 +175,47 @@ bool OversizeReadback::poll_and_ready() {
                 g_has_oversize_shaders.store(true, std::memory_order_release);
             }
         }
+        if (adaptive_) {
+            const uint32_t cur_oversize = words_[0];
+            const uint32_t cur_dropped = words_[2];
+            discovery_active_ = cur_dropped > last_dropped_seen_ || cur_oversize > last_oversize_seen_;
+            last_oversize_seen_ = cur_oversize;
+            last_dropped_seen_ = cur_dropped;
+            settled_discovery_epoch_ = issued_discovery_epoch_;
+        }
         g_readbacks.fetch_add(1, std::memory_order_relaxed);
     }
-    return ++since_ >= interval_ || issued_ == 0;
+    const bool fast_discovery =
+        adaptive_ && (discovery_active_ || g_discovery_epoch.load(std::memory_order_acquire) != settled_discovery_epoch_);
+    const uint32_t eff_interval = fast_discovery ? std::min(interval_, kDiscoveryReadbackInterval) : interval_;
+    return ++since_ >= eff_interval || issued_ == 0;
 }
 
 uint32_t OversizeReadback::issue(uint64_t* dst_addr, uint64_t* done_addr) {
     since_ = 0;
+    if (adaptive_) {
+        issued_discovery_epoch_ = g_discovery_epoch.load(std::memory_order_acquire);
+    }
     *dst_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(words_.get()));
     *done_addr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&done_));
     return ++issued_;
 }
 
+void OversizeReadback::reset_for_testing() noexcept {
+    std::memset(words_.get(), 0, kStatsWords * sizeof(uint32_t));
+    done_.store(0, std::memory_order_relaxed);
+    issued_ = 0;
+    consumed_ = 0;
+    since_ = 0;
+    discovery_active_ = false;
+    issued_discovery_epoch_ = 0;
+    settled_discovery_epoch_ = 0;
+    last_oversize_seen_ = 0;
+    last_dropped_seen_ = 0;
+}
+
 OversizeReadback& readback() {
-    static OversizeReadback r;
+    static OversizeReadback r(kDefaultReadbackInterval, /*adaptive=*/true);
     return r;
 }
 
@@ -223,6 +262,8 @@ void reset_for_testing() {
     g_split_executions.store(0, std::memory_order_relaxed);
     g_split_dispatches.store(0, std::memory_order_relaxed);
     g_has_oversize_shaders.store(false, std::memory_order_release);
+    g_discovery_epoch.store(0, std::memory_order_release);
+    readback().reset_for_testing();
     ShaderRegistry& reg = shader_registry();
     std::lock_guard<std::mutex> lock(reg.mu);
     reg.hash_to_tag.clear();

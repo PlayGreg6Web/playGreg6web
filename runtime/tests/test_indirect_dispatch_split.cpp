@@ -313,6 +313,48 @@ void test_oversize_readback_throttling() {
     CHECK(rb.poll_and_ready());
 }
 
+void test_adaptive_discovery_and_headroom() {
+    split::reset_for_testing();
+    const uint64_t kHash = 0x8fb86b3fabf5f9a2ull;
+    CHECK(split::slots_for_shader(kHash, 1u, split::kWindowBytes) == 0u);
+
+    // CPU-visible pre-observation immediately enables splitting with 2x headroom (min 4 slots).
+    split::note_observed_oversize(kHash, 182774u);  // needed = ceil(182774 / 65535) = 3 -> headroom = 6
+    CHECK(split::shader_seen_oversize(kHash));
+    CHECK(split::slots_for_shader(kHash, 1u, split::kWindowBytes) == 6u);
+    CHECK(split::slots_for_shader(kHash, 8u, split::kWindowBytes) == 4u);  // clamped to 32 / 8 = 4
+
+    // Singleton readback uses adaptive discovery cadence (64) when a new shader is registered,
+    // and relaxes back to kDefaultReadbackInterval (4096) once steady.
+    split::reset_for_testing();
+    split::OversizeReadback& global_rb = split::readback();
+    CHECK(global_rb.poll_and_ready());
+    uint64_t dst_addr = 0, done_addr = 0;
+    CHECK(global_rb.issue(&dst_addr, &done_addr) == 1u);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(static_cast<uintptr_t>(done_addr));
+    auto* words = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dst_addr));
+    std::memset(words, 0, split::kStatsWords * sizeof(uint32_t));
+    done->store(1u, std::memory_order_release);
+
+    // Register a new shader -> discovery cadence kicks in (64 dispatches instead of 4096).
+    CHECK(split::register_shader(0x90e62a51572b3b05ull) != 0u);
+    for (uint32_t i = 1; i < split::kDiscoveryReadbackInterval; ++i) {
+        CHECK(!global_rb.poll_and_ready());
+    }
+    CHECK(global_rb.poll_and_ready());
+
+    // Issue readback #2 with no new shaders and no new drops -> relaxes to kDefaultReadbackInterval.
+    CHECK(global_rb.issue(&dst_addr, &done_addr) == 2u);
+    done->store(2u, std::memory_order_release);
+    for (uint32_t i = 1; i < split::kDiscoveryReadbackInterval + 10u; ++i) {
+        CHECK(!global_rb.poll_and_ready());
+    }
+    for (uint32_t i = split::kDiscoveryReadbackInterval + 10u; i < split::kDefaultReadbackInterval; ++i) {
+        CHECK(!global_rb.poll_and_ready());
+    }
+    CHECK(global_rb.poll_and_ready());
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +363,7 @@ int main() {
     test_clamp_wgsl();
     test_bridge_split_packets();
     test_oversize_readback_throttling();
+    test_adaptive_discovery_and_headroom();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

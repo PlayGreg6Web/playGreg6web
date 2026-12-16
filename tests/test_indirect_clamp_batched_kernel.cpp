@@ -345,15 +345,20 @@ void test_wgsl_generation_all_kinds() {
                           bridge::kBatchedClampKindDispatch,
                           bridge::kBatchedClampKindDispatchMesh,
                           bridge::kBatchedClampKindDrawRectListExpanded,
-                          bridge::kBatchedClampKindDispatchSplit}) {
+                          bridge::kBatchedClampKindDispatchSplit,
+                          bridge::kBatchedClampKindDrawIndexedRectListExpanded}) {
         verify_wgsl_common(bridge::indirect_clamp_batched_wgsl_for_kind(kind), kind, /*is_generic=*/false);
     }
+    const std::string generic_wgsl = bridge::indirect_clamp_batched_wgsl();
+    CHECK(generic_wgsl.find("const MAX_BOGUS_DIM: u32 = 16777216u;") != std::string::npos);
+    CHECK(generic_wgsl.find("else if (kind == 6u)") != std::string::npos);
 
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDraw) == 4u);
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDrawIndexed) == 5u);
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDispatch) == 3u);
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDispatchMesh) == 7u);
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDrawRectListExpanded) == 4u);
+    CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDrawIndexedRectListExpanded) == 4u);
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDispatchSplit, 0u) == 64u);
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDispatchSplit, 4u) == 256u);
     CHECK(bridge::batched_clamp_output_words(bridge::kBatchedClampKindDispatchSplit, 99u) == 32u * 64u);

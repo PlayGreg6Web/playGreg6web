@@ -52,9 +52,14 @@ uint32_t pack_dispatch_index_limit(uint64_t shader_hash, uint32_t split_slots);
 bool shader_seen_oversize(uint64_t shader_hash);
 // Highest observed x dimension for `shader_hash` (0 if never seen oversize).
 uint32_t shader_observed_max_x(uint64_t shader_hash);
+// Immediately records a valid oversize x dimension (kMaxDim < max_x <= kMaxBogusDim) observed on
+// CPU-visible indirect arguments so the very first dispatch splits with 0 dropped workgroups.
+void note_observed_oversize(uint64_t shader_hash, uint32_t max_x);
 // Diagnostic counter readback cadence (dispatch executions between readbacks). A readback ends the
-// open compute pass and breaks dispatch_clamp_batch_, so keep it low-overhead (#2419, #3380).
+// open compute pass and breaks dispatch_clamp_batch_, so steady state stays at 4096 while adaptive
+// discovery (when new compute shaders appear or drops increase) samples every 64 dispatches (#2419, #3380).
 inline constexpr uint32_t kDefaultReadbackInterval = 4096;
+inline constexpr uint32_t kDiscoveryReadbackInterval = 64;
 
 // Oversize indirect dispatch splitting: enabled by default in selective per-shader mode (splits
 // shaders observed with valid kMaxDim < max_x <= kMaxBogusDim; PG6_INDIRECT_SPLIT=0 disables,
@@ -93,14 +98,19 @@ Plan plan(uint32_t x, uint32_t y, uint32_t z, uint32_t slots, Slot* out /* [slot
 // Host side of the counters: the readback target and its bookkeeping (one in flight at a time).
 class OversizeReadback {
 public:
-    explicit OversizeReadback(uint32_t interval = kDefaultReadbackInterval)
-        : words_(std::make_unique<uint32_t[]>(kStatsWords)), interval_(interval > 0 ? interval : 1u) {}
+    explicit OversizeReadback(uint32_t interval = kDefaultReadbackInterval, bool adaptive = false)
+        : words_(std::make_unique<uint32_t[]>(kStatsWords)),
+          interval_(interval > 0 ? interval : 1u),
+          adaptive_(adaptive) {}
     // Publishes a landed readback; true when a new one may be issued (none in flight, rate limit met).
     bool poll_and_ready();
     // Fills the readback target for a new readback; returns the sequence number.
     uint32_t issue(uint64_t* dst_addr, uint64_t* done_addr);
     uint32_t interval() const noexcept { return interval_; }
     void set_interval(uint32_t interval) noexcept { interval_ = interval > 0 ? interval : 1u; }
+    bool adaptive() const noexcept { return adaptive_; }
+    void set_adaptive(bool adaptive) noexcept { adaptive_ = adaptive; }
+    void reset_for_testing() noexcept;
 
 private:
     std::unique_ptr<uint32_t[]> words_;
@@ -109,6 +119,12 @@ private:
     uint32_t consumed_ = 0;
     uint32_t since_ = 0;
     uint32_t interval_ = kDefaultReadbackInterval;
+    bool adaptive_ = false;
+    bool discovery_active_ = false;
+    uint64_t issued_discovery_epoch_ = 0;
+    uint64_t settled_discovery_epoch_ = 0;
+    uint32_t last_oversize_seen_ = 0;
+    uint32_t last_dropped_seen_ = 0;
 };
 // The process's readback state (the bridge thread polls and issues it).
 OversizeReadback& readback();

@@ -557,11 +557,26 @@ private:
     // Rectangle-list expansion (d3d12_xs_xbox.h): each rectangle's three vertices become two
     // triangles (v0 v1 v2, v2 v3 v0) with v3 = v0 + v2 - v1 for every per-vertex attribute, written
     // into list-owned vertex buffers at ExecuteCommandLists. False (with `why`) when not possible.
+    struct ExpandedRectBindings {
+        static constexpr uint32_t kMaxSlots = 32;
+        uint32_t count = 0;
+        std::array<uint32_t, kMaxSlots> slots{};
+        std::array<d3d12_xs::D3D12VertexBufferView, kMaxSlots> views{};
+    };
     bool expand_rect_list_draw(uint32_t vertices, uint32_t instances, uint32_t start_vertex, uint32_t start_instance,
                                std::string* why);
+    bool expand_rect_list_indexed_draw(uint32_t indices, uint32_t instances, uint32_t start_index, int32_t base_vertex,
+                                       uint32_t start_instance, std::string* why);
+    bool prepare_rect_list_indexed_indirect(int32_t base_vertex, ExpandedRectBindings* out, std::string* why);
+    bool stage_rect_list_indexed(bool indexed, uint32_t start_index, uint32_t index_count, int32_t base_vertex,
+                                 ExpandedRectBindings* out, std::string* why);
     struct RectExpansion {
         uint32_t buffer_id = 0;
-        uint64_t src = 0;  // guest address of the first source vertex
+        uint64_t src = 0;          // guest CPU address of first source vertex (or VB base if ib_src != 0)
+        uint64_t ib_src = 0;       // guest CPU address of first index (0 => non-indexed linear rects)
+        uint32_t vb_size = 0;      // source vertex buffer byte size (when ib_src != 0)
+        uint32_t ib_index_bytes = 0;  // 2 (R16_UINT) or 4 (R32_UINT) when ib_src != 0
+        int32_t base_vertex = 0;   // added to each index when ib_src != 0
         uint32_t stride = 0;
         uint32_t rects = 0;
         std::vector<std::pair<uint32_t, uint32_t>> elements;  // (byte offset, DXGI format)

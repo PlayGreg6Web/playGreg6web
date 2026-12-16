@@ -491,6 +491,7 @@ struct IndirectExecution {
     uint32_t work_word = 0;
     uint32_t constant_count = 0;
     IndirectRootConstant constants[kMaxIndirectRootConstants] = {};
+    bool rect_list_indexed_expand = false;  // expand DrawIndexed RECTLIST -> 6-vert DrawIndirect (kind 6)
 };
 // Commands one ExecuteIndirect emits at most (more are dropped and counted).
 inline constexpr uint32_t kMaxIndirectCommands = 256;
@@ -502,11 +503,11 @@ inline constexpr uint32_t kIndirectWindowBytes =
     kMaxIndirectCommands * 28u > indirect_split::kWindowBytes ? kMaxIndirectCommands * 28u : indirect_split::kWindowBytes;
 // Encoded size of one clamp pass (params write, pipeline, bind group, dispatch): a batch slot.
 inline constexpr uint32_t kIndirectClampSlotBytes = 120;
-// Clamp shader `p.kind` value for procedural RECTLIST 6-vertex expanded DrawIndirect (#663):
-// expands vertex_count -> (vertex_count / 3) * 6 and first_vertex -> (first_vertex / 3) * 6.
+// Clamp shader `p.kind` values for RECTLIST 6-vertex expanded DrawIndirect (4) & DrawIndexed->DrawIndirect (6).
 inline constexpr uint32_t kIndirectClampKindDrawRectListExpanded = 4u;
-// Clamp kinds (IndirectKind 0..3, the expanded rect list, indirect_split::kClampKind); one pipeline each.
-inline constexpr uint32_t kIndirectClampKinds = 6u;
+inline constexpr uint32_t kIndirectClampKindDrawIndexedRectListExpanded = 6u;
+// Clamp kinds (IndirectKind 0..3, DrawRectList 4, DispatchSplit 5, DrawIndexedRectList 6); one pipeline each.
+inline constexpr uint32_t kIndirectClampKinds = 7u;
 // Bytes the clamp pass writes per command of `kind` (the stride of the indirect packets' records).
 uint32_t indirect_output_bytes(IndirectKind kind) noexcept;
 // The clamp compute shader (entry point cs_main, workgroup size 64).

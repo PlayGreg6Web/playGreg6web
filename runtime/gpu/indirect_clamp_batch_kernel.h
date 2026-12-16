@@ -41,6 +41,7 @@ inline constexpr uint32_t kBatchedClampKindDispatch = 2u;
 inline constexpr uint32_t kBatchedClampKindDispatchMesh = 3u;
 inline constexpr uint32_t kBatchedClampKindDrawRectListExpanded = 4u;
 inline constexpr uint32_t kBatchedClampKindDispatchSplit = 5u;
+inline constexpr uint32_t kBatchedClampKindDrawIndexedRectListExpanded = 6u;
 inline constexpr uint32_t kBatchedClampKindAny = 0xFFFFFFFFu;
 
 // Group 0 binding indices for indirect_clamp_batched_wgsl_for_kind(kind).
@@ -138,6 +139,7 @@ inline constexpr uint32_t batched_clamp_output_words(uint32_t kind, uint32_t ind
     switch (kind) {
     case kBatchedClampKindDraw:
     case kBatchedClampKindDrawRectListExpanded:
+    case kBatchedClampKindDrawIndexedRectListExpanded:
         return 4u;
     case kBatchedClampKindDrawIndexed:
         return 5u;

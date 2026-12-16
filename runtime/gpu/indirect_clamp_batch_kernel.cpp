@@ -22,6 +22,7 @@ const MAX_DRAW_WORK: u32 = 67108864u;
 const MAX_GROUPS: u32 = 262144u;
 const MAX_DIM: u32 = 65535u;
 const MAX_SPLIT_GROUPS: u32 = 4194304u;
+const MAX_BOGUS_DIM: u32 = 16777216u;
 const MAX_RECTLIST_START_RECTS: u32 = 715827882u;
 const FLAG_HAS_COUNT: u32 = 1u;
 
@@ -88,7 +89,8 @@ fn note_dispatch(x: u32, y: u32, z: u32, gx: u32, gy: u32, gz: u32, tag: u32) {
 }
 
 fn split_dispatch(out: u32, rx: u32, ry: u32, rz: u32, slots: u32, tag: u32) {
-    var x = min(rx, slots * MAX_DIM);
+    let bogus = rx > MAX_BOGUS_DIM || ry > MAX_BOGUS_DIM || rz > MAX_BOGUS_DIM;
+    var x = select(min(rx, slots * MAX_DIM), min(rx, MAX_DIM), bogus);
     var y = min(ry, MAX_DIM);
     var z = min(rz, MAX_DIM);
     if (x == 0u || y == 0u || z == 0u) {
@@ -143,6 +145,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (kind == 1u) {
         words = 5u;
         out_words = 5u;
+    } else if (kind == 6u) {
+        words = 5u;
+        out_words = 4u;
     } else if (kind == 2u || kind == 5u) {
         words = 3u;
         out_words = 3u;
@@ -205,6 +210,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let start_rects = min(src[base + 2u] / 3u, MAX_RECTLIST_START_RECTS);
             dst[out + 2u] = start_rects * 6u;
             dst[out + 3u] = src[base + 3u];
+        } else if (kind == 6u) {
+            let max_rects = e.index_limit / 3u;
+            let start_rects = min(src[base + 2u] / 3u, min(max_rects, MAX_RECTLIST_START_RECTS));
+            let avail_rects = max_rects - start_rects;
+            let rects = min(src[base] / 3u, min(avail_rects, MAX_DRAW_WORK / 6u));
+            let vertices = rects * 6u;
+            dst[out] = vertices;
+            dst[out + 1u] = cut_instances(vertices, src[base + 1u]);
+            dst[out + 2u] = start_rects * 6u;
+            dst[out + 3u] = src[base + 4u];
         } else if (kind == 1u) {
             let first = src[base + 2u];
             var indices = 0u;

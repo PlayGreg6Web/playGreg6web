@@ -22,6 +22,7 @@
 #include "gpu/gpu_va_watch.h"
 #include "gpu/promoted_copy_convert.h"
 #include "gpu/readback_scratch_guard.h"
+#include "gpu/rect_list_expand.h"
 #include "gpu/state_bridge_prune.h"
 #include "os/guest_window.h"
 #include "os/os_shim.h"
@@ -2539,169 +2540,42 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
     if (bridge_.stats().draws_skipped != dropped) { describe_dropped_draw("DrawInstanced", vertices, instances); }
 }
 
-namespace {
-
-// Per-vertex attribute formats a rectangle's implied corner can be computed for: component count
-// and encoding. Integer formats use wrapping integer arithmetic, the others float arithmetic
-// (normalized formats clamped and rounded).
-enum class RectComp { F32, F16, Unorm8, Snorm8, Unorm16, Snorm16, U32, S32 };
-struct RectFormat {
-    RectComp comp;
-    uint32_t count;
-};
-
-bool rect_format(uint32_t dxgi, RectFormat* out) {
-    switch (dxgi) {
-        case 2: *out = {RectComp::F32, 4}; return true;   // R32G32B32A32_FLOAT
-        case 6: *out = {RectComp::F32, 3}; return true;   // R32G32B32_FLOAT
-        case 16: *out = {RectComp::F32, 2}; return true;  // R32G32_FLOAT
-        case 41: *out = {RectComp::F32, 1}; return true;  // R32_FLOAT
-        case 10: *out = {RectComp::F16, 4}; return true;  // R16G16B16A16_FLOAT
-        case 34: *out = {RectComp::F16, 2}; return true;  // R16G16_FLOAT
-        case 54: *out = {RectComp::F16, 1}; return true;  // R16_FLOAT
-        case 28: case 87: case 88: *out = {RectComp::Unorm8, 4}; return true;  // R8G8B8A8 / B8G8R8A8 / B8G8R8X8_UNORM
-        case 49: *out = {RectComp::Unorm8, 2}; return true;  // R8G8_UNORM
-        case 61: *out = {RectComp::Unorm8, 1}; return true;  // R8_UNORM
-        case 31: *out = {RectComp::Snorm8, 4}; return true;  // R8G8B8A8_SNORM
-        case 51: *out = {RectComp::Snorm8, 2}; return true;  // R8G8_SNORM
-        case 11: *out = {RectComp::Unorm16, 4}; return true;  // R16G16B16A16_UNORM
-        case 35: *out = {RectComp::Unorm16, 2}; return true;  // R16G16_UNORM
-        case 13: *out = {RectComp::Snorm16, 4}; return true;  // R16G16B16A16_SNORM
-        case 37: *out = {RectComp::Snorm16, 2}; return true;  // R16G16_SNORM
-        case 3: *out = {RectComp::U32, 4}; return true;  // R32G32B32A32_UINT
-        case 7: *out = {RectComp::U32, 3}; return true;
-        case 17: *out = {RectComp::U32, 2}; return true;
-        case 42: *out = {RectComp::U32, 1}; return true;
-        case 4: *out = {RectComp::S32, 4}; return true;  // R32G32B32A32_SINT
-        case 8: *out = {RectComp::S32, 3}; return true;
-        case 18: *out = {RectComp::S32, 2}; return true;
-        case 43: *out = {RectComp::S32, 1}; return true;
-        default: return false;
-    }
-}
-
-uint32_t rect_comp_bytes(RectComp c) {
-    switch (c) {
-        case RectComp::F32: case RectComp::U32: case RectComp::S32: return 4;
-        case RectComp::F16: case RectComp::Unorm16: case RectComp::Snorm16: return 2;
-        default: return 1;
-    }
-}
-
-float half_to_float(uint16_t h) {
-    const uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 0x1F, man = h & 0x3FF;
-    float v;
-    if (exp == 0) {
-        v = std::ldexp(static_cast<float>(man), -24);
-    } else if (exp == 31) {
-        v = man != 0 ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
-    } else {
-        v = std::ldexp(static_cast<float>(man | 0x400), static_cast<int>(exp) - 25);
-    }
-    return sign ? -v : v;
-}
-
-uint16_t float_to_half(float f) {
-    uint32_t x;
-    std::memcpy(&x, &f, 4);
-    const uint16_t sign = static_cast<uint16_t>((x >> 16) & 0x8000);
-    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFF) - 127 + 15;
-    uint32_t man = x & 0x7FFFFF;
-    if (((x >> 23) & 0xFF) == 0xFF) {
-        return sign | 0x7C00 | (man != 0 ? 0x200 : 0);
-    }
-    if (exp >= 31) {
-        return sign | 0x7C00;
-    }
-    if (exp <= 0) {
-        if (exp < -10) {
-            return sign;
-        }
-        man |= 0x800000;
-        const uint32_t shift = static_cast<uint32_t>(14 - exp);
-        uint32_t m = man >> shift;
-        if ((man >> (shift - 1)) & 1) {
-            ++m;  // round half up
-        }
-        return sign | static_cast<uint16_t>(m);
-    }
-    uint32_t h = (static_cast<uint32_t>(exp) << 10) | (man >> 13);
-    if (man & 0x1000) {
-        ++h;  // round half up (may carry into the exponent, which is correct)
-    }
-    return sign | static_cast<uint16_t>(h);
-}
-
-// One component of the implied corner: d = a + c - b.
-void rect_corner_component(RectComp k, const uint8_t* a, const uint8_t* b, const uint8_t* c, uint8_t* d) {
-    auto rd = [](const uint8_t* p, auto t) {
-        decltype(t) v;
-        std::memcpy(&v, p, sizeof(v));
-        return v;
-    };
-    switch (k) {
-        case RectComp::F32: {
-            const float v = rd(a, 0.0f) + rd(c, 0.0f) - rd(b, 0.0f);
-            std::memcpy(d, &v, 4);
-            break;
-        }
-        case RectComp::F16: {
-            const uint16_t v = float_to_half(half_to_float(rd(a, uint16_t{})) + half_to_float(rd(c, uint16_t{})) -
-                                             half_to_float(rd(b, uint16_t{})));
-            std::memcpy(d, &v, 2);
-            break;
-        }
-        case RectComp::Unorm8: {
-            const int v = int{*a} + int{*c} - int{*b};
-            *d = static_cast<uint8_t>(std::clamp(v, 0, 255));
-            break;
-        }
-        case RectComp::Snorm8: {
-            const int v = int{static_cast<int8_t>(*a)} + int{static_cast<int8_t>(*c)} - int{static_cast<int8_t>(*b)};
-            *d = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(v, -127, 127)));
-            break;
-        }
-        case RectComp::Unorm16: {
-            const int v = int{rd(a, uint16_t{})} + int{rd(c, uint16_t{})} - int{rd(b, uint16_t{})};
-            const uint16_t o = static_cast<uint16_t>(std::clamp(v, 0, 65535));
-            std::memcpy(d, &o, 2);
-            break;
-        }
-        case RectComp::Snorm16: {
-            const int v = int{rd(a, int16_t{})} + int{rd(c, int16_t{})} - int{rd(b, int16_t{})};
-            const int16_t o = static_cast<int16_t>(std::clamp(v, -32767, 32767));
-            std::memcpy(d, &o, 2);
-            break;
-        }
-        case RectComp::U32:
-        case RectComp::S32: {
-            const uint32_t v = rd(a, uint32_t{}) + rd(c, uint32_t{}) - rd(b, uint32_t{});
-            std::memcpy(d, &v, 4);
-            break;
-        }
-    }
-}
-
-}  // namespace
-
-bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, uint32_t start_vertex,
-                                        uint32_t start_instance, std::string* why) {
+bool CommandList::stage_rect_list_indexed(bool indexed, uint32_t start_index, uint32_t index_count, int32_t base_vertex,
+                                          ExpandedRectBindings* out, std::string* why) {
+    out->count = 0;
     const GraphicsPsoSource* src = graphics_pso_ != nullptr ? graphics_pso_->graphics_source() : nullptr;
     if (src == nullptr) {
         *why = "rectangle-list topology without a graphics pipeline description";
         return false;
     }
-    if (vertices == 0 || vertices % 3 != 0) {
-        *why = "rectangle-list draw with a vertex count that is not a multiple of 3";
+    if (index_count == 0 || index_count % 3 != 0) {
+        *why = "rectangle-list draw with a vertex/index count that is not a multiple of 3";
         return false;
     }
+    uint64_t ib_cpu = 0;
+    uint32_t ib_bytes = 0;
+    uint8_t probe = 0;
+    if (indexed) {
+        if (index_buffer_.va == 0 || index_buffer_.size == 0 ||
+            (index_buffer_.stride != 57u && index_buffer_.stride != 42u)) {
+            *why = "indexed rectangle-list draw without a valid index buffer";
+            return false;
+        }
+        ib_bytes = index_buffer_.stride == 57u ? 2u : 4u;
+        if ((uint64_t{start_index} + uint64_t{index_count}) * ib_bytes > index_buffer_.size) {
+            *why = "indexed rectangle-list draw beyond its index buffer";
+            return false;
+        }
+        ib_cpu = device_->cpu_address_for_gpu(index_buffer_.va) + uint64_t{start_index} * ib_bytes;
+        if (!com::read_guest(ib_cpu, &probe, 1)) {
+            *why = "indexed rectangle-list draw from an index buffer without CPU-visible memory";
+            return false;
+        }
+    }
     const pso::D3D12GraphicsPsoDesc& d = src->desc;
-    // Per-vertex slots and their elements (per-instance slots are left as they are).
-    // Uses fixed-size stack storage (no per-draw std::map / per-slot std::vector allocations).
-    constexpr uint32_t kMaxSlots = 32;
+    constexpr uint32_t kMaxSlots = ExpandedRectBindings::kMaxSlots;
     constexpr uint32_t kStackElems = 64;
-    std::array<uint32_t, kMaxSlots> next_offset{};
-    std::array<uint32_t, kMaxSlots> slot_counts{};
+    std::array<uint32_t, kMaxSlots> next_offset{}, slot_counts{};
     std::pair<uint32_t, uint32_t> stack_elems[kStackElems];
     uint32_t elem_slot_stack[kStackElems];
     CommandListAux& aux = aux_of(this);
@@ -2719,18 +2593,18 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
     for (uint32_t i = 0; i < num_input; ++i) {
         const pso::D3D12InputElementDesc& e = d.pInputElementDescs[i];
         const uint32_t fmt = static_cast<uint32_t>(e.Format);
-        RectFormat rf{};
+        rect_list::RectFormat rf{};
         if (e.InputSlot >= kMaxSlots) {
             *why = "rectangle-list draw with an input slot out of range";
             return false;
         }
         const uint32_t offset = e.AlignedByteOffset == pso::kD3D12AppendAlignedElement ? next_offset[e.InputSlot]
                                                                                        : e.AlignedByteOffset;
-        if (!rect_format(fmt, &rf)) {
+        if (!rect_list::rect_format(fmt, &rf)) {
             *why = "rectangle-list draw with vertex format " + std::to_string(fmt) + " (implied corner not computed)";
             return false;
         }
-        next_offset[e.InputSlot] = offset + rf.count * rect_comp_bytes(rf.comp);
+        next_offset[e.InputSlot] = offset + rf.count * rect_list::rect_comp_bytes(rf.comp);
         if (e.InputSlotClass == pso::D3D12InputClassification::PerVertexData) {
             elem_ptr[total_pv_elems] = {offset, fmt};
             elem_slot_ptr[total_pv_elems] = e.InputSlot;
@@ -2738,61 +2612,54 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
             ++slot_counts[e.InputSlot];
         }
     }
-
-    const uint32_t rects = vertices / 3;
-    struct SlotPlan {
-        uint32_t slot = 0;
-        uint64_t src = 0;
-        uint32_t stride = 0;
-        uint32_t elem_count = 0;
-    };
+    const uint32_t rects = index_count / 3u;
+    constexpr uint64_t kMaxExpandedBytes = uint64_t{64u} << 20;
+    struct SlotPlan { uint32_t slot = 0; uint64_t src = 0; uint32_t vb_size = 0; uint32_t stride = 0; uint32_t elem_count = 0; };
     SlotPlan plans[kMaxSlots];
     uint32_t plan_count = 0;
     for (uint32_t slot = 0; slot < kMaxSlots; ++slot) {
-        if (slot_counts[slot] == 0) {
-            continue;
-        }
+        if (slot_counts[slot] == 0) { continue; }
         const VertexBufferRecord& vb = vertex_buffers_[slot];
-        if (vb.va == 0 || vb.stride == 0) {
+        if (vb.va == 0 || vb.stride == 0 || (indexed && vb.size < vb.stride)) {
             *why = "rectangle-list draw without a vertex buffer in slot " + std::to_string(slot);
             return false;
         }
         for (uint32_t i = 0; i < total_pv_elems; ++i) {
-            if (elem_slot_ptr[i] != slot) {
-                continue;
-            }
-            RectFormat rf{};
-            rect_format(elem_ptr[i].second, &rf);
-            if (elem_ptr[i].first + rf.count * rect_comp_bytes(rf.comp) > vb.stride) {
+            if (elem_slot_ptr[i] != slot) { continue; }
+            rect_list::RectFormat rf{};
+            rect_list::rect_format(elem_ptr[i].second, &rf);
+            if (elem_ptr[i].first + rf.count * rect_list::rect_comp_bytes(rf.comp) > vb.stride) {
                 *why = "rectangle-list draw with an element beyond the vertex stride";
                 return false;
             }
         }
-        if ((uint64_t{start_vertex} + uint64_t{vertices}) * vb.stride > vb.size) {
+        if (!indexed && (uint64_t{start_index} + uint64_t{index_count}) * vb.stride > vb.size) {
             *why = "rectangle-list draw beyond its vertex buffer";
             return false;
         }
+        if (indexed && uint64_t{rects} * 6u * vb.stride > kMaxExpandedBytes) {
+            *why = "indexed rectangle-list expansion exceeds 64 MiB limit";
+            return false;
+        }
         const uint64_t cpu = device_->cpu_address_for_gpu(vb.va);
-        uint8_t probe = 0;
         if (!com::read_guest(cpu, &probe, 1)) {
             *why = "rectangle-list draw from a vertex buffer without CPU-visible memory";
             return false;
         }
-        plans[plan_count++] = SlotPlan{slot, cpu + uint64_t{start_vertex} * vb.stride, vb.stride, slot_counts[slot]};
+        const uint64_t src_addr = indexed ? cpu : (cpu + uint64_t{start_index} * vb.stride);
+        plans[plan_count++] = SlotPlan{slot, src_addr, vb.size, vb.stride, slot_counts[slot]};
     }
-
-    // List-owned vertex buffers, reused across recordings.
     const size_t prev_expansions = rect_expansions_.size();
     const size_t prev_buffers_used = rect_buffers_used_;
-    d3d12_xs::D3D12VertexBufferView views[kMaxSlots];
     for (uint32_t pi = 0; pi < plan_count; ++pi) {
         const SlotPlan& sp = plans[pi];
-        const uint64_t bytes = uint64_t{rects} * 6 * sp.stride;
+        const uint64_t bytes = uint64_t{rects} * 6u * sp.stride;
         if (rect_buffers_used_ == rect_buffers_.size() || rect_buffers_[rect_buffers_used_]->desc().Width < bytes) {
             com::Ref<Resource> buffer = device_->create_internal_buffer(std::max<uint64_t>(bytes, 4096));
             if (!buffer) {
                 rect_expansions_.resize(prev_expansions);
                 rect_buffers_used_ = prev_buffers_used;
+                out->count = 0;
                 *why = "rectangle-list draw: no vertex buffer for the expansion";
                 return false;
             }
@@ -2806,33 +2673,88 @@ bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, u
         RectExpansion x;
         x.buffer_id = buffer->id();
         x.src = sp.src;
+        x.ib_src = ib_cpu;
+        x.vb_size = sp.vb_size;
+        x.ib_index_bytes = ib_bytes;
+        x.base_vertex = indexed ? base_vertex : 0;
         x.stride = sp.stride;
         x.rects = rects;
         x.elements.reserve(sp.elem_count);
         for (uint32_t i = 0; i < total_pv_elems; ++i) {
-            if (elem_slot_ptr[i] == sp.slot) {
-                x.elements.push_back(elem_ptr[i]);
-            }
+            if (elem_slot_ptr[i] == sp.slot) { x.elements.push_back(elem_ptr[i]); }
         }
         d3d12_xs::D3D12VertexBufferView v{};
         v.buffer_id = buffer->id();
-        v.offset = 0;
         v.size_in_bytes = static_cast<uint32_t>(bytes);
         v.stride_in_bytes = sp.stride;
-        views[pi] = v;
+        out->slots[out->count] = sp.slot;
+        out->views[out->count] = v;
+        ++out->count;
         rect_expansions_.push_back(std::move(x));
     }
-    for (uint32_t pi = 0; pi < plan_count; ++pi) {
-        bridge_.IASetVertexBuffers(plans[pi].slot, 1, &views[pi]);
+    return true;
+}
+
+bool CommandList::expand_rect_list_draw(uint32_t vertices, uint32_t instances, uint32_t start_vertex,
+                                        uint32_t start_instance, std::string* why) {
+    ExpandedRectBindings binds{};
+    if (!stage_rect_list_indexed(/*indexed=*/false, start_vertex, vertices, 0, &binds, why)) {
+        return false;
+    }
+    for (uint32_t pi = 0; pi < binds.count; ++pi) {
+        bridge_.IASetVertexBuffers(binds.slots[pi], 1, &binds.views[pi]);
     }
     bridge_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
     const uint64_t dropped = bridge_.stats().draws_skipped;
-    bridge_.DrawInstanced(rects * 6, instances, 0, start_instance);
+    const uint32_t expanded_verts = (vertices / 3u) * 6u;
+    bridge_.DrawInstanced(expanded_verts, instances, 0, start_instance);
     if (bridge_.stats().draws_skipped != dropped) {
-        describe_dropped_draw("DrawInstanced (expanded rectangle list)", rects * 6, instances);
+        describe_dropped_draw("DrawInstanced (expanded rectangle list)", expanded_verts, instances);
     }
-    for (uint32_t pi = 0; pi < plan_count; ++pi) {
-        bridge_.IASetVertexBuffers(plans[pi].slot, 1, &bridge_vb_views_[plans[pi].slot]);
+    for (uint32_t pi = 0; pi < binds.count; ++pi) {
+        bridge_.IASetVertexBuffers(binds.slots[pi], 1, &bridge_vb_views_[binds.slots[pi]]);
+    }
+    bridge_.IASetPrimitiveTopology(static_cast<pso::D3DPrimitiveTopology>(xbox::kTopologyRectList));
+    device_->count(xbox::Counter::RectListDrawsExpanded);
+    return true;
+}
+
+bool CommandList::prepare_rect_list_indexed_indirect(int32_t base_vertex, ExpandedRectBindings* out,
+                                                     std::string* why) {
+    if (index_buffer_.va == 0 || index_buffer_.size == 0 ||
+        (index_buffer_.stride != 57u && index_buffer_.stride != 42u)) {
+        *why = "indirect indexed rectangle-list without a valid index buffer";
+        return false;
+    }
+    const uint32_t ib_bytes = index_buffer_.stride == 57u ? 2u : 4u;
+    const uint32_t rects = (index_buffer_.size / ib_bytes) / 3u;
+    if (rects == 0) {
+        *why = "indirect indexed rectangle-list index buffer holds zero rectangles";
+        return false;
+    }
+    return stage_rect_list_indexed(/*indexed=*/true, 0u, rects * 3u, base_vertex, out, why);
+}
+
+bool CommandList::expand_rect_list_indexed_draw(uint32_t indices, uint32_t instances, uint32_t start_index,
+                                                int32_t base_vertex, uint32_t start_instance, std::string* why) {
+    ExpandedRectBindings binds{};
+    if (!stage_rect_list_indexed(/*indexed=*/true, start_index, indices, base_vertex, &binds, why)) {
+        return false;
+    }
+    for (uint32_t pi = 0; pi < binds.count; ++pi) {
+        bridge_.IASetVertexBuffers(binds.slots[pi], 1, &binds.views[pi]);
+    }
+    bridge_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+    const uint64_t drawn_before = bridge_.stats().draws;
+    const uint64_t dropped = bridge_.stats().draws_skipped;
+    const uint32_t expanded_verts = (indices / 3u) * 6u;
+    bridge_.DrawInstanced(expanded_verts, instances, 0, start_instance);
+    if (bridge_.stats().draws != drawn_before) { note_graphics_depth_written(aux_of(this), graphics_pso_); }
+    if (bridge_.stats().draws_skipped != dropped) {
+        describe_dropped_draw("DrawIndexedInstanced (expanded rectangle list)", expanded_verts, instances);
+    }
+    for (uint32_t pi = 0; pi < binds.count; ++pi) {
+        bridge_.IASetVertexBuffers(binds.slots[pi], 1, &bridge_vb_views_[binds.slots[pi]]);
     }
     bridge_.IASetPrimitiveTopology(static_cast<pso::D3DPrimitiveTopology>(xbox::kTopologyRectList));
     device_->count(xbox::Counter::RectListDrawsExpanded);
@@ -2877,8 +2799,12 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
     }
     CommandListAux& aux = aux_of(this);
     sync_graphics_depth_srvs(*device_, aux, graphics_root_signature_, graphics_pso_, graphics_root_args_);
-    if (skip_rect_list_draw("DrawIndexedInstanced", indices, instances,
-                            "indexed rectangle-list topology (not expanded; the title draws none)")) {
+    if (rect_list_) {
+        aux.rect_why_scratch.clear();
+        if (!expand_rect_list_indexed_draw(indices, instances, start_index, base_vertex, start_instance,
+                                           &aux.rect_why_scratch)) {
+            skip_rect_list_draw("DrawIndexedInstanced", indices, instances, aux.rect_why_scratch.c_str());
+        }
         return;
     }
     const uint64_t drawn_before = bridge_.stats().draws;
@@ -4118,39 +4044,45 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
         std::vector<uint8_t>& in = aux.rect_in_scratch;
         std::vector<uint8_t>& out_bytes = aux.rect_out_scratch;
         std::vector<uint8_t>& v3_heap = aux.rect_v3_scratch;
-        uint8_t v3_stack[256];
+        std::vector<uint8_t> ib_scratch;
         for (const RectExpansion& x : rect_expansions_) {
-            in.resize(static_cast<size_t>(uint64_t{x.rects} * 3 * x.stride));
-            if (!com::read_guest(x.src, in.data(), in.size())) {
-                device_->note_bad_argument("ExecuteCommandLists: rectangle-list vertices at " + hex(x.src) +
-                                           " no longer readable");
-                continue;
-            }
-            out_bytes.resize(static_cast<size_t>(uint64_t{x.rects} * 6 * x.stride));
-            uint8_t* v3_ptr = v3_stack;
-            if (x.stride > sizeof(v3_stack)) {
-                v3_heap.resize(x.stride);
-                v3_ptr = v3_heap.data();
-            }
-            for (uint32_t r = 0; r < x.rects; ++r) {
-                const uint8_t* v0 = in.data() + size_t{r} * 3 * x.stride;
-                const uint8_t* v1 = v0 + x.stride;
-                const uint8_t* v2 = v1 + x.stride;
-                uint8_t* o = out_bytes.data() + size_t{r} * 6 * x.stride;
-                std::memcpy(v3_ptr, v0, x.stride);
-                for (const auto& [offset, fmt] : x.elements) {
-                    RectFormat rf{};
-                    rect_format(fmt, &rf);
-                    const uint32_t cb = rect_comp_bytes(rf.comp);
-                    for (uint32_t c = 0; c < rf.count; ++c) {
-                        const uint32_t at = offset + c * cb;
-                        rect_corner_component(rf.comp, v0 + at, v1 + at, v2 + at, v3_ptr + at);
+            if (x.ib_src == 0) {
+                in.resize(static_cast<size_t>(uint64_t{x.rects} * 3 * x.stride));
+                if (!com::read_guest(x.src, in.data(), in.size())) {
+                    device_->note_bad_argument("ExecuteCommandLists: rectangle-list vertices at " + hex(x.src) +
+                                               " no longer readable");
+                    continue;
+                }
+                rect_list::expand_linear_rects(in.data(), x.rects, x.stride, x.elements, &out_bytes, &v3_heap);
+            } else {
+                const uint32_t idx_count = x.rects * 3u;
+                ib_scratch.resize(static_cast<size_t>(uint64_t{idx_count} * x.ib_index_bytes));
+                if (!com::read_guest(x.ib_src, ib_scratch.data(), ib_scratch.size())) {
+                    device_->note_bad_argument("ExecuteCommandLists: rectangle-list indices at " + hex(x.ib_src) +
+                                               " no longer readable");
+                    continue;
+                }
+                const uint32_t max_verts = x.stride != 0u ? (x.vb_size / x.stride) : 0u;
+                uint64_t min_v = 0, max_v = 0;
+                uint32_t slice_bytes = 0;
+                int32_t adj_base = x.base_vertex;
+                if (rect_list::scan_index_vertex_range(ib_scratch.data(), x.ib_index_bytes, idx_count, x.base_vertex,
+                                                       max_verts, &min_v, &max_v)) {
+                    const bool can_slice =
+                        int64_t{x.base_vertex} - static_cast<int64_t>(min_v) >= std::numeric_limits<int32_t>::min();
+                    const uint64_t read_off = can_slice ? min_v * x.stride : 0u;
+                    slice_bytes = can_slice ? static_cast<uint32_t>((max_v - min_v + 1u) * x.stride) : x.vb_size;
+                    adj_base = can_slice ? static_cast<int32_t>(int64_t{x.base_vertex} - static_cast<int64_t>(min_v))
+                                         : x.base_vertex;
+                    in.resize(slice_bytes);
+                    if (!com::read_guest(x.src + read_off, in.data(), in.size())) {
+                        device_->note_bad_argument("ExecuteCommandLists: indexed rectangle-list vertices at " +
+                                                   hex(x.src + read_off) + " no longer readable");
+                        continue;
                     }
                 }
-                for (const uint8_t* v : {v0, v1, v2, v2, static_cast<const uint8_t*>(v3_ptr), v0}) {
-                    std::memcpy(o, v, x.stride);
-                    o += x.stride;
-                }
+                rect_list::expand_indexed_rects(ib_scratch.data(), x.ib_index_bytes, in.data(), slice_bytes, adj_base,
+                                                x.rects, x.stride, x.elements, &out_bytes, &v3_heap);
             }
             for (uint64_t off = 0; off < out_bytes.size(); off += kMaxWriteChunk) {
                 const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, out_bytes.size() - off);

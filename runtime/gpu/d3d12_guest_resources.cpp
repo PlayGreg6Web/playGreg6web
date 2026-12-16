@@ -1,5 +1,6 @@
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/d3d12_uniform_home_share.h"
+#include "gpu/dxbc_input_signature.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/int_storage_redirect.h"
 #include "gpu/mesh_pso_dump.h"
@@ -14,6 +15,7 @@
 #include "gpu/texture_band_upload.h"
 #include "gpu/texture_budget.h"
 #include "gpu/upload_diff_helpers.h"
+#include "gpu/wide_storage_coalesce.h"
 #include "gpu/xbox_embedded_native.h"
 
 #include <optional>
@@ -4488,39 +4490,29 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                    [&](RelocatedStorage& rs) { touch_storage_lru(rs, present); }, buffer_id, offset,
                    require_zero_offset) && reloc_home_stats::global().note_hit();
     };
-    // A wide raw root region fits kRawRootWideBudgetBytes or replaces the least recently used one that is
-    // settled (unused for kReuseAfterPresents); otherwise it is refused before any read and the binding
-    // takes a slab. Evicting regions still in use thrashed: a 3D frame touches more than fit (N2).
-    const auto wide_plan = [&](bool* allowed) {
-        uint64_t bytes = 0;
-        auto victim = storage_relocations_.end();
-        for (size_t i = 0; i < storage_wide_keys_.size();) {
-            const auto it = storage_relocations_.find(storage_wide_keys_[i]);
-            if (it == storage_relocations_.end()) {
-                storage_wide_keys_[i] = storage_wide_keys_.back();
-                storage_wide_keys_.pop_back();
-                continue;
-            }
-            bytes += it->second.slot_capacity;
-            const uint64_t used = it->second.lru_node.last_used_present;
-            if (present >= used + kReuseAfterPresents &&
-                (victim == storage_relocations_.end() || used < victim->second.lru_node.last_used_present)) {
-                victim = it;
-            }
-            ++i;
-        }
-        *allowed = bytes + need <= kRawRootWideBudgetBytes || victim != storage_relocations_.end();
-        return bytes + need <= kRawRootWideBudgetBytes ? storage_relocations_.end() : victim;
-    };
+    uint64_t home_va = va, home_size = size, home_need = need;
     {
         std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
         if (take_hit()) {
             return true;
         }
-        bool allowed = true;
-        if (wide && (wide_plan(&allowed), !allowed)) {
-            count_work(Work::StorageWideRefused);
-            return false;
+        if (wide) {
+            const auto wt = wide_storage::choose_wide_target(storage_relocations_, storage_wide_keys_, va, size);
+            auto plan = wide_storage::plan_wide_eviction(storage_relocations_, storage_wide_keys_, wt.va, wt.size,
+                                                         align_up(wt.size, kStorageOffsetAlignment), present,
+                                                         kReuseAfterPresents, kRawRootWideBudgetBytes);
+            if (!plan.allowed && wt.coalesced) {
+                plan = wide_storage::plan_wide_eviction(storage_relocations_, storage_wide_keys_, va, size, need,
+                                                        present, kReuseAfterPresents, kRawRootWideBudgetBytes);
+            } else if (plan.allowed && wt.coalesced) {
+                home_va = wt.va;
+                home_size = wt.size;
+                home_need = align_up(home_size, kStorageOffsetAlignment);
+            }
+            if (!plan.allowed) {
+                count_work(Work::StorageWideRefused);
+                return false;
+            }
         }
     }
 
@@ -4530,16 +4522,17 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     // during the read it may have taken the write marks of a write that landed after it, so the entry is
     // then marked hash_next_flush.
     const uint64_t flush_epoch_before = flush_epoch_.load(std::memory_order_acquire);
-    std::vector<uint8_t> bytes(static_cast<size_t>(size), 0);
-    const bool gpu_pt = os::xmem_windows::has_gpu_page_mappings_in_range(va, size);
-    if (!(gpu_pt ? streamed_residency::read_gpu_window_best_effort(va, cpu_va, bytes.data(), bytes.size())
-                 : ((wide && storage_sparse_sync::read_sparse_range(cpu_va, size, bytes.data())) ||
-                    read_guest_best_effort(cpu_va, bytes.data(), bytes.size())))) {
+    const uint64_t home_cpu_va = home_va == va ? cpu_va : cpu_address_for_gpu(home_va);
+    std::vector<uint8_t> bytes(static_cast<size_t>(home_size), 0);
+    const bool gpu_pt = os::xmem_windows::has_gpu_page_mappings_in_range(home_va, home_size);
+    if (!(gpu_pt ? streamed_residency::read_gpu_window_best_effort(home_va, home_cpu_va, bytes.data(), bytes.size())
+                 : ((wide && storage_sparse_sync::read_sparse_range(home_cpu_va, home_size, bytes.data())) ||
+                    read_guest_best_effort(home_cpu_va, bytes.data(), bytes.size())))) {
         return false;
     }
     std::vector<uint64_t> init_blocks;
-    const uint64_t hash = storage_block_diff::hash_blocks_and_root(bytes.data(), size, &init_blocks);
-    const uint64_t write_len = align_up(size, 4u);
+    const uint64_t hash = storage_block_diff::hash_blocks_and_root(bytes.data(), home_size, &init_blocks);
+    const uint64_t write_len = align_up(home_size, 4u);
     bytes.resize(static_cast<size_t>(write_len), 0);
     // Plan non-zero spans outside the lock without speculatively encoding WriteBuffer packets or
     // touching ring_bytes stats; we decide fresh vs reused slot first and encode exactly once (#2419).
@@ -4550,16 +4543,21 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     if (take_hit()) {
         return true;  // another thread placed the same range meanwhile
     }
-    bool wide_allowed = true;
-    const auto wide_victim = wide ? wide_plan(&wide_allowed) : storage_relocations_.end();
-    if (!wide_allowed) {
-        count_work(Work::StorageWideRefused);
-        return false;
+    wide_storage::WideEvictionPlan<decltype(storage_relocations_), RelocatedStorageKey> wide_ev{};
+    wide_ev.reuse_victim = storage_relocations_.end();
+    if (wide) {
+        wide_ev = wide_storage::plan_wide_eviction(storage_relocations_, storage_wide_keys_, home_va, home_size,
+                                                   home_need, present, kReuseAfterPresents, kRawRootWideBudgetBytes);
+        if (!wide_ev.allowed) {
+            count_work(Work::StorageWideRefused);
+            return false;
+        }
     }
+    const RelocatedStorageKey place_key{home_va, home_size, dedicated};
     count_work(Work::StorageRelocationMisses);
     reloc_policy_stats_.note_miss(
-        va, dedicated,
-        reloc_policy::is_unaligned_resource_va<d3d::GpuVaResolution>(bridge_.get(), va, kStorageOffsetAlignment,
+        home_va, dedicated,
+        reloc_policy::is_unaligned_resource_va<d3d::GpuVaResolution>(bridge_.get(), home_va, kStorageOffsetAlignment,
                                                                      require_zero_offset),
         fresh_upload_bytes);
 
@@ -4578,6 +4576,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
         if (it->second.wide) {
             storage_wide_bytes_ -= std::min(storage_wide_bytes_, it->second.slot_capacity);
+            wide_storage::erase_wide_key(storage_wide_keys_, it->first);
         }
         if (!it->second.dedicated) {
             const uint32_t chunk = it->second.buffer_id;
@@ -4609,22 +4608,31 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         dirty_tracker.clear_buffer(this, old_id);
     };
     const auto over_hard_bound = [&] {
-        return reloc_policy::over_hard_bound(storage_relocations_.size(), storage_relocation_bytes_, need,
+        return reloc_policy::over_hard_bound(storage_relocations_.size(), storage_relocation_bytes_, home_need,
                                              kHardMaxEntries, kHardMaxBytes);
     };
-    // Wide raw root regions have their own kRawRootWideBudgetBytes cap (managed by wide_plan above), so
+    // Wide raw root regions have their own kRawRootWideBudgetBytes cap (managed by wide_storage above), so
     // exclude them from the 512 MiB non-wide soft byte bound to avoid continuous soft_bytes thrashing.
     const auto non_wide_bytes = [&] {
         return storage_relocation_bytes_ - std::min(storage_relocation_bytes_, storage_wide_bytes_);
     };
-    if (wide_victim != storage_relocations_.end()) {
+    for (auto sub_it : wide_ev.retire_subhomes) {
+        destroy_dedicated(sub_it->second.buffer_id);
+        erase_entry(sub_it, reloc_policy::EvictReason::SoftBytes);
+    }
+    if (wide_ev.reuse_victim != storage_relocations_.end()) {
         // The settled wide region's buffer (same capacity) is handed to the new one.
-        target_buf = wide_victim->second.buffer_id;
-        target_off = wide_victim->second.offset;
-        target_cap = wide_victim->second.slot_capacity;
+        target_buf = wide_ev.reuse_victim->second.buffer_id;
+        target_off = wide_ev.reuse_victim->second.offset;
+        target_cap = wide_ev.reuse_victim->second.slot_capacity;
         prior_dirty_end = dirty_tracker.lookup_dirty_end(this, target_buf, target_off, target_cap);
-        erase_entry(wide_victim, reloc_policy::EvictReason::SoftBytes);
-    } else if ((!wide && reloc_policy::over_soft_bound(storage_relocations_.size(), non_wide_bytes(), need)) ||
+        erase_entry(wide_ev.reuse_victim, reloc_policy::EvictReason::SoftBytes);
+    } else if (!wide_ev.evict_victims.empty()) {
+        for (auto ev_it : wide_ev.evict_victims) {
+            destroy_dedicated(ev_it->second.buffer_id);
+            erase_entry(ev_it, reloc_policy::EvictReason::SoftBytes);
+        }
+    } else if ((!wide && reloc_policy::over_soft_bound(storage_relocations_.size(), non_wide_bytes(), home_need)) ||
                over_hard_bound()) {
         const bool forced = over_hard_bound();
         const auto settled = [&](const StorageLru::Node& n) {
@@ -4638,7 +4646,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         auto reuse_it = storage_relocations_.end();
         size_t looked = 0;
         if (const StorageLru::Node* n = storage_relocation_lru_.find_reuse(
-                present, forced, need, dedicated, kReuseAfterPresents, &looked, max_reuse_capacity(need))) {
+                present, forced, home_need, dedicated, kReuseAfterPresents, &looked, max_reuse_capacity(home_need))) {
             reuse_it = entry_of(*n);
         }
         count_work(Work::StorageReuseScanSteps, looked);
@@ -4705,7 +4713,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         if (dedicated) {
             target_buf = allocate_id();
             target_off = 0;
-            target_cap = need;
+            target_cap = home_need;
             dirty_tracker.clear_buffer(this, target_buf);
             enc.create_buffer(target_buf, kHomeUsage, target_cap);
             bridge_->register_buffer(target_buf, allocate_gpu_va(target_cap), target_cap);
@@ -4733,8 +4741,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     reloc_policy_stats_.note_placement(reused_slot, uploaded_bytes);
 
     RelocatedStorage entry{};
-    entry.va = va;
-    entry.size = size;
+    entry.va = home_va;
+    entry.size = home_size;
     entry.buffer_id = target_buf;
     entry.offset = target_off;
     entry.slot_capacity = target_cap;
@@ -4746,7 +4754,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     entry.dedicated = dedicated;
     entry.wide = wide;
     entry.created_epoch = relocation_evictions_.load(std::memory_order_relaxed);
-    const auto placed = storage_relocations_.emplace(key, std::move(entry)).first;
+    const auto placed = storage_relocations_.emplace(place_key, std::move(entry)).first;
     const uint64_t hkey = storage_home_key(target_buf, target_off);
     storage_home_index_[hkey] = placed;
     storage_home_spans_[hkey] = placed;
@@ -4757,7 +4765,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     storage_relocation_bytes_ += target_cap;
     if (wide) {
         storage_wide_bytes_ += target_cap;
-        storage_wide_keys_.push_back(key);
+        storage_wide_keys_.push_back(place_key);
     }
     reloc_home_stats::global().note_miss(storage_relocations_, placed, uploaded_bytes, storage_relocation_bytes_);
     if (!dedicated) {
@@ -4820,7 +4828,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     }
 
     *buffer_id = target_buf;
-    *offset = target_off;
+    *offset = target_off + (va - home_va);
     return true;
 }
 
@@ -6527,6 +6535,7 @@ HResult Device::create_graphics_pso(const GuestGraphicsPipelineStateDesc& g, con
         note_bad_argument("CreateGraphicsPipelineState: no vertex shader");
         return kEInvalidArg;
     }
+    dxbc_isg::global_cache().cache_from_guest(d.vs, g.VS.pShaderBytecode, g.VS.BytecodeLength);
     // Xbox rectangle topology type: kept as triangles plus a flag (d3d12_xs_xbox.h).
     src.rect_list = g.PrimitiveTopologyType == xbox::kTopologyTypeRect;
     const uint32_t topology_type = src.rect_list ? 3u : g.PrimitiveTopologyType;
@@ -6885,8 +6894,10 @@ bool Device::resolve_with_pack(GraphicsPsoSource& src, uint64_t* vs_key, uint64_
         std::vector<pso::VertexInputFetch> fetches;
         if (ok) {
             JoinStats join_stats;
+            std::vector<ReflectedInputSemantic> vs_sem;
+            dxbc_isg::global_cache().lookup(d.vs, &vs_sem);
             ok = join_vertex_inputs(*vs_refl, src.input.data(), static_cast<uint32_t>(src.input.size()), &fetches,
-                                    &report, &join_stats);
+                                    &report, &join_stats, vs_sem.data(), static_cast<uint32_t>(vs_sem.size()));
             std::vector<ReflectedStageRef> stages{{GpuShaderStageBits::Vertex, vs_refl}};
             if (ps_refl != nullptr) {
                 stages.push_back({GpuShaderStageBits::Fragment, ps_refl});

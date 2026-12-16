@@ -9411,6 +9411,8 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     const size_t size_before = encoder_.size();
     const uint32_t clamp_kind = (e.kind == IndirectKind::Draw && rect_list_expand)
                                     ? kIndirectClampKindDrawRectListExpanded
+                                : (e.kind == IndirectKind::DrawIndexed && e.rect_list_indexed_expand)
+                                    ? kIndirectClampKindDrawIndexedRectListExpanded
                                 : split_slots != 0 ? indirect_split::kClampKind
                                                    : static_cast<uint32_t>(e.kind);
     const StateBridgeDevice::IndirectClamp clamp = device_.indirect_clamp(encoder_, clamp_kind);
@@ -9559,7 +9561,8 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     const uint32_t record = e.kind == IndirectKind::DrawIndexed                                        ? 20u
                             : e.kind == IndirectKind::Dispatch || e.kind == IndirectKind::DispatchMesh ? 12u
                                                                                                        : 16u;
-    const uint32_t out_record = indirect_output_bytes(e.kind);
+    const uint32_t out_record =
+        (e.kind == IndirectKind::DrawIndexed && e.rect_list_indexed_expand) ? 16u : indirect_output_bytes(e.kind);
     const auto skip = [&](IndirectSkipReason reason) {
         last_indirect_skip_ = reason;
         ++stats_.indirect_skipped;
@@ -9719,7 +9722,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
             prepare_failure = IndirectSkipReason::BridgeRenderPrepareFailed;
             return false;
         }
-        apply_input_assembler(e.kind == IndirectKind::DrawIndexed);
+        apply_input_assembler(e.kind == IndirectKind::DrawIndexed && !e.rect_list_indexed_expand);
         return true;
     };
     const auto finish_compute_dispatch = [&]() {
@@ -9761,7 +9764,8 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
         }
     };
     if (e.kind != IndirectKind::Dispatch) {
-        opcode = e.kind == IndirectKind::DrawIndexed ? GpuOpcode::DrawIndexedIndirect : GpuOpcode::DrawIndirect;
+        opcode = (e.kind == IndirectKind::DrawIndexed && !e.rect_list_indexed_expand) ? GpuOpcode::DrawIndexedIndirect
+                                                                                       : GpuOpcode::DrawIndirect;
     }
     // Xbox DI_PT_RECTLIST (topology 17) has no WebGPU equivalent: prepare the render pipeline as
     // TriangleList (matching prepare_mesh_draw and avoiding PipelineDiag::InvalidEnumValue) and

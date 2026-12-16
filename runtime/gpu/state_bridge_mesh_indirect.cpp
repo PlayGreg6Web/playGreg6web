@@ -155,6 +155,9 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p.kind == 1u) {
         words = 5u;
         out_words = 5u;
+    } else if (p.kind == 6u) {
+        words = 5u;
+        out_words = 4u;
     } else if (p.kind == 2u || p.kind == 5u) {
         words = 3u;
         out_words = 3u;
@@ -203,6 +206,16 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         dst[out + 1u] = cut_instances(vertices, dst[out + 1u]);
         let start_rects = min(dst[out + 2u] / 3u, MAX_RECTLIST_START_RECTS);
         dst[out + 2u] = start_rects * 6u;
+    } else if (p.kind == 6u) {
+        let max_rects = p.index_limit / 3u;
+        let start_rects = min(dst[out + 2u] / 3u, min(max_rects, MAX_RECTLIST_START_RECTS));
+        let avail_rects = max_rects - start_rects;
+        let rects = min(dst[out] / 3u, min(avail_rects, MAX_DRAW_WORK / 6u));
+        let vertices = rects * 6u;
+        dst[out] = vertices;
+        dst[out + 1u] = cut_instances(vertices, dst[out + 1u]);
+        dst[out + 2u] = start_rects * 6u;
+        dst[out + 3u] = src[base + 4u];
     } else if (p.kind == 1u) {
         let first = dst[out + 2u];
         var indices = 0u;

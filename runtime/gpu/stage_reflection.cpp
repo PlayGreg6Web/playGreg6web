@@ -5095,7 +5095,8 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
 }
 
 bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementDesc* elements, uint32_t count,
-                        std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats) {
+                        std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats,
+                        const ReflectedInputSemantic* vs_semantics, uint32_t vs_semantic_count) {
     struct Element {
         uint32_t element_index;
         uint32_t slot, offset, size;
@@ -5131,11 +5132,7 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
             continue;
         }
         const Element el{i, e.InputSlot, offset, vf.byte_size, vf.format, e.SemanticName, e.SemanticIndex};
-        if (use_stack) {
-            placed_stack[placed_count++] = el;
-        } else {
-            placed_heap.push_back(el);
-        }
+        if (use_stack) { placed_stack[placed_count++] = el; } else { placed_heap.push_back(el); }
     }
     const Element* const placed_data = use_stack ? placed_stack : placed_heap.data();
     const size_t placed_size = use_stack ? placed_count : placed_heap.size();
@@ -5152,24 +5149,20 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
         };
         const Element* hit = nullptr;
         if (in.positional) {
+            const bool by_sem = vs_semantics != nullptr && in.location < vs_semantic_count;
             for (size_t pi = 0; pi < placed_size; ++pi) {
                 const Element& el = placed_data[pi];
-                if (el.element_index == in.location) {
-                    hit = &el;
-                    break;
-                }
+                const bool match = by_sem
+                    ? (el.index == vs_semantics[in.location].index && match_input_semantic_name(el.name, vs_semantics[in.location].name))
+                    : (el.element_index == in.location);
+                if (match) { hit = &el; break; }
             }
         } else {
             for (size_t pi = 0; pi < placed_size; ++pi) {
                 const Element& el = placed_data[pi];
                 if (el.slot == in.vb_slot && in.byte_offset >= el.offset && in.byte_offset < el.offset + el.size) {
-                    if (el.offset == in.byte_offset) {
-                        hit = &el;
-                        break;
-                    }
-                    if (hit == nullptr) {
-                        hit = &el;
-                    }
+                    if (el.offset == in.byte_offset) { hit = &el; break; }
+                    if (hit == nullptr) { hit = &el; }
                 }
             }
         }
