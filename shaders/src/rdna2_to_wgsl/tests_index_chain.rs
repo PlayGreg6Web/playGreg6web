@@ -91,3 +91,81 @@ fn bindings_json_writes_the_chain_as_the_source() {
     assert!(json.contains("\"source\": {\"index_chain\": {\"version\": 1, \"heap\": \"resource\""), "{json}");
     assert!(!json.contains("dynamic_offset_unbounded"), "{json}");
 }
+
+/// Pixel shader chaining `cbv_count` distinct CBVs (`1..=9`) from table `s8` to compute a
+/// resource-heap T# byte offset (`CB_{n-1}[...CB_1[CB_0[16]]...] << 5`).
+fn multi_cbv_heap_texture_program(cbv_count: usize) -> Vec<u8> {
+    assert!((1..=9).contains(&cbv_count));
+    let mut w = vec![
+        enc_sop1(0x03, 20, 15),  // s_mov_b32 s20, s15 (heap base lo)
+        enc_sop1(0x03, 21, 128), // s_mov_b32 s21, 0   (heap base hi)
+    ];
+    for i in 0..cbv_count {
+        let sdata = 24 + (i as u8) * 4;
+        let off = 0x40 + (i as i32) * 0x20;
+        w.extend_from_slice(&enc_smem(0x02, sdata, 4, NULL_SOFFSET, off, false, false));
+    }
+    // Static sampler S# in s[64:67] (`ssamp = 16`) from table `s8` + 0x200.
+    w.extend_from_slice(&enc_smem(0x02, 64, 4, NULL_SOFFSET, 0x200, false, false));
+    w.push(enc_sopp(0x0C, 0)); // s_waitcnt
+    // Alternating temp SGPRs `s0` / `s1` (non-user-data in Fragment stage).
+    for i in 0..cbv_count {
+        let cbv_sbase_pair = (24 + (i as u8) * 4) / 2;
+        let dst = (i & 1) as u8;
+        if i == 0 {
+            w.extend_from_slice(&enc_smem(0x08, dst, cbv_sbase_pair, NULL_SOFFSET, 0x10, false, false));
+        } else {
+            let src = ((i - 1) & 1) as u8;
+            w.extend_from_slice(&enc_smem(0x08, dst, cbv_sbase_pair, src, 0, false, false));
+        }
+        w.push(enc_sopp(0x0C, 0));
+    }
+    let last = ((cbv_count - 1) & 1) as u8;
+    w.push(enc_sop2(0x1E, last, last, 128 + 5)); // s_lshl_b32 s[last], s[last], 5
+    // T# into s[72:79] (`srsrc = 18`) from heap `s[20:21]` (`sbase_pair = 10`).
+    w.extend_from_slice(&enc_smem(0x03, 72, 10, last, 0, false, false));
+    w.push(enc_vintrp(0, 2, 0, 0, 0));
+    w.push(enc_vintrp(1, 2, 0, 0, 1));
+    w.push(enc_vintrp(0, 3, 0, 1, 0));
+    w.push(enc_vintrp(1, 3, 0, 1, 1));
+    w.push(enc_sopp(0x0C, 0));
+    w.extend_from_slice(&enc_mimg(0x20, 0xF, 1, 2, 4, 72 / 4, 64 / 4));
+    w.push(enc_sopp(0x0C, 0x3F70));
+    w.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [4, 5, 6, 7]));
+    w.push(enc_sopp(0x01, 0));
+    words_to_bytes(&w)
+}
+
+#[test]
+fn five_and_eight_cbv_chains_resolve_and_nine_cbv_chain_stops_at_limit() {
+    let (src5, reason5) = texture_source(&multi_cbv_heap_texture_program(5));
+    assert_eq!(reason5, None);
+    assert_eq!(
+        src5,
+        Some(WgslBindingSource::IndexChain(
+            "{\"index_chain\": {\"version\": 1, \"heap\": \"resource\", \"cbvs\": [\
+             {\"user_sgpr\": 8, \"table_byte_offset\": 64}, \
+             {\"user_sgpr\": 8, \"table_byte_offset\": 96}, \
+             {\"user_sgpr\": 8, \"table_byte_offset\": 128}, \
+             {\"user_sgpr\": 8, \"table_byte_offset\": 160}, \
+             {\"user_sgpr\": 8, \"table_byte_offset\": 192}], \
+             \"ops\": [[\"const\", 16], [\"cbv\", 0], [\"cbv\", 1], [\"cbv\", 2], [\"cbv\", 3], \
+             [\"cbv\", 4], [\"const\", 5], \"shl\"]}}"
+        ))
+    );
+
+    let (src8, reason8) = texture_source(&multi_cbv_heap_texture_program(8));
+    assert_eq!(reason8, None);
+    match src8 {
+        Some(WgslBindingSource::IndexChain(json)) => {
+            assert!(json.contains("[\"cbv\", 7]"), "{json}");
+        }
+        other => panic!("expected 8-CBV IndexChain, got {other:?}"),
+    }
+
+    let (src9, _) = texture_source(&multi_cbv_heap_texture_program(9));
+    assert!(
+        !matches!(src9, Some(WgslBindingSource::IndexChain(_))),
+        "9-CBV chain exceeds MAX_CBV_REFS=8 and must not emit IndexChain: {src9:?}"
+    );
+}

@@ -85,30 +85,84 @@ impl LoadSampleEvidence {
     }
 }
 
+const TRACK_NONE: u8 = 0;
+const TRACK_DIRECT: u8 = 1;
+const TRACK_BITWISE: u8 = 2;
+
 #[inline]
 const fn is_zero_operand(src: u16, literal: Option<u32>) -> bool {
     src == 128 || (src == 255 && matches!(literal, Some(0)))
 }
 
 #[inline]
-fn is_tracked(t: &[bool; MAX_VGPRS], src: u16) -> bool {
-    (256..=511).contains(&src) && t[usize::from((src - 256) as u8)]
+fn tracked_state(t: &[u8; MAX_VGPRS], src: u16) -> u8 {
+    if (256..=511).contains(&src) {
+        t[usize::from((src - 256) as u8)]
+    } else {
+        TRACK_NONE
+    }
 }
 
 #[inline]
-fn kill_reg(t: &mut [bool; MAX_VGPRS], cnt: &mut usize, reg: u8) {
-    if t[usize::from(reg)] {
-        t[usize::from(reg)] = false;
+fn is_tracked(t: &[u8; MAX_VGPRS], src: u16) -> bool {
+    tracked_state(t, src) != TRACK_NONE
+}
+
+#[inline]
+fn kill_reg(t: &mut [u8; MAX_VGPRS], cnt: &mut usize, reg: u8) {
+    if t[usize::from(reg)] != TRACK_NONE {
+        t[usize::from(reg)] = TRACK_NONE;
         *cnt -= 1;
     }
 }
 
 #[inline]
-fn add_reg(t: &mut [bool; MAX_VGPRS], cnt: &mut usize, reg: u8) {
-    if !t[usize::from(reg)] {
-        t[usize::from(reg)] = true;
+fn set_reg(t: &mut [u8; MAX_VGPRS], cnt: &mut usize, reg: u8, state: u8) {
+    debug_assert_ne!(state, TRACK_NONE);
+    let slot = &mut t[usize::from(reg)];
+    if *slot == TRACK_NONE {
         *cnt += 1;
     }
+    *slot = state;
+}
+
+fn record_vopc_evidence(
+    op: u8,
+    eff_s0: u16,
+    eff_s1: u16,
+    eff_lit: Option<u32>,
+    tracked: &[u8; MAX_VGPRS],
+    ev: &mut LoadSampleEvidence,
+) {
+    let st0 = tracked_state(tracked, eff_s0);
+    let st1 = tracked_state(tracked, eff_s1);
+    let t0 = st0 != TRACK_NONE;
+    let t1 = st1 != TRACK_NONE;
+    if !(t0 || t1) {
+        return;
+    }
+    let cls = match op {
+        0x00..=0x5F | 0x88 | 0x8F | 0x98 | 0x9F | 0xA8 | 0xB8 | 0xC8..=0xCF | 0xD8..=0xDF
+        | 0xE8..=0xEF | 0xF8..=0xFF => ScalarClass::Float,
+        0x60..=0x67 | 0x70..=0x77 | 0x80..=0x87 | 0x90..=0x97 | 0xA0..=0xA7 | 0xB0..=0xB7 => {
+            ScalarClass::Sint
+        }
+        0x68..=0x6F | 0x78..=0x7F | 0xC0..=0xC7 | 0xD0..=0xD7 | 0xE0..=0xE7 | 0xF0..=0xF7 => {
+            ScalarClass::Uint
+        }
+        _ => ScalarClass::Unknown,
+    };
+    // `v_cmp_{eq,ne}_u32(x, 0)` on a direct untyped load is also used for bitwise zero-checks on
+    // floats, so only treat it as strong integer evidence when comparing against a non-zero
+    // operand, using ordered `<`/`>`/`<=`/`>=`, OR testing a bitwise-masked/shifted bitmask
+    // (`image_load` -> `v_and_b32` -> `v_cmp_ne_u32 0, v`).
+    let is_eq_ne_zero = matches!(
+        op,
+        0x62 | 0x65 | 0x6A | 0x6D | 0x72 | 0x75 | 0x7A | 0x7D | 0x82 | 0x85 | 0x92 | 0x95 | 0xA2
+            | 0xA5 | 0xB2 | 0xB5 | 0xC2 | 0xC5 | 0xD2 | 0xD5 | 0xE2 | 0xE5 | 0xF2 | 0xF5
+    ) && ((t0 && is_zero_operand(eff_s1, eff_lit)) || (t1 && is_zero_operand(eff_s0, eff_lit)));
+    let from_bitwise = st0 == TRACK_BITWISE || st1 == TRACK_BITWISE;
+    ev.record(cls, !is_eq_ne_zero || from_bitwise);
 }
 
 /// Scan instructions `[start..end)` updating `tracked` VGPRs and recording consumer evidence.
@@ -123,7 +177,7 @@ fn scan_insts_for_sample_evidence(
     active: &[Rdna2Instruction],
     start: usize,
     end: usize,
-    tracked: &mut [bool; MAX_VGPRS],
+    tracked: &mut [u8; MAX_VGPRS],
     tracked_count: &mut usize,
     ev: &mut LoadSampleEvidence,
     direct_float_only: bool,
@@ -146,9 +200,10 @@ fn scan_insts_for_sample_evidence(
                 } else {
                     *src0
                 };
-                if is_tracked(tracked, eff_s0) {
+                let st0 = tracked_state(tracked, eff_s0);
+                if st0 != TRACK_NONE {
                     if *op == 0x01 {
-                        add_reg(tracked, tracked_count, *vdst);
+                        set_reg(tracked, tracked_count, *vdst, st0);
                         continue;
                     }
                     ev.record(classify_vop1_input(*op), true);
@@ -166,30 +221,7 @@ fn scan_insts_for_sample_evidence(
                 } else {
                     (*src0, 256 + u16::from(*vsrc1), *literal)
                 };
-                let t0 = is_tracked(tracked, eff_s0);
-                let t1 = is_tracked(tracked, eff_s1);
-                if t0 || t1 {
-                    let cls = match *op {
-                        0x00..=0x5F | 0x88 | 0x8F | 0x98 | 0x9F | 0xA8 | 0xB8 | 0xC8..=0xCF
-                        | 0xD8..=0xDF | 0xE8..=0xEF | 0xF8..=0xFF => ScalarClass::Float,
-                        0x60..=0x67 | 0x70..=0x77 | 0x80..=0x87 | 0x90..=0x97 | 0xA0..=0xA7
-                        | 0xB0..=0xB7 => ScalarClass::Sint,
-                        0x68..=0x6F | 0x78..=0x7F | 0xC0..=0xC7 | 0xD0..=0xD7 | 0xE0..=0xE7
-                        | 0xF0..=0xF7 => ScalarClass::Uint,
-                        _ => ScalarClass::Unknown,
-                    };
-                    // `v_cmp_{eq,ne}_u32(x, 0)` is also used for bitwise zero-checks on floats, so
-                    // only count integer compares as *strong* evidence when comparing against a
-                    // non-zero operand or using ordered `<`/`>`/`<=`/`>=`.
-                    let is_eq_ne_zero = matches!(
-                        *op,
-                        0x62 | 0x65 | 0x6A | 0x6D | 0x72 | 0x75 | 0x7A | 0x7D
-                            | 0x82 | 0x85 | 0x92 | 0x95 | 0xA2 | 0xA5 | 0xB2 | 0xB5
-                            | 0xC2 | 0xC5 | 0xD2 | 0xD5 | 0xE2 | 0xE5 | 0xF2 | 0xF5
-                    ) && ((t0 && is_zero_operand(eff_s1, eff_lit))
-                        || (t1 && is_zero_operand(eff_s0, eff_lit)));
-                    ev.record(cls, !is_eq_ne_zero);
-                }
+                record_vopc_evidence(*op, eff_s0, eff_s1, eff_lit, tracked, ev);
             }
             Rdna2Detail::Vop2 { op, vdst, vsrc1, src0, literal } => {
                 let (eff_s0, eff_s1, eff_lit) =
@@ -198,17 +230,19 @@ fn scan_insts_for_sample_evidence(
                     } else {
                         (*src0, 256 + u16::from(*vsrc1), *literal)
                     };
-                if is_tracked(tracked, eff_s0) || is_tracked(tracked, eff_s1) {
+                let st0 = tracked_state(tracked, eff_s0);
+                let st1 = tracked_state(tracked, eff_s1);
+                if st0 != TRACK_NONE || st1 != TRACK_NONE {
                     match *op {
                         0x00 | 0x01 => {
-                            add_reg(tracked, tracked_count, *vdst);
+                            set_reg(tracked, tracked_count, *vdst, st0.max(st1));
                             continue;
                         }
                         0x16 | 0x1A => {
                             if direct_float_only {
                                 ev.record(ScalarClass::Uint, true);
                             } else {
-                                add_reg(tracked, tracked_count, *vdst);
+                                set_reg(tracked, tracked_count, *vdst, TRACK_BITWISE);
                                 continue;
                             }
                         }
@@ -228,7 +262,7 @@ fn scan_insts_for_sample_evidence(
                                 if is_dpp {
                                     ev.record(ScalarClass::Uint, true);
                                 }
-                                add_reg(tracked, tracked_count, *vdst);
+                                set_reg(tracked, tracked_count, *vdst, TRACK_BITWISE);
                                 continue;
                             }
                         }
@@ -238,25 +272,34 @@ fn scan_insts_for_sample_evidence(
                 kill_reg(tracked, tracked_count, *vdst);
             }
             Rdna2Detail::Vop3 { op, vdst, src0, src1, src2, literal, .. } => {
-                let reads = is_tracked(tracked, *src0)
-                    || (!(0x180..=0x1FF).contains(op) && is_tracked(tracked, *src1))
-                    || is_tracked(tracked, *src2);
-                if reads {
+                if *op <= 0xFF {
+                    record_vopc_evidence(*op as u8, *src0, *src1, *literal, tracked, ev);
+                    continue;
+                }
+                let st0 = tracked_state(tracked, *src0);
+                let st1 = if (0x180..=0x1FF).contains(op) {
+                    TRACK_NONE
+                } else {
+                    tracked_state(tracked, *src1)
+                };
+                let st2 = tracked_state(tracked, *src2);
+                let max_st = st0.max(st1).max(st2);
+                if max_st != TRACK_NONE {
                     match *op {
                         0x100..=0x101 | 0x181 => {
-                            add_reg(tracked, tracked_count, *vdst);
+                            set_reg(tracked, tracked_count, *vdst, max_st);
                             continue;
                         }
-                        0x377 | 0x378 if is_tracked(tracked, *src0) => {
+                        0x377 | 0x378 if st0 != TRACK_NONE => {
                             // `v_permlane16_b32` (0x377) / `v_permlanex16_b32` (0x378) preserve value class across lanes.
-                            add_reg(tracked, tracked_count, *vdst);
+                            set_reg(tracked, tracked_count, *vdst, st0);
                             continue;
                         }
-                        0x116 | 0x11A => {
+                        0x116 | 0x11A | 0x178 | 0x36E | 0x36F | 0x371 | 0x376 => {
                             if direct_float_only {
                                 ev.record(ScalarClass::Uint, true);
                             } else {
-                                add_reg(tracked, tracked_count, *vdst);
+                                set_reg(tracked, tracked_count, *vdst, TRACK_BITWISE);
                                 continue;
                             }
                         }
@@ -270,7 +313,7 @@ fn scan_insts_for_sample_evidence(
                                 } else if direct_float_only {
                                     ev.record(ScalarClass::Uint, true);
                                 } else {
-                                    add_reg(tracked, tracked_count, *vdst);
+                                    set_reg(tracked, tracked_count, *vdst, TRACK_BITWISE);
                                     continue;
                                 }
                             } else {
@@ -288,7 +331,7 @@ fn scan_insts_for_sample_evidence(
                         _ => ev.record(classify_vop3_fixed(*op, true), true),
                     }
                 }
-                if *op > 0xFF && !matches!(*op, 0x182 | 0x360) {
+                if !matches!(*op, 0x182 | 0x360) {
                     kill_reg(tracked, tracked_count, *vdst);
                 }
             }
@@ -301,10 +344,13 @@ fn scan_insts_for_sample_evidence(
                     .unwrap_or(MrtOutputType::Float);
                 if mrt_ty == MrtOutputType::Float {
                     let exports_tracked = if *compr {
-                        ((*en & 0x3) != 0 && tracked[usize::from(vsrc[0])])
-                            || ((*en & 0xC) != 0 && tracked[usize::from(vsrc[1])])
+                        ((*en & 0x3) != 0 && tracked[usize::from(vsrc[0])] != TRACK_NONE)
+                            || ((*en & 0xC) != 0 && tracked[usize::from(vsrc[1])] != TRACK_NONE)
                     } else {
-                        (0..4).any(|lane| (*en & (1u8 << lane)) != 0 && tracked[usize::from(vsrc[lane])])
+                        (0..4).any(|lane| {
+                            (*en & (1u8 << lane)) != 0
+                                && tracked[usize::from(vsrc[lane])] != TRACK_NONE
+                        })
                     };
                     if exports_tracked {
                         ev.record(ScalarClass::Float, true);
@@ -321,13 +367,13 @@ fn scan_insts_for_sample_evidence(
                 kill_reg(tracked, tracked_count, *vdst);
             }
             Rdna2Detail::Mubuf { op, offen, idxen, vaddr, vdata, .. } => {
-                if (*offen || *idxen) && tracked[usize::from(*vaddr)] {
+                if (*offen || *idxen) && tracked[usize::from(*vaddr)] != TRACK_NONE {
                     ev.record(ScalarClass::Uint, true);
                 }
                 if *offen
                     && *idxen
                     && let Some(v1) = checked_vgpr_reg(*vaddr, 1)
-                    && tracked[usize::from(v1)]
+                    && tracked[usize::from(v1)] != TRACK_NONE
                 {
                     ev.record(ScalarClass::Uint, true);
                 }
@@ -340,7 +386,7 @@ fn scan_insts_for_sample_evidence(
                 }
             }
             Rdna2Detail::Mtbuf { op, offen, idxen, vaddr, vdata, .. } => {
-                if (*offen || *idxen) && tracked[usize::from(*vaddr)] {
+                if (*offen || *idxen) && tracked[usize::from(*vaddr)] != TRACK_NONE {
                     ev.record(ScalarClass::Uint, true);
                 }
                 if let Some(buf_op) = mtbuf_storage_op(*op) && !buf_op.is_store() {
@@ -366,7 +412,7 @@ fn scan_insts_for_sample_evidence(
                     };
                     for a in 0..addr_cnt {
                         if let Some(reg) = mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a)
-                            && tracked[usize::from(reg)]
+                            && tracked[usize::from(reg)] != TRACK_NONE
                         {
                             ev.record(addr_cls, true);
                         }
@@ -486,11 +532,11 @@ pub(super) fn infer_load_only_int_tex_types(
 
             let eff = if (*dmask & 0xF) == 0 { 0xF } else { *dmask & 0xF };
             let data_vgprs = eff.count_ones() as u8;
-            let mut init_tracked = [false; MAX_VGPRS];
+            let mut init_tracked = [TRACK_NONE; MAX_VGPRS];
             let mut init_cnt = 0usize;
             for d in 0..data_vgprs {
                 if let Some(reg) = checked_vgpr_reg(*vdata, d) {
-                    add_reg(&mut init_tracked, &mut init_cnt, reg);
+                    set_reg(&mut init_tracked, &mut init_cnt, reg, TRACK_DIRECT);
                 }
             }
             if init_cnt == 0 {
@@ -514,7 +560,7 @@ pub(super) fn infer_load_only_int_tex_types(
             if cur_cnt > 0 && !local_ev.has_float {
                 let mut visited: BTreeSet<BlockId> = BTreeSet::new();
                 visited.insert(block.id);
-                let mut queue: VecDeque<(BlockId, [bool; MAX_VGPRS], usize)> = VecDeque::new();
+                let mut queue: VecDeque<(BlockId, [u8; MAX_VGPRS], usize)> = VecDeque::new();
                 for succ in block.terminator.successors() {
                     if visited.insert(succ) {
                         queue.push_back((succ, cur_tracked, cur_cnt));
@@ -660,11 +706,11 @@ pub(super) fn find_float_consumed_hinted_tex_keys(
             }
 
             let data_vgprs = if *d16 { comps.div_ceil(2) } else { comps } as u8;
-            let mut init_tracked = [false; MAX_VGPRS];
+            let mut init_tracked = [TRACK_NONE; MAX_VGPRS];
             let mut init_cnt = 0usize;
             for d in 0..data_vgprs {
                 if let Some(reg) = checked_vgpr_reg(*vdata, d) {
-                    add_reg(&mut init_tracked, &mut init_cnt, reg);
+                    set_reg(&mut init_tracked, &mut init_cnt, reg, TRACK_DIRECT);
                 }
             }
             if init_cnt == 0 {
@@ -687,7 +733,7 @@ pub(super) fn find_float_consumed_hinted_tex_keys(
             if cur_cnt > 0 && !local_ev.has_strong_int {
                 let mut visited: BTreeSet<BlockId> = BTreeSet::new();
                 visited.insert(block.id);
-                let mut queue: VecDeque<(BlockId, [bool; MAX_VGPRS], usize)> = VecDeque::new();
+                let mut queue: VecDeque<(BlockId, [u8; MAX_VGPRS], usize)> = VecDeque::new();
                 for succ in block.terminator.successors() {
                     if visited.insert(succ) {
                         queue.push_back((succ, cur_tracked, cur_cnt));
@@ -1196,6 +1242,78 @@ mod tests {
         assert!(
             out.wgsl.contains("texture_2d<f32>"),
             "image_sample exported directly to float mrt0 must stay texture_2d<f32>:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn infers_uint_for_2d_bitmask_image_load_and_cmp_ne_zero() {
+        // 2D `r16uint` bitmask pattern:
+        //   image_load v38, v[0:1], s[4:11] dmask:0x1 dim:2d
+        //   v_and_b32 v38, v39, v38          (dynamic bitmask test `texel & (1 << bit)`)
+        //   v_cmp_ne_u32_e32 vcc_lo, 0, v38  (non-zero test on bitwise-masked texel)
+        //   s_endpgm
+        let load = encode_mimg_2d(0x00, 38, 0, 1, 0, 0x1);
+        let v_and = encode_vop2(0x1B, 38, 38, 256 + 39);
+        let v_cmp_ne_0 = encode_vopc(0xC5, 128, 38);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[load[0], load[1], v_and, v_cmp_ne_0, s_endpgm]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_2d<u32>"),
+            "2D bitmask image_load -> v_and_b32 -> v_cmp_ne_u32 0 must infer texture_2d<u32>:\n{}",
+            out.wgsl
+        );
+        assert!(
+            out.bindings.iter().any(|b| b.kind == "texture_2d" && b.sample_type == Some("uint")),
+            "expected sample_type=uint in bindings: {:?}",
+            out.bindings
+        );
+    }
+
+    #[test]
+    fn infers_uint_for_2d_bitmask_image_load_with_vop3_cmp_ne_u32_e64() {
+        // Same bitmask pattern with VOP3-encoded `v_cmp_ne_u32_e64 s[20:21], 0, v38` (op=0x0C5).
+        let load = encode_mimg_2d(0x00, 38, 0, 1, 0, 0x1);
+        let v_and = encode_vop2(0x1B, 38, 38, 256 + 39);
+        let vcmp_e64_w0 = (0b110101u32 << 26) | (0x0C5u32 << 16) | 20u32;
+        let vcmp_e64_w1 = ((256u32 + 38u32) << 9) | 128u32;
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[
+            load[0],
+            load[1],
+            v_and,
+            vcmp_e64_w0,
+            vcmp_e64_w1,
+            s_endpgm,
+        ]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_2d<u32>"),
+            "2D bitmask image_load -> v_and_b32 -> v_cmp_ne_u32_e64 0 must infer texture_2d<u32>:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn branchless_float_and_mask_followed_by_float_alu_stays_f32() {
+        // Negative guard: `image_load` -> `v_and_b32` (branchless predicate zero-mask) ->
+        // `v_mul_f32` must STILL stay `texture_2d<f32>`.
+        let load = encode_mimg_2d(0x00, 38, 0, 1, 0, 0x1);
+        let v_and = encode_vop2(0x1B, 38, 38, 256 + 39);
+        let v_mul_f32 = encode_vop2(0x08, 40, 38, 256 + 38);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[load[0], load[1], v_and, v_mul_f32, s_endpgm]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_2d<f32>"),
+            "v_and_b32 followed by float consumer must stay texture_2d<f32>:\n{}",
             out.wgsl
         );
     }

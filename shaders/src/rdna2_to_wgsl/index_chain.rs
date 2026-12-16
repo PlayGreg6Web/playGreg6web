@@ -36,7 +36,7 @@ const MAX_NODES: u32 = 40;
 const MAX_INSNS: usize = 48;
 const MAX_STACK: u32 = 8;
 const MAX_CBV_READS: usize = 8;
-const MAX_CBV_REFS: usize = 4;
+const MAX_CBV_REFS: usize = 8;
 const MAX_BLOCK_VISITS: u8 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

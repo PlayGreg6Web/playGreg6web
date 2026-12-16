@@ -370,7 +370,7 @@ impl IrEmitter {
                 done,
                 vm,
                 vsrc,
-            } => self.translate_exp(*target, *en, *compr, *done, *vm, *vsrc),
+            } => self.translate_exp(inst_idx, *target, *en, *compr, *done, *vm, *vsrc),
             Rdna2Detail::Flat {
                 seg,
                 op,

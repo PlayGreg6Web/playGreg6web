@@ -143,7 +143,7 @@ impl IrEmitter {
             }),
             Expression::Math { fun, .. } => match fun {
                 MathFunction::Pack2x16float => Some(ScalarKind::Uint),
-                MathFunction::Unpack2x16float | MathFunction::Dot => Some(ScalarKind::Float),
+                MathFunction::Unpack2x16float | MathFunction::Unpack2x16snorm | MathFunction::Unpack2x16unorm | MathFunction::Dot => Some(ScalarKind::Float),
                 _ => None,
             },
             _ => None,
@@ -228,7 +228,7 @@ impl IrEmitter {
                 },
                 Expression::Select { accept, .. } => h = accept,
                 Expression::Math { fun, arg, .. } => match fun {
-                    MathFunction::Unpack2x16float => return Some(ConstExprType::Vec2F32),
+                    MathFunction::Unpack2x16float | MathFunction::Unpack2x16snorm | MathFunction::Unpack2x16unorm => return Some(ConstExprType::Vec2F32),
                     MathFunction::Pack2x16float => return Some(ConstExprType::U32),
                     MathFunction::Dot => return Some(ConstExprType::F32),
                     _ => h = arg,

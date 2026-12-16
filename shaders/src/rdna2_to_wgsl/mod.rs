@@ -24,6 +24,7 @@ mod cube_array_heap;
 mod dpp;
 mod exec_dataflow;
 mod exec_predication;
+mod exp_compr_format;
 mod dyn_heap;
 mod frag_f16_interp;
 mod frag_inputs;
