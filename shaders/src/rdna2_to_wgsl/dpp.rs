@@ -16,6 +16,7 @@
 //!   or when an extended 32 KiB `lds` allocation leaves no room for `pg6_wave_lds`, reads fall
 //!   back cleanly to the lane's own `vsrc0` so output remains deterministic and Naga/Tint-valid.
 
+use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use naga::{
@@ -24,7 +25,7 @@ use naga::{
 };
 
 use crate::convert::ShaderStage;
-use crate::rdna2::vop2_is_madk;
+use crate::rdna2::{Rdna2Detail, Rdna2Instruction, vop2_is_madk};
 use crate::wave_emul::WaveEmulMode;
 
 use super::ir_state::{IrEmitter, insert_type};
@@ -984,4 +985,418 @@ impl IrEmitter {
         }
         handled
     }
+
+    /// Compute a full 32-bit (Wave32) or 64-bit `(lo, hi)` (Wave64) lane ballot of `cond: bool`
+    /// across the current wave using `pg6_wave_lds` butterfly OR reductions in uniform Compute
+    /// `WorkgroupLds` mode (zero hardware subgroup extensions, 100% WGSL §16.4 uniform).
+    pub(super) fn emit_wave_lds_ballot(
+        &mut self,
+        cond: Handle<Expression>,
+    ) -> Option<(Handle<Expression>, Handle<Expression>)> {
+        let Some(DppShuffleBackend::WorkgroupLds {
+            wave_lds,
+            slot,
+            wave_base,
+            lane,
+            wave_size,
+            wg_threads,
+        }) = self.begin_dpp_backend()
+        else {
+            return None;
+        };
+        if wg_threads > 256 {
+            return None;
+        }
+        let zero = self.lit_u32(0);
+        let one = self.lit_u32(1);
+        let mask31 = self.lit_u32(31);
+        let bit_pos = self.emit_bin(BinaryOperator::And, lane, mask31);
+        let lane_bit = self.emit_bin(BinaryOperator::ShiftLeft, one, bit_pos);
+        let mut acc = self.emit_select(cond, lane_bit, zero);
+
+        let wave_ptr = self.raw_expr(Expression::GlobalVariable(wave_lds));
+        let my_ptr = self.emit_expr(Expression::Access {
+            base: wave_ptr,
+            index: slot,
+        });
+        let exact_multiple = wg_threads >= wave_size && wg_threads % wave_size == 0;
+        let wg_lit = self.lit_u32(wg_threads);
+        let max_slot = self.lit_u32(255);
+
+        for stride in [1u32, 2, 4, 8, 16] {
+            self.push_stmt(Statement::Store {
+                pointer: my_ptr,
+                value: acc,
+            });
+            self.push_stmt(Statement::ControlBarrier(naga::Barrier::WORK_GROUP));
+            let s_lit = self.lit_u32(stride);
+            let peer_lane = self.emit_bin(BinaryOperator::ExclusiveOr, lane, s_lit);
+            let peer_slot = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, peer_lane);
+            let peer = if exact_multiple {
+                let p_ptr = self.emit_expr(Expression::Access {
+                    base: wave_ptr,
+                    index: peer_slot,
+                });
+                self.emit_expr(Expression::Load { pointer: p_ptr })
+            } else {
+                let clamped = self.emit_math(naga::MathFunction::Min, peer_slot, Some(max_slot), None);
+                let p_ptr = self.emit_expr(Expression::Access {
+                    base: wave_ptr,
+                    index: clamped,
+                });
+                let raw = self.emit_expr(Expression::Load { pointer: p_ptr });
+                let valid = self.emit_bin(BinaryOperator::Less, peer_slot, wg_lit);
+                self.emit_select(valid, raw, zero)
+            };
+            self.push_stmt(Statement::ControlBarrier(naga::Barrier::WORK_GROUP));
+            acc = self.emit_bin(BinaryOperator::InclusiveOr, acc, peer);
+        }
+
+        if wave_size == 32 {
+            Some((acc, zero))
+        } else {
+            self.push_stmt(Statement::Store {
+                pointer: my_ptr,
+                value: acc,
+            });
+            self.push_stmt(Statement::ControlBarrier(naga::Barrier::WORK_GROUP));
+            let c32 = self.lit_u32(32);
+            let other_lane = self.emit_bin(BinaryOperator::ExclusiveOr, lane, c32);
+            let other_slot = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, other_lane);
+            let other = if exact_multiple {
+                let o_ptr = self.emit_expr(Expression::Access {
+                    base: wave_ptr,
+                    index: other_slot,
+                });
+                self.emit_expr(Expression::Load { pointer: o_ptr })
+            } else {
+                let clamped = self.emit_math(naga::MathFunction::Min, other_slot, Some(max_slot), None);
+                let o_ptr = self.emit_expr(Expression::Access {
+                    base: wave_ptr,
+                    index: clamped,
+                });
+                let raw = self.emit_expr(Expression::Load { pointer: o_ptr });
+                let valid = self.emit_bin(BinaryOperator::Less, other_slot, wg_lit);
+                self.emit_select(valid, raw, zero)
+            };
+            self.push_stmt(Statement::ControlBarrier(naga::Barrier::WORK_GROUP));
+            let in_lo = self.emit_bin(BinaryOperator::Less, lane, c32);
+            let lo = self.emit_select(in_lo, acc, other);
+            let hi = self.emit_select(in_lo, other, acc);
+            Some((lo, hi))
+        }
+    }
+
+    /// Read `exec` (`126`) as a full 32/64-bit wave active-lane bitmask in uniform Compute
+    /// `WorkgroupLds` mode when the current instruction is marked in `wave_ballot_exec`.
+    pub(super) fn read_wave_lds_exec_ballot(
+        &mut self,
+    ) -> Option<(Handle<Expression>, Handle<Expression>)> {
+        if !self.wave_lane_exec_active()
+            || self.in_nonuniform_cf()
+            || !self
+                .tsharp_dims
+                .wave_ballot_exec
+                .contains(&self.tsharp_dims.cur_inst_idx)
+        {
+            return None;
+        }
+        let wg_threads = self.workgroup_size[0]
+            .max(1)
+            .saturating_mul(self.workgroup_size[1].max(1))
+            .saturating_mul(self.workgroup_size[2].max(1));
+        if wg_threads > 256 {
+            return None;
+        }
+        if self.exec_local.is_none() || self.exec_known_one {
+            let lo_mask = if wg_threads >= 32 {
+                u32::MAX
+            } else {
+                (1u32 << wg_threads) - 1
+            };
+            let hi_mask = if self.is_wave32 {
+                0
+            } else if wg_threads >= 64 {
+                u32::MAX
+            } else if wg_threads > 32 {
+                (1u32 << (wg_threads - 32)) - 1
+            } else {
+                0
+            };
+            return Some((self.lit_u32(lo_mask), self.lit_u32(hi_mask)));
+        }
+        let exec_u = self.load_exec();
+        let zero = self.lit_u32(0);
+        let active = self.emit_bin(BinaryOperator::NotEqual, exec_u, zero);
+        self.emit_wave_lds_ballot(active)
+    }
+
+    /// Store a full 32/64-bit `pg6_wave_lds` ballot into `sd7` (`0..=105` SGPR or `106` `vcc`
+    /// when `vcc_is_u32`) when the current `v_cmp_*` instruction is in `wave_ballot_vopc` and in
+    /// uniform Compute `WorkgroupLds` mode. Returns `true` if handled.
+    pub(super) fn try_store_wave_lds_ballot_sgpr(
+        &mut self,
+        sd7: u8,
+        cond: Handle<Expression>,
+    ) -> bool {
+        if !self.wave_lane_exec_active()
+            || self.in_nonuniform_cf()
+            || !self
+                .tsharp_dims
+                .wave_ballot_vopc
+                .contains(&self.tsharp_dims.cur_inst_idx)
+        {
+            return false;
+        }
+        if sd7 == 106 && (!self.vcc_is_u32 || self.vcc_local.is_none()) {
+            return false;
+        }
+        let Some((lo, hi)) = self.emit_wave_lds_ballot(cond) else {
+            return false;
+        };
+        if sd7 == 106 {
+            if let Some(local) = self.vcc_local {
+                self.store_local(local, lo);
+            }
+            self.tsharp_dims.wave_ballot_sgprs |= 1u128 << 106;
+            if !self.is_wave32 {
+                if let Some(hi_local) = self.vcc_hi_local {
+                    self.store_local(hi_local, hi);
+                }
+                self.tsharp_dims.wave_ballot_sgprs |= 1u128 << 107;
+            }
+            return true;
+        }
+        self.store_sgpr_u32(sd7, lo);
+        if sd7 <= 105 {
+            self.tsharp_dims.wave_ballot_sgprs |= 1u128 << sd7;
+        }
+        if sd7 <= 104 && !self.is_wave32 {
+            self.store_sgpr_u32(sd7 + 1, hi);
+            self.tsharp_dims.wave_ballot_sgprs |= 1u128 << (sd7 + 1);
+        }
+        true
+    }
+}
+
+/// Statically find `(wave_ballot_vopc, wave_ballot_exec)` instruction indices whose SGPR/exec
+/// outputs flow into wave-wide mask consumers (`s_bcnt0/1`, `s_ff0/1`, `s_cmp_{eq,lg}_u64` with
+/// `exec`) so Compute `WorkgroupLds` mode emits exact 32/64-bit wave ballots only where needed,
+/// preserving per-lane `v_mbcnt` compaction semantics when no `exec`-combined wave check exists.
+pub(super) fn collect_wave_ballot_sites(
+    instructions: &[Rdna2Instruction],
+) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let mut ballot_vopc = BTreeSet::new();
+    let mut ballot_exec = BTreeSet::new();
+    if instructions.is_empty() {
+        return (ballot_vopc, ballot_exec);
+    }
+
+    // SGPRs/vcc consumed by `v_mbcnt_{lo,hi}` directly (do not auto-promote pure `v_cmp -> s_bcnt1 +
+    // v_mbcnt` per-lane atomic-compaction masks unless combined with `exec`).
+    let mut mbcnt_sgprs: u128 = 0;
+    for inst in instructions {
+        if let Rdna2Detail::Vop3 { op: 0x365 | 0x366, src0, .. } = inst.detail
+            && src0 <= 107
+        {
+            mbcnt_sgprs |= 1u128 << src0;
+        }
+    }
+
+    let add_reg = |mask: &mut u128, reg: u8, is_64: bool| {
+        if reg <= 107 {
+            *mask |= 1u128 << reg;
+            if is_64 && reg < 107 && reg != 105 {
+                *mask |= 1u128 << (reg + 1);
+            }
+        }
+    };
+    let kill_reg = |mask: &mut u128, reg: u8, is_64: bool| {
+        if reg <= 107 {
+            *mask &= !(1u128 << reg);
+            if is_64 && reg < 107 && reg != 105 {
+                *mask &= !(1u128 << (reg + 1));
+            }
+        }
+    };
+    let has_reg = |mask: u128, reg: u8, is_64: bool| -> bool {
+        if reg > 107 {
+            return false;
+        }
+        let lo = (mask & (1u128 << reg)) != 0;
+        let hi = is_64 && reg < 107 && reg != 105 && (mask & (1u128 << (reg + 1))) != 0;
+        lo || hi
+    };
+
+    // Map branch target byte offsets to their live-in `(demanded_any, demanded_with_exec)` masks
+    // for exact backward CFG liveness (prevents unrelated `vcc` / SGPR defs from bleeding).
+    let mut target_live: std::collections::BTreeMap<usize, (u128, u128)> =
+        std::collections::BTreeMap::new();
+    for inst in instructions {
+        if let Rdna2Detail::Sopp { op: 0x02 | 0x04..=0x09, simm16, .. } = inst.detail {
+            let tgt = (inst.offset as isize)
+                .wrapping_add(inst.size as isize)
+                .wrapping_add((simm16 as i16 as isize) * 4);
+            if tgt >= 0 {
+                target_live.insert(tgt as usize, (0, 0));
+            }
+        }
+    }
+
+    for _pass in 0..6 {
+        let prev_v = ballot_vopc.len();
+        let prev_e = ballot_exec.len();
+        let mut target_changed = false;
+        let mut demanded_any: u128 = 0;
+        let mut demanded_with_exec: u128 = 0;
+
+        for (idx, inst) in instructions.iter().enumerate().rev() {
+            if inst.truncated {
+                continue;
+            }
+            match inst.detail {
+                Rdna2Detail::Sopp { op: 0x01, .. } => {
+                    demanded_any = 0;
+                    demanded_with_exec = 0;
+                }
+                Rdna2Detail::Sopp { op: op @ (0x02 | 0x04..=0x09), simm16, .. } => {
+                    let tgt = (inst.offset as isize)
+                        .wrapping_add(inst.size as isize)
+                        .wrapping_add((simm16 as i16 as isize) * 4);
+                    let (ta, te) = if tgt >= 0 {
+                        target_live.get(&(tgt as usize)).copied().unwrap_or((0, 0))
+                    } else {
+                        (0, 0)
+                    };
+                    if op == 0x02 {
+                        demanded_any = ta;
+                        demanded_with_exec = te;
+                    } else {
+                        demanded_any |= ta;
+                        demanded_with_exec |= te;
+                    }
+                }
+                // Direct wave-wide mask consumers: s_bcnt0/1, s_ff0/1 (b32/b64).
+                Rdna2Detail::Sop1 {
+                    op: op @ (0x0D..=0x14),
+                    sdst,
+                    ssrc0,
+                    ..
+                } => {
+                    let is_64 = matches!(op, 0x0E | 0x10 | 0x12 | 0x14);
+                    kill_reg(&mut demanded_any, sdst, false);
+                    kill_reg(&mut demanded_with_exec, sdst, false);
+                    if ssrc0 == 126 || ssrc0 == 127 {
+                        ballot_exec.insert(idx);
+                    } else if ssrc0 <= 107 {
+                        add_reg(&mut demanded_any, ssrc0, is_64);
+                    }
+                }
+                // s_cmp_eq/lg_{u32,u64} comparing an SGPR/vcc mask against `exec`.
+                Rdna2Detail::Sopc {
+                    op: op @ (0x06 | 0x07 | 0x12 | 0x13),
+                    ssrc0,
+                    ssrc1,
+                    ..
+                } if ssrc0 == 126 || ssrc1 == 126 => {
+                    let is_64 = matches!(op, 0x12 | 0x13);
+                    ballot_exec.insert(idx);
+                    let other = if ssrc0 == 126 { ssrc1 } else { ssrc0 };
+                    add_reg(&mut demanded_any, other, is_64);
+                    add_reg(&mut demanded_with_exec, other, is_64);
+                }
+                // Mask moves / bitwise NOT / WQM feeding demanded consumers.
+                Rdna2Detail::Sop1 {
+                    op: op @ (0x03 | 0x04 | 0x07 | 0x08 | 0x09 | 0x0A),
+                    sdst,
+                    ssrc0,
+                    ..
+                } => {
+                    let is_64 = matches!(op, 0x04 | 0x08 | 0x0A);
+                    let was_any = has_reg(demanded_any, sdst, is_64);
+                    let was_exec = has_reg(demanded_with_exec, sdst, is_64);
+                    kill_reg(&mut demanded_any, sdst, is_64);
+                    kill_reg(&mut demanded_with_exec, sdst, is_64);
+                    if was_any {
+                        if ssrc0 == 126 || ssrc0 == 127 {
+                            ballot_exec.insert(idx);
+                        } else {
+                            add_reg(&mut demanded_any, ssrc0, is_64);
+                            if was_exec {
+                                add_reg(&mut demanded_with_exec, ssrc0, is_64);
+                            }
+                        }
+                    }
+                }
+                // Bitwise mask combiners + s_cselect feeding demanded consumers.
+                Rdna2Detail::Sop2 {
+                    op: op @ (0x0A | 0x0B | 0x0E..=0x1D),
+                    sdst,
+                    ssrc0,
+                    ssrc1,
+                    ..
+                } => {
+                    let is_64 = (op & 1) == 1;
+                    let was_any = has_reg(demanded_any, sdst, is_64);
+                    let was_exec = has_reg(demanded_with_exec, sdst, is_64);
+                    kill_reg(&mut demanded_any, sdst, is_64);
+                    kill_reg(&mut demanded_with_exec, sdst, is_64);
+                    if was_any {
+                        let touches_exec =
+                            matches!(ssrc0, 126 | 127) || matches!(ssrc1, 126 | 127);
+                        if touches_exec {
+                            ballot_exec.insert(idx);
+                        }
+                        add_reg(&mut demanded_any, ssrc0, is_64);
+                        add_reg(&mut demanded_any, ssrc1, is_64);
+                        if touches_exec || was_exec {
+                            add_reg(&mut demanded_with_exec, ssrc0, is_64);
+                            add_reg(&mut demanded_with_exec, ssrc1, is_64);
+                        }
+                    }
+                }
+                // VOPC `v_cmp_*` writing `vcc` (`106`) or SDWAB sdst (NOT `v_cmpx_*`).
+                Rdna2Detail::Vopc { op, src0, literal, .. } if (op & 0x10) == 0 => {
+                    let sd = super::isa_helpers::vopc_sdwab_sdst(op, src0, literal).unwrap_or(106);
+                    let in_exec_chain = has_reg(demanded_with_exec, sd, true);
+                    let in_pure_popcnt = has_reg(demanded_any, sd, true)
+                        && (sd > 107 || (mbcnt_sgprs & (1u128 << sd)) == 0);
+                    kill_reg(&mut demanded_any, sd, true);
+                    kill_reg(&mut demanded_with_exec, sd, true);
+                    if sd <= 107 && (in_exec_chain || in_pure_popcnt) {
+                        ballot_vopc.insert(idx);
+                    }
+                }
+                // VOP3 `v_cmp_*` writing an SGPR or `vcc` (`sdst` in `vdst` field, NOT `v_cmpx_*`).
+                Rdna2Detail::Vop3 { op, vdst, .. } if op <= 0xFF && (op & 0x10) == 0 => {
+                    let sd = vdst & 0x7F;
+                    let in_exec_chain = has_reg(demanded_with_exec, sd, true);
+                    let in_pure_popcnt = has_reg(demanded_any, sd, true)
+                        && (sd > 107 || (mbcnt_sgprs & (1u128 << sd)) == 0);
+                    kill_reg(&mut demanded_any, sd, true);
+                    kill_reg(&mut demanded_with_exec, sd, true);
+                    if sd <= 107 && (in_exec_chain || in_pure_popcnt) {
+                        ballot_vopc.insert(idx);
+                    }
+                }
+                _ => {
+                    let (_, clob) = super::exec_dataflow::inst_write_effects(inst);
+                    demanded_any &= !clob;
+                    demanded_with_exec &= !clob;
+                }
+            }
+            if let Some(slot) = target_live.get_mut(&inst.offset) {
+                let next = (slot.0 | demanded_any, slot.1 | demanded_with_exec);
+                if next != *slot {
+                    *slot = next;
+                    target_changed = true;
+                }
+            }
+        }
+        if ballot_vopc.len() == prev_v && ballot_exec.len() == prev_e && !target_changed {
+            break;
+        }
+    }
+
+    (ballot_vopc, ballot_exec)
 }

@@ -15,7 +15,7 @@
 //! dead-code elimination wipe entire compute shaders (e.g. clustered light-grid builders) down to
 //! an empty `return;`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use naga::{BinaryOperator, Expression, GlobalVariable, Handle, ImageQuery, MathFunction};
 
@@ -27,6 +27,7 @@ use super::isa_helpers::{
     ResourceKey, TexDim, checked_sgpr_reg, checked_vgpr_reg, mimg_addr_layout, mtbuf_storage_op,
     mubuf_is_atomic, mubuf_storage_op,
 };
+use super::storage_format_infer::ScalarClass;
 
 /// Compact per-shader context carried on `ShaderPlan` and `IrEmitter`.
 #[derive(Debug, Clone, Default)]
@@ -36,6 +37,17 @@ pub(super) struct TSharpDimsContext {
     /// 128-bit bitmask of SGPR indices (`0..106`) read by any non-MIMG/non-SMEM ALU/compare op.
     /// Synthesis only runs for T# loads whose descriptor words are actually inspected by ALU.
     non_mimg_read_sgprs: [u64; 2],
+    /// Instruction index currently being lowered (updated in `translate_instruction_inner`).
+    pub(super) cur_inst_idx: usize,
+    /// `v_cmp_*` instruction indices whose SGPR output flows into a wave-wide mask consumer
+    /// (`s_bcnt*`, `s_ff*`, `v_mbcnt*`, `s_cmp_{eq,lg}_u64` with `exec`) and therefore needs a
+    /// full 32/64-bit `pg6_wave_lds` ballot in uniform Compute `WorkgroupLds` mode.
+    pub(super) wave_ballot_vopc: BTreeSet<usize>,
+    /// Instruction indices whose `exec` (`126`/`127`) read flows into a wave-wide mask consumer
+    /// and therefore needs a full 32/64-bit wave active-lane mask in uniform `WorkgroupLds` mode.
+    pub(super) wave_ballot_exec: BTreeSet<usize>,
+    /// Dynamic bitmask of SGPR indices (`0..106`) currently holding a `WorkgroupLds` wave ballot.
+    pub(super) wave_ballot_sgprs: u128,
 }
 
 impl TSharpDimsContext {
@@ -48,9 +60,15 @@ impl TSharpDimsContext {
         } else {
             collect_non_mimg_read_sgprs(instructions)
         };
+        let (wave_ballot_vopc, wave_ballot_exec) =
+            super::dpp::collect_wave_ballot_sites(instructions);
         Self {
             defs,
             non_mimg_read_sgprs,
+            cur_inst_idx: 0,
+            wave_ballot_vopc,
+            wave_ballot_exec,
+            wave_ballot_sgprs: 0,
         }
     }
 
@@ -681,6 +699,457 @@ pub(super) fn is_splatted_1ch_store(
     };
     copy_src.iter().flatten().any(|&s| all_same(s))
         || matches!(resolved(0), Some(s) if all_same(s) && copy_src.iter().any(Option::is_some))
+}
+
+/// Decode a constant 32-bit value directly moved into `reg` by a single `v_mov_b32` or
+/// `v_lshrrev_b64 v, 0, 0|-1`, returning `None` for dynamic sources.
+fn const_vmov_value(src: u16, literal: Option<u32>) -> Option<u32> {
+    match src {
+        128..=192 => Some(u32::from(src - 128)),
+        193..=208 => Some((-((src - 192) as i32)) as u32),
+        240 => Some(0.5f32.to_bits()),
+        241 => Some((-0.5f32).to_bits()),
+        242 => Some(1.0f32.to_bits()),
+        243 => Some((-1.0f32).to_bits()),
+        244 => Some(2.0f32.to_bits()),
+        245 => Some((-2.0f32).to_bits()),
+        246 => Some(4.0f32.to_bits()),
+        247 => Some((-4.0f32).to_bits()),
+        255 => literal,
+        _ => None,
+    }
+}
+
+/// Returns `true` when a `d16=true` `image_store` writes a 1-channel value (`eff_mask == 0x1`)
+/// OR writes `eff_mask == 0xF` with 2 VGPRs (`vdata`, `vdata + 1`) that both hold the same
+/// packed constant with identical 16-bit halves (`(w & 0xFFFF) == (w >> 16)`, e.g. `0x3C00_3C00`
+/// = `(1.0h, 1.0h)` depth clear or `0x0000_0000` = `(0.0h, 0.0h)` clear).
+pub(super) fn is_splatted_1ch_d16_store(
+    active: &[Rdna2Instruction],
+    block_start: usize,
+    inst_idx: usize,
+    vdata: u8,
+    eff_mask: u8,
+) -> bool {
+    if eff_mask == 0x1 {
+        return true;
+    }
+    if eff_mask != 0xF || vdata > 254 {
+        return false;
+    }
+    let (mut vals, mut clobbered) = ([None::<u32>; 2], [false; 2]);
+    for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
+        let Some(inst) = active.get(i) else { continue };
+        let (writes_exec, _) = inst_write_effects(inst);
+        if writes_exec {
+            break;
+        }
+        if let Rdna2Detail::Vop3 {
+            op: 0x300,
+            vdst,
+            src0: 128,
+            src1,
+            literal: None,
+            ..
+        } = &inst.detail
+            && matches!(*src1, 128 | 193)
+        {
+            let val = if *src1 == 128 { 0u32 } else { u32::MAX };
+            for d in [*vdst, vdst.saturating_add(1)] {
+                if d >= vdata && d - vdata < 2 {
+                    let ch = usize::from(d - vdata);
+                    if !clobbered[ch] && vals[ch].is_none() {
+                        vals[ch] = Some(val);
+                    }
+                }
+            }
+            continue;
+        }
+        let mov = match &inst.detail {
+            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal } => Some((*vdst, *src0, *literal)),
+            Rdna2Detail::Vop3 {
+                op: 0x181,
+                vdst,
+                src0,
+                abs: 0,
+                neg: 0,
+                omod: 0,
+                clamp: false,
+                literal,
+                ..
+            } => Some((*vdst, *src0, *literal)),
+            _ => None,
+        };
+        if let Some((vdst, src0, literal)) = mov {
+            if vdst >= vdata && vdst - vdata < 2 {
+                let ch = usize::from(vdst - vdata);
+                if !clobbered[ch] && vals[ch].is_none() {
+                    if let Some(c) = const_vmov_value(src0, literal) {
+                        vals[ch] = Some(c);
+                    } else {
+                        clobbered[ch] = true;
+                    }
+                }
+            }
+            continue;
+        }
+        let writes_v = |r: u8, cnt: u8, clob: &mut [bool; 2]| {
+            for off in 0..cnt {
+                if let Some(d) = checked_vgpr_reg(r, off) && d >= vdata && d - vdata < 2 {
+                    let ch = usize::from(d - vdata);
+                    if vals[ch].is_none() {
+                        clob[ch] = true;
+                    }
+                }
+            }
+        };
+        match &inst.detail {
+            Rdna2Detail::Vop1 { op, vdst, .. } if !matches!(*op, 0x00 | 0x02 | 0x1B | 0x41) => {
+                writes_v(*vdst, 1, &mut clobbered);
+            }
+            Rdna2Detail::Vop2 { vdst, .. }
+            | Rdna2Detail::Vop3P { vdst, .. }
+            | Rdna2Detail::Vintrp { vdst, .. } => writes_v(*vdst, 1, &mut clobbered),
+            Rdna2Detail::Vop3 { op, vdst, .. } if *op > 0xFF && !matches!(*op, 0x182 | 0x360) => {
+                writes_v(*vdst, 2, &mut clobbered);
+            }
+            Rdna2Detail::Mimg { vdata: mv, .. }
+            | Rdna2Detail::Mubuf { vdata: mv, .. }
+            | Rdna2Detail::Mtbuf { vdata: mv, .. } => writes_v(*mv, 4, &mut clobbered),
+            Rdna2Detail::Flat { vdst, .. } | Rdna2Detail::Ds { vdst, .. } => {
+                writes_v(*vdst, 4, &mut clobbered);
+            }
+            _ => {}
+        }
+        if vals.iter().all(Option::is_some) || clobbered.iter().all(|&c| c) {
+            break;
+        }
+    }
+    matches!(vals, [Some(a), Some(b)] if a == b && (a & 0xFFFF) == (a >> 16))
+}
+
+/// Returns `true` when `reg`'s most recent definition in `[block_start..inst_idx)` is a direct
+/// constant move (`v_mov_b32 reg, <const>` or `v_lshrrev_b64 reg, 0, 0|-1`), used to distinguish
+/// dynamic computed 1-channel float splats from constant clears (e.g. `vec4(0.0)` / `vec4(1.0)`).
+pub(super) fn is_const_literal_vgpr_def(
+    active: &[Rdna2Instruction],
+    block_start: usize,
+    inst_idx: usize,
+    reg: u8,
+) -> bool {
+    let mut cur = reg;
+    for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
+        let Some(inst) = active.get(i) else { continue };
+        match &inst.detail {
+            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal } if *vdst == cur => {
+                if const_vmov_value(*src0, *literal).is_some() {
+                    return true;
+                }
+                if (256..=511).contains(src0) && literal.is_none() {
+                    cur = (*src0 - 256) as u8;
+                    continue;
+                }
+                return false;
+            }
+            Rdna2Detail::Vop3 {
+                op: 0x181,
+                vdst,
+                src0,
+                abs: 0,
+                neg: 0,
+                omod: 0,
+                clamp: false,
+                literal,
+                ..
+            } if *vdst == cur => {
+                if const_vmov_value(*src0, *literal).is_some() {
+                    return true;
+                }
+                if (256..=511).contains(src0) && literal.is_none() {
+                    cur = (*src0 - 256) as u8;
+                    continue;
+                }
+                return false;
+            }
+            Rdna2Detail::Vop3 {
+                op: 0x300,
+                vdst,
+                src0: 128,
+                src1,
+                literal: None,
+                ..
+            } if matches!(*src1, 128 | 193) && (cur == *vdst || cur == vdst.saturating_add(1)) => {
+                return true;
+            }
+            Rdna2Detail::Vop1 { op, vdst, .. }
+                if !matches!(*op, 0x00 | 0x02 | 0x1B | 0x41) && *vdst == cur =>
+            {
+                return false;
+            }
+            Rdna2Detail::Vop2 { vdst, .. }
+            | Rdna2Detail::Vop3P { vdst, .. }
+            | Rdna2Detail::Vintrp { vdst, .. }
+                if *vdst == cur =>
+            {
+                return false;
+            }
+            Rdna2Detail::Vop3 { op, vdst, .. }
+                if *op > 0xFF && !matches!(*op, 0x182 | 0x360) && *vdst == cur =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Detect DXC's software RGB9E5 bit-packer feeding a 1-channel (`dmask=0x1`) or 4-channel splat
+/// `r32uint` UAV store:
+/// 1. `v_lshl_or_b32(_, 18, _) -> v_lshl_or_b32(_, 9, _) -> v_and_or_b32(_, _, _)`, OR
+/// 2. `v_or_b32` / `v_or3_b32` tree combining both `v_lshlrev_b32(_, 9, _)` and
+///    `v_lshlrev_b32(_, 18, _)` (plus `& 511` / `0x1FF`).
+pub(super) fn is_sw_rgb9e5_pack_vdata(
+    active: &[Rdna2Instruction],
+    block_start: usize,
+    inst_idx: usize,
+    vdata: u8,
+) -> bool {
+    let win_start = block_start.max(inst_idx.saturating_sub(24));
+    // Pattern 1: GFX10.3 `v_lshl_or_b32` + `v_and_or_b32` chain.
+    let (mut reg, mut stage) = (vdata, 0u8);
+    for i in (win_start..inst_idx).rev() {
+        let Some(inst) = active.get(i) else { continue };
+        match &inst.detail {
+            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal: None } if *vdst == reg => {
+                if (256..=511).contains(src0) { reg = (*src0 - 256) as u8; } else { break; }
+            }
+            Rdna2Detail::Vop3 { op: 0x371, vdst, src2, .. } if stage == 0 && *vdst == reg => {
+                if (256..=511).contains(src2) { reg = (*src2 - 256) as u8; stage = 1; } else { break; }
+            }
+            Rdna2Detail::Vop3 { op: 0x36E | 0x36F, vdst, src1, src2, .. }
+                if stage == 1 && *vdst == reg && *src1 == 128 + 9 =>
+            {
+                if (256..=511).contains(src2) { reg = (*src2 - 256) as u8; stage = 2; } else { break; }
+            }
+            Rdna2Detail::Vop3 { op: 0x36E | 0x36F, vdst, src1, .. }
+                if stage == 2 && *vdst == reg && *src1 == 128 + 18 =>
+            {
+                return true;
+            }
+            Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. }
+                if *vdst == reg => { break; }
+            Rdna2Detail::Vop3 { op, vdst, .. }
+                if *op > 0xFF && !matches!(*op, 0x182 | 0x360) && *vdst == reg => { break; }
+            _ => {}
+        }
+    }
+    // Pattern 2: `v_or_b32` / `v_or3_b32` tree over `v_lshlrev_b32 9`, `v_lshlrev_b32 18`, `& 511`.
+    let mut tracked = [false; 256];
+    tracked[usize::from(vdata)] = true;
+    let (mut saw_sh9, mut saw_sh18, mut saw_m511) = (false, false, false);
+    for i in (win_start..inst_idx).rev() {
+        let Some(inst) = active.get(i) else { continue };
+        let add_v = |src: u16, t: &mut [bool; 256]| {
+            if (256..=511).contains(&src) {
+                t[usize::from((src - 256) as u8)] = true;
+            }
+        };
+        match &inst.detail {
+            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal: None } if tracked[usize::from(*vdst)] => {
+                tracked[usize::from(*vdst)] = false;
+                add_v(*src0, &mut tracked);
+            }
+            Rdna2Detail::Vop2 { op: 0x1C, vdst, src0, vsrc1, .. } if tracked[usize::from(*vdst)] => {
+                tracked[usize::from(*vdst)] = false;
+                add_v(*src0, &mut tracked);
+                tracked[usize::from(*vsrc1)] = true;
+            }
+            Rdna2Detail::Vop3 { op: 0x11C, vdst, src0, src1, .. } if tracked[usize::from(*vdst)] => {
+                tracked[usize::from(*vdst)] = false;
+                add_v(*src0, &mut tracked);
+                add_v(*src1, &mut tracked);
+            }
+            Rdna2Detail::Vop3 { op: 0x370, vdst, src0, src1, src2, .. } if tracked[usize::from(*vdst)] => {
+                tracked[usize::from(*vdst)] = false;
+                add_v(*src0, &mut tracked);
+                add_v(*src1, &mut tracked);
+                add_v(*src2, &mut tracked);
+            }
+            Rdna2Detail::Vop2 { op: 0x1A, vdst, src0, .. } if tracked[usize::from(*vdst)] => {
+                tracked[usize::from(*vdst)] = false;
+                if *src0 == 128 + 9 { saw_sh9 = true; }
+                else if *src0 == 128 + 18 { saw_sh18 = true; }
+            }
+            Rdna2Detail::Vop3 { op: 0x11A, vdst, src0, .. } if tracked[usize::from(*vdst)] => {
+                tracked[usize::from(*vdst)] = false;
+                if *src0 == 128 + 9 { saw_sh9 = true; }
+                else if *src0 == 128 + 18 { saw_sh18 = true; }
+            }
+            Rdna2Detail::Vop2 { op: 0x1B, vdst, src0, literal, .. }
+                if tracked[usize::from(*vdst)] && *src0 == 255 && *literal == Some(511) =>
+            {
+                tracked[usize::from(*vdst)] = false;
+                saw_m511 = true;
+            }
+            Rdna2Detail::Vop3 { op: 0x11B, vdst, src0, src1, literal, .. }
+                if tracked[usize::from(*vdst)]
+                    && ((*src0 == 255 || *src1 == 255) && *literal == Some(511)) =>
+            {
+                tracked[usize::from(*vdst)] = false;
+                saw_m511 = true;
+            }
+            Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. }
+                if tracked[usize::from(*vdst)] =>
+            {
+                tracked[usize::from(*vdst)] = false;
+            }
+            Rdna2Detail::Vop3 { op, vdst, .. }
+                if *op > 0xFF && !matches!(*op, 0x182 | 0x360) && tracked[usize::from(*vdst)] =>
+            {
+                tracked[usize::from(*vdst)] = false;
+            }
+            _ => {}
+        }
+    }
+    saw_sh9 && saw_sh18 && saw_m511
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct SlotEvidence {
+    pub(super) union_dmask: u8,
+    pub(super) store_count: u32,
+    pub(super) d16_count: u32,
+    pub(super) d16_wide_count: u32,
+    pub(super) splatted_1ch_count: u32,
+    pub(super) has_dyn_f32_splat: bool,
+    pub(super) sw_rgb9e5_splat: bool,
+    pub(super) float_votes: u32,
+    pub(super) uint_votes: u32,
+    pub(super) sint_votes: u32,
+    pub(super) int_votes: u32,
+    pub(super) conflict_votes: u32,
+}
+
+impl SlotEvidence {
+    pub(super) fn record_scalar(&mut self, cls: ScalarClass) {
+        match cls {
+            ScalarClass::Float => self.float_votes = self.float_votes.saturating_add(1),
+            ScalarClass::Uint | ScalarClass::MixedInt => {
+                self.uint_votes = self.uint_votes.saturating_add(1);
+            }
+            ScalarClass::Sint => self.sint_votes = self.sint_votes.saturating_add(1),
+            ScalarClass::Int => self.int_votes = self.int_votes.saturating_add(1),
+            ScalarClass::Conflict => self.conflict_votes = self.conflict_votes.saturating_add(1),
+            ScalarClass::Unknown | ScalarClass::Zero => {}
+        }
+    }
+
+    pub(super) fn total_int_votes(&self) -> u32 {
+        self.uint_votes
+            .saturating_add(self.sint_votes)
+            .saturating_add(self.int_votes)
+    }
+
+    pub(super) fn has_any_scalar_evidence(&self) -> bool {
+        self.float_votes > 0 || self.total_int_votes() > 0 || self.conflict_votes > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedScalar {
+    Float,
+    Uint,
+    Sint,
+}
+
+pub(super) fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<naga::StorageFormat> {
+    use naga::StorageFormat;
+    if ev.store_count == 0 || ev.union_dmask == 0 {
+        return None;
+    }
+    let (all_d16, any_d16) = (ev.d16_count == ev.store_count, ev.d16_count > 0);
+    let total_int = ev.total_int_votes();
+
+    if (ev.union_dmask & 0xC) != 0 {
+        if !any_d16 && ev.sw_rgb9e5_splat && ev.union_dmask == 0xF {
+            return Some(StorageFormat::R32Uint);
+        }
+        if ev.splatted_1ch_count == ev.store_count {
+            if ev.d16_wide_count == 0 && ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
+                return Some(if ev.sint_votes > 0 && ev.uint_votes == 0 {
+                    StorageFormat::R32Sint
+                } else {
+                    StorageFormat::R32Uint
+                });
+            }
+            if any_d16 && ev.has_dyn_f32_splat && ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0 {
+                return Some(StorageFormat::R32Float);
+            }
+        }
+        if ev.conflict_votes == 0
+            && ev.float_votes > 0
+            && total_int == 0
+            && (ev.d16_wide_count > 0 || ev.union_dmask == 0x7 || dim == TexDim::D3)
+        {
+            return Some(StorageFormat::Rgba16Float);
+        }
+        return None;
+    }
+
+    if !matches!(ev.union_dmask, 0x1 | 0x3) {
+        return None;
+    }
+    if any_d16 {
+        return (!all_d16
+            && ev.union_dmask == 0x1
+            && ev.conflict_votes == 0
+            && ev.float_votes > 0
+            && total_int == 0)
+            .then_some(StorageFormat::R32Float);
+    }
+    let resolved = if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
+        if ev.sint_votes > 0 && ev.uint_votes == 0 {
+            ResolvedScalar::Sint
+        } else {
+            ResolvedScalar::Uint
+        }
+    } else if ev.float_votes > total_int.saturating_add(ev.conflict_votes) {
+        ResolvedScalar::Float
+    } else {
+        return None;
+    };
+    Some(match (ev.union_dmask == 0x1, resolved) {
+        (true, ResolvedScalar::Uint) => StorageFormat::R32Uint,
+        (true, ResolvedScalar::Sint) => StorageFormat::R32Sint,
+        (true, ResolvedScalar::Float) => StorageFormat::R32Float,
+        (false, ResolvedScalar::Uint) => StorageFormat::Rg32Uint,
+        (false, ResolvedScalar::Sint) => StorageFormat::Rg32Sint,
+        (false, ResolvedScalar::Float) => StorageFormat::Rg32Float,
+    })
+}
+
+pub(super) fn inst_writes_vgpr(inst: &Rdna2Instruction, reg: u8) -> bool {
+    match &inst.detail {
+        Rdna2Detail::Vop1 { op, vdst, .. } if !matches!(*op, 0x00 | 0x02 | 0x1B | 0x41) => {
+            *vdst == reg
+                || (super::storage_format_infer::vop1_is_64_dst(*op)
+                    && checked_vgpr_reg(*vdst, 1) == Some(reg))
+        }
+        Rdna2Detail::Vop2 { vdst, .. }
+        | Rdna2Detail::Vop3P { vdst, .. }
+        | Rdna2Detail::Vintrp { vdst, .. } => *vdst == reg,
+        Rdna2Detail::Vop3 { op, vdst, .. } if *op > 0xFF && !matches!(*op, 0x182 | 0x360) => {
+            *vdst == reg || checked_vgpr_reg(*vdst, 1) == Some(reg)
+        }
+        Rdna2Detail::Mimg { vdata, .. }
+        | Rdna2Detail::Mubuf { vdata, .. }
+        | Rdna2Detail::Mtbuf { vdata, .. } => reg >= *vdata && reg < vdata.saturating_add(4),
+        Rdna2Detail::Flat { vdst, .. } | Rdna2Detail::Ds { vdst, .. } => {
+            reg >= *vdst && reg < vdst.saturating_add(4)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

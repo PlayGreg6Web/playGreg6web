@@ -1,5 +1,41 @@
-use super::tests::{enc_ds, enc_sop1, enc_sop2, enc_sopp, enc_vop1, enc_vop3, words_to_bytes};
+use naga::StorageFormat;
+use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+use crate::binding_pack::naga_storage_format_to_wgpu_code;
+
+use super::tests::{
+    enc_ds, enc_smem, enc_sop1, enc_sop2, enc_sopp, enc_vop1, enc_vop2, enc_vop3, enc_vopc,
+    words_to_bytes,
+};
 use super::{Rdna2StageOverride, Rdna2TranslateOptions, WaveEmulMode, translate_rdna2_to_wgsl};
+
+fn assert_wgsl_roundtrip(wgsl: &str) {
+    let module = naga::front::wgsl::parse_str(wgsl)
+        .unwrap_or_else(|e| panic!("WGSL parse failed:\n{}\n\nWGSL:\n{wgsl}", e.emit_to_string(wgsl)));
+    Validator::new(ValidationFlags::all(), Capabilities::SHADER_FLOAT16_IN_FLOAT32)
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("Naga validation failed:\n{}\n\nWGSL:\n{wgsl}", e.emit_to_string(wgsl)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enc_mimg_d16(op: u8, dmask: u8, dim: u8, vaddr: u8, vdata: u8, srsrc: u8, d16: bool) -> [u32; 2] {
+    let w0 = (0b111100u32 << 26)
+        | (u32::from(op & 0x7F) << 18)
+        | (u32::from(dmask & 0xF) << 8)
+        | (u32::from(dim & 0x7) << 3)
+        | u32::from((op >> 7) & 0x1);
+    let w1 = (u32::from(d16) << 31)
+        | (u32::from(srsrc & 0x1F) << 16)
+        | (u32::from(vdata) << 8)
+        | u32::from(vaddr);
+    [w0, w1]
+}
+
+fn enc_vop3_cmp_eq_u32(sdst: u8, src0: u16, src1: u16) -> [u32; 2] {
+    let w0 = (0x35u32 << 26) | (0x0C2u32 << 16) | u32::from(sdst);
+    let w1 = u32::from(src0 & 0x1FF) | (u32::from(src1 & 0x1FF) << 9);
+    [w0, w1]
+}
 
 fn subgroups_compute_opts() -> Rdna2TranslateOptions {
     Rdna2TranslateOptions {
@@ -330,4 +366,215 @@ fn lds_mode_mbcnt_of_a_lane_mask_counts_no_lower_lanes() {
         "the thread-ID idiom keeps the lane:\n{}",
         out.wgsl
     );
+}
+
+#[test]
+fn lds_mode_wave64_const_vcc_and_exec_bitmasks_slice_per_lane() {
+    // Wave64 compute shader in WorkgroupLds mode writing constant alternating lane bitmasks
+    // (`0x55555555`, `0xaaaaaaaa`) to `vcc_lo`/`vcc_hi` (used by `v_cndmask_b32 ..., vcc`) and
+    // `exec_lo`/`exec_hi` must slice by `(local_idx & 63u)` rather than testing bit 0 (`& 1u`).
+    let mut words = Vec::new();
+    // vcc = 0x55555555_55555555 -> v2 = select(v0, v1, vcc)
+    words.push(enc_sop1(0x03, 106, 255));
+    words.push(0x5555_5555);
+    words.push(enc_sop1(0x03, 107, 255));
+    words.push(0x5555_5555);
+    words.push(enc_vop2(0x01, 2, 256, 1)); // v_cndmask_b32 v2, v0, v1, vcc
+    // vcc = 0xaaaaaaaa_aaaaaaaa -> v3 = select(v0, v1, vcc)
+    words.push(enc_sop1(0x03, 106, 255));
+    words.push(0xAAAA_AAAA);
+    words.push(enc_sop1(0x03, 107, 255));
+    words.push(0xAAAA_AAAA);
+    words.push(enc_vop2(0x01, 3, 256, 1)); // v_cndmask_b32 v3, v0, v1, vcc
+    // exec = 0x55555555_55555555 -> ds_write_b32
+    words.push(enc_sop1(0x03, 126, 255));
+    words.push(0x5555_5555);
+    words.push(enc_sop1(0x03, 127, 255));
+    words.push(0x5555_5555);
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 2, 0, 0));
+    words.extend_from_slice(&enc_ds(0x0D, 4, 0, 0, 3, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        wave_emul_mode: WaveEmulMode::WorkgroupLds,
+        workgroup_size: [64, 1, 1],
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+        .expect("wave64 const vcc/exec bitmask shader must translate");
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_wgsl_roundtrip(&out.wgsl);
+    assert!(
+        !out.wgsl.contains("(1431655765u & 1u)") && !out.wgsl.contains("(2863311530u & 1u)"),
+        "constant wave bitmasks must never collapse to bit-0 test:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains(">>"),
+        "expected per-lane right-shift slicing for constant vcc/exec bitmasks:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn lds_mode_wave32_ballot_and_exec_popcount_use_workgroup_lds_and_full_mask() {
+    // Wave32 compute shader (`[4, 8, 1]`, WorkgroupLds):
+    // 1. Uniform-CF `v_cmp_eq_u32 s4, s2, v0` -> `s_xor_b32 s5, s4, exec_lo` -> `s_bcnt1_i32_b32`
+    //    must reduce across all 32 lanes via `pg6_wave_lds` + `workgroupBarrier()` and XOR with
+    //    `0xFFFF_FFFFu` (not 1-bit `^ 1u`).
+    // 2. Uniform-CF `s_mov_b32 s7, exec_lo` -> `s_bcnt1_i32_b32` must see all 32 active lanes
+    //    (`0xFFFF_FFFFu`), not `countOneBits(1u)`.
+    // 3. Inside a non-uniform branch, `v_cmp` -> `s_bcnt1` must NOT emit a non-uniform barrier.
+    let mut words = Vec::new();
+    // 1) Uniform-CF wave ballot equality check
+    words.extend_from_slice(&enc_vop3_cmp_eq_u32(4, 2, 256)); // s4 = ballot(s2 == v0)
+    words.push(enc_sop2(0x12, 5, 4, 126)); // s_xor_b32 s5, s4, exec_lo
+    words.push(enc_sop1(0x0F, 6, 5)); // s_bcnt1_i32_b32 s6, s5
+    // 2) Uniform-CF active lane count via exec_lo
+    words.push(enc_sop1(0x03, 7, 126)); // s_mov_b32 s7, exec_lo
+    words.push(enc_sop1(0x0F, 8, 7)); // s_bcnt1_i32_b32 s8, s7
+    // 3) Non-uniform branch with a v_cmp + s_bcnt1 inside (must remain Naga-uniformity valid)
+    words.push(enc_vopc(0xC2, 128, 0)); // v_cmp_eq_u32 vcc, 0, v0
+    words.push(enc_sop1(0x3C, 10, 106)); // s_and_saveexec_b32 s10, vcc_lo
+    words.push(enc_sopp(0x08, 4)); // s_cbranch_execz +4 (skip 4 dwords)
+    words.extend_from_slice(&enc_vop3_cmp_eq_u32(12, 129, 256)); // 2 dwords
+    words.push(enc_sop1(0x0F, 13, 12)); // 1 dword: s_bcnt1_i32_b32 s13, s12
+    words.push(enc_vop1(0x01, 3, 13)); // 1 dword: v3 = s13
+    words.push(enc_sop1(0x03, 126, 10)); // s_mov_b32 exec_lo, s10
+    // Keep s6, s8, v3 live via ds_write_b32
+    words.push(enc_vop1(0x01, 1, 6));
+    words.push(enc_vop1(0x01, 2, 8));
+    words.extend_from_slice(&enc_ds(0x0D, 0, 0, 0, 1, 0, 0));
+    words.extend_from_slice(&enc_ds(0x0D, 4, 0, 0, 2, 0, 0));
+    words.extend_from_slice(&enc_ds(0x0D, 8, 0, 0, 3, 0, 0));
+    words.push(enc_sopp(0x01, 0));
+
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        wave_emul_mode: WaveEmulMode::WorkgroupLds,
+        workgroup_size: [4, 8, 1],
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+        .expect("wave32 LDS ballot shader must translate");
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_wgsl_roundtrip(&out.wgsl);
+    assert!(
+        out.wgsl.contains("pg6_wave_lds") && out.wgsl.contains("workgroupBarrier()"),
+        "expected workgroup LDS butterfly OR ballot reduction:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.matches("4294967295u").count() >= 2 && !out.wgsl.contains("= 1u;"),
+        "expected both s_xor(exec_lo) and s_mov(exec_lo) to see full 32-bit 0xFFFFFFFFu active mask:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn storage_format_infer_d16_clear_and_dynamic_f32_splat_infers_r32float() {
+    let translate_fmt = |body: &[u32]| -> u8 {
+        let mut words = vec![enc_sop1(0x03, 20, 4), enc_sop1(0x03, 21, 0x80)];
+        words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x40, false, false));
+        words.extend_from_slice(body);
+        words.push(enc_sopp(0x01, 0));
+        let out = translate_rdna2_to_wgsl(
+            &words_to_bytes(&words),
+            &Rdna2TranslateOptions {
+                stage: Rdna2StageOverride::Compute,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("translate succeeds");
+        assert!(out.naga_validated);
+        assert_wgsl_roundtrip(&out.wgsl);
+        out.bindings
+            .iter()
+            .find(|b| b.kind == "storage-texture")
+            .expect("storage-texture")
+            .storage_format
+            .expect("storage_format")
+    };
+
+    let r32f = naga_storage_format_to_wgpu_code(StorageFormat::R32Float);
+    let rgba8 = naga_storage_format_to_wgpu_code(StorageFormat::Rgba8Unorm);
+
+    // 1) d16=true uniform-half clear (0x3C00_3C00 = (1.0h, 1.0h)) + d16=false dynamic f32 splat -> r32float
+    let mut depth_uav = vec![
+        enc_vop1(0x01, 4, 255),
+        0x3C00_3C00,
+        enc_vop1(0x01, 5, 255),
+        0x3C00_3C00,
+    ];
+    depth_uav.extend_from_slice(&enc_mimg_d16(0x08, 0xF, 1, 0, 4, 8, true));
+    depth_uav.push(enc_vop1(0x06, 4, 256)); // v4 = f32(v0) (dynamic float)
+    depth_uav.push(enc_vop2(0x03, 4, 240, 4)); // v4 = v4 + 0.5
+    depth_uav.push(enc_vop1(0x01, 5, 256 + 4));
+    depth_uav.push(enc_vop1(0x01, 6, 256 + 4));
+    depth_uav.push(enc_vop1(0x01, 7, 256 + 4));
+    depth_uav.extend_from_slice(&enc_mimg_d16(0x08, 0xF, 1, 0, 4, 8, false));
+    assert_eq!(translate_fmt(&depth_uav), r32f);
+
+    // 2) Negative guard: constant-only f32 splat clear (1.0f) stays conservative rgba8unorm
+    let mut const_clear = vec![
+        enc_vop1(0x01, 4, 242), // 1.0f
+        enc_vop1(0x01, 5, 242),
+        enc_vop1(0x01, 6, 242),
+        enc_vop1(0x01, 7, 242),
+    ];
+    const_clear.extend_from_slice(&enc_mimg_d16(0x08, 0xF, 1, 0, 4, 8, false));
+    assert_eq!(translate_fmt(&const_clear), rgba8);
+}
+
+#[test]
+fn storage_format_infer_d16_1ch_clear_cndmask_diamond_and_bitmask_infers_r32uint() {
+    // Models a 1-channel integer UAV (e.g. stencil plane) with:
+    // - a `d16=true, dmask=0x1` zero-clear, AND
+    // - a `d16=false, dmask=0xF` splatted store whose VGPR `v4` held a dead Float before a
+    //   self-preserving `v_cndmask_b32 v4, v4, v8, vcc` (where `v8 = v_and_b32 2, v10` on an
+    //   untyped load) followed by a diamond branch unconditionally overwriting `v4` with Uint.
+    let mut words = vec![
+        enc_sop1(0x03, 20, 4),
+        enc_sop1(0x03, 21, 0x80),
+    ];
+    words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x40, false, false));
+    // d16=true, dmask=0x1 zero-clear
+    words.push(enc_vop1(0x01, 4, 128));
+    words.extend_from_slice(&enc_mimg_d16(0x08, 0x1, 1, 0, 4, 8, true));
+    // Dead float in v4, known integer v0 masked by `& 2u` -> Int/Uint in v8
+    words.push(enc_vop1(0x06, 4, 256)); // v4 = f32(v0) (dead on the bypass arm!)
+    words.push(enc_vop2(0x1B, 8, 128 + 2, 0)); // v8 = v0 & 2u -> Int/Uint
+    words.push(enc_vopc(0xC2, 128, 0)); // v_cmp_eq_u32 vcc, 0, v0
+    words.push(enc_vop2(0x01, 4, 256 + 4, 8)); // v_cndmask_b32 v4, v4, v8, vcc (self-preserving!)
+    // Diamond branch: if scc0 skip overwrite; otherwise unconditionally overwrite v4 with Uint
+    words.push(enc_sopp(0x04, 1)); // s_cbranch_scc0 +1 (bypass overwrite)
+    words.push(enc_vop2(0x25, 4, 128 + 1, 0)); // v4 = v0 + 1u (Uint overwrite)
+    // Merge: splat v4 across v[4:7] and store dmask=0xF
+    words.push(enc_vop1(0x01, 5, 256 + 4));
+    words.push(enc_vop1(0x01, 6, 256 + 4));
+    words.push(enc_vop1(0x01, 7, 256 + 4));
+    words.extend_from_slice(&enc_mimg_d16(0x08, 0xF, 1, 0, 4, 8, false));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(
+        &words_to_bytes(&words),
+        &Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Compute,
+            ..Rdna2TranslateOptions::default()
+        },
+    )
+    .expect("stencil-like uav shader must translate");
+    assert!(out.naga_validated);
+    assert_wgsl_roundtrip(&out.wgsl);
+    let fmt = out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "storage-texture")
+        .expect("storage-texture")
+        .storage_format
+        .expect("storage_format");
+    assert_eq!(fmt, naga_storage_format_to_wgpu_code(StorageFormat::R32Uint));
 }

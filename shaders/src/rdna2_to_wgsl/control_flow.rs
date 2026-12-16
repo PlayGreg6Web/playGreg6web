@@ -76,7 +76,7 @@ impl IrEmitter {
     }
 
     fn translate_instruction_inner(&mut self, inst_idx: usize, inst: &Rdna2Instruction) {
-
+        self.tsharp_dims.cur_inst_idx = inst_idx;
         let exec_write = classify_exec_mask_op(inst);
         let handled = match &inst.detail {
             Rdna2Detail::Sop1 {
@@ -109,6 +109,9 @@ impl IrEmitter {
                     && self.exec_known_one
                     && *ssrc0 == 126
                     && matches!(*op, 0x03 | 0x04)
+                    && !(self.wave_lane_exec_active()
+                        && !self.in_nonuniform_cf()
+                        && self.tsharp_dims.wave_ballot_exec.contains(&inst_idx))
                 {
                     129
                 } else {

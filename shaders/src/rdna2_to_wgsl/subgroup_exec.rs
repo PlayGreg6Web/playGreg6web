@@ -196,6 +196,33 @@ impl IrEmitter {
         self.emit_bin(BinaryOperator::NotEqual, combined, zero)
     }
 
+    /// Extract this lane's `vcc` bit when `vcc_is_u32`: handles `Subgroups`, Compute
+    /// `WorkgroupLds` constant wave bitmasks (`vcc_lo`/`vcc_hi` loaded with e.g. `0x55555555`),
+    /// and standard per-lane bit-0 fallback.
+    pub(super) fn load_vcc_u32(&mut self, vcc_local: Handle<LocalVariable>) -> Handle<Expression> {
+        if self.subgroups_active() {
+            return self.load_vcc_u32_subgroups(vcc_local);
+        }
+        if self.is_wave_bitmask_ssrc(106, !self.is_wave32) {
+            let lo = self.load_local(vcc_local);
+            let hi = if !self.is_wave32
+                && let Some(hi_local) = self.vcc_hi_local
+            {
+                self.load_local(hi_local)
+            } else {
+                self.lit_u32(0)
+            };
+            let bit = self.extract_compute_lane_bit_from_mask(lo, hi);
+            let zero = self.lit_u32(0);
+            return self.emit_bin(BinaryOperator::NotEqual, bit, zero);
+        }
+        let raw = self.load_local(vcc_local);
+        let one = self.lit_u32(1);
+        let bit = self.emit_bin(BinaryOperator::And, raw, one);
+        let zero = self.lit_u32(0);
+        self.emit_bin(BinaryOperator::NotEqual, bit, zero)
+    }
+
     /// Extract this lane's `vcc` bit when `vcc_is_u32` and `subgroups_active()`.
     pub(super) fn load_vcc_u32_subgroups(
         &mut self,
@@ -303,6 +330,8 @@ impl IrEmitter {
                 })
             };
             (lo, hi)
+        } else if let Some(pair) = self.read_wave_lds_exec_ballot() {
+            pair
         } else {
             (self.load_exec(), self.lit_u32(0))
         }
@@ -328,10 +357,11 @@ impl IrEmitter {
         }
         match ssrc {
             128..=208 | 255 => true,
-            0..=105 => {
-                let lo_ok = (self.sgpr_const_mask & (1u128 << ssrc)) != 0;
-                if wave64 && ssrc < 105 {
-                    lo_ok && (self.sgpr_const_mask & (1u128 << (ssrc + 1))) != 0
+            0..=107 => {
+                let mask = self.sgpr_const_mask | self.tsharp_dims.wave_ballot_sgprs;
+                let lo_ok = (mask & (1u128 << ssrc)) != 0;
+                if wave64 && ssrc < 107 {
+                    lo_ok && (mask & (1u128 << (ssrc + 1))) != 0
                 } else {
                     lo_ok
                 }
@@ -374,6 +404,119 @@ impl IrEmitter {
         if let Some(local) = self.exec_local {
             let bit = self.extract_compute_lane_bit_from_mask(lo, hi);
             self.store_local(local, bit);
+        }
+    }
+
+    /// Store per-lane `vcc` (`bool`) by slicing a 64-bit `(lo, hi)` wave lane bitmask at this
+    /// compute thread's wave lane (`local_invocation_index & (wave_size - 1)`).
+    pub(super) fn store_compute_vcc_from_wave_bitmask(
+        &mut self,
+        lo: Handle<Expression>,
+        hi: Handle<Expression>,
+    ) {
+        if self.vcc_is_u32 {
+            self.store_vcc_from_mask(lo, hi);
+            return;
+        }
+        let bit = self.extract_compute_lane_bit_from_mask(lo, hi);
+        let zero = self.lit_u32(0);
+        let cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
+        self.store_vcc(cond);
+    }
+
+    /// Update the low (`is_hi == false`, lanes `0..31`) or high (`is_hi == true`, lanes `32..63`)
+    /// 32-lane half of per-lane `vcc` (`bool`) from a 32-bit compute wave bitmask.
+    pub(super) fn store_compute_vcc_half_from_wave_bitmask(
+        &mut self,
+        val: Handle<Expression>,
+        is_hi: bool,
+    ) {
+        if self.is_wave32 {
+            if !is_hi {
+                let zero = self.lit_u32(0);
+                self.store_compute_vcc_from_wave_bitmask(val, zero);
+            }
+            return;
+        }
+        let local_idx = self.emit_compute_local_index();
+        let mask63 = self.lit_u32(63);
+        let lane = self.emit_bin(BinaryOperator::And, local_idx, mask63);
+        let c32 = self.lit_u32(32);
+        let in_half = self.emit_bin(
+            if is_hi { BinaryOperator::GreaterEqual } else { BinaryOperator::Less },
+            lane,
+            c32,
+        );
+        let mask31 = self.lit_u32(31);
+        let sh = self.emit_bin(BinaryOperator::And, lane, mask31);
+        let shifted = self.emit_bin(BinaryOperator::ShiftRight, val, sh);
+        let one = self.lit_u32(1);
+        let bit = self.emit_bin(BinaryOperator::And, shifted, one);
+        let zero = self.lit_u32(0);
+        let bit_cond = self.emit_bin(BinaryOperator::NotEqual, bit, zero);
+        let old = self.load_vcc();
+        let updated = self.emit_select(in_half, bit_cond, old);
+        self.store_vcc(updated);
+    }
+
+    /// Update the low or high 32-lane half of per-lane `exec_mask` from a 32-bit compute wave
+    /// bitmask (`s_mov_b32 exec_lo/exec_hi, ssrc`).
+    pub(super) fn store_compute_exec_half_from_wave_bitmask(
+        &mut self,
+        ssrc0: u8,
+        val: Handle<Expression>,
+        is_hi: bool,
+    ) {
+        let Some(local) = self.exec_local else {
+            return;
+        };
+        if self.is_wave32 {
+            if is_hi {
+                return;
+            }
+            if ssrc0 == 193 {
+                let one = self.lit_u32(1);
+                self.store_local(local, one);
+            } else {
+                let zero = self.lit_u32(0);
+                self.store_exec_from_wave_bitmask(val, zero);
+            }
+            return;
+        }
+        let local_idx = self.emit_compute_local_index();
+        let mask63 = self.lit_u32(63);
+        let lane = self.emit_bin(BinaryOperator::And, local_idx, mask63);
+        let c32 = self.lit_u32(32);
+        let in_half = self.emit_bin(
+            if is_hi { BinaryOperator::GreaterEqual } else { BinaryOperator::Less },
+            lane,
+            c32,
+        );
+        let mask31 = self.lit_u32(31);
+        let sh = self.emit_bin(BinaryOperator::And, lane, mask31);
+        let shifted = self.emit_bin(BinaryOperator::ShiftRight, val, sh);
+        let one = self.lit_u32(1);
+        let bit = self.emit_bin(BinaryOperator::And, shifted, one);
+        let old = self.load_local(local);
+        let updated = self.emit_select(in_half, bit, old);
+        self.store_local(local, updated);
+    }
+
+    /// Fallback for `store_vcc_lo_u32` / `store_vcc_hi_u32` when `!self.vcc_is_u32`: slices
+    /// compile-time multi-lane wave bitmasks (e.g. `0x55555555` / `0xaaaaaaaa`) per lane in
+    /// Compute `WorkgroupLds` mode instead of testing bit 0 (`val & 1u`).
+    pub(super) fn store_vcc_half_non_u32(&mut self, val: Handle<Expression>, is_hi: bool) {
+        if self.wave_lane_exec_active()
+            && let Expression::Literal(Literal::U32(v)) = self.func.expressions[val]
+            && (v > 1 || is_hi)
+        {
+            self.store_compute_vcc_half_from_wave_bitmask(val, is_hi);
+            return;
+        }
+        if !is_hi {
+            let zero = self.lit_u32(0);
+            let cond = self.extract_lane_bit_from_mask(val, zero);
+            self.store_vcc(cond);
         }
     }
 

@@ -891,125 +891,72 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-struct SlotEvidence {
-    union_dmask: u8,
-    store_count: u32,
-    d16_count: u32,
-    d16_wide_count: u32,
-    splatted_1ch_count: u32,
-    sw_rgb9e5_splat: bool,
-    float_votes: u32,
-    uint_votes: u32,
-    sint_votes: u32,
-    int_votes: u32,
-    conflict_votes: u32,
-}
+use super::tsharp_dims::{
+    SlotEvidence, inst_writes_vgpr, is_const_literal_vgpr_def, is_splatted_1ch_d16_store,
+    is_splatted_1ch_store, is_sw_rgb9e5_pack_vdata, resolve_slot_format,
+};
 
-impl SlotEvidence {
-    fn record_scalar(&mut self, cls: ScalarClass) {
-        match cls {
-            ScalarClass::Float => self.float_votes = self.float_votes.saturating_add(1),
-            ScalarClass::Uint | ScalarClass::MixedInt => {
-                self.uint_votes = self.uint_votes.saturating_add(1);
-            }
-            ScalarClass::Sint => self.sint_votes = self.sint_votes.saturating_add(1),
-            ScalarClass::Int => self.int_votes = self.int_votes.saturating_add(1),
-            ScalarClass::Conflict => self.conflict_votes = self.conflict_votes.saturating_add(1),
-            ScalarClass::Unknown | ScalarClass::Zero => {}
+/// Detect self-preserving predicated select (`v_cndmask_b32 vdst, vdst, src1, cond` or
+/// `v_cndmask_b32 vdst, src0, vdst, cond`) where the non-self arm has a clean non-conflict class
+/// while `vdst` currently holds an incompatible (dead-on-else) class.
+fn self_preserving_cndmask_alt(
+    state: &RegClassState,
+    inst: &Rdna2Instruction,
+) -> Option<(u8, ScalarClass)> {
+    let (vdst, s0, s1, lit) = match &inst.detail {
+        Rdna2Detail::Vop2 { op: 0x00 | 0x01, vdst, vsrc1, src0, literal } => {
+            (*vdst, *src0, 256u16 + u16::from(*vsrc1), *literal)
         }
-    }
-
-    fn total_int_votes(&self) -> u32 {
-        self.uint_votes
-            .saturating_add(self.sint_votes)
-            .saturating_add(self.int_votes)
-    }
-
-    fn has_any_scalar_evidence(&self) -> bool {
-        self.float_votes > 0 || self.total_int_votes() > 0 || self.conflict_votes > 0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvedScalar {
-    Float,
-    Uint,
-    Sint,
-}
-
-fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<StorageFormat> {
-    if ev.store_count == 0 || ev.union_dmask == 0 { return None; }
-    let (all_d16, any_d16) = (ev.d16_count == ev.store_count, ev.d16_count > 0);
-    let total_int = ev.total_int_votes();
-
-    // 3/4-channel stores (`dmask & 0xC != 0`): infer `Rgba16Float` for `d16` float stores, 3-ch
-    // RGB float stores (`dmask == 0x7`, e.g. HDR `rg11b10ufloat` bloom/sky/lighting), or 3D float
-    // volumes (`TexDim::D3`, e.g. 3D tonemap LUT / volumetric clouds); infer `R32Uint`/`R32Sint`
-    // for provable 32-bit 4-ch integer splats (AMD DXC `RWTexture2D<uint>`).
-    if (ev.union_dmask & 0xC) != 0 {
-        if ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0
-            && (ev.d16_wide_count > 0 || ev.union_dmask == 0x7 || dim == TexDim::D3)
-        {
-            return Some(StorageFormat::Rgba16Float);
-        }
-        if !any_d16 && ev.sw_rgb9e5_splat && ev.union_dmask == 0xF {
-            return Some(StorageFormat::R32Uint);
-        }
-        if !any_d16 && ev.splatted_1ch_count == ev.store_count && ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
-            return Some(if ev.sint_votes > 0 && ev.uint_votes == 0 { StorageFormat::R32Sint } else { StorageFormat::R32Uint });
-        }
-        return None;
-    }
-
-    // 1/2-ch stores (`0x1`/`0x3`): allow mixed `d16`+`f32` pure-float 1-ch (`R32Float`), else reject `d16`.
-    if !matches!(ev.union_dmask, 0x1 | 0x3) { return None; }
-    if any_d16 {
-        return (!all_d16 && ev.union_dmask == 0x1 && ev.conflict_votes == 0 && ev.float_votes > 0 && total_int == 0)
-            .then_some(StorageFormat::R32Float);
-    }
-    let resolved = if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
-        if ev.sint_votes > 0 && ev.uint_votes == 0 { ResolvedScalar::Sint } else { ResolvedScalar::Uint }
-    } else if ev.float_votes > total_int.saturating_add(ev.conflict_votes) {
-        ResolvedScalar::Float
+        Rdna2Detail::Vop3 {
+            op: 0x100 | 0x101,
+            vdst,
+            src0,
+            src1,
+            abs: 0,
+            neg: 0,
+            omod: 0,
+            clamp: false,
+            literal,
+            ..
+        } => (*vdst, *src0, *src1, *literal),
+        _ => return None,
+    };
+    let self_src = 256u16 + u16::from(vdst);
+    let alt_src = if s0 == self_src && s1 != self_src {
+        s1
+    } else if s1 == self_src && s0 != self_src {
+        s0
     } else {
         return None;
     };
-    Some(match (ev.union_dmask == 0x1, resolved) {
-        (true, ResolvedScalar::Uint) => StorageFormat::R32Uint,
-        (true, ResolvedScalar::Sint) => StorageFormat::R32Sint,
-        (true, ResolvedScalar::Float) => StorageFormat::R32Float,
-        (false, ResolvedScalar::Uint) => StorageFormat::Rg32Uint,
-        (false, ResolvedScalar::Sint) => StorageFormat::Rg32Sint,
-        (false, ResolvedScalar::Float) => StorageFormat::Rg32Float,
-    })
+    let alt_cls = state.classify_src(alt_src, lit);
+    if matches!(alt_cls, ScalarClass::Conflict | ScalarClass::Unknown | ScalarClass::Zero) {
+        return None;
+    }
+    Some((vdst, alt_cls))
 }
 
-use super::tsharp_dims::is_splatted_1ch_store;
-
-/// Detect DXC's software RGB9E5 bit-packer (`v_lshl_or_b32(_, 18, _) -> v_lshl_or_b32(_, 9, _) ->
-/// v_and_or_b32(_, _, _)` feeding a 4-ch `dmask=0xf` splat store to an `r32uint` UAV).
-fn is_sw_rgb9e5_pack_splat(active: &[Rdna2Instruction], block_start: usize, inst_idx: usize, vdata: u8) -> bool {
-    let (mut reg, mut stage) = (vdata, 0u8);
-    for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
-        let Some(inst) = active.get(i) else { continue };
-        match &inst.detail {
-            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal: None } if *vdst == reg => {
-                if (256..=511).contains(src0) { reg = (*src0 - 256) as u8; } else { return false; }
-            }
-            Rdna2Detail::Vop3 { op: 0x371, vdst, src2, .. } if stage == 0 && *vdst == reg => {
-                if (256..=511).contains(src2) { reg = (*src2 - 256) as u8; stage = 1; } else { return false; }
-            }
-            Rdna2Detail::Vop3 { op: 0x36E | 0x36F, vdst, src1, src2, .. } if stage == 1 && *vdst == reg && *src1 == 128 + 9 => {
-                if (256..=511).contains(src2) { reg = (*src2 - 256) as u8; stage = 2; } else { return false; }
-            }
-            Rdna2Detail::Vop3 { op: 0x36E | 0x36F, vdst, src1, .. } if stage == 2 && *vdst == reg && *src1 == 128 + 18 => return true,
-            Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop2 { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. } if *vdst == reg => return false,
-            Rdna2Detail::Vop3 { op, vdst, .. } if *op > 0xFF && !matches!(*op, 0x182 | 0x360) && *vdst == reg => return false,
-            _ => {}
+/// Returns `true` when `then_range` unconditionally overwrites `vdst` (with a class compatible
+/// with `alt_cls`, never `Conflict`) before leaving the block.
+fn block_uncond_overwrites_vgpr_compat(
+    active: &[Rdna2Instruction],
+    then_range: &std::ops::Range<usize>,
+    in_state: &RegClassState,
+    vdst: u8,
+    alt_cls: ScalarClass,
+) -> bool {
+    let mut st = in_state.clone();
+    let mut wrote = false;
+    for idx in then_range.clone() {
+        let Some(inst) = active.get(idx) else { continue };
+        if inst_writes_vgpr(inst, vdst) {
+            wrote = true;
         }
+        step_instruction(&mut st, inst);
     }
-    false
+    wrote
+        && !matches!(st.get_vgpr(vdst), ScalarClass::Conflict | ScalarClass::Unknown)
+        && alt_cls.join(st.get_vgpr(vdst)) != ScalarClass::Conflict
 }
 
 #[inline]
@@ -1376,19 +1323,47 @@ pub(super) fn resolve_storage_tex_formats(
         let Some(mut state) = block_in[bid].clone() else {
             continue;
         };
+        let mut self_cndmask: Option<(u8, ScalarClass)> = None;
         for inst_idx in block.instr_range.clone() {
             if let Some(inst) = active.get(inst_idx) {
+                if let Some((vd, alt_cls)) = self_preserving_cndmask_alt(&state, inst) {
+                    self_cndmask = Some((vd, alt_cls));
+                } else if let Some((vd, _)) = self_cndmask && inst_writes_vgpr(inst, vd) {
+                    self_cndmask = None;
+                }
                 step_instruction(&mut state, inst);
             }
         }
-        for succ in block.terminator.successors() {
+        let succs = block.terminator.successors();
+        let bypass_refine = self_cndmask.and_then(|(vd, alt_cls)| {
+            if succs.len() == 2 && state.get_vgpr(vd) == ScalarClass::Conflict {
+                let (s0, s1) = (succs[0], succs[1]);
+                let check_then = |then_b: BlockId, merge_b: BlockId| {
+                    then_b < num_blocks
+                        && cfg.blocks[then_b].terminator.successors() == vec![merge_b]
+                        && block_uncond_overwrites_vgpr_compat(active, &cfg.blocks[then_b].instr_range, &state, vd, alt_cls)
+                };
+                if check_then(s0, s1) { return Some((s1, vd, alt_cls)); }
+                if check_then(s1, s0) { return Some((s0, vd, alt_cls)); }
+            }
+            None
+        });
+        for succ in succs {
             if succ >= num_blocks || cfg.blocks[succ].synthetic_exit {
                 continue;
             }
+            let edge_state = if let Some((merge_b, vd, alt_cls)) = bypass_refine && succ == merge_b {
+                let mut refined = state.clone();
+                refined.set_vgpr(vd, alt_cls);
+                Some(refined)
+            } else {
+                None
+            };
+            let src_state = edge_state.as_ref().unwrap_or(&state);
             let changed = match &mut block_in[succ] {
-                Some(existing) => existing.join_from(&state),
+                Some(existing) => existing.join_from(src_state),
                 slot @ None => {
-                    *slot = Some(state.clone());
+                    *slot = Some(src_state.clone());
                     true
                 }
             };
@@ -1416,11 +1391,22 @@ pub(super) fn resolve_storage_tex_formats(
                 let comp_cnt = eff_mask.count_ones();
                 let data_vgprs = if *d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
                 if layout.is_store {
-                    let splatted_1ch = eff_mask == 0xF
-                        && !*d16
-                        && is_splatted_1ch_store(active, block.instr_range.start, inst_idx, *vdata);
-                    let sw_rgb9e5_splat = splatted_1ch
-                        && is_sw_rgb9e5_pack_splat(active, block.instr_range.start, inst_idx, *vdata);
+                    let splatted_1ch = if *d16 {
+                        is_splatted_1ch_d16_store(active, block.instr_range.start, inst_idx, *vdata, eff_mask)
+                    } else {
+                        eff_mask == 0x1
+                            || (eff_mask == 0xF
+                                && is_splatted_1ch_store(active, block.instr_range.start, inst_idx, *vdata))
+                    };
+                    let sw_rgb9e5_splat = !*d16
+                        && eff_mask == 0xF
+                        && splatted_1ch
+                        && is_sw_rgb9e5_pack_vdata(active, block.instr_range.start, inst_idx, *vdata);
+                    let dyn_f32_splat = !*d16
+                        && eff_mask == 0xF
+                        && splatted_1ch
+                        && state.get_vgpr(*vdata) == ScalarClass::Float
+                        && !is_const_literal_vgpr_def(active, block.instr_range.start, inst_idx, *vdata);
                     for_each_rsrc_target(inst_idx, *srsrc, inst_storage_tex_keys, inst_storage_tex_dispatches, |key| {
                         if !unresolved.contains(&key) { return; }
                         let ev = evidence.entry(key).or_default();
@@ -1431,6 +1417,7 @@ pub(super) fn resolve_storage_tex_formats(
                             if (eff_mask & 0xC) != 0 { ev.d16_wide_count = ev.d16_wide_count.saturating_add(1); }
                         }
                         if splatted_1ch { ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1); }
+                        if dyn_f32_splat { ev.has_dyn_f32_splat = true; }
                         if sw_rgb9e5_splat {
                             ev.sw_rgb9e5_splat = true;
                             ev.record_scalar(ScalarClass::Uint);

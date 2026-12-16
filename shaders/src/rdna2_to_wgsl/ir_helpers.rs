@@ -2081,7 +2081,8 @@ impl IrEmitter {
     }
 
     pub(super) fn store_sgpr_u32(&mut self, reg: u8, val: Handle<Expression>) {
-        if !self.structured_cf && reg <= 105 {
+        if reg <= 107 { self.tsharp_dims.wave_ballot_sgprs &= !(1u128 << reg); }
+        if !self.structured_cf && reg <= 107 {
             if matches!(self.func.expressions[val], Expression::Literal(Literal::U32(v)) if v != 1 || self.exec_local.is_none()) {
                 self.sgpr_const_mask |= 1u128 << reg;
             } else {
@@ -2147,14 +2148,7 @@ impl IrEmitter {
             return self.lit_bool(false);
         };
         if self.vcc_is_u32 {
-            if self.subgroups_active() {
-                return self.load_vcc_u32_subgroups(local);
-            }
-            let raw = self.load_local(local);
-            let one = self.lit_u32(1);
-            let bit = self.emit_bin(BinaryOperator::And, raw, one);
-            let zero = self.lit_u32(0);
-            self.emit_bin(BinaryOperator::NotEqual, bit, zero)
+            self.load_vcc_u32(local)
         } else {
             self.load_local(local)
         }
@@ -2193,6 +2187,13 @@ impl IrEmitter {
     /// `val` directly in boolean subgroup-ballot mode). In Wave64, also clears `vcc_hi_local`
     /// if allocated since a 64-bit `vcc` lane-mask write overwrites both halves.
     pub(super) fn store_vcc(&mut self, val: Handle<Expression>) {
+        if !self.structured_cf {
+            self.sgpr_const_mask &= !((1u128 << 106) | (1u128 << 107));
+        }
+        if self.vcc_is_u32 && self.try_store_wave_lds_ballot_sgpr(106, val) {
+            return;
+        }
+        self.tsharp_dims.wave_ballot_sgprs &= !((1u128 << 106) | (1u128 << 107));
         if self.subgroups_active() && self.vcc_is_u32 {
             self.store_vcc_u32_subgroups(val);
             return;
@@ -2246,9 +2247,7 @@ impl IrEmitter {
                 self.store_local(local, val);
             }
         } else {
-            let zero = self.lit_u32(0);
-            let cond = self.extract_lane_bit_from_mask(val, zero);
-            self.store_vcc(cond);
+            self.store_vcc_half_non_u32(val, false);
         }
     }
 
@@ -2273,6 +2272,8 @@ impl IrEmitter {
     pub(super) fn store_vcc_hi_u32(&mut self, val: Handle<Expression>) {
         if let Some(local) = self.vcc_hi_local {
             self.store_local(local, val);
+        } else if !self.vcc_is_u32 {
+            self.store_vcc_half_non_u32(val, true);
         }
     }
 
@@ -2809,7 +2810,7 @@ impl IrEmitter {
                     });
                     self.store_sgpr_u32(sd7 + 1, hi);
                 }
-            } else {
+            } else if !self.try_store_wave_lds_ballot_sgpr(sd7, cond) {
                 let mask_u = self.bool_to_u32(cond);
                 self.store_sgpr_u32(sd7, mask_u);
                 if sd7 <= 104 && !self.is_wave32 {
@@ -2838,7 +2839,7 @@ impl IrEmitter {
 
     /// Slice a compile-time multi-lane wave bitmask `(lo, hi)` to this lane's `0u`/`1u` bit in
     /// non-subgroup Compute `WorkgroupLds` mode (returns `None` for single-lane `(0, 0)` / `(1, 0)`).
-    fn slice_const_wave_bitmask(&mut self, lo: Handle<Expression>, hi: Handle<Expression>) -> Option<Handle<Expression>> {
+    pub(super) fn slice_const_wave_bitmask(&mut self, lo: Handle<Expression>, hi: Handle<Expression>) -> Option<Handle<Expression>> {
         if !self.wave_lane_exec_active() { return None; }
         let (&Expression::Literal(Literal::U32(lo_v)), &Expression::Literal(Literal::U32(hi_v))) =
             (&self.func.expressions[lo], &self.func.expressions[hi]) else { return None; };
@@ -2873,9 +2874,11 @@ impl IrEmitter {
             }
             _ => {
                 let v = self.read_src_u32(src, literal);
-                let one = self.lit_u32(1);
-                let bit = self.emit_bin(BinaryOperator::And, v, one);
                 let zero = self.lit_u32(0);
+                let bit = self.slice_const_wave_bitmask(v, zero).unwrap_or_else(|| {
+                    let one = self.lit_u32(1);
+                    self.emit_bin(BinaryOperator::And, v, one)
+                });
                 self.emit_bin(BinaryOperator::NotEqual, bit, zero)
             }
         }

@@ -27,6 +27,11 @@ use crate::rdna2_cfg::{
 
 use super::isa_helpers::{MAX_SGPR_INDEX, smem_load_dword_count, vopc_sdwab_sdst};
 
+/// Highest register index tracked in `sgpr_const_mask` (`0..=105` SGPRs + `106` `vcc_lo` + `107` `vcc_hi`).
+const MAX_CONST_MASK_REG: u8 = 107;
+/// Bitmask covering `vcc_lo` (`106`) and `vcc_hi` (`107`) in `sgpr_const_mask` / `clobbered`.
+const VCC_CONST_MASK_BITS: u128 = (1u128 << 106) | (1u128 << 107);
+
 /// Hard upper bound on fixpoint visits per basic block; on the final visit a changing block
 /// widens to [`ExecFlowState::BOTTOM`] so termination and soundness are both guaranteed.
 const MAX_BLOCK_VISITS: u8 = 8;
@@ -88,7 +93,7 @@ impl ExecFlowState {
 
     #[inline]
     pub(super) const fn sgpr_is_const_mask(self, reg: u8) -> bool {
-        reg <= MAX_SGPR_INDEX && (self.sgpr_const_mask & (1u128 << reg)) != 0
+        reg <= MAX_CONST_MASK_REG && (self.sgpr_const_mask & (1u128 << reg)) != 0
     }
 
     #[inline]
@@ -105,7 +110,7 @@ impl ExecFlowState {
 
     #[inline]
     pub(super) fn set_sgpr_const_mask(&mut self, reg: u8, is_const: bool) {
-        if reg <= MAX_SGPR_INDEX {
+        if reg <= MAX_CONST_MASK_REG {
             let bit = 1u128 << reg;
             if is_const {
                 self.sgpr_const_mask |= bit;
@@ -117,9 +122,11 @@ impl ExecFlowState {
 
     #[inline]
     pub(super) fn clear_sgpr(&mut self, reg: u8) {
-        if reg <= MAX_SGPR_INDEX {
+        if reg <= MAX_CONST_MASK_REG {
             let bit = 1u128 << reg;
-            self.sgpr_known_one_mask &= !bit;
+            if reg <= MAX_SGPR_INDEX {
+                self.sgpr_known_one_mask &= !bit;
+            }
             self.sgpr_const_mask &= !bit;
         }
     }
@@ -354,7 +361,7 @@ fn sgpr_range_mask(base: u8, count: u8) -> u128 {
     let mut mask = 0u128;
     for offset in 0..count {
         match base.checked_add(offset) {
-            Some(reg) if reg <= MAX_SGPR_INDEX => mask |= 1u128 << reg,
+            Some(reg) if reg <= MAX_CONST_MASK_REG => mask |= 1u128 << reg,
             _ => break,
         }
     }
@@ -396,6 +403,7 @@ pub(super) fn inst_write_effects(inst: &Rdna2Instruction) -> (bool, u128) {
             let sd = *vdst & 0x7F;
             (sd == 126 || sd == 127, sgpr_range_mask(sd, 1))
         }
+        Rdna2Detail::Vop2 { op: 0x20..=0x22, .. } => (false, VCC_CONST_MASK_BITS),
         Rdna2Detail::Vopc {
             op, src0, literal, ..
         } => {
@@ -404,7 +412,7 @@ pub(super) fn inst_write_effects(inst: &Rdna2Instruction) -> (bool, u128) {
             } else if let Some(sd) = vopc_sdwab_sdst(*op, *src0, *literal) {
                 (sd == 126 || sd == 127, sgpr_range_mask(sd, 2))
             } else {
-                (false, 0)
+                (false, VCC_CONST_MASK_BITS)
             }
         }
         Rdna2Detail::Vop3 { op, vdst, sdst, .. } => {
@@ -439,9 +447,9 @@ pub(super) fn inst_write_effects(inst: &Rdna2Instruction) -> (bool, u128) {
 fn ssrc_is_const_mask(state: ExecFlowState, ssrc: u8, is_64: bool) -> bool {
     match ssrc {
         128..=208 | 255 => true,
-        0..=MAX_SGPR_INDEX => {
+        0..=MAX_CONST_MASK_REG => {
             if is_64 {
-                ssrc < MAX_SGPR_INDEX
+                ssrc < MAX_CONST_MASK_REG
                     && state.sgpr_is_const_mask(ssrc)
                     && state.sgpr_is_const_mask(ssrc + 1)
             } else {
@@ -524,11 +532,11 @@ pub(super) fn transfer_exec_inst(
                 let is_plain_mov = matches!(*op, 0x03 | 0x04);
                 let const_lo = is_plain_mov
                     && (matches!(*ssrc0, 128..=208 | 255)
-                        || (*ssrc0 <= MAX_SGPR_INDEX && state.sgpr_is_const_mask(*ssrc0)));
+                        || (*ssrc0 <= MAX_CONST_MASK_REG && state.sgpr_is_const_mask(*ssrc0)));
                 let const_hi = is_plain_mov
                     && is_64
                     && (matches!(*ssrc0, 128..=208 | 255)
-                        || (*ssrc0 < MAX_SGPR_INDEX && state.sgpr_is_const_mask(*ssrc0 + 1)));
+                        || (*ssrc0 < MAX_CONST_MASK_REG && state.sgpr_is_const_mask(*ssrc0 + 1)));
                 if *sdst == 126 {
                     state.exec_known_one = val_one;
                 } else if *sdst != 127 {

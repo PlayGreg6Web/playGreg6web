@@ -951,9 +951,10 @@ impl IrEmitter {
                     Some(csrc) => {
                         let cu = self.read_src_u32(csrc, literal);
                         let zero = self.lit_u32(0);
+                        let lane_u = self.slice_const_wave_bitmask(cu, zero).unwrap_or(cu);
                         self.emit_expr(Expression::Binary {
                             op: BinaryOperator::NotEqual,
-                            left: cu,
+                            left: lane_u,
                             right: zero,
                         })
                     }
@@ -3064,7 +3065,10 @@ impl IrEmitter {
                 } else {
                     let local_idx = self.emit_compute_local_index();
                     let lane = self.emit_bin(BinaryOperator::And, local_idx, mask63);
-                    if self.subgroups_active() || use_workgroup_lane {
+                    if self.subgroups_active()
+                        || use_workgroup_lane
+                        || (src0 <= 105 && self.is_wave_bitmask_ssrc(src0 as u8, false))
+                    {
                         lane
                     } else {
                         // Without subgroups a lane mask (`v_cmp`, ballot) is this lane's own bit at
