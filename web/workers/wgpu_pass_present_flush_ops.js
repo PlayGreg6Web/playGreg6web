@@ -1125,8 +1125,7 @@
           !processor._firstVisibleFrameNotified &&
           processor._swapchainProbeFallbackWarned !== true
         ) {
-          // A probe that gave up after failures leaves first-visible-frame unverified: draws alone are
-          // not pixels (ROADMAP S5).
+          // Probe fallback leaves first-visible-frame unverified: draws alone are not pixels (ROADMAP S5).
           const firstVisibleFrameMs =
             activeSwapchain &&
             typeof activeSwapchain.firstVisibleFrameMs === 'number' &&
