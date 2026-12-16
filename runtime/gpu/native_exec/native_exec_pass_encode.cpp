@@ -338,6 +338,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
     } else if (const auto* d = std::get_if<DrawCmd>(&cmd)) {
         e.had_explicit_compute = false;
         e.compute_valid = false;
+        if (e.keep_kind == 1) e.ensure_render();
         remap_before_draw(e);
         if (draw_ready(e)) {
             occ_before_draw(e);
@@ -358,6 +359,7 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
     } else if (const auto* di = std::get_if<DrawIndexedCmd>(&cmd)) {
         e.had_explicit_compute = false;
         e.compute_valid = false;
+        if (e.keep_kind == 1) e.ensure_render();
         remap_before_draw(e);
         if (draw_ready(e)) {
             occ_before_draw(e);
@@ -402,22 +404,28 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
             if (!options.dump_targets_at.empty()) dump_note_work(e, true);
             alias_post_dispatch(e);
             spill_isolate_after(e);
-        } else if (draw_ready(e)) {
-            occ_before_draw(e);
-            const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
-            const auto draw = [&] {
-                if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
-                else e.rpass.DrawIndirect(it->second.buffer, in->offset);
-            };
-            draw();
-            if (probe >= 0) probe_end(e, probe, draw);
-            if (!options.dump_inputs.empty())
-                inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
-                            in->offset);
-            ++stats.draws;
-            note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
-            if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
-            ++sub_indirect;
+        } else {
+            e.had_explicit_compute = false;
+            e.compute_valid = false;
+            if (e.keep_kind == 1) e.ensure_render();
+            remap_before_draw(e);
+            if (draw_ready(e)) {
+                occ_before_draw(e);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
+                    else e.rpass.DrawIndirect(it->second.buffer, in->offset);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
+                                in->offset);
+                ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
+                if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
+                ++sub_indirect;
+            }
         }
     } else if (const auto* sc = std::get_if<SetComputePipelineCmd>(&cmd)) {
         auto it = compute_pipelines.find(sc->id);
@@ -503,31 +511,31 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         alias_post_dispatch(e);
         spill_isolate_after(e);
     } else if (const auto* vp = std::get_if<ViewportCmd>(&cmd)) {
-        if (!e.rpass) return;
+        if (!e.rpass && e.keep_kind != 1) return;
         const auto ts = e.target_size();
         const Viewport c = clamp_viewport_to_target(vp->vp, ts ? ts->width : 0, ts ? ts->height : 0);
         const std::array<float, 6> v{static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(c.width),
                                      static_cast<float>(c.height), static_cast<float>(c.min_depth),
                                      static_cast<float>(c.max_depth)};
-        e.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
+        if (e.rpass) e.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
         e.viewport = v;
     } else if (const auto* sr = std::get_if<ScissorCmd>(&cmd)) {
-        if (!e.rpass) return;
+        if (!e.rpass && e.keep_kind != 1) return;
         const auto ts = e.target_size();
         const Rect c = clamp_scissor_to_target(sr->x, sr->y, sr->w, sr->h, ts ? ts->width : 0, ts ? ts->height : 0);
         std::array<uint32_t, 4> r{static_cast<uint32_t>(c.x), static_cast<uint32_t>(c.y),
                                   static_cast<uint32_t>(c.width), static_cast<uint32_t>(c.height)};
         if (e.render_area) r = clamp_to_area(r, *e.render_area);
-        e.set_scissor_rect(r[0], r[1], r[2], r[3]);
+        if (e.rpass) e.set_scissor_rect(r[0], r[1], r[2], r[3]);
         e.scissor = r;
     } else if (const auto* bc = std::get_if<BlendConstantCmd>(&cmd)) {
-        if (!e.rpass) return;
+        if (!e.rpass && e.keep_kind != 1) return;
         const wgpu::Color color{bc->r, bc->g, bc->b, bc->a};
-        e.set_blend_constant(color);
+        if (e.rpass) e.set_blend_constant(color);
         e.blend = color;
     } else if (const auto* st = std::get_if<StencilRefCmd>(&cmd)) {
-        if (!e.rpass) return;
-        e.set_stencil_reference(st->ref);
+        if (!e.rpass && e.keep_kind != 1) return;
+        if (e.rpass) e.set_stencil_reference(st->ref);
         e.stencil_ref = st->ref;
     } else if (const auto* bg = std::get_if<SetBindGroup2Cmd>(&cmd)) {
         if (bg->invalid) {  // Dawn rejected the group: never encoded (not even through the remap)
@@ -545,8 +553,15 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
                 else e.sample_type_binds &= ~(1u << bg->group);
             }
         }
+        if (e.keep_kind && !e.rpass && !e.cpass &&
+            (bg->group >= Encoder::kBindSlots ||
+             (bg->group == 0 &&
+              ((remap.mode == 1 && remap.render_auto) || (remap.mode == 2 && remap.compute_auto))))) {
+            if (e.keep_kind == 1) e.ensure_render();
+            else if (e.keep_kind == 2) e.ensure_compute();
+        }
         if (bg->group == 0 && remap_set_group0(e, *bg)) return;  // layout:'auto' remap
-        if (!e.rpass && !e.cpass) return;  // `if (!ctl.pass) return`
+        if (!e.rpass && !e.cpass && !e.keep_kind) return;  // `if (!ctl.pass) return`
         if (!bg->bind_group) {  // a group of an over-limit layout: only a fitted pipeline can use it (remap)
             ++stats.over_limit_binds_skipped;
             return;
@@ -1070,6 +1085,7 @@ bool NativeExecutor::Impl::dispatch_needs_stale_twin_refresh(const Encoder& e) c
 }
 
 bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
+    if (e.keep_kind == 2) e.ensure_compute();
     remap_before_dispatch(e);
     if (invalid_binds_block(e, true)) return false;
     // Guard against a stale group-0 bind group whose BGL differs from the compute pipeline's
