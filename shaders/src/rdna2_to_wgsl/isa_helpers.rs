@@ -949,9 +949,8 @@ pub(super) struct ProgramPlan {
     pub(super) is_wave32: bool,
     pub(super) frag_attrs: Vec<u8>,
     pub(super) frag_attr_interp: BTreeMap<u8, FragAttrInterp>,
-    /// Fragment `(clamped_attr, attrchan)` channels read with `high = true` by `v_interp_*_f16`,
-    /// indicating the 32-bit attribute channel carries a packed `fp16x2` pair.
-    pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
+    /// Fragment pre-rasterization `f16` attribute unpack plan (`// pg6_f16_interp: ...`).
+    pub(super) frag_f16_interp: super::frag_f16_interp::FragF16InterpPlan,
     /// Fragment-stage built-in input VGPR seeding plan (`@builtin(position)`, `@builtin(front_facing)`,
     /// `@builtin(sample_index)`).
     pub(super) frag_inputs: FragInputPlan,

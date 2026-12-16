@@ -716,6 +716,8 @@ pub(super) fn plan_program(
     let mut vertex_buf_fetches: BTreeMap<(u32, u16), VertexFetchPlan> = BTreeMap::new();
     let mut frag_attr_set: BTreeSet<u8> = BTreeSet::new();
     let mut frag_attr_interp: BTreeMap<u8, FragAttrInterp> = BTreeMap::new();
+    let mut frag_attr_f32_channels: BTreeSet<(u8, u8)> = BTreeSet::new();
+    let mut frag_attr_f16_low_channels: BTreeSet<(u8, u8)> = BTreeSet::new();
     let mut frag_attr_f16_high_channels: BTreeSet<(u8, u8)> = BTreeSet::new();
     let mut vs_param_set: BTreeSet<u8> = BTreeSet::new();
     let mut has_param15_export = false;
@@ -1215,6 +1217,8 @@ pub(super) fn plan_program(
                         frag_attr_set.insert(clamped_attr);
                         if high {
                             frag_attr_f16_high_channels.insert((clamped_attr, attrchan & 0x3));
+                        } else {
+                            frag_attr_f16_low_channels.insert((clamped_attr, attrchan & 0x3));
                         }
                         let interp = if (256..512).contains(src1) {
                             let bary_vgpr = (*src1 - 256) as u8;
@@ -1347,12 +1351,14 @@ pub(super) fn plan_program(
                 op,
                 vdst,
                 attr,
+                attrchan,
                 vsrc,
                 ..
             } => {
                 if stage == ShaderStage::Fragment {
                     let clamped_attr = *attr % MAX_INTER_STAGE_LOCATIONS;
                     frag_attr_set.insert(clamped_attr);
+                    frag_attr_f32_channels.insert((clamped_attr, *attrchan & 0x3));
                     let interp = if *op == 2 {
                         // v_interp_mov_f32 (p0/p10/p20) -> flat interpolation
                         FragAttrInterp {
@@ -3229,6 +3235,14 @@ pub(super) fn plan_program(
         super::tsharp_dims::remap_tsharp_defs(&mut smem_tsharp_defs, &tex_remap, &stex_remap);
     }
     let tsharp_dims = super::tsharp_dims::TSharpDimsContext::build(active, smem_tsharp_defs);
+    let frag_f16_interp = super::frag_f16_interp::build_frag_f16_interp_plan(
+        &mut frag_attr_set,
+        &mut frag_attr_interp,
+        &frag_attr_f32_channels,
+        &frag_attr_f16_low_channels,
+        &frag_attr_f16_high_channels,
+        options.preserve_fragment_interpolation,
+    );
 
     ProgramPlan {
         stage,
@@ -3297,7 +3311,7 @@ pub(super) fn plan_program(
         } else {
             BTreeMap::new()
         },
-        frag_attr_f16_high_channels,
+        frag_f16_interp,
         frag_inputs,
         vs_params: vs_param_set.into_iter().collect(),
         ps_mrts,

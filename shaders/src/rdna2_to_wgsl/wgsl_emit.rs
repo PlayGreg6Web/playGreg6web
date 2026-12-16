@@ -1112,6 +1112,7 @@ pub fn translate_rdna2_to_wgsl(
         translated_op_count,
         unsupported_op_count
     );
+    super::frag_f16_interp::write_frag_f16_interp_directive(&mut raw_wgsl, &plan.frag_f16_interp.entries);
     for comment in unsupported_comments.iter().chain(note_comments.iter()) {
         let single_line = comment.replace(['\r', '\n'], " ");
         let _ = writeln!(raw_wgsl, "{single_line}");

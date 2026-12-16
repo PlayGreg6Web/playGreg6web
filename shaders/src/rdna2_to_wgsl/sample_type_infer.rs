@@ -213,13 +213,21 @@ fn scan_insts_for_sample_evidence(
                             }
                         }
                         0x1B..=0x1E => {
-                            if is_float_sign_mask_lit(eff_s0, eff_lit)
-                                || is_float_sign_mask_lit(eff_s1, eff_lit)
+                            let is_dpp = matches!(*src0, 0xE9 | 0xEA | 0xFA);
+                            if !is_dpp
+                                && (is_float_sign_mask_lit(eff_s0, eff_lit)
+                                    || is_float_sign_mask_lit(eff_s1, eff_lit))
                             {
                                 ev.record(ScalarClass::Float, true);
                             } else if direct_float_only {
                                 ev.record(ScalarClass::Uint, true);
                             } else {
+                                // Cross-lane DPP bitwise reductions (`v_or_b32 v, dpp16, v`, etc.)
+                                // are wave-wide integer bitmask reductions (e.g. 3D light-grid
+                                // bitmask OR -> `v_readlane_b32` -> `s_ff1_i32_b32`).
+                                if is_dpp {
+                                    ev.record(ScalarClass::Uint, true);
+                                }
                                 add_reg(tracked, tracked_count, *vdst);
                                 continue;
                             }
@@ -236,6 +244,11 @@ fn scan_insts_for_sample_evidence(
                 if reads {
                     match *op {
                         0x100..=0x101 | 0x181 => {
+                            add_reg(tracked, tracked_count, *vdst);
+                            continue;
+                        }
+                        0x377 | 0x378 if is_tracked(tracked, *src0) => {
+                            // `v_permlane16_b32` (0x377) / `v_permlanex16_b32` (0x378) preserve value class across lanes.
                             add_reg(tracked, tracked_count, *vdst);
                             continue;
                         }
@@ -558,8 +571,9 @@ pub(super) fn infer_load_only_int_tex_types(
     inferred
 }
 
-/// Detect hinted integer SRVs whose loaded/sampled texels are directly consumed as floats:
-/// 1. Non-gather `image_sample*` whose outputs feed float ALU / float MRT export (or `d16`).
+/// Detect hinted integer SRVs whose loaded/sampled/gathered texels are directly consumed as floats:
+/// 1. `image_sample*` and `image_gather4*` whose outputs feed float ALU / float MRT export (or
+///    non-gather `d16` `image_sample*`) with zero strong integer/bitwise consumers.
 /// 2. Multi-channel (`dmask.count_ones() >= 2`) or `d16` `image_load*` whose outputs feed
 ///    direct float ALU / float MRT export with zero integer/bitwise consumers.
 ///
@@ -568,9 +582,10 @@ pub(super) fn infer_load_only_int_tex_types(
 /// `RGB9E5` float-twin resource) and must stay `texture_*<f32>` so Dawn binds the real float /
 /// `RGB9E5` texture instead of a zero dummy or raw `r32uint` bit-pattern.
 ///
-/// Untyped copies (`image_sample`/`image_load` -> `image_store`), `image_gather4`, single-channel
-/// `r32uint` loads, and bitfield-unpacked integer loads (`v_and_b32`/`v_lshrrev_b32`/`v_bfe_*`)
-/// are unaffected so every valid integer hint continues to apply unchanged.
+/// Untyped copies (`image_sample`/`image_load` -> `image_store`), genuinely integer-consumed
+/// `image_gather4*` (e.g. `r8uint` tile masks), single-channel `r32uint` loads, and bitfield-
+/// unpacked integer loads (`v_and_b32`/`v_lshrrev_b32`/`v_bfe_*`) are unaffected so every valid
+/// integer hint continues to apply unchanged.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn find_float_consumed_hinted_tex_keys(
     active: &[Rdna2Instruction],
@@ -617,7 +632,6 @@ pub(super) fn find_float_consumed_hinted_tex_keys(
             if layout.is_store
                 || layout.is_atomic
                 || layout.is_get_lod
-                || layout.is_gather4
                 || layout.compare_off.is_some()
             {
                 continue;
@@ -634,11 +648,11 @@ pub(super) fn find_float_consumed_hinted_tex_keys(
             }
 
             let eff = if (*dmask & 0xF) == 0 { 0xF } else { *dmask & 0xF };
-            let comps = eff.count_ones();
+            let comps = if layout.is_gather4 { 4 } else { eff.count_ones() };
             if layout.is_load && !*d16 && comps < 2 {
                 continue;
             }
-            if !layout.is_load && *d16 {
+            if !layout.is_load && !layout.is_gather4 && *d16 {
                 for key in matched_keys {
                     key_evidence.entry(key).or_default().0 = true;
                 }
@@ -1005,12 +1019,15 @@ mod tests {
     }
 
     #[test]
-    fn hinted_uint_kept_for_image_gather4_even_with_float_downstream() {
-        // image_gather4_lz (0x47) on a hinted uint texture must still honor the uint hint.
+    fn hinted_uint_ignored_for_float_consumed_image_gather4() {
+        // Models GI temporal accumulation (`0xa52ecaeafba319b7`) gathering an RGB9E5 float-twin
+        // texture via `image_gather4_lz` (0x47, dmask:0x1 -> 4 taps v[8:11]) where a tap (even
+        // tap 3 = v11) feeds float ALU directly: a stale `uint` hint must be rejected so Dawn
+        // binds the float `rgb9e5_twin` instead of bitcasting raw packed RGB9E5 bits as f32.
         let smem_t = [0xF40C_0A02u32, 0xFA00_0040u32];
         let smem_s = [0xF408_0C02u32, 0xFA00_0080u32];
-        let gather = encode_mimg_2d(0x47, 8, 0, 10, 12, 0x1); // image_gather4_lz
-        let v_mul_f32 = encode_vop2(0x08, 8, 8, 256 + 8);
+        let gather = encode_mimg_2d(0x47, 8, 0, 10, 12, 0x1); // image_gather4_lz v[8:11]
+        let v_mul_f32 = encode_vop2(0x08, 11, 11, 256 + 11); // float use on 4th tap (v11)
         let s_endpgm = 0xBF81_0000u32;
         let bytes = words_to_bytes(&[
             smem_t[0], smem_t[1], smem_s[0], smem_s[1], gather[0], gather[1], v_mul_f32, s_endpgm,
@@ -1033,8 +1050,79 @@ mod tests {
             })
         );
         assert!(
+            out.wgsl.contains("texture_2d<f32>"),
+            "float-consumed image_gather4 must reject poisoned uint hint and stay texture_2d<f32>:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn hinted_uint_kept_for_int_consumed_image_gather4() {
+        // Genuine integer `image_gather4_lz` (e.g. `r8uint` tile mask unpacked with bit shifts)
+        // must keep `texture_2d<u32>` even if the unpacked integer is later converted to float.
+        let smem_t = [0xF40C_0A02u32, 0xFA00_0040u32];
+        let smem_s = [0xF408_0C02u32, 0xFA00_0080u32];
+        let gather = encode_mimg_2d(0x47, 8, 0, 10, 12, 0x1); // image_gather4_lz v[8:11]
+        let v_lshr = encode_vop2(0x16, 12, 9, 128 + 4); // v_lshrrev_b32 v12, 4, v9
+        let v_mul_f32 = encode_vop2(0x08, 12, 12, 256 + 12);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[
+            smem_t[0], smem_t[1], smem_s[0], smem_s[1], gather[0], gather[1], v_lshr, v_mul_f32,
+            s_endpgm,
+        ]);
+
+        let mut opts = Rdna2TranslateOptions::default();
+        opts.tex_component_types.insert((4, 0x40), super::MrtOutputType::Uint);
+        let out = translate_rdna2_to_wgsl(&bytes, &opts).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
             out.wgsl.contains("texture_2d<u32>"),
-            "hinted uint gather4 must stay texture_2d<u32>:\n{}",
+            "int-consumed image_gather4 must keep texture_2d<u32>:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn infers_uint_for_load_only_3d_light_grid_with_dpp16_or_reduction() {
+        // Models `0x0d652abc99a7703d`: 3D `r32uint` light-cluster bitmask loaded into `v4`,
+        // masked via `v_cndmask_b32`, then wave-reduced via `v_or_b32 v5, dpp16, v5` ->
+        // `v_permlanex16_b32` -> `v_or_b32` (never consumed by float ALU). Must statically infer
+        // `texture_3d<u32>` so subnormal/sNaN light bits are never lost through `r32float`.
+        let mimg = encode_mimg_load_3d(4, 0, 1, 0x1);
+        // VOP2 `v_cndmask_b32 v5, 0, v4` (op=0x01, vdst=5, vsrc1=4, src0=128)
+        let v_cndmask = encode_vop2(0x01, 5, 4, 128);
+        // VOP2 `v_or_b32 v5, dpp16, v5` (op=0x1C, vdst=5, vsrc1=5, src0=0xFA + DPP16 ctrl word)
+        let v_or_dpp_w0 = encode_vop2(0x1C, 5, 5, 0xFA);
+        let v_or_dpp_w1 = 0x000F_01B1u32 | 5u32; // src0=v5, quad_perm/row_shr DPP16 word
+        // VOP3 `v_permlanex16_b32 v6, v5, 0, 0` (op=0x378) + `v_or_b32 v5, v6, v5`
+        let v_permlane_w0 = (0b110101u32 << 26) | (0x378u32 << 16) | 6u32;
+        let v_permlane_w1 = (128u32 << 18) | (128u32 << 9) | (256u32 + 5u32);
+        let v_or_lane = encode_vop2(0x1C, 5, 5, 256 + 6);
+        // VOP3 `v_readlane_b32 s20, v5, 31` (op=0x360, writes SGPR s20 — must NOT taint VGPR v20!)
+        let v_readlane_w0 = (0b110101u32 << 26) | (0x360u32 << 16) | 20u32;
+        let v_readlane_w1 = ((128u32 + 31u32) << 9) | (256u32 + 5u32);
+        let v_mul_v20 = encode_vop2(0x08, 20, 20, 256 + 20);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[
+            mimg[0],
+            mimg[1],
+            v_cndmask,
+            v_or_dpp_w0,
+            v_or_dpp_w1,
+            v_permlane_w0,
+            v_permlane_w1,
+            v_or_lane,
+            v_readlane_w0,
+            v_readlane_w1,
+            v_mul_v20,
+            s_endpgm,
+        ]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_3d<u32>"),
+            "3D light-grid with DPP16 bitwise OR reduction must statically infer texture_3d<u32>:\n{}",
             out.wgsl
         );
     }

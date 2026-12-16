@@ -25,6 +25,7 @@ mod dpp;
 mod exec_dataflow;
 mod exec_predication;
 mod dyn_heap;
+mod frag_f16_interp;
 mod frag_inputs;
 mod frag_quad_rgb9e5;
 mod index_chain;

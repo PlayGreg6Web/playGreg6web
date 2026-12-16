@@ -345,11 +345,14 @@ fn s72_exp_compr_pair_enable_mask_en0_rg_and_en2_ba() {
 #[test]
 fn s72_v_interp_f16_high_bit_unpacks_upper_and_paired_lower_halves() {
     // Fragment shader interpolating both low (high=0) and high (high=1) f16 halves of attr0.x:
-    //   v_interp_p1ll_f16 v4, v0, attr0.x        (high=0 -> .x of unpack2x16float(bitcast<u32>(attr_0.x)))
-    //   v_interp_p1ll_f16 v5, v0, attr0.x high   (high=1 -> .y of unpack2x16float(bitcast<u32>(attr_0.x)))
+    //   v_interp_p1ll_f16 v4, v0, attr0.x        (high=0 -> pre-unpacked in-place at @location(0).x)
+    //   v_interp_p1ll_f16 v5, v0, attr0.x high   (high=1 -> pre-unpacked into extra @location(1).x)
     //   v_interp_p2_f16   v6, v1, attr0.x, v4    (op_sel=0 -> v6.lo)
     //   v_interp_p2_f16   v6, v1, attr0.x, v5 high op_sel:[0,0,0,1] (v6.hi)
     //   exp mrt0 v6, off, off, off done compr vm (en=0x1)
+    // Hardware rasterizers cannot linearly interpolate packed fp16x2 bits in f32, so the
+    // translator emits a `// pg6_f16_interp:` directive for the runtime VS/MS compatibility
+    // wrapper to unpack both halves before rasterization and reads clean f32 channels in fs_main.
     let attr0_x_lo: u16 = 0;
     let attr0_x_hi: u16 = 1 << 8;
 
@@ -373,21 +376,24 @@ fn s72_v_interp_f16_high_bit_unpacks_upper_and_paired_lower_halves() {
 
     let out = translate_and_validate(&words, Rdna2StageOverride::Pixel);
     assert!(
-        out.wgsl.contains("unpack2x16float(bitcast<u32>("),
-        "v_interp_*_f16 with high bit must unpack fp16x2 via unpack2x16float(bitcast<u32>(...)):\n{}",
-        out.wgsl
-    );
-    // Both .x (low half) and .y (high half) must be extracted from the unpacked pair;
-    // intra-block CSE deduplicates identical `unpack2x16float(bitcast<u32>(attr0.x))` calls.
-    let unpack_count = out.wgsl.matches("unpack2x16float(bitcast<u32>(").count();
-    assert!(
-        unpack_count >= 1,
-        "expected unpack2x16float(bitcast<u32>(...)) for p1ll/p2 (got {unpack_count}):\n{}",
+        out.wgsl.contains("// pg6_f16_interp: 0.x=0.x.lo,1.x=0.x.hi"),
+        "paired low+high v_interp_*_f16 must emit pg6_f16_interp pre-rasterization unpack directive:\n{}",
         out.wgsl
     );
     assert!(
-        out.wgsl.contains(".x") && out.wgsl.contains(".y"),
-        "expected both low (.x) and high (.y) unpacked f16 halves:\n{}",
+        !out.wgsl.contains("unpack2x16float(bitcast<u32>(frag_in"),
+        "fs_main must never unpack fp16x2 from post-rasterization frag_in bits:\n{}",
+        out.wgsl
+    );
+    assert_eq!(
+        out.binding_summary.fragment_input_locations,
+        vec![0, 1],
+        "paired high half must allocate packed extra @location(1):\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("frag_in.attr_0_.x") && out.wgsl.contains("frag_in.attr_1_.x"),
+        "expected fs_main to read unpacked low half from attr_0_.x and high half from attr_1_.x:\n{}",
         out.wgsl
     );
     assert!(
