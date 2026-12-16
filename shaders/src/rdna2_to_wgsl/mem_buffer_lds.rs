@@ -12,7 +12,7 @@ use crate::rdna2::{Rdna2SwizzleMode, decode_ds_swizzle_offset};
 
 use super::ir_state::{CbvGlobalTarget, IrEmitter, insert_type};
 use super::isa_helpers::{
-    BufferAtomicOp, CbvKey, ChoiceWrite, DsAtomicOp, DsLdsOp, DsSignedAtomicOp, ResourceKey,
+    BufferAtomicOp, CbvKey, DsAtomicOp, DsLdsOp, DsSignedAtomicOp, ResourceKey,
     StorageBufOpKind, StorageDispatch, VertexInputMode, checked_sgpr_reg, checked_vgpr_reg,
     ds_lds_op, ds_signed_atomic_op, mtbuf_load_components, mtbuf_storage_op, mubuf_atomic_op,
     mubuf_load_components, mubuf_storage_op, smem_load_dword_count,
@@ -32,7 +32,7 @@ enum StorageBufAtomicKind {
 
 /// Channel numeric encoding of a GFX10.3 unified `MTBUF` `BUF_FMT_*` format (`1..=77`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MtbufChanFmt {
+pub(super) enum MtbufChanFmt {
     Unorm,
     Snorm,
     Uscaled,
@@ -45,7 +45,7 @@ enum MtbufChanFmt {
 /// Decoded GFX10.3 unified `MTBUF` buffer format (`V_008F0C_BUF_FMT_*`, codes `1..=77`,
 /// matching `runtime/gpu/gfx10_descriptors.cpp` and `plan.rs::mtbuf_vertex_format_info`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MtbufLayout {
+pub(super) enum MtbufLayout {
     Bits8(MtbufChanFmt),
     Bits16(MtbufChanFmt),
     Bits8x2(MtbufChanFmt),
@@ -67,7 +67,7 @@ enum MtbufLayout {
 }
 
 impl MtbufLayout {
-    const fn from_format(format: u8) -> Option<Self> {
+    pub(super) const fn from_format(format: u8) -> Option<Self> {
         use MtbufChanFmt::*;
         match format {
             1 => Some(Self::Bits8(Unorm)),
@@ -151,7 +151,7 @@ impl MtbufLayout {
         }
     }
 
-    const fn byte_width(self) -> u32 {
+    pub(super) const fn byte_width(self) -> u32 {
         match self {
             Self::Bits8(_) => 1,
             Self::Bits16(_) | Self::Bits8x2(_) => 2,
@@ -247,24 +247,7 @@ impl IrEmitter {
         soffset: u8,
         byte_offset: i32,
     ) -> bool {
-        if let Some(write_len) = self.choice_def_writes.get(&inst_idx).map(Vec::len) {
-            for i in 0..write_len {
-                let (choice_id, write) = self.choice_def_writes[&inst_idx][i];
-                if let Some(&sel_local) = self.choice_sel_locals.get(choice_id) {
-                    let val = match write {
-                        ChoiceWrite::Const(arm) => self.lit_u32(arm),
-                        ChoiceWrite::CopySgpr(reg) => self.load_sgpr_u32(reg),
-                        ChoiceWrite::SelectFromScc => {
-                            let scc = self.load_scc();
-                            let zero = self.lit_u32(0);
-                            let one = self.lit_u32(1);
-                            self.emit_select(scc, zero, one)
-                        }
-                    };
-                    self.store_local(sel_local, val);
-                }
-            }
-        }
+        self.emit_choice_def_writes(inst_idx);
         if self.vsharp_fetch_insts.contains(&inst_idx) {
             self.translate_smem_dyn_fetch(op, sdata, soffset, byte_offset);
             self.try_emit_smem_tsharp_descriptor_words(inst_idx, op, sdata);
@@ -967,8 +950,7 @@ impl IrEmitter {
             g
         };
 
-        let eff_byte_addr =
-            self.emit_storage_buf_byte_addr(4, byte_offset, offen, idxen, vaddr, soffset);
+        let eff_byte_addr = self.emit_storage_buf_byte_addr(self.resolve_sbuf_idxen_atomic_stride(key, idxen), byte_offset, offen, idxen, vaddr, soffset);
         let two = self.lit_u32(2);
         let base_dword = self.emit_expr(Expression::Binary {
             op: BinaryOperator::ShiftRight,
@@ -1967,10 +1949,10 @@ impl IrEmitter {
         } else {
             None
         };
-        let (two_way_dispatch, bounded_dispatch, buf_global) = if dyn_mtbuf.is_some() {
-            (None, None, None)
+        let (two_way_dispatch, bounded_dispatch, buf_global, sbuf_key) = if dyn_mtbuf.is_some() {
+            (None, None, None, None)
         } else if let Some((pool_global, _)) = rodata_pool {
-            (None, None, Some(pool_global))
+            (None, None, Some(pool_global), None)
         } else {
             let allow_multi = !matches!(buf_op, StorageBufOpKind::StoreByte | StorageBufOpKind::StoreShort);
             let (two_way_dispatch, bounded_dispatch, key) = match self.inst_storage_buf_dispatches.get(&inst_idx) {
@@ -1990,10 +1972,10 @@ impl IrEmitter {
             if buf_op.is_store() && !writable {
                 return false;
             }
-            (two_way_dispatch, bounded_dispatch, Some(buf_global))
+            (two_way_dispatch, bounded_dispatch, Some(buf_global), Some(key))
         };
 
-        let elem_stride = mtbuf_layout.map(MtbufLayout::byte_width).unwrap_or_else(|| buf_op.elem_stride_bytes());
+        let elem_stride = self.resolve_sbuf_idxen_stride(inst_idx, sbuf_key, idxen, mtbuf_layout, buf_op);
         let eff_byte_addr = match dyn_mtbuf {
             Some((_, byte_addr)) => byte_addr,
             None => self.emit_storage_buf_byte_addr(elem_stride, byte_offset, offen, idxen, vaddr, soffset),

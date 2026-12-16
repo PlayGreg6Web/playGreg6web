@@ -863,6 +863,26 @@ pub(super) enum ChoiceWrite {
     CopySgpr(u8),
     /// Record `select(1u, 0u, scc)` at an `s_cselect_b32 sDst, sTrue, sFalse` instruction (C5).
     SelectFromScc,
+    /// Record bounded layer index `((vaddr - base_sgpr - addr_const_off) >> stride_shift)`
+    /// right before an indexed `buffer_load_dword*` that fetches a texture heap index.
+    LaneLayerFromVgpr {
+        vaddr: u8,
+        base_sgpr: Option<u8>,
+        addr_const_off: u32,
+        stride_shift: u8,
+    },
+    /// Initialize a `v_cndmask_b32` ladder selector: `select(false_arm, true_arm, cond_src)`.
+    LaneCndmaskInit {
+        cond_src: u16,
+        false_arm: u32,
+        true_arm: u32,
+    },
+    /// Update a `v_cndmask_b32` ladder selector with `arm` when `cond_src` is `on_true`.
+    LaneCndmaskUpdate {
+        cond_src: u16,
+        arm: u32,
+        on_true: bool,
+    },
 }
 
 /// GFX10.3 `VOP_SDWAB` (64-bit VOPC with `src0 == 0xF9`): when `w1[15]` (`sd`) is set and the

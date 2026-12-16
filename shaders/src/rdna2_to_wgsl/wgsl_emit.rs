@@ -893,6 +893,11 @@ pub fn translate_rdna2_to_wgsl(
     super::cube_array_heap::init(&mut emitter, &plan, active);
     emitter.mubuf_format_narrow_insts =
         super::mubuf_format_width::analyze_narrow_mubuf_format_insts(bytes, active, &cfg, &plan);
+    emitter.sbuf_idxen_strides = super::sbuf_idxen_stride::analyze_sbuf_idxen_strides(
+        &plan,
+        active,
+        &emitter.mubuf_format_narrow_insts,
+    );
     emitter.exp_compr_unpack_insts =
         super::exp_compr_format::analyze_exp_compr_unpack(active, &cfg);
     let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));

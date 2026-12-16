@@ -767,13 +767,14 @@ fn step_chain_block(
     }
 }
 
-/// Runs the dataflow and answers `queries` (state before each instruction).
-fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries: &[Query]) -> Vec<Option<String>> {
-    let mut answers = vec![None; queries.len()];
+/// Runs the CFG dataflow fixpoint and returns `(cfg, block_in, tables)` on convergence.
+fn run_dataflow(
+    active: &[Rdna2Instruction],
+    stage: ShaderStage,
+    is_mesh: bool,
+) -> Option<(ControlFlowGraph, Vec<Option<ChainState>>, BTreeSet<u32>)> {
     let cfg = ControlFlowGraph::from_instructions(active);
-    let Some(entry) = cfg.entry() else {
-        return answers;
-    };
+    let entry = cfg.entry()?;
     let mut pred_counts = vec![0usize; cfg.blocks.len()];
     for block in &cfg.blocks {
         if block.synthetic_exit {
@@ -809,7 +810,7 @@ fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries
         }
         visits[bid] += 1;
         if visits[bid] > MAX_BLOCK_VISITS {
-            return answers; // no fixpoint: answer nothing rather than a stale value
+            return None; // no fixpoint: answer nothing rather than a stale value
         }
         let Some(mut state) = block_in[bid].clone() else {
             continue;
@@ -925,6 +926,15 @@ fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries
             }
         }
     }
+    Some((cfg, block_in, tables))
+}
+
+/// Runs the dataflow and answers `queries` (state before each instruction).
+fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries: &[Query]) -> Vec<Option<String>> {
+    let mut answers = vec![None; queries.len()];
+    let Some((cfg, block_in, tables)) = run_dataflow(active, stage, is_mesh) else {
+        return answers;
+    };
     let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (qi, q) in queries.iter().enumerate() {
         if let Some(b) = cfg.block_of_instruction(q.inst) {
@@ -1008,4 +1018,153 @@ pub(super) fn attach_index_chains(
             analysis.inst_tex_unresolved_reasons.remove(&q.inst);
         }
     }
+}
+
+/// Query passed by `lane_tex_expand` to materialize `N` [`ResourceKey::IndexChain`] keys for a
+/// bounded per-lane texture table lookup.
+pub(super) enum LaneChainQuery {
+    /// Indexed CBV `buffer_load_dword*` at `load_inst` feeding `s_load_dwordx8` at `smem_inst`.
+    CbvTable {
+        smem_inst: usize,
+        heap_sbase: u8,
+        smem_off: u32,
+        heap_shift: u32,
+        load_inst: usize,
+        cbv_srsrc: u8,
+        base_sgpr: Option<u8>,
+        const_base_off: u32,
+        stride_shift: u8,
+        count: u32,
+    },
+    /// Explicit `v_cndmask_b32` ladder over `arms = [(def_inst, sgpr)]` feeding `s_load_dwordx8`.
+    SgprArms {
+        smem_inst: usize,
+        heap_sbase: u8,
+        smem_off: u32,
+        heap_shift: u32,
+        arms: Vec<(usize, u8)>,
+    },
+}
+
+/// Evaluates each [`LaneChainQuery`] against the converged `index_chain` dataflow state and
+/// returns the expanded `ResourceKey::IndexChain` list for every query whose heap base and all
+/// arm expressions are draw-uniform CPU-evaluable chains.
+pub(super) fn solve_lane_tex_chains(
+    active: &[Rdna2Instruction],
+    stage: ShaderStage,
+    is_mesh: bool,
+    queries: &[LaneChainQuery],
+) -> Vec<Option<Vec<ResourceKey>>> {
+    let mut answers = vec![None; queries.len()];
+    if queries.is_empty() {
+        return answers;
+    }
+    let Some((cfg, block_in, tables)) = run_dataflow(active, stage, is_mesh) else {
+        return answers;
+    };
+    // Collect all instruction indices whose pre-instruction `State` is needed.
+    let mut needed_insts: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut need = |inst: usize| {
+        if let Some(b) = cfg.block_of_instruction(inst) {
+            needed_insts.entry(b).or_default().insert(inst);
+        }
+    };
+    for q in queries {
+        match q {
+            LaneChainQuery::CbvTable { smem_inst, load_inst, .. } => {
+                need(*smem_inst);
+                need(*load_inst);
+            }
+            LaneChainQuery::SgprArms { smem_inst, arms, .. } => {
+                need(*smem_inst);
+                for &(def_inst, _) in arms {
+                    need(def_inst);
+                }
+            }
+        }
+    }
+    let mut snapshots: BTreeMap<usize, State> = BTreeMap::new();
+    for (bid, insts) in needed_insts {
+        let Some((mut state, _, _)) = block_in[bid].clone() else {
+            continue;
+        };
+        let mut replay_tables = tables.clone();
+        for i in cfg.blocks[bid].instr_range.clone() {
+            if insts.contains(&i) {
+                snapshots.insert(i, state.clone());
+            }
+            step(&mut state, &active[i], &mut replay_tables);
+        }
+    }
+
+    let resolve_heap_ptr = |smem_inst: usize, heap_sbase: u8| -> Option<Val> {
+        let state = snapshots.get(&smem_inst)?;
+        let base_reg = heap_sbase.checked_mul(2)?;
+        let base = state.get(usize::from(base_reg))?.as_ref()?;
+        let (user, ptr_off) = split_ptr_base(state, base_reg, base)?;
+        (!tables.contains(&user)).then_some(ptr_off)
+    };
+    let finish_key = |ptr_off: &Val, idx_val: Val, heap_shift: u32, smem_off: u32| -> Option<ResourceKey> {
+        let shifted = if heap_shift == 0 {
+            idx_val
+        } else {
+            bin(Op::Shl, idx_val, konst(heap_shift))?
+        };
+        let with_off = bin(Op::Add, shifted, konst(smem_off))?;
+        let total_off = bin(Op::Add, ptr_off.clone(), with_off)?;
+        let json = chain_json(&total_off, false)?;
+        Some(ResourceKey::IndexChain(intern(json)))
+    };
+
+    for (qi, q) in queries.iter().enumerate() {
+        answers[qi] = match q {
+            LaneChainQuery::CbvTable {
+                smem_inst,
+                heap_sbase,
+                smem_off,
+                heap_shift,
+                load_inst,
+                cbv_srsrc,
+                base_sgpr,
+                const_base_off,
+                stride_shift,
+                count,
+            } => (|| -> Option<Vec<ResourceKey>> {
+                let ptr_off = resolve_heap_ptr(*smem_inst, *heap_sbase)?;
+                let load_state = snapshots.get(load_inst)?;
+                let vsharp_reg = cbv_srsrc.checked_mul(4)?;
+                let (cbv, cbv_base_off) = vsharp_cbv(load_state, vsharp_reg)?;
+                let sgpr_expr = match base_sgpr {
+                    Some(s) => load_state.get(usize::from(*s))?.as_ref()?.clone(),
+                    None => konst(0),
+                };
+                let prefix = bin(Op::Add, cbv_base_off, sgpr_expr)?;
+                let mut keys = Vec::with_capacity(*count as usize);
+                for k in 0..*count {
+                    let elem_off = const_base_off.wrapping_add(k << u32::from(*stride_shift));
+                    let at = bin(Op::Add, prefix.clone(), konst(elem_off))?;
+                    let idx_val = Rc::new(Expr::Cbv(cbv, at));
+                    keys.push(finish_key(&ptr_off, idx_val, *heap_shift, *smem_off)?);
+                }
+                Some(keys)
+            })(),
+            LaneChainQuery::SgprArms {
+                smem_inst,
+                heap_sbase,
+                smem_off,
+                heap_shift,
+                arms,
+            } => (|| -> Option<Vec<ResourceKey>> {
+                let ptr_off = resolve_heap_ptr(*smem_inst, *heap_sbase)?;
+                let mut keys = Vec::with_capacity(arms.len());
+                for &(def_inst, sgpr) in arms {
+                    let st = snapshots.get(&def_inst)?;
+                    let idx_val = st.get(usize::from(sgpr))?.as_ref()?.clone();
+                    keys.push(finish_key(&ptr_off, idx_val, *heap_shift, *smem_off)?);
+                }
+                Some(keys)
+            })(),
+        };
+    }
+    answers
 }

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use naga::{
     BinaryOperator, DerivativeAxis, DerivativeControl, Expression, GlobalVariable, Handle,
-    MathFunction, Span, Statement, VectorSize,
+    MathFunction, Span, Statement, SwitchCase, SwitchValue, VectorSize,
 };
 
 use crate::binding_pack::WEBGPU_D3D12_MAX_SAMPLERS_PER_STAGE;
@@ -391,14 +391,15 @@ impl IrEmitter {
         Some((ddx, ddy))
     }
 
-    /// Emit a single, 2-way texture, 2-way sampler, or combined 2x2 texture+sampler
-    /// `image_sample*`/`image_gather4*` dispatch.
+    /// Emit a single, 2-way texture, bounded N-way texture, 2-way sampler, or combined
+    /// texture+sampler `image_sample*`/`image_gather4*` dispatch.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_dispatched_image_sample<F, G>(
         &mut self,
         layout: &MimgAddrLayout,
         is_compare: bool,
         two_way_tex: Option<(usize, [ResourceKey; 2])>,
+        bounded_tex: Option<(usize, &[ResourceKey])>,
         single_tex: Option<(Handle<GlobalVariable>, TexDim, bool)>,
         two_way_samp: Option<(usize, [ResourceKey; 2])>,
         single_samp: Option<ResourceKey>,
@@ -419,6 +420,42 @@ impl IrEmitter {
             Option<(Handle<Expression>, Handle<Expression>)>,
         ) -> Handle<Expression>,
     {
+        if let Some((t_cid, t_keys)) = bounded_tex {
+            let resolved: Vec<(Handle<GlobalVariable>, TexDim, bool)> = t_keys
+                .iter()
+                .map(|&k| self.resolve_sample_tex(k, is_compare).unwrap())
+                .collect();
+            let pre_grad = resolved
+                .first()
+                .filter(|&&(_, d0, is_depth0)| {
+                    !is_depth0 && resolved.iter().all(|&(_, d, dep)| d == d0 && !dep)
+                })
+                .and_then(|&(_, d0, _)| {
+                    self.maybe_precompute_sample_grad(
+                        layout, d0, false, u, v, coord_w, load_addr_f32,
+                    )
+                });
+            return match two_way_samp {
+                None => {
+                    let skey = single_samp.unwrap();
+                    self.emit_bounded_vec4_switch("_bndtex_samp_", t_cid, resolved.len(), |s, k| {
+                        let (g, d, is_depth) = resolved[k];
+                        emit_sample(s, g, d, is_depth, skey, pre_grad)
+                    })
+                }
+                Some((s_cid, s_keys)) => {
+                    self.emit_bounded_vec4_switch("_bndtex_samp_", t_cid, resolved.len(), |s, k| {
+                        let (g, d, is_depth) = resolved[k];
+                        s.emit_two_way_vec4_branch(
+                            "_c5samp_",
+                            s_cid,
+                            |s2| emit_sample(s2, g, d, is_depth, s_keys[0], pre_grad),
+                            |s2| emit_sample(s2, g, d, is_depth, s_keys[1], pre_grad),
+                        )
+                    })
+                }
+            };
+        }
         match (two_way_tex, two_way_samp) {
             (None, None) => {
                 let (tex_global, tex_dim, tex_is_depth) = single_tex.unwrap();
@@ -534,6 +571,54 @@ impl IrEmitter {
             accept,
             reject,
         });
+        self.load_local(res_local)
+    }
+
+    fn emit_bounded_vec4_switch(
+        &mut self,
+        prefix: &str,
+        choice_id: usize,
+        arm_count: usize,
+        mut emit_arm: impl FnMut(&mut Self, usize) -> Handle<Expression>,
+    ) -> Handle<Expression> {
+        let res_local = self.func.local_variables.append(
+            naga::LocalVariable {
+                name: Some(format!("{prefix}{}", self.cf_local_counter)),
+                ty: self.types.vec4_f32_ty,
+                init: None,
+            },
+            Span::UNDEFINED,
+        );
+        self.cf_local_counter += 1;
+        let zero_f = self.lit_f32(0.0);
+        let zero_vec = self.emit_expr(Expression::Splat {
+            size: VectorSize::Quad,
+            value: zero_f,
+        });
+        self.store_local(res_local, zero_vec);
+        let sel_local = self.choice_sel_locals[choice_id];
+        let selector = self.load_local(sel_local);
+        let prev_nonuniform_return = self.cf_nonuniform_return;
+        self.cf_nonuniform_return = true;
+        let mut cases = Vec::with_capacity(arm_count + 1);
+        for k in 0..arm_count {
+            let body = self.lower_nested(|s| {
+                let v = emit_arm(s, k);
+                s.store_local(res_local, v);
+            });
+            cases.push(SwitchCase {
+                value: SwitchValue::U32(k as u32),
+                body,
+                fall_through: false,
+            });
+        }
+        cases.push(SwitchCase {
+            value: SwitchValue::Default,
+            body: naga::Block::new(),
+            fall_through: false,
+        });
+        self.cf_nonuniform_return = prev_nonuniform_return;
+        self.push_stmt(Statement::Switch { selector, cases });
         self.load_local(res_local)
     }
 }

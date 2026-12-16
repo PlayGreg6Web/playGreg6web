@@ -27,7 +27,7 @@ use super::exec_predication::{
     is_exec_run_gateable_inst, is_exec_run_memory_or_image_inst, is_exec_run_noop_bridge_inst,
 };
 use super::ir_state::{IrEmitter, LdsAccessKind, LdsHazard, insert_type};
-use super::isa_helpers::{ChoiceWrite, vopc_sdwab_sdst};
+use super::isa_helpers::vopc_sdwab_sdst;
 use super::subgroup_exec::emit_dispatch_switch_body;
 use super::types::WgslBindingInfo;
 
@@ -132,24 +132,7 @@ impl IrEmitter {
                 ssrc1,
                 literal,
             } => {
-                if let Some(write_len) = self.choice_def_writes.get(&inst_idx).map(Vec::len) {
-                    for i in 0..write_len {
-                        let (choice_id, write) = self.choice_def_writes[&inst_idx][i];
-                        if let Some(&sel_local) = self.choice_sel_locals.get(choice_id) {
-                            let val = match write {
-                                ChoiceWrite::Const(arm) => self.lit_u32(arm),
-                                ChoiceWrite::CopySgpr(reg) => self.load_sgpr_u32(reg),
-                                ChoiceWrite::SelectFromScc => {
-                                    let scc = self.load_scc();
-                                    let zero = self.lit_u32(0);
-                                    let one = self.lit_u32(1);
-                                    self.emit_select(scc, zero, one)
-                                }
-                            };
-                            self.store_local(sel_local, val);
-                        }
-                    }
-                }
+                self.emit_choice_def_writes(inst_idx);
                 self.translate_sop2(*op, *sdst, *ssrc0, *ssrc1, *literal)
             }
             Rdna2Detail::Smem {
@@ -215,6 +198,7 @@ impl IrEmitter {
                 src0,
                 literal,
             } => {
+                self.emit_choice_def_writes(inst_idx);
                 if *src0 == 0xF9
                     && let Some(w1) = *literal
                 {
@@ -252,9 +236,13 @@ impl IrEmitter {
                 neg,
                 op_sel,
                 literal,
-            } => self.translate_vop3(
-                *op, *vdst, *sdst, *src0, *src1, *src2, *clamp, *omod, *abs, *neg, *op_sel, *literal,
-            ),
+            } => {
+                self.emit_choice_def_writes(inst_idx);
+                self.translate_vop3(
+                    *op, *vdst, *sdst, *src0, *src1, *src2, *clamp, *omod, *abs, *neg, *op_sel,
+                    *literal,
+                )
+            }
             Rdna2Detail::Vop3P {
                 op,
                 vdst,
@@ -334,10 +322,13 @@ impl IrEmitter {
                 srsrc,
                 soffset,
                 ..
-            } => self.translate_mubuf_or_mtbuf(
-                inst_idx, false, *op, 0, *offset, *offen, *idxen, *glc, *vaddr, *vdata, *srsrc,
-                *soffset,
-            ),
+            } => {
+                self.emit_choice_def_writes(inst_idx);
+                self.translate_mubuf_or_mtbuf(
+                    inst_idx, false, *op, 0, *offset, *offen, *idxen, *glc, *vaddr, *vdata, *srsrc,
+                    *soffset,
+                )
+            }
             Rdna2Detail::Mtbuf {
                 op,
                 format,

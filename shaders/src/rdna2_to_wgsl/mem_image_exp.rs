@@ -1442,22 +1442,29 @@ impl IrEmitter {
             self.push_stmt(Statement::Switch { selector, cases });
             self.load_local(res_local)
         } else {
-            let two_way_sample = if !layout.is_load {
+            let (two_way_sample, bounded_sample) = if !layout.is_load {
                 match self.inst_tex_dispatches.get(&inst_idx) {
                     Some(&StorageDispatch::TwoWayChoice { choice_id, keys })
                         if self.choice_sel_locals.get(choice_id).is_some()
                             && self.tex_globals.contains_key(&keys[0])
                             && self.tex_globals.contains_key(&keys[1]) =>
                     {
-                        Some((choice_id, keys))
+                        (Some((choice_id, keys)), None)
                     }
-                    _ => None,
+                    Some(StorageDispatch::BoundedIndexed { choice_id, keys })
+                        if !keys.is_empty()
+                            && self.choice_sel_locals.get(*choice_id).is_some()
+                            && keys.iter().all(|k| self.tex_globals.contains_key(k)) =>
+                    {
+                        (None, Some((*choice_id, keys.clone())))
+                    }
+                    _ => (None, None),
                 }
             } else {
-                None
+                (None, None)
             };
             let is_compare = layout.compare_off.is_some();
-            let single_tex = if two_way_sample.is_none() {
+            let single_tex = if two_way_sample.is_none() && bounded_sample.is_none() {
                 let key = self
                     .inst_tex_keys
                     .get(&inst_idx)
@@ -2053,6 +2060,7 @@ impl IrEmitter {
                 &layout,
                 is_compare,
                 two_way_sample,
+                bounded_sample.as_ref().map(|(cid, ks)| (*cid, ks.as_slice())),
                 single_tex,
                 two_way_samp,
                 single_samp,

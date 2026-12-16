@@ -33,6 +33,7 @@ mod index_chain;
 mod ir_helpers;
 mod ir_state;
 mod isa_helpers;
+mod lane_tex_expand;
 mod lds_extended;
 mod mem_buffer_lds;
 mod mem_image_exp;
@@ -47,6 +48,7 @@ mod rodata_pool;
 mod rt_address_sources;
 mod samp_dispatch;
 mod sample_type_infer;
+mod sbuf_idxen_stride;
 mod scalar_root_constants;
 mod sdwa;
 mod shadow_split;
@@ -87,6 +89,8 @@ mod tests_tint_robust;
 mod tests_wgsl_parse_errors;
 #[cfg(test)]
 mod tests_index_chain;
+#[cfg(test)]
+mod tests_lane_tex_expand;
 #[cfg(test)]
 mod tests_dyn_heap;
 
