@@ -1339,7 +1339,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         va_watch::touch("upload (bound texture memory)", tt.gpu_va, tight_mip0_bytes * layers,
                         "texture id " + std::to_string(resource_id) + ", DXGI format " + std::to_string(tt.dxgi_format));
     }
-    constexpr uint64_t kMaxSyncTextureBytes = 64u << 20;
+    constexpr uint64_t kMaxSyncTextureBytes = 256ull << 20;
     if (tight_mip0_bytes == 0 || align_up(tight_row_bytes, 256u) * blocks_y * d > kMaxSyncTextureBytes) {
         return false;
     }
@@ -1384,6 +1384,9 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     // Safely access the source bytes via CPU-window translation (never crashes on unmapped/guard pages).
     const uint64_t cpu_va = cpu_address_for_gpu(tt.gpu_va);
     const uint64_t fallback_size = tight_mip0_bytes * linear_layers;
+    if (fallback_size == 0 || fallback_size > kMaxSyncTextureBytes) {
+        return false;
+    }
     uint64_t primary_size = fallback_size;
     if (is_tiled && detile_fn) {
         if (tiled_bytes == 0) {
@@ -1400,8 +1403,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             tiled_bytes = committed_memory_size(tmp);
         }
         const uint64_t tiled_read = std::max<uint64_t>(tiled_bytes, tight_mip0_bytes);
-        if (tiled_read > 0 && tiled_read <= kMaxSyncTextureBytes) {
-            primary_size = tiled_read;
+        if (tiled_read > 0) {
+            primary_size = std::min<uint64_t>(tiled_read, kMaxSyncTextureBytes);
         }
     }
 

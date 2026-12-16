@@ -18,6 +18,7 @@
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
+#include "gpu/texture_budget.h"
 
 namespace {
 int g_failures = 0;
@@ -651,6 +652,176 @@ void test_residency_stickiness_prevents_overbudget_thrash() {
     dh::configure(dh::Options{});
 }
 
+// Small raw-VA spans (cull lists, meshlet descriptors, skinning/instance transforms) must be
+// protected from starvation by giant registered buffers on constrained arenas.
+void test_raw_va_protected_from_giant_registered_buffers() {
+    dh::configure(dh::Options{true, 64ull << 20});  // select_cap = 56 MiB, raw_small_cap = 18.67 MiB
+    Heap h(16);
+    std::vector<uint32_t> words(16 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x10000000ull, 30u << 20);  // giant registered buffer A
+    put_buffer(words, 1, 0x20000000ull, 30u << 20);  // giant registered buffer B
+    constexpr uint32_t kRawCount = 8u;
+    constexpr uint32_t kRawSize = 1u << 20;  // 1 MiB each = 8 MiB total
+    for (uint32_t i = 0; i < kRawCount; ++i) {
+        put_buffer(words, 2u + i, 0x50000000ull + uint64_t{i} * 0x200000ull, kRawSize);
+    }
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    dev.resources = {
+        {10, 0x10000000ull, 30u << 20, 0},
+        {11, 0x20000000ull, 30u << 20, 0},
+    };
+    dh::DeviceHooks hooks = dev.hooks();
+    hooks.read_guest = [](uint64_t va, void* dst, size_t bytes) -> bool {
+        if (va >= 0x50000000ull && va < 0x52000000ull) {
+            std::memset(dst, 0x5Au, bytes);
+            return true;
+        }
+        return false;
+    };
+    dh::DeviceState state(std::move(hooks));
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    state.note_gpu_write(10);
+    state.note_gpu_write(11);
+    const dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(b.valid());
+    const std::string r = state.report_json();
+    // All 8 small raw-VA spans (8 MiB) + 1 giant registered buffer (30 MiB) = 38 MiB selected;
+    // the second 30 MiB registered buffer is over_budget, with zero small buffers starved!
+    CHECK(contains(r, "\"raw_va_candidates\": 8"));
+    CHECK(contains(r, "\"raw_va_selected\": 8"));
+    CHECK(contains(r, "\"selected\": 9"));
+    CHECK(contains(r, "\"over_budget\": 1"));
+    CHECK(contains(r, "\"over_budget_small\": 0"));
+    dh::configure(dh::Options{});
+}
+
+// Guest CPU in-place overwrites of resident raw-VA spans must be detected and re-uploaded on
+// subsequent command lists (fixing permanent stale raw-VA data).
+void test_raw_va_in_place_guest_memory_coherency() {
+    dh::configure(dh::Options{true, 16ull << 20});
+    Heap h(4);
+    std::vector<uint32_t> words(4 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x60000000ull, 8192u);  // two 4 KiB hash chunks
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    std::vector<uint8_t> raw_mem(8192u, 0x11u);
+    dh::DeviceHooks hooks = dev.hooks();
+    hooks.read_guest = [&](uint64_t va, void* dst, size_t bytes) -> bool {
+        if (va >= 0x60000000ull && va + bytes <= 0x60000000ull + raw_mem.size()) {
+            std::memcpy(dst, raw_mem.data() + (va - 0x60000000ull), bytes);
+            return true;
+        }
+        return false;
+    };
+    dh::DeviceState state(std::move(hooks));
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    const dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(b.valid() && copies.empty());
+    CHECK(contains(state.report_json(), "\"raw_va_uploads\": 1"));
+    CHECK(contains(state.report_json(), "\"raw_va_refreshes\": 0"));
+
+    // New command list with unchanged guest memory: zero arena writes emitted.
+    const size_t mark1 = enc.size();
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(writes_into(enc, b.arena, mark1).empty());
+    CHECK(contains(state.report_json(), "\"raw_va_refreshes\": 0"));
+
+    // Overwrite bytes in the second 4 KiB chunk in place without changing descriptors/VA/length.
+    raw_mem[4096u + 128u] = 0xEEu;
+    raw_mem[4096u + 129u] = 0xDDu;
+    const size_t mark2 = enc.size();
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    const auto refreshed = writes_into(enc, b.arena, mark2);
+    CHECK(refreshed.size() == 1u && refreshed[0].first == 4096u && refreshed[0].second == 4096u);
+    const std::string r = state.report_json();
+    CHECK(contains(r, "\"raw_va_refreshes\": 1") && contains(r, "\"raw_va_refresh_bytes\": 4096"));
+
+    // Subsequent command list with no new mutation: steady state, zero extra writes.
+    const size_t mark3 = enc.size();
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(writes_into(enc, b.arena, mark3).empty());
+    CHECK(contains(state.report_json(), "\"raw_va_refreshes\": 1"));
+    dh::configure(dh::Options{});
+}
+
+// Emulated mesh shader 128 MiB ring capacity, indirect clamp telemetry, and @interpolate(flat) parity.
+void test_mesh_output_128mib_clamp_stats_and_flat_interpolation() {
+    CHECK(bridge::kMeshOutputBytes == (128ull << 20));
+    const bridge::MeshOutputLayout typical{128u, 128u, 60u};  // ~31.5 KiB/group (max_verts=128, 14 attrs)
+    const uint32_t expected_groups =
+        static_cast<uint32_t>((128ull << 20) / (uint64_t{bridge::mesh_group_record_words(typical)} * 4u));
+    CHECK(bridge::mesh_max_groups(typical) == expected_groups && expected_groups >= 4100u);
+
+    const std::string clamp_wgsl = bridge::indirect_clamp_wgsl_for_kind(3u);
+    CHECK(contains(clamp_wgsl, "arrayLength(&stats) >= 38u"));
+    CHECK(contains(clamp_wgsl, "atomicAdd(&stats[36], 1u)"));
+    CHECK(contains(clamp_wgsl, "atomicMax(&stats[37], req_total)"));
+
+    const char* ps_struct_wgsl = R"(
+struct FragIn {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec4<f32>,
+    @location(1) @interpolate(flat) mat_id: vec4<f32>,
+    @interpolate(flat, first) @location(2) prim_meta: vec4<f32>,
+    @location(3) packed_u: vec4<u32>,
+    // @location(4) @interpolate(flat) commented_out: vec4<f32>,
+    @location(4) smooth_norm: vec4<f32>,
+}
+struct FragOut {
+    @location(0) rt0: vec4<u32>,
+}
+@fragment
+fn fs_main(in: FragIn) -> FragOut {
+    var o: FragOut;
+    return o;
+}
+)";
+    const uint32_t mask = bridge::extract_ps_flat_location_mask(ps_struct_wgsl);
+    CHECK(mask == ((1u << 1) | (1u << 2) | (1u << 3)));
+
+    const char* ps_direct_wgsl =
+        "@fragment fn fs_main(@location(5) @interpolate(flat) fid: vec4<f32>, @location(6) uv: vec4<f32>) -> @location(0) vec4<f32> { return uv; }";
+    CHECK(bridge::extract_ps_flat_location_mask(ps_direct_wgsl) == (1u << 5));
+
+    const bridge::MeshOutputLayout layout{64u, 64u, 20u};  // 4 position + 4 attrs (locations 0..3)
+    const uint64_t id_plain = bridge::mesh_draw_vertex_identity(layout);
+    const uint64_t id_zero = bridge::mesh_draw_vertex_identity(layout, nullptr, 0u);
+    const uint64_t id_flat = bridge::mesh_draw_vertex_identity(layout, nullptr, mask);
+    CHECK(id_plain == id_zero && id_flat != id_plain);
+
+    const std::string vs_wgsl = bridge::mesh_draw_vertex_wgsl(layout, nullptr, mask);
+    CHECK(contains(vs_wgsl, "@location(0) a0: vec4<f32>,"));
+    CHECK(contains(vs_wgsl, "@location(1) @interpolate(flat) a1: vec4<f32>,"));
+    CHECK(contains(vs_wgsl, "@location(2) @interpolate(flat) a2: vec4<f32>,"));
+    CHECK(contains(vs_wgsl, "@location(3) @interpolate(flat) a3: vec4<f32>,"));
+}
+
+void test_texture_budget_native_vs_browser_defaults() {
+    CHECK(kDefaultMaxTextureBudgetBytes == (768ull << 20));
+    CHECK(kDefaultNativeMaxTextureBudgetBytes == (3072ull << 20));
+
+    const auto browser_def = resolve_texture_budget(0, nullptr, 0);
+    CHECK(browser_def.bytes == (768ull << 20) && std::string(browser_def.source) == "default");
+
+    const auto browser_vram = resolve_texture_budget(0, nullptr, 16ull << 30);
+    CHECK(browser_vram.bytes == (768ull << 20) && std::string(browser_vram.source) == "vram");
+
+    const auto native_16g = resolve_texture_budget(0, nullptr, 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
+    CHECK(native_16g.bytes == (3072ull << 20) && std::string(native_16g.source) == "vram");
+
+    const auto native_4g = resolve_texture_budget(0, nullptr, 4ull << 30, kDefaultNativeMaxTextureBudgetBytes);
+    CHECK(native_4g.bytes == (4ull << 30) / 10u * 6u && std::string(native_4g.source) == "vram");
+
+    const auto native_unknown = resolve_texture_budget(0, nullptr, 0, kDefaultNativeMaxTextureBudgetBytes);
+    CHECK(native_unknown.bytes == (3072ull << 20) && std::string(native_unknown.source) == "default");
+
+    const auto native_cli = resolve_texture_budget(4096, "cli", 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
+    CHECK(native_cli.bytes == (4096ull << 20) && std::string(native_cli.source) == "cli");
+}
+
 }  // namespace
 
 int main() {
@@ -666,6 +837,10 @@ int main() {
     test_raw_va_and_unwritten_guest_recovery();
     test_subrange_gpu_write_copies_and_confirm();
     test_residency_stickiness_prevents_overbudget_thrash();
+    test_raw_va_protected_from_giant_registered_buffers();
+    test_raw_va_in_place_guest_memory_coherency();
+    test_mesh_output_128mib_clamp_stats_and_flat_interpolation();
+    test_texture_budget_native_vs_browser_defaults();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

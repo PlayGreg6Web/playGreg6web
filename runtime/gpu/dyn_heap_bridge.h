@@ -72,8 +72,11 @@ void configure(const Options& options);
 Options options();
 bool enabled();
 
-inline constexpr uint32_t kMaxRanges = 16384;
+inline constexpr uint32_t kMaxRanges = 32768;
 inline constexpr uint32_t kWriteChunkBytes = 64u << 10;
+inline constexpr uint64_t kGuestSmallHashChunkBytes = 4u << 10;
+inline constexpr uint64_t kGuestSmallSpanBytes = 64u << 10;
+inline constexpr uint64_t kMaxGuestRefreshScanBytesPerList = 8ull << 20;
 inline constexpr uint64_t kMinArenaBytes = 4ull << 20;
 inline constexpr uint32_t kMaxPlacementsPerDispatch = 64;
 inline constexpr uint64_t kMaxPlacementBytesPerDispatch = 32ull << 20;
@@ -133,6 +136,7 @@ struct Counters {
     uint64_t raw_va_candidates = 0, raw_va_bytes = 0, raw_va_unreadable = 0;
     uint64_t raw_va_selected = 0, raw_va_selected_bytes = 0;
     uint64_t raw_va_uploads = 0, raw_va_upload_bytes = 0;
+    uint64_t raw_va_refreshes = 0, raw_va_refresh_bytes = 0;
     uint64_t unwritten_nonzero_guest = 0, unwritten_nonzero_bytes = 0;
 };
 
@@ -179,6 +183,8 @@ private:
     uint64_t trim_readable_guest_span_locked(uint64_t va, uint64_t bytes) const;
     bool probe_guest_nonzero_locked(uint64_t va, uint64_t bytes) const;
     void upload_guest_backed_copy_locked(const CopyOp& c, CommandEncoder& encoder);
+    void refresh_guest_backed_locked(uint64_t list_serial, CommandEncoder& encoder);
+    void read_guest_chunk_locked(uint64_t va, uint64_t valid_bytes, uint64_t off, uint64_t len, uint8_t* dst) const;
 
     DeviceHooks hooks_;
     mutable std::mutex mutex_;
@@ -224,6 +230,11 @@ private:
     std::unordered_map<uint64_t, uint32_t> raw_id_by_va_;
     std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> guest_span_by_id_;
     std::unordered_set<uint32_t> guest_backed_ids_;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> guest_chunk_hashes_;
+    std::unordered_map<uint32_t, uint64_t> guest_uploaded_list_;
+    std::unordered_set<uint32_t> guest_hot_ids_;
+    uint64_t guest_refresh_list_ = 0;
+    size_t guest_refresh_large_cursor_ = 0;
     std::unordered_set<uint32_t> probed_unwritten_;
     // note_cpu_write's state, under the leaf mirror_mutex_ (taken inside mutex_, never around it):
     // where each resident resource lives in the arena, and the resources written since the last drain.

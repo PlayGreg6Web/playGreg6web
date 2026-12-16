@@ -9,11 +9,14 @@
 #include "gpu/state_bridge_mesh_indirect.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -253,20 +256,31 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // records the output buffer holds; the translated stage indexes its record by the linear
         // group x + nx * (y + ny * z)). y, then z, are cut first, as for dispatches. A zero dimension
         // is no work. The draw that follows covers index_limit (max primitives * 3) vertices per group.
+        // Clamped non-zero mesh dispatches are recorded in stats[36] (count) and stats[37] (max requested groups).
+        let rx = dst[out];
+        let ry = dst[out + 1u];
+        let rz = dst[out + 2u];
         let total = min(p.group_limit, MAX_GROUPS);
-        var x = min(min(dst[out], MAX_DIM), total);
-        var y = min(dst[out + 1u], MAX_DIM);
-        var z = min(dst[out + 2u], MAX_DIM);
+        var x = min(min(rx, MAX_DIM), total);
+        var y = min(ry, MAX_DIM);
+        var z = min(rz, MAX_DIM);
         if (x == 0u || y == 0u || z == 0u) {
             x = 0u;
             y = 1u;
             z = 1u;
-        }
-        if (x != 0u && y > total / x) {
-            y = max(total / x, 1u);
-        }
-        if (x != 0u && z > total / (x * y)) {
-            z = max(total / (x * y), 1u);
+        } else {
+            if (y > total / x) {
+                y = max(total / x, 1u);
+            }
+            if (z > total / (x * y)) {
+                z = max(total / (x * y), 1u);
+            }
+            if ((x < rx || y < ry || z < rz) && arrayLength(&stats) >= 38u) {
+                atomicAdd(&stats[36], 1u);
+                let req_xy = select(0xFFFFFFFFu, rx * ry, rx <= 0xFFFFFFFFu / ry);
+                let req_total = select(0xFFFFFFFFu, req_xy * rz, req_xy <= 0xFFFFFFFFu / rz);
+                atomicMax(&stats[37], req_total);
+            }
         }
         dst[out] = x;
         dst[out + 1u] = y;
@@ -361,14 +375,243 @@ uint32_t mesh_max_groups(const MeshOutputLayout& l) noexcept {
     return static_cast<uint32_t>(std::min<uint64_t>(fit, kMaxIndirectWorkgroups));
 }
 
-std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& l, const MeshInterstageRemap* remap) {
+namespace {
+
+bool is_wgsl_ws(char c) noexcept { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+bool is_wgsl_id(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+std::string_view trim_wgsl(std::string_view s) noexcept {
+    size_t b = 0, e = s.size();
+    while (b < e && is_wgsl_ws(s[b])) ++b;
+    while (e > b && is_wgsl_ws(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+
+std::string strip_wgsl_comments_simple(std::string_view src) {
+    std::string out;
+    out.reserve(src.size());
+    for (size_t i = 0; i < src.size();) {
+        if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '/') {
+            i += 2;
+            while (i < src.size() && src[i] != '\n') ++i;
+            out.push_back(' ');
+        } else if (i + 1 < src.size() && src[i] == '/' && src[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) ++i;
+            i = (i + 1 < src.size()) ? i + 2 : src.size();
+            out.push_back(' ');
+        } else {
+            out.push_back(src[i++]);
+        }
+    }
+    return out;
+}
+
+size_t find_matching_delim(std::string_view s, size_t open_pos, char open_ch, char close_ch) noexcept {
+    int depth = 0;
+    for (size_t i = open_pos; i < s.size(); ++i) {
+        if (s[i] == open_ch) ++depth;
+        else if (s[i] == close_ch && --depth == 0) return i;
+    }
+    return std::string_view::npos;
+}
+
+bool is_wgsl_integer_type(std::string_view raw) noexcept {
+    std::string compact;
+    compact.reserve(raw.size());
+    for (char c : raw) {
+        if (!is_wgsl_ws(c)) compact.push_back(c);
+    }
+    if (compact == "u32" || compact == "i32") return true;
+    if (compact.size() == 5 && compact.compare(0, 3, "vec") == 0 && compact[3] >= '2' && compact[3] <= '4' &&
+        (compact[4] == 'u' || compact[4] == 'i')) {
+        return true;
+    }
+    return compact == "vec2<u32>" || compact == "vec3<u32>" || compact == "vec4<u32>" ||
+           compact == "vec2<i32>" || compact == "vec3<i32>" || compact == "vec4<i32>";
+}
+
+void split_top_commas(std::string_view s, std::vector<std::string_view>* out) {
+    out->clear();
+    int paren = 0, angle = 0, brace = 0;
+    size_t start = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '(') ++paren;
+        else if (c == ')' && paren > 0) --paren;
+        else if (c == '<') ++angle;
+        else if (c == '>' && angle > 0) --angle;
+        else if (c == '{') ++brace;
+        else if (c == '}' && brace > 0) --brace;
+        else if (c == ',' && paren == 0 && angle == 0 && brace == 0) {
+            out->push_back(s.substr(start, i - start));
+            start = i + 1;
+        }
+    }
+    if (start < s.size()) out->push_back(s.substr(start));
+}
+
+bool find_struct_body(std::string_view stripped, std::string_view name, std::string_view* body) noexcept {
+    for (size_t pos = stripped.find("struct"); pos != std::string_view::npos; pos = stripped.find("struct", pos + 6)) {
+        if ((pos > 0 && is_wgsl_id(stripped[pos - 1])) ||
+            (pos + 6 < stripped.size() && is_wgsl_id(stripped[pos + 6]))) {
+            continue;
+        }
+        size_t cur = pos + 6;
+        while (cur < stripped.size() && is_wgsl_ws(stripped[cur])) ++cur;
+        const size_t id_start = cur;
+        while (cur < stripped.size() && is_wgsl_id(stripped[cur])) ++cur;
+        if (stripped.substr(id_start, cur - id_start) != name) continue;
+        while (cur < stripped.size() && is_wgsl_ws(stripped[cur])) ++cur;
+        if (cur >= stripped.size() || stripped[cur] != '{') continue;
+        const size_t close_b = find_matching_delim(stripped, cur, '{', '}');
+        if (close_b == std::string_view::npos) return false;
+        *body = stripped.substr(cur + 1, close_b - cur - 1);
+        return true;
+    }
+    return false;
+}
+
+void scan_frag_io_item(std::string_view stripped, std::string_view item, uint32_t* mask, bool allow_struct) {
+    const std::string_view t = trim_wgsl(item);
+    if (t.empty()) return;
+    bool has_loc = false, has_builtin = false, is_flat = false;
+    uint32_t loc = 0;
+    size_t cur = 0;
+    while (cur < t.size()) {
+        while (cur < t.size() && is_wgsl_ws(t[cur])) ++cur;
+        if (cur >= t.size() || t[cur] != '@') break;
+        ++cur;
+        while (cur < t.size() && is_wgsl_ws(t[cur])) ++cur;
+        const size_t astart = cur;
+        while (cur < t.size() && is_wgsl_id(t[cur])) ++cur;
+        const std::string_view aname = t.substr(astart, cur - astart);
+        while (cur < t.size() && is_wgsl_ws(t[cur])) ++cur;
+        std::string_view aargs;
+        if (cur < t.size() && t[cur] == '(') {
+            const size_t close_p = find_matching_delim(t, cur, '(', ')');
+            if (close_p == std::string_view::npos) return;
+            aargs = trim_wgsl(t.substr(cur + 1, close_p - cur - 1));
+            cur = close_p + 1;
+        }
+        if (aname == "builtin") {
+            has_builtin = true;
+        } else if (aname == "location" && !aargs.empty()) {
+            uint32_t v = 0;
+            bool ok = true;
+            for (char c : aargs) {
+                if (c >= '0' && c <= '9') {
+                    v = v * 10u + static_cast<uint32_t>(c - '0');
+                } else if (c == 'u' || c == 'i') {
+                    break;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                has_loc = true;
+                loc = v;
+            }
+        } else if (aname == "interpolate") {
+            size_t e = 0;
+            while (e < aargs.size() && is_wgsl_id(aargs[e])) ++e;
+            if (aargs.substr(0, e) == "flat") {
+                is_flat = true;
+            }
+        }
+    }
+    const size_t colon = t.find(':', cur);
+    if (colon == std::string_view::npos) return;
+    const std::string_view ty = trim_wgsl(t.substr(colon + 1));
+    if (has_loc) {
+        if (loc < kMaxMeshAttributes && (is_flat || is_wgsl_integer_type(ty))) {
+            *mask |= (1u << loc);
+        }
+        return;
+    }
+    if (allow_struct && !has_builtin && !ty.empty()) {
+        bool plain = true;
+        for (char c : ty) {
+            if (!is_wgsl_id(c)) {
+                plain = false;
+                break;
+            }
+        }
+        std::string_view body;
+        if (plain && find_struct_body(stripped, ty, &body)) {
+            std::vector<std::string_view> members;
+            split_top_commas(body, &members);
+            for (const std::string_view m : members) {
+                scan_frag_io_item(stripped, m, mask, false);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+uint32_t extract_ps_flat_location_mask(std::string_view ps_wgsl) {
+    if (ps_wgsl.empty()) {
+        return 0u;
+    }
+    const std::string stripped = strip_wgsl_comments_simple(ps_wgsl);
+    const std::string_view sv(stripped);
+    for (size_t pos = 0; pos < sv.size(); ++pos) {
+        if (sv[pos] != '@') continue;
+        size_t cur = pos + 1;
+        while (cur < sv.size() && is_wgsl_ws(sv[cur])) ++cur;
+        const size_t astart = cur;
+        while (cur < sv.size() && is_wgsl_id(sv[cur])) ++cur;
+        if (sv.substr(astart, cur - astart) != "fragment") continue;
+        while (cur < sv.size()) {
+            while (cur < sv.size() && is_wgsl_ws(sv[cur])) ++cur;
+            if (cur >= sv.size() || sv[cur] != '@') break;
+            ++cur;
+            while (cur < sv.size() && is_wgsl_ws(sv[cur])) ++cur;
+            while (cur < sv.size() && is_wgsl_id(sv[cur])) ++cur;
+            while (cur < sv.size() && is_wgsl_ws(sv[cur])) ++cur;
+            if (cur < sv.size() && sv[cur] == '(') {
+                const size_t close_p = find_matching_delim(sv, cur, '(', ')');
+                if (close_p == std::string_view::npos) break;
+                cur = close_p + 1;
+            }
+        }
+        const size_t fstart = cur;
+        while (cur < sv.size() && is_wgsl_id(sv[cur])) ++cur;
+        if (sv.substr(fstart, cur - fstart) != "fn") continue;
+        while (cur < sv.size() && is_wgsl_ws(sv[cur])) ++cur;
+        while (cur < sv.size() && is_wgsl_id(sv[cur])) ++cur;
+        while (cur < sv.size() && is_wgsl_ws(sv[cur])) ++cur;
+        if (cur >= sv.size() || sv[cur] != '(') continue;
+        const size_t close_p = find_matching_delim(sv, cur, '(', ')');
+        if (close_p == std::string_view::npos) return 0u;
+        uint32_t mask = 0u;
+        std::vector<std::string_view> params;
+        split_top_commas(sv.substr(cur + 1, close_p - cur - 1), &params);
+        for (const std::string_view param : params) {
+            scan_frag_io_item(sv, param, &mask, true);
+        }
+        return mask;
+    }
+    return 0u;
+}
+
+std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& l, const MeshInterstageRemap* remap, uint32_t flat_mask) {
     const uint32_t attributes = l.vertex_words >= 4 ? (l.vertex_words - 4u) / 4u : 0u;
     const bool use_remap = remap != nullptr && remap->count > 0;
     const uint32_t out_count = use_remap ? std::min<uint32_t>(remap->count, kMaxMeshAttributes) : attributes;
     std::string w;
     w += "struct VsOut {\n    @builtin(position) position: vec4<f32>,\n";
     for (uint32_t a = 0; a < out_count; ++a) {
-        w += "    @location(" + std::to_string(a) + ") a" + std::to_string(a) + ": vec4<f32>,\n";
+        w += "    @location(" + std::to_string(a) + ")";
+        if (a < 32u && (flat_mask & (1u << a)) != 0u) {
+            w += " @interpolate(flat)";
+        }
+        w += " a" + std::to_string(a) + ": vec4<f32>,\n";
     }
     w += "}\n";
     w += "@group(" + std::to_string(kMeshOutputGroup) + ") @binding(0) var<storage, read> ms_out: array<u32>;\n";
@@ -418,7 +661,8 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VsOut {
     return w;
 }
 
-uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l, const MeshInterstageRemap* remap) noexcept {
+uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l, const MeshInterstageRemap* remap,
+                                   uint32_t flat_mask) noexcept {
     uint64_t h = 0xcbf29ce484222325ull;
     const uint32_t words[4] = {0x4d534456u /* "MSDV" */, l.max_vertices, l.max_primitives, l.vertex_words};
     for (uint32_t word : words) {
@@ -435,6 +679,14 @@ uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& l, const MeshIntersta
         h *= 0x100000001b3ull;
         for (uint32_t i = 0; i < cnt; ++i) {
             h ^= remap->slot[i];
+            h *= 0x100000001b3ull;
+        }
+    }
+    if (flat_mask != 0u) {
+        h ^= 0x46u;  // 'F'
+        h *= 0x100000001b3ull;
+        for (int b = 0; b < 4; ++b) {
+            h ^= (flat_mask >> (8 * b)) & 0xFFu;
             h *= 0x100000001b3ull;
         }
     }
@@ -788,8 +1040,17 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
         return false;
     }
     const uint64_t groups = uint64_t{x} * y * z;
+    const uint32_t max_groups = mesh_pso_ != nullptr ? mesh_max_groups(mesh_pso_->output_) : 0u;
     if (mesh_pso_ == nullptr || x > kMaxIndirectWorkgroups || y > kMaxIndirectWorkgroups ||
-        z > kMaxIndirectWorkgroups || groups > mesh_max_groups(mesh_pso_->output_)) {
+        z > kMaxIndirectWorkgroups || groups > max_groups) {
+        if (mesh_pso_ != nullptr && groups > max_groups) {
+            static std::atomic<uint32_t> s_overflow_logs{0};
+            if (s_overflow_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                std::fprintf(stderr,
+                             "[mesh] DispatchMesh(%u, %u, %u) = %llu groups exceeds mesh output ring limit %u\n",
+                             x, y, z, static_cast<unsigned long long>(groups), max_groups);
+            }
+        }
         ++stats_.mesh_skipped;
         diagnostics_ |= BridgeDiag::DrawSkipped;
         return false;

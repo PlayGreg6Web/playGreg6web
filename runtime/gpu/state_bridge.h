@@ -45,6 +45,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -556,21 +557,19 @@ struct MeshOutputLayout {
     uint32_t vertex_words = 0;    // 4 (position) + 4 per attribute location (at most kMaxMeshAttributes)
 };
 inline constexpr uint32_t kMeshOutputGroup = 3;
-// The runtime's mesh output buffer: every mesh dispatch writes it from offset 0 (GPU-ordered).
-inline constexpr uint64_t kMeshOutputBytes = 32ull << 20;
+// Runtime mesh output ring: 128 MiB (WebGPU 1.0 min maxStorageBufferBindingSize; ~4,096 groups @ 32 KiB).
+inline constexpr uint64_t kMeshOutputBytes = 128ull << 20;
 bool valid_mesh_output_layout(const MeshOutputLayout& layout) noexcept;
 uint32_t mesh_group_record_words(const MeshOutputLayout& layout) noexcept;
-// Groups (x * y * z) one mesh dispatch runs at most: what fits in the output buffer, at most kMaxIndirectWorkgroups.
 uint32_t mesh_max_groups(const MeshOutputLayout& layout) noexcept;
-// The pack key of a mesh stage's compute translation.
 inline constexpr uint64_t kMeshComputeKeySalt = 0x4d53435300000000ull;  // "MSCS"
 constexpr uint64_t mesh_compute_pack_key(uint64_t mesh_stage_key) noexcept {
     return mesh_stage_key ^ kMeshComputeKeySalt;
 }
-// The runtime vertex shader of a mesh draw (entry point vs_main) and the shader identity it is
-// registered under (one per output layout).
-std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr);
-uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr) noexcept;
+// Bitmask of `@location(a)` inputs expecting `@interpolate(flat)` in a fragment WGSL module.
+uint32_t extract_ps_flat_location_mask(std::string_view ps_wgsl);
+std::string mesh_draw_vertex_wgsl(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr, uint32_t flat_mask = 0u);
+uint64_t mesh_draw_vertex_identity(const MeshOutputLayout& layout, const MeshInterstageRemap* remap = nullptr, uint32_t flat_mask = 0u) noexcept;
 class MeshPipelineState;
 
 struct ViewRecord {

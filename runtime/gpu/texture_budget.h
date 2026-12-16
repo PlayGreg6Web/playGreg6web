@@ -357,14 +357,17 @@ TextureBudget& texture_budget() noexcept;
 // Boot-time choice of the budget (#2419). A configured budget (boot-options.json
 // "gpu_memory_budget_mb", or the --gpu-budget-mb[-force]=N argv the page derives from ?gpuBudgetMb=
 // or its adaptive tier) is used as is; otherwise 60% of dedicated video memory capped at
-// kDefaultMaxTextureBudgetBytes, or that cap when video memory is unknown (browser).
+// `max_default_bytes` (default `kDefaultMaxTextureBudgetBytes` for browser/Wasm64, or
+// `kDefaultNativeMaxTextureBudgetBytes` for Native Dawn desktop GPUs), or that cap when VRAM is unknown.
 // `configured_source` names where a configured budget came from (null: "boot_options").
 inline constexpr uint64_t kDefaultMaxTextureBudgetBytes = 768ull << 20;
+inline constexpr uint64_t kDefaultNativeMaxTextureBudgetBytes = 3072ull << 20;
 struct TextureBudgetChoice {
     uint64_t bytes = 0;
     const char* source = "";
 };
 TextureBudgetChoice resolve_texture_budget(uint32_t configured_mb, const char* configured_source,
-                                           uint64_t dedicated_vram_bytes) noexcept;
+                                           uint64_t dedicated_vram_bytes,
+                                           uint64_t max_default_bytes = kDefaultMaxTextureBudgetBytes) noexcept;
 
 }  // namespace playgta6::gpu

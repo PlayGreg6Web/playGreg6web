@@ -25,6 +25,34 @@ const DeviceState* g_report_state = nullptr;
 
 constexpr uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
+uint64_t guest_hash_chunk_bytes(uint64_t total_bytes) noexcept {
+    return total_bytes <= kGuestSmallSpanBytes ? kGuestSmallHashChunkBytes : uint64_t{kWriteChunkBytes};
+}
+
+// Fast 64-bit word-at-a-time content hash for raw-VA guest memory coherency checks.
+uint64_t hash_guest_chunk(const uint8_t* data, size_t len) noexcept {
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ (static_cast<uint64_t>(len) * 0xbf58476d1ce4e5b9ull);
+    size_t i = 0;
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t w = 0;
+        std::memcpy(&w, data + i, sizeof(w));
+        h ^= w + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
+        h *= 0x94d049bb133111ebull;
+    }
+    if (i < len) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, data + i, len - i);
+        h ^= tail;
+        h *= 0x94d049bb133111ebull;
+    }
+    h ^= h >> 30u;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27u;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31u;
+    return h;
+}
+
 uint64_t meta_bytes_for(uint32_t heap_slots) {
     const uint64_t dwords = uint64_t{kHeaderDwords} + uint64_t{heap_slots} * kSlotDwords + uint64_t{kMaxRanges} * kRangeDwords;
     return align_up(dwords * 4u, 256u);
@@ -184,6 +212,22 @@ bool DeviceState::probe_guest_nonzero_locked(uint64_t va, uint64_t bytes) const 
     return false;
 }
 
+void DeviceState::read_guest_chunk_locked(uint64_t va, uint64_t valid_bytes, uint64_t off, uint64_t len,
+                                          uint8_t* dst) const {
+    constexpr uint64_t kPage = 4096u;
+    const uint64_t copy_n = off < valid_bytes ? std::min<uint64_t>(len, valid_bytes - off) : 0u;
+    const bool full_ok = copy_n == len && hooks_.read_guest(va + off, dst, static_cast<size_t>(len));
+    if (!full_ok) {
+        std::memset(dst, 0, static_cast<size_t>(len));
+        for (uint64_t p = 0; p < copy_n; p += kPage) {
+            const uint64_t pn = std::min<uint64_t>(kPage, copy_n - p);
+            if (!hooks_.read_guest(va + off + p, dst + p, static_cast<size_t>(pn))) {
+                std::memset(dst + p, 0, static_cast<size_t>(pn));
+            }
+        }
+    }
+}
+
 void DeviceState::upload_guest_backed_copy_locked(const CopyOp& c, CommandEncoder& encoder) {
     if (!hooks_.read_guest || c.bytes == 0u) {
         return;
@@ -199,21 +243,25 @@ void DeviceState::upload_guest_backed_copy_locked(const CopyOp& c, CommandEncode
     const uint64_t va = it->second.first + c.src_offset;
     const uint64_t valid_bytes =
         it->second.second > c.src_offset ? std::min<uint64_t>(c.bytes, it->second.second - c.src_offset) : 0u;
+    const uint64_t full_copy_bytes = align_up(it->second.second, 4u);
+    const bool record_hashes = (c.src_offset == 0u && c.bytes == full_copy_bytes);
+    const uint64_t hash_chunk = guest_hash_chunk_bytes(full_copy_bytes);
+    std::vector<uint64_t>* hashes = nullptr;
+    if (record_hashes) {
+        hashes = &guest_chunk_hashes_[c.resource_id];
+        hashes->clear();
+        hashes->reserve(static_cast<size_t>((c.bytes + hash_chunk - 1u) / hash_chunk));
+    }
     if (raw_upload_scratch_.size() < kWriteChunkBytes) {
         raw_upload_scratch_.resize(kWriteChunkBytes);
     }
-    constexpr uint64_t kPage = 4096u;
     for (uint64_t off = 0; off < c.bytes; off += kWriteChunkBytes) {
         const uint64_t n = std::min<uint64_t>(kWriteChunkBytes, c.bytes - off);
-        const uint64_t copy_n = off < valid_bytes ? std::min<uint64_t>(n, valid_bytes - off) : 0u;
-        bool full_ok = copy_n == n && hooks_.read_guest(va + off, raw_upload_scratch_.data(), static_cast<size_t>(n));
-        if (!full_ok) {
-            std::memset(raw_upload_scratch_.data(), 0, static_cast<size_t>(n));
-            for (uint64_t p = 0; p < copy_n; p += kPage) {
-                const uint64_t pn = std::min<uint64_t>(kPage, copy_n - p);
-                if (!hooks_.read_guest(va + off + p, raw_upload_scratch_.data() + p, static_cast<size_t>(pn))) {
-                    std::memset(raw_upload_scratch_.data() + p, 0, static_cast<size_t>(pn));
-                }
+        read_guest_chunk_locked(va, valid_bytes, off, n, raw_upload_scratch_.data());
+        if (hashes != nullptr) {
+            for (uint64_t sub = 0; sub < n; sub += hash_chunk) {
+                const uint64_t sub_n = std::min<uint64_t>(hash_chunk, n - sub);
+                hashes->push_back(hash_guest_chunk(raw_upload_scratch_.data() + sub, static_cast<size_t>(sub_n)));
             }
         }
         encoder.write_buffer(dst_arena, static_cast<uint32_t>(c.arena_offset + off), raw_upload_scratch_.data(),
@@ -221,6 +269,111 @@ void DeviceState::upload_guest_backed_copy_locked(const CopyOp& c, CommandEncode
     }
     ++counters_.raw_va_uploads;
     counters_.raw_va_upload_bytes += c.bytes;
+}
+
+void DeviceState::refresh_guest_backed_locked(uint64_t list_serial, CommandEncoder& encoder) {
+    if (!hooks_.read_guest || guest_backed_ids_.empty()) {
+        return;
+    }
+    std::vector<uint32_t> hot_or_small;
+    std::vector<uint32_t> large;
+    hot_or_small.reserve(guest_backed_ids_.size());
+    for (const uint32_t id : guest_backed_ids_) {
+        const auto up_it = guest_uploaded_list_.find(id);
+        if (up_it != guest_uploaded_list_.end() && up_it->second == list_serial) {
+            continue;  // freshly uploaded during this command list
+        }
+        uint64_t aoff = 0, abytes = 0;
+        uint32_t aidx = 0;
+        if (!arena_.find(id, &aoff, &abytes, &aidx)) {
+            continue;
+        }
+        const auto sp_it = guest_span_by_id_.find(id);
+        if (sp_it == guest_span_by_id_.end() || sp_it->second.second < 4u) {
+            continue;
+        }
+        if (sp_it->second.second <= kGuestSmallSpanBytes || guest_hot_ids_.count(id) != 0u) {
+            hot_or_small.push_back(id);
+        } else {
+            large.push_back(id);
+        }
+    }
+    if (hot_or_small.empty() && large.empty()) {
+        return;
+    }
+    std::sort(hot_or_small.begin(), hot_or_small.end());
+    std::sort(large.begin(), large.end());
+    if (raw_upload_scratch_.size() < kWriteChunkBytes) {
+        raw_upload_scratch_.resize(kWriteChunkBytes);
+    }
+    uint64_t scanned_bytes = 0;
+    auto check_span = [&](uint32_t id) {
+        uint64_t aoff = 0, abytes = 0;
+        uint32_t aidx = 0;
+        if (!arena_.find(id, &aoff, &abytes, &aidx)) {
+            return;
+        }
+        const uint32_t dst_arena = buffers_.arena_id(aidx);
+        if (dst_arena == 0u) {
+            return;
+        }
+        const auto sp_it = guest_span_by_id_.find(id);
+        if (sp_it == guest_span_by_id_.end()) {
+            return;
+        }
+        const uint64_t va = sp_it->second.first;
+        const uint64_t valid_bytes = std::min(sp_it->second.second, abytes);
+        const uint64_t copy_bytes = align_up(abytes, 4u);
+        if (copy_bytes == 0u) {
+            return;
+        }
+        const uint64_t chunk_sz = guest_hash_chunk_bytes(copy_bytes);
+        const size_t num_chunks = static_cast<size_t>((copy_bytes + chunk_sz - 1u) / chunk_sz);
+        auto& hashes = guest_chunk_hashes_[id];
+        const bool had_hashes = (hashes.size() == num_chunks);
+        if (!had_hashes) {
+            hashes.assign(num_chunks, 0u);
+        }
+        bool any_changed = false;
+        size_t chunk_idx = 0;
+        for (uint64_t off = 0; off < copy_bytes; off += chunk_sz, ++chunk_idx) {
+            const uint64_t n = std::min<uint64_t>(chunk_sz, copy_bytes - off);
+            read_guest_chunk_locked(va, valid_bytes, off, n, raw_upload_scratch_.data());
+            scanned_bytes += n;
+            const uint64_t h = hash_guest_chunk(raw_upload_scratch_.data(), static_cast<size_t>(n));
+            if (!had_hashes || hashes[chunk_idx] != h) {
+                hashes[chunk_idx] = h;
+                encoder.write_buffer(dst_arena, static_cast<uint32_t>(aoff + off), raw_upload_scratch_.data(),
+                                     static_cast<uint32_t>(n));
+                ++counters_.raw_va_uploads;
+                counters_.raw_va_upload_bytes += n;
+                ++counters_.raw_va_refreshes;
+                counters_.raw_va_refresh_bytes += n;
+                any_changed = true;
+            }
+        }
+        if (any_changed && guest_hot_ids_.size() < 1024u) {
+            guest_hot_ids_.insert(id);
+        }
+    };
+    for (const uint32_t id : hot_or_small) {
+        if (scanned_bytes >= kMaxGuestRefreshScanBytesPerList) {
+            break;
+        }
+        check_span(id);
+    }
+    if (!large.empty()) {
+        if (guest_refresh_large_cursor_ >= large.size()) {
+            guest_refresh_large_cursor_ = 0u;
+        }
+        size_t checked_large = 0;
+        while (checked_large < large.size() &&
+               (checked_large == 0u || scanned_bytes < kMaxGuestRefreshScanBytesPerList)) {
+            check_span(large[guest_refresh_large_cursor_]);
+            guest_refresh_large_cursor_ = (guest_refresh_large_cursor_ + 1u) % large.size();
+            ++checked_large;
+        }
+    }
 }
 
 void DeviceState::scan_heap_locked(const d3d12_state::DescriptorHeap* heap, const d3d12_state::DescriptorSlotSource* source,
@@ -384,6 +537,17 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         return a.written > b.written;
     });
     std::stable_sort(raw_picks.begin(), raw_picks.end(), [](const Pick& a, const Pick& b) { return a.written > b.written; });
+    // Keep already-resident raw-VA spans first (preventing churn/re-uploads across heap rescans),
+    // then pack smallest new raw-VA spans first so one 16 MiB raw span does not crowd out hundreds
+    // of small descriptor/cull/meshlet/instance/light tables.
+    std::stable_sort(raw_picks.begin(), raw_picks.end(), [&](const Pick& a, const Pick& b) {
+        const bool ra = arena_.contains(a.r->id);
+        const bool rb = arena_.contains(b.r->id);
+        if (ra != rb) {
+            return ra;
+        }
+        return a.r->bytes < b.r->bytes;
+    });
     std::vector<Resource> prev_wanted;
     prev_wanted.swap(wanted_);
     wanted_.reserve(prev_wanted.size());
@@ -394,20 +558,41 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
     uint64_t over_budget_bytes = 0;
     uint64_t over_budget_small = 0;
     over_budget_top_bytes_.clear();
-    auto select_tier = [&](const std::vector<Pick>& tier, bool protect_small) {
-        std::vector<uint8_t> chosen(tier.size(), 0u);
-        if (protect_small && budget >= (64ull << 20)) {
-            const uint64_t small_cap = select_cap / 2u;
-            for (size_t i = 0; i < tier.size(); ++i) {
-                const uint64_t alloc = align_up(tier[i].r->bytes, kArenaAlign);
-                if (alloc > kSmallBufferBytes || total + alloc > small_cap) {
-                    continue;
-                }
-                chosen[i] = 1u;
-                total += alloc;
-                wanted_.push_back(*tier[i].r);
+    std::vector<uint8_t> res_chosen(res_picks.size(), 0u);
+    std::vector<uint8_t> raw_chosen(raw_picks.size(), 0u);
+    // 4-phase selection on >= 64 MiB arenas so giant registered buffers never starve small raw-VA
+    // tables (culling, meshlet descriptors, skinning/instance transforms, light lists):
+    //   1) small registered buffers (<= 4 MiB) up to 1/2 of select_cap
+    //   2) small raw-VA spans (<= 4 MiB) up to 1/3 of select_cap (combined small <= 3/4 of select_cap)
+    //   3) remaining registered buffers (large scene/scratch buffers) up to select_cap
+    //   4) remaining raw-VA spans up to select_cap
+    if (budget >= (64ull << 20)) {
+        const uint64_t res_small_cap = select_cap / 2u;
+        for (size_t i = 0; i < res_picks.size(); ++i) {
+            const uint64_t alloc = align_up(res_picks[i].r->bytes, kArenaAlign);
+            if (alloc > kSmallBufferBytes || total + alloc > res_small_cap) {
+                continue;
             }
+            res_chosen[i] = 1u;
+            total += alloc;
+            wanted_.push_back(*res_picks[i].r);
         }
+        const uint64_t raw_small_cap = select_cap / 3u;
+        const uint64_t combined_small_cap = (select_cap * 3u) / 4u;
+        uint64_t raw_small_total = 0;
+        for (size_t i = 0; i < raw_picks.size(); ++i) {
+            const uint64_t alloc = align_up(raw_picks[i].r->bytes, kArenaAlign);
+            if (alloc > kSmallBufferBytes || raw_small_total + alloc > raw_small_cap ||
+                total + alloc > combined_small_cap) {
+                continue;
+            }
+            raw_chosen[i] = 1u;
+            raw_small_total += alloc;
+            total += alloc;
+            wanted_.push_back(*raw_picks[i].r);
+        }
+    }
+    auto select_remaining = [&](const std::vector<Pick>& tier, const std::vector<uint8_t>& chosen) {
         for (size_t i = 0; i < tier.size(); ++i) {
             if (chosen[i]) {
                 continue;
@@ -426,19 +611,8 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
             wanted_.push_back(*tier[i].r);
         }
     };
-    select_tier(res_picks, true);
-    // Secondary tier: keep already-resident raw-VA spans first (preventing churn/re-uploads across
-    // heap rescans), then pack smallest new raw-VA spans first into remaining arena headroom so one
-    // 16 MiB raw span does not crowd out hundreds of small descriptor/instance/geometry tables.
-    std::stable_sort(raw_picks.begin(), raw_picks.end(), [&](const Pick& a, const Pick& b) {
-        const bool ra = arena_.contains(a.r->id);
-        const bool rb = arena_.contains(b.r->id);
-        if (ra != rb) {
-            return ra;
-        }
-        return a.r->bytes < b.r->bytes;
-    });
-    select_tier(raw_picks, false);
+    select_remaining(res_picks, res_chosen);
+    select_remaining(raw_picks, raw_chosen);
     std::sort(over_budget_top_bytes_.begin(), over_budget_top_bytes_.end(), std::greater<uint64_t>());
     if (over_budget_top_bytes_.size() > 8u) {
         over_budget_top_bytes_.resize(8u);
@@ -484,8 +658,8 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         plan_dirty_ = true;
     }
     // Size the arena(s) to the selection (a quarter of slack for fragmentation), never shrinking.
-    // Arena 0 grows in powers of two up to 512 MiB; above 512 MiB, arena 1 grows in 256 MiB steps
-    // (768 MiB -> 1024 MiB) so moderate overflows don't allocate an extra 256 MiB prematurely.
+    // Arena 0 grows in powers of two up to 512 MiB; above 512 MiB, arenas 1..3 grow in 256 MiB
+    // steps (768 -> 1024 -> ... -> 2048 MiB) so moderate overflows don't allocate extra arenas prematurely.
     const uint64_t need = total + total / 4u;
     uint64_t want = kMinArenaBytes;
     while (want < need && want < std::min(budget, kMaxSingleArenaBytes)) {
@@ -501,6 +675,9 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
                                                arena_.arena_capacity(2), arena_.arena_capacity(3)};
         arena_.resize(want);
         gpu_dirty_.clear();
+        guest_chunk_hashes_.clear();
+        guest_uploaded_list_.clear();
+        guest_hot_ids_.clear();
         uint32_t* buf_ids[kArenaCount] = {&buffers_.arena, &buffers_.arena1, &buffers_.arena2, &buffers_.arena3};
         for (uint32_t i = 0; i < kArenaCount; ++i) {
             if (*buf_ids[i] != 0 && arena_.arena_capacity(i) != old_cap[i]) {
@@ -565,6 +742,10 @@ void DeviceState::note_device_generation_locked() {
     ++counters_.device_recoveries;
     arena_.reset();                     // resident copies point at zeroed bytes: copy them again
     gpu_dirty_.clear();
+    guest_chunk_hashes_.clear();
+    guest_uploaded_list_.clear();
+    guest_hot_ids_.clear();
+    guest_refresh_list_ = 0;
     sync_mirror_locked();               // drop stale arena offsets until resources are placed again
     words_.assign(words_.size(), 0u);   // the meta is zero (or stale): rewrite every non-zero word
     last_header_valid_ = false;
@@ -675,6 +856,7 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
         for (const CopyOp& c : plan_.copies) {
             if ((c.resource_id & kRawResourceIdBit) != 0u || guest_backed_ids_.count(c.resource_id) != 0u) {
                 upload_guest_backed_copy_locked(c, encoder);
+                guest_uploaded_list_[c.resource_id] = list_serial;
             } else {
                 copies->push_back(c);
             }
@@ -683,6 +865,10 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
     if (ranges_changed || ranges_dirty_) {
         write_header_and_ranges_locked(encoder);
         sync_mirror_locked();
+    }
+    if (hooks_.read_guest && !guest_backed_ids_.empty() && guest_refresh_list_ != list_serial) {
+        guest_refresh_list_ = list_serial;
+        refresh_guest_backed_locked(list_serial, encoder);
     }
     return buffers_;
 }
@@ -712,6 +898,9 @@ void DeviceState::note_gpu_write_range(uint32_t resource_id, uint64_t offset, ui
     const uint64_t serial = ++serial_;
     const bool first_gpu_write = gpu_write_.insert_or_assign(resource_id, serial).second;
     guest_backed_ids_.erase(resource_id);
+    guest_chunk_hashes_.erase(resource_id);
+    guest_uploaded_list_.erase(resource_id);
+    guest_hot_ids_.erase(resource_id);
     const bool first_write = last_write_.insert_or_assign(resource_id, serial).second;
     const bool is_candidate = candidate_ids_.count(resource_id) != 0u;
     const bool is_resident = arena_.contains(resource_id);
@@ -770,6 +959,9 @@ void DeviceState::drain_cpu_writes_locked() {
     for (const uint32_t id : ids) {
         probed_unwritten_.erase(id);
         guest_backed_ids_.erase(id);
+        guest_chunk_hashes_.erase(id);
+        guest_uploaded_list_.erase(id);
+        guest_hot_ids_.erase(id);
         if (last_write_.insert_or_assign(id, ++serial_).second && candidate_ids_.count(id) != 0u) {
             selection_dirty_ = true;  // first write: a new candidate for the selection
         }
@@ -797,6 +989,9 @@ void DeviceState::forget(std::span<const uint32_t> resource_ids) {
         candidate_ids_.erase(id);
         probed_unwritten_.erase(id);
         guest_backed_ids_.erase(id);
+        guest_chunk_hashes_.erase(id);
+        guest_uploaded_list_.erase(id);
+        guest_hot_ids_.erase(id);
         guest_span_by_id_.erase(id);
         any |= last_write_.erase(id) != 0;
         if (arena_.contains(id)) {
@@ -860,6 +1055,7 @@ std::string DeviceState::report_json() const {
       << ", \"raw_va_unreadable\": " << c.raw_va_unreadable << ", \"raw_va_selected\": " << c.raw_va_selected
       << ", \"raw_va_selected_bytes\": " << c.raw_va_selected_bytes
       << ", \"raw_va_uploads\": " << c.raw_va_uploads << ", \"raw_va_upload_bytes\": " << c.raw_va_upload_bytes
+      << ", \"raw_va_refreshes\": " << c.raw_va_refreshes << ", \"raw_va_refresh_bytes\": " << c.raw_va_refresh_bytes
       << ", \"unwritten_nonzero_guest\": " << c.unwritten_nonzero_guest
       << ", \"unwritten_nonzero_bytes\": " << c.unwritten_nonzero_bytes;
     auto write_sizes = [&](const char* key, const std::vector<uint64_t>& v) {

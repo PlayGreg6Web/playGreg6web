@@ -173,6 +173,7 @@
 #include "gpu/frame_capture.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_texture_census.h"
+#include "gpu/texture_budget.h"
 #include "guest/browser_profile.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_callbacks.h"
@@ -413,7 +414,9 @@ struct Options {
     bool present_pacing = true;  // O36: --no-present-pacing turns it off (benchmarks)
     bool dynamic_descriptors = true;   // --dynamic-descriptors / --no-dynamic-descriptors (default on)
     bool dynamic_descriptors_explicit = false;
-    uint32_t dynamic_descriptors_mb = 1024;  // --dynamic-descriptors-mb N (lazy-grown cap, 0 = bridge default)
+    uint32_t dynamic_descriptors_mb = 2048;  // --dynamic-descriptors-mb N (lazy-grown 4x512 MiB cap, 0 = bridge default)
+    bool dynamic_descriptors_mb_explicit = false;
+    uint32_t gpu_budget_mb = 0;  // --gpu-budget-mb N (0 = native 3 GiB / 60% VRAM default; 768 MiB under --browser-profile)
     bool browser_profile = false;  // --browser-profile / PG6_BROWSER_PROFILE=1: browser-fitting values for the knobs in guest/browser_profile.h
     std::vector<std::string> flags_seen;  // every option as given, so the profile can tell an explicit flag from a default
 };
@@ -761,6 +764,11 @@ bool parse(int argc, char** argv, Options& o) {
             uint64_t mb = 0;
             if (!parse_u64(argv[++i], mb) || mb > 4096) return false;
             o.dynamic_descriptors_mb = static_cast<uint32_t>(mb);
+            o.dynamic_descriptors_mb_explicit = true;
+        } else if (a == "--gpu-budget-mb" && i + 1 < argc) {
+            uint64_t mb = 0;
+            if (!parse_u64(argv[++i], mb) || mb > 65536) return false;
+            o.gpu_budget_mb = static_cast<uint32_t>(mb);
         } else if (a == "--flush-full") {
             playgta6::gpu::d3d12_guest::set_flush_mode(playgta6::gpu::d3d12_guest::FlushMode::Full);
         } else if (a == "--flush-crosscheck") {
@@ -2726,13 +2734,33 @@ void run_boot_thread() {
         }
     }
     cfg.dynamic_descriptors_mb = g_options.dynamic_descriptors_mb;
+    if (!g_options.dynamic_descriptors_mb_explicit) {
+        if (const char* v = std::getenv("PG6_DYNAMIC_DESCRIPTORS_MB"); v != nullptr && v[0] != '\0') {
+            cfg.dynamic_descriptors_mb = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        }
+    }
+    const bool browser_profile_on =
+        g_options.browser_profile || playgta6::guest::browser_profile::env_truthy(std::getenv("PG6_BROWSER_PROFILE"));
+    if (g_options.gpu_budget_mb != 0) {
+        cfg.gpu_memory_budget_mb = g_options.gpu_budget_mb;
+        cfg.gpu_memory_budget_source = "cli";
+    } else if (const char* v = std::getenv("PG6_GPU_BUDGET_MB"); v != nullptr && v[0] != '\0') {
+        if (const uint32_t mb = static_cast<uint32_t>(std::strtoul(v, nullptr, 10)); mb != 0) {
+            cfg.gpu_memory_budget_mb = mb;
+            cfg.gpu_memory_budget_source = "env";
+        }
+    } else if (!browser_profile_on && cfg.gpu_memory_budget_mb == 0) {
+        const auto tb = gpu::resolve_texture_budget(0, nullptr, os::dedicated_video_memory_bytes(),
+                                                    gpu::kDefaultNativeMaxTextureBudgetBytes);
+        cfg.gpu_memory_budget_mb = static_cast<uint32_t>(tb.bytes >> 20);
+        cfg.gpu_memory_budget_source = tb.source;
+    }
     cfg.fence_publish_lag = g_options.fence_lag;  // run_boot applies it to the device options
     cfg.run_tls_callbacks = g_options.tls_callbacks;
     cfg.call_entry = g_options.entry;
     cfg.log_progress = !g_options.quiet;
     cfg.fault_record = g_options.fault_record;
-    cfg.browser_parity_hard_stop =
-        g_options.browser_profile || playgta6::guest::browser_profile::env_truthy(std::getenv("PG6_BROWSER_PROFILE"));
+    cfg.browser_parity_hard_stop = browser_profile_on;
     cfg.watch_guest_va = g_options.watch;
     cfg.probe_specs = g_options.probe_specs;
     cfg.probe_out = g_options.probe_specs.empty() ? std::string()
