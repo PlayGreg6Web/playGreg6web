@@ -1,6 +1,7 @@
 // Dawn-backed native executor public facade (lifecycle, packet entry points, accessors).
 // Internal NativeExecutor::Impl methods are split across native_exec_*.cpp translation units.
 #include "gpu/native_exec/native_executor_impl.h"
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -99,6 +100,7 @@ NativeExecutor::~NativeExecutor() {
         // the producer's counter and their callback state is freed.
         for (int i = 0; i < 100 && impl_->pending_maps > 0; ++i) impl_->instance.ProcessEvents();
     }
+    if (impl_) erase_alias_scratch_contents_for(impl_.get());
     if (impl_ && impl_->exiting) (void)impl_.release();  // freed by the process exit, not one object at a time
 }
 

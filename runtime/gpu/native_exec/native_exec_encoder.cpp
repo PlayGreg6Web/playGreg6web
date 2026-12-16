@@ -174,23 +174,41 @@ wgpu::Buffer NativeExecutor::Impl::Encoder::snap_lookup(const void* buf, uint64_
 
 void NativeExecutor::Impl::Encoder::note_write(const void* buf, uint64_t off, uint64_t size) {
     std::vector<WriteRange>& v = buf_writes[buf];
-    const uint64_t end = size ? off + size : UINT64_MAX;
+    const uint64_t end = (size == 0 || off > UINT64_MAX - size) ? UINT64_MAX : off + size;
+    if (end <= off) return;
     ++write_seq;
-    for (WriteRange& w : v)  // the same range again: refresh it
-        if (w.off == off && w.end == end) {
-            w.seq = write_seq;
-            return;
-        }
-    if (v.size() >= 32) {  // collapse: one range covering all, newest seq
-        uint64_t lo = off, hi = end;
-        for (const WriteRange& w : v) {
-            lo = std::min(lo, w.off);
-            hi = std::max(hi, w.end);
-        }
-        v.assign(1, WriteRange{lo, hi, write_seq});
+    auto lo = std::lower_bound(v.begin(), v.end(), off,
+                               [](const WriteRange& w, uint64_t p) { return w.end <= p; });
+    if (lo != v.end() && lo->off == off && lo->end == end) {
+        lo->seq = write_seq;
         return;
     }
-    v.push_back(WriteRange{off, end, write_seq});
+    uint64_t m_off = off, m_end = end;
+    auto hi = lo;
+    while (hi != v.end() && hi->off < m_end) {
+        m_off = std::min(m_off, hi->off);
+        m_end = std::max(m_end, hi->end);
+        ++hi;
+    }
+    if (lo == hi) {
+        v.insert(lo, WriteRange{m_off, m_end, write_seq});
+    } else {
+        lo->off = m_off;
+        lo->end = m_end;
+        lo->seq = write_seq;
+        if (lo + 1 < hi) v.erase(lo + 1, hi);
+    }
+    if (v.size() > 256) {  // merge the two neighbors with the smallest gap (minimal false overlap)
+        size_t best = 0;
+        uint64_t best_gap = UINT64_MAX;
+        for (size_t i = 0; i + 1 < v.size(); ++i) {
+            const uint64_t gap = v[i + 1].off > v[i].end ? (v[i + 1].off - v[i].end) : 0;
+            if (gap < best_gap) { best_gap = gap; best = i; }
+        }
+        v[best].end = std::max(v[best].end, v[best + 1].end);
+        v[best].seq = std::max(v[best].seq, v[best + 1].seq);
+        v.erase(v.begin() + static_cast<std::ptrdiff_t>(best + 1));
+    }
 }
 
 void NativeExecutor::Impl::Encoder::reset_render_pass_state() {

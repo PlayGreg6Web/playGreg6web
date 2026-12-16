@@ -499,6 +499,7 @@ void NativeExecutor::Impl::submit_split_now() {
         start_recorded_readbacks(true);
     }
     maybe_trim_alias_scratch_midframe();
+    maybe_purge_retired(false);
     early_flushed = early_flushed || e.render_pass_opened;
 }
 

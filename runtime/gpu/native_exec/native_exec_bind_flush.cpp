@@ -44,12 +44,15 @@ void NativeExecutor::Impl::cset(Encoder& e, uint32_t g, const wgpu::BindGroup& b
 }
 
 wgpu::Buffer NativeExecutor::Impl::alias_scratch_buffer(uint64_t size) {
-    return alias_scratch_pool.acquire(size, frame_count, [&](uint64_t bucket_bytes) {
-        wgpu::BufferDescriptor bd{};
-        bd.size = bucket_bytes;
-        bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-        return device.CreateBuffer(&bd);
-    });
+    const auto& sc = alias_scratch_contents_for(this);
+    return alias_scratch_pool.acquire_prefer_uncached(
+        size, frame_count, [&](const wgpu::Buffer& b) { return sc.is_live_global(b.Get()); },
+        [&](uint64_t bucket_bytes) {
+            wgpu::BufferDescriptor bd{};
+            bd.size = bucket_bytes;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+            return device.CreateBuffer(&bd);
+        });
 }
 
 // Post-submit idle / soft-budget trim for storage-alias scratch buffers (alias_scratch_model.h)
@@ -81,15 +84,13 @@ void NativeExecutor::Impl::trim_alias_scratch(bool include_tex_pool) {
     }
     const AliasScratchPolicy policy = alias_scratch_effective_policy(
         live_before, options.alias_scratch_soft_budget_bytes, options.alias_scratch_idle_frames, alloc_bytes);
-    const size_t evicted = alias_scratch_pool.trim_idle(frame_count, policy, [](wgpu::Buffer& buf) {
-        if (buf) buf.Destroy();
+    AliasScratchContentCache& sc_cache = alias_scratch_contents_for(this);
+    const size_t evicted = alias_scratch_pool.trim_idle(frame_count, policy, [&](wgpu::Buffer& buf) {
+        if (buf) { sc_cache.erase(buf.Get()); buf.Destroy(); }
     });
     uint64_t buf_freed = 0;
     if (evicted > 0) {
-        // Drop cached copy/merge bind groups and RO scratch content tags so none retain references
-        // to destroyed scratch buffers (or collide on a new buffer at the same pointer address).
         alias_kernel_groups.clear();
-        alias_scratch_contents_for(this).clear();
         const uint64_t live_after = alias_scratch_pool.live_bytes();
         buf_freed = live_before > live_after ? (live_before - live_after) : 0;
     }
@@ -204,10 +205,12 @@ void NativeExecutor::Impl::ensure_alias_kernels() {
         "@compute @workgroup_size(64) fn main(@builtin(workgroup_id) w: vec3<u32>, "
         "@builtin(num_workgroups) n: vec3<u32>, @builtin(local_invocation_index) l: u32) {\n"
         "  let i = gi(w, n, l);\n";
-    ak.copy1 = build(head +
-                     "@group(0) @binding(0) var<storage, read> src: array<u32>;\n"
-                     "@group(0) @binding(1) var<storage, read_write> d0: array<u32>;\n" +
+    ak.copy1 = build(head + "@group(0) @binding(0) var<storage, read> src: array<u32>;\n"
+                            "@group(0) @binding(1) var<storage, read_write> d0: array<u32>;\n" +
                      sig + "  if (i < arrayLength(&src) && i < arrayLength(&d0)) { d0[i] = src[i]; }\n}\n");
+    ak.copy1_vec4 = build(head + "@group(0) @binding(0) var<storage, read> src: array<vec4<u32>>;\n"
+                                 "@group(0) @binding(1) var<storage, read_write> d0: array<vec4<u32>>;\n" +
+                          sig + "  if (i < arrayLength(&src) && i < arrayLength(&d0)) { d0[i] = src[i]; }\n}\n");
     ak.copy2 = build(head +
                      "@group(0) @binding(0) var<storage, read> src: array<u32>;\n"
                      "@group(0) @binding(1) var<storage, read_write> d0: array<u32>;\n"
@@ -236,6 +239,12 @@ static bool alias_tex_storage_wgsl(wgpu::TextureFormat f, const char** fmt_name,
         case F::RGBA32Float: *fmt_name = "rgba32float"; *scalar = "f32"; return true;
         case F::R32Float: *fmt_name = "r32float"; *scalar = "f32"; return true;
         case F::RG32Float: *fmt_name = "rg32float"; *scalar = "f32"; return true;
+        case F::R8Unorm: *fmt_name = "r8unorm"; *scalar = "f32"; return true;
+        case F::RG8Unorm: *fmt_name = "rg8unorm"; *scalar = "f32"; return true;
+        case F::R16Float: *fmt_name = "r16float"; *scalar = "f32"; return true;
+        case F::RG16Float: *fmt_name = "rg16float"; *scalar = "f32"; return true;
+        case F::RGB10A2Unorm: *fmt_name = "rgb10a2unorm"; *scalar = "f32"; return true;
+        case F::RG11B10Ufloat: *fmt_name = "rg11b10ufloat"; *scalar = "f32"; return true;
         case F::RGBA8Uint: *fmt_name = "rgba8uint"; *scalar = "u32"; return true;
         case F::RGBA16Uint: *fmt_name = "rgba16uint"; *scalar = "u32"; return true;
         case F::RGBA32Uint: *fmt_name = "rgba32uint"; *scalar = "u32"; return true;
@@ -246,12 +255,6 @@ static bool alias_tex_storage_wgsl(wgpu::TextureFormat f, const char** fmt_name,
         case F::RGBA32Sint: *fmt_name = "rgba32sint"; *scalar = "i32"; return true;
         case F::R32Sint: *fmt_name = "r32sint"; *scalar = "i32"; return true;
         case F::RG32Sint: *fmt_name = "rg32sint"; *scalar = "i32"; return true;
-        case F::R8Unorm: *fmt_name = "r8unorm"; *scalar = "f32"; return true;
-        case F::RG8Unorm: *fmt_name = "rg8unorm"; *scalar = "f32"; return true;
-        case F::R16Float: *fmt_name = "r16float"; *scalar = "f32"; return true;
-        case F::RG16Float: *fmt_name = "rg16float"; *scalar = "f32"; return true;
-        case F::RGB10A2Unorm: *fmt_name = "rgb10a2unorm"; *scalar = "f32"; return true;
-        case F::RG11B10Ufloat: *fmt_name = "rg11b10ufloat"; *scalar = "f32"; return true;
         default: return false;
     }
 }
@@ -264,56 +267,33 @@ static uint8_t alias_tex_merge_kind(const wgpu::Texture& src, uint32_t layer_cou
 
 wgpu::ComputePipeline NativeExecutor::Impl::alias_tex_merge_pipeline(wgpu::TextureFormat fmt, uint8_t kind) {
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(fmt)) << 8) | kind;
-    auto it = ak.tex_merge.find(key);
-    if (it != ak.tex_merge.end()) return it->second;
+    if (auto it = ak.tex_merge.find(key); it != ak.tex_merge.end()) return it->second;
     const char *fn = nullptr, *sc = nullptr;
-    if (!alias_tex_storage_wgsl(fmt, &fn, &sc)) {
-        ak.tex_merge.emplace(key, wgpu::ComputePipeline{});
-        return {};
-    }
-    std::string body;
-    if (kind == 0) {
-        body = std::string("@group(0) @binding(0) var dst: texture_storage_1d<") + fn + ", write>;\n" +
-               "@group(0) @binding(1) var cur: texture_1d<" + sc + ">;\n" +
-               "@group(0) @binding(2) var base: texture_1d<" + sc + ">;\n"
-               "@compute @workgroup_size(64, 1, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
-               "  if (g.x >= textureDimensions(dst)) { return; }\n"
-               "  let c = textureLoad(cur, g.x, 0u); let b = textureLoad(base, g.x, 0u);\n"
-               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g.x, c); }\n}\n";
-    } else if (kind == 1) {
-        body = std::string("@group(0) @binding(0) var dst: texture_storage_2d<") + fn + ", write>;\n" +
-               "@group(0) @binding(1) var cur: texture_2d<" + sc + ">;\n" +
-               "@group(0) @binding(2) var base: texture_2d<" + sc + ">;\n"
-               "@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
-               "  let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y) { return; }\n"
-               "  let c = textureLoad(cur, g.xy, 0u); let b = textureLoad(base, g.xy, 0u);\n"
-               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g.xy, c); }\n}\n";
-    } else if (kind == 2) {
-        body = std::string("@group(0) @binding(0) var dst: texture_storage_2d_array<") + fn + ", write>;\n" +
-               "@group(0) @binding(1) var cur: texture_2d_array<" + sc + ">;\n" +
-               "@group(0) @binding(2) var base: texture_2d_array<" + sc + ">;\n"
-               "@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
-               "  let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y || g.z >= textureNumLayers(dst)) { return; }\n"
-               "  let c = textureLoad(cur, g.xy, g.z, 0u); let b = textureLoad(base, g.xy, g.z, 0u);\n"
-               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g.xy, g.z, c); }\n}\n";
-    } else {
-        body = std::string("@group(0) @binding(0) var dst: texture_storage_3d<") + fn + ", write>;\n" +
-               "@group(0) @binding(1) var cur: texture_3d<" + sc + ">;\n" +
-               "@group(0) @binding(2) var base: texture_3d<" + sc + ">;\n"
-               "@compute @workgroup_size(8, 8, 1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
-               "  let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y || g.z >= d.z) { return; }\n"
-               "  let c = textureLoad(cur, g, 0u); let b = textureLoad(base, g, 0u);\n"
-               "  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, g, c); }\n}\n";
-    }
+    if (!alias_tex_storage_wgsl(fmt, &fn, &sc)) { ak.tex_merge.emplace(key, wgpu::ComputePipeline{}); return {}; }
+    static constexpr const char* kDim[4] = {"1d", "2d", "2d_array", "3d"};
+    static constexpr const char* kWg[4] = {"64, 1, 1", "8, 8, 1", "8, 8, 1", "8, 8, 1"};
+    static constexpr const char* kBounds[4] = {
+        "if (g.x >= textureDimensions(dst)) { return; }",
+        "let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y) { return; }",
+        "let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y || g.z >= textureNumLayers(dst)) { return; }",
+        "let d = textureDimensions(dst); if (g.x >= d.x || g.y >= d.y || g.z >= d.z) { return; }"};
+    static constexpr const char* kCoord[4] = {"g.x", "g.xy", "g.xy, g.z", "g"};
+    const uint8_t k = kind < 4 ? kind : 3;
+    const std::string body =
+        std::string("@group(0) @binding(0) var dst: texture_storage_") + kDim[k] + "<" + fn + ", write>;\n" +
+        "@group(0) @binding(1) var cur: texture_" + kDim[k] + "<" + sc + ">;\n" +
+        "@group(0) @binding(2) var base: texture_" + kDim[k] + "<" + sc + ">;\n" +
+        "@compute @workgroup_size(" + kWg[k] + ") fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n  " +
+        kBounds[k] + "\n  let c = textureLoad(cur, " + kCoord[k] + ", 0u); let b = textureLoad(base, " + kCoord[k] +
+        ", 0u);\n  if (any(bitcast<vec4<u32>>(c) != bitcast<vec4<u32>>(b))) { textureStore(dst, " + kCoord[k] +
+        ", c); }\n}\n";
     wgpu::ComputePipeline pl;
     if (!created_valid([&] {
             wgpu::ComputePipelineDescriptor cd{};
             cd.compute.module = make_module(body);
             cd.compute.entryPoint = {"main", WGPU_STRLEN};
             pl = device.CreateComputePipeline(&cd);
-        })) {
-        pl = nullptr;
-    }
+        })) pl = nullptr;
     ak.tex_merge.emplace(key, pl);
     return pl;
 }
@@ -432,10 +412,13 @@ void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
             alias_merges.clear();
             alias_tex_merges.clear();
         } else {
-            for (const AliasMerge& m : alias_merges)
+            auto& wt = alias_scratch_contents_for(this).write_tracker();
+            for (const AliasMerge& m : alias_merges) {
                 alias_run_kernel(
                     e, ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, m.base_offset, m.size}},
                     m.size / 4);
+                wt.note_write(m.dst.Get(), m.offset, m.size);
+            }
             for (const AliasTexMerge& tm : alias_tex_merges) {
                 const bool tex3d = tm.dst.GetDimension() == wgpu::TextureDimension::e3D;
                 const uint32_t layers = tex3d ? 1u : tm.layer_count;
@@ -719,46 +702,56 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         if ((e.want_mask >> g & 1u) && !e.want[g].usage && scratch_contents.is_untracked_bg(e.want[g].group.Get())) {
             all_groups_tracked = false; break;
         }
-    auto overlap_write = [&](const void* buf, uint64_t off, uint64_t sz, uint64_t seq) {
-        auto wit = e.buf_writes.find(buf);
-        if (wit == e.buf_writes.end()) return false;
-        for (const Encoder::WriteRange& w : wit->second)
-            if (w.seq > seq && w.off < off + sz && off < w.end) return true;
-        return false;
-    };
     for (const SharedCopy& sc : runs) {
         const size_t lead = sc.members.front();
         const BgBufInfo& lb = refs[lead].info->bufs[refs[lead].buf];
-        const uint64_t words = sc.size / 4;
-        const uint64_t copy_bytes = words * 4;
-        wgpu::Buffer scratch = alias_scratch_buffer((sc.size + 3) / 4 * 4);
+        const uint64_t words = sc.size / 4, copy_bytes = words * 4;
+        wgpu::Buffer scratch;
+        uint64_t rel_off = 0;
         const bool reuse_hit =
             all_groups_tracked &&
-            scratch_contents.is_valid(scratch.Get(), e.serial, lb.buffer.Get(), sc.offset, copy_bytes, overlap_write);
+            alias_scratch_pool.try_borrow_matching(
+                copy_bytes, frame_count,
+                [&](const wgpu::Buffer& b) {
+                    return scratch_contents.match_slice_global(b.Get(), lb.buffer.Get(), sc.offset, copy_bytes, align,
+                                                               &rel_off);
+                },
+                &scratch);
         bool cur_writes_overlap = false;
         for (const AliasBinding& ab : bs) {
             if (!ab.writable || (acc && acc->of(ab.group, ab.binding) != BindingAccess::Written)) continue;
-            if (ab.buffer == sc.buffer && ab.offset < sc.offset + copy_bytes &&
-                sc.offset < ab.offset + ab.size) { cur_writes_overlap = true; break; }
+            if (ab.buffer == sc.buffer && ab.offset < sc.offset + copy_bytes && sc.offset < ab.offset + ab.size) {
+                cur_writes_overlap = true; break;
+            }
         }
-        if (!reuse_hit) {
+        const AliasCopyKey key{sc.buffer, sc.offset, sc.size};
+        if (reuse_hit) {
+            ++stats.storage_alias_cache_hits;
+            stats.storage_alias_cache_hit_bytes += copy_bytes;
+            if (cur_writes_overlap) scratch_contents.erase(scratch.Get());
+        } else {
+            if (!all_groups_tracked) ++stats.storage_alias_cache_miss_untracked;
+            else if (scratch_contents.has_write_invalidated_match_global(lb.buffer.Get(), sc.offset, copy_bytes, align))
+                ++stats.storage_alias_cache_miss_write;
+            else if (cur_writes_overlap) ++stats.storage_alias_cache_miss_overlap;
+            else ++stats.storage_alias_cache_miss_cold;
+            scratch = alias_scratch_buffer((sc.size + 3) / 4 * 4);
             if (!kernels) ensure_alias_kernels();
             kernels = true;
-            alias_run_kernel(e, ak.copy1, {{lb.buffer, sc.offset, copy_bytes}, {scratch, 0, copy_bytes}}, words);
+            const bool v4 = (copy_bytes % 16) == 0 && ak.copy1_vec4;
+            alias_run_kernel(e, v4 ? ak.copy1_vec4 : ak.copy1,
+                             {{lb.buffer, sc.offset, copy_bytes}, {scratch, 0, copy_bytes}}, v4 ? copy_bytes / 16 : words);
             stats.storage_alias_copy_bytes += copy_bytes;
             if (all_groups_tracked && !cur_writes_overlap)
-                scratch_contents.record(scratch.Get(), e.serial, lb.buffer.Get(), sc.offset, copy_bytes, e.write_seq);
+                scratch_contents.record_global(scratch.Get(), lb.buffer.Get(), sc.offset, copy_bytes);
             else scratch_contents.erase(scratch.Get());
-        } else if (cur_writes_overlap) {
-            scratch_contents.erase(scratch.Get());
+            if (std::find(alias_prev_copies.begin(), alias_prev_copies.end(), key) != alias_prev_copies.end()) {
+                ++stats.storage_alias_repeat_prev;
+                stats.storage_alias_repeat_prev_bytes += copy_bytes;
+            }
+            alias_cur_copies.push_back(key);
         }
-        alias_snaps.push_back({sc.buffer, sc.offset, copy_bytes, scratch});
-        const AliasCopyKey key{sc.buffer, sc.offset, sc.size};
-        if (std::find(alias_prev_copies.begin(), alias_prev_copies.end(), key) != alias_prev_copies.end()) {
-            ++stats.storage_alias_repeat_prev;
-            stats.storage_alias_repeat_prev_bytes += copy_bytes;
-        }
-        alias_cur_copies.push_back(key);
+        if (rel_off == 0) alias_snaps.push_back({sc.buffer, sc.offset, copy_bytes, scratch});
         for (size_t m = 0; m < sc.members.size(); ++m) {
             const size_t c = sc.members[m];
             const AliasBinding& ab = bs[c];
@@ -766,7 +759,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
             sw.group = ab.group;
             sw.entry = refs[c].info->bufs[refs[c].buf].entry;
             sw.scratch = scratch;
-            sw.offset = sc.at[m];
+            sw.offset = rel_off + sc.at[m];
             sw.size = ab.size;
             swaps.push_back(std::move(sw));
             ++stats.storage_alias_copies;
@@ -956,10 +949,14 @@ bool NativeExecutor::Impl::snapshot_use(Encoder& e, const BgUsage& u, uint32_t u
 void NativeExecutor::Impl::note_bound_writes(Encoder& e) {
     const ShaderBindingAccess* acc = nullptr;
     bool acc_done = false;
+    AliasScratchContentCache& scratch_contents = alias_scratch_contents_for(this);
     for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
         if (!(e.want_mask >> g & 1u)) continue;
         if (!e.want[g].usage) {
-            if (alias_scratch_contents_for(this).is_untracked_bg(e.want[g].group.Get())) alias_scratch_contents_for(this).clear();
+            if (scratch_contents.is_untracked_bg(e.want[g].group.Get())) {
+                scratch_contents.clear();
+                scratch_contents.write_tracker().invalidate_all();
+            }
             continue;
         }
         if (!e.want[g].usage->m.any_writable) continue;
@@ -975,7 +972,9 @@ void NativeExecutor::Impl::note_bound_writes(Encoder& e) {
                 ++stats.usage_writes_not_noted;
                 continue;
             }
-            e.note_write(r.res, use_offset(r, &e.want[g].offsets), r.size);
+            const uint64_t off = use_offset(r, &e.want[g].offsets);
+            e.note_write(r.res, off, r.size);
+            scratch_contents.write_tracker().note_write(r.res, off, r.size);
         }
     }
 }

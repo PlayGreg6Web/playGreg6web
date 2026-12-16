@@ -29,8 +29,26 @@ namespace playgta6::gpu::reloc_policy {
 // - 512 MiB soft byte cap bounds settled VRAM well below the 1 GiB hard bound.
 inline constexpr size_t kSoftMaxEntries = 12288;
 inline constexpr uint64_t kSoftMaxBytes = uint64_t{512u} << 20;
-// Bounded settled victims evicted per miss when over kSoftMaxBytes so each miss stays O(1).
-inline constexpr size_t kSoftByteEvictCap = 16;
+// Bounded victims evicted per miss when over kSoftMaxEntries / kSoftMaxBytes so each miss stays O(1).
+inline constexpr size_t kSoftByteEvictCap = 64;
+// Bounded prior-frame non-wide dedicated buffers defer-destroyed per miss when tiny LRU-front
+// shared slots fail to bring non-wide bytes back under soft_max_bytes().
+inline constexpr size_t kSoftDedicatedByteEvictCap = 16;
+
+// Any prior-frame home (`last_used_present < present`) may be safely evicted from the relocation map
+// when over soft bounds: dedicated buffers are defer-destroyed (`destroy_or_defer_resource`), and
+// unsettled shared-chunk slots are dropped without recycling so in-flight GPU draws never observe
+// overwritten bytes. Current-frame homes (`last_used_present >= present`) are never soft-evicted.
+inline constexpr bool can_evict_soft_home(uint64_t present, uint64_t last_used_present) noexcept {
+    return last_used_present < present;
+}
+
+// A shared-chunk slot may only be returned to `storage_relocation_free_` for immediate in-place
+// overwrite once at least `reuse_after_presents` presents have elapsed since its last bind.
+inline constexpr bool can_recycle_shared_slot(uint64_t present, uint64_t last_used_present,
+                                              uint64_t reuse_after_presents) noexcept {
+    return present >= last_used_present + reuse_after_presents;
+}
 // Minimum ring-upload bytes saved (and >= 75% zero fraction) before destroying a settled dirty
 // dedicated buffer in favor of a fresh WebGPU zero-initialized CreateBuffer.
 inline constexpr uint64_t kDedicatedFreshZeroMinSavedBytes = uint64_t{32u} << 10;

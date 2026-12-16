@@ -1039,21 +1039,18 @@ public:
     // recently used home goes even if recent, #663 / #2419). Wide raw root homes (N2) have their own budget.
     static constexpr size_t kStorageRelocationSoftEntries = 512;
     static constexpr size_t kStorageRelocationHardEntries = 65536;
-    static constexpr uint64_t kRawRootWideBudgetBytes = uint64_t{1536u} << 20;
-    static constexpr uint64_t kStorageRelocationHardBytes = (uint64_t{1} << 30) + kRawRootWideBudgetBytes;
+    static constexpr uint64_t kRawRootWideBudgetBytes = uint64_t{768u} << 20;
+    static constexpr uint64_t kStorageRelocationHardBytes = (uint64_t{512u} << 20) + kRawRootWideBudgetBytes;
     reloc_policy::RelocPolicyStatsSnapshot reloc_policy_stats() const noexcept { return reloc_policy_stats_.snapshot(); }
     void reset_reloc_policy_stats() noexcept { reloc_policy_stats_.reset(); }
     // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
     static constexpr size_t kStorageReuseScan = 1024;
-    // Idle reclamation policy for cold dedicated storage-relocation homes (#2419, #663): when live
-    // dedicated storage homes exceed kStorageColdSoftBudgetBytes, evict oldest homes idle for at
-    // least kStorageColdIdlePresents (and not referenced in the current frame or an unexecuted
-    // command list) down to kStorageColdTargetBudgetBytes, capped at kStorageColdMaxVictimsPerPresent
-    // per Present so frame times stay smooth. Lossless: canonical bytes remain in guest memory.
+    // Idle reclamation policy for cold dedicated storage-relocation homes (#2419, #663): lossless
+    // eviction of oldest idle dedicated homes when above soft budget.
     static constexpr uint64_t kStorageColdSoftBudgetBytes = uint64_t{128u} << 20;
     static constexpr uint64_t kStorageColdTargetBudgetBytes = uint64_t{96u} << 20;
-    static constexpr uint64_t kStorageColdIdlePresents = 60;
-    static constexpr size_t kStorageColdMaxVictimsPerPresent = 16;
+    static constexpr uint64_t kStorageColdIdlePresents = 4;
+    static constexpr size_t kStorageColdMaxVictimsPerPresent = 64;
     uint64_t relocated_storage_bytes() const;
     uint64_t relocated_storage_dedicated_bytes() const;
     size_t reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& out);
@@ -1543,6 +1540,7 @@ private:
     mutable std::shared_mutex storage_home_ids_mutex_;
     std::unordered_set<uint32_t> storage_home_ids_;
     void note_storage_home_buffer(uint32_t buffer_id, bool live);
+    size_t evict_non_wide_dedicated_for_soft_bytes_locked(uint64_t present, uint64_t need, CommandEncoder& enc);
     // Slots of evicted small (non-dedicated) homes inside the shared chunks, by capacity: a new small home
     // takes one (capacity in [need, 2 * need]) before the chunk grows, so they stay bounded (#2093).
     std::multimap<uint64_t, std::pair<uint32_t, uint64_t>> storage_relocation_free_;

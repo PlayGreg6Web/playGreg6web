@@ -1134,7 +1134,7 @@ struct RemapResult {
     std::shared_ptr<const BgUsage> usage;  // its storage-capable resources (null: none)
 };
 struct AliasKernels {
-    wgpu::ComputePipeline copy1, copy2, merge;
+    wgpu::ComputePipeline copy1, copy1_vec4, copy2, merge;
     std::unordered_map<uint64_t, wgpu::ComputePipeline> tex_merge;
     bool ready = false;
 };

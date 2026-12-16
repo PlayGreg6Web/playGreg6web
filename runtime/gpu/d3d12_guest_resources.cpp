@@ -4638,9 +4638,6 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     } else if ((!wide && reloc_policy::over_soft_bound(storage_relocations_.size(), non_wide_bytes(), home_need)) ||
                over_hard_bound()) {
         const bool forced = over_hard_bound();
-        const auto settled = [&](const StorageLru::Node& n) {
-            return forced || present >= n.last_used_present + kReuseAfterPresents;
-        };
         const auto entry_of = [&](const StorageLru::Node& n) {
             return storage_relocations_.find(RelocatedStorageKey{n.entry->va, n.entry->size, n.entry->dedicated});
         };
@@ -4670,29 +4667,36 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                                       forced, !wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need)));
             dropped = true;
         }
-        // Past a hard bound the least recently used homes go until the new one fits; past the soft
-        // entry/byte bound settled homes go (bounded per miss). Active-frame homes are kept otherwise.
-        size_t soft_byte_evicts = 0;
+        // Past a hard bound LRU homes go until the new one fits; past soft entry/byte bounds any
+        // prior-frame home goes (dedicated defer-destroyed; unsettled shared slots dropped without
+        // free-list recycling so in-flight draws are never overwritten). Current-frame homes stay.
+        size_t soft_evicts = 0;
         while (!storage_relocation_lru_.empty()) {
             const StorageLru::Node& front = *storage_relocation_lru_.front();
             const bool hard = over_hard_bound();
             const bool soft_bytes = !hard && !wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need) &&
-                                    soft_byte_evicts < reloc_policy::kSoftByteEvictCap;
-            if (!hard && (!settled(front) || (dropped && !soft_bytes))) {
+                                    soft_evicts < reloc_policy::kSoftByteEvictCap;
+            const bool soft_entries = !hard && !wide && storage_relocations_.size() >= reloc_policy::soft_max_entries() &&
+                                      soft_evicts < reloc_policy::kSoftByteEvictCap;
+            const bool can_evict = hard || reloc_policy::can_evict_soft_home(present, front.last_used_present);
+            if (!hard && (!can_evict || (dropped && !soft_bytes && !soft_entries))) {
                 break;
             }
             const auto lru_it = entry_of(front);
             if (!lru_it->second.dedicated) {
-                storage_relocation_free_.emplace(lru_it->second.slot_capacity,
-                                                 std::make_pair(lru_it->second.buffer_id, lru_it->second.offset));
+                if (hard || reloc_policy::can_recycle_shared_slot(present, front.last_used_present, kReuseAfterPresents)) {
+                    storage_relocation_free_.emplace(lru_it->second.slot_capacity,
+                                                     std::make_pair(lru_it->second.buffer_id, lru_it->second.offset));
+                }
             } else {
                 destroy_dedicated(lru_it->second.buffer_id);
             }
             erase_entry(lru_it, reloc_policy::classify_eviction(hard, soft_bytes));
             dropped = true;
-            if (soft_bytes) {
-                ++soft_byte_evicts;
-            }
+            if (soft_bytes || soft_entries) ++soft_evicts;
+        }
+        if (!wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need)) {
+            evict_non_wide_dedicated_for_soft_bytes_locked(present, need, enc);
         }
     }
 

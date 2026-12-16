@@ -436,8 +436,15 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         }
         remap_set_compute_pipeline(sc->id);
         e.ensure_compute();
+        const bool pipe_changed = !e.active_compute || *e.active_compute != sc->id;
         e.active_compute = sc->id;
         e.dirty_binds |= e.drop_applied;
+        if (pipe_changed && e.want_mask) {
+            bool any_w = false;
+            for (uint32_t g = 0; g < Encoder::kBindSlots; ++g)
+                if ((e.want_mask >> g & 1u) && e.want[g].usage && e.want[g].usage->m.any_writable) { any_w = true; break; }
+            if (any_w) e.dirty_binds |= e.want_mask;
+        }
         e.had_explicit_compute = true;
         e.compute_valid = it != compute_pipelines.end();
         e.compute_pending_hash = 0;
@@ -616,13 +623,21 @@ void NativeExecutor::Impl::run_cmd_body(Encoder& e, const PassCmd& cmd) {
         e.end_for_copy();
         HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::TitleCopy);
         record_buffer_copy(e.enc, *cb);
-        if (cb->dst.buffer) e.note_write(cb->dst.buffer.Get(), cb->copy.dst_offset, cb->copy.size);
+        if (cb->dst.buffer) {
+            e.note_write(cb->dst.buffer.Get(), cb->copy.dst_offset, cb->copy.size);
+            alias_scratch_contents_for(this).write_tracker().note_write(cb->dst.buffer.Get(), cb->copy.dst_offset,
+                                                                        cb->copy.size);
+        }
     } else if (const auto* qc = std::get_if<QueryCmd>(&cmd)) {
         run_query(e, *qc);
     } else if (const auto* rq = std::get_if<ResolveQueryCmd>(&cmd)) {
         e.end_active();
         resolve_query(e, *rq);
-        if (rq->dst) e.note_write(rq->dst.Get(), rq->r.dst_offset, uint64_t{rq->r.count} * 8);
+        if (rq->dst) {
+            e.note_write(rq->dst.Get(), rq->r.dst_offset, uint64_t{rq->r.count} * 8);
+            alias_scratch_contents_for(this).write_tracker().note_write(rq->dst.Get(), rq->r.dst_offset,
+                                                                        uint64_t{rq->r.count} * 8);
+        }
     }
 }
 

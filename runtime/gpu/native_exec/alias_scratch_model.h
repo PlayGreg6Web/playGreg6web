@@ -201,6 +201,63 @@ public:
         return b.entries.back().handle;
     }
 
+    // Searches all non-borrowed entries in populated buckets of class_bytes >= `min_bytes` for the
+    // first entry satisfying `match_pred(const T&)`. On match, swaps it into the borrowed prefix
+    // of its bucket, updates `last_used_frame`, increments `hits`, writes `*out_handle`, and
+    // returns true (zero allocations). Enables content-aware scratch reuse across buckets (e.g.
+    // sub-range hits inside a larger cached scratch buffer) without clobbering sibling entries.
+    template <class MatchPred>
+    bool try_borrow_matching(uint64_t min_bytes, uint64_t current_frame, MatchPred&& match_pred, T* out_handle) {
+        for (uint16_t p = 0; p < populated_count_; ++p) {
+            const uint16_t idx = populated_buckets_[p];
+            Bucket& b = buckets_[idx];
+            if (b.class_bytes < min_bytes || b.used >= b.entries.size()) continue;
+            for (size_t i = b.used; i < b.entries.size(); ++i) {
+                if (!match_pred(b.entries[i].handle)) continue;
+                if (i != b.used) std::swap(b.entries[i], b.entries[b.used]);
+                Entry& e = b.entries[b.used++];
+                e.last_used_frame = current_frame;
+                mark_borrowed(idx, b);
+                ++stats_.hits;
+                if (out_handle) *out_handle = e.handle;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Like `acquire`, but when borrowing an idle entry from the requested class (or a larger class
+    // via `borrow_larger`) prefers an entry where `!is_cached(const T&)` so a miss or twin writer
+    // does not overwrite a still-valid cached read-only scratch buffer in another slot.
+    template <class IsCachedPred, class CreateFn>
+    T acquire_prefer_uncached(uint64_t requested_bytes, uint64_t current_frame, IsCachedPred&& is_cached,
+                              CreateFn&& create_fn) {
+        const AliasScratchClass cls = alias_scratch_classify(requested_bytes);
+        if (cls.bytes == 0) {
+            return T{};
+        }
+        Bucket& b = buckets_[cls.index];
+        if (b.used < b.entries.size()) {
+            size_t pick = b.used;
+            for (size_t i = b.used; i < b.entries.size(); ++i) {
+                if (!is_cached(b.entries[i].handle)) {
+                    pick = i;
+                    break;
+                }
+            }
+            if (pick != b.used) std::swap(b.entries[pick], b.entries[b.used]);
+            Entry& e = b.entries[b.used++];
+            e.last_used_frame = current_frame;
+            mark_borrowed(cls.index, b);
+            ++stats_.hits;
+            return e.handle;
+        }
+        if (Entry* up = borrow_larger_prefer_uncached(cls, current_frame, is_cached)) {
+            return up->handle;
+        }
+        return acquire(requested_bytes, current_frame, std::forward<CreateFn>(create_fn));
+    }
+
     // Trims idle buffers according to `policy`:
     //   1. Evicts every non-borrowed entry unused for >= `policy.idle_frames`.
     //   2. If `live_bytes > policy.soft_budget_bytes`, evicts oldest non-borrowed entries
@@ -379,6 +436,44 @@ private:
         Entry& e = b.entries[b.used++];
         e.last_used_frame = current_frame;
         mark_borrowed(best, b);
+        ++stats_.hits;
+        ++stats_.upsized;
+        return &e;
+    }
+
+    template <class IsCachedPred>
+    Entry* borrow_larger_prefer_uncached(const AliasScratchClass& cls, uint64_t current_frame,
+                                         IsCachedPred&& is_cached) noexcept {
+        const uint64_t limit = cls.bytes > kAliasScratchMaxBytes / kAliasScratchUpsizeFactor
+                                   ? kAliasScratchMaxBytes
+                                   : cls.bytes * kAliasScratchUpsizeFactor;
+        uint16_t best_uncached = kAliasScratchNumClasses;
+        size_t best_uncached_i = 0;
+        uint16_t best_any = kAliasScratchNumClasses;
+        for (uint16_t p = 0; p < populated_count_; ++p) {
+            const uint16_t idx = populated_buckets_[p];
+            const Bucket& b = buckets_[idx];
+            if (idx <= cls.index || b.class_bytes > limit || b.used >= b.entries.size()) continue;
+            if (idx < best_any) best_any = idx;
+            if (idx < best_uncached) {
+                for (size_t i = b.used; i < b.entries.size(); ++i) {
+                    if (!is_cached(b.entries[i].handle)) {
+                        best_uncached = idx;
+                        best_uncached_i = i;
+                        break;
+                    }
+                }
+            }
+        }
+        const uint16_t chosen = best_uncached != kAliasScratchNumClasses ? best_uncached : best_any;
+        if (chosen == kAliasScratchNumClasses) return nullptr;
+        Bucket& b = buckets_[chosen];
+        if (best_uncached != kAliasScratchNumClasses && best_uncached_i != b.used) {
+            std::swap(b.entries[best_uncached_i], b.entries[b.used]);
+        }
+        Entry& e = b.entries[b.used++];
+        e.last_used_frame = current_frame;
+        mark_borrowed(chosen, b);
         ++stats_.hits;
         ++stats_.upsized;
         return &e;

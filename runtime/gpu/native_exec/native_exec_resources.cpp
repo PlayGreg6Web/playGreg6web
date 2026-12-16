@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_resources.cpp
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/cube_array_pack.h"
 #include "gpu/native_exec/twin_refresh_helpers.h"
 
@@ -42,6 +43,8 @@ void NativeExecutor::Impl::write_buffer(const Packet& p) {
                 std::memcpy(padded.data(), plan.data, plan.data_len);
                 queue.WriteBuffer(it->second.buffer, plan.dst_offset, padded.data(), padded.size());
             }
+            alias_scratch_contents_for(this).write_tracker().note_write(it->second.buffer.Get(), plan.dst_offset,
+                                                                        plan.copy_size);
             pending_queue_write_bytes += plan.copy_size;
             if (pending_queue_write_bytes >= kPendingUploadFlushBytes) {
                 flush_pending_queue_uploads(/*trim_after=*/true);
@@ -49,6 +52,8 @@ void NativeExecutor::Impl::write_buffer(const Packet& p) {
             return;
         }
         case WriteBufferPath::Direct: {
+            alias_scratch_contents_for(this).write_tracker().note_write(it->second.buffer.Get(), plan.dst_offset,
+                                                                        plan.data_len);
             if (plan.data_len > kMaxDirectWriteChunkBytes) {
                 for (uint64_t off = 0; off < plan.data_len; off += kMaxDirectWriteChunkBytes) {
                     const uint64_t n = std::min<uint64_t>(kMaxDirectWriteChunkBytes, plan.data_len - off);
@@ -78,6 +83,7 @@ void NativeExecutor::Impl::write_buffer(const Packet& p) {
 void NativeExecutor::Impl::destroy_resource(uint32_t id) {
     query_sets.erase(id);  // a pending command keeps its set alive until it is encoded
     if (auto it = buffers.find(id); it != buffers.end()) {
+        if (it->second.buffer) alias_scratch_contents_for(this).note_source_destroyed(it->second.buffer.Get());
         retired_buf.add(it->second.buffer, it->second.buffer ? it->second.buffer.GetSize() : 0);
         ++stats.buffers_destroyed;
         buffers.erase(it);
@@ -120,7 +126,7 @@ void NativeExecutor::Impl::destroy_resource(uint32_t id) {
     if (pass_cmds.empty()) {
         const size_t objs = retired_tex.size() + retired_buf.size() + retired_bg.size();
         const uint64_t bytes = retired_tex.bytes() + retired_buf.bytes();
-        if (bytes >= (64ull << 20) || objs >= 256) purge_retired();
+        if (bytes >= (32ull << 20) || objs >= 128) purge_retired();
     }
 }
 

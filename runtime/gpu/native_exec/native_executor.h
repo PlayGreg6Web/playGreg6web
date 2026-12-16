@@ -211,7 +211,7 @@ struct ExecutorOptions {
     // creations that outgrow the budget make a recovery impossible.
     static constexpr uint64_t kDefaultRecoveryJournalBytes = 512ull << 20;
     uint64_t recovery_journal_bytes = kDefaultRecoveryJournalBytes;
-    // With the default budget: raise it to 1/8 of the free physical memory at start (at most 2 GiB).
+    // With the default budget: scale between 256 MiB and 512 MiB from 1/16 of free physical RAM (never auto-inflating above 512 MiB).
     bool recovery_journal_auto = true;
     // Opt-in cap (--recovery-journal-cap-mb / PG6_RECOVERY_JOURNAL_CAP_MB), MiB, 0 = off (the budget above
     // is the only limit). Creations (what a recovery cannot do without) and content share the cap, and
@@ -664,9 +664,12 @@ struct ExecutorStats {
     uint64_t storage_alias_copy_bytes = 0;
     uint64_t storage_alias_shared = 0, storage_alias_shared_bytes = 0;
     uint64_t storage_alias_shareable = 0, storage_alias_shareable_bytes = 0;
-    // A copy of the same buffer range as one taken for the previous dispatch that copied (measurement only: the
-    // dispatch between them may have written the range, so it is never reused).
+    // A copy of the same buffer range as one taken for the previous dispatch that copied (only counted when a
+    // GPU copy actually ran, not on an AliasScratchContentCache hit).
     uint64_t storage_alias_repeat_prev = 0, storage_alias_repeat_prev_bytes = 0;
+    uint64_t storage_alias_cache_hits = 0, storage_alias_cache_hit_bytes = 0;
+    uint64_t storage_alias_cache_miss_cold = 0, storage_alias_cache_miss_write = 0;
+    uint64_t storage_alias_cache_miss_overlap = 0, storage_alias_cache_miss_untracked = 0;
     // Bounded storage-alias scratch pool telemetry (alias_scratch_model.h, #2419, #663).
     uint64_t alias_scratch_live_count = 0;
     uint64_t alias_scratch_live_bytes = 0;

@@ -725,6 +725,89 @@ void test_wave9f_device_integration() {
     com::set_guest_memory(nullptr);
 }
 
+// ---------------------------------------------------------------------------------------------
+// 7. Wave 11 Track 4: prior-frame soft entry/byte cap enforcement (no 21k / 1.97 GiB overrun)
+//    & 4-present cold dedicated home reclamation
+// ---------------------------------------------------------------------------------------------
+void test_wave11_prior_frame_soft_caps_and_cold_reclaim() {
+    // Pure policy predicates.
+    CHECK(!rp::can_evict_soft_home(/*present=*/5, /*last_used_present=*/5));
+    CHECK(rp::can_evict_soft_home(/*present=*/5, /*last_used_present=*/4));
+    CHECK(!rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/4, 3));
+    CHECK(!rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/3, 3));
+    CHECK(rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/2, 3));
+    static_assert(dg::Device::kStorageColdIdlePresents == 4);
+    static_assert(dg::Device::kRawRootWideBudgetBytes == (uint64_t{768u} << 20));
+    static_assert(dg::Device::kStorageRelocationHardBytes == (uint64_t{1280u} << 20));
+
+    os::set_write_tracking(true);
+    gw::reset_for_testing();
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        std::vector<uint8_t> stream;
+        dg::DeviceOptions opts;
+        opts.sink = [&](const uint8_t* data, size_t n) { stream.insert(stream.end(), data, data + n); };
+        auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        dev->initialize_guest_payload();
+
+        // Seed 256 tiny (256 B) shared entries at LRU front, then 130 x 4 MiB (520 MiB > 512 MiB)
+        // non-wide dedicated buffers all at present 0. Advance only ONE present (unsettled < 3!).
+        // A new 4 MiB dedicated miss MUST defer-destroy prior-frame dedicated homes to enforce the
+        // 512 MiB non-wide soft byte cap instead of stalling behind tiny LRU-front shared entries!
+        constexpr uint64_t k4M = uint64_t{4u} << 20;
+        const uint64_t cpu_buf = com::guest_alloc(k4M);
+        CHECK(cpu_buf != 0);
+        std::vector<uint8_t> data(k4M, 0x22u);
+        CHECK(com::write_guest(cpu_buf, data.data(), k4M));
+
+        constexpr uint64_t kTinyAliasBase = 0x800000000ull;
+        for (size_t i = 0; i < 256; ++i) {
+            const uint64_t gva = kTinyAliasBase + i * 256u;
+            dev->register_gpu_alias(gva, cpu_buf, 256u);
+            uint32_t id = 0;
+            uint64_t off = 0;
+            CHECK(dev->relocate_storage_buffer(gva, 256u, &id, &off, /*require_zero_offset=*/false));
+        }
+
+        constexpr uint64_t kDedAliasBase = 0x900000000ull;
+        for (size_t i = 0; i < 130; ++i) {
+            const uint64_t gva = kDedAliasBase + i * k4M;
+            dev->register_gpu_alias(gva, cpu_buf, k4M);
+            uint32_t id = 0;
+            uint64_t off = 0;
+            CHECK(dev->relocate_storage_buffer(gva, k4M, &id, &off, /*require_zero_offset=*/true));
+        }
+        CHECK(dev->relocated_storage_bytes() > rp::kSoftMaxBytes);
+
+        // Advance only 1 present (unsettled for in-place reuse, but safe for defer-destroy!).
+        dev->on_frame_presented();
+        const uint64_t next_gva = kDedAliasBase + 200 * k4M;
+        dev->register_gpu_alias(next_gva, cpu_buf, k4M);
+        uint32_t next_id = 0;
+        uint64_t next_off = 0;
+        CHECK(dev->relocate_storage_buffer(next_gva, k4M, &next_id, &next_off, /*require_zero_offset=*/true));
+        CHECK(dev->relocated_storage_bytes() <= rp::kSoftMaxBytes);
+
+        // Advance 4 more presents (>= kStorageColdIdlePresents == 4) and verify cold reclaim
+        // sheds idle dedicated buffers down toward kStorageColdTargetBudgetBytes (96 MiB).
+        for (int p = 0; p < 4; ++p) {
+            dev->on_frame_presented();
+        }
+        gpu::CommandEncoder reclaim_enc;
+        const size_t reclaimed1 = dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc);
+        CHECK(reclaimed1 > 0);
+        const size_t reclaimed2 = dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc);
+        CHECK(reclaimed1 + reclaimed2 >= 64);
+        CHECK(dev->relocated_storage_dedicated_bytes() <= dg::Device::kStorageColdSoftBudgetBytes);
+
+        com::guest_free(cpu_buf);
+    }
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -734,6 +817,7 @@ int main() {
     test_dedicated_fresh_zero_and_soft_byte_cap();
     test_evicted_ring_stats_and_covering_lookup();
     test_wave9f_device_integration();
+    test_wave11_prior_frame_soft_caps_and_cold_reclaim();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_reloc_thrash_and_single_encode: %d failure(s)\n", g_failures);
         return 1;

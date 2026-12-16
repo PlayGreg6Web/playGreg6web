@@ -17,7 +17,9 @@ void NativeExecutor::Impl::journal_init_budget() {
     journal_budget = options.recovery_journal_bytes;
     if (options.recovery_journal_auto && journal_budget == ExecutorOptions::kDefaultRecoveryJournalBytes) {
         const uint64_t avail = playgta6::os::available_physical_bytes();
-        journal_budget = std::clamp<uint64_t>(avail / 8, journal_budget, uint64_t{2} << 30);
+        // Browser-parity host RAM cap: never auto-inflate above kDefaultRecoveryJournalBytes (512 MiB);
+        // scale down smoothly on low-RAM machines while keeping explicit overrides untouched.
+        journal_budget = std::clamp<uint64_t>(avail / 16, uint64_t{256} << 20, journal_budget);
     }
     stats.journal_budget = journal_budget;
     journal_cap = options.recovery_journal_cap_mb << 20;
@@ -67,8 +69,9 @@ void NativeExecutor::Impl::journal_drop_content(uint32_t id, JournalRes& r) {
     r.content_bytes = 0;
 }
 
-// Room for `need` more content bytes: first the content of resources rewritten in many frames (the
-// title uploads them again after a recovery anyway), largest first. False: no room.
+// Room for `need` more content bytes: first drop resources rewritten in many frames (the title
+// uploads them again after a recovery anyway), largest first; if still over budget, drop the oldest
+// (then largest) remaining resource content while preserving all creations (shaders, pipelines, BGs).
 bool NativeExecutor::Impl::journal_make_room(uint64_t need, uint32_t keep_id) {
     if (journal_fits(need)) return true;
     std::vector<std::pair<uint64_t, uint32_t>> volatile_res;
@@ -78,6 +81,23 @@ bool NativeExecutor::Impl::journal_make_room(uint64_t need, uint32_t keep_id) {
     for (const auto& v : volatile_res) {
         if (journal_fits(need)) break;
         journal_drop_content(v.second, journal_res[v.second]);
+    }
+    if (journal_fits(need)) return true;
+    struct ColdRes {
+        uint64_t last_frame;
+        uint64_t content_bytes;
+        uint32_t id;
+    };
+    std::vector<ColdRes> cold_res;
+    for (auto& [id, r] : journal_res)
+        if (id != keep_id && !r.dropped && r.content_bytes) cold_res.push_back({r.last_frame, r.content_bytes, id});
+    std::sort(cold_res.begin(), cold_res.end(), [](const ColdRes& a, const ColdRes& b) {
+        if (a.last_frame != b.last_frame) return a.last_frame < b.last_frame;
+        return a.content_bytes > b.content_bytes;
+    });
+    for (const ColdRes& c : cold_res) {
+        if (journal_fits(need)) break;
+        journal_drop_content(c.id, journal_res[c.id]);
     }
     return journal_fits(need);
 }
