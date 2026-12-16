@@ -281,8 +281,8 @@ inline wgpu::TextureViewDescriptor cube_twin_view_desc(const TextureEntry& t, ui
                                                        const GpuTextureViewDesc& ev, uint8_t entry_dim) {
     const uint32_t s = std::max(t.geom.width, t.geom.height);
     const uint32_t mips = std::min(std::max(1u, t.geom.mips), max_mip_levels(s, s, 1u, 1u));
-    const uint32_t bm = std::min(ev.base_mip_level, mips - 1u);
-    const uint32_t mc = ev.mip_level_count ? std::min(ev.mip_level_count, mips - bm) : (mips - bm);
+    const uint32_t bm = std::min<uint32_t>(ev.base_mip_level, mips - 1u);
+    const uint32_t mc = ev.mip_level_count ? std::min<uint32_t>(ev.mip_level_count, mips - bm) : (mips - bm);
     wgpu::TextureViewDescriptor vd{};
     const uint8_t vfmt = (ev.format && srgb_sibling(target_fmt) == ev.format) ? ev.format : target_fmt;
     vd.format = wgpu_format(vfmt);
