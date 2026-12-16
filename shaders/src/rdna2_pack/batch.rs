@@ -750,6 +750,8 @@ pub(super) fn translate_blob_task(
         sample_hinted,
         storage_hinted,
         swizzle_hinted,
+        options.hint_tracker.as_deref(),
+        options.strict_hints,
     ) {
         StageTranslation::Validated(data) => {
             if let Some(max_wgsl) = options.max_wgsl_bytes

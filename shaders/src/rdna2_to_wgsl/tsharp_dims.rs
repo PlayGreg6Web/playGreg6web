@@ -737,7 +737,10 @@ pub(super) fn is_splatted_1ch_d16_store(
     if eff_mask != 0xF || vdata > 254 {
         return false;
     }
-    let (mut vals, mut clobbered) = ([None::<u32>; 2], [false; 2]);
+    let Some(vdata_hi) = checked_vgpr_reg(vdata, 1) else {
+        return false;
+    };
+    let (mut cur_reg, mut vals, mut clobbered) = ([vdata, vdata_hi], [None::<u32>; 2], [false; 2]);
     for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
         let Some(inst) = active.get(i) else { continue };
         let (writes_exec, _) = inst_write_effects(inst);
@@ -756,9 +759,8 @@ pub(super) fn is_splatted_1ch_d16_store(
         {
             let val = if *src1 == 128 { 0u32 } else { u32::MAX };
             for d in [*vdst, vdst.saturating_add(1)] {
-                if d >= vdata && d - vdata < 2 {
-                    let ch = usize::from(d - vdata);
-                    if !clobbered[ch] && vals[ch].is_none() {
+                for ch in 0..2 {
+                    if d == cur_reg[ch] && !clobbered[ch] && vals[ch].is_none() {
                         vals[ch] = Some(val);
                     }
                 }
@@ -781,11 +783,12 @@ pub(super) fn is_splatted_1ch_d16_store(
             _ => None,
         };
         if let Some((vdst, src0, literal)) = mov {
-            if vdst >= vdata && vdst - vdata < 2 {
-                let ch = usize::from(vdst - vdata);
-                if !clobbered[ch] && vals[ch].is_none() {
+            for ch in 0..2 {
+                if vdst == cur_reg[ch] && !clobbered[ch] && vals[ch].is_none() {
                     if let Some(c) = const_vmov_value(src0, literal) {
                         vals[ch] = Some(c);
+                    } else if (256..=511).contains(&src0) && literal.is_none() {
+                        cur_reg[ch] = (src0 - 256) as u8;
                     } else {
                         clobbered[ch] = true;
                     }
@@ -795,10 +798,11 @@ pub(super) fn is_splatted_1ch_d16_store(
         }
         let writes_v = |r: u8, cnt: u8, clob: &mut [bool; 2]| {
             for off in 0..cnt {
-                if let Some(d) = checked_vgpr_reg(r, off) && d >= vdata && d - vdata < 2 {
-                    let ch = usize::from(d - vdata);
-                    if vals[ch].is_none() {
-                        clob[ch] = true;
+                if let Some(d) = checked_vgpr_reg(r, off) {
+                    for ch in 0..2 {
+                        if d == cur_reg[ch] && vals[ch].is_none() {
+                            clob[ch] = true;
+                        }
                     }
                 }
             }
@@ -1076,7 +1080,11 @@ pub(super) fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<naga
             return Some(StorageFormat::R32Uint);
         }
         if ev.splatted_1ch_count == ev.store_count {
-            if ev.d16_wide_count == 0 && ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {
+            if (ev.d16_wide_count == 0 || !all_d16)
+                && ev.conflict_votes == 0
+                && ev.float_votes == 0
+                && total_int > 0
+            {
                 return Some(if ev.sint_votes > 0 && ev.uint_votes == 0 {
                     StorageFormat::R32Sint
                 } else {

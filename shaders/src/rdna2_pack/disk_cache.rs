@@ -26,7 +26,7 @@ use crate::rdna2_to_wgsl::{MrtOutputType, Rdna2TranslateOptions, SrvComponentMap
 
 use super::batch::TranslatedStageData;
 use super::disk_cache_codec::{Codec, Dec};
-use super::storage_format_hints::translate_with_all_hints;
+use super::storage_format_hints::{HintApplyTracker, translate_with_all_hints_tracked};
 
 /// Fingerprint of the translator sources this binary was built from (`shaders/build.rs`).
 pub const TRANSLATOR_FINGERPRINT: &str = env!("PG6_TRANSLATOR_FINGERPRINT");
@@ -138,12 +138,16 @@ impl ShaderDiskCache {
         sample: Option<&BTreeMap<(u32, u32), MrtOutputType>>,
         storage: Option<&BTreeMap<(u32, u32), StorageFormat>>,
         swizzle: Option<&BTreeMap<(u32, u32), SrvComponentMapping>>,
+        strict_hints: bool,
     ) -> u128 {
         let mut h = fnv128_field(FNV128_OFFSET, &FORMAT_VERSION.to_le_bytes());
         h = fnv128_field(h, self.fingerprint.as_bytes());
         h = fnv128_field(h, bytes);
         h = fnv128_field(h, format!("{options:?}").as_bytes());
-        h = fnv128_field(h, format!("{sample:?}|{storage:?}|{swizzle:?}").as_bytes());
+        h = fnv128_field(
+            h,
+            format!("{sample:?}|{storage:?}|{swizzle:?}|{strict_hints}").as_bytes(),
+        );
         h
     }
 
@@ -228,8 +232,9 @@ pub(super) fn decode_entry(buf: &[u8], key: u128) -> Option<StageTranslation> {
     d.is_empty().then_some(value)
 }
 
-/// Translate one stage through `translate_with_all_hints`, reusing the cached result when `cache`
-/// holds one for exactly these inputs.
+/// Translate one stage through `translate_with_all_hints_tracked`, reusing the cached result when
+/// `cache` holds one for exactly these inputs.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn translate_stage_cached(
     cache: Option<&ShaderDiskCache>,
     bytes: &[u8],
@@ -237,14 +242,30 @@ pub(super) fn translate_stage_cached(
     sample: Option<&BTreeMap<(u32, u32), MrtOutputType>>,
     storage: Option<&BTreeMap<(u32, u32), StorageFormat>>,
     swizzle: Option<&BTreeMap<(u32, u32), SrvComponentMapping>>,
+    tracker: Option<&HintApplyTracker>,
+    strict_hints: bool,
 ) -> StageTranslation {
-    let key = cache.map(|c| c.key(bytes, options, sample, storage, swizzle));
+    let key = cache.map(|c| c.key(bytes, options, sample, storage, swizzle, strict_hints));
     if let (Some(c), Some(k)) = (cache, key)
         && let Some(hit) = c.get(k)
     {
+        let has_any_hints = sample.is_some_and(|s| !s.is_empty())
+            || storage.is_some_and(|s| !s.is_empty())
+            || swizzle.is_some_and(|s| !s.is_empty());
+        if has_any_hints && let Some(t) = tracker {
+            t.record_cache_hit();
+        }
         return hit;
     }
-    let value = match translate_with_all_hints(bytes, options, sample, storage, swizzle) {
+    let value = match translate_with_all_hints_tracked(
+        bytes,
+        options,
+        sample,
+        storage,
+        swizzle,
+        tracker,
+        strict_hints,
+    ) {
         Ok(out) if out.naga_validated => {
             StageTranslation::Validated(Box::new(TranslatedStageData::from_output(out)))
         }

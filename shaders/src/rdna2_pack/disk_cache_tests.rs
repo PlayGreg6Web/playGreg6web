@@ -76,19 +76,19 @@ fn translator_change_misses_and_prunes_the_old_fingerprint() {
     let opts = compute_opts();
 
     let a = ShaderDiskCache::open_with_fingerprint(&root, FP_A).unwrap();
-    validated(translate_stage_cached(Some(&a), &bytes, &opts, None, None, None));
+    validated(translate_stage_cached(Some(&a), &bytes, &opts, None, None, None, None, false));
     assert_eq!(a.stats().writes, 1);
     assert!(root.join(FP_A).is_dir());
 
     let b = ShaderDiskCache::open_with_fingerprint(&root, FP_B).unwrap();
     assert!(!root.join(FP_A).exists(), "stale translator cache must be removed");
     assert_ne!(
-        a.key(&bytes, &opts, None, None, None),
-        b.key(&bytes, &opts, None, None, None)
+        a.key(&bytes, &opts, None, None, None, false),
+        b.key(&bytes, &opts, None, None, None, false)
     );
-    validated(translate_stage_cached(Some(&b), &bytes, &opts, None, None, None));
+    validated(translate_stage_cached(Some(&b), &bytes, &opts, None, None, None, None, false));
     assert_eq!((b.stats().hits, b.stats().misses), (0, 1));
-    validated(translate_stage_cached(Some(&b), &bytes, &opts, None, None, None));
+    validated(translate_stage_cached(Some(&b), &bytes, &opts, None, None, None, None, false));
     assert_eq!((b.stats().hits, b.stats().misses), (1, 1));
     let _ = fs::remove_dir_all(&root);
 }
@@ -99,19 +99,20 @@ fn hint_option_and_code_changes_change_the_key() {
     let cache = ShaderDiskCache::open_with_fingerprint(&root, FP_A).unwrap();
     let bytes = build_minimal_compute_rdna2();
     let opts = compute_opts();
-    let base = cache.key(&bytes, &opts, None, None, None);
-    assert_eq!(base, cache.key(&bytes, &opts, None, None, None));
+    let base = cache.key(&bytes, &opts, None, None, None, false);
+    assert_eq!(base, cache.key(&bytes, &opts, None, None, None, false));
+    assert_ne!(base, cache.key(&bytes, &opts, None, None, None, true));
 
     let uint: BTreeMap<(u32, u32), MrtOutputType> = [((0, 1), MrtOutputType::Uint)].into();
     let sint: BTreeMap<(u32, u32), MrtOutputType> = [((0, 1), MrtOutputType::Sint)].into();
-    let k_uint = cache.key(&bytes, &opts, Some(&uint), None, None);
-    let k_sint = cache.key(&bytes, &opts, Some(&sint), None, None);
+    let k_uint = cache.key(&bytes, &opts, Some(&uint), None, None, false);
+    let k_sint = cache.key(&bytes, &opts, Some(&sint), None, None, false);
     assert_ne!(base, k_uint);
     assert_ne!(k_uint, k_sint);
-    assert_ne!(base, cache.key(&bytes, &opts, Some(&BTreeMap::new()), None, None));
+    assert_ne!(base, cache.key(&bytes, &opts, Some(&BTreeMap::new()), None, None, false));
 
     let native = Rdna2TranslateOptions { dyn_heap: true, ..compute_opts() };
-    assert_ne!(base, cache.key(&bytes, &native, None, None, None));
+    assert_ne!(base, cache.key(&bytes, &native, None, None, None, false));
     // ROADMAP S4: IR-opt bisect settings must not share cached outputs.
     let mut no_opt = compute_opts();
     no_opt.bisect.ir_opt.disable_all = true;
@@ -119,11 +120,11 @@ fn hint_option_and_code_changes_change_the_key() {
     no_hoist.bisect.ir_opt.disabled_passes = ["ro_hoist".to_string()].into();
     let mut no_minify = compute_opts();
     no_minify.bisect.no_wgsl_minify = true;
-    let keys = [&no_opt, &no_hoist, &no_minify].map(|o| cache.key(&bytes, o, None, None, None));
+    let keys = [&no_opt, &no_hoist, &no_minify].map(|o| cache.key(&bytes, o, None, None, None, false));
     assert!(keys.iter().all(|k| *k != base) && keys[0] != keys[1] && keys[1] != keys[2]);
     let mut other = bytes.clone();
     *other.last_mut().unwrap() ^= 1;
-    assert_ne!(base, cache.key(&other, &opts, None, None, None));
+    assert_ne!(base, cache.key(&other, &opts, None, None, None, false));
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -133,8 +134,8 @@ fn corrupt_or_foreign_entries_are_misses_and_get_rewritten() {
     let cache = ShaderDiskCache::open_with_fingerprint(&root, FP_A).unwrap();
     let bytes = build_minimal_compute_rdna2();
     let opts = compute_opts();
-    let fresh = validated(translate_stage_cached(Some(&cache), &bytes, &opts, None, None, None));
-    let key = cache.key(&bytes, &opts, None, None, None);
+    let fresh = validated(translate_stage_cached(Some(&cache), &bytes, &opts, None, None, None, None, false));
+    let key = cache.key(&bytes, &opts, None, None, None, false);
     let name = format!("{key:032x}");
     let file = root.join(FP_A).join(&name[..2]).join(format!("{name}.bin"));
     let good = fs::read(&file).unwrap();
@@ -147,7 +148,7 @@ fn corrupt_or_foreign_entries_are_misses_and_get_rewritten() {
     assert!(decode_entry(&flipped, key).is_none(), "checksum mismatch");
 
     fs::write(&file, &good[..good.len() / 2]).unwrap();
-    let again = validated(translate_stage_cached(Some(&cache), &bytes, &opts, None, None, None));
+    let again = validated(translate_stage_cached(Some(&cache), &bytes, &opts, None, None, None, None, false));
     assert_eq!(format!("{again:?}"), format!("{fresh:?}"));
     assert_eq!(cache.stats().writes, 2);
     assert_eq!(fs::read(&file).unwrap(), good);
@@ -157,7 +158,7 @@ fn corrupt_or_foreign_entries_are_misses_and_get_rewritten() {
 #[test]
 fn every_reflection_field_round_trips_exactly() {
     let bytes = build_minimal_compute_rdna2();
-    let mut data = validated(translate_stage_cached(None, &bytes, &compute_opts(), None, None, None));
+    let mut data = validated(translate_stage_cached(None, &bytes, &compute_opts(), None, None, None, None, false));
 
     let cbv = CbvDwordSource {
         cbv: CbvRefSource::Table { user_sgpr: 2, table_byte_offset: 64 },

@@ -103,6 +103,8 @@ enum Command {
         strict_barriers: bool,
         /// `--strict-wgsl`: fail when any stage failed the WGSL parse/validation check (S4).
         strict_wgsl: bool,
+        /// `--strict-hints`: fail when any hinted stage fails Pass-2 validation.
+        strict_hints: bool,
         bisect: ShaderBisectOptions,
         /// `--target`: Some(true) browser, Some(false) native, None not given.
         browser_target: Option<bool>,
@@ -140,7 +142,7 @@ fn print_usage() {
         "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--json]"
     );
     eprintln!(
-        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--strict-wgsl] [--target browser|native] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--shader-cache <dir>] [--jobs <N>] [--json]"
+        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--strict-wgsl] [--strict-hints] [--target browser|native] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--shader-cache <dir>] [--jobs <N>] [--json]"
     );
     eprintln!(
         "  --best-effort skips individual failed stages, including vertex shaders that lack outputs read by a paired fragment shader (recorded as failures); strict mode lists every such pair and fails."
@@ -503,6 +505,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut best_effort = false;
             let mut strict_barriers = false;
             let mut strict_wgsl = false;
+            let mut strict_hints = false;
             let mut bisect = ShaderBisectOptions::default();
             let mut browser_target = None;
             let mut max_wgsl_bytes: Option<usize> = None;
@@ -554,6 +557,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     "--best-effort" => best_effort = true,
                     "--strict-barriers" => strict_barriers = true,
                     "--strict-wgsl" => strict_wgsl = true,
+                    "--strict-hints" => strict_hints = true,
                     "--target" => {
                         i += 1;
                         browser_target = match args.get(i).map(String::as_str) {
@@ -687,7 +691,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
             if input_dir.is_none() && manifest_path.is_none() {
                 return Err(
-                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--strict-wgsl] [--target browser|native] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--shader-cache <dir>] [--jobs <N>] [--json]"
+                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--strict-wgsl] [--strict-hints] [--target browser|native] [--no-ir-opt] [--ir-opt-disable <csv>] [--no-wgsl-minify] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--storage-format-hints <file>] [--swizzle-hints <file>] [--shader-cache <dir>] [--jobs <N>] [--json]"
                         .to_string(),
                 );
             }
@@ -704,6 +708,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 best_effort,
                 strict_barriers,
                 strict_wgsl,
+                strict_hints,
                 bisect, browser_target,
                 max_wgsl_bytes,
                 max_pack_bytes,
@@ -2426,7 +2431,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
@@ -2459,7 +2464,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
@@ -2508,7 +2513,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: true,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: Some(262_144),
                 max_pack_bytes: Some(536_870_912),
@@ -2545,7 +2550,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
@@ -2580,7 +2585,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
@@ -2616,7 +2621,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
@@ -2651,7 +2656,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
@@ -2687,7 +2692,7 @@ use playgta6_shaders::pack::{
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
                 strict_barriers: false,
-                strict_wgsl: false,
+                strict_wgsl: false, strict_hints: false,
                 bisect: ShaderBisectOptions::default(), browser_target: None,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
@@ -3692,7 +3697,7 @@ use playgta6_shaders::pack::{
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            strict_wgsl: _,
+            strict_wgsl: _, strict_hints: _,
             bisect: _, browser_target: _,
             max_wgsl_bytes,
             max_pack_bytes,
@@ -3826,7 +3831,7 @@ use playgta6_shaders::pack::{
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            strict_wgsl: _,
+            strict_wgsl: _, strict_hints: _,
             bisect: _, browser_target: _,
             max_wgsl_bytes,
             max_pack_bytes,
@@ -3987,7 +3992,7 @@ use playgta6_shaders::pack::{
             wave_mode: _,
             best_effort,
             strict_barriers: _,
-            strict_wgsl: _,
+            strict_wgsl: _, strict_hints: _,
             bisect: _, browser_target: _,
             max_wgsl_bytes,
             max_pack_bytes,
@@ -4108,7 +4113,7 @@ use playgta6_shaders::pack::{
                 wave_mode: _,
                 best_effort,
                 strict_barriers: _,
-                strict_wgsl: _,
+                strict_wgsl: _, strict_hints: _,
                 bisect: _, browser_target: _,
                 max_wgsl_bytes,
                 max_pack_bytes,
@@ -4163,10 +4168,10 @@ use playgta6_shaders::pack::{
 
     #[test]
     fn pack_rdna2_parses_strict_wgsl_and_bisect_flags() {
-        let args: Vec<String> = ["pack-rdna2", "d", "--out", "o.pack", "--strict-wgsl", "--no-ir-opt", "--ir-opt-disable", "oneshot_loop_opt,ro_hoist"]
+        let args: Vec<String> = ["pack-rdna2", "d", "--out", "o.pack", "--strict-wgsl", "--strict-hints", "--no-ir-opt", "--ir-opt-disable", "oneshot_loop_opt,ro_hoist"]
             .into_iter().map(String::from).collect();
-        let Ok(Command::PackRdna2 { strict_wgsl, bisect, .. }) = parse_args(&args) else { panic!("parse") };
-        assert!(strict_wgsl && bisect.ir_opt.disable_all);
+        let Ok(Command::PackRdna2 { strict_wgsl, strict_hints, bisect, .. }) = parse_args(&args) else { panic!("parse") };
+        assert!(strict_wgsl && strict_hints && bisect.ir_opt.disable_all);
         assert_eq!(bisect.ir_opt.disabled_passes.into_iter().collect::<Vec<_>>(), ["oneshot_loop", "ro_hoist"]);
     }
 }

@@ -267,6 +267,11 @@ pub struct Rdna2PackOptions {
     /// Per-shader disk cache (`--shader-cache <dir>`, ROADMAP B1): stages whose code, options and
     /// hints match a cached translation from this translator build skip translation.
     pub shader_cache: Option<std::sync::Arc<super::disk_cache::ShaderDiskCache>>,
+    /// `--strict-hints`: fail any stage whose Pass-2 hinted re-translation fails Naga validation
+    /// instead of falling back to Pass 1.
+    pub strict_hints: bool,
+    /// Optional shared accumulator recording Pass-2 hint match/applied/failure diagnostics.
+    pub hint_tracker: Option<std::sync::Arc<super::storage_format_hints::HintApplyTracker>>,
 }
 
 impl Rdna2PackOptions {

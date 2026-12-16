@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use naga::StorageFormat;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use playgta6_shaders::binding_pack::naga_storage_format_to_wgpu_code;
 use playgta6_shaders::convert::fnv1a_64;
 use playgta6_shaders::rdna2_pack::{
-    Rdna2BlobInput, Rdna2PackOptions, SampleTypeHints, StorageFormatHints, pack_rdna2_blobs,
-    parse_storage_format_hints, parse_storage_format_name,
+    HintApplyTracker, HintFailureSample, Rdna2BlobInput, Rdna2PackOptions, SampleTypeHints,
+    StorageFormatHints, pack_rdna2_blobs, parse_storage_format_hints, parse_storage_format_name,
+    render_hint_apply_report,
 };
 use playgta6_shaders::rdna2_to_wgsl::{
     MrtOutputType, Rdna2StageOverride, Rdna2TranslateOptions, WGPU_STORAGE_FORMAT_RGBA8_UNORM,
@@ -910,6 +912,153 @@ fn cbv_indexed_resource_heap_storage_format_hints_apply_in_pass_two_and_validate
         .collect();
     let codes: Vec<u8> = packed_uavs.iter().filter_map(|b| b.storage_format).collect();
     assert!(codes.contains(&14) && codes.contains(&40), "codes={codes:?}");
+}
+
+#[test]
+fn parses_non_core_color_storage_format_hints_losslessly_and_validates_in_pack() {
+    let non_core = [
+        ("r16float", StorageFormat::Rgba16Float, 40u8),
+        ("rg16float", StorageFormat::Rgba16Float, 40),
+        ("rg11b10ufloat", StorageFormat::Rgba16Float, 40),
+        ("rgb10a2unorm", StorageFormat::Rgba16Float, 40),
+        ("r16unorm", StorageFormat::Rgba16Float, 40),
+        ("rg16unorm", StorageFormat::Rgba16Float, 40),
+        ("rgba16unorm", StorageFormat::Rgba16Float, 40),
+        ("r16snorm", StorageFormat::Rgba16Float, 40),
+        ("rg16snorm", StorageFormat::Rgba16Float, 40),
+        ("rgba16snorm", StorageFormat::Rgba16Float, 40),
+        ("r8snorm", StorageFormat::Rgba8Snorm, 24),
+        ("rg8snorm", StorageFormat::Rgba8Snorm, 24),
+        ("r8unorm", StorageFormat::Rgba8Unorm, 22),
+        ("rg8unorm", StorageFormat::Rgba8Unorm, 22),
+        ("rgba8unorm-srgb", StorageFormat::Rgba8Unorm, 22),
+        ("bgra8unorm-srgb", StorageFormat::Bgra8Unorm, 27),
+        ("rgb10a2uint", StorageFormat::Rgba32Uint, 41),
+    ];
+    for (name, expected, expected_code) in non_core {
+        assert_eq!(parse_storage_format_name(name), Some(expected), "format {name}");
+        assert_eq!(naga_storage_format_to_wgpu_code(expected), expected_code);
+    }
+
+    // End-to-end pack with raw runtime `rg11b10ufloat` and `rgb10a2unorm` hints on a float UAV.
+    let mut words = vec![enc_sop1(0x03, 20, 4), enc_sop1(0x03, 21, 0x80)];
+    words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x20, false, false));
+    words.push(enc_vop1(0x01, 8, 242)); // v8 = 1.0
+    words.extend_from_slice(&enc_mimg_ex(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    words.push(enc_sopp(0x01, 0));
+    let bytes = words_to_bytes(&words);
+    let hash = fnv1a_64(&bytes);
+
+    let plain = pack_rdna2_blobs(
+        &[Rdna2BlobInput::new("cs_hdr.rdna2", bytes.clone())
+            .with_stage(Rdna2StageOverride::Compute)],
+        &Rdna2PackOptions::default(),
+    )
+    .expect("plain pack succeeds");
+    let uav = plain.summary.entries[0]
+        .bindings
+        .iter()
+        .find(|b| b.kind == "storage-texture")
+        .expect("UAV");
+
+    for raw_fmt in ["rg11b10ufloat", "rgb10a2unorm", "r16float", "rg16float"] {
+        let hints_json = format!(
+            r#"{{"version": 1, "hints": [{{"hash": "0x{hash:016x}", "stage": "compute", "group": {}, "binding": {}, "format": "{raw_fmt}"}}]}}"#,
+            uav.group, uav.binding
+        );
+        let storage_format_hints =
+            parse_storage_format_hints(&hints_json).expect("non-core color hint must parse");
+        let tracker = Arc::new(HintApplyTracker::new());
+        let packed = pack_rdna2_blobs(
+            &[Rdna2BlobInput::new("cs_hdr.rdna2", bytes.clone())
+                .with_stage(Rdna2StageOverride::Compute)],
+            &Rdna2PackOptions {
+                storage_format_hints,
+                strict_hints: true,
+                hint_tracker: Some(Arc::clone(&tracker)),
+                ..Rdna2PackOptions::default()
+            },
+        )
+        .expect("strict hinted pack must succeed");
+        let wgsl = &packed.entries[0].wgsl;
+        assert_wgsl_roundtrip_valid(wgsl);
+        assert!(
+            has_storage_tex_decl(wgsl, "2d", "rgba16float"),
+            "expected rgba16float for raw hint {raw_fmt}:\n{wgsl}"
+        );
+        let stats = tracker.snapshot();
+        assert_eq!(stats.stages_attempted, 1);
+        assert_eq!(stats.stages_applied, 1);
+        assert_eq!(stats.stages_failed_validation, 0);
+        assert_eq!(stats.storage_hints_matched, 1);
+    }
+}
+
+#[test]
+fn hint_apply_tracker_reports_matched_already_ok_unmatched_and_failure_warnings() {
+    let bytes = single_uav_store_program(0x1, 1, false); // statically infers r32uint
+    let hash = fnv1a_64(&bytes);
+    let plain = pack_rdna2_blobs(
+        &[Rdna2BlobInput::new("cs_track.rdna2", bytes.clone())
+            .with_stage(Rdna2StageOverride::Compute)],
+        &Rdna2PackOptions::default(),
+    )
+    .expect("plain pack succeeds");
+    let uav = plain.summary.entries[0]
+        .bindings
+        .iter()
+        .find(|b| b.kind == "storage-texture")
+        .expect("UAV");
+
+    // 1) Hint matching the already-inferred `r32uint` + an unmatched bogus binding (999)
+    let mut hints = StorageFormatHints::default();
+    hints.insert(hash, uav.group, uav.binding, StorageFormat::R32Uint);
+    hints.insert(hash, uav.group, 999, StorageFormat::Rgba16Float);
+    let tracker = Arc::new(HintApplyTracker::new());
+    pack_rdna2_blobs(
+        &[Rdna2BlobInput::new("cs_track.rdna2", bytes.clone())
+            .with_stage(Rdna2StageOverride::Compute)],
+        &Rdna2PackOptions {
+            storage_format_hints: hints,
+            strict_hints: true,
+            hint_tracker: Some(Arc::clone(&tracker)),
+            ..Rdna2PackOptions::default()
+        },
+    )
+    .expect("already-matched hint needs no Pass-2 failure");
+    let stats = tracker.snapshot();
+    assert_eq!(stats.stages_attempted, 0);
+    assert_eq!(stats.storage_hints_matched, 0);
+    assert_eq!(stats.storage_hints_already_matched, 1);
+    assert_eq!(stats.storage_hints_unmatched, 1);
+    let ok_report = render_hint_apply_report(&stats);
+    assert!(ok_report.contains("[hints] attempted=0 applied=0 partial=0 failed=0"));
+    assert!(ok_report.contains("already_ok=1 unmatched=1"));
+    assert!(!ok_report.contains("WARNING"));
+
+    // 2) Verify failure report rendering is loud and sanitized
+    tracker.record_failure(HintFailureSample {
+        hash_fnv1a64: 0x0123_4567_89ab_cdef,
+        stage: "compute".to_string(),
+        storage_slots: 2,
+        sample_slots: 1,
+        swizzle_slots: 0,
+        partial_recovered: false,
+        reason: "naga validation failed: type mismatch".to_string(),
+    });
+    tracker.record_failure(HintFailureSample {
+        hash_fnv1a64: 0xfedc_ba98_7654_3210,
+        stage: "fragment".to_string(),
+        storage_slots: 1,
+        sample_slots: 1,
+        swizzle_slots: 0,
+        partial_recovered: true,
+        reason: "combined sample hint rejected".to_string(),
+    });
+    let fail_report = render_hint_apply_report(&tracker.snapshot());
+    assert!(fail_report.contains("[hints] WARNING: 2 hinted stage(s) failed Pass-2 validation"));
+    assert!(fail_report.contains("fallback 0x0123456789abcdef (compute, storage=2 sample=1 swizzle=0)"));
+    assert!(fail_report.contains("partial 0xfedcba9876543210 (fragment, storage=1 sample=1 swizzle=0)"));
 }
 
 

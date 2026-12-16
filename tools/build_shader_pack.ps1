@@ -31,11 +31,17 @@
                `texture_*<u32|i32>` (#663). Several runs: merge them first (tools/merge_sample_type_hints.py).
                When omitted, automatically uses `work/sample_type_hints.json` if present (pass `-NoSampleTypeHints` to skip).
   -NoSampleTypeHints  skip auto-discovering `work/sample_type_hints.json` when `-SampleTypeHints` is not set.
-  -StorageFormatHints  a run's `storage_format_hints.json` (runtime-recorded storage texture UAV formats), passed to
-               `pack-rdna2 --storage-format-hints`: those slots receive their exact WebGPU `StorageFormat` instead of
-               defaulting to `rgba8unorm`. When omitted, automatically uses `work/storage_format_hints.json` if present
-               (pass `-NoStorageFormatHints` to skip).
+  -StorageFormatHints  one or more `storage_format_hints.json` files or native run directories (runtime-recorded storage
+               texture UAV formats), passed to `pack-rdna2 --storage-format-hints`: those slots receive their exact
+               WebGPU `StorageFormat` instead of defaulting to `rgba8unorm`. When multiple files or any directory are
+               provided, `tools/merge_storage_format_hints.py` merges them into `<OutDir>\parts\storage_format_hints.merged.json`
+               (latest-wins per `(hash, group, binding)`, lossless core format normalization). You can also run
+               `python tools/merge_storage_format_hints.py work/storage_format_hints.json work/native-boot/runs/... -o work/storage_format_hints.json`
+               standalone to refresh the shared hints file (kept gitignored under `work/`). When omitted, automatically
+               uses `work/storage_format_hints.json` if present (pass `-NoStorageFormatHints` to skip).
   -NoStorageFormatHints  skip auto-discovering `work/storage_format_hints.json` when `-StorageFormatHints` is not set.
+  -StrictHints  `pack-rdna2 --strict-hints`: fail the build when any stage with matching sample-type or storage-format
+               hints fails hinted Pass-2 translation/validation instead of falling back to the unhinted stage.
   -ShaderCache  per-shader translation cache directory, passed to `pack-rdna2 --shader-cache` (ROADMAP B1). Default:
                $env:PLAYGTA6_SHADER_CACHE, else work/shader_cache. A stage whose code, translate options and hints match a
                cached result from the same translator sources is not translated again, so an unchanged full rebuild skips
@@ -83,8 +89,9 @@ param(
     [string[]]$FromReport = @(),
     [string]$SampleTypeHints = "",
     [switch]$NoSampleTypeHints,
-    [string]$StorageFormatHints = "",
+    [string[]]$StorageFormatHints = @(),
     [switch]$NoStorageFormatHints,
+    [switch]$StrictHints,
     [string]$ShaderCache = "",
     [switch]$NoShaderCache,
     [int]$Jobs = 0,
@@ -123,15 +130,22 @@ if ($SampleTypeHints) {
         Write-Host "[pack] auto-using work/sample_type_hints.json"
     }
 }
-if ($StorageFormatHints) {
-    if (-not (Test-Path -LiteralPath $StorageFormatHints -PathType Leaf)) { throw "-StorageFormatHints not found: $StorageFormatHints" }
+$resolvedStorageFormatHintInputs = @()
+if ($StorageFormatHints.Count -gt 0) {
+    foreach ($sh in $StorageFormatHints) {
+        if (-not (Test-Path -LiteralPath $sh)) { throw "-StorageFormatHints input not found: $sh" }
+        $resolvedStorageFormatHintInputs += [IO.Path]::GetFullPath($sh)
+    }
 } elseif (-not $NoStorageFormatHints) {
     $autoStorageHints = Join-Path $repo "work/storage_format_hints.json"
     if (Test-Path -LiteralPath $autoStorageHints -PathType Leaf) {
-        $StorageFormatHints = $autoStorageHints
+        $resolvedStorageFormatHintInputs = @([IO.Path]::GetFullPath($autoStorageHints))
         Write-Host "[pack] auto-using work/storage_format_hints.json"
     }
 }
+$needsStorageHintsMerge = ($resolvedStorageFormatHintInputs.Count -gt 1) -or (
+    ($resolvedStorageFormatHintInputs.Count -eq 1) -and (Test-Path -LiteralPath $resolvedStorageFormatHintInputs[0] -PathType Container)
+)
 $resolvedPrewarmLists = @()
 foreach ($l in $PrewarmList) {
     if (-not (Test-Path -LiteralPath $l -PathType Leaf)) { throw "-PrewarmList not found: $l" }
@@ -173,7 +187,13 @@ if ($FromReport.Count -gt 0) {
 }
 $onlyHashesArgs = if ($resolvedOnlyHashesFile) { @("--only-hashes-file", "`"$resolvedOnlyHashesFile`"") } else { @() }
 $sampleTypeArgs = if ($SampleTypeHints) { @("--sample-type-hints", "`"$([IO.Path]::GetFullPath($SampleTypeHints))`"") } else { @() }
-$storageFormatArgs = if ($StorageFormatHints) { @("--storage-format-hints", "`"$([IO.Path]::GetFullPath($StorageFormatHints))`"") } else { @() }
+$resolvedStorageFormatHintsFile = ""
+if ($needsStorageHintsMerge) {
+    $resolvedStorageFormatHintsFile = Join-Path $parts "storage_format_hints.merged.json"
+} elseif ($resolvedStorageFormatHintInputs.Count -eq 1) {
+    $resolvedStorageFormatHintsFile = $resolvedStorageFormatHintInputs[0]
+}
+$storageFormatArgs = if ($resolvedStorageFormatHintsFile) { @("--storage-format-hints", "`"$resolvedStorageFormatHintsFile`"") } else { @() }
 # Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
 # pack on one such pair; --best-effort records those stages as failures and packs the rest.
 $bisectArgs = @()
@@ -181,6 +201,7 @@ if ($NoIrOpt) { $bisectArgs += "--no-ir-opt" }
 if ($IrOptDisable) { $bisectArgs += @("--ir-opt-disable", $IrOptDisable) }
 if ($NoWgslMinify) { $bisectArgs += "--no-wgsl-minify" }
 if ($StrictWgsl) { $bisectArgs += "--strict-wgsl" }
+if ($StrictHints) { $bisectArgs += "--strict-hints" }
 $manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
 
 function Get-BuildInfo([string]$Status, [string]$Final) {
@@ -196,8 +217,9 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         manifest = $(if ($Manifest) { [IO.Path]::GetFullPath($Manifest) } else { $null })
         only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
         from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
+        storage_format_hints = @($resolvedStorageFormatHintInputs)
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_ -ErrorAction Stop; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); shader_cache = [bool]$ShaderCache; prewarm_list = [bool]($resolvedPrewarmLists.Count + $resolvedPrewarmProfiles.Count); no_ir_opt = [bool]$NoIrOpt; ir_opt_disable = $(if ($IrOptDisable) { $IrOptDisable } else { $null }); no_wgsl_minify = [bool]$NoWgslMinify; strict_wgsl = [bool]$StrictWgsl }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify; target = $Target.ToLowerInvariant(); shader_cache = [bool]$ShaderCache; prewarm_list = [bool]($resolvedPrewarmLists.Count + $resolvedPrewarmProfiles.Count); no_ir_opt = [bool]$NoIrOpt; ir_opt_disable = $(if ($IrOptDisable) { $IrOptDisable } else { $null }); no_wgsl_minify = [bool]$NoWgslMinify; strict_wgsl = [bool]$StrictWgsl; strict_hints = [bool]$StrictHints }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
         wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
@@ -220,6 +242,10 @@ try {
         if ($FromReport.Count -gt 0) {
             $extractArgsText = ($extractInputs | ForEach-Object { '"' + $_ + '"' }) -join ' '
             Write-Host "[dry-run] python tools/extract_active_shader_hashes.py $extractArgsText --out `"$resolvedOnlyHashesFile`""
+        }
+        if ($needsStorageHintsMerge) {
+            $mergeHintArgsText = ($resolvedStorageFormatHintInputs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+            Write-Host "[dry-run] python tools/merge_storage_format_hints.py $mergeHintArgsText --out `"$resolvedStorageFormatHintsFile`""
         }
         Write-Host "[dry-run] cargo $($cargoArgs -join ' ') > $summary"
         Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --verify-pack $pack"
@@ -253,13 +279,17 @@ try {
         & python tools/extract_active_shader_hashes.py @extractInputs --out $resolvedOnlyHashesFile
         if ($LASTEXITCODE -ne 0) { throw "extract_active_shader_hashes failed (exit $LASTEXITCODE)" }
     }
+    if ($needsStorageHintsMerge) {
+        & python tools/merge_storage_format_hints.py @resolvedStorageFormatHintInputs --out $resolvedStorageFormatHintsFile
+        if ($LASTEXITCODE -ne 0) { throw "merge_storage_format_hints failed (exit $LASTEXITCODE)" }
+    }
     # Below-normal priority and no start while a perf boot holds the boot lock (tools/build_yield.py).
     # stderr (cargo, the [wgsl-check] report, errors) goes to parts\pack-stderr.log: a child of Start-Process writes past a
     # caller's *> redirect, so the report lines are echoed from the file.
     $packStderr = Join-Path $parts "pack-stderr.log"
     $p = Start-Process -FilePath "python" -ArgumentList (@("`"$(Join-Path $PSScriptRoot "build_yield.py")`"", "run", "--", "cargo") + $cargoArgs) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary -RedirectStandardError $packStderr
     $packLines = @(Get-Content -LiteralPath $packStderr -ErrorAction SilentlyContinue)
-    $packLines | Where-Object { $_ -match '^(\[wgsl-check\]|\[shader-cache\]|error)' } | ForEach-Object { Write-Host $_ }
+    $packLines | Where-Object { $_ -match '^(\[wgsl-check\]|\[shader-cache\]|\[hints\]|error)' } | ForEach-Object { Write-Host $_ }
     if ($p.ExitCode -ne 0) { $packLines | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }; throw "pack-rdna2 failed (exit $($p.ExitCode)); stderr: $packStderr" }
     & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --verify-pack $pack
     if ($LASTEXITCODE -ne 0) { throw "stage_reflection_sidecar failed (exit $LASTEXITCODE)" }

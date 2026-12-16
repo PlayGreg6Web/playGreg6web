@@ -784,3 +784,48 @@ fn cross_block_sw_rgb9e5_pack_splat_infers_r32uint() {
     words.push(enc_sopp(0x01, 0));
     translate_and_expect_uav(&words, BTreeMap::new(), StorageFormat::R32Uint, "r32uint");
 }
+
+#[test]
+fn mixed_d32_uint_splat_and_d16_const_clear_infers_r32uint_while_d16_only_stays_conservative() {
+    // Mirrors `0x15f60c5d90b7fed2` (SSR ray-metadata `r16uint` UAV): one branch stores a
+    // `d16=false` pure-Uint splatted index (`v8..v11 = v_add_nc_u32`), while an early-out
+    // clear path stores a `d16=true` constant sentinel (`v_mov_b32 -1` / `0xFFFF_FFFF`) with
+    // `dmask=0xF`. Because at least one store is `d16=false`, every store is a 1-channel splat,
+    // and there are zero float/conflict votes, static inference resolves `r32uint` losslessly.
+    let mut mixed = uav_preamble();
+    mixed.push(enc_sopc(0x06, 0, 128)); // s_cmp_eq_u32 s0, 0
+    let cbr_idx = mixed.len();
+    mixed.push(0); // s_cbranch_scc0 CLEAR
+    // Branch 1: d16=false pure-Uint splat store
+    mixed.push(enc_vop2(0x25, 8, 128 + 5, 0)); // v_add_nc_u32 v8, 5, v0
+    mixed.push(enc_vop1(0x01, 9, 256 + 8));
+    mixed.push(enc_vop1(0x01, 10, 256 + 8));
+    mixed.push(enc_vop1(0x01, 11, 256 + 8));
+    mixed.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    let br_idx = mixed.len();
+    mixed.push(0); // s_branch END
+    // Branch 2: d16=true constant splat clear (0xFFFF_FFFF)
+    let clear_idx = mixed.len();
+    mixed.push(enc_vop1(0x01, 8, 193)); // v_mov_b32 v8, -1
+    mixed.push(enc_vop1(0x01, 9, 256 + 8));
+    mixed.push(enc_vop1(0x01, 10, 256 + 8));
+    mixed.push(enc_vop1(0x01, 11, 256 + 8));
+    mixed.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, true));
+    let end_idx = mixed.len();
+    mixed[cbr_idx] = enc_sopp(0x04, ((clear_idx as isize - cbr_idx as isize - 1) as i16) as u16);
+    mixed[br_idx] = enc_sopp(0x02, ((end_idx as isize - br_idx as isize - 1) as i16) as u16);
+    mixed.push(enc_sopp(0x01, 0));
+    let wgsl = translate_and_expect_uav(&mixed, BTreeMap::new(), StorageFormat::R32Uint, "r32uint");
+    assert!(wgsl.contains("vec4<u32>("), "WGSL:\n{wgsl}");
+
+    // Pure `d16=true` splat (no `d16=false` store at all) must stay conservative `rgba8unorm`
+    // because packed 16-bit splats could be half-float/unorm without a `d16=false` integer witness.
+    let mut d16_only = uav_preamble();
+    d16_only.push(enc_vop2(0x25, 8, 128 + 5, 0));
+    d16_only.push(enc_vop1(0x01, 9, 256 + 8));
+    d16_only.push(enc_vop1(0x01, 10, 256 + 8));
+    d16_only.push(enc_vop1(0x01, 11, 256 + 8));
+    d16_only.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, true));
+    d16_only.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&d16_only, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+}

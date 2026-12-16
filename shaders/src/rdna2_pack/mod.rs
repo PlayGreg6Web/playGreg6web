@@ -50,8 +50,9 @@ pub use self::sample_type_hints::{
     SampleTypeHints, load_sample_type_hints_file, parse_sample_type_hints,
 };
 pub use self::storage_format_hints::{
+    HintApplyStats, HintApplyTracker, HintFailureSample, MAX_HINT_FAILURE_SAMPLES,
     StorageFormatHints, load_storage_format_hints_file, parse_storage_format_hints,
-    parse_storage_format_name,
+    parse_storage_format_name, render_hint_apply_report,
 };
 pub use self::swizzle_hints::{
     SrvSwizzleHints, load_swizzle_hints_file, parse_swizzle_hints_json,
