@@ -6321,7 +6321,7 @@ void test_bind_group_binding_fit(NativeExecutor& ex) {
     gpu::CommandEncoder setup;
     setup.create_buffer(9500, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 128 * 1024);
     emit(setup, GpuOpcode::CreateTexture2,
-         bytes_of(texture2(9501, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 7)));  // r16uint
+         bytes_of(texture2(9501, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 7)));  // r16uint (no float bitcast twin)
     std::vector<uint8_t> bgl;
     const GpuBindGroupLayoutEntry u = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 0);
     const GpuBindGroupLayoutEntry t = layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 2);

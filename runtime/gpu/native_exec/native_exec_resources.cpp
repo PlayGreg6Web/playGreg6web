@@ -130,6 +130,7 @@ void NativeExecutor::Impl::retire_texture(const TextureEntry& t) {
     retired_tex.add(t.float_depth_twin.tex, tex_bytes(t.float_depth_twin.tex));
     retired_tex.add(t.rgb9e5_twin.tex, tex_bytes(t.rgb9e5_twin.tex));
     retired_tex.add(t.bitcast_twin.tex, tex_bytes(t.bitcast_twin.tex));
+    for (const auto& eb : t.extra_bitcast_twins) retired_tex.add(eb.slot.tex, tex_bytes(eb.slot.tex));
 }
 
 // Drops the view_meta / bg_infos entries of destroyed objects. Only between frames (no recorded pass
@@ -1102,7 +1103,9 @@ void NativeExecutor::Impl::refresh_rgb9e5_twins(wgpu::CommandEncoder& enc, Encod
 // Lossless same-bpp bit-exact reinterpret twin (rgba8uint -> rgba8unorm, float/unorm -> uint/sint)
 // refreshed via CopyTextureToBuffer + CopyBufferToTexture (standard WebGPU 1.0, zero shaders).
 wgpu::Texture NativeExecutor::Impl::bitcast_twin(uint32_t id, TextureEntry& t, uint8_t target_format) {
-    if (t.bitcast_twin.tex) return t.bitcast_twin_fmt == target_format ? t.bitcast_twin.tex : nullptr;
+    if (t.bitcast_twin.tex && t.bitcast_twin_fmt == target_format) return t.bitcast_twin.tex;
+    for (const auto& eb : t.extra_bitcast_twins)
+        if (eb.fmt == target_format && eb.slot.tex) return eb.slot.tex;
     if (!target_format || t.sample_count != 1 || t.geom.dimension == 0) return nullptr;
     if (format_info(t.geom.format).bytes != format_info(target_format).bytes) return nullptr;
     wgpu::TextureDescriptor td{};
@@ -1111,14 +1114,18 @@ wgpu::Texture NativeExecutor::Impl::bitcast_twin(uint32_t id, TextureEntry& t, u
     td.format = wgpu_format(target_format);
     td.mipLevelCount = t.geom.mips;
     td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::CopySrc;
-    t.bitcast_twin.tex = device.CreateTexture(&td);
-    if (t.bitcast_twin.tex) {
+    wgpu::Texture tex = device.CreateTexture(&td);
+    if (!tex) return nullptr;
+    if (!t.bitcast_twin.tex) {
+        t.bitcast_twin = {tex, 0};
         t.bitcast_twin_fmt = target_format;
-        t.bitcast_twin.gen = 0;
-        bitcast_twin_sources.insert(id);
-        ++stats.bitcast_twins_created;
+    } else {
+        t.extra_bitcast_twins.push_back(TextureEntry::ExtraBitcastTwin{target_format, TwinSlot{tex, 0}});
+        t.bitcast_twin.gen = 0;  // ensure dispatch_needs_stale_twin_refresh sees stale extra twin
     }
-    return t.bitcast_twin.tex;
+    bitcast_twin_sources.insert(id);
+    ++stats.bitcast_twins_created;
+    return tex;
 }
 
 void NativeExecutor::Impl::refresh_bitcast_twins(wgpu::CommandEncoder& enc) {
@@ -1127,7 +1134,12 @@ void NativeExecutor::Impl::refresh_bitcast_twins(wgpu::CommandEncoder& enc) {
         if (tit == textures.end()) { sit = bitcast_twin_sources.erase(sit); continue; }
         ++sit;
         TextureEntry& t = tit->second;
-        if (!t.bitcast_twin.tex || t.bitcast_twin.gen == t.depth_gen) continue;
+        TwinSlot* stale[8];
+        size_t stale_n = 0;
+        if (t.bitcast_twin.tex && t.bitcast_twin.gen != t.depth_gen) stale[stale_n++] = &t.bitcast_twin;
+        for (auto& eb : t.extra_bitcast_twins)
+            if (eb.slot.tex && eb.slot.gen != t.depth_gen && stale_n < 8) stale[stale_n++] = &eb.slot;
+        if (stale_n == 0) continue;
         const uint32_t bpp = format_info(t.geom.format).bytes;
         if (bpp == 0) continue;
         const bool vol = t.geom.dimension == 2;
@@ -1155,14 +1167,15 @@ void NativeExecutor::Impl::refresh_bitcast_twins(wgpu::CommandEncoder& enc) {
             for (uint32_t l = 0; l < slices; ++l) {
                 wgpu::TexelCopyTextureInfo src{};
                 src.texture = t.texture; src.mipLevel = m; src.origin = {0, 0, l};
-                wgpu::TexelCopyTextureInfo dst{};
-                dst.texture = t.bitcast_twin.tex; dst.mipLevel = m; dst.origin = {0, 0, l};
                 enc.CopyTextureToBuffer(&src, &bi, &ext);
-                enc.CopyBufferToTexture(&bi, &dst, &ext);
+                for (size_t si = 0; si < stale_n; ++si) {
+                    wgpu::TexelCopyTextureInfo dst{};
+                    dst.texture = stale[si]->tex; dst.mipLevel = m; dst.origin = {0, 0, l};
+                    enc.CopyBufferToTexture(&bi, &dst, &ext);
+                }
             }
         }
-        t.bitcast_twin.gen = t.depth_gen;
-        ++stats.bitcast_twin_copies;
+        for (size_t si = 0; si < stale_n; ++si) { stale[si]->gen = t.depth_gen; ++stats.bitcast_twin_copies; }
     }
 }
 

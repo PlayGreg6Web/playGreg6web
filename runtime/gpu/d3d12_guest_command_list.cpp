@@ -4986,41 +4986,37 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
     rtv_handles_.assign(expanded_rtvs.begin(), expanded_rtvs.begin() + count);
     dsv_handle_ = next_dsv;
 
-    // Update bound RT/DSV extents and active DSV metadata for viewport/scissor clamping and depth-twin sync.
-    const uint32_t prev_rt_w = aux.rt_width;
-    const uint32_t prev_rt_h = aux.rt_height;
-    uint32_t min_w = UINT32_MAX;
-    uint32_t min_h = UINT32_MAX;
-    auto accumulate_resolved = [&](const d3d::ResolvedDescriptor& res) -> const d3d::ViewDescriptor* {
-        if (res.heap == nullptr) {
-            return nullptr;
-        }
+    // Update bound RT/DSV extents (prefer color RTs over smaller DSV for viewport/scissor clamping) and DSV metadata.
+    const uint32_t prev_rt_w = aux.rt_width, prev_rt_h = aux.rt_height;
+    uint32_t color_min_w = UINT32_MAX, color_min_h = UINT32_MAX, dsv_w = 0u, dsv_h = 0u;
+    auto resolve_extent = [&](const d3d::ResolvedDescriptor& res, uint32_t* ow, uint32_t* oh) -> const d3d::ViewDescriptor* {
+        if (res.heap == nullptr) return nullptr;
         const d3d::ViewDescriptor* v = res.heap->view(res.index);
-        if (v == nullptr || v->resource_id == 0) {
-            return nullptr;
-        }
+        if (v == nullptr || v->resource_id == 0) return nullptr;
         bridge::TextureInfo ti{};
         if (device_->state_bridge().texture_info(v->resource_id, &ti)) {
-            const uint32_t mw = std::max<uint32_t>(1u, ti.width >> v->first_mip);
-            const uint32_t mh = std::max<uint32_t>(1u, ti.height >> v->first_mip);
-            min_w = std::min(min_w, mw);
-            min_h = std::min(min_h, mh);
+            *ow = std::max<uint32_t>(1u, ti.width >> v->first_mip);
+            *oh = std::max<uint32_t>(1u, ti.height >> v->first_mip);
         }
         return v;
     };
     for (uint32_t i = 0; i < count; ++i) {
-        accumulate_resolved(resolved_rtvs[i]);
+        uint32_t mw = 0u, mh = 0u;
+        if (resolve_extent(resolved_rtvs[i], &mw, &mh) != nullptr && mw != 0u && mh != 0u) {
+            color_min_w = std::min(color_min_w, mw);
+            color_min_h = std::min(color_min_h, mh);
+        }
     }
     aux.bound_dsv = {};
-    if (const d3d::ViewDescriptor* dv = accumulate_resolved(resolved_dsv); dv != nullptr) {
+    if (const d3d::ViewDescriptor* dv = resolve_extent(resolved_dsv, &dsv_w, &dsv_h); dv != nullptr) {
         aux.bound_dsv.resource_id = dv->resource_id;
         aux.bound_dsv.mip = dv->first_mip;
         aux.bound_dsv.base_layer = dv->first_array_slice;
         aux.bound_dsv.layer_count = dv->array_size != 0 ? dv->array_size : 1u;
         aux.bound_dsv.depth_read_only = (dv->flags & 0x1u) != 0u;  // D3D12_DSV_FLAG_READ_ONLY_DEPTH
     }
-    aux.rt_width = (min_w != UINT32_MAX) ? min_w : 0u;
-    aux.rt_height = (min_h != UINT32_MAX) ? min_h : 0u;
+    aux.rt_width = (color_min_w != UINT32_MAX) ? color_min_w : dsv_w;
+    aux.rt_height = (color_min_h != UINT32_MAX) ? color_min_h : dsv_h;
 
     aux.om_cache.valid = can_cache;
     aux.om_cache.rtv_count = count;

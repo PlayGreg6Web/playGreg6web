@@ -20,6 +20,8 @@ struct NativeExecutor::Impl::Encoder {
         wgpu::Texture proxy, real;
         uint32_t mip = 0, layer = 0, w = 0, h = 0;
         bool store = true;
+        bool is_depth = false;
+        uint8_t fmt = 0;
     };
     std::vector<AttachmentProxy> proxies;
     bool proxy_reload = false;

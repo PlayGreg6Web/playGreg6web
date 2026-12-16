@@ -219,6 +219,58 @@ fn fs_main(@location(0) uv: vec2<f32>,
     CHECK(!analyze_interstage_mismatch(patched_io, fs_io).needs_patch());
 }
 
+void test_f16_interp_header_and_wrapper() {
+    const std::string vs = R"(
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) a0: vec4<f32>,
+    @location(1) a1: vec4<u32>,
+}
+@vertex
+fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
+    var o: VsOut;
+    o.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    o.a0 = vec4<f32>(1.0, bitcast<f32>(pack2x16float(vec2<f32>(0.25, 0.75))), bitcast<f32>(pack2x16float(vec2<f32>(0.0, 0.5))), 1.0);
+    o.a1 = vec4<u32>(pack2x16float(vec2<f32>(0.1, 0.9)), 0u, 0u, 0u);
+    return o;
+}
+)";
+    const std::string fs = R"(
+// Translated from AMD RDNA2
+// hash: 0x1234 | stage: fragment
+// pg6_f16_interp: 0.y=0.y.lo,0.z=0.z.hi,2.x=0.y.hi,2.y=1.x.hi,2.z=5.w.lo
+struct FragIn {
+    @location(0) attr_0_: vec4<f32>,
+    @location(2) attr_2_: vec4<f32>,
+}
+@fragment
+fn fs_main(in: FragIn) -> @location(0) vec4<f32> {
+    return in.attr_0_ + in.attr_2_;
+}
+)";
+    const StageIoSummary vs_io = extract_stage_io_summary(vs, true, "vs_main");
+    const StageIoSummary fs_io = extract_stage_io_summary(fs, false, "fs_main");
+    CHECK(fs_io.valid && fs_io.f16_interp.size() == 5);
+    CHECK(fs_io.f16_interp[0].dst_loc == 0 && fs_io.f16_interp[0].dst_ch == 1 && !fs_io.f16_interp[0].is_hi);
+    CHECK(fs_io.f16_interp[1].dst_loc == 0 && fs_io.f16_interp[1].dst_ch == 2 && fs_io.f16_interp[1].is_hi);
+    CHECK(fs_io.f16_interp[2].dst_loc == 2 && fs_io.f16_interp[2].dst_ch == 0 && fs_io.f16_interp[2].src_loc == 0 &&
+          fs_io.f16_interp[2].src_ch == 1 && fs_io.f16_interp[2].is_hi);
+
+    const InterstageAnalysis an = analyze_interstage_mismatch(vs_io, fs_io);
+    CHECK(an.needs_patch() && an.has_f16_interp);
+    CHECK(an.patch_signature.find("f16:0.y=0.y.lo,0.z=0.z.hi,2.x=0.y.hi,2.y=1.x.hi,2.z=5.w.lo") != std::string::npos);
+
+    const auto patched = patch_vertex_wgsl_for_interstage(vs, "vs_main", fs_io, an);
+    CHECK(patched.has_value());
+    CHECK(patched->find("fn _pg6_orig_vs_main") != std::string::npos);
+    CHECK(patched->find("_pg6_out.a0.y = unpack2x16float(bitcast<u32>(_pg6_raw.a0.y)).x;") != std::string::npos);
+    CHECK(patched->find("_pg6_out.a0.z = unpack2x16float(bitcast<u32>(_pg6_raw.a0.z)).y;") != std::string::npos);
+    CHECK(patched->find("_pg6_out._pg6_link_loc_2.x = unpack2x16float(bitcast<u32>(_pg6_raw.a0.y)).y;") !=
+          std::string::npos);
+    CHECK(patched->find("_pg6_out._pg6_link_loc_2.y = unpack2x16float(_pg6_raw.a1.x).y;") != std::string::npos);
+    CHECK(patched->find("_pg6_out._pg6_link_loc_2.z = 0.0;") != std::string::npos);
+}
+
 void test_reflection_interstage_stage_count() {
     ReflectionRegistry reg;
     CHECK(reg.interstage_stage_count() == 0);
@@ -240,6 +292,7 @@ int main() {
     test_in_place_struct_no_trailing_comma_and_interpolate_fix();
     test_direct_position_return_uses_wrapper();
     test_positional_constructor_and_type_adapter_wrapper();
+    test_f16_interp_header_and_wrapper();
     test_reflection_interstage_stage_count();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

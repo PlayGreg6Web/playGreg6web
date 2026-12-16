@@ -821,10 +821,10 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
                            (integer_sample_type_mismatch(le->subtype, tex_format) ||
                             cross_type_view_needs_bitcast_twin(t.geom.format, ev.format))) {
                     const uint8_t bt_fmt = bitcast_twin_target_format(t.geom.format, le->subtype, ev.format, features.float32_filterable);
-                    if (bt_fmt && bitcast_twin(e.resource_id, t, bt_fmt)) {
+                    if (wgpu::Texture bt = bt_fmt ? bitcast_twin(e.resource_id, t, bt_fmt) : nullptr) {
                         const wgpu::TextureViewDescriptor vd2 =
                             twin_view_desc(t, wgpu_format(bt_fmt), ev, "bitcast twin view");
-                        pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 3u, t.bitcast_twin.tex, vd2);
+                        pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount) + 3u, bt, vd2);
                         have = static_cast<bool>(pe.view);
                         if (have) {
                             rec_real = true; rec_format = bt_fmt; rh.view = pe.view;

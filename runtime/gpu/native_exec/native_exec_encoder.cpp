@@ -3,7 +3,141 @@
 
 namespace playgta6::gpu::native_exec {
 
+bool NativeExecutor::Impl::ds_proxyable(const BeginPassCmd& b) const {
+    if (!b.has_ds || b.ds.texture_id == 0 || !format_is_depth(b.ds_fmt)) return false;
+    auto it = textures.find(b.ds.texture_id);
+    if (it == textures.end()) return false;
+    const TextureEntry& t = it->second;
+    return t.geom.dimension == 1 && t.sample_count == 1 && (t.usage & 0x4u) != 0;  // TextureBinding
+}
+
+wgpu::RenderPipeline NativeExecutor::Impl::depth_proxy_blit_pipeline(uint8_t fmt) {
+    if (auto it = att_ds_blit_pipes.find(fmt); it != att_ds_blit_pipes.end()) return it->second;
+    if (!att_ds_blit_mod) {
+        static constexpr const char kWgsl[] = R"(
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32(i & 2u) * 2.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+@group(0) @binding(0) var dtex: texture_depth_2d;
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    return textureLoad(dtex, vec2<i32>(pos.xy), 0);
+}
+)";
+        att_ds_blit_mod = make_module(kWgsl);
+    }
+    if (!att_ds_blit_bgl) {
+        wgpu::BindGroupLayoutEntry le{};
+        le.binding = 0;
+        le.visibility = wgpu::ShaderStage::Fragment;
+        le.texture.sampleType = wgpu::TextureSampleType::Depth;
+        le.texture.viewDimension = wgpu::TextureViewDimension::e2D;
+        wgpu::BindGroupLayoutDescriptor bld{};
+        bld.entryCount = 1;
+        bld.entries = &le;
+        att_ds_blit_bgl = device.CreateBindGroupLayout(&bld);
+    }
+    if (!att_ds_blit_mod || !att_ds_blit_bgl) return nullptr;
+    wgpu::PipelineLayoutDescriptor pld{};
+    pld.bindGroupLayoutCount = 1;
+    pld.bindGroupLayouts = &att_ds_blit_bgl;
+    wgpu::PipelineLayout pl = device.CreatePipelineLayout(&pld);
+    wgpu::FragmentState fs{};
+    fs.module = att_ds_blit_mod;
+    fs.entryPoint = {"fs", 2};
+    wgpu::DepthStencilState ds{};
+    ds.format = wgpu_format(fmt);
+    ds.depthWriteEnabled = wgpu::OptionalBool::True;
+    ds.depthCompare = wgpu::CompareFunction::Always;
+    ds.stencilReadMask = 0;
+    ds.stencilWriteMask = 0;
+    wgpu::RenderPipelineDescriptor rd{};
+    rd.layout = pl;
+    rd.vertex.module = att_ds_blit_mod;
+    rd.vertex.entryPoint = {"vs", 2};
+    rd.primitive.topology = wgpu::PrimitiveTopology::TriangleList;
+    rd.primitive.cullMode = wgpu::CullMode::None;
+    rd.fragment = &fs;
+    rd.depthStencil = &ds;
+    wgpu::RenderPipeline pipe = device.CreateRenderPipeline(&rd);
+    if (pipe) att_ds_blit_pipes.emplace(fmt, pipe);
+    return pipe;
+}
+
+wgpu::TextureView NativeExecutor::Impl::setup_depth_proxy(Encoder& e, const BeginPassCmd& b,
+                                                          const AttachmentProxyPlan& plan) {
+    auto it = textures.find(b.ds.texture_id);
+    if (it == textures.end()) return b.ds_view;
+    const TextureEntry& t = it->second;
+    wgpu::TextureView pv;
+    wgpu::Texture pt = attachment_proxy(t.geom.format, b.ds_fmt, kGpuMaxColorAttachments, plan.pass, &pv);
+    if (!pt || !pv) return b.ds_view;
+    Encoder::AttachmentProxy px;
+    px.proxy = pt;
+    px.real = t.texture;
+    px.mip = b.ds.view.base_mip_level;
+    px.layer = b.ds.view.base_array_layer;
+    px.w = b.ds_size.width;
+    px.h = b.ds_size.height;
+    px.store = !b.ds.depth_read_only && b.ds.depth_store_op == 1;
+    px.is_depth = true;
+    px.fmt = b.ds_fmt ? b.ds_fmt : t.geom.format;
+    if (b.ds.depth_read_only || b.ds.depth_load_op == 1) e.proxy_copy(px, false);
+    e.proxies.push_back(std::move(px));
+    ++stats.render_pass_proxied_colors;
+    return pv;
+}
+
 void NativeExecutor::Impl::Encoder::proxy_copy(const AttachmentProxy& p, bool out) {
+    if (p.is_depth) {
+        wgpu::RenderPipeline pipe = s.depth_proxy_blit_pipeline(p.fmt);
+        if (!pipe || !s.att_ds_blit_bgl) return;
+        wgpu::TextureViewDescriptor sv{};
+        sv.format = wgpu::TextureFormat::Undefined;
+        sv.dimension = wgpu::TextureViewDimension::e2D;
+        sv.aspect = wgpu::TextureAspect::DepthOnly;
+        sv.baseMipLevel = out ? 0 : p.mip;
+        sv.mipLevelCount = 1;
+        sv.baseArrayLayer = out ? 0 : p.layer;
+        sv.arrayLayerCount = 1;
+        wgpu::TextureViewDescriptor dv{};
+        dv.format = wgpu_format(p.fmt);
+        dv.dimension = wgpu::TextureViewDimension::e2D;
+        dv.aspect = wgpu::TextureAspect::All;
+        dv.baseMipLevel = out ? p.mip : 0;
+        dv.mipLevelCount = 1;
+        dv.baseArrayLayer = out ? p.layer : 0;
+        dv.arrayLayerCount = 1;
+        wgpu::BindGroupEntry be{};
+        be.binding = 0;
+        be.textureView = (out ? p.proxy : p.real).CreateView(&sv);
+        wgpu::BindGroupDescriptor bd{};
+        bd.layout = s.att_ds_blit_bgl;
+        bd.entryCount = 1;
+        bd.entries = &be;
+        wgpu::BindGroup bg = s.device.CreateBindGroup(&bd);
+        wgpu::RenderPassDepthStencilAttachment da{};
+        da.view = (out ? p.real : p.proxy).CreateView(&dv);
+        da.depthLoadOp = out ? wgpu::LoadOp::Load : wgpu::LoadOp::Clear;
+        da.depthStoreOp = wgpu::StoreOp::Store;
+        da.depthClearValue = 0.0f;
+        if (p.fmt == 47 || p.fmt == 49) {  // depth24plus-stencil8 / depth32float-stencil8
+            da.stencilLoadOp = out ? wgpu::LoadOp::Load : wgpu::LoadOp::Clear;
+            da.stencilStoreOp = wgpu::StoreOp::Store;
+            da.stencilClearValue = 0;
+        }
+        wgpu::RenderPassDescriptor rp{};
+        rp.depthStencilAttachment = &da;
+        wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
+        pass.SetViewport(0.0f, 0.0f, static_cast<float>(p.w), static_cast<float>(p.h), 0.0f, 1.0f);
+        pass.SetScissorRect(0, 0, p.w, p.h);
+        pass.SetPipeline(pipe);
+        pass.SetBindGroup(0, bg);
+        pass.Draw(3);
+        pass.End();
+        return;
+    }
     wgpu::TexelCopyTextureInfo real{};
     real.texture = p.real;
     real.mipLevel = p.mip;

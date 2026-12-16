@@ -218,8 +218,9 @@ void test_begin_render_pass() {
     CHECK(!plan_attachment_proxies(q, cs, {1920, 1088}, 0b10).has_value());  // slot 0 cannot be proxied
     cs[0] = {1920, 1088};
     CHECK(!plan_attachment_proxies(q, cs, {1920, 1088}, 0b11).has_value());  // sizes agree
-    q.has_depth_stencil = false;
-    cs[0] = {64, 64};
+    q.color_count = 1; cs[0] = {1920, 1080}; pp = plan_attachment_proxies(q, cs, {1280, 720}, 0b01, true);
+    CHECK(pp.has_value() && pp->proxy_ds && pp->proxied == 0 && pp->pass == (AttachmentSize{1920, 1080}) && pp->area == (AttachmentSize{1920, 1080}));
+    q.has_depth_stencil = false; cs[0] = {64, 64};
     CHECK(!plan_attachment_proxies(q, cs, {}, 0b11).has_value());  // no depth: the sanitizer decides
 }
 

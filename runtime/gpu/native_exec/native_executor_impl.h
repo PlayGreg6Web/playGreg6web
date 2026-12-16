@@ -1191,9 +1191,15 @@ struct NativeExecutor::Impl {
     // The proxy color texture of a slot (plan_attachment_proxies), reused across passes: the title texture's
     // format, the pass size, the attachment view's format.
     std::unordered_map<uint64_t, std::pair<wgpu::Texture, wgpu::TextureView>> att_proxies;
+    std::unordered_map<uint8_t, wgpu::RenderPipeline> att_ds_blit_pipes;
+    wgpu::BindGroupLayout att_ds_blit_bgl;
+    wgpu::ShaderModule att_ds_blit_mod;
     uint32_t attachment_size_notes = 0;
     wgpu::Texture attachment_proxy(uint8_t format, uint8_t view_format, uint32_t slot, AttachmentSize size,
                                    wgpu::TextureView* view);
+    bool ds_proxyable(const BeginPassCmd& b) const;
+    wgpu::TextureView setup_depth_proxy(Encoder& e, const BeginPassCmd& b, const AttachmentProxyPlan& plan);
+    wgpu::RenderPipeline depth_proxy_blit_pipeline(uint8_t fmt);
     static PassFormats pass_formats_of(const BeginPassCmd& b, uint32_t dropped, bool ds_kept);
     static bool attachment_state_differs(const GpuRenderPipelineKey& k, const PassFormats& pf);
     // The variant of `base` for the pass's attachment state (built on first use). `v` is null when the
@@ -1341,6 +1347,7 @@ struct NativeExecutor::Impl {
     void start_recorded_readbacks(bool submitted);
     void fail_dropped_readbacks();
     void flush_readbacks_now();
+    void submit_split_now();
     bool invalid_binds_block(Encoder& e, bool dispatch);
     bool draw_ready(Encoder& e);
     bool draw_allowed(Encoder& e);

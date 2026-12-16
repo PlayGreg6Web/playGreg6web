@@ -5554,7 +5554,7 @@ BootResult run_boot(const BootConfig& config) {
     {
         gpu::dyn_heap::Options dyn_options;
         dyn_options.enabled = config.dynamic_descriptors;
-        if (const char* v = std::getenv("PG6_DYNAMIC_DESCRIPTORS"); !dyn_options.enabled && v != nullptr) {
+        if (const char* v = std::getenv("PG6_DYNAMIC_DESCRIPTORS"); v != nullptr) {
             dyn_options.enabled = std::strtoul(v, nullptr, 10) != 0;
         }
         if (config.dynamic_descriptors_mb != 0) {

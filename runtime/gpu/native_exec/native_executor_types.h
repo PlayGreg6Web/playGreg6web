@@ -653,8 +653,14 @@ struct TextureEntry {
     TwinSlot rgb9e5_twin;
     // Cross-type same-bpp bit-exact reinterpret copy (rgba8uint -> rgba8unorm, float/unorm -> uint/sint):
     // refreshed via CopyTextureToBuffer + CopyBufferToTexture when depth_gen moves.
+    // Primary slot + overflow list when one texture is bound under multiple bitcast formats (e.g. r32sint + r32uint).
     TwinSlot bitcast_twin;
     uint8_t bitcast_twin_fmt = 0;
+    struct ExtraBitcastTwin {
+        uint8_t fmt = 0;
+        TwinSlot slot;
+    };
+    std::vector<ExtraBitcastTwin> extra_bitcast_twins;
     // refresh_depth_twins' look-ahead found no read of the twins in [from, until) of encoder `enc` at depth_gen
     // `gen`: a later pass boundary of that encoder before `until` skips the scan.
     struct TwinLook {

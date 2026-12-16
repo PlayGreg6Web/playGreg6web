@@ -2624,22 +2624,20 @@ void CommandListStateTracker::record_pending_clear(const PendingClear& clear) {
 
 void CommandListStateTracker::begin_pass(const Attachments& a) {
     RenderPassDesc p{};
-    uint32_t width = std::numeric_limits<uint32_t>::max();
-    uint32_t height = std::numeric_limits<uint32_t>::max();
+    uint32_t width = std::numeric_limits<uint32_t>::max(), height = std::numeric_limits<uint32_t>::max();
+    bool have_color = false;
     uint32_t samples = 0;
-    auto account = [&](uint32_t w, uint32_t h, uint32_t s) {
-        if (width != std::numeric_limits<uint32_t>::max() && (w != width || h != height)) {
+    auto account = [&](uint32_t w, uint32_t h, uint32_t s, bool is_dsv) {
+        if (width != std::numeric_limits<uint32_t>::max() && (w != width || h != height))
             diagnostics_ |= StateDiag::AttachmentSizeMismatch;
+        if (!is_dsv || !have_color) {
+            if (!is_dsv) have_color = true;
+            width = std::min(width, w);
+            height = std::min(height, h);
         }
-        width = std::min(width, w);
-        height = std::min(height, h);
         const uint32_t ws = map_sample_count(s);
-        if (samples != 0 && ws != samples) {
-            diagnostics_ |= StateDiag::AttachmentSampleCountMismatch;
-        }
-        if (samples == 0) {
-            samples = ws;
-        }
+        if (samples != 0 && ws != samples) diagnostics_ |= StateDiag::AttachmentSampleCountMismatch;
+        if (samples == 0) samples = ws;
     };
 
     for (uint32_t i = 0; i < a.num_rtvs; ++i) {
@@ -2647,7 +2645,7 @@ void CommandListStateTracker::begin_pass(const Attachments& a) {
         if (r.view_id == 0) {
             continue;
         }
-        account(r.width, r.height, r.sample_count);
+        account(r.width, r.height, r.sample_count, false);
         ColorAttachmentDesc& c = p.color[i];
         const TextureFormatMapping m = map_texture_format(r.format, FormatUsage::RenderTarget, options_.features);
         if (!m.supported()) {
@@ -2668,7 +2666,7 @@ void CommandListStateTracker::begin_pass(const Attachments& a) {
 
     if (a.dsv.view_id != 0) {
         const DepthStencilViewInfo& d = a.dsv;
-        account(d.width, d.height, d.sample_count);
+        account(d.width, d.height, d.sample_count, true);
         DepthStencilAttachmentDesc& ds = p.depth_stencil;
         p.has_depth_stencil = true;
         const TextureFormatMapping m = map_texture_format(d.format, FormatUsage::DepthStencil, options_.features);

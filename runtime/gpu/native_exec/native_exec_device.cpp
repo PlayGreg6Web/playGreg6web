@@ -882,6 +882,9 @@ void NativeExecutor::Impl::release_device_objects() {
     min_twins_render.clear();
     min_twins_compute.clear();
     att_proxies.clear();
+    att_ds_blit_pipes.clear();
+    att_ds_blit_bgl = nullptr;
+    att_ds_blit_mod = nullptr;
     for (auto& p : show_pipe) p = nullptr;
     for (auto& b : show_bgl) b = nullptr;
     show_ub = nullptr;

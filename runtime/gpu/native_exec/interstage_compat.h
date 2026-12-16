@@ -65,10 +65,19 @@ struct LocationEntry {
     bool has_interp = false;
 };
 
+struct F16InterpMap {
+    uint32_t dst_loc = 0;
+    uint8_t dst_ch = 0;  // 0..3 -> x,y,z,w
+    uint32_t src_loc = 0;
+    uint8_t src_ch = 0;  // 0..3 -> x,y,z,w
+    bool is_hi = false;  // false -> .x (low f16), true -> .y (high f16)
+};
+
 struct StageIoSummary {
     bool valid = false;
     std::string entry_point;
     std::vector<LocationEntry> locations;  // sorted ascending by location
+    std::vector<F16InterpMap> f16_interp;  // sorted by (dst_loc, dst_ch); from `// pg6_f16_interp:`
 };
 
 struct MissingLocation {
@@ -94,10 +103,12 @@ struct InterstageAnalysis {
     std::vector<MissingLocation> missing_locations;
     std::vector<InterpolateMismatch> interpolate_mismatches;
     std::vector<TypeMismatch> type_mismatches;
+    bool has_f16_interp = false;
     std::string patch_signature;
 
     bool needs_patch() const noexcept {
-        return !missing_locations.empty() || !interpolate_mismatches.empty() || !type_mismatches.empty();
+        return !missing_locations.empty() || !interpolate_mismatches.empty() || !type_mismatches.empty() ||
+               has_f16_interp;
     }
 };
 
@@ -695,6 +706,66 @@ inline bool is_io_attr_name(std::string_view name) noexcept {
     return name == "location" || name == "builtin" || name == "interpolate" || name == "invariant";
 }
 
+inline bool parse_f16_ch(char c, uint8_t* out) noexcept {
+    switch (c) {
+        case 'x': *out = 0; return true;
+        case 'y': *out = 1; return true;
+        case 'z': *out = 2; return true;
+        case 'w': *out = 3; return true;
+        default: return false;
+    }
+}
+
+// Parses optional header comment `// pg6_f16_interp: <dst_loc>.<dst_ch>=<src_loc>.<src_ch>.<lo|hi>,...`
+// emitted by `shaders/` on fragment shaders that expect pre-rasterization f16x2 -> f32 unpacking.
+inline std::vector<F16InterpMap> parse_f16_interp_header(std::string_view wgsl) {
+    std::vector<F16InterpMap> out;
+    static constexpr std::string_view kPrefix = "// pg6_f16_interp:";
+    size_t pos = 0;
+    while (pos < wgsl.size()) {
+        size_t eol = wgsl.find('\n', pos);
+        if (eol == std::string_view::npos) eol = wgsl.size();
+        std::string_view line = trim_sv(wgsl.substr(pos, eol - pos));
+        pos = eol < wgsl.size() ? eol + 1 : eol;
+        if (line.empty()) continue;
+        if (line.size() < 2 || line[0] != '/' || line[1] != '/') break;  // stop at first non-comment line
+        if (line.size() < kPrefix.size() || line.substr(0, kPrefix.size()) != kPrefix) continue;
+        std::string_view body = trim_sv(line.substr(kPrefix.size()));
+        size_t s = 0;
+        while (s < body.size()) {
+            size_t comma = body.find(',', s);
+            if (comma == std::string_view::npos) comma = body.size();
+            std::string_view tok = trim_sv(body.substr(s, comma - s));
+            s = comma < body.size() ? comma + 1 : comma;
+            if (tok.empty()) continue;
+            const size_t eq = tok.find('=');
+            if (eq == std::string_view::npos) continue;
+            const std::string_view lhs = trim_sv(tok.substr(0, eq));
+            const std::string_view rhs = trim_sv(tok.substr(eq + 1));
+            const size_t ldot = lhs.find('.');
+            const size_t rdot1 = rhs.find('.');
+            const size_t rdot2 = rdot1 != std::string_view::npos ? rhs.find('.', rdot1 + 1) : std::string_view::npos;
+            if (ldot == std::string_view::npos || rdot1 == std::string_view::npos || rdot2 == std::string_view::npos)
+                continue;
+            uint32_t dloc = 0, sloc = 0;
+            uint8_t dch = 0, sch = 0;
+            if (!parse_u32_literal(lhs.substr(0, ldot), &dloc) || ldot + 2 != lhs.size() ||
+                !parse_f16_ch(lhs[ldot + 1], &dch))
+                continue;
+            if (!parse_u32_literal(rhs.substr(0, rdot1), &sloc) || rdot2 != rdot1 + 2 ||
+                !parse_f16_ch(rhs[rdot1 + 1], &sch))
+                continue;
+            const std::string_view half = rhs.substr(rdot2 + 1);
+            if (half != "lo" && half != "hi") continue;
+            out.push_back(F16InterpMap{dloc, dch, sloc, sch, half == "hi"});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const F16InterpMap& a, const F16InterpMap& b) {
+        return a.dst_loc != b.dst_loc ? a.dst_loc < b.dst_loc : a.dst_ch < b.dst_ch;
+    });
+    return out;
+}
+
 inline void append_strip_io_attrs(std::string_view src, const ParsedIoItem& item, std::vector<TextEdit>* edits) {
     for (const ParsedAttr& a : item.attrs) {
         if (!is_io_attr_name(a.name)) continue;
@@ -736,6 +807,7 @@ inline StageIoSummary extract_stage_io_summary(std::string_view wgsl, bool is_ve
     };
 
     if (!is_vertex) {
+        summary.f16_interp = parse_f16_interp_header(wgsl);
         std::set<std::string> seen_structs;
         for (const auto& [a, b] : split_top_level_commas(stripped, ep.open_paren + 1, ep.close_paren)) {
             if (trim_sv(std::string_view(stripped).substr(a, b - a)).empty()) continue;
@@ -808,6 +880,10 @@ inline InterstageAnalysis analyze_interstage_mismatch(const StageIoSummary& vs_i
         }
     }
 
+    if (!ps_io.f16_interp.empty()) {
+        out.has_f16_interp = true;
+    }
+
     if (!out.needs_patch()) return out;
 
     std::string sig;
@@ -839,6 +915,23 @@ inline InterstageAnalysis analyze_interstage_mismatch(const StageIoSummary& vs_i
             if (!tm.target_interp_attr.empty()) sig += "[" + tm.target_interp_attr + "]";
         }
     }
+    if (out.has_f16_interp) {
+        static constexpr char kCh[4] = {'x', 'y', 'z', 'w'};
+        if (!sig.empty()) sig.push_back('|');
+        sig += "f16:";
+        for (size_t i = 0; i < ps_io.f16_interp.size(); ++i) {
+            if (i) sig.push_back(',');
+            const F16InterpMap& f = ps_io.f16_interp[i];
+            sig += std::to_string(f.dst_loc);
+            sig.push_back('.');
+            sig.push_back(kCh[f.dst_ch & 3u]);
+            sig.push_back('=');
+            sig += std::to_string(f.src_loc);
+            sig.push_back('.');
+            sig.push_back(kCh[f.src_ch & 3u]);
+            sig += f.is_hi ? ".hi" : ".lo";
+        }
+    }
     out.patch_signature = std::move(sig);
     return out;
 }
@@ -867,10 +960,10 @@ inline std::optional<std::string> patch_vertex_wgsl_for_interstage(std::string_v
     }
     if (!is_direct_return && !has_struct_return) return std::nullopt;
 
-    // Strategy A: Fast in-place `struct VsOut` edit when there are no type mismatches and no
-    // positional `VsOut(a, b, ...)` constructor calls in the module.
+    // Strategy A: Fast in-place `struct VsOut` edit when there are no type mismatches, no
+    // `pg6_f16_interp` pre-rasterization unpacks, and no positional `VsOut(a, b, ...)` constructors.
     const bool can_edit_in_place =
-        has_struct_return && analysis.type_mismatches.empty() &&
+        has_struct_return && analysis.type_mismatches.empty() && !analysis.has_f16_interp &&
         !has_positional_struct_constructor(stripped, ret_struct.name);
 
     if (can_edit_in_place) {
@@ -1034,6 +1127,16 @@ inline std::optional<std::string> patch_vertex_wgsl_for_interstage(std::string_v
 
     std::string struct_body;
     std::string assign_body;
+    struct OutLocMeta {
+        std::string fname;
+        WgslTypeInfo type;
+    };
+    struct SrcLocMeta {
+        std::string expr;
+        WgslTypeInfo type;
+    };
+    std::unordered_map<uint32_t, OutLocMeta> out_loc_meta;
+    std::unordered_map<uint32_t, SrcLocMeta> src_loc_meta;
 
     auto emit_location_field = [&](uint32_t loc, const std::string& pref_name, const WgslTypeInfo& from_ty,
                                    const std::string& from_raw_ty, const WgslInterpolate& from_interp,
@@ -1050,6 +1153,8 @@ inline std::optional<std::string> patch_vertex_wgsl_for_interstage(std::string_v
         if (!interp_attr.empty()) struct_body += " " + interp_attr;
         struct_body += " " + fname + ": " + target_type_str + ",\n";
         assign_body += "    " + out_var + "." + fname + " = " + emit_type_adapter(src_expr, from_ty, target_ty) + ";\n";
+        src_loc_meta.emplace(loc, SrcLocMeta{src_expr, from_ty});
+        out_loc_meta.emplace(loc, OutLocMeta{fname, target_ty});
         return true;
     };
 
@@ -1095,6 +1200,37 @@ inline std::optional<std::string> patch_vertex_wgsl_for_interstage(std::string_v
         if (!miss.target_interp_attr.empty()) struct_body += " " + miss.target_interp_attr;
         struct_body += " " + fname + ": " + type_str + ",\n";
         assign_body += "    " + out_var + "." + fname + " = " + wgsl_zero_literal(miss.ps_type) + ";\n";
+        out_loc_meta.emplace(miss.location, OutLocMeta{fname, miss.ps_type});
+    }
+
+    if (!ps_io.f16_interp.empty()) {
+        static constexpr char kCh[4] = {'x', 'y', 'z', 'w'};
+        for (const F16InterpMap& m : ps_io.f16_interp) {
+            auto oit = out_loc_meta.find(m.dst_loc);
+            if (oit == out_loc_meta.end()) continue;
+            const OutLocMeta& dst = oit->second;
+            if (dst.type.valid() && (dst.type.scalar != ScalarKind::F32 || m.dst_ch >= dst.type.components)) continue;
+            std::string dst_lhs = out_var + "." + dst.fname;
+            if (!dst.type.valid() || dst.type.components > 1) {
+                dst_lhs.push_back('.');
+                dst_lhs.push_back(kCh[m.dst_ch & 3u]);
+            }
+            std::string rhs = "0.0";
+            if (auto sit = src_loc_meta.find(m.src_loc); sit != src_loc_meta.end()) {
+                const SrcLocMeta& src = sit->second;
+                if (!src.type.valid() || m.src_ch < src.type.components) {
+                    std::string comp = src.expr;
+                    if (!src.type.valid() || src.type.components > 1) {
+                        comp.push_back('.');
+                        comp.push_back(kCh[m.src_ch & 3u]);
+                    }
+                    const bool is_u32 = src.type.valid() && src.type.scalar == ScalarKind::U32;
+                    const std::string bits = is_u32 ? comp : ("bitcast<u32>(" + comp + ")");
+                    rhs = "unpack2x16float(" + bits + ")." + (m.is_hi ? "y" : "x");
+                }
+            }
+            assign_body += "    " + dst_lhs + " = " + rhs + ";\n";
+        }
     }
 
     std::string args_joined;

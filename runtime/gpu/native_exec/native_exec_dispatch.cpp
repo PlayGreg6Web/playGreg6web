@@ -313,6 +313,9 @@ bool NativeExecutor::Impl::dispatch_op(const Packet& p) {
                 ++stats.op_errors;
             }
             break;
+        case kGpuOpcodeSubmitSplit:
+            submit_split_now();
+            break;
         case kGpuOpcodeCopyBuffer:
             if (n >= sizeof(GpuCopyBufferPayload)) {
                 CopyBufferCmd cb{read_payload<GpuCopyBufferPayload>(p), {}, {}};
@@ -460,6 +463,41 @@ bool NativeExecutor::Impl::begin_render_pass(const Packet& p) {
     }
     pass_cmds.emplace_back(std::make_unique<const BeginPassCmd>(std::move(cmd)));
     return true;
+}
+
+// kGpuOpcodeSubmitSplit (opcode 58): flush and submit all queued pass commands immediately
+// without presenting so subsequent queue.WriteBuffer uploads (e.g. a wrapped root-constant or
+// ExecuteIndirect parameter ring) land after the earlier passes consume the prior ring bytes.
+void NativeExecutor::Impl::submit_split_now() {
+    if (lost || pass_cmds.empty()) return;
+    if (!acquire_target()) return;
+    std::vector<PassCmd> head;
+    head.swap(pass_cmds);
+    Encoder e{*this, *frame_target, device.CreateCommandEncoder()};
+    {
+        HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::PendingClear);
+        encode_pending_clears(e.enc);
+    }
+    e.render_pass_opened = early_flushed;
+    e.cmds = &head;
+    for (size_t i = 0; i < head.size(); ++i) {
+        e.idx = i;
+        run_cmd(e, head[i]);
+    }
+    e.end_active();
+    probe_resolve(e);
+    occ_fold(e, true);
+    timer_resolve(e);
+    e.submit();
+    probe_collect();
+    inputs_collect();
+    timer_collect(e);
+    if (readback_flush_wanted || !recorded_readbacks.empty()) {
+        readback_flush_wanted = false;
+        start_recorded_readbacks(true);
+    }
+    maybe_trim_alias_scratch_midframe();
+    early_flushed = early_flushed || e.render_pass_opened;
 }
 
 }  // namespace playgta6::gpu::native_exec

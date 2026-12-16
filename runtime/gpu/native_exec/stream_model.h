@@ -214,17 +214,35 @@ inline uint32_t drop_mismatched_colors(const RenderPassPlan& plan,
 // size; the region both share is copied into the proxy before the pass (Load) and back after it (Store).
 struct AttachmentProxyPlan {
     uint32_t proxied = 0;  // color slots rendered through a proxy
-    AttachmentSize pass;   // the pass size: the depth-stencil attachment's
-    AttachmentSize area;   // the intersection of every attachment: the render area (scissor limit)
+    AttachmentSize pass;   // the pass size: depth-stencil's (color proxy) or color's (depth proxy)
+    AttachmentSize area;   // scissor limit: intersection when proxying color, or full pass when proxying depth
     std::array<AttachmentSize, kGpuMaxColorAttachments> copy{};  // per proxied slot: the region copied in / out
+    bool proxy_ds = false;  // true: depth-stencil is smaller than color; proxy depth up to color size
 };
-// `proxyable`: the color slots a proxy can stand in for (a 2D, single-sample texture). Empty when the sizes
-// agree, there is no depth-stencil attachment of known size, or a mismatched slot cannot be proxied (the
-// sanitizer then applies).
+// `proxyable`: the color slots a proxy can stand in for (a 2D, single-sample texture).
+// `ds_proxyable`: depth-stencil can be proxied up to a larger uniform color size via fullscreen depth blit
+// (e.g. 1920x1080 upscaled color + 1280x720 depth), keeping the full color viewport intact.
 inline std::optional<AttachmentProxyPlan> plan_attachment_proxies(
     const RenderPassPlan& plan, const std::array<AttachmentSize, kGpuMaxColorAttachments>& color_sizes,
-    AttachmentSize depth_stencil_size, uint32_t proxyable) {
+    AttachmentSize depth_stencil_size, uint32_t proxyable, bool ds_proxyable = false) {
     if (!plan.has_depth_stencil || !depth_stencil_size.known()) return std::nullopt;
+    if (ds_proxyable) {
+        AttachmentSize c_ref{};
+        bool uniform_larger = true;
+        for (uint32_t i = 0; i < plan.color_count && i < kGpuMaxColorAttachments; ++i) {
+            if (plan.colors[i].texture_id == 0 || !color_sizes[i].known()) continue;
+            if (!c_ref.known()) c_ref = color_sizes[i];
+            else if (!(color_sizes[i] == c_ref)) { uniform_larger = false; break; }
+        }
+        if (uniform_larger && c_ref.known() && c_ref.width >= depth_stencil_size.width &&
+            c_ref.height >= depth_stencil_size.height && !(c_ref == depth_stencil_size)) {
+            AttachmentProxyPlan p;
+            p.pass = c_ref;
+            p.area = c_ref;
+            p.proxy_ds = true;
+            return p;
+        }
+    }
     AttachmentProxyPlan p;
     p.pass = depth_stencil_size;
     p.area = depth_stencil_size;

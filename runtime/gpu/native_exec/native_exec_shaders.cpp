@@ -885,6 +885,21 @@ ResolvedFragmentStage NativeExecutor::Impl::resolve_interstage_fragment_module(c
         return res;
     }
     interstage::StageIoSummary remapped_io = interstage::extract_stage_io_summary(patched, false, fep);
+    if (!remaps.empty() && !remapped_io.f16_interp.empty()) {
+        auto map_loc = [&](uint32_t loc) {
+            for (const auto& rm : remaps)
+                if (rm.ps_location == loc) return rm.vs_location;
+            return loc;
+        };
+        for (auto& m : remapped_io.f16_interp) {
+            m.dst_loc = map_loc(m.dst_loc);
+            m.src_loc = map_loc(m.src_loc);
+        }
+        std::sort(remapped_io.f16_interp.begin(), remapped_io.f16_interp.end(),
+                  [](const interstage::F16InterpMap& a, const interstage::F16InterpMap& b) {
+                      return a.dst_loc != b.dst_loc ? a.dst_loc < b.dst_loc : a.dst_ch < b.dst_ch;
+                  });
+    }
     if (interstage_fs_cache.size() >= kMaxInterstageModuleCache) {
         interstage_fs_cache.clear();
     }
@@ -906,7 +921,18 @@ wgpu::ShaderModule NativeExecutor::Impl::resolve_interstage_vertex_module(const 
     const interstage::InterstageAnalysis analysis = interstage::analyze_interstage_mismatch(vs_io, *ps_io);
     if (!analysis.needs_patch()) return vs.module;
 
-    std::string cache_key = reflect::format_hash(vs.reflect_hash);
+    std::string inline_vs_code;
+    uint64_t vs_key_hash = vs.reflect_hash;
+    if (vs_key_hash == 0) {
+        inline_vs_code = code_of(vs);
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (unsigned char c : inline_vs_code) {
+            h ^= c;
+            h *= 0x100000001b3ull;
+        }
+        vs_key_hash = h ? h : 1ull;
+    }
+    std::string cache_key = reflect::format_hash(vs_key_hash);
     cache_key.push_back(':');
     cache_key += std::to_string(vs.group0_binding_shift);
     cache_key.push_back(':');
@@ -919,7 +945,7 @@ wgpu::ShaderModule NativeExecutor::Impl::resolve_interstage_vertex_module(const 
         return it->second;
     }
 
-    const std::string vs_code = code_of(vs);
+    const std::string vs_code = !inline_vs_code.empty() ? std::move(inline_vs_code) : code_of(vs);
     const std::optional<std::string> patched =
         interstage::patch_vertex_wgsl_for_interstage(vs_code, vep, *ps_io, analysis);
     if (!patched) return vs.module;

@@ -85,7 +85,7 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
             reals[i] = &t;
         }
     }
-    std::optional<AttachmentProxyPlan> proxy_plan = plan_attachment_proxies(plan, sizes, b.ds_size, proxyable);
+    std::optional<AttachmentProxyPlan> proxy_plan = plan_attachment_proxies(plan, sizes, b.ds_size, proxyable, ds_proxyable(b));
     const uint32_t dropped = proxy_plan ? 0 : drop_mismatched_colors(plan, sizes, b.ds_size);
     // sanitizeRenderPassAttachments reference size: first color with a known size, else depth.
     AttachmentSize ref{};
@@ -93,7 +93,7 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
         if (b.colors[i].texture_id != 0 && sizes[i].known()) { ref = sizes[i]; break; }
     if (!ref.known() && b.has_ds) ref = b.ds_size;
     if (proxy_plan) ref = proxy_plan->pass;
-    bool drop_ds = b.has_ds && ref.known() && b.ds_size.known() && !(b.ds_size == ref);
+    bool drop_ds = b.has_ds && ref.known() && b.ds_size.known() && !(b.ds_size == ref) && !(proxy_plan && proxy_plan->proxy_ds);
     if ((dropped || drop_ds || proxy_plan) && attachment_size_notes < 6) {
         ++attachment_size_notes;
         std::string m = "[native_exec] render pass attachments of different sizes (";
@@ -161,7 +161,7 @@ void NativeExecutor::Impl::begin_explicit_pass(Encoder& e, const BeginPassCmd& b
         auto sop = [](uint8_t v) {
             return v == 1 ? wgpu::StoreOp::Store : v == 2 ? wgpu::StoreOp::Discard : wgpu::StoreOp::Undefined;
         };
-        ds.view = b.ds_view;
+        ds.view = (proxy_plan && proxy_plan->proxy_ds) ? setup_depth_proxy(e, b, *proxy_plan) : b.ds_view;
         if (d.depth_load_op != 0 && !d.depth_read_only) {
             ds.depthLoadOp = lop(d.depth_load_op);
             ds.depthStoreOp = sop(d.depth_store_op);
@@ -228,7 +228,8 @@ wgpu::Texture NativeExecutor::Impl::attachment_proxy(uint8_t format, uint8_t vie
     if (att_proxies.size() >= 64) att_proxies.clear();
     const wgpu::TextureFormat vf = wgpu_format(view_format ? view_format : format);
     wgpu::TextureDescriptor td{};
-    td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst;
+    td.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst |
+               (format_is_depth(format) ? wgpu::TextureUsage::TextureBinding : wgpu::TextureUsage::None);
     td.dimension = wgpu::TextureDimension::e2D;
     td.size = {size.width, size.height, 1};
     td.format = wgpu_format(format);
