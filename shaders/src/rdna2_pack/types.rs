@@ -303,6 +303,7 @@ pub struct Rdna2PackEntrySummary {
     pub address_sources: Vec<crate::reflect::RtAddressSource>,
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     pub st_spill: Option<crate::reflect::StageStSpill>,
+    pub sbuf_strides: Option<crate::reflect::StageSbufStrides>,
     /// Dynamic descriptor heap view block (#2419, native packs).
     pub dyn_heap: Option<crate::rdna2_to_wgsl::StageDynHeap>,
     pub rt_prelude_version: Option<u32>,

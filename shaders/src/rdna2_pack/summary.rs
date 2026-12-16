@@ -190,6 +190,12 @@ fn write_entry_json(out: &mut String, entry: &Rdna2PackEntrySummary, trailing_co
         out.push_str(",\n      \"st_spill\": ");
         sp.write_json(out, "      ");
     }
+    if let Some(ref ss) = entry.sbuf_strides
+        && !ss.entries.is_empty()
+    {
+        out.push_str(",\n      \"sbuf_strides\": ");
+        ss.write_json(out, "      ");
+    }
     if let Some(ref dh) = entry.dyn_heap {
         out.push_str(",\n      \"dyn_heap\": ");
         dh.write_json(out);
@@ -434,7 +440,14 @@ impl Rdna2PackSummary {
                 .filter(|e| !e.address_sources.is_empty())
                 .map(|e| (e.hash_fnv1a64, e.address_sources.clone()))
                 .collect();
-        StageReflectionSidecar::build_with_address_sources(&inputs, &address_sources, options)
+        let mut sidecar =
+            StageReflectionSidecar::build_with_address_sources(&inputs, &address_sources, options);
+        for e in &self.entries {
+            if e.sbuf_strides.is_some() {
+                sidecar.set_stage_sbuf_strides(e.hash_fnv1a64, e.sbuf_strides.clone());
+            }
+        }
+        sidecar
     }
 
     /// Render the `playgta6-stage-reflection` v1/v2/v3 sidecar JSON for this pack summary.

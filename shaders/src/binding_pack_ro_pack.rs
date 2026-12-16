@@ -1363,7 +1363,7 @@ pub(super) fn pack_over_limit_readonly_buffers(
             let binfo = &bindings[b_idx];
             match var.space {
                 AddressSpace::Uniform if binfo.kind == "uniform" => {
-                    if matches!(binfo.source, Some(WgslBindingSource::RootConstants { .. })) {
+                    if matches!(binfo.source, Some(WgslBindingSource::RootConstants { .. } | WgslBindingSource::SbufStrideTable)) {
                         continue;
                     }
                     let Some(vec4_cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) else {

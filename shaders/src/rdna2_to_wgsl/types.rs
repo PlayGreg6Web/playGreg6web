@@ -812,7 +812,7 @@ pub enum WgslBindingSource {
         cbv_index_offset: CbvDwordSource,
         cbv_index_stride: u32,
     },
-    RoPack, StSpill, CubeArrayLut, TexBankLut(TexBankKind), TexBankSlot { kind: TexBankKind, slot: u32 },
+    RoPack, StSpill, CubeArrayLut, SbufStrideTable, TexBankLut(TexBankKind), TexBankSlot { kind: TexBankKind, slot: u32 },
     /// `{"index_chain": ...}` JSON of a per-draw heap offset chain (`index_chain.rs`, #2419 N4).
     IndexChain(&'static str),
     /// Runtime-owned dynamic descriptor heap view (`@group(3)` bindings 24-26, #2419).
@@ -1138,7 +1138,7 @@ pub(crate) fn write_wgsl_bindings_json(
                 }
                 WgslBindingSource::RoPack => out.push_str("{\"ro_pack\": true}"),
                 WgslBindingSource::StSpill => out.push_str("{\"st_spill\": true}"),
-                WgslBindingSource::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
+                WgslBindingSource::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"), WgslBindingSource::SbufStrideTable => out.push_str("{\"sbuf_stride_table\": true}"),
                 WgslBindingSource::TexBankLut(k) => k.write_lut_json(out), WgslBindingSource::TexBankSlot { kind, slot } => kind.write_slot_json(slot, out),
                 WgslBindingSource::IndexChain(json) => out.push_str(json),
                 WgslBindingSource::DynHeap(part) => { let _ = write!(out, "{{\"dyn_heap\": \"{}\"}}", part.as_str()); }
@@ -1267,7 +1267,7 @@ pub struct Rdna2WgslOutput {
     /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
     pub ro_pack: Option<crate::reflect::StageRoPack>,
     /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
-    pub st_spill: Option<crate::reflect::StageStSpill>,
+    pub st_spill: Option<crate::reflect::StageStSpill>, pub sbuf_strides: Option<crate::reflect::StageSbufStrides>,
     pub dyn_heap: Option<StageDynHeap>, // dynamic descriptor heap view block (`@group(3)` bindings 24-26, #2419)
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,

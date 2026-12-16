@@ -722,6 +722,7 @@ pub fn match_dxil_to_root_signature(
         rect_list_expanded: false,
         ro_pack: None,
         st_spill: None,
+        sbuf_strides: None,
     };
 
     Ok(DxilRootMatchReport {

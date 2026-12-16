@@ -490,6 +490,7 @@ fn tex_bank_sidecar_json_all_five_kinds_and_validation() {
             mesh_output: None,
             ro_pack: None,
             st_spill: None,
+            sbuf_strides: None,
         },
     );
     assert!(sidecar.validate().is_empty(), "errors: {:?}", sidecar.validate());

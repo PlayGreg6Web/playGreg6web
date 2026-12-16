@@ -1115,6 +1115,7 @@ fn vs_main(in_v: VsIn) -> VsOut {
             rect_list_expanded: true,
             ro_pack: None,
             st_spill: None,
+            sbuf_strides: None,
         });
         assert!(
             bad.validate()

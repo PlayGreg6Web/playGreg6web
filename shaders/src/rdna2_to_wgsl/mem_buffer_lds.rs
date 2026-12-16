@@ -810,6 +810,7 @@ impl IrEmitter {
     fn emit_storage_buf_byte_addr(
         &mut self,
         stride: u32,
+        stride_expr: Option<Handle<Expression>>,
         byte_offset: u16,
         offen: bool,
         idxen: bool,
@@ -820,11 +821,11 @@ impl IrEmitter {
         let mut byte_addr: Option<Handle<Expression>> = None;
         if offen && idxen {
             let idx_u = self.load_vgpr_u32_with_compute_id_fallback(vaddr);
-            let stride_lit = self.lit_u32(stride);
+            let stride_val = stride_expr.unwrap_or_else(|| self.lit_u32(stride));
             let idx_bytes = self.emit_expr(Expression::Binary {
                 op: BinaryOperator::Multiply,
                 left: idx_u,
-                right: stride_lit,
+                right: stride_val,
             });
             let off_u = match checked_vgpr_reg(vaddr, 1) {
                 Some(r) => self.load_vgpr_u32_with_compute_id_fallback(r),
@@ -840,14 +841,14 @@ impl IrEmitter {
             byte_addr = Some(self.load_vgpr_u32_with_compute_id_fallback(vaddr));
         } else if idxen {
             let idx_u = self.load_vgpr_u32_with_compute_id_fallback(vaddr);
-            if stride == 1 {
+            if stride_expr.is_none() && stride == 1 {
                 byte_addr = Some(idx_u);
             } else {
-                let stride_lit = self.lit_u32(stride);
+                let stride_val = stride_expr.unwrap_or_else(|| self.lit_u32(stride));
                 byte_addr = Some(self.emit_expr(Expression::Binary {
                     op: BinaryOperator::Multiply,
                     left: idx_u,
-                    right: stride_lit,
+                    right: stride_val,
                 }));
             }
         }
@@ -950,7 +951,8 @@ impl IrEmitter {
             g
         };
 
-        let eff_byte_addr = self.emit_storage_buf_byte_addr(self.resolve_sbuf_idxen_atomic_stride(key, idxen), byte_offset, offen, idxen, vaddr, soffset);
+        let (at_stride, at_stride_expr) = self.resolve_sbuf_idxen_atomic_stride_expr(key, idxen);
+        let eff_byte_addr = self.emit_storage_buf_byte_addr(at_stride, at_stride_expr, byte_offset, offen, idxen, vaddr, soffset);
         let two = self.lit_u32(2);
         let base_dword = self.emit_expr(Expression::Binary {
             op: BinaryOperator::ShiftRight,
@@ -1975,10 +1977,10 @@ impl IrEmitter {
             (two_way_dispatch, bounded_dispatch, Some(buf_global), Some(key))
         };
 
-        let elem_stride = self.resolve_sbuf_idxen_stride(inst_idx, sbuf_key, idxen, mtbuf_layout, buf_op);
+        let (elem_stride, elem_stride_expr) = self.resolve_sbuf_idxen_stride_expr(inst_idx, sbuf_key, idxen, mtbuf_layout, buf_op);
         let eff_byte_addr = match dyn_mtbuf {
             Some((_, byte_addr)) => byte_addr,
-            None => self.emit_storage_buf_byte_addr(elem_stride, byte_offset, offen, idxen, vaddr, soffset),
+            None => self.emit_storage_buf_byte_addr(elem_stride, elem_stride_expr, byte_offset, offen, idxen, vaddr, soffset),
         };
         let two = self.lit_u32(2);
         let base_dword = self.emit_expr(Expression::Binary {

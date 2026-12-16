@@ -1086,7 +1086,7 @@ struct ParsedSource {
     bool is_null = false;
     size_t member_count = 0;
 
-    bool rt_arena = false; bool ro_pack = false; bool st_spill = false; bool cube_array_lut = false;
+    bool rt_arena = false; bool ro_pack = false; bool st_spill = false; bool cube_array_lut = false; bool sbuf_stride_table = false;
     bool has_tex_bank_lut = false, has_tex_bank_slot = false, tex_bank_slot_ok = false; uint8_t tex_bank_lut_kind = 0, tex_bank_slot_kind = 0, tex_bank_slot_index = 0;
     uint8_t dyn_heap_part = 0;  // 1 meta, 2 arena, 3 ctx (bindings 24..26); 0 none / unknown
 
@@ -1469,6 +1469,7 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
             if (key == "ro_pack" && (seen & (1u << 14)) == 0) { seen |= (1u << 14); if (!rd.read_bool_field(depth + 1, &src->ro_pack)) { *syn = true; return false; } return true; }
             if (key == "st_spill" && (seen & (1u << 15)) == 0) { seen |= (1u << 15); if (!rd.read_bool_field(depth + 1, &src->st_spill)) { *syn = true; return false; } return true; }
             if (key == "cube_array_lut" && (seen & (1u << 18)) == 0) { seen |= (1u << 18); if (!rd.read_bool_field(depth + 1, &src->cube_array_lut)) { *syn = true; return false; } return true; }
+            if (key == "sbuf_stride_table" && (seen & (1u << 21)) == 0) { seen |= (1u << 21); if (!rd.read_bool_field(depth + 1, &src->sbuf_stride_table)) { *syn = true; return false; } return true; }
             if (tex_bank_heap::try_parse_source_key(rd, depth, key, seen, scratch, *src, syn)) return !*syn;
             if (key == "sampler_heap" && (seen & (1u << 6)) == 0) {
                 seen |= (1u << 6);
@@ -1624,6 +1625,7 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
 
 bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, ReflectedBinding* r, std::string* err) {
     if (psrc.cube_array_lut) { if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::ReadOnlyStorage) { *err = "cube_array_lut must stand alone on read_only_storage"; return false; } r->source = ReflectedSource::CubeArrayLut; return true; }
+    if (psrc.sbuf_stride_table) { if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::Uniform) { *err = "sbuf_stride_table must stand alone on uniform"; return false; } r->source = ReflectedSource::SbufStrideTable; return true; }
     if (const int tb = tex_bank_heap::try_apply_parsed_source(psrc, r, err, ReflectedSource::TexBankLut, ReflectedSource::TexBankSlot, ReflectedBindingKind::ReadOnlyStorage); tb != 0) return tb > 0;
     if (psrc.has_index_chain) {  // a dynamic_offset_unbounded texture / sampler with its index chain
         if (version < kStageReflectionVersionUnresolved || psrc.member_count != 1 ||
@@ -2346,9 +2348,9 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                             }
                         }
                     }
-                    out->has_st_spill = true;
-                    return true;
+                    out->has_st_spill = true; return true;
                 }
+                if (key == "sbuf_strides" && (seen & (1u << 11)) == 0) { seen |= (1u << 11); sbuf_stride::Table tbl{}; if (!sbuf_stride::parse_stage_sbuf_strides_json(rd, depth + 1, &tbl, set_err, syn)) return false; if (!tbl.entries.empty()) out->set_sbuf_strides(std::move(tbl)); return true; }
                 if (key == "address_sources" && (seen & (1u << 3)) == 0) {
                     seen |= (1u << 3);
                     rd.skip_ws();
@@ -4116,6 +4118,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             cls = d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
         } else if (b.source == ReflectedSource::TexBankSlot) {
             cls = (b.kind == ReflectedBindingKind::Sampler || b.kind == ReflectedBindingKind::ComparisonSampler) ? d3d::DescriptorRangeType::Sampler : d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
+        } else if (b.source == ReflectedSource::SbufStrideTable) { if (b.kind != ReflectedBindingKind::Uniform) { fail(b, "sbuf_stride_table must be uniform"); continue; } cls = d3d::DescriptorRangeType::Cbv; reg = space = d3d::kNoIndex; lb.join.sbuf_stride_table = true;
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
             const d3d::StaticSamplerDesc* ss = d3d::pick_static_sampler(
@@ -4296,7 +4299,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 case ReflectedSource::SamplerHeap:
                 case ReflectedSource::ResourceHeap:
                 case ReflectedSource::InlineSampler:
-                case ReflectedSource::CubeArrayLut: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
+                case ReflectedSource::CubeArrayLut: case ReflectedSource::SbufStrideTable: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                 case ReflectedSource::CbvIndexedSamplerHeap:
                 case ReflectedSource::CbvIndexedResourceHeap:
                 case ReflectedSource::LaneIndexedSamplerHeap:
@@ -4443,8 +4446,7 @@ size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shif
                 b.binding = static_cast<uint16_t>(b.binding + shift);
             }
         }
-        r.group0_binding_shift = static_cast<uint16_t>(shift);  // < kMaxGroup0Binding
-        ++shifted;
+        r.group0_binding_shift = static_cast<uint16_t>(shift); r.sbuf_stride_pool_id_ = static_cast<uint16_t>(sbuf_stride::shift_stage_table_bindings(r.sbuf_stride_pool_id_, shift)); ++shifted;
     }
     return shifted;
 }
@@ -4626,7 +4628,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                         break;
                     case ReflectedSource::StaticSampler:
                     case ReflectedSource::InlineSampler:
-                case ReflectedSource::CubeArrayLut: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
+                case ReflectedSource::CubeArrayLut: case ReflectedSource::SbufStrideTable: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                     case ReflectedSource::Unresolved:
                         break;
                 }
@@ -4946,9 +4948,8 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             ++implicit_heap;
         }
     }
-    if (layout.groups.empty()) {
-        layout.groups.resize(1);  // stages that bind nothing still get one (empty) group
-    }
+    if (layout.groups.empty()) { layout.groups.resize(1); }
+    for (const ReflectedStageRef& st : stages) { if (st.reflection != nullptr) { if (const sbuf_stride::Table* tbl = st.reflection->sbuf_strides()) { layout.groups[0].sbuf_stride_tables.push_back(*tbl); } } }
     if (rt_arena) {
         if (layout.groups.size() > rt_arena::kBindGroup) {
             *report += "rt_arena stage: the runtime owns group 3, the stage joined " +

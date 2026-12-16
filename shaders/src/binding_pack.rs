@@ -264,7 +264,7 @@ fn prune_unreferenced_and_preserved_bindings(
                     .filter(|b| {
                         b.group != RUNTIME_OWNED_GROUP
                             && b.kind == "uniform"
-                            && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
+                            && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. } | WgslBindingSource::SbufStrideTable))
                     })
                     .count()
             } else {
@@ -301,7 +301,7 @@ fn prune_unreferenced_and_preserved_bindings(
                     "uniform" => {
                         c.uniform_buffers += 1;
                         if b.group != RUNTIME_OWNED_GROUP
-                            && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
+                            && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. } | WgslBindingSource::SbufStrideTable))
                         {
                             p += 1;
                         }
@@ -588,7 +588,7 @@ pub fn compact_module_bindings_with_packs(
                         if bindings[b_idx].kind != "uniform"
                             || matches!(
                                 bindings[b_idx].source,
-                                Some(WgslBindingSource::RootConstants { .. })
+                                Some(WgslBindingSource::RootConstants { .. } | WgslBindingSource::SbufStrideTable)
                             )
                         {
                             return None;

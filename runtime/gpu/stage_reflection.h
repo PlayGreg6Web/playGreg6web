@@ -470,6 +470,7 @@ enum class ReflectedSource : uint8_t {
     LaneIndexedSamplerHeap,  // per-lane index into a window of the heap (lane_*), G62
     LaneIndexedResourceHeap,
     CubeArrayLut,  // standard WebGPU 1.0 cubemap array slot->layer LUT (pg6_cube_lut)
+    SbufStrideTable,  // runtime V#.STRIDE uniform table (pg6_sbuf_strides)
     TexBankLut,    // standard WebGPU 1.0 bindless texture/sampler bank LUT (pg6_*_lut)
     TexBankSlot,   // standard WebGPU 1.0 bindless texture/sampler bank slot (0..K-1)
     Unresolved,  // origin not traced by the translator: bound as the default (version >= 3), G62
@@ -1063,7 +1064,8 @@ struct StageReflection {
     // (group 3, bindings 16-21). Bit i = binding 16 + i. Set by a stage-level "rt_arena": true (all
     // six) or by bindings {"group": 3, "binding": 16..21, "source": {"rt_arena": true}}; those
     // bindings are runtime-owned and are not joined to the root signature.
-    uint32_t rt_arena_mask = 0;
+    uint16_t rt_arena_mask = 0;
+    uint16_t sbuf_stride_pool_id_ = 0;
     // Set by shift_legacy_fragment_bindings: every @group(0) binding number of the stage was raised
     // by this much, so the module built for the stage must be renumbered the same way
     // (pack_key_code(key, shift)). 0 = numbered as translated.
@@ -1111,6 +1113,13 @@ struct StageReflection {
         if (!entries.empty()) {
             has_st_spill = true;
         }
+    }
+    const sbuf_stride::Table* sbuf_strides() const noexcept {
+        return sbuf_stride::lookup_stage_table(sbuf_stride_pool_id_);
+    }
+    void set_sbuf_strides(sbuf_stride::Table t) {
+        const uint32_t id = sbuf_stride::intern_stage_table(std::move(t));
+        sbuf_stride_pool_id_ = id <= 0xffffu ? static_cast<uint16_t>(id) : 0u;
     }
     void set_pack_entries(std::span<const ReflectedBinding> ro_pack,
                           std::span<const ReflectedBinding> st_spill) noexcept {

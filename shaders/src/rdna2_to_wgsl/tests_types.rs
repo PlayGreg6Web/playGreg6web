@@ -190,6 +190,7 @@ fn rdna2_wgsl_output_to_json_emits_ro_pack_and_st_spill_and_omits_when_none_or_e
         address_sources: Vec::new(),
         ro_pack: rp,
         st_spill: sp,
+        sbuf_strides: None,
         dyn_heap: None,
         rt_prelude_version: None,
         bvh_ops: 0,

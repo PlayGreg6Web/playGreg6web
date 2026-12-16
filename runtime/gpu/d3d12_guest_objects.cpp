@@ -2208,7 +2208,7 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                                                                     : d3d::DescriptorKind::Srv;
                     v.dimension = static_cast<uint8_t>(d3d::ViewDimension::Buffer);
                     v.resource_id = reloc_id;
-                    v.structure_byte_stride = 1;
+                    v.structure_byte_stride = 1; v.hw_vsharp_stride = sbuf_stride::encode_hw_vsharp_stride(b.stride);
                     v.first_element_or_address = reloc_offset;
                     v.num_elements_or_size = static_cast<uint32_t>(std::min<uint64_t>(byte_size, uint64_t{0xFFFFFFFFu}));
                     status = bridge::DecodeStatus::Ok;

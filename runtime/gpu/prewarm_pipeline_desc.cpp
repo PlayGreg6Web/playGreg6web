@@ -30,8 +30,9 @@ constexpr uint8_t kBindExtRootConstDwordOffset = 1u << 2;
 constexpr uint8_t kBindExtCbOuter = 1u << 3;
 constexpr uint8_t kBindExtIndexChain = 1u << 4;
 constexpr uint8_t kBindExtCubeArrayLut = 1u << 5;
+constexpr uint8_t kBindExtSbufStrideTable = 1u << 6;
 constexpr uint8_t kBindExtAll = kBindExtAllowAnyRoBuf | kBindExtRootLenPhase | kBindExtRootConstDwordOffset |
-                                kBindExtCbOuter | kBindExtIndexChain | kBindExtCubeArrayLut;
+                                kBindExtCbOuter | kBindExtIndexChain | kBindExtCubeArrayLut | kBindExtSbufStrideTable;
 
 static_assert(std::is_trivially_copyable_v<GpuBindGroupLayoutEntry>);
 static_assert(std::is_trivially_copyable_v<d3d12_state::SamplerDesc>);
@@ -45,7 +46,7 @@ constexpr size_t kEncodedBindingCbOuterBytes = sizeof(uint8_t) + 9 * sizeof(uint
 bool binding_needs_v4(const bridge::LayoutBinding& b) noexcept {
     const d3d12_state::ShaderBinding& j = b.join;
     return j.root_constants_dword_offset != 0 || j.allow_any_readonly_buffer || j.cb_outer_stride != 0 ||
-           j.unresolved_reason != 0 || j.root_len_phase || j.cube_array_lut ||
+           j.unresolved_reason != 0 || j.root_len_phase || j.cube_array_lut || j.sbuf_stride_table ||
            (j.index_chain != 0 && dyn_index::joined_chain(j.index_chain) != nullptr);
 }
 
@@ -163,6 +164,7 @@ void write_binding(Writer& w, const bridge::LayoutBinding& b, uint32_t version) 
         if (j.cb_outer_stride != 0) ext_flags |= kBindExtCbOuter;
         if (chain != nullptr) ext_flags |= kBindExtIndexChain;
         if (j.cube_array_lut) ext_flags |= kBindExtCubeArrayLut;
+        if (j.sbuf_stride_table) ext_flags |= kBindExtSbufStrideTable;
         w.u8(ext_flags);
         w.u8(j.unresolved_reason);
         if (j.root_constants_dword_offset != 0) {
@@ -243,6 +245,7 @@ bool read_binding(Reader& r, bridge::LayoutBinding* b, uint32_t version) {
         j.allow_any_readonly_buffer = (ext_flags & kBindExtAllowAnyRoBuf) != 0;
         j.root_len_phase = (ext_flags & kBindExtRootLenPhase) != 0;
         j.cube_array_lut = (ext_flags & kBindExtCubeArrayLut) != 0;
+        j.sbuf_stride_table = (ext_flags & kBindExtSbufStrideTable) != 0;
         j.unresolved_reason = static_cast<uint8_t>(unresolved_reason);
         if ((ext_flags & kBindExtRootConstDwordOffset) != 0) {
             if (!r.u32(&j.root_constants_dword_offset) || j.root_constants_dword_offset == 0) return false;

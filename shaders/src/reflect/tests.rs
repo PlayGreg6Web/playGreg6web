@@ -1300,7 +1300,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
         rt_arena: false,
         rect_list_expanded: false,
         ro_pack: None,
-        st_spill: None,
+        st_spill: None, sbuf_strides: None,
     });
     let errs = bad_sidecar.validate();
     assert!(
@@ -1799,7 +1799,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
-        st_spill: None,
+        st_spill: None, sbuf_strides: None,
         });
         sc
     };
@@ -1983,7 +1983,7 @@ fn sidecar_cbv_root_index_offset_serializes_and_validates() {
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
-        st_spill: None,
+        st_spill: None, sbuf_strides: None,
         });
         sc
     };
@@ -2119,7 +2119,7 @@ fn sidecar_cbv_root_index_offset_byte_stride_round_trips_and_validates() {
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
-            st_spill: None,
+            st_spill: None, sbuf_strides: None,
         });
         sc
     };
@@ -2351,7 +2351,7 @@ fn sidecar_cbv2_index_offset_round_trips_and_validates() {
         rt_arena: false,
         rect_list_expanded: false,
         ro_pack: None,
-        st_spill: None,
+        st_spill: None, sbuf_strides: None,
     });
     assert!(
         sc.validate().is_empty(),

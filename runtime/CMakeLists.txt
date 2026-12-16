@@ -456,6 +456,10 @@ else()
     target_link_libraries(test_descriptor_words PRIVATE playgta6_core)
     add_test(NAME descriptor_words_tests COMMAND test_descriptor_words)
 
+    add_executable(test_sbuf_stride_table ../tests/test_sbuf_stride_table.cpp)
+    target_link_libraries(test_sbuf_stride_table PRIVATE playgta6_core)
+    add_test(NAME sbuf_stride_table_tests COMMAND test_sbuf_stride_table)
+
     add_executable(test_d3d12_guest_command_list_copy ../tests/test_d3d12_guest_command_list_copy.cpp)
     target_link_libraries(test_d3d12_guest_command_list_copy PRIVATE playgta6_core)
     add_test(NAME d3d12_guest_command_list_copy_tests COMMAND test_d3d12_guest_command_list_copy)

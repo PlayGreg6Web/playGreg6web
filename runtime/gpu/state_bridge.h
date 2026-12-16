@@ -82,6 +82,7 @@
 #include "gpu/state_bridge_prune.h"
 #include "gpu/texture_va_lookup.h"
 #include "gpu/atomic_image_redirect.h"
+#include "gpu/sbuf_stride_table.h"
 #include "gpu/uav_draw_target.h"
 
 namespace playgta6::gpu {
@@ -251,7 +252,7 @@ struct LayoutBinding {
 
 struct GroupLayoutDesc {
     uint64_t content_id = 0;  // S6 bind group layout id (0 = not from the manifest)
-    std::vector<LayoutBinding> bindings;
+    std::vector<LayoutBinding> bindings; std::vector<sbuf_stride::Table> sbuf_stride_tables;
 };
 
 // The pipeline layout of one shader combination (S6 `pipelines` / `shaders` entry).
@@ -818,7 +819,7 @@ private:
         std::vector<GpuBindGroupLayoutEntry> entries;
         std::vector<d3d::ShaderBinding> joins;  // same order as entries
         // The emitted GpuBindGroupLayoutEntry list: one per binding (arrays not expanded).
-        std::vector<GpuBindGroupLayoutEntry> layout_entries;
+        std::vector<GpuBindGroupLayoutEntry> layout_entries; std::vector<sbuf_stride::Table> sbuf_stride_tables;
         bind_group_hot_meta::LayoutHotMeta hot_meta{};
         bool emitted = false, emitted_by_prewarm = false, runtime_owned = false, from_manifest = false;
     };
@@ -1198,7 +1199,7 @@ private:
     // Returns the sampler id for `desc`, emitting CreateSampler2 on first use.
     uint32_t intern_sampler(const d3d::SamplerDesc& desc, CommandEncoder& encoder, uint64_t* diagnostics);
     // Root constant ring buffer id; emits its CreateBuffer on first use.
-    uint32_t ensure_root_constant_ring(CommandEncoder& encoder);
+    uint32_t ensure_root_constant_ring(CommandEncoder& encoder); uint32_t ensure_sbuf_stride_pool(CommandEncoder& encoder); sbuf_stride::DevicePool& sbuf_stride_pool() noexcept { return sbuf_stride_pool_; }
     // Shared (0,0,0,1) vertex buffer for attributes no input element feeds (G62); created on first use.
     uint32_t ensure_default_vertex_buffer(CommandEncoder& encoder);
     // Reserves `bytes` (256-byte aligned start) in the ring and returns the offset; `lap` (optional)
@@ -1437,8 +1438,8 @@ private:
         pso::GraphicsPipelineKey graphics{};
     };
     std::unordered_map<uint32_t, PrewarmBuilt> prewarm_pipelines_;  // pipeline id -> its prewarm build, until the title reaches it
-    uint32_t ring_buffer_id_ = 0;
-    std::atomic<uint32_t> ring_buffer_id_cached_{0};
+    uint32_t ring_buffer_id_ = 0; uint32_t sbuf_stride_pool_id_ = 0;
+    std::atomic<uint32_t> ring_buffer_id_cached_{0}; std::atomic<uint32_t> sbuf_stride_pool_id_cached_{0}; sbuf_stride::DevicePool sbuf_stride_pool_;
     uint32_t default_vertex_buffer_id_ = 0;
     std::atomic<uint32_t> default_vertex_buffer_id_cached_{0};
     AtomicRingCursor ring_cursor_;
@@ -1983,7 +1984,7 @@ private:
     void flush_st_spill();
     std::vector<std::pair<uint64_t, uint64_t>> rt_ranges_;
     d3d::BindGroupCache ro_pack_resolve_cache_;
-    std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_;
+    std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_; std::vector<uint32_t> ro_pack_strides_; sbuf_stride::WrittenMask sbuf_stride_written_; bool bind_sbuf_stride_entry(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached, uint32_t binding, CommandEncoder& side, GpuBindGroupEntry2* out);
     ro_pack::PackPlan ro_pack_plan_scratch_;
     ro_pack_direct::Scratch ro_direct_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;

@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "gpu/rt_tlas_descriptor.h"
+#include "gpu/sbuf_stride_table.h"
 #include "gpu/state_bridge.h"
 
 namespace playgta6::gpu::bridge {
@@ -496,6 +497,7 @@ DecodeStatus decode_view_words(const StateBridgeDevice& device, const uint32_t w
         out->dimension = static_cast<uint8_t>(d3d::ViewDimension::Buffer);
         out->resource_id = res.resource_id;
         out->structure_byte_stride = 1;
+        out->hw_vsharp_stride = sbuf_stride::encode_hw_vsharp_stride(b.stride);
         out->first_element_or_address = res.offset;
         out->num_elements_or_size = static_cast<uint32_t>(
             std::min<uint64_t>(bytes, res.resource_size > res.offset ? res.resource_size - res.offset : 0));

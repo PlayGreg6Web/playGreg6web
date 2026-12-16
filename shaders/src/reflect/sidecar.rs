@@ -20,6 +20,7 @@ use super::bindless::{
     validate_bindless_array_strides, validate_bindless_binding_strides,
 };
 use super::manifest::write_hash_object;
+use super::sbuf_strides::{StageSbufStrides, parse_stage_sbuf_strides, validate_stage_sbuf_strides};
 use super::tex_bank::{TexBankKind, parse_tex_bank_source_json, validate_tex_bank_lut_binding, validate_tex_bank_slot_binding};
 
 /// Stage-reflection sidecar schema identifier (`runtime/gpu/stage_reflection.h`).
@@ -196,7 +197,7 @@ pub enum SidecarBindingSource {
     RtArena,
     RoPack,
     StSpill,
-    CubeArrayLut, TexBankLut(TexBankKind), TexBankSlot { kind: TexBankKind, slot: u32 },
+    CubeArrayLut, SbufStrideTable, TexBankLut(TexBankKind), TexBankSlot { kind: TexBankKind, slot: u32 },
     Unresolved { reason: Option<String> },
 }
 
@@ -283,7 +284,7 @@ impl From<WgslBindingSource> for SidecarBindingSource {
                 cbv_index_stride,
             },
             WgslBindingSource::RoPack => Self::RoPack, WgslBindingSource::StSpill => Self::StSpill,
-            WgslBindingSource::CubeArrayLut => Self::CubeArrayLut,
+            WgslBindingSource::CubeArrayLut => Self::CubeArrayLut, WgslBindingSource::SbufStrideTable => Self::SbufStrideTable,
             WgslBindingSource::TexBankLut(k) => Self::TexBankLut(k),
             WgslBindingSource::TexBankSlot { kind, slot } => Self::TexBankSlot { kind, slot },
             // The pack's reflection carries the chain (tools/stage_reflection_sidecar.py); here unresolved.
@@ -516,7 +517,7 @@ impl SidecarBindingSource {
                 out.push_str("}}");
             }
             Self::RtArena => out.push_str("{\"rt_arena\": true}"), Self::RoPack => out.push_str("{\"ro_pack\": true}"),
-            Self::StSpill => out.push_str("{\"st_spill\": true}"), Self::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"),
+            Self::StSpill => out.push_str("{\"st_spill\": true}"), Self::CubeArrayLut => out.push_str("{\"cube_array_lut\": true}"), Self::SbufStrideTable => out.push_str("{\"sbuf_stride_table\": true}"),
             Self::TexBankLut(k) => k.write_lut_json(out),
             Self::TexBankSlot { kind, slot } => kind.write_slot_json(*slot, out),
             Self::Unresolved { reason } => {
@@ -763,10 +764,7 @@ pub struct SidecarStageEntry {
     /// `true` when a procedural `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex stage was expanded from
     /// 3 vertices per rect into 6 vertices (2 triangles) per rect (`#663`).
     pub rect_list_expanded: bool,
-    /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
-    pub ro_pack: Option<StageRoPack>,
-    /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
-    pub st_spill: Option<StageStSpill>,
+    pub ro_pack: Option<StageRoPack>, pub st_spill: Option<StageStSpill>, pub sbuf_strides: Option<StageSbufStrides>,
 }
 
 /// Borrowed input for building a `StageReflectionSidecar` from translated stages.
@@ -1049,8 +1047,7 @@ impl StageReflectionSidecar {
                 mesh_output: input.mesh_output,
                 rt_arena: input.rt_arena,
                 rect_list_expanded: input.stage == ShaderStage::Vertex && input.rect_list_expanded,
-                ro_pack: ro_pack_out,
-                st_spill: st_spill_out,
+                ro_pack: ro_pack_out, st_spill: st_spill_out, sbuf_strides: None,
             };
             sidecar.stages.insert(entry.hash, entry);
         }
@@ -1089,11 +1086,10 @@ impl StageReflectionSidecar {
     /// Set deduplicated RT `address_sources` for a stage (empty removes the entry).
     pub fn set_stage_address_sources(&mut self, hash: u64, mut sources: Vec<RtAddressSource>) {
         dedup_and_sort_address_sources(&mut sources);
-        if sources.is_empty() {
-            self.address_sources.remove(&hash);
-        } else {
-            self.address_sources.insert(hash, sources);
-        }
+        if sources.is_empty() { self.address_sources.remove(&hash); } else { self.address_sources.insert(hash, sources); }
+    }
+    pub fn set_stage_sbuf_strides(&mut self, hash: u64, st: Option<StageSbufStrides>) {
+        if let Some(entry) = self.stages.get_mut(&hash) { entry.sbuf_strides = st.filter(|s| !s.entries.is_empty()); }
     }
 
     /// Borrow a stage's reflected RT `address_sources` slice (empty when none).
@@ -1349,6 +1345,7 @@ impl StageReflectionSidecar {
                         }
                     }
                     SidecarBindingSource::CubeArrayLut => { if b.kind != SidecarBindingKind::ReadOnlyStorage { errors.push(format!("stage {hash_hex}: cube_array_lut must be read_only_storage")); } }
+                    SidecarBindingSource::SbufStrideTable => { if b.kind != SidecarBindingKind::Uniform { errors.push(format!("stage {hash_hex}: sbuf_stride_table must be uniform")); } }
                     SidecarBindingSource::TexBankLut(kind) => validate_tex_bank_lut_binding(&hash_hex, b, *kind, &mut errors),
                     SidecarBindingSource::TexBankSlot { kind, slot } => validate_tex_bank_slot_binding(&hash_hex, b, *kind, *slot, &mut errors),
                     SidecarBindingSource::SamplerHeap {
@@ -1855,7 +1852,7 @@ impl StageReflectionSidecar {
                     match &re.source {
                         SidecarBindingSource::RoPack
                         | SidecarBindingSource::StSpill
-                        | SidecarBindingSource::CubeArrayLut | SidecarBindingSource::TexBankLut(_) | SidecarBindingSource::TexBankSlot { .. }
+                        | SidecarBindingSource::CubeArrayLut | SidecarBindingSource::SbufStrideTable | SidecarBindingSource::TexBankLut(_) | SidecarBindingSource::TexBankSlot { .. }
                         | SidecarBindingSource::RtArena
                         | SidecarBindingSource::StaticSampler { .. }
                         | SidecarBindingSource::InlineSampler { .. }
@@ -2047,7 +2044,7 @@ impl StageReflectionSidecar {
                     if let Some(ref src) = se.source {
                         match src {
                             SidecarBindingSource::StSpill
-                            | SidecarBindingSource::RoPack | SidecarBindingSource::CubeArrayLut | SidecarBindingSource::TexBankLut(_) | SidecarBindingSource::TexBankSlot { .. }
+                            | SidecarBindingSource::RoPack | SidecarBindingSource::CubeArrayLut | SidecarBindingSource::SbufStrideTable | SidecarBindingSource::TexBankLut(_) | SidecarBindingSource::TexBankSlot { .. }
                             | SidecarBindingSource::RtArena
                             | SidecarBindingSource::Unresolved { .. }
                             | SidecarBindingSource::StaticSampler { .. }
@@ -2195,6 +2192,7 @@ impl StageReflectionSidecar {
                     "stage {hash_hex}: st_spill binding declared without stage st_spill entries"
                 ));
             }
+            validate_stage_sbuf_strides(&hash_hex, entry.sbuf_strides.as_ref(), &entry.bindings, entry.ro_pack.as_ref(), &mut errors);
             if let Some(sources) = self.address_sources.get(&hash) {
                 validate_stage_address_sources(&hash_hex, sources, &mut errors);
             }
@@ -2265,12 +2263,8 @@ impl StageReflectionSidecar {
                 out.push_str(",\n      \"ro_pack\": ");
                 rp.write_json(out, "      ");
             }
-            if let Some(ref sp) = entry.st_spill
-                && !sp.entries.is_empty()
-            {
-                out.push_str(",\n      \"st_spill\": ");
-                sp.write_json(out, "      ");
-            }
+            if let Some(ref sp) = entry.st_spill && !sp.entries.is_empty() { out.push_str(",\n      \"st_spill\": "); sp.write_json(out, "      "); }
+            if let Some(ref ss) = entry.sbuf_strides && !ss.entries.is_empty() { out.push_str(",\n      \"sbuf_strides\": "); ss.write_json(out, "      "); }
             out.push_str("\n    }");
         });
         out.push_str("\n}\n");
@@ -2375,15 +2369,11 @@ impl StageReflectionSidecar {
             };
             let st_spill = match stage_val.get("st_spill") {
                 Some(SidecarJson::Null) | None => None,
-                Some(v) => {
-                    let sp = parse_sidecar_st_spill(v)
-                        .map_err(|e| format!("stage {hash_key}: st_spill: {e}"))?;
-                    if sp.entries.is_empty() {
-                        None
-                    } else {
-                        Some(sp)
-                    }
-                }
+                Some(v) => { let sp = parse_sidecar_st_spill(v).map_err(|e| format!("stage {hash_key}: st_spill: {e}"))?; (!sp.entries.is_empty()).then_some(sp) }
+            };
+            let sbuf_strides = match stage_val.get("sbuf_strides") {
+                Some(SidecarJson::Null) | None => None,
+                Some(v) => { let ss = parse_stage_sbuf_strides(v).map_err(|e| format!("stage {hash_key}: sbuf_strides: {e}"))?; (!ss.entries.is_empty()).then_some(ss) }
             };
 
             if let Some(v) = stage_val.get("address_sources") {
@@ -2406,8 +2396,7 @@ impl StageReflectionSidecar {
                     mesh_output,
                     rt_arena,
                     rect_list_expanded,
-                    ro_pack,
-                    st_spill,
+                    ro_pack, st_spill, sbuf_strides,
                 },
             );
         }
@@ -3086,6 +3075,7 @@ fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBi
     }
     if val.get("st_spill").and_then(SidecarJson::as_bool) == Some(true) { return Ok(SidecarBindingSource::StSpill); }
     if val.get("cube_array_lut").and_then(SidecarJson::as_bool) == Some(true) { return Ok(SidecarBindingSource::CubeArrayLut); }
+    if val.get("sbuf_stride_table").and_then(SidecarJson::as_bool) == Some(true) { return Ok(SidecarBindingSource::SbufStrideTable); }
     if let Some(res) = parse_tex_bank_source_json(val) { return res; }
     if val.get("rt_arena").and_then(SidecarJson::as_bool) == Some(true) {
         return Ok(SidecarBindingSource::RtArena);

@@ -141,9 +141,16 @@ fn record_vopc_evidence(
     if !(t0 || t1) {
         return;
     }
+    // `v_cmp[x]_class_f{16,32,64}(src0: float, src1: u32_bitmask)`: `src0` is the floating-point
+    // value being classified, while `src1` is a 10-bit unsigned integer class mask (AMD LLVM
+    // frequently lowers `(u & (1u << k)) != 0u` as `v_cmp_class_f32 sdst, <const_float_in_class_k>, u`).
+    if matches!(op, 0x88 | 0x8F | 0x98 | 0x9F | 0xA8 | 0xB8) {
+        if t0 { ev.record(ScalarClass::Float, true); }
+        if t1 { ev.record(ScalarClass::Uint, true); }
+        return;
+    }
     let cls = match op {
-        0x00..=0x5F | 0x88 | 0x8F | 0x98 | 0x9F | 0xA8 | 0xB8 | 0xC8..=0xCF | 0xD8..=0xDF
-        | 0xE8..=0xEF | 0xF8..=0xFF => ScalarClass::Float,
+        0x00..=0x5F | 0xC8..=0xCF | 0xD8..=0xDF | 0xE8..=0xEF | 0xF8..=0xFF => ScalarClass::Float,
         0x60..=0x67 | 0x70..=0x77 | 0x80..=0x87 | 0x90..=0x97 | 0xA0..=0xA7 | 0xB0..=0xB7 => {
             ScalarClass::Sint
         }
@@ -238,6 +245,14 @@ fn scan_insts_for_sample_evidence(
                             set_reg(tracked, tracked_count, *vdst, st0.max(st1));
                             continue;
                         }
+                        0x16 | 0x18 | 0x1A if is_zero_operand(eff_s0, eff_lit) => {
+                            if st1 != TRACK_NONE {
+                                set_reg(tracked, tracked_count, *vdst, st1);
+                            } else {
+                                kill_reg(tracked, tracked_count, *vdst);
+                            }
+                            continue;
+                        }
                         0x16 | 0x1A => {
                             if direct_float_only {
                                 ev.record(ScalarClass::Uint, true);
@@ -284,10 +299,51 @@ fn scan_insts_for_sample_evidence(
                 };
                 let st2 = tracked_state(tracked, *src2);
                 let max_st = st0.max(st1).max(st2);
+                if matches!(*op, 0x2FF..=0x301) {
+                    let hi_src = if (256..511).contains(src1) {
+                        tracked_state(tracked, *src1 + 1)
+                    } else {
+                        TRACK_NONE
+                    };
+                    if is_zero_operand(*src0, *literal) {
+                        // AMD RDNA2 compiler idiom: `v_lsh{l,r}rev_b64 v[d:d+1], 0, v[s:s+1]` is an
+                        // untyped 64-bit register-pair move (no `v_mov_b64` in RDNA2), commonly used
+                        // to copy float texels directly into `image_store` register ranges.
+                        if st1 != TRACK_NONE {
+                            set_reg(tracked, tracked_count, *vdst, st1);
+                        } else {
+                            kill_reg(tracked, tracked_count, *vdst);
+                        }
+                        if let Some(hi_dst) = checked_vgpr_reg(*vdst, 1) {
+                            if hi_src != TRACK_NONE {
+                                set_reg(tracked, tracked_count, hi_dst, hi_src);
+                            } else {
+                                kill_reg(tracked, tracked_count, hi_dst);
+                            }
+                        }
+                        continue;
+                    }
+                    if st0.max(st1).max(hi_src) != TRACK_NONE {
+                        ev.record(classify_vop3_fixed(*op, true), true);
+                    }
+                    kill_reg(tracked, tracked_count, *vdst);
+                    if let Some(hi_dst) = checked_vgpr_reg(*vdst, 1) {
+                        kill_reg(tracked, tracked_count, hi_dst);
+                    }
+                    continue;
+                }
                 if max_st != TRACK_NONE {
                     match *op {
                         0x100..=0x101 | 0x181 => {
                             set_reg(tracked, tracked_count, *vdst, max_st);
+                            continue;
+                        }
+                        0x116 | 0x118 | 0x11A if is_zero_operand(*src0, *literal) => {
+                            if st1 != TRACK_NONE {
+                                set_reg(tracked, tracked_count, *vdst, st1);
+                            } else {
+                                kill_reg(tracked, tracked_count, *vdst);
+                            }
                             continue;
                         }
                         0x377 | 0x378 if st0 != TRACK_NONE => {
@@ -470,12 +526,42 @@ pub(super) fn infer_load_only_int_tex_types(
     inst_tex_dispatches: &BTreeMap<usize, StorageDispatch>,
     already_hinted: &BTreeMap<ResourceKey, MrtOutputType>,
 ) -> BTreeMap<ResourceKey, MrtOutputType> {
+    // Also collect gather4-only SRV keys (keys accessed by non-compare `image_gather4*` and NEVER
+    // by non-gather `image_sample*`, e.g. raw uint stencil / tile-mask gathers such as `tex15467`).
+    let mut gather4_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut non_gather_sample_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+    for (inst_idx, inst) in active.iter().enumerate() {
+        if !reachable_inst.get(inst_idx).copied().unwrap_or(false) || inst.truncated {
+            continue;
+        }
+        let Rdna2Detail::Mimg { op, srsrc, .. } = &inst.detail else {
+            continue;
+        };
+        let Some(layout) = mimg_addr_layout(*op) else {
+            continue;
+        };
+        if layout.is_load || layout.is_store || layout.is_atomic || layout.is_get_lod {
+            continue;
+        }
+        for_each_rsrc_target(inst_idx, *srsrc, inst_tex_keys, inst_tex_dispatches, |key| {
+            if layout.is_gather4 && layout.compare_off.is_none() {
+                gather4_keys.insert(key);
+            } else {
+                non_gather_sample_keys.insert(key);
+            }
+        });
+    }
     let candidates: BTreeSet<ResourceKey> = tex_has_load
         .iter()
         .copied()
+        .filter(|k| !tex_has_sample.contains(k))
+        .chain(
+            gather4_keys
+                .into_iter()
+                .filter(|k| !non_gather_sample_keys.contains(k)),
+        )
         .filter(|k| {
-            !tex_has_sample.contains(k)
-                && !tex_is_depth.contains(k)
+            !tex_is_depth.contains(k)
                 && !tex_has_compare.contains(k)
                 && !already_hinted.contains_key(k)
         })
@@ -510,7 +596,11 @@ pub(super) fn infer_load_only_int_tex_types(
             let Some(layout) = mimg_addr_layout(*op) else {
                 continue;
             };
-            if !layout.is_load || layout.is_store {
+            if (!layout.is_load && !layout.is_gather4)
+                || layout.is_store
+                || layout.is_atomic
+                || layout.compare_off.is_some()
+            {
                 continue;
             }
 
@@ -531,7 +621,7 @@ pub(super) fn infer_load_only_int_tex_types(
             }
 
             let eff = if (*dmask & 0xF) == 0 { 0xF } else { *dmask & 0xF };
-            let data_vgprs = eff.count_ones() as u8;
+            let data_vgprs = if layout.is_gather4 { 4u8 } else { eff.count_ones() as u8 };
             let mut init_tracked = [TRACK_NONE; MAX_VGPRS];
             let mut init_cnt = 0usize;
             for d in 0..data_vgprs {
@@ -1314,6 +1404,88 @@ mod tests {
         assert!(
             out.wgsl.contains("texture_2d<f32>"),
             "v_and_b32 followed by float consumer must stay texture_2d<f32>:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn lshrrev_b64_zero_pair_copy_after_image_load_stays_f32() {
+        // RDNA2 untyped 64-bit register-pair move idiom:
+        //   image_load v[2:4], v1, s[16:23] dmask:0xd
+        //   v_mov_b32 v8, v2
+        //   v_lshrrev_b64 v[10:11], 0, v[3:4]   (op=0x300, src0=0=128)
+        //   image_store v[8:11], v1, s[16:23] dmask:0xf
+        // Shift-by-zero is a pure copy (not integer arithmetic) so the texture must stay f32.
+        let load = encode_mimg_2d(0x00, 2, 0, 4, 0, 0xD);
+        let v_mov = 0x7E00_0000u32 | (8u32 << 17) | (0x01u32 << 9) | (256u32 + 2u32);
+        let lshr64_zero_w0 = (0b110101u32 << 26) | (0x300u32 << 16) | 10u32;
+        let lshr64_zero_w1 = ((256u32 + 3u32) << 9) | 128u32;
+        let store = encode_mimg_2d(0x08, 8, 0, 4, 0, 0xF);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[
+            load[0],
+            load[1],
+            v_mov,
+            lshr64_zero_w0,
+            lshr64_zero_w1,
+            store[0],
+            store[1],
+            s_endpgm,
+        ]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_2d<f32>"),
+            "v_lshrrev_b64 shift-by-0 pair copy must NOT infer texture_2d<u32>:\n{}",
+            out.wgsl
+        );
+        assert!(
+            !out.wgsl.contains("texture_2d<u32>"),
+            "unexpected texture_2d<u32>:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn lshrrev_b64_nonzero_shift_after_image_load_still_infers_u32() {
+        // Real non-zero 64-bit shift (`v_lshrrev_b64 v[10:11], 4, v[2:3]`) is genuine integer ops.
+        let load = encode_mimg_2d(0x00, 2, 0, 4, 0, 0x3);
+        let lshr64_w0 = (0b110101u32 << 26) | (0x300u32 << 16) | 10u32;
+        let lshr64_w1 = ((256u32 + 2u32) << 9) | (128u32 + 4u32);
+        let store = encode_mimg_2d(0x08, 10, 0, 5, 0, 0x3);
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[load[0], load[1], lshr64_w0, lshr64_w1, store[0], store[1], s_endpgm]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_2d<u32>"),
+            "non-zero v_lshrrev_b64 must still infer texture_2d<u32>:\n{}",
+            out.wgsl
+        );
+    }
+
+    #[test]
+    fn gather4_only_int_consumed_infers_u32_without_hints() {
+        // `image_gather4` (op=0x40, dim=1 2D, dmask=0x2) whose gathered lanes are consumed
+        // by `v_cmp_class_f32(0xff800000, v4)` (RDNA2 idiom for `(v4 & 4u) != 0u` where src1 is
+        // the integer bitmask) + `v_cmp_ne_i32 0, v4` must infer `texture_2d<u32>`.
+        let gather = encode_mimg_2d(0x40, 4, 0, 1, 2, 0x2);
+        let v_cmp_ne_0 = 0x7C00_0000u32 | (0x6Du32 << 17) | (4u32 << 9) | 128u32;
+        // VOP3 v_cmp_class_f32 s22, lit(0xff800000), v4 (op=0x88, src0=255 lit, src1=256+4)
+        let v_class_w0 = (0b110101u32 << 26) | (0x088u32 << 16) | 22u32;
+        let v_class_w1 = ((256u32 + 4u32) << 9) | 255u32;
+        let s_endpgm = 0xBF81_0000u32;
+        let bytes = words_to_bytes(&[
+            gather[0], gather[1], v_cmp_ne_0, v_class_w0, v_class_w1, 0xFF80_0000u32, s_endpgm,
+        ]);
+
+        let out = translate_rdna2_to_wgsl(&bytes, &Rdna2TranslateOptions::default()).expect("translate");
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert!(
+            out.wgsl.contains("texture_2d<u32>"),
+            "int-consumed gather4-only SRV (incl. v_cmp_class_f32 bitmask) must infer texture_2d<u32>:\n{}",
             out.wgsl
         );
     }

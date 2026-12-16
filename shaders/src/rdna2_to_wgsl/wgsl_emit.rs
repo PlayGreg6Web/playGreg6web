@@ -900,11 +900,7 @@ pub fn translate_rdna2_to_wgsl(
     super::tex_bank_heap::init(&mut emitter, &plan, active);
     emitter.mubuf_format_narrow_insts =
         super::mubuf_format_width::analyze_narrow_mubuf_format_insts(bytes, active, &cfg, &plan);
-    emitter.sbuf_idxen_strides = super::sbuf_idxen_stride::analyze_sbuf_idxen_strides(
-        &plan,
-        active,
-        &emitter.mubuf_format_narrow_insts,
-    );
+    super::sbuf_idxen_stride::init_sbuf_idxen_strides(&mut emitter, &plan, active);
     emitter.exp_compr_unpack_insts =
         super::exp_compr_format::analyze_exp_compr_unpack(active, &cfg);
     let dynamic_rodata_ctx = dynamic_rodata_plan.map(|p| p.bind_emitter(&mut emitter));
@@ -924,6 +920,7 @@ pub fn translate_rdna2_to_wgsl(
 
     let entry_point = plan.entry_point.clone();
     let dyn_plan = emitter.dyn_heap.take();
+    let sbuf_stride_plan = std::mem::take(&mut emitter.sbuf_idxen_strides);
     let fallback_stats = emitter.fallback_stats;
     let (
         mut module,
@@ -1011,6 +1008,8 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.duplicate_bindings_folded += plan.duplicate_bindings_folded + pre_opt_dedup;
     binding_pack.cbv_merged_into_storage += cbv_merged_into_storage;
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
+    let sbuf_strides =
+        super::sbuf_idxen_stride::finalize_sbuf_strides(&sbuf_stride_plan, &bindings, ro_pack.as_ref());
     validate_emitted_bindings(&bindings, plan.stage)?;
     if dyn_heap.is_some() {
         let ro_direct = ro_pack.as_ref().map_or(0, |rp| rp.direct.len());
@@ -1272,6 +1271,7 @@ pub fn translate_rdna2_to_wgsl(
         address_sources,
         ro_pack,
         st_spill,
+        sbuf_strides,
         dyn_heap,
         rt_prelude_version: if plan.rt_arena {
             Some(RT_PRELUDE_VERSION)

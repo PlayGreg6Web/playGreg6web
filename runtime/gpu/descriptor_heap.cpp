@@ -2515,6 +2515,7 @@ BindGroupPlan BindGroupPlan::build(
             continue;
         }
         if (b.cube_array_lut) { e.source = PlanSource::CubeArrayLut; plan.has_heap_indexed_ = true; plan.entries_.push_back(e); continue; }
+        if (b.sbuf_stride_table) { e.source = PlanSource::SbufStrideTable; plan.entries_.push_back(e); continue; }
         if (b.heap != HeapAccess::None && b.index_chain != 0) {
             // Index chain (#2419): joined against this root signature already. Its reads degrade to a
             // counted miss (null entry), so none of its parameters joins parameter_mask_.
@@ -3255,7 +3256,7 @@ void BindGroupCache::resolve_entries(
         e.binding = p.binding;
         e.root_parameter_index = p.root_parameter_index;
         switch (p.source) {
-        case PlanSource::Unresolved: case PlanSource::CubeArrayLut: break;
+        case PlanSource::Unresolved: case PlanSource::CubeArrayLut: case PlanSource::SbufStrideTable: break;
         case PlanSource::DescriptorTable: {
             const RootArgument& arg = state.argument(bind_point, p.root_parameter_index);
             const uint64_t index = static_cast<uint64_t>(arg.base_index) + p.table_offset;
@@ -3331,7 +3332,7 @@ void BindGroupCache::resolve_entries(
             break;
         }
         }
-        out->null_entries += (e.kind == BindResourceKind::Null && p.source != PlanSource::CubeArrayLut) ? 1u : 0u;
+        out->null_entries += (e.kind == BindResourceKind::Null && p.source != PlanSource::CubeArrayLut && p.source != PlanSource::SbufStrideTable) ? 1u : 0u;
         out->entries.push_back(e);
     }
 }

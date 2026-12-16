@@ -16,8 +16,9 @@ use crate::rdna2_to_wgsl::{
     WgslStageParamInfo, WgslVertexInputInfo,
 };
 use crate::reflect::{
-    RoPackEntry, RtAddressSource, RtAddressSourceKind, SidecarBindingKind, SidecarBindingSource,
-    StSpillEntry, StageRoPack, StageStSpill, TexBankKind,
+    RoPackEntry, RtAddressSource, RtAddressSourceKind, SbufStrideEntry, SbufStrideTarget,
+    SidecarBindingKind, SidecarBindingSource, StSpillEntry, StageRoPack, StageSbufStrides,
+    StageStSpill, TexBankKind,
 };
 
 use super::batch::TranslatedStageData;
@@ -210,7 +211,7 @@ codec_struct!(TranslatedStageData {
     stage, wgsl, entry_point, naga_validated, translated_op_count, unsupported_op_count,
     vertex_input_mode, bindings, vertex_inputs, input_locations, active_input_locations,
     output_locations, vs_outputs, ps_inputs, mesh_output, rt_arena, address_sources, ro_pack,
-    st_spill, dyn_heap, rt_prelude_version, bvh_ops, raw_address, atomic64, rect_list_expanded,
+    st_spill, sbuf_strides, dyn_heap, rt_prelude_version, bvh_ops, raw_address, atomic64, rect_list_expanded,
     binding_pack, barriers_split, barriers_dropped,
 });
 codec_struct!(WgslBindingInfo {
@@ -227,6 +228,23 @@ codec_struct!(StageRoPack { group, binding, entries, direct });
 codec_struct!(RoPackEntry { slot, kind, min_binding_size_bytes, source });
 codec_struct!(StageStSpill { group, binding, entries });
 codec_struct!(StSpillEntry { slot, view_dimension, storage_format, source });
+codec_struct!(StageSbufStrides { group, binding, entries });
+codec_struct!(SbufStrideEntry { slot, target });
+impl Codec for SbufStrideTarget {
+    fn enc(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Binding(b) => { out.push(0); b.enc(out); }
+            Self::RoPackSlot(r) => { out.push(1); r.enc(out); }
+        }
+    }
+    fn dec(d: &mut Dec<'_>) -> Option<Self> {
+        match u8::dec(d)? {
+            0 => Some(Self::Binding(u32::dec(d)?)),
+            1 => Some(Self::RoPackSlot(u32::dec(d)?)),
+            _ => None,
+        }
+    }
+}
 codec_struct!(StageDynHeap { bases, words, buffers });
 codec_struct!(BindingPackStats {
     dead_bindings_pruned, duplicate_bindings_folded, cbv_merged_into_storage,
@@ -361,6 +379,7 @@ macro_rules! codec_binding_source {
                     Self::RoPack => $out.push(15),
                     Self::StSpill => $out.push(16),
                     Self::CubeArrayLut => $out.push(19),
+                    Self::SbufStrideTable => $out.push(22),
                     Self::TexBankLut(k) => { $out.push(20); $out.push(k.to_u8()); }
                     Self::TexBankSlot { kind, slot } => { $out.push(21); $out.push(kind.to_u8()); slot.enc($out); }
                     $($own)*
@@ -407,6 +426,7 @@ macro_rules! codec_binding_source {
                     15 => Self::RoPack,
                     16 => Self::StSpill,
                     19 => Self::CubeArrayLut,
+                    22 => Self::SbufStrideTable,
                     20 => Self::TexBankLut(TexBankKind::from_u8(u8::dec($d)?)?),
                     21 => Self::TexBankSlot { kind: TexBankKind::from_u8(u8::dec($d)?)?, slot: u32::dec($d)? },
                     $($own_dec)*

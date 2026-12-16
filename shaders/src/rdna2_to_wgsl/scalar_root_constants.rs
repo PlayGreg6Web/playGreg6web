@@ -591,7 +591,7 @@ fn classify_binding_source_sgprs(
         | WgslBindingSource::InlineSampler { .. }
         | WgslBindingSource::RoPack
         | WgslBindingSource::StSpill
-        | WgslBindingSource::CubeArrayLut | WgslBindingSource::TexBankLut(_) | WgslBindingSource::TexBankSlot { .. }
+        | WgslBindingSource::CubeArrayLut | WgslBindingSource::SbufStrideTable | WgslBindingSource::TexBankLut(_) | WgslBindingSource::TexBankSlot { .. }
         | WgslBindingSource::IndexChain(_)
         | WgslBindingSource::DynHeap(_) => {}
     }

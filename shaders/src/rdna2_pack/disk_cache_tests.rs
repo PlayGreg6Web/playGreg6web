@@ -195,6 +195,7 @@ fn every_reflection_field_round_trips_exactly() {
         WgslBindingSource::RoPack,
         WgslBindingSource::StSpill,
         WgslBindingSource::CubeArrayLut,
+        WgslBindingSource::SbufStrideTable,
         WgslBindingSource::TexBankLut(crate::reflect::TexBankKind::Tex2d),
         WgslBindingSource::TexBankSlot { kind: crate::reflect::TexBankKind::Depth2dArray, slot: 7 },
         WgslBindingSource::IndexChain("chain_tag"),
@@ -246,6 +247,20 @@ fn every_reflection_field_round_trips_exactly() {
             storage_format: 22,
             source: Some(SidecarBindingSource::RootConstants { user_sgpr: 7 }),
         }],
+    });
+    data.sbuf_strides = Some(crate::reflect::StageSbufStrides {
+        group: 0,
+        binding: 9,
+        entries: vec![
+            crate::reflect::SbufStrideEntry {
+                slot: 0,
+                target: crate::reflect::SbufStrideTarget::Binding(3),
+            },
+            crate::reflect::SbufStrideEntry {
+                slot: 1,
+                target: crate::reflect::SbufStrideTarget::RoPackSlot(2),
+            },
+        ],
     });
     data.dyn_heap = Some(StageDynHeap { bases: vec![2, 9], words: true, buffers: false });
     data.rt_prelude_version = Some(3);

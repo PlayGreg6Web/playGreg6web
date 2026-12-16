@@ -928,6 +928,7 @@ fn sidecar_st_spill_json_roundtrip_and_validation() {
                 source: None,
             }],
         }),
+        sbuf_strides: None,
     });
     assert_eq!(null_src_sidecar.validate(), Vec::<String>::new());
     let null_json = null_src_sidecar.render_json();

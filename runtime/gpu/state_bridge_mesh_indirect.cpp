@@ -1257,4 +1257,59 @@ void populate_rt_dispatch_inputs(const d3d::RootArgumentState& root_args,
     };
 }
 
+uint32_t StateBridgeDevice::ensure_sbuf_stride_pool(CommandEncoder& encoder) {
+    if (const uint32_t cached = sbuf_stride_pool_id_cached_.load(std::memory_order_acquire); cached != 0) {
+        return cached;
+    }
+    std::lock_guard lock(objects_mutex_);
+    if (sbuf_stride_pool_id_ == 0) {
+        sbuf_stride_pool_id_ = allocate_id();
+        emit_device_object(sbuf_stride_pool_id_, encoder, [&](CommandEncoder& dst) {
+            dst.create_buffer(sbuf_stride_pool_id_, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst,
+                              sbuf_stride::kPoolTotalBytes);
+        });
+        sbuf_stride_pool_id_cached_.store(sbuf_stride_pool_id_, std::memory_order_release);
+    }
+    return sbuf_stride_pool_id_;
+}
+
+bool CommandListBridge::bind_sbuf_stride_entry(const StateBridgeDevice::GroupLayoutRecord& group,
+                                               const d3d::CachedBindGroup& cached,
+                                               uint32_t binding,
+                                               CommandEncoder& side,
+                                               GpuBindGroupEntry2* out) {
+    uint32_t words[sbuf_stride::kMaxSlots] = {};
+    for (const sbuf_stride::Table& tbl : group.sbuf_stride_tables) {
+        if (tbl.binding == binding) {
+            sbuf_stride::gather_stride_words(tbl, cached.entries, ro_pack_strides_, words);
+            break;
+        }
+    }
+    out->resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+    uint32_t slot = 0u;
+    if (device_.sbuf_stride_pool().intern(words, &slot)) {
+        const uint32_t pool_id = device_.ensure_sbuf_stride_pool(side);
+        const uint64_t off = uint64_t{slot} * sbuf_stride::kPoolSlotBytes;
+        const bool is_prelude = (&side != &encoder_);
+        if (is_prelude || sbuf_stride_written_.mark_if_unset(slot)) {
+            side.write_buffer(pool_id, off, words, sbuf_stride::kPoolSlotBytes);
+        }
+        out->resource_id = pool_id;
+        out->offset = off;
+        out->size = sbuf_stride::kPoolSlotBytes;
+        note_recorded_resource(pool_id);
+        return true;
+    }
+    // Fallback if >512 distinct stride vectors occur: allocate one 256B slot from root_constant_ring.
+    const uint32_t ring_id = device_.ensure_root_constant_ring(side);
+    bool wrapped = false;
+    const uint32_t ring_off = device_.allocate_root_constants(sbuf_stride::kPoolSlotBytes, &wrapped);
+    side.write_buffer(ring_id, ring_off, words, sbuf_stride::kPoolSlotBytes);
+    out->resource_id = ring_id;
+    out->offset = ring_off;
+    out->size = sbuf_stride::kPoolSlotBytes;
+    note_recorded_resource(ring_id);
+    return true;
+}
+
 }  // namespace playgta6::gpu::bridge
