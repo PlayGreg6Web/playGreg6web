@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace playgta6::gpu::dyn_heap {
@@ -84,12 +86,42 @@ struct Resource {
     uint64_t version = 0;
 };
 
-// GPU copy the caller encodes before the dispatch: resource bytes [0, bytes) -> arena[arena_index] offset.
+// GPU copy the caller encodes before the dispatch: resource bytes [src_offset, src_offset + bytes)
+// -> arena[arena_index] at [arena_offset, arena_offset + bytes).
 struct CopyOp {
     uint32_t resource_id = 0;
     uint64_t arena_offset = 0;
-    uint64_t bytes = 0;  // resource bytes rounded up to 4 (copyBufferToBuffer granularity)
+    uint64_t bytes = 0;  // copy bytes rounded up to 4 (copyBufferToBuffer granularity)
     uint32_t arena_index = 0;
+    uint64_t src_offset = 0;
+};
+
+// Bounded, lossless set of 4-byte-aligned dirty subranges inside a resident resource.
+// Keeps up to kMaxRanges disjoint spans (merging adjacent spans within kCoalesceGapBytes, or the
+// closest adjacent pair on overflow) so small writes at opposite ends of a large buffer never
+// force a full-buffer GPU copy.
+struct DirtyRange {
+    uint64_t begin = 0;
+    uint64_t end = 0;
+};
+
+struct DirtyRangeSet {
+    static constexpr size_t kMaxRanges = 4u;
+    static constexpr uint64_t kCoalesceGapBytes = 4096u;
+    DirtyRange ranges[kMaxRanges] = {};
+    uint8_t count = 0;
+    bool full = false;
+
+    void mark_full() noexcept {
+        count = 0;
+        full = true;
+    }
+    void clear() noexcept {
+        count = 0;
+        full = false;
+    }
+    bool empty() const noexcept { return !full && count == 0; }
+    void add(uint64_t offset, uint64_t bytes) noexcept;
 };
 
 enum class Skip : uint8_t { Empty, TooLarge, Overlap, ArenaFull, Deferred, Count };
@@ -100,12 +132,13 @@ struct Plan {
     uint32_t resident = 0;  // wanted resources resident after the plan
     uint32_t skipped[static_cast<size_t>(Skip::Count)] = {};
     bool ranges_changed = false;  // the range table must be re-packed
+    uint64_t largest_arena_full_bytes = 0;
     void clear();
 };
 
 struct Stats {
     uint64_t resident_resources = 0, resident_bytes = 0;
-    uint64_t plans = 0, copies = 0, copy_bytes = 0, evictions = 0;
+    uint64_t plans = 0, copies = 0, copy_bytes = 0, subrange_copies = 0, evictions = 0;
     uint64_t skipped[static_cast<size_t>(Skip::Count)] = {};
 };
 
@@ -122,7 +155,16 @@ public:
     // At most `max_new` resources / `max_new_bytes` are placed per call; the rest are skipped as
     // `deferred` and placed by a later call, so one dispatch never carries the whole warm-up copy.
     void plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out, uint32_t max_new = UINT32_MAX,
-              uint64_t max_new_bytes = UINT64_MAX);
+              uint64_t max_new_bytes = UINT64_MAX,
+              std::unordered_map<uint32_t, DirtyRangeSet>* dirty_ranges = nullptr);
+    // Incremental fast path when the resident selection did not change: emits only subrange/full
+    // copies for resident entries present in `dirty_ranges` and updates their versions.
+    void plan_dirty_only(const std::unordered_map<uint32_t, uint64_t>& versions,
+                         std::unordered_map<uint32_t, DirtyRangeSet>* dirty_ranges, Plan* out);
+    // Targeted defragmentation: evicts entries from the highest arena offset downward in the best
+    // candidate arena until a contiguous free block of `required_bytes` (aligned to kArenaAlign)
+    // opens up, preserving large front-of-arena buffers untouched.
+    bool evict_tail_to_fit(uint64_t required_bytes);
     void forget(uint32_t resource_id);  // resource destroyed or its memory remapped
     void reset();                       // device lost / teardown
     // New capacity (splits across arena 0 <= 512 MiB and arena 1 <= 512 MiB): every resource is dropped.
@@ -140,6 +182,9 @@ public:
     size_t range_count() const { return by_va_.size(); }
     // header | heap_words (heap_slots * 8 dwords) | ranges.
     void pack_meta(const uint32_t* heap_words, uint32_t heap_slots, std::vector<uint32_t>* out) const;
+    // Packs only the header and sorted range table (skipping heap_slots * 8 zero dwords).
+    void pack_header_and_ranges(uint32_t heap_slots, uint32_t out_header[kHeaderDwords],
+                                std::vector<uint32_t>* out_ranges) const;
     // Arena offset of `va` and bytes valid from it; false when no resident range holds it.
     bool resolve(uint64_t va, uint64_t* arena_offset, uint64_t* valid_bytes, uint32_t* arena_index = nullptr) const;
 
@@ -151,6 +196,8 @@ private:
         uint32_t arena_index = 0;
     };
 
+    void emit_dirty_copies(uint32_t id, const Entry& e, std::unordered_map<uint32_t, DirtyRangeSet>* dirty_ranges,
+                           Plan* out);
     bool allocate(uint64_t size, uint32_t* arena_index, uint64_t* offset);
     void release(uint32_t arena_index, uint64_t offset, uint64_t size);
     void evict(uint32_t id);
@@ -163,6 +210,7 @@ private:
     std::map<uint32_t, Entry> by_id_;
     std::map<uint64_t, uint32_t> by_va_;       // range start -> resource id
     std::map<uint64_t, uint64_t> free_[kArenaCount];  // per-arena free block offset -> size
+    std::unordered_set<uint32_t> plan_seen_;          // reusable scratch for plan()
 };
 
 // Which buffer resources the buffer descriptors of a heap (or table) reference. `lookup` maps a V#

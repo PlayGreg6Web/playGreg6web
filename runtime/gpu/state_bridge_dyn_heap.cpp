@@ -115,7 +115,7 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
                 cp.dst_id = dst_arena;
                 cp.src_id = c.resource_id;
                 cp.dst_offset = c.arena_offset;
-                cp.src_offset = 0u;
+                cp.src_offset = c.src_offset;
                 cp.size = c.bytes;
                 encoder_.emit_packet(kGpuOpcodeCopyBuffer, &cp, sizeof(cp));
                 ro_pack_pin_scratch_.push_back(c.resource_id);
@@ -137,7 +137,7 @@ bool CommandListBridge::prepare_dyn_heap(dyn_heap::Bindings* out) {
                     const uint64_t chunk = std::min(c.bytes - copied, kMaxDynCopyChunkBytes);
                     ro_pack::CopyOp op{};
                     op.src_buffer_id = c.resource_id;
-                    op.src_byte_offset = copied;
+                    op.src_byte_offset = c.src_offset + copied;
                     op.dst_buffer_id = dst_arena;
                     op.dst_byte_offset = c.arena_offset + copied;
                     op.word_len = static_cast<uint32_t>(chunk / 4u);
@@ -165,7 +165,11 @@ void CommandListBridge::note_dyn_heap_writes() {
     dyn_heap::DeviceState& dyn = device_.dyn_heap_state();
     for (const BoundGroup& b : compute_groups_) {
         for (const BoundGroup::WrittenBuffer& w : b.written_buffers) {
-            dyn.note_gpu_write(w.id);
+            if (w.bytes != 0u) {
+                dyn.note_gpu_write_range(w.id, w.offset, w.bytes);
+            } else {
+                dyn.note_gpu_write(w.id);
+            }
         }
     }
 }

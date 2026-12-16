@@ -145,11 +145,75 @@ const char* skip_name(Skip s) {
     return "unknown";
 }
 
+void DirtyRangeSet::add(uint64_t offset, uint64_t bytes) noexcept {
+    if (full || bytes == 0u) {
+        return;
+    }
+    if (bytes == std::numeric_limits<uint64_t>::max() || offset > std::numeric_limits<uint64_t>::max() - bytes) {
+        mark_full();
+        return;
+    }
+    const uint64_t raw_end = offset + bytes;
+    if (raw_end > std::numeric_limits<uint64_t>::max() - 3u) {
+        mark_full();
+        return;
+    }
+    uint64_t lo = offset & ~uint64_t{3};
+    uint64_t hi = (raw_end + 3u) & ~uint64_t{3};
+    if (hi <= lo) {
+        return;
+    }
+    DirtyRange tmp[kMaxRanges + 1];
+    size_t n = 0;
+    bool inserted = false;
+    for (uint8_t i = 0; i < count; ++i) {
+        const DirtyRange& r = ranges[i];
+        if (r.end < lo && lo - r.end > kCoalesceGapBytes) {
+            tmp[n++] = r;
+            continue;
+        }
+        if (hi < r.begin && r.begin - hi > kCoalesceGapBytes) {
+            if (!inserted) {
+                tmp[n++] = DirtyRange{lo, hi};
+                inserted = true;
+            }
+            tmp[n++] = r;
+            continue;
+        }
+        lo = std::min(lo, r.begin);
+        hi = std::max(hi, r.end);
+    }
+    if (!inserted) {
+        tmp[n++] = DirtyRange{lo, hi};
+    }
+    while (n > kMaxRanges) {
+        size_t best = 0;
+        uint64_t best_gap = tmp[1].begin - tmp[0].end;
+        for (size_t i = 1; i + 1 < n; ++i) {
+            const uint64_t gap = tmp[i + 1].begin - tmp[i].end;
+            if (gap < best_gap) {
+                best_gap = gap;
+                best = i;
+            }
+        }
+        tmp[best].end = tmp[best + 1].end;
+        for (size_t i = best + 1; i + 1 < n; ++i) {
+            tmp[i] = tmp[i + 1];
+        }
+        --n;
+    }
+    count = static_cast<uint8_t>(n);
+    for (size_t i = 0; i < n; ++i) {
+        ranges[i] = tmp[i];
+    }
+}
+
 void Plan::clear() {
     copies.clear();
     resident = 0;
     std::fill(std::begin(skipped), std::end(skipped), 0u);
     ranges_changed = false;
+    largest_arena_full_bytes = 0;
 }
 
 Arena::Arena(uint64_t capacity_bytes) { resize(capacity_bytes); }
@@ -196,12 +260,21 @@ bool Arena::allocate(uint64_t size, uint32_t* arena_index, uint64_t* offset) {
             continue;
         }
         auto& fl = free_[a];
+        auto best = fl.end();
         for (auto it = fl.begin(); it != fl.end(); ++it) {
             if (it->second < size) {
                 continue;
             }
-            const uint64_t off = it->first, rest = it->second - size;
-            fl.erase(it);
+            if (best == fl.end() || it->second < best->second) {
+                best = it;
+                if (best->second == size) {
+                    break;  // exact fit
+                }
+            }
+        }
+        if (best != fl.end()) {
+            const uint64_t off = best->first, rest = best->second - size;
+            fl.erase(best);
             if (rest != 0) {
                 fl.emplace(off + size, rest);
             }
@@ -292,8 +365,125 @@ bool Arena::evict_stale_overlaps(uint64_t va, uint64_t bytes, uint64_t epoch) {
     return true;
 }
 
+void Arena::emit_dirty_copies(uint32_t id, const Entry& e, std::unordered_map<uint32_t, DirtyRangeSet>* dirty_ranges,
+                              Plan* out) {
+    const uint64_t total_copy_bytes = align_up(e.bytes, 4);
+    if (dirty_ranges != nullptr) {
+        const auto dit = dirty_ranges->find(id);
+        if (dit != dirty_ranges->end()) {
+            const DirtyRangeSet drs = dit->second;
+            dirty_ranges->erase(dit);
+            if (!drs.full && drs.count != 0) {
+                for (uint8_t k = 0; k < drs.count; ++k) {
+                    if (drs.ranges[k].begin >= total_copy_bytes) {
+                        continue;
+                    }
+                    const uint64_t lo = drs.ranges[k].begin & ~uint64_t{3};
+                    const uint64_t hi = std::min<uint64_t>(align_up(drs.ranges[k].end, 4), total_copy_bytes);
+                    if (hi <= lo) {
+                        continue;
+                    }
+                    const uint64_t len = hi - lo;
+                    out->copies.push_back(CopyOp{id, e.arena_offset + lo, len, e.arena_index, lo});
+                    ++stats_.copies;
+                    stats_.copy_bytes += len;
+                    if (lo != 0 || len < total_copy_bytes) {
+                        ++stats_.subrange_copies;
+                    }
+                }
+                return;
+            }
+        }
+    }
+    out->copies.push_back(CopyOp{id, e.arena_offset, total_copy_bytes, e.arena_index, 0});
+    ++stats_.copies;
+    stats_.copy_bytes += total_copy_bytes;
+}
+
+bool Arena::evict_tail_to_fit(uint64_t required_bytes) {
+    const uint64_t need = align_up(required_bytes, kArenaAlign);
+    if (need == 0) {
+        return true;
+    }
+    uint32_t best_arena = kArenaCount;
+    uint64_t best_free = 0;
+    for (uint32_t a = 0; a < kArenaCount; ++a) {
+        if (arena_cap_[a] < need) {
+            continue;
+        }
+        uint64_t total_free = 0;
+        for (const auto& [foff, fsz] : free_[a]) {
+            (void)foff;
+            if (fsz >= need) {
+                return true;
+            }
+            total_free += fsz;
+        }
+        if (best_arena == kArenaCount || total_free > best_free) {
+            best_arena = a;
+            best_free = total_free;
+        }
+    }
+    if (best_arena == kArenaCount) {
+        return false;
+    }
+    std::vector<std::pair<uint64_t, uint32_t>> victims;
+    for (const auto& [id, e] : by_id_) {
+        if (e.arena_index == best_arena) {
+            victims.emplace_back(e.arena_offset, id);
+        }
+    }
+    std::sort(victims.begin(), victims.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (const auto& [off, id] : victims) {
+        (void)off;
+        evict(id);
+        ++stats_.evictions;
+        for (const auto& [foff, fsz] : free_[best_arena]) {
+            (void)foff;
+            if (fsz >= need) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void Arena::plan_dirty_only(const std::unordered_map<uint32_t, uint64_t>& versions,
+                            std::unordered_map<uint32_t, DirtyRangeSet>* dirty_ranges, Plan* out) {
+    out->clear();
+    ++stats_.plans;
+    out->resident = static_cast<uint32_t>(by_id_.size());
+    if (dirty_ranges == nullptr || dirty_ranges->empty()) {
+        return;
+    }
+    std::vector<uint32_t> dirty_ids;
+    dirty_ids.reserve(dirty_ranges->size());
+    for (const auto& [id, drs] : *dirty_ranges) {
+        if (!drs.empty()) {
+            dirty_ids.push_back(id);
+        }
+    }
+    std::sort(dirty_ids.begin(), dirty_ids.end());
+    for (const uint32_t id : dirty_ids) {
+        const auto it = by_id_.find(id);
+        if (it == by_id_.end()) {
+            dirty_ranges->erase(id);
+            continue;
+        }
+        const auto vit = versions.find(id);
+        const uint64_t ver = vit != versions.end() ? vit->second : 0u;
+        if (it->second.version == ver) {
+            dirty_ranges->erase(id);
+            continue;
+        }
+        it->second.version = ver;
+        emit_dirty_copies(id, it->second, dirty_ranges, out);
+    }
+    dirty_ranges->clear();
+}
+
 void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out, uint32_t max_new,
-                 uint64_t max_new_bytes) {
+                 uint64_t max_new_bytes, std::unordered_map<uint32_t, DirtyRangeSet>* dirty_ranges) {
     out->clear();
     uint32_t placed_new = 0;
     uint64_t placed_new_bytes = 0;
@@ -305,20 +495,28 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
             it->second.last_epoch = epoch;
         }
     }
-    std::unordered_set<uint32_t> seen;
-    seen.reserve(count);
+    plan_seen_.clear();
+    plan_seen_.reserve(count);
     const auto skip = [&](Skip s) {
         ++out->skipped[static_cast<size_t>(s)];
         ++stats_.skipped[static_cast<size_t>(s)];
     };
-    const auto copy = [&](uint32_t id, const Entry& e) {
-        out->copies.push_back(CopyOp{id, e.arena_offset, align_up(e.bytes, 4), e.arena_index});
+    const auto copy_full = [&](uint32_t id, const Entry& e) {
+        const uint64_t copy_bytes = align_up(e.bytes, 4);
+        out->copies.push_back(CopyOp{id, e.arena_offset, copy_bytes, e.arena_index, 0});
         ++stats_.copies;
-        stats_.copy_bytes += align_up(e.bytes, 4);
+        stats_.copy_bytes += copy_bytes;
+        if (dirty_ranges != nullptr) {
+            dirty_ranges->erase(id);
+        }
     };
+    uint64_t max_single = 0;
+    for (uint32_t a = 0; a < kArenaCount; ++a) {
+        max_single = std::max(max_single, arena_cap_[a]);
+    }
     for (size_t i = 0; i < count; ++i) {
         const Resource& w = wanted[i];
-        if (!seen.insert(w.id).second) {
+        if (!plan_seen_.insert(w.id).second) {
             continue;
         }
         const uint64_t va = w.va & kVaMask;
@@ -335,13 +533,12 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
         if (it != by_id_.end()) {
             if (it->second.version != w.version) {
                 it->second.version = w.version;
-                copy(w.id, it->second);
+                emit_dirty_copies(w.id, it->second, dirty_ranges, out);
             }
             ++out->resident;
             continue;
         }
         const uint64_t alloc = align_up(w.bytes, kArenaAlign);
-        const uint64_t max_single = std::max(arena_cap_[0], arena_cap_[1]);
         if (alloc > max_single || va + w.bytes > kVaMask + 1) {
             skip(Skip::TooLarge);
             continue;
@@ -374,12 +571,16 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
                 break;
             }
             evict(victim);
+            if (dirty_ranges != nullptr) {
+                dirty_ranges->erase(victim);
+            }
             ++stats_.evictions;
             out->ranges_changed = true;
             placed = allocate(alloc, &arena_idx, &offset);
         }
         if (!placed) {
             skip(Skip::ArenaFull);
+            out->largest_arena_full_bytes = std::max(out->largest_arena_full_bytes, alloc);
             continue;
         }
         Entry e;
@@ -395,10 +596,33 @@ void Arena::plan(const Resource* wanted, size_t count, uint64_t epoch, Plan* out
         ++stats_.resident_resources;
         stats_.resident_bytes += w.bytes;
         out->ranges_changed = true;
-        copy(w.id, e);
+        copy_full(w.id, e);
         ++out->resident;
         ++placed_new;
         placed_new_bytes += alloc;
+    }
+}
+
+void Arena::pack_header_and_ranges(uint32_t heap_slots, uint32_t out_header[kHeaderDwords],
+                                   std::vector<uint32_t>* out_ranges) const {
+    const size_t words = size_t{heap_slots} * kSlotDwords;
+    std::fill(out_header, out_header + kHeaderDwords, 0u);
+    out_header[kHdrMagic] = kMetaMagic;
+    out_header[kHdrVersion] = kMetaVersion;
+    out_header[kHdrHeapSlots] = heap_slots;
+    out_header[kHdrWordsDw] = kHeaderDwords;
+    out_header[kHdrRangeCount] = static_cast<uint32_t>(by_va_.size());
+    out_header[kHdrRangesDw] = static_cast<uint32_t>(kHeaderDwords + words);
+    out_header[kHdrArenaBytes] = static_cast<uint32_t>(capacity_);
+    out_ranges->resize(by_va_.size() * kRangeDwords);
+    uint32_t* r = out_ranges->data();
+    for (const auto& [va, id] : by_va_) {
+        const Entry& e = by_id_.at(id);
+        r[0] = static_cast<uint32_t>(va);
+        r[1] = static_cast<uint32_t>(va >> 32);
+        r[2] = static_cast<uint32_t>(e.bytes);
+        r[3] = encode_arena_offset(e.arena_index, e.arena_offset);
+        r += kRangeDwords;
     }
 }
 

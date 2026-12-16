@@ -743,6 +743,9 @@ void CommandListBridge::rebind_compute_stage(ComputePipelineState* state, d3d::B
 
 void CommandListBridge::mesh_compute_epilogue(ComputePipelineState* stage,
                                               std::vector<StorageRedirect>* active) {
+    if (dyn_heap::enabled()) {
+        note_dyn_heap_writes();
+    }
     const bool homes_out = emit_home_copies(false);
     if (stage != nullptr && stage->layout_ != nullptr && stage->layout_->dyn_heap) {
         pass_home_tracker_.freshness().invalidate_all();

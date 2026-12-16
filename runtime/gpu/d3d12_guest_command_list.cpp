@@ -3922,6 +3922,7 @@ void CommandList::ResolveQueryData(com::CallContext& ctx) {
                     const uint32_t byte_len = static_cast<uint32_t>(n * sizeof(uint64_t));
                     const uint64_t cur_off = offset + written * sizeof(uint64_t);
                     encoder_.write_buffer(dst->id(), static_cast<uint32_t>(cur_off), ones.data(), byte_len);
+                    device_->state_bridge().note_buffer_upload(dst->id(), cur_off, ones.data(), byte_len, encoder_);
                     if (dst->cpu_address() != 0) {
                         com::write_guest(dst->cpu_address() + cur_off, ones.data(), byte_len);
                     }
@@ -3949,6 +3950,7 @@ void CommandList::ResolveQueryData(com::CallContext& ctx) {
     p.buffer_id = dst->id();
     p.dst_offset = offset;
     bridge_.QueryPacket(kGpuOpcodeResolveQuery, &p, sizeof(p), dst->id(), true);
+    device_->state_bridge().note_dyn_heap_gpu_write(dst->id());
     count_work(Work::QueryPackets);
     count_work(Work::QueryResultsWritten, static_cast<uint32_t>(count));
     if (dst->cpu_address() != 0) {

@@ -126,7 +126,7 @@ struct Counters {
     // Selection (the last one, and how often it ran) and arena sizing.
     uint64_t selections = 0, selected = 0, selected_bytes = 0, unwritten = 0, oversized = 0, over_budget = 0;
     uint64_t over_budget_bytes = 0, over_budget_small = 0;
-    uint64_t arena_grows = 0;
+    uint64_t arena_grows = 0, tail_defrags = 0, full_resets = 0;
     // CPU uploads mirrored into the arena, copies dropped because their resource went away.
     uint64_t mirror_writes = 0, mirror_bytes = 0, copies_dropped = 0;
     // Raw-VA (heap_unmapped) descriptors and unwritten ID3D12Resource guest-RAM recovery.
@@ -155,6 +155,9 @@ public:
     void confirm_copies(std::vector<CopyOp>* copies);
     // A compute dispatch bound `resource_id` writable (its arena copy is stale from now on).
     void note_gpu_write(uint32_t resource_id);
+    // A compute dispatch / GPU pass wrote `[offset, offset + bytes)` of `resource_id`: narrows the
+    // arena refresh copy to the dirtied subrange(s) when resident (full resource when bytes == 0 or UINT64_MAX).
+    void note_gpu_write_range(uint32_t resource_id, uint64_t offset, uint64_t bytes);
     // CPU bytes uploaded into `resource_id` at `offset` (a queue write in `encoder`): marks the
     // resource as holding content and writes the same bytes into its arena range when resident.
     void note_cpu_write(uint32_t resource_id, uint64_t offset, const void* data, uint64_t bytes,
@@ -187,19 +190,28 @@ private:
     uint64_t heap_generation_ = 0;
     uint64_t heap_scan_list_ = 0;
     uint32_t heap_slots_ = 0;
-    std::vector<uint32_t> words_;       // last heap words written to the meta
-    std::vector<uint8_t> snapshot_;     // scratch: the heap's bytes
-    std::vector<Resource> candidates_;  // the heap's buffers
-    std::vector<Resource> wanted_;      // the selection (versions refreshed per plan)
-    std::vector<uint32_t> meta_scratch_;
+    std::vector<uint32_t> words_;              // last heap words written to the meta
+    std::vector<uint32_t> fresh_words_;        // scratch: current heap words during scan
+    std::vector<uint8_t> snapshot_;            // scratch: the heap's bytes
+    std::vector<Resource> candidates_;         // the heap's buffers
+    std::unordered_set<uint32_t> candidate_ids_;
+    std::vector<Resource> wanted_;             // the selection (versions refreshed per plan)
+    std::vector<uint32_t> ranges_scratch_;     // scratch: packed range table dwords
+    std::vector<uint32_t> last_ranges_words_;  // last range table dwords written to the meta
+    uint32_t last_ranges_dw_ = 0;
+    uint32_t last_header_[kHeaderDwords] = {};
+    bool last_header_valid_ = false;
     std::unordered_map<uint32_t, uint64_t> last_write_;   // resource -> serial of its last write (CPU or GPU)
     std::unordered_map<uint32_t, uint64_t> gpu_write_;    // resource -> serial of its last compute write
+    std::unordered_map<uint32_t, DirtyRangeSet> gpu_dirty_;  // resident resource -> dirty GPU subranges
     bool ranges_dirty_ = true;
     uint32_t device_generation_ = 0;  // device_generation::current() the buffers' contents belong to
     bool selection_dirty_ = true;     // candidates or the written set changed since the last selection
     bool defragged_for_selection_ = false;
+    bool selection_plan_pending_ = false;  // full Arena::plan needed (new selection / deferred / recovery)
     bool plan_dirty_ = false;         // the arena has work: new selection, deferred placements, stale copies
     uint64_t selection_list_ = 0;
+    uint64_t last_selection_serial_ = 0;
     Plan plan_{};
     Counters counters_{};
     std::vector<uint64_t> selected_top_bytes_;

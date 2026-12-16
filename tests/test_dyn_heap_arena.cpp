@@ -354,6 +354,92 @@ void test_raw_span_collection_and_clipping() {
     uint64_t off = 0, valid = 0;
     CHECK(!a.resolve(0x300000, &off, &valid) && a.resolve(0x300200, &off, &valid) && valid == 512);
 }
+
+void test_subrange_dirty_copies_and_coalescing() {
+    DirtyRangeSet drs;
+    CHECK(drs.empty());
+    // Unaligned writes round outward to 4-byte boundaries; close writes (<= 4 KiB gap) coalesce.
+    drs.add(5, 10);      // [4, 16)
+    drs.add(100, 12);    // gap = 84 <= 4096 -> merges to [4, 112)
+    CHECK(!drs.full && drs.count == 1 && drs.ranges[0].begin == 4 && drs.ranges[0].end == 112);
+
+    // Far-away writes stay disjoint up to kMaxRanges (4), then merge the closest adjacent pair.
+    drs.add(20000, 64);     // [20000, 20064)
+    drs.add(40000, 64);     // [40000, 40064)
+    drs.add(1000000, 64);   // [1000000, 1000064)
+    CHECK(drs.count == 4);
+    drs.add(28000, 64);     // 5th range: closest gap is between 20064 and 28000 -> merges [20000, 28064)
+    CHECK(drs.count == 4);
+    CHECK(drs.ranges[0].begin == 4 && drs.ranges[0].end == 112);
+    CHECK(drs.ranges[1].begin == 20000 && drs.ranges[1].end == 28064);
+    CHECK(drs.ranges[2].begin == 40000 && drs.ranges[2].end == 40064);
+    CHECK(drs.ranges[3].begin == 1000000 && drs.ranges[3].end == 1000064);
+
+    // Arena::plan + plan_dirty_only emit subrange copies for already-resident resources.
+    Arena a(4ull << 20);
+    const Resource big[] = {{77, 0x1000000, 2ull << 20, 1}};
+    Plan p;
+    std::unordered_map<uint32_t, DirtyRangeSet> dirty;
+    a.plan(big, 1, 1, &p, UINT32_MAX, UINT64_MAX, &dirty);
+    CHECK(p.copies.size() == 1 && p.copies[0].src_offset == 0 && p.copies[0].bytes == (2ull << 20));
+    CHECK(a.stats().subrange_copies == 0);
+
+    // Two tiny writes at opposite ends of the 2 MiB buffer -> 2 tiny subrange copies, not 2 MiB.
+    dirty[77].add(4096, 128);
+    dirty[77].add(1ull << 20, 256);
+    std::unordered_map<uint32_t, uint64_t> versions = {{77, 2}};
+    a.plan_dirty_only(versions, &dirty, &p);
+    CHECK(dirty.empty());
+    CHECK(p.copies.size() == 2);
+    if (p.copies.size() == 2) {
+        CHECK(p.copies[0].resource_id == 77 && p.copies[0].src_offset == 4096 && p.copies[0].arena_offset == 4096 &&
+              p.copies[0].bytes == 128);
+        CHECK(p.copies[1].resource_id == 77 && p.copies[1].src_offset == (1ull << 20) &&
+              p.copies[1].arena_offset == (1ull << 20) && p.copies[1].bytes == 256);
+    }
+    CHECK(a.stats().subrange_copies == 2 && a.stats().copy_bytes == (2ull << 20) + 384);
+
+    // Full-range write still emits a single full copy.
+    dirty[77].mark_full();
+    versions[77] = 3;
+    a.plan_dirty_only(versions, &dirty, &p);
+    CHECK(p.copies.size() == 1 && p.copies[0].src_offset == 0 && p.copies[0].bytes == (2ull << 20));
+}
+
+void test_best_fit_tail_defrag_and_header_pack() {
+    // Front-of-arena large buffer (2048 B at offset 0) + eight 256 B tail buffers fill 4096 B.
+    Arena a(4096);
+    std::vector<Resource> init = {{1, 0x10000, 2048, 1}};
+    for (uint32_t i = 0; i < 8; ++i) {
+        init.push_back({10 + i, 0x20000 + uint64_t{i} * 0x1000, 256, 1});
+    }
+    Plan p;
+    a.plan(init.data(), init.size(), 1, &p);
+    CHECK(p.resident == 9);
+    // Drop alternating tail buffers (10, 12, 14, 16) -> 1024 B free in four fragmented 256 B holes.
+    a.forget(10);
+    a.forget(12);
+    a.forget(14);
+    a.forget(16);
+    // Targeted tail defrag opens a contiguous 1024 B block WITHOUT evicting large buffer 1 at offset 0!
+    CHECK(a.evict_tail_to_fit(1024));
+    uint64_t off = 0, sz = 0;
+    CHECK(a.find(1, &off, &sz) && off == 0 && sz == 2048);
+
+    // pack_header_and_ranges matches pack_meta byte-for-byte.
+    std::vector<uint32_t> full_meta;
+    a.pack_meta(nullptr, 4, &full_meta);
+    uint32_t hdr[kHeaderDwords] = {};
+    std::vector<uint32_t> ranges;
+    a.pack_header_and_ranges(4, hdr, &ranges);
+    CHECK(std::memcmp(hdr, full_meta.data(), sizeof(hdr)) == 0);
+    const uint32_t rdw = hdr[kHdrRangesDw];
+    CHECK(ranges.size() == size_t{hdr[kHdrRangeCount]} * kRangeDwords);
+    CHECK(full_meta.size() == rdw + ranges.size());
+    if (!ranges.empty()) {
+        CHECK(std::memcmp(ranges.data(), full_meta.data() + rdw, ranges.size() * sizeof(uint32_t)) == 0);
+    }
+}
 }  // namespace
 
 int main() {
@@ -364,6 +450,8 @@ int main() {
     test_prelude_contract();
     test_two_arena_spill_and_twin_load();
     test_raw_span_collection_and_clipping();
+    test_subrange_dirty_copies_and_coalescing();
+    test_best_fit_tail_defrag_and_header_pack();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -567,6 +567,90 @@ void test_raw_va_and_unwritten_guest_recovery() {
     dh::configure(dh::Options{});
 }
 
+void test_subrange_gpu_write_copies_and_confirm() {
+    dh::configure(dh::Options{true, 16ull << 20});
+    Heap h(4);
+    std::vector<uint32_t> words(4 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x10000000ull, 1u << 20);  // 1 MiB scene buffer
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    dev.resources = {{42, 0x10000000ull, 1u << 20, 0}};
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    state.note_gpu_write(42);
+    const dh::Bindings b = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(b.valid() && copies.size() == 1 && copies[0].src_offset == 0 && copies[0].bytes == (1u << 20));
+
+    // Two small writes at opposite ends of the 1 MiB buffer -> only 768 B copied, not 1 MiB!
+    state.note_gpu_write_range(42, 4096, 256);
+    state.note_gpu_write_range(42, 524288, 512);
+    const size_t mark = enc.size();
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(enc.size() == mark);  // ranges unchanged: zero meta writes on dirty-only refresh
+    CHECK(copies.size() == 2);
+    if (copies.size() == 2) {
+        CHECK(copies[0].resource_id == 42 && copies[0].src_offset == 4096 && copies[0].arena_offset == 4096 &&
+              copies[0].bytes == 256);
+        CHECK(copies[1].resource_id == 42 && copies[1].src_offset == 524288 && copies[1].arena_offset == 524288 &&
+              copies[1].bytes == 512);
+    }
+    state.confirm_copies(&copies);
+    CHECK(copies.size() == 2);
+    // Steady state: nothing more to copy.
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.empty());
+    // Forget drops pending subrange copies cleanly.
+    state.note_gpu_write_range(42, 8192, 64);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == 1 && copies[0].bytes == 64);
+    const uint32_t gone[] = {42};
+    state.forget(gone);
+    state.confirm_copies(&copies);
+    CHECK(copies.empty());
+    const std::string r = state.report_json();
+    CHECK(contains(r, "\"subrange_copies\": 3") && contains(r, "\"copies_dropped\": 1"));
+    dh::configure(dh::Options{});
+}
+
+void test_residency_stickiness_prevents_overbudget_thrash() {
+    // 8 MiB budget -> select_cap = 8 MiB. Three 3 MiB buffers cannot all fit (max 2 fit = 6 MiB).
+    dh::configure(dh::Options{true, 8ull << 20});
+    Heap h(4);
+    std::vector<uint32_t> words(4 * dh::kSlotDwords, 0u);
+    put_buffer(words, 0, 0x10000000ull, 3u << 20);
+    put_buffer(words, 1, 0x20000000ull, 3u << 20);
+    put_buffer(words, 2, 0x30000000ull, 3u << 20);
+    HeapWords source(h.heap, words);
+    FakeDevice dev;
+    dev.resources = {
+        {10, 0x10000000ull, 3u << 20, 0},
+        {11, 0x20000000ull, 3u << 20, 0},
+        {12, 0x30000000ull, 3u << 20, 0},
+    };
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    const uint8_t b1[4] = {1, 2, 3, 4};
+    state.note_cpu_write(10, 0, b1, 4, enc);
+    state.note_cpu_write(11, 0, b1, 4, enc);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == 2);
+
+    // A cold CPU write to over-budget buffer 12 must NOT thrash/evict already-resident 10 & 11.
+    state.note_cpu_write(12, 0, b1, 4, enc);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.empty());
+    std::string r = state.report_json();
+    CHECK(contains(r, "\"evictions\": 0") && contains(r, "\"over_budget\": 1"));
+
+    // Conversely, an active GPU write to 12 CAN promote 12 into the arena (dynamic GPU data is never starved).
+    state.note_gpu_write(12);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == 1 && copies[0].resource_id == 12);
+    dh::configure(dh::Options{});
+}
+
 }  // namespace
 
 int main() {
@@ -580,6 +664,8 @@ int main() {
     test_large_resource_up_to_half_budget_selected();
     test_small_buffers_protected_and_largest_placed_first();
     test_raw_va_and_unwritten_guest_recovery();
+    test_subrange_gpu_write_copies_and_confirm();
+    test_residency_stickiness_prevents_overbudget_thrash();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

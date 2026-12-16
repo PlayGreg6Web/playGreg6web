@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -98,6 +99,8 @@ void DeviceState::ensure_buffers_locked(uint64_t meta_bytes_needed, CommandEncod
         buffers_.meta_bytes = std::max(meta_bytes_needed, meta_bytes_for(0));
         buffers_.meta = create(GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, buffers_.meta_bytes);
         words_.assign(words_.size(), 0u);  // a new buffer is zero: rewrite every non-zero word
+        last_header_valid_ = false;
+        last_ranges_words_.clear();
         ranges_dirty_ = true;
     }
 }
@@ -193,8 +196,9 @@ void DeviceState::upload_guest_backed_copy_locked(const CopyOp& c, CommandEncode
     if (dst_arena == 0u) {
         return;
     }
-    const uint64_t va = it->second.first;
-    const uint64_t valid_bytes = std::min<uint64_t>(c.bytes, it->second.second);
+    const uint64_t va = it->second.first + c.src_offset;
+    const uint64_t valid_bytes =
+        it->second.second > c.src_offset ? std::min<uint64_t>(c.bytes, it->second.second - c.src_offset) : 0u;
     if (raw_upload_scratch_.size() < kWriteChunkBytes) {
         raw_upload_scratch_.resize(kWriteChunkBytes);
     }
@@ -236,27 +240,29 @@ void DeviceState::scan_heap_locked(const d3d12_state::DescriptorHeap* heap, cons
     }
     ensure_buffers_locked(meta_bytes_for(slots), encoder);
     const size_t count = size_t{slots} * kSlotDwords;
-    std::vector<uint32_t> fresh(count);
-    std::memcpy(fresh.data(), snapshot_.data(), count * 4u);
+    fresh_words_.resize(count);
+    if (count != 0) {
+        std::memcpy(fresh_words_.data(), snapshot_.data(), count * 4u);
+    }
     words_.resize(count, 0u);
     // Changed runs only; runs closer than 64 dwords are merged into one write.
     size_t i = 0;
     while (i < count) {
-        if (fresh[i] == words_[i]) {
+        if (fresh_words_[i] == words_[i]) {
             ++i;
             continue;
         }
         size_t end = i + 1, last_diff = i;
         while (end < count && end - last_diff <= 64) {
-            if (fresh[end] != words_[end]) {
+            if (fresh_words_[end] != words_[end]) {
                 last_diff = end;
             }
             ++end;
         }
-        write_meta_locked(uint64_t{kHeaderDwords + i} * 4u, fresh.data() + i, last_diff + 1 - i, encoder);
+        write_meta_locked(uint64_t{kHeaderDwords + i} * 4u, fresh_words_.data() + i, last_diff + 1 - i, encoder);
         i = last_diff + 1;
     }
-    words_.swap(fresh);
+    words_.swap(fresh_words_);
     ScanStats stats{};
     std::vector<Resource> previous;
     previous.swap(candidates_);
@@ -301,6 +307,11 @@ void DeviceState::scan_heap_locked(const d3d12_state::DescriptorHeap* heap, cons
     counters_.raw_va_bytes = raw_bytes;
     counters_.raw_va_unreadable = raw_unreadable;
     counters_.candidates = candidates_.size();
+    candidate_ids_.clear();
+    candidate_ids_.reserve(candidates_.size());
+    for (const Resource& c : candidates_) {
+        candidate_ids_.insert(c.id);
+    }
     // Most rescans (any descriptor write bumps the generation) name the same buffers: reselecting
     // then only reshuffles an over-budget selection by recency and churns the arena.
     const auto same = [](const Resource& a, const Resource& b) {
@@ -314,9 +325,11 @@ void DeviceState::scan_heap_locked(const d3d12_state::DescriptorHeap* heap, cons
 void DeviceState::select_locked(CommandEncoder& encoder) {
     ++counters_.selections;
     const uint64_t budget = std::max(options().arena_bytes, kArenaAlign);
+    const bool has_resident = arena_.stats().resident_resources != 0;
     struct Pick {
         const Resource* r;
         uint64_t written;
+        bool keep;  // already resident or freshly GPU-written since last selection (total preorder key)
     };
     std::vector<Pick> res_picks;
     std::vector<Pick> raw_picks;
@@ -344,20 +357,36 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
             continue;
         }
         if ((c.id & kRawResourceIdBit) != 0u) {
-            raw_picks.push_back(Pick{&c, it->second});
+            raw_picks.push_back(Pick{&c, it->second, has_resident && arena_.contains(c.id)});
         } else {
-            res_picks.push_back(Pick{&c, it->second});
+            bool keep = false;
+            if (has_resident) {
+                keep = arena_.contains(c.id);
+                if (!keep) {
+                    const auto git = gpu_write_.find(c.id);
+                    keep = git != gpu_write_.end() && git->second > last_selection_serial_;
+                }
+            }
+            res_picks.push_back(Pick{&c, it->second, keep});
         }
     }
     std::sort(unwritten_top_bytes_.begin(), unwritten_top_bytes_.end(), std::greater<uint64_t>());
     if (unwritten_top_bytes_.size() > 8u) {
         unwritten_top_bytes_.resize(8u);
     }
-    // Registered ID3D12Resources are always selected first (most recently written first) so raw-VA
-    // spans never evict live GPU-written/CPU-uploaded resources; raw-VA spans fill remaining slack.
-    std::stable_sort(res_picks.begin(), res_picks.end(), [](const Pick& a, const Pick& b) { return a.written > b.written; });
+    // Registered ID3D12Resources are always selected first: when the arena is already populated,
+    // keep resident buffers sticky (preventing eviction/re-copy churn across rescans) while letting
+    // freshly GPU-written buffers compete by recency so active dynamic GPU outputs are never starved.
+    std::stable_sort(res_picks.begin(), res_picks.end(), [](const Pick& a, const Pick& b) {
+        if (a.keep != b.keep) {
+            return a.keep;
+        }
+        return a.written > b.written;
+    });
     std::stable_sort(raw_picks.begin(), raw_picks.end(), [](const Pick& a, const Pick& b) { return a.written > b.written; });
-    wanted_.clear();
+    std::vector<Resource> prev_wanted;
+    prev_wanted.swap(wanted_);
+    wanted_.reserve(prev_wanted.size());
     // Leave 12.5% free-list slack on large arenas so fragmentation does not cause arena_full skips.
     const uint64_t select_cap = budget >= (16ull << 20) ? (budget - budget / 8u) : budget;
     constexpr uint64_t kSmallBufferBytes = 4ull << 20;
@@ -442,9 +471,18 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
     counters_.over_budget = over_budget;
     counters_.over_budget_bytes = over_budget_bytes;
     counters_.over_budget_small = over_budget_small;
+    const auto same_wanted = [](const Resource& a, const Resource& b) {
+        return a.id == b.id && a.va == b.va && a.bytes == b.bytes;
+    };
+    const bool wanted_changed =
+        !std::equal(prev_wanted.begin(), prev_wanted.end(), wanted_.begin(), wanted_.end(), same_wanted);
     selection_dirty_ = false;
-    defragged_for_selection_ = false;
-    plan_dirty_ = true;
+    last_selection_serial_ = serial_;
+    if (wanted_changed) {
+        defragged_for_selection_ = false;
+        selection_plan_pending_ = true;
+        plan_dirty_ = true;
+    }
     // Size the arena(s) to the selection (a quarter of slack for fragmentation), never shrinking.
     // Arena 0 grows in powers of two up to 512 MiB; above 512 MiB, arena 1 grows in 256 MiB steps
     // (768 MiB -> 1024 MiB) so moderate overflows don't allocate an extra 256 MiB prematurely.
@@ -462,6 +500,7 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         const uint64_t old_cap[kArenaCount] = {arena_.arena_capacity(0), arena_.arena_capacity(1),
                                                arena_.arena_capacity(2), arena_.arena_capacity(3)};
         arena_.resize(want);
+        gpu_dirty_.clear();
         uint32_t* buf_ids[kArenaCount] = {&buffers_.arena, &buffers_.arena1, &buffers_.arena2, &buffers_.arena3};
         for (uint32_t i = 0; i < kArenaCount; ++i) {
             if (*buf_ids[i] != 0 && arena_.arena_capacity(i) != old_cap[i]) {
@@ -470,24 +509,50 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
             }
         }
         ++counters_.arena_grows;
+        defragged_for_selection_ = false;
+        selection_plan_pending_ = !wanted_.empty();
+        plan_dirty_ = !wanted_.empty();
         ranges_dirty_ = true;
         ensure_buffers_locked(buffers_.meta_bytes, encoder);
     }
 }
 
 void DeviceState::write_header_and_ranges_locked(CommandEncoder& encoder) {
-    arena_.pack_meta(nullptr, heap_slots_, &meta_scratch_);
-    uint32_t* m = meta_scratch_.data();
-    const uint32_t ranges_dw = m[kHdrRangesDw];
-    if (m[kHdrRangeCount] > kMaxRanges) {
-        m[kHdrRangeCount] = kMaxRanges;
+    uint32_t hdr[kHeaderDwords] = {};
+    arena_.pack_header_and_ranges(heap_slots_, hdr, &ranges_scratch_);
+    const uint32_t ranges_dw = hdr[kHdrRangesDw];
+    if (hdr[kHdrRangeCount] > kMaxRanges) {
+        hdr[kHdrRangeCount] = kMaxRanges;
+        ranges_scratch_.resize(size_t{kMaxRanges} * kRangeDwords);
         ++counters_.ranges_truncated;
     }
-    write_meta_locked(0, m, kHeaderDwords, encoder);
-    const size_t range_words = size_t{m[kHdrRangeCount]} * kRangeDwords;
-    if (range_words != 0) {
-        write_meta_locked(uint64_t{ranges_dw} * 4u, m + ranges_dw, range_words, encoder);
+    if (!last_header_valid_ || std::memcmp(last_header_, hdr, sizeof(hdr)) != 0) {
+        write_meta_locked(0, hdr, kHeaderDwords, encoder);
+        std::memcpy(last_header_, hdr, sizeof(hdr));
+        last_header_valid_ = true;
     }
+    const size_t count = ranges_scratch_.size();
+    if (last_ranges_dw_ != ranges_dw) {
+        last_ranges_words_.clear();
+        last_ranges_dw_ = ranges_dw;
+    }
+    size_t i = 0;
+    while (i < count) {
+        if (i < last_ranges_words_.size() && ranges_scratch_[i] == last_ranges_words_[i]) {
+            ++i;
+            continue;
+        }
+        size_t end = i + 1, last_diff = i;
+        while (end < count && end - last_diff <= 64) {
+            if (end >= last_ranges_words_.size() || ranges_scratch_[end] != last_ranges_words_[end]) {
+                last_diff = end;
+            }
+            ++end;
+        }
+        write_meta_locked(uint64_t{ranges_dw + i} * 4u, ranges_scratch_.data() + i, last_diff + 1 - i, encoder);
+        i = last_diff + 1;
+    }
+    last_ranges_words_.assign(ranges_scratch_.begin(), ranges_scratch_.end());
     ranges_dirty_ = false;
 }
 
@@ -499,10 +564,15 @@ void DeviceState::note_device_generation_locked() {
     device_generation_ = gen;
     ++counters_.device_recoveries;
     arena_.reset();                     // resident copies point at zeroed bytes: copy them again
+    gpu_dirty_.clear();
     sync_mirror_locked();               // drop stale arena offsets until resources are placed again
-    words_.assign(words_.size(), 0u);  // the meta is zero (or stale): rewrite every non-zero word
+    words_.assign(words_.size(), 0u);   // the meta is zero (or stale): rewrite every non-zero word
+    last_header_valid_ = false;
+    last_ranges_words_.clear();
     heap_ = nullptr;                    // at the next rescan
     ranges_dirty_ = true;
+    defragged_for_selection_ = false;
+    selection_plan_pending_ = !wanted_.empty();
     plan_dirty_ = !wanted_.empty();     // re-place and re-copy the current selection even if unchanged
 }
 
@@ -537,26 +607,68 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
     }
     bool ranges_changed = false;
     if (plan_dirty_) {
-        // Version = serial of the last compute write: a resident resource is copied again only after
-        // one (CPU uploads are mirrored by note_cpu_write).
-        for (Resource& w : wanted_) {
-            const auto it = gpu_write_.find(w.id);
-            w.version = it != gpu_write_.end() ? it->second : 0u;
-        }
-        const uint32_t max_new =
-            ro_pack::copy_buffer_packet() ? kMaxPlacementsPerDispatchDma : kMaxPlacementsPerDispatch;
-        const uint64_t max_new_bytes =
-            ro_pack::copy_buffer_packet() ? kMaxPlacementBytesPerDispatchDma : kMaxPlacementBytesPerDispatch;
-        arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, max_new, max_new_bytes);
-        // One-shot defragment if free-list fragmentation blocked a large selected buffer even
-        // though the entire selection fits inside the arena capacity.
-        if (plan_.skipped[static_cast<size_t>(Skip::ArenaFull)] != 0u && !defragged_for_selection_ &&
-            counters_.selected_bytes <= arena_.capacity()) {
-            defragged_for_selection_ = true;
-            arena_.reset();
-            sync_mirror_locked();
-            arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, max_new, max_new_bytes);
-            ranges_dirty_ = true;
+        if (!selection_plan_pending_) {
+            // Steady-state fast path: selection is already placed; sync only dirty GPU subranges.
+            arena_.plan_dirty_only(gpu_write_, &gpu_dirty_, &plan_);
+            ranges_changed = plan_.ranges_changed;
+            plan_dirty_ = !gpu_dirty_.empty();
+        } else {
+            // Version = serial of the last compute write: a resident resource is copied again only
+            // after one (CPU uploads are mirrored by note_cpu_write).
+            for (Resource& w : wanted_) {
+                const auto it = gpu_write_.find(w.id);
+                w.version = it != gpu_write_.end() ? it->second : 0u;
+            }
+            const uint32_t max_new =
+                ro_pack::copy_buffer_packet() ? kMaxPlacementsPerDispatchDma : kMaxPlacementsPerDispatch;
+            const uint64_t max_new_bytes =
+                ro_pack::copy_buffer_packet() ? kMaxPlacementBytesPerDispatchDma : kMaxPlacementBytesPerDispatch;
+            arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, max_new, max_new_bytes, &gpu_dirty_);
+            // Targeted defragmentation if free-list fragmentation blocked a large selected buffer
+            // even though the entire selection fits inside the arena capacity: evict tail entries
+            // only so large front-of-arena buffers (e.g. 174 MiB scene buffer) are never wiped.
+            if (plan_.skipped[static_cast<size_t>(Skip::ArenaFull)] != 0u && !defragged_for_selection_ &&
+                counters_.selected_bytes <= arena_.capacity()) {
+                defragged_for_selection_ = true;
+                std::vector<CopyOp> prior_copies = std::move(plan_.copies);
+                const bool tail_ok =
+                    plan_.largest_arena_full_bytes != 0u && arena_.evict_tail_to_fit(plan_.largest_arena_full_bytes);
+                if (tail_ok) {
+                    ++counters_.tail_defrags;
+                    prior_copies.erase(
+                        std::remove_if(prior_copies.begin(), prior_copies.end(),
+                                       [&](const CopyOp& c) {
+                                           uint64_t off = 0, sz = 0;
+                                           uint32_t aidx = 0;
+                                           return !arena_.find(c.resource_id, &off, &sz, &aidx) ||
+                                                  aidx != c.arena_index || c.arena_offset != off + c.src_offset;
+                                       }),
+                        prior_copies.end());
+                } else {
+                    ++counters_.full_resets;
+                    prior_copies.clear();
+                    arena_.reset();
+                    gpu_dirty_.clear();
+                }
+                sync_mirror_locked();
+                arena_.plan(wanted_.data(), wanted_.size(), ++serial_, &plan_, max_new, max_new_bytes, &gpu_dirty_);
+                if (!prior_copies.empty()) {
+                    prior_copies.insert(prior_copies.end(), plan_.copies.begin(), plan_.copies.end());
+                    plan_.copies.swap(prior_copies);
+                }
+                ranges_dirty_ = true;
+            }
+            for (auto it = gpu_dirty_.begin(); it != gpu_dirty_.end();) {
+                if (!arena_.contains(it->first)) {
+                    it = gpu_dirty_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            ranges_changed = plan_.ranges_changed;
+            const bool has_deferred = plan_.skipped[static_cast<size_t>(Skip::Deferred)] != 0;
+            selection_plan_pending_ = has_deferred;
+            plan_dirty_ = has_deferred || !gpu_dirty_.empty();
         }
         copies->clear();
         copies->reserve(plan_.copies.size());
@@ -567,8 +679,6 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
                 copies->push_back(c);
             }
         }
-        ranges_changed = plan_.ranges_changed;
-        plan_dirty_ = plan_.skipped[static_cast<size_t>(Skip::Deferred)] != 0;
     }
     if (ranges_changed || ranges_dirty_) {
         write_header_and_ranges_locked(encoder);
@@ -582,8 +692,11 @@ void DeviceState::confirm_copies(std::vector<CopyOp>* copies) {
     const auto gone = [&](const CopyOp& c) {
         uint64_t offset = 0, bytes = 0;
         uint32_t arena_idx = 0;
-        return !arena_.find(c.resource_id, &offset, &bytes, &arena_idx) || offset != c.arena_offset ||
-               arena_idx != c.arena_index;
+        if (!arena_.find(c.resource_id, &offset, &bytes, &arena_idx) || arena_idx != c.arena_index) {
+            return true;
+        }
+        const uint64_t end = align_up(bytes, 4u);
+        return c.src_offset > end || c.bytes > end - c.src_offset || c.arena_offset != offset + c.src_offset;
     };
     const size_t before = copies->size();
     copies->erase(std::remove_if(copies->begin(), copies->end(), gone), copies->end());
@@ -591,14 +704,26 @@ void DeviceState::confirm_copies(std::vector<CopyOp>* copies) {
 }
 
 void DeviceState::note_gpu_write(uint32_t resource_id) {
+    note_gpu_write_range(resource_id, 0u, std::numeric_limits<uint64_t>::max());
+}
+
+void DeviceState::note_gpu_write_range(uint32_t resource_id, uint64_t offset, uint64_t bytes) {
     std::lock_guard lock(mutex_);
     const uint64_t serial = ++serial_;
-    gpu_write_[resource_id] = serial;
+    const bool first_gpu_write = gpu_write_.insert_or_assign(resource_id, serial).second;
     guest_backed_ids_.erase(resource_id);
-    if (last_write_.insert_or_assign(resource_id, serial).second) {
-        selection_dirty_ = true;  // first write: a new candidate for the selection
+    const bool first_write = last_write_.insert_or_assign(resource_id, serial).second;
+    const bool is_candidate = candidate_ids_.count(resource_id) != 0u;
+    const bool is_resident = arena_.contains(resource_id);
+    if ((first_write || (first_gpu_write && !is_resident)) && is_candidate) {
+        selection_dirty_ = true;  // newly written (or first GPU write on an over-budget) candidate
     }
-    if (arena_.contains(resource_id)) {
+    if (is_resident) {
+        if (bytes == 0u || bytes == std::numeric_limits<uint64_t>::max()) {
+            gpu_dirty_[resource_id].mark_full();
+        } else {
+            gpu_dirty_[resource_id].add(offset, bytes);
+        }
         plan_dirty_ = true;
     }
     ++counters_.gpu_writes_noted;
@@ -645,7 +770,7 @@ void DeviceState::drain_cpu_writes_locked() {
     for (const uint32_t id : ids) {
         probed_unwritten_.erase(id);
         guest_backed_ids_.erase(id);
-        if (last_write_.insert_or_assign(id, ++serial_).second) {
+        if (last_write_.insert_or_assign(id, ++serial_).second && candidate_ids_.count(id) != 0u) {
             selection_dirty_ = true;  // first write: a new candidate for the selection
         }
     }
@@ -668,6 +793,8 @@ void DeviceState::forget(std::span<const uint32_t> resource_ids) {
     bool any = false, arena_changed = false;
     for (const uint32_t id : resource_ids) {
         gpu_write_.erase(id);
+        gpu_dirty_.erase(id);
+        candidate_ids_.erase(id);
         probed_unwritten_.erase(id);
         guest_backed_ids_.erase(id);
         guest_span_by_id_.erase(id);
@@ -680,6 +807,9 @@ void DeviceState::forget(std::span<const uint32_t> resource_ids) {
     }
     if (arena_changed) {
         sync_mirror_locked();
+        if (!candidates_.empty()) {
+            selection_dirty_ = true;
+        }
     }
     if (!any) {
         return;  // never written: never selected (candidates are refreshed by the next heap scan)
@@ -709,7 +839,8 @@ std::string DeviceState::report_json() const {
       << ", \"heap_unmapped\": " << c.heap_unmapped << ", \"candidates\": " << c.candidates
       << ", \"arena_bytes\": " << arena_.capacity() << ", \"resident_resources\": " << s.resident_resources
       << ", \"resident_bytes\": " << s.resident_bytes << ", \"plans\": " << s.plans << ", \"copies\": " << s.copies
-      << ", \"copy_bytes\": " << s.copy_bytes << ", \"evictions\": " << s.evictions << ", \"skipped\": {";
+      << ", \"copy_bytes\": " << s.copy_bytes << ", \"subrange_copies\": " << s.subrange_copies
+      << ", \"evictions\": " << s.evictions << ", \"skipped\": {";
     for (size_t i = 0; i < static_cast<size_t>(Skip::Count); ++i) {
         o << (i != 0 ? ", " : "") << '"' << skip_name(static_cast<Skip>(i)) << "\": " << s.skipped[i];
     }
@@ -721,6 +852,7 @@ std::string DeviceState::report_json() const {
       << ", \"unwritten\": " << c.unwritten << ", \"oversized\": " << c.oversized
       << ", \"over_budget\": " << c.over_budget << ", \"over_budget_bytes\": " << c.over_budget_bytes
       << ", \"over_budget_small\": " << c.over_budget_small << ", \"arena_grows\": " << c.arena_grows
+      << ", \"tail_defrags\": " << c.tail_defrags << ", \"full_resets\": " << c.full_resets
       << ", \"mirror_writes\": " << c.mirror_writes << ", \"mirror_bytes\": " << c.mirror_bytes
       << ", \"copies_dropped\": " << c.copies_dropped << ", \"table_bases\": " << c.table_bases
       << ", \"device_recoveries\": " << c.device_recoveries
