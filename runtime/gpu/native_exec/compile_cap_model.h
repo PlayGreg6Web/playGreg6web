@@ -231,6 +231,7 @@ constexpr uint32_t kMaxGiantCompilesInflight = 1u;
 constexpr uint32_t kMaxGiantCompilesWhenIdle = 2u;
 constexpr uint32_t kMaxHotAsyncPipelinesInflight = 4u;
 constexpr uint32_t kMaxColdAsyncPipelinesInflight = 2u;
+constexpr uint32_t kMaxWarmColdAsyncPipelinesInflight = 3u;
 inline constexpr uint32_t effective_giant_compile_cap(bool has_hot_sub_giant) noexcept {
     return has_hot_sub_giant ? kMaxGiantCompilesInflight : kMaxGiantCompilesWhenIdle;
 }
@@ -268,6 +269,20 @@ inline constexpr uint32_t effective_async_pipeline_cap(uint32_t gate_cap, uint32
     const uint32_t avail = gate_cap > shader_reserve ? (gate_cap - shader_reserve) : 1u;
     const uint32_t limit = want_hot ? kMaxHotAsyncPipelinesInflight : kMaxColdAsyncPipelinesInflight;
     return avail < limit ? avail : limit;
+}
+
+// Warm-cache variant: when Dawn's blob cache is warm (>= 85% hits), cold prewarm may keep up to
+// `kMaxWarmColdAsyncPipelinesInflight` (3) pipelines in flight (clamped to `avail`, preserving
+// shader-worker headroom inside `CompileGate`) so Dawn's 2 worker threads never sit idle between
+// fast blob-cache loads while draining reached heavy/giant shaders during loading.
+inline constexpr uint32_t effective_async_pipeline_cap_for_cache(uint32_t gate_cap, uint32_t shader_worker_threads,
+                                                                 bool want_hot, bool warm_cache) noexcept {
+    if (want_hot || !warm_cache) return effective_async_pipeline_cap(gate_cap, shader_worker_threads, want_hot);
+    if (gate_cap == 0u) return 0u;
+    const uint32_t half_gate = gate_cap / 2u;
+    const uint32_t shader_reserve = shader_worker_threads < half_gate ? shader_worker_threads : half_gate;
+    const uint32_t avail = gate_cap > shader_reserve ? (gate_cap - shader_reserve) : 1u;
+    return avail < kMaxWarmColdAsyncPipelinesInflight ? avail : kMaxWarmColdAsyncPipelinesInflight;
 }
 
 // Three-tier priority ordering for hot deferred pipelines / shader-worker kicks:
@@ -337,6 +352,18 @@ inline constexpr bool prewarm_has_compile_headroom(int64_t gate_inflight, uint32
                                                    int64_t compile_pending) noexcept {
     const int64_t limit = gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
     return gate_inflight < limit && compile_pending < limit;
+}
+
+// Backlog-aware prewarm headroom: queued shader-worker jobs (counted in `compile_pending` but not
+// occupying a `CompileGate` slot) must not stall prewarm whenever `cold_pipe_cap + shader_backlog`
+// equals `gate_cap`; prewarm still yields immediately once active compiles (`gate_inflight`) reach
+// the compile cap.
+inline constexpr bool prewarm_has_compile_headroom_with_backlog(int64_t gate_inflight, uint32_t gate_cap,
+                                                                int64_t compile_pending,
+                                                                int64_t allowed_shader_backlog) noexcept {
+    const int64_t limit = gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
+    const int64_t pending_limit = limit + (allowed_shader_backlog > 0 ? allowed_shader_backlog : 0);
+    return gate_inflight < limit && compile_pending < pending_limit;
 }
 
 // Per-pipeline WaitAny slice in await_pipe(): first wait allows up to 150 ms (or full allowance

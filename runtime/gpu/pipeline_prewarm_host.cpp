@@ -129,7 +129,13 @@ void prewarm_host_start(PrewarmBuilder builder) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         PrewarmTask task{};
-        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : 1u;
+        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : (b.build_pipeline ? 4u : 1u);
+        // In live full-pipeline mode (both build_pipeline and may_build set on a v2 list), drain
+        // only reached full pipelines so unreached tail entries and module-only stubs never waste
+        // compile slots or live-pump packets (save_warm_list() still preserves kept_unreached).
+        const bool live_full_reached_only =
+            static_cast<bool>(b.build_pipeline) && static_cast<bool>(b.may_build) &&
+            pipeline_prewarm().has_full_entries();
         uint32_t busy_burst_remaining = 0u;
         std::chrono::steady_clock::time_point last_busy_build{};
         bool have_busy_build = false;
@@ -163,7 +169,9 @@ void prewarm_host_start(PrewarmBuilder builder) {
             } else {
                 busy_burst_remaining = 0u;
             }
-            if (pipeline_prewarm().take(&task, 1) == 0) break;  // queue drained
+            const size_t taken = live_full_reached_only ? pipeline_prewarm().take_full_reached(&task, 1)
+                                                        : pipeline_prewarm().take(&task, 1);
+            if (taken == 0) break;  // queue drained
             const auto t0 = std::chrono::steady_clock::now();
             PrewarmBuild result;
             const PrewarmDetail detail = pipeline_prewarm().detail_of(task.id);

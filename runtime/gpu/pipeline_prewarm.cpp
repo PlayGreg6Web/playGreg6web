@@ -245,7 +245,7 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
         const bool seen = observed_set_.count(id) != 0;
         const bool can_resolve = seen || resolvable(id);
         const State initial_state = (seen || !can_resolve) ? State::Skipped : State::Queued;
-        slots_.push_back({id, initial_state, std::move(p.detail), false});
+        slots_.push_back({id, initial_state, std::move(p.detail), false, p.reached});
         adjust_state_counters(slots_.back(), initial_state, +1);
         const uint32_t task = static_cast<uint32_t>(slots_.size());
         by_identity_.emplace(id, task);
@@ -435,6 +435,9 @@ void PipelinePrewarm::promote_ahead_locked(size_t index) {
     for (size_t i = index + 1; i < end; ++i) {
         Slot& s = slots_[i];
         if (s.state != State::Queued || s.in_priority) continue;
+        // When pack_sizes_ prioritizes reached full pipelines ahead of unreached/module-only tail,
+        // never let lookahead promote module-only stubs or unreached tail entries ahead of them.
+        if (pack_sizes_ && (s.id.k2 == 0 || !s.reached)) continue;
         s.in_priority = true;
         priority_queue_.push_back(static_cast<uint32_t>(i + 1));
         ++priority_queued_;
@@ -492,7 +495,7 @@ bool PipelinePrewarm::enqueue_priority(uint32_t kind, uint64_t key0, uint64_t ke
     if (!resolvable(id) || slots_.size() >= kPrewarmMaxEntries) return false;
     PrewarmDetail d =
         detail.empty() ? nullptr : std::make_shared<const std::vector<uint8_t>>(std::move(detail));
-    slots_.push_back({id, State::Queued, std::move(d), true});
+    slots_.push_back({id, State::Queued, std::move(d), true, true});
     adjust_state_counters(slots_.back(), State::Queued, +1);
     const uint32_t task_id = static_cast<uint32_t>(slots_.size());
     by_identity_.emplace(id, task_id);
@@ -517,6 +520,32 @@ size_t PipelinePrewarm::take(PrewarmTask* out, size_t max) {
     drain_queue(priority_queue_);
     drain_queue(queue_);
     return n;
+}
+
+size_t PipelinePrewarm::take_full_reached(PrewarmTask* out, size_t max) {
+    std::lock_guard<std::mutex> lock(mu_);
+    size_t n = 0;
+    auto drain_queue = [&](std::deque<uint32_t>& q) {
+        while (n < max && in_flight_ < max_in_flight_ && !q.empty()) {
+            const uint32_t task = q.front();
+            q.pop_front();
+            Slot& s = slots_[task - 1];
+            if (s.state != State::Queued || s.id.k2 == 0 || !s.reached) continue;
+            set_slot_state(s, State::InFlight);
+            out[n++] = PrewarmTask{task, s.id.kind, s.id.k0, s.id.k1};
+        }
+    };
+    drain_queue(priority_queue_);
+    drain_queue(queue_);
+    return n;
+}
+
+bool PipelinePrewarm::has_full_entries() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const Slot& s : slots_) {
+        if (s.id.k2 != 0) return true;
+    }
+    return false;
 }
 
 bool PipelinePrewarm::complete(uint32_t id, bool ok, uint64_t build_ns) {

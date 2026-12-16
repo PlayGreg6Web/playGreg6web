@@ -486,6 +486,15 @@ void test_low_backlog_and_prewarm_compile_policies() {
     CHECK(prewarm_has_compile_headroom(2, 0u, 2));
     CHECK(!prewarm_has_compile_headroom(2, 0u, static_cast<int64_t>(kBrowserCompileBudget)));
 
+    // Backlog-aware prewarm headroom & warm-cache cold async pipeline cap.
+    CHECK(prewarm_has_compile_headroom_with_backlog(4, 6u, 6, 4));   // 2 pipes + 4 queued cold shaders
+    CHECK(!prewarm_has_compile_headroom_with_backlog(6, 6u, 6, 4));  // active compiles at cap -> yield
+    CHECK(!prewarm_has_compile_headroom_with_backlog(4, 6u, 10, 4)); // pending reached cap + backlog -> yield
+    CHECK(effective_async_pipeline_cap_for_cache(6u, 2u, false, false) == 2u);
+    CHECK(effective_async_pipeline_cap_for_cache(6u, 2u, false, true) == 3u);
+    CHECK(effective_async_pipeline_cap_for_cache(4u, 2u, false, true) == 2u);
+    CHECK(effective_async_pipeline_cap_for_cache(6u, 2u, true, true) == 4u);
+
     // effective_async_pipe_wait_ns: first wait gets 150 ms cap when others wait; after timeout,
     // non-fullscreen polls at 0 ns and fullscreen caps at 5 ms; unlimited stays unlimited.
     constexpr uint64_t k500ms = 500ull * 1000000ull;

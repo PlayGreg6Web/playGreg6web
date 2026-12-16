@@ -200,6 +200,12 @@ public:
 
     // Hands up to `max` tasks to the host in queue order, never exceeding the in-flight cap.
     size_t take(PrewarmTask* out, size_t max);
+    // Live full-pipeline mode: hands out only reached full-pipeline entries (`id.k2 != 0 && reached`),
+    // leaving unreached tail entries and module-only stubs untouched in State::Queued so save_warm_list()
+    // preserves `kept_unreached` without burning compile slots on unreached/no-op entries.
+    size_t take_full_reached(PrewarmTask* out, size_t max);
+    // True when the loaded list contains at least one full-pipeline entry (`id.k2 != 0`).
+    bool has_full_entries() const;
 
     // The host finished (or failed) a taken task. False for an unknown id.
     bool complete(uint32_t id, bool ok, uint64_t build_ns);
@@ -239,6 +245,7 @@ private:
         State state;
         PrewarmDetail detail;
         bool in_priority = false;
+        bool reached = true;
     };
 
     bool resolvable(const Identity& i) const;

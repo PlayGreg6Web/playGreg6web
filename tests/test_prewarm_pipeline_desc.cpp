@@ -340,6 +340,148 @@ void test_compile_policy_capture_sync_and_starvation_rescue() {
     CHECK(ne::compile_slots_busy_for_bytes(kH, 6u, false, 4u, 2u, 0u, 2u, 2u, 2u, kH, kG));
 }
 
+void test_wave11_fast_sync_gate_warm_cache_and_starvation_promotion() {
+    constexpr uint64_t kH = 128u * 1024u, kC = 256u * 1024u, kG = 512u * 1024u;
+
+    // 1. Unified fast_sync_allowed_now: arrival and build agree once normal_pipe_budget_spent_ns hits cap.
+    CHECK(ne::fast_sync_allowed_now(true, false, false, false, 16u * 1024u, kH, 1u, 3, 6u, 0u));
+    CHECK(!ne::fast_sync_allowed_now(true, false, false, false, 16u * 1024u, kH, 1u, 3, 6u,
+                                    ne::kFastSyncFrameBudgetNs));
+    CHECK(!ne::fast_sync_allowed_now(true, false, false, true, 48u * 1024u, kH, 1u, 3, 6u,
+                                    ne::kFastSyncFrameBudgetNs));
+    // Synthetic helpers stay allowed even past the non-synthetic frame budget.
+    CHECK(ne::fast_sync_allowed_now(true, false, true, false, 2048u, kH, 1u, 5, 6u, ne::kFastSyncFrameBudgetNs));
+    CHECK(!ne::fast_sync_allowed_now(false, false, true, false, 2048u, kH, 1u, 5, 6u, 0u));
+    CHECK(!ne::fast_sync_allowed_now(true, true, true, false, 2048u, kH, 1u, 5, 6u, 0u));
+
+    // 2. Hard CompileGate launch guard never allows oversubscribing gate_cap.
+    CHECK(ne::compile_gate_allows_launch(5, 6u));
+    CHECK(!ne::compile_gate_allows_launch(6, 6u));
+    CHECK(!ne::compile_gate_allows_launch(76, 6u));
+    CHECK(ne::compile_gate_allows_launch(99, 0u));
+
+    // 3. Warm blob_cache detection + cache-aware caps (cold stays serialized at 1; warm uses both Dawn threads).
+    CHECK(!ne::blob_cache_is_warm(31u, 0u));
+    CHECK(ne::blob_cache_is_warm(32u, 0u));
+    CHECK(ne::blob_cache_is_warm(7371u, 114u));  // 98.5% warm
+    CHECK(!ne::blob_cache_is_warm(80u, 20u));    // 80% < 85%
+    CHECK(ne::blob_cache_is_warm(85u, 15u));     // exactly 85%
+    CHECK(ne::effective_cold_giant_cap_for_cache(true, 6u, false) == 1u);
+    CHECK(ne::effective_cold_giant_cap_for_cache(true, 6u, true) == 2u);
+    CHECK(ne::effective_cold_giant_cap_for_cache(true, 2u, true) == 1u);
+    CHECK(ne::effective_cold_huge_cap_for_cache(true, 6u, false) == 1u);
+    CHECK(ne::effective_cold_huge_cap_for_cache(true, 6u, true) == 2u);
+    CHECK(ne::effective_hot_giant_cap_for_cache(true, 6u, false) == 1u);
+    CHECK(ne::effective_hot_giant_cap_for_cache(true, 6u, true) == 2u);
+    CHECK(ne::effective_hot_huge_cap_for_cache(true, 6u, false) == 1u);
+    CHECK(ne::effective_hot_huge_cap_for_cache(true, 6u, true) == 2u);
+
+    ne::BlobCacheWarmthCache wc;
+    int samples = 0;
+    CHECK(!wc.check(1000u, [&] {
+        ++samples;
+        return std::pair<uint64_t, uint64_t>{10u, 5u};
+    }, 500u));
+    CHECK(samples == 1);
+    CHECK(!wc.check(1200u, [&] {
+        ++samples;
+        return std::pair<uint64_t, uint64_t>{100u, 1u};
+    }, 500u));
+    CHECK(samples == 1);  // cached within period
+    CHECK(wc.check(1600u, [&] {
+        ++samples;
+        return std::pair<uint64_t, uint64_t>{100u, 1u};
+    }, 500u));
+    CHECK(samples == 2);
+
+    // 4. Starvation-promoted deferred sorting: starved Tier-2 giant (587 KiB, skipped 2 frames) beats
+    //    non-starved Tier-1 (180 KiB, skipped 0..1), and 3+-frame starved giant beats even brand-new Tier-0.
+    std::vector<ne::DeferredCand> cands = {
+        {180u * 1024u, 50u, true, 1u, 0u},  // Tier 1 non-starved
+        {587u * 1024u, 6u, true, 2u, 2u},   // Tier 2 starved 2 frames
+        {32u * 1024u, 1u, true, 3u, 0u},    // Tier 0 non-starved
+        {557u * 1024u, 6u, true, 4u, 3u},   // Tier 2 critically starved 3 frames
+    };
+    ne::sort_deferred_candidates(cands, true, kH, kC, kG);
+    CHECK(cands[0].id == 4u);  // 3-frame starved giant first
+    CHECK(cands[1].id == 3u);  // fast Tier 0 second
+    CHECK(cands[2].id == 2u);  // 2-frame starved giant beats non-starved Tier 1
+    CHECK(cands[3].id == 1u);  // non-starved Tier 1 last
+
+    // 5. PipeStarvationTracker suppresses immediate duplicate settle_budgeted on same present/ended/completed.
+    ne::PipeStarvationTracker tr;
+    const uint64_t dk = ne::deferred_slot_track_key(true, 99u);
+    tr.begin_frame(10u);
+    CHECK(!tr.is_recent_settle_fail(dk, 10u, 5u, 7u));
+    tr.note_settle_fail(dk, 10u, 5u, 7u);
+    CHECK(tr.is_recent_settle_fail(dk, 10u, 5u, 7u));
+    CHECK(!tr.is_recent_settle_fail(dk, 10u, 6u, 7u));   // gate completion invalidates
+    CHECK(!tr.is_recent_settle_fail(dk, 10u, 5u, 8u));   // worker completion invalidates
+    CHECK(!tr.is_recent_settle_fail(dk, 11u, 5u, 7u));   // next present invalidates
+    tr.clear_settle_fail(dk);
+    CHECK(!tr.is_recent_settle_fail(dk, 10u, 5u, 7u));
+}
+
+void test_wave11_prewarm_skips_unreached_and_mod_only_in_live_mode() {
+    // Run 1 observes 2 full pipelines (100, 200) and 2 module-only entries (300, 400).
+    PipelinePrewarm r1;
+    CHECK(r1.note_title_pipeline_full(kPrewarmKindCompute, 100, 0, make_compute_desc(100, 100, 1)));
+    CHECK(r1.note_title_pipeline_full(kPrewarmKindCompute, 200, 0, make_compute_desc(200, 200, 1)));
+    CHECK(r1.note_title_pipeline(kPrewarmKindCompute, 300, 0));
+    CHECK(r1.note_title_pipeline(kPrewarmKindCompute, 400, 0));
+    const auto list1 = r1.save_warm_list();
+
+    // Run 2 reaches only 100 and 300 -> 200 (full) and 400 (mod-only) become the unreached tail.
+    PipelinePrewarm r2;
+    CHECK(r2.load_warm_list(list1.data(), list1.size(), nullptr));
+    CHECK(r2.note_title_pipeline_full(kPrewarmKindCompute, 100, 0, make_compute_desc(100, 100, 1)));
+    CHECK(r2.note_title_pipeline(kPrewarmKindCompute, 300, 0));
+    const auto list2 = r2.save_warm_list();
+
+    // With pack_sizes_, lookahead on reached 100 must NOT promote mod-only (300/400) or unreached (200).
+    auto sizes = std::make_shared<ShaderPackSizes>();
+    (*sizes)[100] = 600u * 1024u;
+    (*sizes)[200] = 700u * 1024u;
+    (*sizes)[300] = 40u * 1024u;
+    (*sizes)[400] = 40u * 1024u;
+    pipeline_prewarm().reset();
+    pipeline_prewarm().set_pack_sizes(sizes);
+    CHECK(pipeline_prewarm().load_warm_list(list2.data(), list2.size(), nullptr));
+    CHECK(pipeline_prewarm().has_full_entries());
+
+    // Live full-pipeline prewarm (build_pipeline + may_build) builds ONLY reached full (100),
+    // skipping unreached full (200) and module-only (300, 400) while preserving kept_unreached on save.
+    std::vector<uint64_t> built_full;
+    std::vector<uint64_t> built_mod;
+    PrewarmBuilder b;
+    b.ready = [] { return true; };
+    b.build = [&](uint32_t, uint64_t k0, uint64_t) {
+        built_mod.push_back(k0);
+        return true;
+    };
+    b.build_pipeline = [&](uint32_t, uint32_t, uint64_t k0, uint64_t, const std::vector<uint8_t>&) {
+        built_full.push_back(k0);
+        return PrewarmBuild::Built;
+    };
+    b.may_build = [] { return false; };
+    b.may_build_busy = [] { return true; };
+    b.busy_interval_ms = 5;
+    b.busy_burst = 0;  // auto -> 4 when build_pipeline is set
+    prewarm_host_start(b);
+    prewarm_host_wait();
+    CHECK(built_full == std::vector<uint64_t>{100});
+    CHECK(built_mod.empty());
+    const PrewarmUse u = pipeline_prewarm().use_stats();
+    CHECK(u.pipelines_prewarmed == 1u && u.prewarmed == 0u && u.wasted == 0u);
+    // Unreached full (200) and module-only entries stay queued and are preserved by save_warm_list().
+    const auto saved = pipeline_prewarm().save_warm_list();
+    PipelinePrewarm check_saved;
+    uint32_t added = 0;
+    CHECK(check_saved.load_warm_list(saved.data(), saved.size(), nullptr, &added) && added == 4u);
+    pipeline_prewarm().set_pack_sizes(nullptr);
+    pipeline_prewarm().reset();
+}
+
 }  // namespace
 
 int main() {
@@ -347,6 +489,8 @@ int main() {
     test_reached_prefix_prioritized_ahead_of_unreached_tail_giants();
     test_host_busy_burst_drains_full_pipelines_fast_and_respects_gate();
     test_compile_policy_capture_sync_and_starvation_rescue();
+    test_wave11_fast_sync_gate_warm_cache_and_starvation_promotion();
+    test_wave11_prewarm_skips_unreached_and_mod_only_in_live_mode();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_prewarm_pipeline_desc: %d failure(s)\n", g_failures);
         return 1;
