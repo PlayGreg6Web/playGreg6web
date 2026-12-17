@@ -173,7 +173,7 @@ inline std::vector<uint8_t> shot_to_rgb8(const uint8_t* src, size_t padded_row, 
 // ---- --screenshot-at, paths ----
 
 inline constexpr uint64_t kSceneFrameBit = uint64_t{1} << 62;
-inline constexpr uint64_t kSceneEntryDrawThreshold = 50;
+inline constexpr uint64_t kSceneEntryDrawThreshold = 100;
 
 // "10,50,300" or "scene:1,scene:3" -> sorted unique present indices (0-based; `scene:N` encodes
 // `kSceneFrameBit | N` and matches the N-th frame after entering the 3D scene). False on junk.

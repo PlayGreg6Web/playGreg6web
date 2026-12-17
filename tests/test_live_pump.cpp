@@ -632,18 +632,19 @@ void test_wave12_zero_skip_warm_pipeline_scheduling() {
     CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 15u * 1024u, /*warm=*/true, false, true,
                                      false, 1u, 1u, 8, 6u, /*cold_spent=*/kWarmColdFastSyncFrameBudgetNs, 0u, 0u,
                                      kFastSyncFrameBudgetNs, kH));
-    CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 180u * 1024u, /*warm=*/true, /*vw=*/true,
+    CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 80u * 1024u, /*warm=*/true, /*vw=*/true,
                                      true, false, 1u, 1u, 8, 6u, kWarmColdFastSyncFrameBudgetNs, 0u, 0u,
                                      kFastSyncFrameBudgetNs, kH));
-    CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 580u * 1024u, /*warm=*/true, /*vw=*/true,
-                                     /*shaders_ready=*/true, false, 1u, 1u, 8, 6u, 0u, 0u, 0u, 0u, kH));
+    // >96 KiB heavy/giant shaders NEVER fast-sync even when verified_warm (a pack update makes them a 30s DXC miss).
+    CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 580u * 1024u, /*warm=*/true, /*vw=*/true,
+                                      /*shaders_ready=*/true, false, 1u, 1u, 8, 6u, 0u, 0u, 0u, 0u, kH));
     // Unverified >=256 KiB / >=512 KiB cold giant NEVER fast-syncs (even on capture frame!).
     CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, /*capture=*/true, 580u * 1024u, true,
                                       /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
     CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, /*capture=*/true, 300u * 1024u, true,
                                       /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
     // Slow-miss backoff disables >64 KiB sync while keeping tiny <=64 KiB mesh compute fast-sync alive.
-    CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 180u * 1024u, true, true, true,
+    CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 80u * 1024u, true, true, true,
                                       /*slow_miss_backoff=*/true, 1u, 1u, 6, 6u, 0u, 0u, 0u, 0u, kH));
     CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 28u * 1024u, true, false, true,
                                      /*slow_miss_backoff=*/true, 1u, 1u, 6, 6u, 0u, 0u, 0u, 0u, kH));

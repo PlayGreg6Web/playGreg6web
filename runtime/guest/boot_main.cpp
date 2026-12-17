@@ -2927,7 +2927,10 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     // abort() without a handler fast-fails (0xC0000409, no report, WER): exit with 3 instead.
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-    _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    _set_invalid_parameter_handler([](const wchar_t* expr, const wchar_t* func, const wchar_t* file, unsigned line, uintptr_t) {
+        std::fwprintf(stderr, L"[harness] _invalid_parameter: expr=%ls func=%ls file=%ls:%u\n",
+                      expr ? expr : L"(null)", func ? func : L"(null)", file ? file : L"(null)", line);
+        std::fflush(stderr);
         host_fault("host_invalid_parameter", 0, 0, kExitHostFault);
     });
 #endif

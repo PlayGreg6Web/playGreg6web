@@ -407,6 +407,9 @@ inline constexpr bool is_fast_lane_pipeline(uint64_t total_bytes, bool warm_cach
 
 inline constexpr bool is_cold_heavy_pipeline(uint64_t total_bytes, bool warm_cache, bool verified_warm,
                                              uint64_t cold_defer_huge_bytes, uint64_t giant_bytes) noexcept {
+    // Always serialize >= giant_bytes (512 KiB) so a pack-update miss on a previously-warmed giant
+    // can never occupy both Dawn async compiler threads simultaneously.
+    if (total_bytes >= giant_bytes) return true;
     const uint64_t threshold = cold_defer_huge_bytes < giant_bytes ? cold_defer_huge_bytes : giant_bytes;
     if (total_bytes < threshold) return false;
     return !(warm_cache && verified_warm);

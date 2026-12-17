@@ -63,15 +63,15 @@ inline constexpr uint64_t kWarmSmallShaderWaitNs = 500ull * 1000000ull;
 inline constexpr uint64_t kWarmVerifiedFastSyncMaxBytes = 2ull * 1024ull * 1024ull;
 
 // Wave 12: Separated capture-frame budgets (cold giants vs. warm/small drain).
-// Worst-case combined (3 s + 12 s = 15 s) stays safely below the 30 s guest render-thread watchdog.
-inline constexpr uint64_t kCaptureColdGiantSlotWaitMaxNs = 500ull * 1000000ull;
-inline constexpr uint64_t kCaptureColdGiantPipeWaitMaxNs = 1500ull * 1000000ull;
-inline constexpr uint64_t kCaptureColdGiantFrameWaitMaxNs = 3000ull * 1000000ull;
-inline constexpr uint64_t kScreenshotColdGiantFrameWaitMaxNs = 2000ull * 1000000ull;
-inline constexpr uint64_t kCaptureWarmSlotWaitMaxNs = 500ull * 1000000ull;
-inline constexpr uint64_t kCaptureWarmPipeWaitMaxNs = 2000ull * 1000000ull;
-inline constexpr uint64_t kCaptureWarmFrameWaitMaxNs = 12000ull * 1000000ull;
-inline constexpr uint64_t kScreenshotWarmFrameWaitMaxNs = 8000ull * 1000000ull;
+// Worst-case combined (1 s + 5 s = 6 s) stays safely below the ~20 s guest render-thread watchdog (sub_1423CF620).
+inline constexpr uint64_t kCaptureColdGiantSlotWaitMaxNs = 250ull * 1000000ull;
+inline constexpr uint64_t kCaptureColdGiantPipeWaitMaxNs = 500ull * 1000000ull;
+inline constexpr uint64_t kCaptureColdGiantFrameWaitMaxNs = 1000ull * 1000000ull;
+inline constexpr uint64_t kScreenshotColdGiantFrameWaitMaxNs = 500ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmSlotWaitMaxNs = 250ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmPipeWaitMaxNs = 1000ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmFrameWaitMaxNs = 5000ull * 1000000ull;
+inline constexpr uint64_t kScreenshotWarmFrameWaitMaxNs = 4000ull * 1000000ull;
 
 // Single source of truth for BOTH pipeline arrival (`create_*_pipeline2`) AND build (`build_*_pipeline2` /
 // `settle_budgeted`): guarantees arrival never bypasses `compile_gated()` only for `build_*_pipeline2` to
@@ -102,7 +102,7 @@ inline constexpr bool should_fast_sync_decoupled(
     if (synthetic) {
         return should_fast_sync_for_state(true, hot, total_bytes, huge_bytes, huge_inflight, gate_inflight, gate_cap);
     }
-    if (total_bytes >= kFastLaneSmallBytes && !(warm_cache && verified_warm && shaders_ready && !slow_miss_backoff)) {
+    if (total_bytes > kWarmFastSyncHotMaxBytes) {
         return false;
     }
     if (hot) {
@@ -113,11 +113,7 @@ inline constexpr bool should_fast_sync_decoupled(
             return warm_cache || capture_frame || huge_inflight > 0u || cold_heavy_inflight > 0u ||
                    (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(cold_giant_gate_ceiling(gate_cap)));
         }
-        if (total_bytes < kFastLaneSmallBytes) {
-            return warm_cache && !slow_miss_backoff && (verified_warm || shaders_ready || capture_frame);
-        }
-        return warm_cache && verified_warm && shaders_ready && !slow_miss_backoff &&
-               total_bytes <= kWarmVerifiedFastSyncMaxBytes;
+        return warm_cache && !slow_miss_backoff && (verified_warm || shaders_ready || capture_frame);
     }
     if (warm_cache && !slow_miss_backoff && cold_fast_sync_spent_ns < kWarmColdFastSyncFrameBudgetNs) {
         if (total_bytes <= kWarmFastSyncColdMaxBytes) return true;

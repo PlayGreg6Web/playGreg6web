@@ -880,8 +880,10 @@ void NativeExecutor::Impl::present() {
     if (digest_buf) write_frame_digest(digest_buf, digest_padded_row, digest_w, digest_h, digest_format);
     if (probe_buf) run_probe(probe_buf, probe_row, probe_w, probe_h, probe_rect, target.blit);
     const uint64_t frame_draws = stats.draws >= scene_frame_draws_start ? stats.draws - scene_frame_draws_start : 0;
-    if (!scene_entered && frame_draws >= kSceneEntryDrawThreshold) scene_entered = true;
-    if (scene_entered) ++scene_frames_seen;
+    if (frame_draws >= kSceneEntryDrawThreshold) {
+        scene_entered = true;
+        ++scene_frames_seen;
+    }
     scene_frame_draws_start = stats.draws;
     ++frame_count;
     ++stats.frames_submitted;
@@ -929,7 +931,7 @@ bool NativeExecutor::Impl::shot_wanted() {
         ++shot_next;
     }
     const uint64_t frame_draws = stats.draws >= scene_frame_draws_start ? stats.draws - scene_frame_draws_start : 0;
-    if (scene_entered || frame_draws >= kSceneEntryDrawThreshold) {
+    if (frame_draws >= kSceneEntryDrawThreshold) {
         const uint64_t cur_scene_key = kSceneFrameBit | (scene_frames_seen + 1u);
         if (std::binary_search(options.screenshot_at.begin(), options.screenshot_at.end(), cur_scene_key)) {
             want = true;
