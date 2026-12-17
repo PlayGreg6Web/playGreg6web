@@ -235,8 +235,10 @@ EmitResult emit_linear_run(CommandEncoder& encoder,
             data = pad_rows_into_scratch(src_base, total_rows, desc.src_row_bytes, desc.row_pitch, pad_scratch);
             len = static_cast<uint32_t>(padded_bytes);
         } else {
-            data = src_data + size_t{first} * desc.row_pitch;
-            len = static_cast<uint32_t>(count == desc.rows ? src_size : size_t{count} * desc.row_pitch);
+            const size_t off = size_t{first} * desc.row_pitch;
+            data = src_data + off;
+            const size_t avail = off < src_size ? (src_size - off) : 0u;
+            len = static_cast<uint32_t>(std::min(avail, size_t{count} * desc.row_pitch));
         }
         encoder.write_texture(desc.resource_id, desc.mip_level, 0u, first * bh, desc.array_slice, desc.copy_w,
                               count * bh, desc.copy_d, desc.row_pitch, count, data, len);

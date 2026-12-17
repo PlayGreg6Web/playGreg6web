@@ -568,7 +568,44 @@ bool Arena::alloc_slot(uint32_t* linear_slot, uint32_t* arena, uint32_t* slot) {
     *linear_slot = lslot;
     *arena = lslot / pages_per_arena_;
     *slot = lslot % pages_per_arena_;
+    if (*arena < kArenaCount && *slot + 1u > arena_high_water_[*arena]) {
+        arena_high_water_[*arena] = *slot + 1u;
+    }
     return true;
+}
+
+uint32_t Arena::arena_high_water_pages(uint32_t arena) const noexcept {
+    return arena < arenas_ ? arena_high_water_[arena] : 0u;
+}
+
+uint32_t Arena::arenas_touched() const noexcept {
+    uint32_t touched = 0;
+    for (uint32_t a = 0; a < arenas_; ++a) {
+        if (arena_high_water_[a] != 0u) ++touched;
+    }
+    return touched;
+}
+
+uint64_t Arena::allocated_arena_bytes() const noexcept {
+    return static_cast<uint64_t>(arenas_touched()) * pages_per_arena_ * kPageBytes;
+}
+
+uint64_t Arena::arena_committed_slab_bytes(uint32_t arena, uint64_t slab_bytes) const noexcept {
+    if (arena >= arenas_ || arena_high_water_[arena] == 0u) return 0u;
+    const uint64_t max_bytes = static_cast<uint64_t>(pages_per_arena_) * kPageBytes;
+    const uint64_t used_bytes = static_cast<uint64_t>(arena_high_water_[arena]) * kPageBytes;
+    if (slab_bytes == 0u || slab_bytes >= max_bytes) return max_bytes;
+    const uint64_t slabs = (used_bytes + slab_bytes - 1u) / slab_bytes;
+    if (slabs > max_bytes / slab_bytes) return max_bytes;
+    return std::min(slabs * slab_bytes, max_bytes);
+}
+
+uint64_t Arena::committed_slab_bytes(uint64_t slab_bytes) const noexcept {
+    uint64_t total = 0;
+    for (uint32_t a = 0; a < arenas_; ++a) {
+        total += arena_committed_slab_bytes(a, slab_bytes);
+    }
+    return total;
 }
 
 bool Arena::reclaim_oldest_recycled_scratch() {
@@ -1180,14 +1217,17 @@ std::string Arena::json() const {
     char buf[2048];
     const int n = std::snprintf(
         buf, sizeof buf,
-        "{\"arena_bytes\": %llu, \"pages_resident\": %llu, \"pages_pinned\": %llu, "
+        "{\"arena_bytes\": %llu, \"allocated_arena_bytes\": %llu, \"committed_slab_bytes\": %llu, "
+        "\"resident_bytes\": %llu, \"arenas_touched\": %u, \"pages_resident\": %llu, \"pages_pinned\": %llu, "
         "\"pages_gpu_owned\": %llu, \"uploads\": %llu, \"evictions\": %llu, "
         "\"skipped_gpu_owned\": %llu, \"arena_full\": %llu, \"table_full\": %llu, "
         "\"out_of_range\": %llu, \"rt_fault\": %llu, \"dispatches\": %llu, \"unreadable_pages\": %llu, "
         "\"dir_words\": %zu, \"scratch_live_pages\": %llu, \"scratch_recycled_pages\": %llu, "
         "\"scratch_reuses\": %llu, \"scratch_evictions\": %llu, \"scratch_budget_exceeded\": %llu, "
         "\"staged_structures\": %llu, \"staged_bytes\": %llu, \"skips\": {",
-        (unsigned long long)capacity_bytes(), (unsigned long long)s.resident,
+        (unsigned long long)capacity_bytes(), (unsigned long long)allocated_arena_bytes(),
+        (unsigned long long)committed_slab_bytes(), (unsigned long long)resident_bytes(),
+        arenas_touched(), (unsigned long long)s.resident,
         (unsigned long long)s.pinned, (unsigned long long)s.gpu_owned,
         (unsigned long long)s.uploads, (unsigned long long)s.evictions,
         (unsigned long long)s.skipped_gpu_owned, (unsigned long long)s.arena_full,

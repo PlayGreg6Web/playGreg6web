@@ -983,6 +983,24 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
     bump_texture_sync_generation();
 }
 
+void Device::set_tracked_texture_row_pitch(uint32_t resource_id, uint32_t row_pitch) {
+    if (resource_id == 0u || row_pitch == 0u) return;
+    {
+        std::shared_lock<std::shared_mutex> lock(tracked_textures_mutex_);
+        const auto it = tracked_textures_.find(resource_id);
+        if (it == tracked_textures_.end() || it->second.explicit_row_pitch == row_pitch) return;
+    }
+    std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
+    const auto it = tracked_textures_.find(resource_id);
+    if (it == tracked_textures_.end() || it->second.explicit_row_pitch == row_pitch) return;
+    TrackedTexture& cur = it->second;
+    cur.explicit_row_pitch = row_pitch;
+    cur.last_upload_hash = 0; cur.subresource_hashes.clear(); cur.subresource_bands.clear();
+    cur.slot_hashes.clear(); cur.window_checked = false; cur.dirty_slots.mark_all();
+    cur.streaming_full_frames = 0; cur.view_checked = false;
+    bump_texture_sync_generation();
+}
+
 void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget_bytes) {
     uint64_t saved_bytes = 0;
     {
@@ -1339,14 +1357,15 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         va_watch::touch("upload (bound texture memory)", tt.gpu_va, tight_mip0_bytes * layers,
                         "texture id " + std::to_string(resource_id) + ", DXGI format " + std::to_string(tt.dxgi_format));
     }
+    const uint64_t explicit_pitch =
+        (tt.explicit_row_pitch >= tight_row_bytes && mips == 1u && layers == 1u && d == 1u)
+            ? uint64_t{tt.explicit_row_pitch} : 0u;
     constexpr uint64_t kMaxSyncTextureBytes = 64u << 20;
-    if (tight_mip0_bytes == 0 || align_up(tight_row_bytes, 256u) * blocks_y * d > kMaxSyncTextureBytes) {
+    if (tight_mip0_bytes == 0 || align_up(std::max(tight_row_bytes, explicit_pitch), 256u) * blocks_y * d > kMaxSyncTextureBytes) {
         return false;
     }
-
-    // Console layouts (0x100 | swizzle mode, linear 0x100 included) are placed by the GFX10
-    // surface code through the detile hook; D3D12 layouts 0-3 are read as tight rows.
-    const bool is_tiled = tt.layout >= gfx10::kConsoleLinearLayout;
+    // Console layouts (0x100 | swizzle mode, linear 0x100 included) use GFX10 detile unless explicit linear T# pitch is set.
+    const bool is_tiled = (explicit_pitch == 0u) && (tt.layout >= gfx10::kConsoleLinearLayout);
     const bool is_tiny = (w <= 2u && h <= 2u);
     DetileFn detile_fn;
     bool using_default_detile = false;
@@ -1388,7 +1407,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         return false;
     }
     uint64_t primary_size = fallback_size;
-    if (is_tiled && detile_fn) {
+    if (explicit_pitch != 0u) {
+        const uint64_t explicit_bytes = explicit_pitch * blocks_y;
+        if (explicit_bytes > 0u && explicit_bytes <= kMaxSyncTextureBytes) primary_size = explicit_bytes;
+    } else if (is_tiled && detile_fn) {
         if (tiled_bytes == 0) {
             GuestResourceDesc tmp{};
             tmp.Dimension = tt.dimension;
@@ -1618,26 +1640,38 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     }
 
     const uint64_t aligned_row_pitch = align_up(tight_row_bytes, 256u);
-    const uint64_t console_linear_bytes = aligned_row_pitch * blocks_y;
+    const uint64_t console_linear_pitch =
+        (explicit_pitch != 0u && (explicit_pitch % 256u) == 0u && explicit_pitch >= aligned_row_pitch)
+            ? explicit_pitch : aligned_row_pitch;
+    const uint64_t console_linear_bytes = console_linear_pitch * blocks_y;
+    const bool tight_fallback =
+        tt.layout == gfx10::kConsoleLinearLayout && mips == 1u && layers == 1u && d == 1u &&
+        src_size == tight_mip0_bytes && tight_mip0_bytes < console_linear_bytes;
     const bool single_linear_direct =
-        subs.size() == 1u && !is_tiled && !convert_norm16 && !convert_widen && src_size == tight_mip0_bytes;
+        subs.size() == 1u && (!is_tiled || tight_fallback) && !convert_norm16 && !convert_widen &&
+        (explicit_pitch == 0u || explicit_pitch == tight_row_bytes) && src_size == tight_mip0_bytes;
     const bool single_console_linear_direct =
-        using_default_detile && tt.layout == gfx10::kConsoleLinearLayout && whole_surface &&
-        subs.size() == 1u && mips == 1u && layers == 1u && d == 1u && !convert_norm16 && !convert_widen &&
-        tiled_bytes == console_linear_bytes && src_size >= console_linear_bytes;
+        !single_linear_direct && subs.size() == 1u && mips == 1u && layers == 1u && d == 1u &&
+        !convert_norm16 && !convert_widen && src_size >= console_linear_bytes &&
+        ((explicit_pitch != 0u && explicit_pitch == console_linear_pitch) ||
+         (explicit_pitch == 0u && using_default_detile && tt.layout == gfx10::kConsoleLinearLayout &&
+          whole_surface && tiled_bytes == console_linear_bytes));
     const bool direct_2d_linear = (single_linear_direct || single_console_linear_direct) && d == 1u;
-    // G75 (#663, #2419): guard streaming hash-skip with dirty_slots.fraction_dirty() >= 0.75f so a
-    // single shared-slot mark on a held Bink2 frame never blindly re-uploads a 4K plane.
+    // G75 (#663, #2419): guard streaming hash-skip with dirty_slots.fraction_dirty() >= 0.75f.
     const bool streaming_eligible = in_window && !verify_marks && direct_2d_linear && blocks_y > kUploadBandRows;
     const bool skip_streaming_hash =
         streaming_eligible && tt.ever_uploaded && tt.streaming_full_frames >= 3u &&
         active_dirty.fraction_dirty() >= 0.75f;
-    const uint64_t direct_row_stride = single_console_linear_direct ? aligned_row_pitch : tight_row_bytes;
+    const bool streaming_async_race_guard =
+        streaming_eligible && !skip_streaming_hash && tt.streaming_full_frames > 0u &&
+        active_dirty.fraction_dirty() >= 0.25f;
+    const uint64_t direct_row_stride = single_console_linear_direct ? console_linear_pitch : tight_row_bytes;
     const uint32_t direct_num_bands = (blocks_y + kUploadBandRows - 1u) / kUploadBandRows;
     const bool can_partial_bands =
-        in_window && !verify_marks && !skip_streaming_hash && direct_2d_linear && blocks_y > kUploadBandRows &&
-        tt.ever_uploaded && !tt.host_evicted && !host_unsettled(tt) && !active_dirty.is_all_dirty() &&
-        !tt.subresource_bands.empty() && tt.subresource_bands[0].size() == direct_num_bands;
+        in_window && !verify_marks && !skip_streaming_hash && !streaming_async_race_guard && direct_2d_linear &&
+        blocks_y > kUploadBandRows && tt.ever_uploaded && !tt.host_evicted && !host_unsettled(tt) &&
+        !active_dirty.is_all_dirty() && !tt.subresource_bands.empty() &&
+        tt.subresource_bands[0].size() == direct_num_bands;
     texture_dirty_slots::DirtyBandMask dirty_band_mask;
     if (can_partial_bands) {
         texture_dirty_slots::map_dirty_slots_to_bands(active_dirty, cpu_va, direct_row_stride, blocks_y,
@@ -1659,6 +1693,25 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     uint64_t scanned_bytes = 0;
     bool partial_unchanged = false;
     const size_t inspect_bytes = single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
+    // Wave 14: snapshot actively streaming linear video planes (contiguous or split-window) into
+    // sync_scratch before band hashing so hash + emit observe identical bytes (eliminates Bink2 async tear).
+    if (streaming_async_race_guard && inspect_bytes != 0u) {
+        if (split_window_in_place) {
+            uint8_t* snap = sync_scratch.ensure(inspect_bytes);
+            streamed_residency::PartialReadResult pr{};
+            streamed_residency::read_guest_partial_best_effort(cpu_va, snap, inspect_bytes, &pr);
+            if (!pr.any_readable) return false;
+            src_data = snap;
+            src_size = inspect_bytes;
+            split_window_in_place = false;
+        } else if (view && view->held() && inspect_bytes <= src_size) {
+            uint8_t* snap = sync_scratch.ensure(inspect_bytes);
+            std::memcpy(snap, src_data, inspect_bytes);
+            src_data = snap;
+            src_size = inspect_bytes;
+            view.reset();
+        }
+    }
     const bool use_slot_hashes = in_window && !(direct_2d_linear && blocks_y > kUploadBandRows) &&
                                  !skip_streaming_hash && slot_span.valid && inspect_bytes == primary_size;
     if (use_slot_hashes) {
@@ -1854,7 +1907,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             emit_desc.copy_d = 1u;
             emit_desc.rows = blocks_y;
             emit_desc.block_height = l.block_height;
-            emit_desc.row_pitch = static_cast<uint32_t>(aligned_row_pitch);
+            emit_desc.row_pitch = static_cast<uint32_t>(single_console_linear_direct ? console_linear_pitch : aligned_row_pitch);
             emit_desc.src_row_bytes = static_cast<uint32_t>(tight_row_bytes);
             emit_desc.needs_row_pad = !single_console_linear_direct && aligned_row_pitch != tight_row_bytes;
             emit_desc.band_is_z = false;
@@ -2002,25 +2055,25 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         uint64_t linear_src_pitch = row_pitch;
         if (!detiled) {
             const uint64_t slice_off = uint64_t{sub.slice} * tight_mip0_bytes;
+            const uint64_t copy_src_stride = (explicit_pitch != 0u && sub.mip == 0u && sub.slice == 0u) ? explicit_pitch : row_bytes;
             if (convert_norm16 || convert_widen) {
                 linear_src = src_data + static_cast<size_t>(slice_off);
-                linear_src_pitch = row_bytes;
-            } else if (row_pitch == row_bytes) {
+                linear_src_pitch = copy_src_stride;
+            } else if (row_pitch == copy_src_stride) {
                 st.borrowed = src_data + static_cast<size_t>(slice_off);
                 st.borrowed_size = static_cast<size_t>(row_pitch * by * md);
             } else if (single_linear_direct) {
-                // Lazy row-pad: borrow tight src_data and repack only changed runs during emit.
-                st.borrowed = src_data;
-                st.borrowed_size = src_size;
-                st.src_row_bytes = static_cast<uint32_t>(row_bytes);
-                st.needs_row_pad = true;
+                st.borrowed = src_data; st.borrowed_size = src_size;
+                st.src_row_bytes = static_cast<uint32_t>(row_bytes); st.needs_row_pad = true;
             } else {
                 const uint32_t total_rows = by * md;
                 st.bytes.assign(static_cast<size_t>(row_pitch * total_rows), 0);
                 for (uint32_t r = 0; r < total_rows; ++r) {
-                    std::memcpy(st.bytes.data() + static_cast<size_t>(r) * row_pitch,
-                                src_data + static_cast<size_t>(slice_off + r * row_bytes),
-                                static_cast<size_t>(row_bytes));
+                    const size_t src_off = static_cast<size_t>(slice_off + r * copy_src_stride);
+                    if (src_off + row_bytes <= src_size) {
+                        std::memcpy(st.bytes.data() + static_cast<size_t>(r) * row_pitch,
+                                    src_data + src_off, static_cast<size_t>(row_bytes));
+                    }
                 }
             }
         } else {
@@ -2393,6 +2446,9 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                         const uint32_t victim = victim_it->second.id;
                         const uint64_t victim_bytes = victim_it->second.budget_bytes;
                         const uint64_t freed = victim_bytes != 0 ? victim_bytes : cand.bytes;
+                        if (victim_it->second.counted_resident) {
+                            address_texture_resident_bytes_ -= std::min(address_texture_resident_bytes_, victim_bytes);
+                        }
                         note_address_texture_evicted(victim_it->first);
                         address_texture_keys_.erase(victim);
                         address_textures_.erase(victim_it);
@@ -2653,7 +2709,8 @@ void Device::reclaim_texture_budget_for_created(uint32_t created_id) {
 
 uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, uint32_t width, uint32_t height,
                                         uint32_t depth, uint32_t mip_levels, uint32_t d3d12_layout,
-                                        GpuTextureDimension dim, bool uav, bool defer_if_enabled) {
+                                        GpuTextureDimension dim, bool uav, bool defer_if_enabled,
+                                        uint32_t explicit_row_pitch) {
     if (gpu_va == 0 || width < 1u || height < 1u || width > 16384u || height > 16384u) {
         return 0;
     }
@@ -2680,15 +2737,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         return 0;
     }
 
-    AddressTextureKey key{};
-    key.gpu_va = gpu_va;
-    key.dxgi_format = dxgi_format;
-    key.width = width;
-    key.height = safe_height;
-    key.depth = safe_depth;
-    key.mip_levels = safe_mips;
-    key.d3d12_layout = d3d12_layout;
-    key.dim = static_cast<uint8_t>(dim);
+    AddressTextureKey key{gpu_va, dxgi_format, width, safe_height, safe_depth, safe_mips, d3d12_layout,
+                          explicit_row_pitch, static_cast<uint8_t>(dim)};
 
     const DxgiFormatLayout shape_layout = dxgi_format_layout(dxgi_format);
     const DxgiFormatLayout host_layout = wgpu_format_block_layout(mapping.format);
@@ -2733,16 +2783,14 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             drop = CommandEncoder{};
         }
     }
-    if (address_textures_.size() >= kMaxAddressTextures) {
-        // Drop the least recently used down to kMaxAddressTextures - kAddressTextureEvictBatch in one
-        // pass, preferring:
-        //   1. textures not referenced by the frame being recorded (!in_frame),
-        //   2. pending (deferred, never-created) descriptors before resident host textures,
-        //   3. oldest last_use first.
+    const bool over_count = address_textures_.size() >= kMaxAddressTextures;
+    const bool over_bytes =
+        !defer_this && chain_bytes != 0u && address_texture_resident_bytes_ + chain_bytes > kMaxAddressTextureBytes;
+    if (over_count || over_bytes) {
+        // Drop least recently used entries in one pass (count cap or 512 MiB resident byte cap).
         struct Candidate {
             decltype(address_textures_)::iterator it;
-            bool in_frame;
-            bool pending;
+            bool in_frame, pending, resident;
             uint64_t use;
         };
         std::vector<Candidate> candidates;
@@ -2754,52 +2802,58 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             for (auto i = address_textures_.begin(); i != address_textures_.end(); ++i) {
                 const uint32_t cid = i->second.id;
                 scan_ids.push_back(cid);
-                candidates.push_back(Candidate{i, use_scan.in_frame(cid), false,
+                candidates.push_back(Candidate{i, use_scan.in_frame(cid), false, i->second.counted_resident,
                                                std::max(i->second.last_use, use_scan.last_use_tick(cid))});
             }
         }
         {
             std::vector<uint8_t> pending_flags(scan_ids.size(), 0u);
             query_deferred_creates(scan_ids, pending_flags.data());
-            for (size_t i = 0; i < candidates.size(); ++i) {
-                candidates[i].pending = pending_flags[i] != 0u;
-            }
+            for (size_t i = 0; i < candidates.size(); ++i) candidates[i].pending = pending_flags[i] != 0u;
         }
         const size_t keep = kMaxAddressTextures - std::min(kAddressTextureEvictBatch, kMaxAddressTextures);
-        const size_t n_evict = std::min(candidates.size(), candidates.size() - std::min(candidates.size(), keep) + 1u);
-        const auto older = [](const Candidate& a, const Candidate& b) {
-            if (a.in_frame != b.in_frame) {
-                return !a.in_frame;
-            }
-            if (a.pending != b.pending) {
-                return a.pending;
+        const size_t max_evict = over_count
+            ? std::min(candidates.size(), candidates.size() - std::min(candidates.size(), keep) + 1u)
+            : std::min(candidates.size(), kAddressTextureEvictBatch);
+        const auto older = [over_count](const Candidate& a, const Candidate& b) {
+            if (a.in_frame != b.in_frame) return !a.in_frame;
+            if (over_count) {
+                if (a.pending != b.pending) return a.pending;
+            } else {
+                const bool ar = a.resident && !a.pending, br = b.resident && !b.pending;
+                if (ar != br) return ar;
+                const bool abig = a.it->second.budget_bytes > kSmallTextureMaxBytes;
+                const bool bbig = b.it->second.budget_bytes > kSmallTextureMaxBytes;
+                if (abig != bbig) return abig;
             }
             return a.use < b.use;
         };
-        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(n_evict),
+        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(max_evict),
                           candidates.end(), older);
         struct Victim {
             uint32_t id;
             AddressTextureEntry entry;
-            bool in_frame;
-            bool recorded;
-            bool pending;
-            bool shrunk;  // host texture re-created at a capped size: not the shape it is keyed by
+            bool in_frame, recorded, pending, shrunk;
         };
         std::vector<Victim> victims;
         std::vector<uint32_t> victim_ids;
-        victims.reserve(n_evict);
-        victim_ids.reserve(n_evict);
-        for (size_t v = 0; v < n_evict; ++v) {
+        victims.reserve(max_evict);
+        victim_ids.reserve(max_evict);
+        for (size_t v = 0; v < max_evict; ++v) {
+            if (!over_count) {
+                if (address_texture_resident_bytes_ + chain_bytes <= kMaxAddressTextureBytes) break;
+                if (candidates[v].in_frame || !candidates[v].resident || candidates[v].pending) break;
+            }
             const auto oldest = candidates[v].it;
             Victim victim{oldest->second.id, oldest->second, candidates[v].in_frame,
                           bridge_->is_resource_recorded(oldest->second.id), candidates[v].pending, false};
             {
                 std::shared_lock<std::shared_mutex> tracked_lock(tracked_textures_mutex_);
                 const auto t = tracked_textures_.find(victim.id);
-                victim.shrunk =
-                    t != tracked_textures_.end() && (t->second.host_floor != 0 || t->second.host_saved_bytes != 0 ||
-                                                     t->second.recreate_submission != 0);
+                victim.shrunk = t != tracked_textures_.end() && (t->second.host_floor != 0 || t->second.host_saved_bytes != 0 || t->second.recreate_submission != 0);
+            }
+            if (oldest->second.counted_resident) {
+                address_texture_resident_bytes_ -= std::min(address_texture_resident_bytes_, oldest->second.budget_bytes);
             }
             note_address_texture_evicted(oldest->first);
             address_texture_keys_.erase(victim.id);
@@ -2807,111 +2861,72 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             victims.push_back(victim);
             victim_ids.push_back(victim.id);
         }
-        bridge_->unregister_resources(victim_ids);
-        // Cancel still-deferred creates for victims not referenced by the current frame or any
-        // recorded command list under a single submit_mutex_ lock.
-        std::vector<uint32_t> cancel_ids;
-        cancel_ids.reserve(victims.size());
-        for (const Victim& victim : victims) {
-            if (victim.pending && !victim.in_frame && !victim.recorded) {
-                cancel_ids.push_back(victim.id);
+        if (!victim_ids.empty()) {
+            bridge_->unregister_resources(victim_ids);
+            std::vector<uint32_t> cancel_ids;
+            cancel_ids.reserve(victims.size());
+            for (const Victim& victim : victims) {
+                if (victim.pending && !victim.in_frame && !victim.recorded) cancel_ids.push_back(victim.id);
             }
-        }
-        std::vector<uint8_t> cancelled_flags(cancel_ids.size(), 0u);
-        if (!cancel_ids.empty()) {
-            cancel_deferred_creates(cancel_ids, cancelled_flags.data());
-        }
-        size_t cancel_idx = 0u;
-        std::vector<uint32_t> pool_evicted;
-        std::vector<uint64_t> pool_evicted_bytes;
-        for (const Victim& victim : victims) {
-            if (victim.pending) {
-                const bool cancelled =
-                    (!victim.in_frame && !victim.recorded) && (cancelled_flags[cancel_idx++] != 0u);
-                // Never park a deferred texture (nor one that concurrently materialized right before
-                // eviction) into a texture pool. Untrack with destroy_budget_bytes so note_destroyed
-                // runs before unregister_texture and host_used() never spikes.
-                untrack_guest_texture(victim.id, victim.entry.budget_bytes);
-                if (!cancelled) {
-                    bridge_->destroy_or_defer_resource(victim.id, drop);
+            std::vector<uint8_t> cancelled_flags(cancel_ids.size(), 0u);
+            if (!cancel_ids.empty()) cancel_deferred_creates(cancel_ids, cancelled_flags.data());
+            size_t cancel_idx = 0u;
+            std::vector<uint32_t> pool_evicted;
+            std::vector<uint64_t> pool_evicted_bytes;
+            for (const Victim& victim : victims) {
+                if (victim.pending) {
+                    const bool cancelled = (!victim.in_frame && !victim.recorded) && (cancelled_flags[cancel_idx++] != 0u);
+                    untrack_guest_texture(victim.id, victim.entry.budget_bytes);
+                    if (!cancelled) bridge_->destroy_or_defer_resource(victim.id, drop);
+                    continue;
                 }
-                continue;
+                if (!victim.in_frame && !victim.recorded && victim.entry.budget_bytes != 0 && !victim.shrunk &&
+                    texture_pool_for(victim.entry.budget_bytes)
+                        .release(victim.entry.shape, victim.id, victim.entry.budget_bytes, &pool_evicted, &pool_evicted_bytes)) {
+                    untrack_guest_texture(victim.id);
+                    continue;
+                }
+                untrack_guest_texture(victim.id, victim.entry.budget_bytes);
+                if (victim.entry.budget_bytes != 0) texture_budget().note_lru_evicted(victim.id, victim.entry.budget_bytes);
+                bridge_->destroy_or_defer_resource(victim.id, drop);
             }
-            // Backlog 38: a resident texture not referenced by the frame being recorded is parked
-            // for reuse instead of destroyed (it stays counted in the texture budget while parked).
-            // Chains over 64 KiB go to the large pool, only when the consumer zeroes reused textures
-            // on the GPU.
-            if (!victim.in_frame && !victim.recorded && victim.entry.budget_bytes != 0 && !victim.shrunk &&
-                texture_pool_for(victim.entry.budget_bytes)
-                    .release(victim.entry.shape, victim.id, victim.entry.budget_bytes, &pool_evicted,
-                             &pool_evicted_bytes)) {
-                untrack_guest_texture(victim.id);
-                continue;
-            }
-            untrack_guest_texture(victim.id, victim.entry.budget_bytes);
-            if (victim.entry.budget_bytes != 0) {
-                texture_budget().note_lru_evicted(victim.id, victim.entry.budget_bytes);
-            }
-            bridge_->destroy_or_defer_resource(victim.id, drop);
-        }
-        if (!pool_evicted.empty()) {
-            for (size_t i = 0; i < pool_evicted.size(); ++i) {
-                untrack_guest_texture(pool_evicted[i], pool_evicted_bytes[i]);
-            }
-            bridge_->unregister_resources(pool_evicted);
-            for (const uint32_t id : pool_evicted) {
-                bridge_->destroy_or_defer_resource(id, drop);
+            if (!pool_evicted.empty()) {
+                for (size_t i = 0; i < pool_evicted.size(); ++i) untrack_guest_texture(pool_evicted[i], pool_evicted_bytes[i]);
+                bridge_->unregister_resources(pool_evicted);
+                for (const uint32_t id : pool_evicted) bridge_->destroy_or_defer_resource(id, drop);
             }
         }
     }
     small_texture_pool().note_address_miss(evicted_address_keys_.erase(AddressTextureKeyHash{}(key)) != 0);
 
-    // Backlog 38: the host texture of a released texture of the same shape is reused; every texel of
-    // every mip is zeroed below (on the GPU when the consumer can), so nothing of its previous
-    // content stays visible. Deferred descriptors skip the pool so unused descriptors never consume
-    // real parked host textures.
+    // Backlog 38: reuse parked host textures of matching shape (zeroed before reuse); deferred skips pool.
     const uint32_t features = bridge_->options().features;
     const pso::WgpuTextureFormat create_format = storage_base_format(mapping.format, uav, 1u, features);
     const bool can_store = uav && storage_capable(create_format, features);
     const bool can_render_uav =
         uav && !can_store && dim == GpuTextureDimension::Dim2D && renderable_uav_fallback(create_format, features);
     SmallTextureShape shape{};
-    shape.owner = reinterpret_cast<uintptr_t>(this);
-    shape.dxgi_format = dxgi_format;
-    shape.width = width;
-    shape.height = safe_height;
-    shape.depth = safe_depth;
-    shape.mip_levels = safe_mips;
-    shape.dim = static_cast<uint8_t>(dim);
-    shape.storage = can_store;
-    const uint32_t reused_id =
-        (defer_this || can_render_uav) ? 0u : texture_pool_for(chain_bytes).acquire(shape, chain_bytes);
+    shape.owner = reinterpret_cast<uintptr_t>(this); shape.dxgi_format = dxgi_format;
+    shape.width = width; shape.height = safe_height; shape.depth = safe_depth;
+    shape.mip_levels = safe_mips; shape.dim = static_cast<uint8_t>(dim); shape.storage = can_store;
+    const uint32_t reused_id = (defer_this || can_render_uav) ? 0u : texture_pool_for(chain_bytes).acquire(shape, chain_bytes);
     const uint32_t id = reused_id != 0 ? reused_id : allocate_id();
     GpuCreateTexture2Payload payload{};
-    payload.id = id;
-    payload.width = width;
-    payload.height = safe_height;
-    payload.depth_or_layers = safe_depth;
-    payload.mip_levels = safe_mips;
-    payload.sample_count = 1;
+    payload.id = id; payload.width = width; payload.height = safe_height;
+    payload.depth_or_layers = safe_depth; payload.mip_levels = safe_mips; payload.sample_count = 1;
     payload.dimension = static_cast<uint8_t>(dim);
     payload.usage_flags = GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst;
-    if (can_store) {
-        payload.usage_flags |= GpuTextureUsage::StorageBinding;
-    } else if (can_render_uav) {
-        payload.usage_flags |= GpuTextureUsage::RenderAttachment | GpuTextureUsage::CopySrc;
-    }
+    if (can_store) payload.usage_flags |= GpuTextureUsage::StorageBinding;
+    else if (can_render_uav) payload.usage_flags |= GpuTextureUsage::RenderAttachment | GpuTextureUsage::CopySrc;
     payload.format = static_cast<uint8_t>(create_format);
     if (const pso::WgpuTextureFormat sibling = pso::srgb_sibling(create_format);
         sibling != pso::WgpuTextureFormat::Undefined) {
-        payload.view_format_count = 1;  // other descriptors may view it sRGB / linear
-        payload.view_formats[0] = static_cast<uint8_t>(sibling);
+        payload.view_format_count = 1; payload.view_formats[0] = static_cast<uint8_t>(sibling);
     }
 
     CommandEncoder enc;
     if (reused_id != 0 && gpu_texture_clear()) {
-        GpuClearTexturePayload clear{};
-        clear.texture_id = id;
+        GpuClearTexturePayload clear{}; clear.texture_id = id;
         enc.emit_packet(kGpuOpcodeClearTexture, &clear, sizeof(clear));
     } else if (reused_id != 0) {
         const std::vector<ZeroWrite> zeros =
@@ -2931,15 +2946,9 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         enc.emit_packet(GpuOpcode::CreateTexture2, &payload, sizeof(payload));
         small_texture_pool().note_create(
             chain_bytes, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                   std::chrono::steady_clock::now() - t0)
-                                                   .count()));
+                                                   std::chrono::steady_clock::now() - t0).count()));
     }
-    // Not submit(): the sink can block (live pump backpressure), and this runs with
-    // address_textures_mutex_ held, so every thread creating a view at an address stalled behind
-    // it, and each miss was one or two tiny executor batches. The victims' destroys and (when not
-    // deferred) the new texture's create / clear go out at the start of the next submission, queued
-    // before the texture is registered with the bridge (by id and by VA): any submission that can
-    // reference it emits them first.
+    // Queue victim destroys and new create/clear onto next_submission_ before bridge registration.
     if (defer_this) {
         if (drop.size() != 0) {
             std::lock_guard<std::mutex> queue(next_submission_mutex_);
@@ -2951,59 +2960,35 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
         }
     }
-
-    // Register with texture_budget() (resident = !defer_this) BEFORE note_created() AND BEFORE
-    // publishing `id` to `bridge_`:
-    // - Deferred textures add to pending_ first so host_used() and peak_ never count them.
-    // - A concurrent submit that materializes `id` via emit_locked() is guaranteed to find `id`
-    //   already in texture_budget() when calling set_texture_resident(id).
+    // Register with texture_budget() (resident = !defer_this) BEFORE note_created() and bridge publish.
     texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/can_render_uav,
-                                      /*evictable=*/!can_render_uav && !can_store,
-                                      /*resident=*/!defer_this);
-    if (reused_id == 0 && chain_bytes != 0) {
-        texture_budget().note_created(chain_bytes);
-    }
+                                      /*evictable=*/!can_render_uav && !can_store, /*resident=*/!defer_this);
+    if (reused_id == 0 && chain_bytes != 0) texture_budget().note_created(chain_bytes);
 
     bridge::TextureInfo info{};
-    info.format = static_cast<pso::DxgiFormat>(dxgi_format);
-    info.width = width;
-    info.height = safe_height;
-    info.depth_or_array_size = safe_depth;
-    info.mip_levels = safe_mips;
-    info.sample_count = 1;
-    info.dimension = dim;
-    info.gpu_va = gpu_va;
-    info.layout = d3d12_layout;
-    info.sampled_only = true;
+    info.format = static_cast<pso::DxgiFormat>(dxgi_format); info.width = width; info.height = safe_height;
+    info.depth_or_array_size = safe_depth; info.mip_levels = safe_mips; info.sample_count = 1;
+    info.dimension = dim; info.gpu_va = gpu_va; info.layout = d3d12_layout; info.sampled_only = true;
     info.storage = (payload.usage_flags & GpuTextureUsage::StorageBinding) != 0;
-    info.render_target = can_render_uav;
-    info.created_format = create_format;
+    info.render_target = can_render_uav; info.created_format = create_format;
     bridge_->register_texture(id, info);
 
     if (gpu_va < kFakeGpuVaBase) {
         TrackedTexture tt{};
         tt.resource_id = id;
         tt.streamable = streamed_residency::address_texture_is_streamable(d3d12_layout, safe_mips, uav);
-        tt.gpu_va = gpu_va;
-        tt.dxgi_format = dxgi_format;
-        tt.width = width;
-        tt.height = safe_height;
-        tt.depth = safe_depth;
-        tt.mip_levels = safe_mips;
-        tt.layout = d3d12_layout;
-        tt.dimension = dim == GpuTextureDimension::Dim1D
-                           ? ResourceDimension::Texture1D
-                           : (dim == GpuTextureDimension::Dim3D ? ResourceDimension::Texture3D
-                                                                : ResourceDimension::Texture2D);
+        tt.gpu_va = gpu_va; tt.dxgi_format = dxgi_format; tt.width = width; tt.height = safe_height;
+        tt.depth = safe_depth; tt.mip_levels = safe_mips; tt.layout = d3d12_layout;
+        tt.explicit_row_pitch = explicit_row_pitch;
+        tt.dimension = dim == GpuTextureDimension::Dim1D ? ResourceDimension::Texture1D
+                                                         : (dim == GpuTextureDimension::Dim3D ? ResourceDimension::Texture3D : ResourceDimension::Texture2D);
         tt.sample_count = 1;
         if (dim == GpuTextureDimension::Dim2D && safe_depth == 1u && safe_mips > 1u && shape_layout.known &&
             shape_layout.block_width > 1u && chain_bytes > kSmallTextureMaxBytes &&
             (payload.usage_flags & (GpuTextureUsage::RenderAttachment | GpuTextureUsage::StorageBinding)) == 0) {
-            tt.has_create = true;  // the host allocation may be replaced at a capped size
-            tt.create = payload;
+            tt.has_create = true; tt.create = payload;
         }
         track_guest_texture(tt);
-        // "Textures with data" counter: the surface's bytes (console layouts), else the tight mip 0.
         const bool is3d = dim == GpuTextureDimension::Dim3D;
         uint64_t size = tiled_surface_bytes(d3d12_layout, dxgi_format, width, safe_height, is3d ? safe_depth : 1u,
                                             safe_mips, is3d ? 1u : safe_depth);
@@ -3011,15 +2996,14 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             const DxgiFormatLayout l = dxgi_format_layout(dxgi_format);
             size = l.known && l.block_width != 0 && l.block_height != 0
                        ? uint64_t{(width + l.block_width - 1u) / l.block_width} *
-                             ((safe_height + l.block_height - 1u) / l.block_height) * l.block_bytes
-                       : 0u;
+                             ((safe_height + l.block_height - 1u) / l.block_height) * l.block_bytes : 0u;
         }
-        if (size != 0) {
-            register_view_texture_probe(cpu_address_for_gpu(gpu_va), size);
-        }
+        if (size != 0) register_view_texture_probe(cpu_address_for_gpu(gpu_va), size);
     }
 
-    address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, chain_bytes, shape});
+    const bool count_resident = !defer_this && chain_bytes != 0u;
+    if (count_resident) address_texture_resident_bytes_ += chain_bytes;
+    address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, chain_bytes, shape, count_resident});
     address_texture_keys_[id] = key;
     return id;
 }
@@ -3058,7 +3042,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     const uint64_t cur_present = present_epoch();
     if (cur_present > storage_reclaim_last_present_) {
         storage_reclaim_last_present_ = cur_present;
-        reclaim_cold_storage_homes(cur_present, encoder);
+        for (uint32_t pass = 0; pass < 4u && reclaim_cold_storage_homes(cur_present, encoder) != 0u; ++pass) {
+            if (storage_dedicated_bytes_.load(std::memory_order_relaxed) <= reloc_policy::soft_max_bytes()) break;
+        }
     }
     reupload_after_device_loss();  // before the marks are taken: this flush uploads what it resets
     // O36: one pass over the translated window's write marks for the buffers and the relocated
@@ -4439,6 +4425,10 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
 size_t Device::address_texture_count() const {
     std::lock_guard<std::mutex> lock(address_textures_mutex_);
     return address_textures_.size();
+}
+uint64_t Device::address_texture_resident_bytes() const {
+    std::lock_guard<std::mutex> lock(address_textures_mutex_);
+    return address_texture_resident_bytes_;
 }
 
 size_t Device::relocated_uniform_count() const {
@@ -5914,7 +5904,8 @@ HResult Resource::WriteToSubresource(com::CallContext& ctx) {
         return kSOk;
     }
     enc.write_texture(id_, host_mip, origin_x, origin_y, is3d ? box.front : layer, bw, bh, bd, row_pitch,
-                      row_pitch != 0 ? depth_pitch / row_pitch : rows, bytes.data(), static_cast<uint32_t>(len));
+                      (depth_pitch != 0 && row_pitch != 0) ? depth_pitch / row_pitch : rows, bytes.data(),
+                      static_cast<uint32_t>(len));
     device_->submit(enc);
     device_->note_upload(len);
     device_->note_texture_upload();

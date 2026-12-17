@@ -12,10 +12,12 @@
 #include <string>
 #include <vector>
 
+#include "gpu/d3d12_guest_resources.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/dyn_heap_bridge.h"
 #include "gpu/dyn_index_join.h"
 #include "gpu/gfx10_descriptors.h"
+#include "gpu/gfx10_detile.h"
 #include "gpu/indirect_dispatch_split.h"
 #include "gpu/native_exec/compile_cap_model.h"
 #include "gpu/native_exec/sample_type_hints_model.h"
@@ -29,6 +31,11 @@
 #include "gpu/state_bridge.h"
 #include "gpu/state_bridge_mesh_indirect.h"
 #include "gpu/storage_texture_census.h"
+#include "gpu/texture_band_upload.h"
+#include "gpu/texture_budget.h"
+#include "gpu/texture_sync_scratch.h"
+#include "guest/com_bridge.h"
+#include "os/vmem.h"
 
 namespace {
 
@@ -1003,6 +1010,284 @@ void test_wave13_readonly_nonstorage_3d_redirect() {
     CHECK(render_passes == 0u);
 }
 
+// 8a. Wave 14 Track D: Bink2 half-res chroma explicit linear row pitch (tight 1920 & 64B-aligned 1984
+//     under kConsoleLinearLayout 0x100) + emit_linear_run bounds safety.
+void test_wave14_bink2_linear_pitch_and_streaming_guard() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+    namespace gfx10 = playgta6::gpu::gfx10;
+    namespace tbu = playgta6::gpu::texture_band_upload;
+    namespace tss = playgta6::gpu::texture_sync_scratch;
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    gpu::texture_budget().reset();
+
+    auto decode_wts = [](const gpu::CommandEncoder& enc, uint32_t tex_id,
+                         std::vector<GpuWriteTexturePayload>* hdrs,
+                         std::vector<std::vector<uint8_t>>* payloads) {
+        hdrs->clear();
+        payloads->clear();
+        const uint8_t* raw = enc.data();
+        const size_t total = enc.size();
+        size_t pos = 0;
+        while (pos + sizeof(GpuPacketHeader) <= total) {
+            GpuPacketHeader ph{};
+            std::memcpy(&ph, raw + pos, sizeof(ph));
+            const size_t next = pos + sizeof(GpuPacketHeader) + ph.payload_bytes;
+            if (next > total) break;
+            if (ph.opcode == static_cast<uint16_t>(GpuOpcode::WriteTexture) &&
+                ph.payload_bytes >= sizeof(GpuWriteTexturePayload)) {
+                GpuWriteTexturePayload wt{};
+                std::memcpy(&wt, raw + pos + sizeof(GpuPacketHeader), sizeof(wt));
+                if (wt.texture_id == tex_id) {
+                    hdrs->push_back(wt);
+                    const uint8_t* bytes = raw + pos + sizeof(GpuPacketHeader) + sizeof(wt);
+                    const size_t avail = ph.payload_bytes - sizeof(wt);
+                    payloads->emplace_back(bytes, bytes + avail);
+                }
+            }
+            pos = next;
+        }
+    };
+
+    {
+        dg::DeviceOptions opts{};
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        dev->initialize_guest_payload();
+
+        // A) 1920x1080 R8_UNORM half-res chroma with explicit tight pitch 1920 under layout 0x100,
+        //    followed immediately by 0xEE poison memory (simulating adjacent Cr plane).
+        constexpr uint32_t kW = 1920u, kH = 1080u, kAlignedPitch = 2048u;
+        constexpr uint32_t kDxgiR8Unorm = 61u;
+        const size_t tight_bytes = size_t{kW} * kH;
+        const size_t poison_bytes = size_t{kAlignedPitch} * kH - tight_bytes;
+        const uint64_t mem = com::guest_alloc(tight_bytes + poison_bytes);
+        CHECK(mem != 0);
+        std::vector<uint8_t> tight_pixels(tight_bytes);
+        for (uint32_t y = 0; y < kH; ++y) {
+            const uint8_t fill = static_cast<uint8_t>(((y * 7u) & 0x7Fu) | 0x01u);
+            std::memset(tight_pixels.data() + size_t{y} * kW, fill, kW);
+            tight_pixels[size_t{y} * kW] = static_cast<uint8_t>(y & 0xFFu);
+            tight_pixels[size_t{y} * kW + (kW - 1u)] = static_cast<uint8_t>((y ^ 0x5Au) & 0xFFu);
+        }
+        std::vector<uint8_t> poison(poison_bytes, 0xEEu);
+        CHECK(com::write_guest(mem, tight_pixels.data(), tight_pixels.size()));
+        CHECK(com::write_guest(mem + tight_bytes, poison.data(), poison.size()));
+
+        const uint32_t tex_id = dev->ensure_address_texture(
+            mem, kDxgiR8Unorm, kW, kH, 1u, 1u, gfx10::kConsoleLinearLayout,
+            GpuTextureDimension::Dim2D, false, false, /*explicit_row_pitch=*/kW);
+        CHECK(tex_id != 0u);
+        dg::TrackedTexture info{};
+        CHECK(dev->tracked_texture_info(tex_id, &info) && info.explicit_row_pitch == kW);
+
+        gpu::CommandEncoder enc;
+        CHECK(dev->sync_bound_texture_memory(tex_id, enc));
+        std::vector<GpuWriteTexturePayload> hdrs;
+        std::vector<std::vector<uint8_t>> payloads;
+        decode_wts(enc, tex_id, &hdrs, &payloads);
+        CHECK(!hdrs.empty());
+        uint32_t rows_seen = 0;
+        bool all_rows_exact = true;
+        for (size_t i = 0; i < hdrs.size(); ++i) {
+            const auto& wt = hdrs[i];
+            CHECK(wt.width == kW && wt.bytes_per_row == kAlignedPitch);
+            CHECK(wt.origin_y == rows_seen);
+            CHECK(payloads[i].size() == size_t{wt.height} * kAlignedPitch);
+            for (uint32_t r = 0; r < wt.height; ++r) {
+                const uint32_t y = wt.origin_y + r;
+                const uint8_t* got = payloads[i].data() + size_t{r} * kAlignedPitch;
+                const uint8_t* exp = tight_pixels.data() + size_t{y} * kW;
+                if (std::memcmp(got, exp, kW) != 0) all_rows_exact = false;
+                for (uint32_t x = kW; x < kAlignedPitch; ++x) {
+                    if (got[x] != 0u) all_rows_exact = false;
+                }
+            }
+            rows_seen += wt.height;
+        }
+        CHECK(rows_seen == kH && all_rows_exact);
+
+        // B) 64B-aligned explicit pitch (1984 bytes) on 1920x128 R8_UNORM under layout 0x100:
+        //    repacks active [0..1920) cleanly into 2048B-aligned rows without copying 0xA5 pad bytes.
+        constexpr uint32_t kH2 = 128u, kPitch64 = 1984u;
+        const uint64_t mem2 = com::guest_alloc(size_t{kPitch64} * kH2);
+        CHECK(mem2 != 0);
+        std::vector<uint8_t> pitched(size_t{kPitch64} * kH2, 0xA5u);
+        for (uint32_t y = 0; y < kH2; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                pitched[size_t{y} * kPitch64 + x] = static_cast<uint8_t>(((y * 13u + x) & 0xFEu) | 1u);
+            }
+        }
+        CHECK(com::write_guest(mem2, pitched.data(), pitched.size()));
+        const uint32_t tex_id2 = dev->ensure_address_texture(
+            mem2, kDxgiR8Unorm, kW, kH2, 1u, 1u, gfx10::kConsoleLinearLayout,
+            GpuTextureDimension::Dim2D, false, false, /*explicit_row_pitch=*/kPitch64);
+        CHECK(tex_id2 != 0u);
+        gpu::CommandEncoder enc2;
+        CHECK(dev->sync_bound_texture_memory(tex_id2, enc2));
+        decode_wts(enc2, tex_id2, &hdrs, &payloads);
+        CHECK(!hdrs.empty());
+        uint32_t rows_seen2 = 0;
+        bool exact2 = true;
+        for (size_t i = 0; i < hdrs.size(); ++i) {
+            const auto& wt = hdrs[i];
+            CHECK(wt.width == kW && wt.bytes_per_row == kAlignedPitch);
+            for (uint32_t r = 0; r < wt.height; ++r) {
+                const uint32_t y = wt.origin_y + r;
+                const uint8_t* got = payloads[i].data() + size_t{r} * kAlignedPitch;
+                const uint8_t* exp = pitched.data() + size_t{y} * kPitch64;
+                if (std::memcmp(got, exp, kW) != 0) exact2 = false;
+                for (uint32_t x = kW; x < kAlignedPitch; ++x) {
+                    if (got[x] != 0u) exact2 = false;
+                }
+            }
+            rows_seen2 += wt.height;
+        }
+        CHECK(rows_seen2 == kH2 && exact2);
+
+        // C) set_tracked_texture_row_pitch updates an existing 0x100 texture cleanly.
+        const uint32_t tex_id3 = dev->ensure_address_texture(
+            mem, kDxgiR8Unorm, kW, kH, 1u, 1u, gfx10::kConsoleLinearLayout,
+            GpuTextureDimension::Dim2D, false, false, /*explicit_row_pitch=*/0u);
+        CHECK(tex_id3 != 0u);
+        dev->set_tracked_texture_row_pitch(tex_id3, kW);
+        CHECK(dev->tracked_texture_info(tex_id3, &info) && info.explicit_row_pitch == kW);
+
+        com::guest_free(mem2);
+        com::guest_free(mem);
+    }
+
+    // D) emit_linear_run clamps emitted bytes to count * row_pitch even when src_size is larger.
+    {
+        tss::Pool pool;
+        tss::Lease pad(&pool);
+        gpu::CommandEncoder enc;
+        tbu::LinearEmitDesc desc{};
+        desc.resource_id = 777u;
+        desc.copy_w = 256u;
+        desc.copy_h = 4u;
+        desc.rows = 4u;
+        desc.row_pitch = 256u;
+        desc.src_row_bytes = 256u;
+        std::vector<uint8_t> big(4u * 256u + 512u, 0x33u);
+        const tbu::EmitResult em = tbu::emit_linear_run(enc, desc, big.data(), big.size(), 0u, 4u, pad);
+        CHECK(em.runs_emitted == 1u && em.total_bytes == 4u * 256u);
+    }
+
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
+// 8b. Wave 14 Track D: RT arena lazy 64 MiB slab high-water & accurate allocated/committed telemetry.
+void test_wave14_rt_arena_lazy_slab_accounting() {
+    namespace ra = playgta6::gpu::rt_arena;
+    static_assert(ra::kSlabBytes == (64ull << 20));
+    static_assert(ra::kPagesPerSlab == 1024u);
+
+    ra::Arena a(ra::kArenaCount, ra::kPagesPerArena);
+    CHECK(a.capacity_bytes() == (2048ull << 20));
+    CHECK(a.arenas_touched() == 0u);
+    CHECK(a.allocated_arena_bytes() == 0u);
+    CHECK(a.committed_slab_bytes() == 0u);
+    CHECK(a.resident_bytes() == 0u);
+    for (uint32_t i = 0; i < ra::kArenaCount; ++i) {
+        CHECK(a.arena_high_water_pages(i) == 0u);
+        CHECK(a.arena_committed_slab_bytes(i) == 0u);
+    }
+
+    // 1 page (64 KiB) touches only arena 0 -> 1 x 64 MiB slab committed, arenas 1..3 stay 0.
+    CHECK(a.ensure_page(10u) == ra::Ensure::Uploaded);
+    CHECK(a.arenas_touched() == 1u);
+    CHECK(a.arena_high_water_pages(0) == 1u && a.arena_high_water_pages(1) == 0u);
+    CHECK(a.allocated_arena_bytes() == (512ull << 20));
+    CHECK(a.committed_slab_bytes() == (64ull << 20));
+    CHECK(a.resident_bytes() == ra::kPageBytes);
+
+    // 4,992 pages (312 MiB, matching live-77!) -> 5 x 64 MiB slabs = 320 MiB committed (saves 1.69 GiB vs 2 GiB).
+    for (uint64_t p = 11u; p < 10u + 4992u; ++p) {
+        CHECK(a.ensure_page(p) == ra::Ensure::Uploaded);
+    }
+    CHECK(a.arenas_touched() == 1u);
+    CHECK(a.allocated_arena_bytes() == (512ull << 20));
+    CHECK(a.committed_slab_bytes() == (320ull << 20));
+    CHECK(a.resident_bytes() == (312ull << 20));
+    const std::string j = a.json();
+    CHECK(j.find("\"allocated_arena_bytes\": 536870912") != std::string::npos);
+    CHECK(j.find("\"committed_slab_bytes\": 335544320") != std::string::npos);
+    CHECK(j.find("\"resident_bytes\": 327155712") != std::string::npos);
+    CHECK(j.find("\"arenas_touched\": 1") != std::string::npos);
+
+    // Fill arena 0 to 8,192 pages + spill 1 page into arena 1 -> 512 + 64 = 576 MiB committed.
+    for (uint64_t p = 10u + 4992u; p < 10u + ra::kPagesPerArena + 1u; ++p) {
+        CHECK(a.ensure_page(p) == ra::Ensure::Uploaded);
+    }
+    CHECK(a.arenas_touched() == 2u);
+    CHECK(a.arena_high_water_pages(0) == ra::kPagesPerArena && a.arena_high_water_pages(1) == 1u);
+    CHECK(a.arena_committed_slab_bytes(0) == (512ull << 20));
+    CHECK(a.arena_committed_slab_bytes(1) == (64ull << 20));
+    CHECK(a.committed_slab_bytes() == (576ull << 20));
+    CHECK(a.arena_committed_slab_bytes(2) == 0u && a.arena_committed_slab_bytes(3) == 0u);
+}
+
+// 8c. Wave 14 Track D: Address-texture cache raised to 4096 (0 thrash for >2,445 TexBank working set)
+//     + bounded 512 MiB resident byte cap + 256 cold storage-home victims per present.
+void test_wave14_address_texture_cache_cap_and_cold_storage_reclaim() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    static_assert(dg::Device::kMaxAddressTextures == 4096u);
+    static_assert(dg::Device::kMaxAddressTextureBytes == (uint64_t{512u} << 20));
+    static_assert(dg::Device::kStorageColdMaxVictimsPerPresent == 256u);
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    gpu::texture_budget().reset();
+
+    {
+        dg::DeviceOptions opts{};
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        dev->initialize_guest_payload();
+
+        // 2,600 active small address textures (> 2,445 TexBank working set) stay 100% resident with 0 evictions.
+        constexpr uint32_t kWorkSet = 2600u;
+        constexpr uint64_t kBase = dg::Device::kFakeGpuVaBase + 0x1000000ull;
+        std::vector<uint32_t> ids(kWorkSet);
+        for (uint32_t i = 0; i < kWorkSet; ++i) {
+            ids[i] = dev->ensure_address_texture(kBase + uint64_t{i} * 0x1000ull, 77u, 4u, 4u, 1u, 1u, 0x105u,
+                                                 GpuTextureDimension::Dim2D, false, false);
+            CHECK(ids[i] != 0u);
+        }
+        CHECK(dev->address_texture_count() == kWorkSet);
+        for (uint32_t i = 0; i < kWorkSet; ++i) {
+            const uint32_t hit = dev->ensure_address_texture(kBase + uint64_t{i} * 0x1000ull, 77u, 4u, 4u, 1u, 1u,
+                                                             0x105u, GpuTextureDimension::Dim2D, false, false);
+            CHECK(hit == ids[i]);
+        }
+        CHECK(dev->address_texture_count() == kWorkSet);
+
+        // 512 MiB resident address-texture byte cap: insert 72 x 8 MiB (576 MiB > 512 MiB) non-deferred
+        // textures across presents and verify resident bytes stay strictly <= kMaxAddressTextureBytes.
+        constexpr uint64_t kBigBase = dg::Device::kFakeGpuVaBase + 0x20000000ull;
+        for (uint32_t i = 0; i < 72u; ++i) {
+            dev->on_frame_presented();
+            const uint32_t id = dev->ensure_address_texture(kBigBase + uint64_t{i} * 0x1000000ull, 28u, 1024u, 2048u,
+                                                            1u, 1u, 0u, GpuTextureDimension::Dim2D, false, false);
+            CHECK(id != 0u);
+            CHECK(dev->address_texture_resident_bytes() <= dg::Device::kMaxAddressTextureBytes);
+        }
+    }
+
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -1018,6 +1303,9 @@ int main() {
     test_rt_arena_demand_allocation();
     test_storage_tex_dummy_diagnostics_and_hints();
     test_wave13_readonly_nonstorage_3d_redirect();
+    test_wave14_bink2_linear_pitch_and_streaming_guard();
+    test_wave14_rt_arena_lazy_slab_accounting();
+    test_wave14_address_texture_cache_cap_and_cold_storage_reclaim();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

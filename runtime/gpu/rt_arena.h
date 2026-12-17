@@ -22,6 +22,8 @@ constexpr uint64_t kPageBytes = 1ull << kPageShift;  // 64 KiB
 constexpr uint32_t kArenaCount = 4;
 constexpr uint64_t kArenaBytes = 512ull << 20;  // 512 MiB each
 constexpr uint32_t kPagesPerArena = static_cast<uint32_t>(kArenaBytes / kPageBytes);  // 8192
+constexpr uint64_t kSlabBytes = 64ull << 20;  // 64 MiB lazy grow-on-demand slab granularity
+constexpr uint32_t kPagesPerSlab = static_cast<uint32_t>(kSlabBytes / kPageBytes);  // 1024
 constexpr uint32_t kAddressBits = 40;
 constexpr uint64_t kAddressMask = (1ull << kAddressBits) - 1;
 constexpr uint32_t kTopEntries = 4096;  // one per 256 MiB
@@ -137,6 +139,13 @@ public:
 
     uint64_t capacity_pages() const { return capacity_; }
     uint64_t capacity_bytes() const { return capacity_ * kPageBytes; }
+    // Lazy per-arena / slab residency tracking (0 until a slot in that arena is actually allocated).
+    uint32_t arena_high_water_pages(uint32_t arena) const noexcept;
+    uint32_t arenas_touched() const noexcept;
+    uint64_t allocated_arena_bytes() const noexcept;
+    uint64_t arena_committed_slab_bytes(uint32_t arena, uint64_t slab_bytes = kSlabBytes) const noexcept;
+    uint64_t committed_slab_bytes(uint64_t slab_bytes = kSlabBytes) const noexcept;
+    uint64_t resident_bytes() const noexcept { return resident_count_ * kPageBytes; }
 
     // Frame boundary: advances the LRU clock.
     void begin_frame() { ++frame_; }
@@ -290,6 +299,7 @@ private:
 
     uint32_t arenas_, pages_per_arena_;
     uint64_t capacity_, frame_ = 1, epoch_ = 1, next_fresh_ = 0;
+    uint32_t arena_high_water_[kArenaCount] = {};
     std::vector<uint32_t> dir_;
     uint32_t l2_used_ = 0;
     uint32_t dirty_first_ = 0xffffffffu, dirty_last_ = 0;

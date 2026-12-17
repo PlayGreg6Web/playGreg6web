@@ -585,6 +585,7 @@ struct TrackedTexture {
     uint32_t depth = 1;
     uint32_t mip_levels = 1;
     uint32_t layout = 0;
+    uint32_t explicit_row_pitch = 0;  // GFX10.3 linear T# row pitch in bytes (0 = default layout pitch)
     uint32_t dimension = 0;     // ResourceDimension (2=1D, 3=2D, 4=3D)
     uint32_t sample_count = 1;
     uint64_t last_upload_hash = 0;  // whole source surface
@@ -1022,12 +1023,12 @@ public:
     // reading past a small constant buffer reads whatever memory follows).
     bool relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size, uint32_t* buffer_id, uint64_t* offset);
     size_t relocated_uniform_count() const;
-    // O36: textures known only by a view at an address (bounded; least recently used dropped).
-    static constexpr size_t kMaxAddressTextures = 2048;
-    // At the cap, this many least recently used are dropped in one pass (one victim scan, one bind-group
-    // invalidation pass): a working set over the cap otherwise paid both per new texture (seconds per frame).
+    // O36 / Wave 14: address textures (4096 entries covers >2.4k TexBank working set; 512 MiB resident byte cap).
+    static constexpr size_t kMaxAddressTextures = 4096;
     static constexpr size_t kAddressTextureEvictBatch = 64;
+    static constexpr uint64_t kMaxAddressTextureBytes = uint64_t{512u} << 20;
     size_t address_texture_count() const;
+    uint64_t address_texture_resident_bytes() const;
     // Storage buffer views at unaligned offsets or address-only GPU VAs (G51): the bytes at [va, va + size)
     // (readable guest/alias memory only) get a 256-byte aligned home (or a dedicated offset-0 buffer when
     // `require_zero_offset` is true, e.g. element stride does not divide 256) in runtime-owned buffers
@@ -1050,7 +1051,7 @@ public:
     static constexpr uint64_t kStorageColdSoftBudgetBytes = uint64_t{128u} << 20;
     static constexpr uint64_t kStorageColdTargetBudgetBytes = uint64_t{96u} << 20;
     static constexpr uint64_t kStorageColdIdlePresents = 4;
-    static constexpr size_t kStorageColdMaxVictimsPerPresent = 64;
+    static constexpr size_t kStorageColdMaxVictimsPerPresent = 256;
     uint64_t relocated_storage_bytes() const;
     uint64_t relocated_storage_dedicated_bytes() const;
     size_t reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& out);
@@ -1137,6 +1138,7 @@ public:
     void track_guest_texture(const TrackedTexture& tex);
     void untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget_bytes = 0);
     bool tracked_texture_info(uint32_t resource_id, TrackedTexture* out) const;
+    void set_tracked_texture_row_pitch(uint32_t resource_id, uint32_t row_pitch);
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
     // Device recovery (gpu/device_generation.h) recreates textures zeroed: forget each tracked texture's upload state
@@ -1169,7 +1171,8 @@ public:
     // are not consumed). Returns 0 when dimensions or format are unsupported.
     uint32_t ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, uint32_t width, uint32_t height,
                                     uint32_t depth, uint32_t mip_levels, uint32_t d3d12_layout,
-                                    GpuTextureDimension dim, bool uav, bool defer_if_enabled = false);
+                                    GpuTextureDimension dim, bool uav, bool defer_if_enabled = false,
+                                    uint32_t explicit_row_pitch = 0);
     // Designates a texture as the presented back buffer: render passes that target it write the
     // canvas texture (kGpuSwapchainTextureId). For hosts that own the swapchain; PresentX does not
     // call it (it draws the presented texture into the canvas instead, Device::present). False if
@@ -1722,34 +1725,21 @@ private:
     std::unordered_set<uint32_t> lossy_reported_;      // under tracked_textures_mutex_: DXGI formats
     struct AddressTextureKey {
         uint64_t gpu_va = 0;
-        uint32_t dxgi_format = 0;
-        uint32_t width = 0;
-        uint32_t height = 0;
-        uint32_t depth = 1;
-        uint32_t mip_levels = 1;
-        uint32_t d3d12_layout = 0;
+        uint32_t dxgi_format = 0, width = 0, height = 0, depth = 1, mip_levels = 1, d3d12_layout = 0;
+        uint32_t explicit_row_pitch = 0;
         uint8_t dim = 0;
-
         bool operator==(const AddressTextureKey& o) const noexcept {
             return gpu_va == o.gpu_va && dxgi_format == o.dxgi_format && width == o.width && height == o.height &&
-                   depth == o.depth && mip_levels == o.mip_levels && d3d12_layout == o.d3d12_layout && dim == o.dim;
+                   depth == o.depth && mip_levels == o.mip_levels && d3d12_layout == o.d3d12_layout &&
+                   explicit_row_pitch == o.explicit_row_pitch && dim == o.dim;
         }
     };
     struct AddressTextureKeyHash {
         size_t operator()(const AddressTextureKey& k) const noexcept {
             uint64_t h = uint64_t{0xcbf29ce484222325ull};
-            auto mix = [&](uint64_t v) {
-                h ^= v;
-                h *= uint64_t{0x00000100000001b3ull};
-            };
-            mix(k.gpu_va);
-            mix(k.dxgi_format);
-            mix(k.width);
-            mix(k.height);
-            mix(k.depth);
-            mix(k.mip_levels);
-            mix(k.d3d12_layout);
-            mix(k.dim);
+            auto mix = [&](uint64_t v) { h = (h ^ v) * uint64_t{0x00000100000001b3ull}; };
+            mix(k.gpu_va); mix(k.dxgi_format); mix(k.width); mix(k.height);
+            mix(k.depth); mix(k.mip_levels); mix(k.d3d12_layout); mix(k.explicit_row_pitch); mix(k.dim);
             return static_cast<size_t>(h);
         }
     };
@@ -1757,12 +1747,13 @@ private:
     struct AddressTextureEntry {
         uint32_t id = 0;
         uint64_t last_use = 0;
-        uint64_t budget_bytes = 0;  // counted in the texture budget (gpu/texture_budget.h); 0 = not counted
-        SmallTextureShape shape;    // the small texture pool key (gpu/small_texture_pool.h)
+        uint64_t budget_bytes = 0;  // counted in texture budget (gpu/texture_budget.h); 0 = not counted
+        SmallTextureShape shape;    // small texture pool key (gpu/small_texture_pool.h)
+        bool counted_resident = false;  // true iff budget_bytes is counted in address_texture_resident_bytes_
     };
     std::unordered_map<AddressTextureKey, AddressTextureEntry, AddressTextureKeyHash> address_textures_;
     std::unordered_map<uint32_t, AddressTextureKey> address_texture_keys_;  // by id, as address_textures_
-    uint64_t address_texture_tick_ = 0;  // under address_textures_mutex_
+    uint64_t address_texture_tick_ = 0, address_texture_resident_bytes_ = 0;  // under address_textures_mutex_
     // Key hashes of address textures dropped by the LRU (under address_textures_mutex_; cleared when
     // large): a later miss on one of them counts as a re-creation (small_texture_pool stats).
     std::unordered_set<uint64_t> evicted_address_keys_;

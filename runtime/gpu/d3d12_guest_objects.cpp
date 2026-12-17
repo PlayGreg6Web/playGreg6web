@@ -559,6 +559,7 @@ Device::~Device() {
             }
             address_textures_.clear();
             address_texture_keys_.clear();
+            address_texture_resident_bytes_ = 0;
         }
         std::vector<uint32_t> ids;
         ids.reserve(address_entries.size());
@@ -2180,32 +2181,44 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
     bridge::DecodeStatus status = bridge::DecodeStatus::NotDescriptor;
     if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(address, words, bridge::kViewSlotBytes)) {
         status = bridge::decode_view_words(*device_.bridge_, words, range, &v);
+        auto linear_tsharp_pitch = [&](const gfx10::ImageResource& img, uint32_t fmt, uint32_t w) -> uint32_t {
+            if (img.sw_mode != 0u || (img.type != gfx10::ImageType::Tex1D && img.type != gfx10::ImageType::Tex2D) ||
+                img.depth <= 1u) return 0u;
+            const DxgiFormatLayout pl = dxgi_format_layout(fmt);
+            if (!pl.known || pl.block_width == 0u || pl.block_bytes == 0u) return 0u;
+            const uint32_t pt = gfx10::image_linear_pitch_texels(img);
+            const uint64_t pb = uint64_t{(pt + pl.block_width - 1u) / pl.block_width} * pl.block_bytes;
+            const uint64_t tb = uint64_t{(w + pl.block_width - 1u) / pl.block_width} * pl.block_bytes;
+            return (pb >= tb && pb <= uint64_t{0xFFFFFFFFu}) ? static_cast<uint32_t>(pb) : 0u;
+        };
+        if (status == bridge::DecodeStatus::Ok && range != d3d::DescriptorRangeType::Cbv && v.resource_id != 0u &&
+            v.dimension != d3d::ViewDimension::Buffer &&
+            ((words[3] >> 20) & 0x1Fu) == 0u && (words[4] & 0x3FFFu) != 0u &&
+            gfx10::classify_slot(words) == gfx10::SlotContent::Image) {
+            const gfx10::ImageResource img = gfx10::decode_image(words);
+            const uint32_t fmt = v.format != 0u ? v.format : gfx10::dxgi_format(img.format, img.dst_sel);
+            if (const uint32_t pb = linear_tsharp_pitch(img, fmt, img.width); pb != 0u) {
+                device_.set_tracked_texture_row_pitch(v.resource_id, pb);
+            }
+        }
         if (range != d3d::DescriptorRangeType::Cbv && gfx10::classify_slot(words) == gfx10::SlotContent::Buffer &&
             (status == bridge::DecodeStatus::UnresolvedAddress ||
              (status == bridge::DecodeStatus::Ok && v.dimension == d3d::ViewDimension::Buffer &&
               (v.first_element_or_address % bridge::kUniformOffsetAlignment) != 0))) {
             const gfx10::BufferResource b = gfx10::decode_buffer(words);
             if (b.base != 0) {
-                const uint64_t raw_bytes =
-                    (b.stride != 0 && b.oob_select != gfx10::Oob::Complete)
-                        ? uint64_t{b.num_records} * uint64_t{b.stride}
-                        : uint64_t{b.num_records};
+                const uint64_t raw_bytes = (b.stride != 0 && b.oob_select != gfx10::Oob::Complete)
+                                               ? uint64_t{b.num_records} * uint64_t{b.stride}
+                                               : uint64_t{b.num_records};
                 uint64_t byte_size = raw_bytes != 0 ? raw_bytes : (uint64_t{64u} << 10);
-                if (status == bridge::DecodeStatus::Ok && v.num_elements_or_size != 0) {
-                    byte_size = v.num_elements_or_size;
-                }
+                if (status == bridge::DecodeStatus::Ok && v.num_elements_or_size != 0) byte_size = v.num_elements_or_size;
                 byte_size = std::clamp<uint64_t>(byte_size, uint64_t{4u}, uint64_t{16u} << 20);
                 const bool require_zero_offset = b.stride != 0 && (uint64_t{256u} % b.stride != 0);
-                uint32_t reloc_id = 0;
-                uint64_t reloc_offset = 0;
-                if (device_.relocate_storage_buffer(b.base, byte_size, &reloc_id, &reloc_offset,
-                                                    require_zero_offset)) {
-                    if (writer_trace::global().enabled()) {
-                        writer_trace::global().note_relocation(reloc_id, reloc_offset, b.base, byte_size);
-                    }
+                uint32_t reloc_id = 0; uint64_t reloc_offset = 0;
+                if (device_.relocate_storage_buffer(b.base, byte_size, &reloc_id, &reloc_offset, require_zero_offset)) {
+                    if (writer_trace::global().enabled()) writer_trace::global().note_relocation(reloc_id, reloc_offset, b.base, byte_size);
                     v = d3d::ViewDescriptor{};
-                    v.kind = range == d3d::DescriptorRangeType::Uav ? d3d::DescriptorKind::Uav
-                                                                    : d3d::DescriptorKind::Srv;
+                    v.kind = range == d3d::DescriptorRangeType::Uav ? d3d::DescriptorKind::Uav : d3d::DescriptorKind::Srv;
                     v.dimension = static_cast<uint8_t>(d3d::ViewDimension::Buffer);
                     v.resource_id = reloc_id;
                     v.structure_byte_stride = 1; v.hw_vsharp_stride = sbuf_stride::encode_hw_vsharp_stride(b.stride);
@@ -2217,29 +2230,21 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
         } else if (status == bridge::DecodeStatus::UnknownTexture && range != d3d::DescriptorRangeType::Cbv &&
                    gfx10::classify_slot(words) == gfx10::SlotContent::Image) {
             const gfx10::ImageResource img = gfx10::decode_image(words);
-            const bool is_msaa =
-                img.type == gfx10::ImageType::Tex2DMsaa || img.type == gfx10::ImageType::Tex2DMsaaArray;
+            const bool is_msaa = img.type == gfx10::ImageType::Tex2DMsaa || img.type == gfx10::ImageType::Tex2DMsaaArray;
             if (!is_msaa && img.base != 0) {
-                GpuTextureDimension dim = GpuTextureDimension::Dim2D;
-                if (img.type == gfx10::ImageType::Tex1D || img.type == gfx10::ImageType::Tex1DArray) {
-                    dim = GpuTextureDimension::Dim1D;
-                } else if (img.type == gfx10::ImageType::Tex3D) {
-                    dim = GpuTextureDimension::Dim3D;
-                }
-                uint32_t width = img.width;
-                uint32_t height = img.height;
-                uint32_t min_depth = std::max<uint32_t>(1u, img.depth);
+                const bool is_1d = img.type == gfx10::ImageType::Tex1D || img.type == gfx10::ImageType::Tex1DArray;
+                const bool is_plain_1d_2d = img.type == gfx10::ImageType::Tex1D || img.type == gfx10::ImageType::Tex2D;
+                const GpuTextureDimension dim = is_1d ? GpuTextureDimension::Dim1D
+                                                      : (img.type == gfx10::ImageType::Tex3D ? GpuTextureDimension::Dim3D : GpuTextureDimension::Dim2D);
+                uint32_t width = img.width, height = img.height;
+                uint32_t min_depth = is_plain_1d_2d ? 1u : std::max<uint32_t>(1u, img.depth);
                 if (img.type == gfx10::ImageType::Cube) {
-                    // WebGPU cube / cube-array views require at least 6 layers past base_array
-                    // (and multiples of 6 faces for cube-array views).
                     const uint32_t raw_slices = img.depth > img.base_array ? (img.depth - img.base_array) : 6u;
-                    const uint32_t aligned_faces = ((std::max<uint32_t>(6u, raw_slices) + 5u) / 6u) * 6u;
-                    min_depth = img.base_array + aligned_faces;
+                    min_depth = img.base_array + ((std::max<uint32_t>(6u, raw_slices) + 5u) / 6u) * 6u;
                 } else if (img.type == gfx10::ImageType::Tex2DArray || img.type == gfx10::ImageType::Tex1DArray) {
                     min_depth = std::max<uint32_t>(min_depth, img.base_array + 1u);
                 }
-                uint32_t depth = min_depth;
-                uint32_t mip_levels = std::max<uint32_t>(img.max_mip, img.last_level) + 1u;
+                uint32_t depth = min_depth, mip_levels = std::max<uint32_t>(img.max_mip, img.last_level) + 1u;
                 uint32_t d3d12_layout = (img.sw_mode == 0u) ? 1u : (0x100u | img.sw_mode);
                 uint32_t dxgi_format = gfx10::dxgi_format(img.format, img.dst_sel);
                 xbox::AddressTextureViewInfo view_info{};
@@ -2248,33 +2253,26 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                     if (view_info.d3d12_layout != 0) d3d12_layout = view_info.d3d12_layout;
                     if (view_info.width != 0) width = view_info.width;
                     if (view_info.height != 0) height = view_info.height;
-                    if (view_info.depth != 0) depth = std::max<uint32_t>(min_depth, view_info.depth);
+                    if (view_info.depth != 0 && !is_plain_1d_2d) depth = std::max<uint32_t>(min_depth, view_info.depth);
                     if (view_info.mip_levels != 0) mip_levels = std::max<uint32_t>(mip_levels, view_info.mip_levels);
                 }
-                const bool uav = range == d3d::DescriptorRangeType::Uav;
+                const uint32_t explicit_pitch = linear_tsharp_pitch(img, dxgi_format, width);
                 if (dxgi_format != 0 &&
-                    device_.ensure_address_texture(img.base, dxgi_format, width, height, depth, mip_levels,
-                                                   d3d12_layout, dim, uav, /*defer_if_enabled=*/false) != 0) {
+                    device_.ensure_address_texture(img.base, dxgi_format, width, height, depth, mip_levels, d3d12_layout,
+                                                   dim, range == d3d::DescriptorRangeType::Uav, false, explicit_pitch) != 0) {
                     status = bridge::decode_view_words(*device_.bridge_, words, range, &v);
                 }
             }
         }
-        // A constant-buffer V# whose address is in no ID3D12Resource (the title's own GPU-visible
-        // memory: the scene's camera / view constants) was bound null, so the 3D passes read zeros.
-        // Bind it as a relocated uniform home of its bytes instead (the SRV case above, as a uniform
-        // binding); the view keeps its GPU VA, the home is resource_id + counter_offset_in_bytes.
+        // Relocate unresolved CBV V# (GPU-visible camera/view constants) into a uniform home.
         if (range == d3d::DescriptorRangeType::Cbv && status == bridge::DecodeStatus::UnresolvedAddress &&
             v.first_element_or_address != 0) {
             count_work(Work::CbvSlotsUnresolved);
-            const uint64_t size = std::clamp<uint64_t>(
-                v.num_elements_or_size != 0 ? v.num_elements_or_size : bridge::kMaxUniformBindingSize, 16u,
-                bridge::kMaxUniformBindingSize);
+            const uint64_t size = std::clamp<uint64_t>(v.num_elements_or_size != 0 ? v.num_elements_or_size : bridge::kMaxUniformBindingSize, 16u, bridge::kMaxUniformBindingSize);
             uint32_t home_id = 0; uint64_t home_offset = 0;
             if (device_.relocate_uniform(v.first_element_or_address, size, 0, &home_id, &home_offset)) {
-                v.resource_id = home_id;
-                v.counter_offset_in_bytes = home_offset;
-                v.num_elements_or_size = static_cast<uint32_t>(size);
-                status = bridge::DecodeStatus::Ok;
+                v.resource_id = home_id; v.counter_offset_in_bytes = home_offset;
+                v.num_elements_or_size = static_cast<uint32_t>(size); status = bridge::DecodeStatus::Ok;
                 count_work(Work::CbvSlotsRelocated);
             }
         } else if (range == d3d::DescriptorRangeType::Cbv &&
