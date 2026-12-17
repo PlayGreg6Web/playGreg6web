@@ -906,6 +906,103 @@ void test_storage_tex_dummy_diagnostics_and_hints() {
     }
 }
 
+// 7. Wave 13: ReadOnly storage-texture bindings on non-storage 3D volumes redirect losslessly via
+//    copy-in intermediate (non-zero resource_id, 0 render passes) instead of null_resource_id!
+void test_wave13_readonly_nonstorage_3d_redirect() {
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::DescriptorHeap* uav_heap = nullptr;
+    CHECK(heaps.create_heap({d3d::DescriptorHeapType::CbvSrvUav, 4, true}, &uav_heap) == d3d::Status::Ok);
+    d3d::ResourceStateRegistry states;
+    uint32_t next_id = 60000;
+    bridge::BridgeOptions opts{};
+    opts.id_allocator = [&next_id]() { return next_id++; };
+    bridge::StateBridgeDevice device(heaps, opts, &states);
+
+    constexpr uint32_t kTex3D = 950;
+    constexpr uint64_t kVolCs = 0x06f9cd853f8196ecull;
+    bridge::TextureInfo ti{};
+    ti.format = pso::DxgiFormat::R32_FLOAT;
+    ti.width = 16;
+    ti.height = 16;
+    ti.depth_or_array_size = 8;
+    ti.mip_levels = 1;
+    ti.dimension = GpuTextureDimension::Dim3D;
+    ti.storage = false;        // lacks STORAGE_BINDING
+    ti.render_target = false;  // 3D volumes are never render targets
+    device.register_texture(kTex3D, ti);
+
+    d3d::ViewDesc u0{};
+    u0.dimension = d3d::ViewDimension::Texture3D;
+    u0.format = static_cast<uint32_t>(pso::DxgiFormat::R32_FLOAT);
+    u0.mip_levels = 1;
+    CHECK(heaps.create_unordered_access_view(kTex3D, 0, &u0, uav_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc p0{};
+    p0.parameter_type = d3d::RootParameterType::DescriptorTable;
+    p0.ranges.push_back(d3d::DescriptorRangeDesc{d3d::DescriptorRangeType::Uav, 1, 0, 0});
+    rsd.parameters.push_back(p0);
+    d3d::RootSignature sig{};
+    CHECK(d3d::RootSignature::build(rsd, &sig).ok());
+
+    device.register_shader_module(kVolCs, 951);
+    bridge::PipelineLayoutDesc pl{};
+    pl.groups.resize(1);
+    bridge::LayoutBinding lb{};
+    lb.entry.binding = 39;
+    lb.entry.visibility = GpuShaderStageBits::Compute;
+    lb.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+    lb.entry.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::ReadOnly);
+    lb.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim3D);
+    lb.entry.storage_format = static_cast<uint8_t>(pso::WgpuTextureFormat::R32Float);
+    lb.join.binding = 39;
+    lb.join.register_class = d3d::DescriptorRangeType::Uav;
+    lb.join.shader_register = 0;
+    pl.groups[0].bindings.push_back(lb);
+    device.register_pipeline_layout(kVolCs, 0, pl);
+    auto cpso = device.create_compute_pipeline_state({0, kVolCs}, &sig);
+    CHECK(cpso != nullptr && cpso->diagnostics() == 0);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(device, enc);
+    d3d::DescriptorHeap* bound_heaps[] = {uav_heap};
+    CHECK(list.SetDescriptorHeaps(1, bound_heaps) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootSignature(&sig) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootDescriptorTable(0, uav_heap->gpu_handle(0)) == d3d::Status::Ok);
+    list.SetComputePipelineState(cpso.get());
+    list.Dispatch(2, 2, 2);
+
+    // Scan emitted packets: binding 39 MUST receive a non-zero intermediate texture id,
+    // 1 copy-in compute conversion must run, and 0 render passes must be emitted.
+    uint32_t bound_res = 0, render_passes = 0;
+    const uint8_t* raw = enc.data();
+    size_t pos = 0;
+    while (pos + sizeof(GpuPacketHeader) <= enc.size()) {
+        GpuPacketHeader hdr{};
+        std::memcpy(&hdr, raw + pos, sizeof(hdr));
+        const size_t next = pos + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+        if (next > enc.size()) break;
+        const uint8_t* pay = raw + pos + sizeof(GpuPacketHeader);
+        if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::BeginRenderPass)) {
+            ++render_passes;
+        } else if (hdr.opcode == static_cast<uint16_t>(GpuOpcode::CreateBindGroup2) &&
+                   hdr.payload_bytes >= sizeof(GpuCreateBindGroup2Payload) + sizeof(GpuBindGroupEntry2)) {
+            GpuCreateBindGroup2Payload bg{};
+            std::memcpy(&bg, pay, sizeof(bg));
+            for (uint32_t i = 0; i < bg.entry_count; ++i) {
+                GpuBindGroupEntry2 e{};
+                std::memcpy(&e, pay + sizeof(bg) + i * sizeof(e), sizeof(e));
+                if (e.binding == 39u) bound_res = e.resource_id;
+            }
+        }
+        pos = next;
+    }
+    CHECK(bound_res != 0u && bound_res != kTex3D);
+    CHECK(list.stats().storage_views_without_usage == 0u);
+    CHECK(list.stats().storage_conversions == 1u);  // copy-in only (no copy-out for ReadOnly!)
+    CHECK(render_passes == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -920,6 +1017,7 @@ int main() {
     test_sample_type_hint_stage_binding_ownership();
     test_rt_arena_demand_allocation();
     test_storage_tex_dummy_diagnostics_and_hints();
+    test_wave13_readonly_nonstorage_3d_redirect();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

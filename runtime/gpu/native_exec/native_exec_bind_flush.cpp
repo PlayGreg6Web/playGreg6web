@@ -407,11 +407,9 @@ void NativeExecutor::Impl::alias_restore_state(Encoder& e, const std::vector<Ali
 
 // After a dispatch that ran on twin scratch buffers / textures: fold changed words / texels back.
 void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
+    bool restored = false;
     if (!alias_merges.empty() || !alias_tex_merges.empty()) {
-        if (!e.cpass) {
-            alias_merges.clear();
-            alias_tex_merges.clear();
-        } else {
+        if (!e.cpass) { alias_merges.clear(); alias_tex_merges.clear(); } else {
             auto& wt = alias_scratch_contents_for(this).write_tracker();
             for (const AliasMerge& m : alias_merges) {
                 alias_run_kernel(
@@ -464,12 +462,11 @@ void NativeExecutor::Impl::alias_post_dispatch(Encoder& e) {
                 if (e.seg_open && e.seg_hash != seg_prev)
                     e.seg_switch(seg_prev, d3d12_guest::GpuPassKind::Compute);
             }
-            alias_merges.clear();
-            alias_tex_merges.clear();
-            e.alias_replaced = 0;
-            alias_restore_state(e, {});
+            alias_merges.clear(); alias_tex_merges.clear(); e.alias_replaced = 0;
+            alias_restore_state(e, {}); restored = true;
         }
     }
+    restore_alias_spec_pipe_if_active(this, e, restored);
     alias_scratch_pool.end_dispatch();
 }
 
@@ -497,8 +494,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         const auto& sg = e.cbound[g];
         if (!sg.group) continue;
         auto sit = e.subst_bg_infos.find(sg.group.Get());
-        const BgInfo* infop =
-            sit != e.subst_bg_infos.end() && sit->second->group.Get() == sg.group.Get() ? sit->second.get() : nullptr;
+        const BgInfo* infop = sit != e.subst_bg_infos.end() && sit->second->group.Get() == sg.group.Get() ? sit->second.get() : nullptr;
         if (!infop) {
             auto it = bg_infos.find(sg.group.Get());
             if (it == bg_infos.end() || it->second->group.Get() != sg.group.Get()) continue;
@@ -564,6 +560,7 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
     alias_scratch_pool.begin_dispatch();
     for (auto& kv : alias_tex_used) kv.second = 0;
     std::vector<AliasSwap> swaps;
+    wgpu::ComputePipeline spec_pipe = try_specialize_alias_merge_compute<Impl, Encoder, wgpu::ComputePipeline, wgpu::Buffer>(this, e, bs, refs, plan, swaps);
 
     // Texture twins (read-only copies + dual-writer cur/base pairs): CopyTextureToTexture needs the
     // pass closed, then the pass is re-opened.
@@ -811,8 +808,9 @@ void NativeExecutor::Impl::resolve_buffer_aliases(Encoder& e) {
         ++stats.storage_alias_twin_writers;
     }
     alias_snaps.clear();
-    if (swaps.empty() && !kernels) return;
+    if (swaps.empty() && !kernels && !spec_pipe) return;
     alias_restore_state(e, swaps);
+    if (spec_pipe) { e.set_compute_pipeline(spec_pipe); e.cur_cpipe = spec_pipe; alias_spec_pipe_cache_for<wgpu::ComputePipeline, wgpu::Buffer>(this).set_spec_pipe_active(true); }
 }
 
 // Copies the read range of use `ui` of `u` into a scratch resource (slot `slot` of this split) and points
@@ -1082,6 +1080,7 @@ uint64_t NativeExecutor::Impl::snapshot_cost(const Encoder& e, const std::vector
 bool NativeExecutor::Impl::flush_binds_impl(Encoder& e) {
     const bool render = static_cast<bool>(e.rpass);
     if (!render && !e.cpass) return true;
+    note_bound_bgl_shader_hashes_for(this, e);
     if (!e.dirty_binds && !e.snap_volatile) return true;
     std::vector<BoundUses>& bound = e.flush_bound;  // per-draw scratch (keeps its capacity)
     bound.clear();

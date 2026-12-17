@@ -2,6 +2,7 @@
 #include "gpu/cube_array_heap.h"
 #include "gpu/native_exec/cube_array_pack.h"
 #include "gpu/native_exec/native_executor_encoder.h"
+#include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/storage_tex_diag_model.h"
 #include "gpu/native_exec/twin_refresh_helpers.h"
 #include "gpu/native_exec/tex_bank_pack.h"
@@ -572,7 +573,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
         };
         auto note_st_dummy = [&](StorageTexDummyReason r, uint8_t tf = 0, uint8_t td = 0) {
             if (le && le->kind == 3)
-                storage_tex_dummies_for(this).record({0, h.layout_id, e.binding, r, tf, le->storage_format, td, le->view_dim}, e.resource_id);
+                storage_tex_dummies_for(this).record({resolve_bgl_shader_hash_for(this, rec.layout.Get()), h.layout_id, e.binding, r, tf, le->storage_format, td, le->view_dim}, e.resource_id);
         };
         if (le && le->kind == 2 && le->view_dim == 5 &&
             le->storage_format == cube_array_heap::kCubeArrayHeapStorageFormatTag) {

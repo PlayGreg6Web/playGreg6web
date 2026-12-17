@@ -7325,7 +7325,8 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
                     diagnostics_ |= BridgeDiag::StorageViewNoUsage;
                     ++stats_.storage_views_without_usage;
                 } else if (StorageRedirect r;
-                           e.resource_id != 0 && known && !info.storage && info.render_target &&
+                           e.resource_id != 0 && known && !info.storage &&
+                           (info.render_target || layout.binding_type == static_cast<uint8_t>(GpuStorageTextureAccess::ReadOnly)) &&
                            storage_redirect(layout, e.resource_id, info, own, out.view, side, true, &r)) {
                     // Renderable color/HDR/integer texture whose host format lacks STORAGE_BINDING
                     // (e.g. R8Uint/R16Uint/Rg16Uint/Rg11b10Ufloat/Rgb10a2Unorm/R16Float/Rg16Float/
@@ -7499,31 +7500,26 @@ bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, 
     const bool volume = info.dimension == GpuTextureDimension::Dim3D;
     uint8_t target_format = own_format;
     uint8_t inter_format = layout.storage_format;
+    const bool read_only = layout.binding_type == static_cast<uint8_t>(GpuStorageTextureAccess::ReadOnly);
     if (allow_render_copy_out) {
-        if ((!compute_only && !is_int_format(target_format)) || volume ||
-            info.dimension != GpuTextureDimension::Dim2D || (dim != D::Dim2D && dim != D::Dim2DArray)) {
+        if (!read_only && ((!compute_only && !is_int_format(target_format)) || volume ||
+                           info.dimension != GpuTextureDimension::Dim2D || (dim != D::Dim2D && dim != D::Dim2DArray))) {
             return false;
         }
         // D3D12 UAV writes raw linear bits even on *_SRGB resources: render back through the
         // linear sibling view format when available so gamma encoding is not applied twice.
         if (is_srgb_format(static_cast<pso::WgpuTextureFormat>(target_format))) {
             const pso::WgpuTextureFormat lin = pso::srgb_sibling(static_cast<pso::WgpuTextureFormat>(target_format));
-            if (lin != pso::WgpuTextureFormat::Undefined) {
-                target_format = static_cast<uint8_t>(lin);
-            }
+            if (lin != pso::WgpuTextureFormat::Undefined) target_format = static_cast<uint8_t>(lin);
         }
-        if (inter_format == 0) {
-            inter_format = preferred_storage_intermediate_format(target_format);
-        }
-        if (!storage_redirect_formats_compatible(target_format, inter_format, features,
-                                                 /*allow_render_copy_out=*/true)) {
-            return false;
-        }
+        if (inter_format == 0) inter_format = preferred_storage_intermediate_format(target_format);
+        const bool fmt_compat = read_only
+            ? (is_int_format(target_format) ? int_storage_redirect_compatible(target_format, inter_format, features)
+                                            : (!is_int_format(inter_format) && convertible_float_storage_format(inter_format, features)))
+            : storage_redirect_formats_compatible(target_format, inter_format, features, /*allow_render_copy_out=*/true);
+        if (!fmt_compat) return false;
     } else {
-        if (!storage_redirect_formats_compatible(own_format, layout.storage_format, features,
-                                                 /*allow_render_copy_out=*/false)) {
-            return false;
-        }
+        if (!storage_redirect_formats_compatible(own_format, layout.storage_format, features, false)) return false;
     }
     if ((dim == D::Dim3D) != volume || (dim != D::Dim3D && dim != D::Dim2D && dim != D::Dim2DArray) ||
         view.base_mip_level >= std::max(info.mip_levels, 1u)) {
@@ -7550,7 +7546,7 @@ bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, 
     r.extent[0] = mip_extent(info.width, r.mip);
     r.extent[1] = mip_extent(info.height, r.mip);
     r.extent[2] = volume ? mip_extent(info.depth_or_array_size, r.mip) : r.layer_count;
-    r.render_copy_out = allow_render_copy_out;
+    r.render_copy_out = allow_render_copy_out && !read_only;
     r.intermediate = device_.intermediate_storage_texture(resource_id, info, inter_format, side, false, r.mip);
     *out = r;
     return true;

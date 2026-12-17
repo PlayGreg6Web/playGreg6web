@@ -6,8 +6,13 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace playgta6::gpu::native_exec {
@@ -370,6 +375,436 @@ inline TexAliasPlan plan_texture_alias(const std::vector<AliasTexBinding>& v) {
     std::sort(p.copy.begin(), p.copy.end());
     std::sort(p.twin.begin(), p.twin.end());
     return p;
+}
+
+// =================================================================================================
+// Zero-copy same-range alias-merged compute pipeline specialization (Wave 13)
+// =================================================================================================
+// When a compute shader binds the EXACT SAME `(buffer, offset, size)` both as a direct `read_write`
+// storage buffer (e.g. `uav_buf0_`) and as one or more `read` (or duplicate `read_write`) storage
+// buffers of the identical WGSL element type (e.g. `sbuf0_ : array<u32>` aliasing a 24 MiB arena),
+// Dawn forbids binding the same WGPUBuffer twice in one dispatch, which otherwise forces a full
+// 24 MiB GPU copy on every single dispatch (~20+ GiB/frame). On real RDNA2 hardware both descriptors
+// address the exact same physical memory simultaneously with no pre-dispatch copy; specializing a
+// cached compute pipeline variant that redirects `sbuf0_` to `uav_buf0_` and binds a 256 B dummy to
+// the unused slot eliminates 100% of the copy bytes while matching hardware semantics exactly.
+
+struct AliasMergeCandidate {
+    size_t binding_index = 0;            // index into `AliasBinding` vector (from plan.copy or plan.twin)
+    uint32_t src_group = 0;
+    uint32_t src_binding = 0;
+    bool from_twin = false;              // true = from plan.twin (writable), false = from plan.copy
+    // Candidate direct writable bindings on the exact same `(buffer, offset, size)`:
+    // storing all candidates lets the WGSL rewriter match exact element type (e.g. `array<u32>`
+    // matching `array<u32>` instead of `array<atomic<u32>>`).
+    std::vector<std::pair<uint32_t, uint32_t>> dst_candidates;
+};
+
+inline std::vector<AliasMergeCandidate> plan_alias_merge_candidates(const std::vector<AliasBinding>& v,
+                                                                    const AliasPlan& plan) {
+    std::vector<AliasMergeCandidate> out;
+    if (plan.copy.empty() && plan.twin.empty()) return out;
+    std::vector<uint8_t> not_direct(v.size(), 0u);
+    for (size_t c : plan.copy) if (c < v.size()) not_direct[c] = 1u;
+    for (size_t t : plan.twin) if (t < v.size()) not_direct[t] = 1u;
+    std::vector<size_t> direct;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i].writable && !not_direct[i]) direct.push_back(i);
+    }
+    if (direct.empty()) return out;
+    auto consider = [&](size_t idx, bool from_twin) {
+        if (idx >= v.size() || v[idx].buffer == 0 || v[idx].size == 0) return;
+        const AliasBinding& s = v[idx];
+        AliasMergeCandidate cand;
+        cand.binding_index = idx;
+        cand.src_group = s.group;
+        cand.src_binding = s.binding;
+        cand.from_twin = from_twin;
+        for (size_t d : direct) {
+            const AliasBinding& w = v[d];
+            if (w.buffer == s.buffer && w.offset == s.offset && w.size == s.size &&
+                !(w.group == s.group && w.binding == s.binding)) {
+                cand.dst_candidates.emplace_back(w.group, w.binding);
+            }
+        }
+        if (!cand.dst_candidates.empty()) {
+            std::sort(cand.dst_candidates.begin(), cand.dst_candidates.end());
+            cand.dst_candidates.erase(std::unique(cand.dst_candidates.begin(), cand.dst_candidates.end()),
+                                      cand.dst_candidates.end());
+            out.push_back(std::move(cand));
+        }
+    };
+    for (size_t c : plan.copy) consider(c, false);
+    for (size_t t : plan.twin) consider(t, true);
+    std::sort(out.begin(), out.end(), [](const AliasMergeCandidate& a, const AliasMergeCandidate& b) {
+        if (a.src_group != b.src_group) return a.src_group < b.src_group;
+        return a.src_binding < b.src_binding;
+    });
+    return out;
+}
+
+struct WgslAliasRewriteResult {
+    bool ok = false;
+    std::string wgsl;
+    std::string entry_point;
+    // Indices into the input `candidates` vector that were safely merged into a direct writable binding.
+    std::vector<size_t> merged_candidates;
+};
+
+namespace detail {
+
+enum class WgslTokKind : uint8_t { Ident, Number, Symbol };
+
+struct WgslTok {
+    WgslTokKind kind = WgslTokKind::Symbol;
+    size_t start = 0;
+    size_t end = 0;
+};
+
+inline bool wgsl_ident_start(unsigned char c) noexcept {
+    return std::isalpha(c) != 0 || c == '_';
+}
+
+inline bool wgsl_ident_cont(unsigned char c) noexcept {
+    return std::isalnum(c) != 0 || c == '_';
+}
+
+inline std::vector<WgslTok> tokenize_wgsl(std::string_view s) {
+    std::vector<WgslTok> toks;
+    toks.reserve(s.size() / 4 + 16);
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (std::isspace(c)) {
+            ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+            i += 2;
+            while (i < n && s[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            uint32_t depth = 1;
+            while (i < n && depth > 0) {
+                if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
+                    ++depth;
+                    i += 2;
+                } else if (i + 1 < n && s[i] == '*' && s[i + 1] == '/') {
+                    --depth;
+                    i += 2;
+                } else {
+                    ++i;
+                }
+            }
+            continue;
+        }
+        if (wgsl_ident_start(c)) {
+            const size_t st = i++;
+            while (i < n && wgsl_ident_cont(static_cast<unsigned char>(s[i]))) ++i;
+            toks.push_back({WgslTokKind::Ident, st, i});
+            continue;
+        }
+        if (std::isdigit(c)) {
+            const size_t st = i++;
+            while (i < n && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_')) ++i;
+            toks.push_back({WgslTokKind::Number, st, i});
+            continue;
+        }
+        toks.push_back({WgslTokKind::Symbol, i, i + 1});
+        ++i;
+    }
+    return toks;
+}
+
+inline bool parse_u32_literal(std::string_view sv, uint32_t* out) noexcept {
+    if (sv.empty()) return false;
+    if (sv.back() == 'u' || sv.back() == 'i' || sv.back() == 'U' || sv.back() == 'I') sv.remove_suffix(1);
+    if (sv.empty()) return false;
+    uint64_t v = 0;
+    if (sv.size() > 2 && sv[0] == '0' && (sv[1] == 'x' || sv[1] == 'X')) {
+        sv.remove_prefix(2);
+        if (sv.empty()) return false;
+        for (char ch : sv) {
+            uint32_t d = 0;
+            if (ch >= '0' && ch <= '9') d = static_cast<uint32_t>(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') d = 10u + static_cast<uint32_t>(ch - 'a');
+            else if (ch >= 'A' && ch <= 'F') d = 10u + static_cast<uint32_t>(ch - 'A');
+            else return false;
+            v = (v << 4) | d;
+            if (v > 0xFFFFFFFFull) return false;
+        }
+    } else {
+        for (char ch : sv) {
+            if (ch < '0' || ch > '9') return false;
+            v = v * 10u + static_cast<uint64_t>(ch - '0');
+            if (v > 0xFFFFFFFFull) return false;
+        }
+    }
+    *out = static_cast<uint32_t>(v);
+    return true;
+}
+
+struct StorageVarDecl {
+    uint32_t group = 0;
+    uint32_t binding = 0;
+    bool is_read_write = false;
+    std::string name;
+    std::string norm_type;
+    size_t decl_start = 0;
+    size_t decl_end = 0;
+    size_t name_tok_idx = 0;
+};
+
+}  // namespace detail
+
+// Rewrites module-scope WGSL storage buffer aliases so each safe candidate in `candidates` reads/writes
+// directly through a type-matching `read_write` storage buffer bound to the exact same byte range.
+// Strict safety invariants:
+//  - exact normalized WGSL type match (`array<u32>` == `array<u32>`, never `array<u32>` -> `array<atomic<u32>>`);
+//  - destination must be `var<storage, read_write>`;
+//  - no lexical shadowing of `src` or `dst` names anywhere in the module;
+//  - `src` is never passed by pointer `&src` except inside `arrayLength(&src)`;
+//  - member accesses `.src` are never rewritten.
+inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
+                                                       const std::vector<AliasMergeCandidate>& candidates) {
+    WgslAliasRewriteResult res;
+    if (src.empty() || candidates.empty()) return res;
+    const std::vector<detail::WgslTok> toks = detail::tokenize_wgsl(src);
+    const size_t nt = toks.size();
+    auto tok_sv = [&](size_t i) -> std::string_view { return src.substr(toks[i].start, toks[i].end - toks[i].start); };
+    auto tok_is = [&](size_t i, std::string_view lit) -> bool { return i < nt && tok_sv(i) == lit; };
+
+    std::unordered_map<uint64_t, detail::StorageVarDecl> decls;
+    auto gb_key = [](uint32_t g, uint32_t b) -> uint64_t { return (uint64_t{g} << 32) | b; };
+
+    int brace_depth = 0;
+    size_t i = 0;
+    while (i < nt) {
+        const std::string_view sv = tok_sv(i);
+        if (sv == "{") { ++brace_depth; ++i; continue; }
+        if (sv == "}") { if (brace_depth > 0) --brace_depth; ++i; continue; }
+        if (brace_depth != 0 || sv != "@") { ++i; continue; }
+
+        // Parse a sequence of top-level attributes starting at `i`.
+        const size_t attr_start_byte = toks[i].start;
+        bool has_group = false, has_binding = false, has_compute = false;
+        uint32_t g_val = 0, b_val = 0;
+        size_t j = i;
+        while (j < nt && tok_is(j, "@")) {
+            ++j;
+            if (j >= nt || toks[j].kind != detail::WgslTokKind::Ident) break;
+            const std::string_view aname = tok_sv(j++);
+            if (aname == "compute") has_compute = true;
+            if (j < nt && tok_is(j, "(")) {
+                size_t p = j + 1;
+                int pd = 1;
+                if ((aname == "group" || aname == "binding") && p < nt && toks[p].kind == detail::WgslTokKind::Number) {
+                    uint32_t num = 0;
+                    if (detail::parse_u32_literal(tok_sv(p), &num)) {
+                        if (aname == "group") { has_group = true; g_val = num; }
+                        else { has_binding = true; b_val = num; }
+                    }
+                }
+                while (p < nt && pd > 0) {
+                    if (tok_is(p, "(")) ++pd;
+                    else if (tok_is(p, ")")) --pd;
+                    ++p;
+                }
+                j = p;
+            }
+        }
+        if (has_compute && j < nt && tok_is(j, "fn") && j + 1 < nt && toks[j + 1].kind == detail::WgslTokKind::Ident) {
+            if (res.entry_point.empty()) res.entry_point = std::string(tok_sv(j + 1));
+            i = j + 2;
+            continue;
+        }
+        if (has_group && has_binding && j < nt && tok_is(j, "var") && j + 1 < nt && tok_is(j + 1, "<")) {
+            size_t k = j + 2;
+            bool is_storage = false, is_rw = false;
+            int ad = 1;
+            while (k < nt && ad > 0) {
+                if (tok_is(k, "<")) ++ad;
+                else if (tok_is(k, ">")) --ad;
+                else if (ad == 1 && tok_is(k, "storage")) is_storage = true;
+                else if (ad == 1 && tok_is(k, "read_write")) is_rw = true;
+                ++k;
+            }
+            if (is_storage && k + 2 < nt && toks[k].kind == detail::WgslTokKind::Ident && tok_is(k + 1, ":")) {
+                const size_t name_idx = k;
+                std::string name(tok_sv(k));
+                size_t t = k + 2;
+                std::string norm_type;
+                while (t < nt && !tok_is(t, ";")) {
+                    norm_type.append(tok_sv(t));
+                    ++t;
+                }
+                if (t < nt && tok_is(t, ";") && !norm_type.empty()) {
+                    detail::StorageVarDecl d;
+                    d.group = g_val;
+                    d.binding = b_val;
+                    d.is_read_write = is_rw;
+                    d.name = std::move(name);
+                    d.norm_type = std::move(norm_type);
+                    d.decl_start = attr_start_byte;
+                    d.decl_end = toks[t].end;
+                    d.name_tok_idx = name_idx;
+                    decls[gb_key(g_val, b_val)] = std::move(d);
+                    i = t + 1;
+                    continue;
+                }
+            }
+        }
+        i = std::max(i + 1, j);
+    }
+
+    if (res.entry_point.empty() || decls.empty()) return res;
+
+    // Match each candidate to a compatible `read_write` destination declaration.
+    struct ActiveMerge {
+        size_t cand_idx = 0;
+        const detail::StorageVarDecl* src_decl = nullptr;
+        const detail::StorageVarDecl* dst_decl = nullptr;
+    };
+    std::vector<ActiveMerge> active;
+    std::unordered_set<uint64_t> used_as_dst;
+    std::unordered_map<std::string, std::string> rename_map;
+    std::unordered_set<std::string> ro_rename_names;
+    std::unordered_set<std::string> protected_names;
+    std::unordered_set<size_t> decl_name_toks;
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+        const AliasMergeCandidate& c = candidates[ci];
+        const auto sit = decls.find(gb_key(c.src_group, c.src_binding));
+        if (sit == decls.end()) continue;
+        const detail::StorageVarDecl& sd = sit->second;
+        if (c.from_twin && !sd.is_read_write) continue;
+        if (!c.from_twin && sd.is_read_write) continue;
+        const detail::StorageVarDecl* chosen = nullptr;
+        for (const auto& [dg, db] : c.dst_candidates) {
+            const auto dit = decls.find(gb_key(dg, db));
+            if (dit == decls.end()) continue;
+            const detail::StorageVarDecl& dd = dit->second;
+            if (!dd.is_read_write || dd.name == sd.name || dd.norm_type != sd.norm_type) continue;
+            chosen = &dd;
+            break;
+        }
+        if (!chosen) continue;
+        if (rename_map.count(sd.name)) continue;
+        active.push_back({ci, &sd, chosen});
+        used_as_dst.insert(gb_key(chosen->group, chosen->binding));
+        rename_map.emplace(sd.name, chosen->name);
+        if (!sd.is_read_write) ro_rename_names.insert(sd.name);
+        protected_names.insert(sd.name);
+        protected_names.insert(chosen->name);
+        decl_name_toks.insert(sd.name_tok_idx);
+        decl_name_toks.insert(chosen->name_tok_idx);
+    }
+    if (active.empty()) return res;
+    // Never merge a declaration that is also a destination.
+    for (const ActiveMerge& m : active) {
+        if (used_as_dst.count(gb_key(m.src_decl->group, m.src_decl->binding))) return res;
+    }
+
+    // Shadowing & address-of safety pass across all tokens.
+    int paren_depth = 0;
+    bool in_fn_params = false;
+    for (size_t t = 0; t < nt; ++t) {
+        const std::string_view sv = tok_sv(t);
+        if (tok_is(t, "fn")) {
+            // Find opening `(` of parameter list.
+            if (t + 2 < nt && tok_is(t + 2, "(")) {
+                in_fn_params = true;
+                paren_depth = 0;
+            }
+        }
+        if (sv == "(") { ++paren_depth; }
+        else if (sv == ")") {
+            if (paren_depth > 0) --paren_depth;
+            if (in_fn_params && paren_depth == 0) in_fn_params = false;
+        }
+        if (toks[t].kind != detail::WgslTokKind::Ident) continue;
+        const std::string id(sv);
+        if (!protected_names.count(id)) continue;
+        if (decl_name_toks.count(t)) continue;
+        // Reject shadowing by another declaration.
+        if (t > 0) {
+            const std::string_view prev = tok_sv(t - 1);
+            if (prev == "let" || prev == "var" || prev == "const" || prev == "override" || prev == "fn" ||
+                prev == "struct" || prev == "alias") {
+                return res;
+            }
+            // Reject `var<...> name` local declarations.
+            if (prev == ">") {
+                size_t back = t - 1;
+                int ad = 1;
+                while (back > 0 && ad > 0) {
+                    --back;
+                    if (tok_is(back, ">")) ++ad;
+                    else if (tok_is(back, "<")) --ad;
+                }
+                if (back > 0 && tok_is(back - 1, "var")) return res;
+            }
+        }
+        // Reject function parameter shadowing: `name :` (with or without leading `@attr(...)`) inside fn param list.
+        if (in_fn_params && paren_depth == 1 && t + 1 < nt && tok_is(t + 1, ":")) {
+            return res;
+        }
+        // Reject `&src_name` for read-only -> read_write merges outside `arrayLength((&src_name))`
+        // to prevent `ptr<storage, ..., read_write>` vs `ptr<storage, ..., read>` mismatches.
+        // (`read_write -> read_write` merges have identical pointer access mode and are always type-exact.)
+        if (ro_rename_names.count(id) && t > 0 && tok_is(t - 1, "&")) {
+            size_t lp = t - 1;
+            size_t rp = t + 1;
+            while (lp > 0 && rp < nt && tok_is(lp - 1, "(") && tok_is(rp, ")")) {
+                --lp;
+                ++rp;
+            }
+            const bool is_arrlen = lp > 0 && tok_is(lp - 1, "arrayLength");
+            if (!is_arrlen) return res;
+        }
+    }
+
+    // Collect sorted non-overlapping byte replacements: removed src decls + identifier renames.
+    struct Edit {
+        size_t start = 0;
+        size_t end = 0;
+        std::string repl;
+    };
+    std::vector<Edit> edits;
+    edits.reserve(active.size() * 8);
+    std::vector<std::pair<size_t, size_t>> removed_spans;
+    for (const ActiveMerge& m : active) {
+        edits.push_back({m.src_decl->decl_start, m.src_decl->decl_end, "/* pg6 alias-merged */"});
+        removed_spans.emplace_back(m.src_decl->decl_start, m.src_decl->decl_end);
+        res.merged_candidates.push_back(m.cand_idx);
+    }
+    auto in_removed = [&](size_t pos) {
+        for (const auto& [s, e] : removed_spans) if (pos >= s && pos < e) return true;
+        return false;
+    };
+    for (size_t t = 0; t < nt; ++t) {
+        if (toks[t].kind != detail::WgslTokKind::Ident) continue;
+        if (in_removed(toks[t].start)) continue;
+        if (t > 0 && tok_is(t - 1, ".")) continue;  // never rewrite struct/vector member accesses
+        const auto rit = rename_map.find(std::string(tok_sv(t)));
+        if (rit != rename_map.end()) {
+            edits.push_back({toks[t].start, toks[t].end, rit->second});
+        }
+    }
+    std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
+    res.wgsl.reserve(src.size() + 64);
+    size_t cursor = 0;
+    for (const Edit& ed : edits) {
+        if (ed.start < cursor) return WgslAliasRewriteResult{};
+        res.wgsl.append(src.data() + cursor, ed.start - cursor);
+        res.wgsl.append(ed.repl);
+        cursor = ed.end;
+    }
+    res.wgsl.append(src.data() + cursor, src.size() - cursor);
+    res.ok = true;
+    return res;
 }
 
 }  // namespace playgta6::gpu::native_exec
