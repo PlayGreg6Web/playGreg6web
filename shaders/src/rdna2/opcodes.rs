@@ -584,6 +584,13 @@ pub(crate) const fn vop2_is_madk(op: u8) -> bool {
     matches!(op, 0x20 | 0x21 | 0x2C | 0x2D | 0x37 | 0x38)
 }
 
+/// Whether a VOP2 (or VOP3-promoted `0x100 + op`) opcode implicitly reads `vdst` as an
+/// accumulator source (`v_dot2c_f32_f16`, `v_fmac_legacy_f32`, `v_dot4c_i32_i8`,
+/// `v_dot8c_i32_i4`, `v_mac_f32`, `v_fmac_f32`, `v_fmac_f16`, `v_pk_fmac_f16`).
+pub(crate) const fn vop2_reads_vdst(op: u8) -> bool {
+    matches!(op, 0x02 | 0x06 | 0x0D | 0x0E | 0x1F | 0x2B | 0x36 | 0x3C)
+}
+
 /// Whether a VOP3 opcode is a GFX10.3 16-bit parameter interpolation instruction
 /// (`v_interp_p1ll_f16`, `v_interp_p1lv_f16`, `v_interp_p2_f16`).
 pub(crate) const fn vop3_is_interp_f16(op: u16) -> bool {

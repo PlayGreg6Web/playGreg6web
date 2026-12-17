@@ -42,7 +42,7 @@ pub use self::decode::{
 pub use self::format::{format_disasm, format_disasm_with_summary, to_json, to_json_with_disasm};
 pub use self::opcodes::{mimg_addr_vgpr, mimg_bvh_addr_vgpr_count};
 pub(crate) use self::opcodes::{
-    decode_vop3_interp_attr, vop2_is_co_ci, vop2_is_madk, vop3_is_interp_f16,
+    decode_vop3_interp_attr, vop2_is_co_ci, vop2_is_madk, vop2_reads_vdst, vop3_is_interp_f16,
 };
 pub use self::operands::{
     DEFAULT_MAX_INSTRUCTIONS, MAX_RDNA2_INST_BYTES, MIN_RDNA2_INST_BYTES,

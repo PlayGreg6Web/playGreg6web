@@ -17,7 +17,7 @@ use naga::StorageFormat;
 
 use crate::binding_pack::canonicalize_source_hint_key;
 use crate::convert::ShaderStage;
-use crate::rdna2::{Rdna2Detail, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk};
+use crate::rdna2::{Rdna2Detail, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk, vop2_reads_vdst};
 use crate::rdna2_cfg::{BlockId, ControlFlowGraph};
 
 use super::isa_helpers::{
@@ -25,7 +25,9 @@ use super::isa_helpers::{
     mimg_effective_addr_vgpr_count, mtbuf_storage_op, mubuf_storage_op, smem_load_dword_count,
     vop3p_is_ternary,
 };
-use super::sdwa::{decode_sdwa, sdwa_src0_operand, sdwa_src1_operand};
+use super::sdwa::{
+    decode_sdwa, effective_vop1_src0, effective_vop2_srcs, sdwa_src0_operand, sdwa_src1_operand,
+};
 use super::types::WgslBindingSource;
 
 pub(super) const MAX_VGPRS: usize = 256;
@@ -1048,11 +1050,7 @@ fn scan_image_load_consumers_in_block(
                 if matches!(*op, 0x00 | 0x1B | 0x41) {
                     continue;
                 }
-                let eff_s0 = if *src0 == 0xF9 && let Some(w1) = *literal {
-                    sdwa_src0_operand(w1)
-                } else {
-                    *src0
-                };
+                let eff_s0 = effective_vop1_src0(*src0, *literal);
                 if is_tracked(&tracked, eff_s0) {
                     if *op == 0x01 {
                         add(&mut tracked, &mut tracked_count, *vdst);
@@ -1087,13 +1085,9 @@ fn scan_image_load_consumers_in_block(
                 }
             }
             Rdna2Detail::Vop2 { op, vdst, vsrc1, src0, literal } => {
-                let (eff_s0, eff_s1, eff_lit) =
-                    if *src0 == 0xF9 && !vop2_is_madk(*op) && let Some(w1) = *literal {
-                        (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1), None)
-                    } else {
-                        (*src0, 256 + u16::from(*vsrc1), *literal)
-                    };
-                if is_tracked(&tracked, eff_s0) || is_tracked(&tracked, eff_s1) {
+                let (eff_s0, eff_s1, eff_lit) = effective_vop2_srcs(*op, *src0, *vsrc1, *literal);
+                let reads_dst = vop2_reads_vdst(*op) && is_tracked(&tracked, 256 + u16::from(*vdst));
+                if is_tracked(&tracked, eff_s0) || is_tracked(&tracked, eff_s1) || reads_dst {
                     match *op {
                         0x00 | 0x01 => {
                             add(&mut tracked, &mut tracked_count, *vdst);
@@ -1114,9 +1108,13 @@ fn scan_image_load_consumers_in_block(
                 kill(&mut tracked, &mut tracked_count, *vdst);
             }
             Rdna2Detail::Vop3 { op, vdst, src0, src1, src2, literal, .. } => {
+                let reads_dst = (0x100..=0x13F).contains(op)
+                    && vop2_reads_vdst((*op - 0x100) as u8)
+                    && is_tracked(&tracked, 256 + u16::from(*vdst));
                 let reads = is_tracked(&tracked, *src0)
                     || (!(0x180..=0x1FF).contains(op) && is_tracked(&tracked, *src1))
-                    || is_tracked(&tracked, *src2);
+                    || is_tracked(&tracked, *src2)
+                    || reads_dst;
                 if reads {
                     match *op {
                         0x100..=0x101 | 0x181 => {

@@ -18,14 +18,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::rdna2::{Rdna2Detail, Rdna2ExportTarget, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk};
+use crate::rdna2::{
+    Rdna2Detail, Rdna2ExportTarget, Rdna2Instruction, mimg_addr_vgpr, vop2_reads_vdst,
+};
 use crate::rdna2_cfg::{BlockId, ControlFlowGraph};
 
 use super::isa_helpers::{
     ResourceKey, StorageDispatch, TexDim, checked_vgpr_reg, mimg_addr_layout,
     mimg_effective_addr_vgpr_count, mtbuf_storage_op, mubuf_storage_op, vop3p_is_ternary,
 };
-use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
+use super::sdwa::{effective_vop1_src0, effective_vop2_srcs, sdwa_src0_operand, sdwa_src1_operand};
 use super::storage_format_infer::{
     MAX_VGPRS, ScalarClass, classify_vop1_input, classify_vop2_fixed, classify_vop3_fixed,
     classify_vop3p_class, for_each_rsrc_target, is_float_sign_mask_lit, vop1_is_64_dst,
@@ -33,7 +35,7 @@ use super::storage_format_infer::{
 use super::types::{MrtOutputType, Rdna2TranslateOptions, WgslBindingSource};
 
 /// Maximum CFG blocks scanned per `image_load` site (keeps worst-case analysis linear and fast).
-const MAX_BLOCKS_PER_LOAD: usize = 32;
+const MAX_BLOCKS_PER_LOAD: usize = 128;
 
 #[derive(Default)]
 struct LoadSampleEvidence {
@@ -202,11 +204,7 @@ fn scan_insts_for_sample_evidence(
                 if matches!(*op, 0x00 | 0x1B | 0x41) {
                     continue;
                 }
-                let eff_s0 = if *src0 == 0xF9 && let Some(w1) = *literal {
-                    sdwa_src0_operand(w1)
-                } else {
-                    *src0
-                };
+                let eff_s0 = effective_vop1_src0(*src0, *literal);
                 let st0 = tracked_state(tracked, eff_s0);
                 if st0 != TRACK_NONE {
                     if *op == 0x01 {
@@ -231,15 +229,11 @@ fn scan_insts_for_sample_evidence(
                 record_vopc_evidence(*op, eff_s0, eff_s1, eff_lit, tracked, ev);
             }
             Rdna2Detail::Vop2 { op, vdst, vsrc1, src0, literal } => {
-                let (eff_s0, eff_s1, eff_lit) =
-                    if *src0 == 0xF9 && !vop2_is_madk(*op) && let Some(w1) = *literal {
-                        (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1), None)
-                    } else {
-                        (*src0, 256 + u16::from(*vsrc1), *literal)
-                    };
+                let (eff_s0, eff_s1, eff_lit) = effective_vop2_srcs(*op, *src0, *vsrc1, *literal);
                 let st0 = tracked_state(tracked, eff_s0);
                 let st1 = tracked_state(tracked, eff_s1);
-                if st0 != TRACK_NONE || st1 != TRACK_NONE {
+                let st_dst = if vop2_reads_vdst(*op) { tracked_state(tracked, 256 + u16::from(*vdst)) } else { TRACK_NONE };
+                if st0 != TRACK_NONE || st1 != TRACK_NONE || st_dst != TRACK_NONE {
                     match *op {
                         0x00 | 0x01 => {
                             set_reg(tracked, tracked_count, *vdst, st0.max(st1));
@@ -298,7 +292,12 @@ fn scan_insts_for_sample_evidence(
                     tracked_state(tracked, *src1)
                 };
                 let st2 = tracked_state(tracked, *src2);
-                let max_st = st0.max(st1).max(st2);
+                let st_dst = if (0x100..=0x13F).contains(op) && vop2_reads_vdst((*op - 0x100) as u8) {
+                    tracked_state(tracked, 256 + u16::from(*vdst))
+                } else {
+                    TRACK_NONE
+                };
+                let max_st = st0.max(st1).max(st2).max(st_dst);
                 if matches!(*op, 0x2FF..=0x301) {
                     let hi_src = if (256..511).contains(src1) {
                         tracked_state(tracked, *src1 + 1)

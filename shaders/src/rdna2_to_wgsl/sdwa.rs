@@ -55,6 +55,41 @@ pub(super) const fn sdwa_src0_operand(w1: u32) -> u16 {
     }
 }
 
+/// Resolve the effective `src0` operand for a `VOP1` instruction, unwrapping SDWA (`0xF9`)
+/// and DPP16/DPP8 (`0xFA` / `0xE9` / `0xEA`) extension words to their true operand code.
+#[inline]
+pub(super) const fn effective_vop1_src0(src0: u16, literal: Option<u32>) -> u16 {
+    if let Some(w1) = literal {
+        if src0 == 0xF9 {
+            return sdwa_src0_operand(w1);
+        }
+        if matches!(src0, 0xE9 | 0xEA | 0xFA) {
+            return 256 + ((w1 & 0xFF) as u16);
+        }
+    }
+    src0
+}
+
+/// Resolve the effective `(src0, src1, literal)` operands for a `VOP2` instruction, unwrapping
+/// SDWA (`0xF9`) and DPP16/DPP8 (`0xFA` / `0xE9` / `0xEA`) extension words on non-`*mk`/`*ak` ops.
+#[inline]
+pub(super) const fn effective_vop2_srcs(
+    op: u8,
+    src0: u16,
+    vsrc1: u8,
+    literal: Option<u32>,
+) -> (u16, u16, Option<u32>) {
+    if !vop2_is_madk(op) && let Some(w1) = literal {
+        if src0 == 0xF9 {
+            return (sdwa_src0_operand(w1), sdwa_src1_operand(w1, vsrc1), None);
+        }
+        if matches!(src0, 0xE9 | 0xEA | 0xFA) {
+            return (256 + ((w1 & 0xFF) as u16), 256 + (vsrc1 as u16), None);
+        }
+    }
+    (src0, 256 + (vsrc1 as u16), literal)
+}
+
 /// Decode the true 9-bit `src1` operand from a GFX10.3 SDWA extension word `w1` and `vsrc1`.
 #[inline]
 pub(super) const fn sdwa_src1_operand(w1: u32, vsrc1: u8) -> u16 {

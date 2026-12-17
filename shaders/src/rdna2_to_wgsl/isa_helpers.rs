@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use naga::{Interpolation, Sampling, StorageFormat, SwizzleComponent};
 
 use crate::convert::ShaderStage;
-use crate::rdna2::{Rdna2Detail, Rdna2InferredStage, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk};
+use crate::rdna2::{
+    Rdna2Detail, Rdna2InferredStage, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk,
+    vop2_reads_vdst,
+};
 use crate::wave_emul::WaveEmulMode;
 
 use super::frag_inputs::FragInputPlan;
@@ -219,7 +222,7 @@ pub(super) fn classify_swappc_vgpr_reads(
                 };
                 note_read(&written, eff_s0, kind);
                 note_read(&written, eff_s1, kind);
-                if matches!(op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C) {
+                if vop2_reads_vdst(*op) {
                     note_read(&written, 256 + u16::from(*vdst), kind);
                 }
                 written.insert(*vdst);
@@ -313,7 +316,9 @@ pub(super) fn classify_swappc_vgpr_reads(
                 ) {
                     note_read(&written, *src2, kind);
                 }
-                if matches!(*op, 0x102 | 0x106 | 0x11F | 0x12B | 0x136 | 0x13C | 0x1E5) {
+                if ((0x100..=0x13F).contains(op) && vop2_reads_vdst((*op - 0x100) as u8))
+                    || *op == 0x1E5
+                {
                     note_read(&written, 256 + u16::from(*vdst), kind);
                 }
                 if *op > 0xFF && *op != 0x360 && *op != 0x182 {
