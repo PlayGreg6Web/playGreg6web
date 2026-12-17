@@ -691,11 +691,12 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
     };
     const bool bounded = !fast_hot_sync && !wd.sync_required && allow != kPipeWaitUnlimited;
     const auto hard_blocked = [&] { return !fast_hot_sync && !compile_gate_hard_allows_launch(g_gate.inflight(), gate_cap); };
-    if ((bounded || wd.slot_wait_ns > 0u || hard_blocked()) && compile_slots_busy(total_bytes)) {
-        if (wd.slot_wait_ns > 0u) {
+    const uint64_t slot_wait = wd.slot_wait_ns > 0u ? wd.slot_wait_ns : (wd.mode == PipeWaitMode::Normal ? wd.wait_ns : 0u);
+    if ((bounded || slot_wait > 0u || hard_blocked()) && compile_slots_busy(total_bytes)) {
+        if (slot_wait > 0u) {
             if (dit != dm.end()) kick_pair(dit->second.a, dit->second.b);
             const uint64_t waited = run_bounded_wait_slices(
-                wd.slot_wait_ns, kSlotPollSliceMs * 1000000ull,
+                slot_wait, kSlotPollSliceMs * 1000000ull,
                 [&] { return dm.find(slot.deferred_id) == dm.end() || !compile_slots_busy(total_bytes); }, stop_wait,
                 [&](uint64_t) {
                     pump_events_and_deferred();
@@ -703,8 +704,7 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(kSlotPollSliceMs));
                 },
                 [] { return now_ns(); });
-            if (wd.mode != PipeWaitMode::Normal)
-                charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, waited);
+            charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, waited);
             dit = dm.find(slot.deferred_id);
         } else if (instance && (hard_blocked() || now_ns() - gate_events_ns >= 2000000ull)) {
             pump_events_and_deferred();
@@ -747,7 +747,23 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
                 return !fast_hot_sync && (hard_blocked() || (bounded && compile_slots_busy(total_bytes)) || (is_cold_giant && !compile_gate_allows_launch(g_gate.inflight(), gate_cap)));
             };
             if (post_blocked()) {
-                pump_events_and_deferred();
+                if (slot_wait > 0u) {
+                    const uint64_t elapsed = now_ns() - t0;
+                    if (elapsed < slot_wait) {
+                        const uint64_t waited = run_bounded_wait_slices(
+                            slot_wait - elapsed, kSlotPollSliceMs * 1000000ull,
+                            [&] { return dm.find(slot.deferred_id) == dm.end() || !post_blocked(); }, stop_wait,
+                            [&](uint64_t) {
+                                pump_events_and_deferred();
+                                if (dm.find(slot.deferred_id) != dm.end() && post_blocked())
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(kSlotPollSliceMs));
+                            },
+                            [] { return now_ns(); });
+                        charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, waited);
+                    }
+                } else {
+                    pump_events_and_deferred();
+                }
                 if (dm.find(slot.deferred_id) == dm.end()) { tracker.erase(def_key); return true; }
                 if (post_blocked()) { charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, now_ns() - t0); return fail_settle(); }
             }

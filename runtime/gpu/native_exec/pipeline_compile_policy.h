@@ -110,8 +110,7 @@ inline constexpr bool should_fast_sync_decoupled(
         const uint64_t spent = capture_frame ? capture_warm_spent_ns : hot_fast_sync_spent_ns;
         if (spent >= budget) return false;
         if (total_bytes <= kFastLanePrioritySmallBytes) {
-            return warm_cache || capture_frame || huge_inflight > 0u || cold_heavy_inflight > 0u ||
-                   (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(cold_giant_gate_ceiling(gate_cap)));
+            return warm_cache || capture_frame || huge_inflight > 0u || cold_heavy_inflight > 0u;
         }
         return warm_cache && !slow_miss_backoff && (verified_warm || shaders_ready || capture_frame);
     }

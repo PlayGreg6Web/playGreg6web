@@ -536,6 +536,10 @@ class AliasSpecPipeCache {
 public:
     static constexpr size_t kMaxEntries = 256;
     static constexpr uint64_t kMaxSpecializeWgslBytes = uint64_t{512} << 10;
+    // Only specialize compute pipelines for multi-KiB/MiB aliased buffers (>= 64 KiB): tiny
+    // buffers copy in microseconds and synthetic small-buffer tests explicitly exercise the
+    // copy-before-dispatch snapshot sharing path.
+    static constexpr uint64_t kMinSpecializeBufferBytes = uint64_t{64} << 10;
 
     struct Entry {
         PipeHandle pipe{};
@@ -736,7 +740,12 @@ inline PipeHandle try_specialize_alias_merge_compute(Impl* self, Encoder& e, con
         return v != nullptr && *v != '\0' && *v != '0';
     }();
     if (disabled) return out_pipe;
-    const auto cands = plan_alias_merge_candidates(bs, plan);
+    auto cands = plan_alias_merge_candidates(bs, plan);
+    cands.erase(std::remove_if(cands.begin(), cands.end(), [&](const AliasMergeCandidate& c) {
+                    return c.binding_index >= bs.size() ||
+                           bs[c.binding_index].size < AliasSpecPipeCache<PipeHandle, BufHandle>::kMinSpecializeBufferBytes;
+                }),
+                cands.end());
     if (cands.empty()) return out_pipe;
     const auto pit = self->compute_pipelines.find(*e.active_compute);
     if (pit == self->compute_pipelines.end() || pit->second.vs_hash == 0 || !self->pack) return out_pipe;
