@@ -3,6 +3,7 @@
 
 #include "gpu/cube_array_heap.h"
 #include "gpu/descriptor_heap.h"
+#include "gpu/dynamic_cbv_offsets.h"
 #include "gpu/native_exec/reflection_model.h"
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/stage_reflection.h"
@@ -43,6 +44,7 @@ void test_tags_and_no_cube_collision() {
     EXPECT_EQ(parse_bank_kind("2d"), BankKind::Tex2d);
     EXPECT_EQ(parse_bank_kind("2d-array"), BankKind::Tex2dArray);
     EXPECT_EQ(parse_bank_kind("depth-2d-array"), BankKind::Depth2dArray);
+    EXPECT_EQ(parse_bank_kind("cube-array"), BankKind::CubeArray);
     EXPECT_EQ(parse_bank_kind("sampler"), BankKind::Sampler);
     EXPECT_EQ(parse_bank_kind("comparison-sampler"), BankKind::ComparisonSampler);
     EXPECT_EQ(parse_bank_kind("invalid"), BankKind::None);
@@ -61,6 +63,8 @@ void test_tags_and_no_cube_collision() {
         EXPECT_EQ(bank_kind_from_layout_slot(2u, 1u, 2u, tag), BankKind::Tex2d);
         EXPECT_EQ(bank_kind_from_layout_slot(2u, 0u, 3u, tag), BankKind::Tex2dArray);
         EXPECT_EQ(bank_kind_from_layout_slot(2u, 2u, 3u, tag), BankKind::Depth2dArray);
+        EXPECT_EQ(bank_kind_from_layout_slot(2u, 0u, 5u, tag), BankKind::CubeArray);
+        EXPECT_EQ(bank_kind_from_layout_slot(2u, 1u, 5u, tag), BankKind::CubeArray);
         if (s < kMaxSamplerBankSlots) {
             EXPECT_EQ(bank_kind_from_layout_slot(1u, 0u, 2u, tag), BankKind::Sampler);
             EXPECT_EQ(bank_kind_from_layout_slot(1u, 2u, 2u, tag), BankKind::ComparisonSampler);
@@ -74,10 +78,15 @@ void test_tags_and_no_cube_collision() {
     EXPECT_EQ(bank_kind_from_layout_lut(0u, 2u, lut_tag_for_kind(BankKind::Tex2d)), BankKind::Tex2d);
     EXPECT_EQ(bank_kind_from_layout_lut(0u, 2u, lut_tag_for_kind(BankKind::Tex2dArray)), BankKind::Tex2dArray);
     EXPECT_EQ(bank_kind_from_layout_lut(0u, 2u, lut_tag_for_kind(BankKind::Depth2dArray)), BankKind::Depth2dArray);
+    EXPECT_EQ(bank_kind_from_layout_lut(0u, 2u, lut_tag_for_kind(BankKind::CubeArray)), BankKind::CubeArray);
     EXPECT_EQ(bank_kind_from_layout_lut(0u, 2u, lut_tag_for_kind(BankKind::Sampler)), BankKind::Sampler);
     EXPECT_EQ(bank_kind_from_layout_lut(0u, 2u, lut_tag_for_kind(BankKind::ComparisonSampler)),
               BankKind::ComparisonSampler);
-    EXPECT_EQ(bank_kind_from_layout_lut(0u, 0u, kLutTagTex2d), BankKind::None);  // uniform, not read-only storage
+    // UBO-backed LUTs (`kind == 0`, `subtype == 0` Uniform) are supported seamlessly for 16-SB stages.
+    EXPECT_EQ(bank_kind_from_layout_lut(0u, 0u, kLutTagTex2d), BankKind::Tex2d);
+    EXPECT_EQ(bank_kind_from_layout_lut(0u, 0u, kLutTagCubeArray), BankKind::CubeArray);
+    EXPECT_EQ(bank_kind_from_layout_lut(0u, 0u, 0u), BankKind::None);   // normal UBO (sf==0) untouched
+    EXPECT_EQ(bank_kind_from_layout_lut(0u, 1u, kLutTagTex2d), BankKind::None);  // writable storage rejected
 }
 
 void test_tsharp_and_ssharp_hashers() {
@@ -96,16 +105,18 @@ void test_tsharp_and_ssharp_hashers() {
     write_tsharp(5, kGfx10ImageType2D, 0x4444u, 1u);                 // bad plausible_image bits: excluded
     write_tsharp(6, kGfx10ImageType2D, 0x5555u);
 
-    std::vector<uint32_t> c2d, c2da;
-    const uint64_t h1 = hash_tex_tsharp_words(raw_tex.data(), kSlots, kTexStride, &c2d, &c2da);
+    std::vector<uint32_t> c2d, c2da, cca;
+    const uint64_t h1 = hash_tex_tsharp_words(raw_tex.data(), kSlots, kTexStride, &c2d, &c2da, &cca);
     EXPECT_EQ(c2d.size(), 2u);
     EXPECT_EQ(c2d[0], 1u);
     EXPECT_EQ(c2d[1], 6u);
     EXPECT_EQ(c2da.size(), 1u);
     EXPECT_EQ(c2da[0], 3u);
+    EXPECT_EQ(cca.size(), 1u);
+    EXPECT_EQ(cca[0], 4u);
 
     write_tsharp(6, kGfx10ImageType2D, 0x6666u);
-    const uint64_t h2 = hash_tex_tsharp_words(raw_tex.data(), kSlots, kTexStride, &c2d, &c2da);
+    const uint64_t h2 = hash_tex_tsharp_words(raw_tex.data(), kSlots, kTexStride, &c2d, &c2da, &cca);
     EXPECT_TRUE(h1 != h2);
 
     // Sampler S# placed heap hashing.
@@ -229,9 +240,11 @@ void test_adaptive_bgl_caps() {
     for (uint32_t s = 0; s < 6u; ++s) entries.push_back({2u, 0u, 3u, encode_slot_tag(s)});
     entries.push_back({0u, 2u, 2u, kLutTagDepth2dArray});
     for (uint32_t s = 0; s < 4u; ++s) entries.push_back({2u, 2u, 3u, encode_slot_tag(s)});
+    entries.push_back({0u, 0u, 2u, kLutTagCubeArray});  // UBO-backed CubeArray LUT
+    for (uint32_t s = 0; s < 3u; ++s) entries.push_back({2u, 0u, 5u, encode_slot_tag(s)});
     entries.push_back({0u, 2u, 2u, kLutTagSampler});
     for (uint32_t s = 0; s < 5u; ++s) entries.push_back({1u, 0u, 2u, encode_slot_tag(s)});
-    entries.push_back({0u, 2u, 2u, kLutTagComparisonSampler});
+    entries.push_back({0u, 0u, 2u, kLutTagComparisonSampler});  // UBO-backed ComparisonSampler LUT
     for (uint32_t s = 0; s < 2u; ++s) entries.push_back({1u, 2u, 2u, encode_slot_tag(s)});
 
     const BglBankCaps caps = detect_bgl_bank_caps(entries);
@@ -239,6 +252,7 @@ void test_adaptive_bgl_caps() {
     EXPECT_EQ(caps.capacity_of(BankKind::Tex2d), 12u);
     EXPECT_EQ(caps.capacity_of(BankKind::Tex2dArray), 6u);
     EXPECT_EQ(caps.capacity_of(BankKind::Depth2dArray), 4u);
+    EXPECT_EQ(caps.capacity_of(BankKind::CubeArray), 3u);
     EXPECT_EQ(caps.capacity_of(BankKind::Sampler), 5u);
     EXPECT_EQ(caps.capacity_of(BankKind::ComparisonSampler), 2u);
 }
@@ -260,8 +274,10 @@ void test_stage_reflection_and_prewarm_roundtrip() {
             {"group": 0, "binding": 134, "kind": "texture", "view_dimension": "2d-array", "sample_type": "depth", "source": {"tex_bank_slot": {"kind": "depth-2d-array", "slot": 1}}},
             {"group": 0, "binding": 135, "kind": "read_only_storage", "min_binding_size_bytes": 4, "source": {"tex_bank_lut": "sampler"}},
             {"group": 0, "binding": 136, "kind": "sampler", "source": {"tex_bank_slot": {"kind": "sampler", "slot": 2}}},
-            {"group": 0, "binding": 137, "kind": "read_only_storage", "min_binding_size_bytes": 4, "source": {"tex_bank_lut": "comparison-sampler"}},
-            {"group": 0, "binding": 138, "kind": "comparison_sampler", "source": {"tex_bank_slot": {"kind": "comparison-sampler", "slot": 0}}}
+            {"group": 0, "binding": 137, "kind": "uniform", "min_binding_size_bytes": 8192, "source": {"tex_bank_lut": "comparison-sampler"}},
+            {"group": 0, "binding": 138, "kind": "comparison_sampler", "source": {"tex_bank_slot": {"kind": "comparison-sampler", "slot": 0}}},
+            {"group": 0, "binding": 139, "kind": "uniform", "min_binding_size_bytes": 65536, "source": {"tex_bank_lut": "cube-array"}},
+            {"group": 0, "binding": 140, "kind": "texture", "view_dimension": "cube-array", "sample_type": "float", "source": {"tex_bank_slot": {"kind": "cube-array", "slot": 2}}}
           ]
         }
       }
@@ -277,12 +293,18 @@ void test_stage_reflection_and_prewarm_roundtrip() {
     EXPECT_TRUE(st_it != tbl.end());
     if (st_it == tbl.end()) return;
     const StageReflection* st = &st_it->second;
-    EXPECT_EQ(st->bindings.size(), 11u);
+    EXPECT_EQ(st->bindings.size(), 13u);
     EXPECT_EQ(st->bindings[0].source, ReflectedSource::TexBankLut);
     EXPECT_EQ(st->bindings[0].tex_bank_kind(), static_cast<uint8_t>(BankKind::Tex2d));
     EXPECT_EQ(st->bindings[2].source, ReflectedSource::TexBankSlot);
     EXPECT_EQ(st->bindings[2].tex_bank_kind(), static_cast<uint8_t>(BankKind::Tex2d));
     EXPECT_EQ(st->bindings[2].tex_bank_slot(), 7u);
+    EXPECT_EQ(st->bindings[11].kind, ReflectedBindingKind::Uniform);
+    EXPECT_EQ(st->bindings[11].source, ReflectedSource::TexBankLut);
+    EXPECT_EQ(st->bindings[11].tex_bank_kind(), static_cast<uint8_t>(BankKind::CubeArray));
+    EXPECT_EQ(st->bindings[12].source, ReflectedSource::TexBankSlot);
+    EXPECT_EQ(st->bindings[12].tex_bank_kind(), static_cast<uint8_t>(BankKind::CubeArray));
+    EXPECT_EQ(st->bindings[12].tex_bank_slot(), 2u);
 
     // 2. Join against an empty root signature — bank bindings must succeed with zero unresolved entries!
     d3d12_state::RootSignatureDesc rs{};
@@ -295,11 +317,18 @@ void test_stage_reflection_and_prewarm_roundtrip() {
     if (!join_ok) std::fprintf(stderr, "join error: %s\n", report.c_str());
     EXPECT_EQ(jstats.unresolved_bindings, 0u);
     EXPECT_EQ(joined.groups.size(), 1u);
-    EXPECT_EQ(joined.groups[0].bindings.size(), 11u);
+    EXPECT_EQ(joined.groups[0].bindings.size(), 13u);
 
+    using playgta6::GpuBufferBindingType;
+    using playgta6::GpuTextureViewDimension;
+    namespace EntryFlags = playgta6::GpuBindGroupLayoutEntryFlags;
+    // Dynamic-offset promotion must NEVER mark UBO or ReadOnlyStorage TexBank LUTs as HasDynamicOffset!
+    std::vector<uint8_t> group_mod;
+    dynamic_cbv::promote_layout_dynamic_buffers(joined.groups, true, true, &group_mod);
     const auto& bs = joined.groups[0].bindings;
     EXPECT_EQ(bs[0].entry.storage_format, kLutTagTex2d);
     EXPECT_TRUE(bs[0].join.cube_array_lut);
+    EXPECT_EQ(bs[0].entry.flags & EntryFlags::HasDynamicOffset, 0u);
     EXPECT_EQ(bs[1].entry.storage_format, encode_slot_tag(0u));
     EXPECT_EQ(bs[2].entry.storage_format, encode_slot_tag(7u));
     EXPECT_EQ(bs[3].entry.storage_format, kLutTagTex2dArray);
@@ -309,7 +338,15 @@ void test_stage_reflection_and_prewarm_roundtrip() {
     EXPECT_EQ(bs[7].entry.storage_format, kLutTagSampler);
     EXPECT_EQ(bs[8].entry.storage_format, encode_slot_tag(2u));
     EXPECT_EQ(bs[9].entry.storage_format, kLutTagComparisonSampler);
+    EXPECT_EQ(bs[9].entry.binding_type, static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+    EXPECT_EQ(bs[9].entry.flags & EntryFlags::HasDynamicOffset, 0u);
     EXPECT_EQ(bs[10].entry.storage_format, encode_slot_tag(0u));
+    EXPECT_EQ(bs[11].entry.storage_format, kLutTagCubeArray);
+    EXPECT_EQ(bs[11].entry.binding_type, static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+    EXPECT_EQ(bs[11].entry.min_binding_size, 65536u);
+    EXPECT_EQ(bs[11].entry.flags & EntryFlags::HasDynamicOffset, 0u);
+    EXPECT_EQ(bs[12].entry.storage_format, encode_slot_tag(2u));
+    EXPECT_EQ(bs[12].entry.view_dimension, static_cast<uint8_t>(GpuTextureViewDimension::CubeArray));
 
     // 3. Parse the exact same JSON via `native_exec/reflection_model.h` (DOM + streaming loader).
     bool model_ok = true;
@@ -355,10 +392,14 @@ void test_stage_reflection_and_prewarm_roundtrip() {
     EXPECT_TRUE(decode_prewarm_pipeline_desc(blob.data(), blob.size(), &roundtrip));
     EXPECT_TRUE(roundtrip.has_layout);
     EXPECT_EQ(roundtrip.layout.groups.size(), 1u);
-    EXPECT_EQ(roundtrip.layout.groups[0].bindings.size(), 11u);
+    EXPECT_EQ(roundtrip.layout.groups[0].bindings.size(), 13u);
     EXPECT_EQ(roundtrip.layout.groups[0].bindings[0].entry.storage_format, kLutTagTex2d);
     EXPECT_EQ(roundtrip.layout.groups[0].bindings[2].entry.storage_format, encode_slot_tag(7u));
     EXPECT_EQ(roundtrip.layout.groups[0].bindings[10].entry.storage_format, encode_slot_tag(0u));
+    EXPECT_EQ(roundtrip.layout.groups[0].bindings[11].entry.storage_format, kLutTagCubeArray);
+    EXPECT_EQ(roundtrip.layout.groups[0].bindings[11].entry.binding_type,
+              static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+    EXPECT_EQ(roundtrip.layout.groups[0].bindings[12].entry.storage_format, encode_slot_tag(2u));
     EXPECT_TRUE(roundtrip.layout.groups[0].bindings[2].join.cube_array_lut);
 }
 
@@ -387,6 +428,13 @@ void test_bind_group_cache_scans_heaps() {
     v2da.first_array_slice = 0u;
     v2da.array_size = 4u;
     EXPECT_EQ(heaps.create_shader_resource_view(2002u, &v2da, tex_heap->cpu_handle(9u)), Status::Ok);
+
+    ViewDesc vca{};
+    vca.format = 10u;  // R16G16B16A16_FLOAT
+    vca.dimension = ViewDimension::TextureCubeArray;
+    vca.first_array_slice = 0u;
+    vca.array_size = 3u;  // 3 cubes = 18 slices
+    EXPECT_EQ(heaps.create_shader_resource_view(3003u, &vca, tex_heap->cpu_handle(12u)), Status::Ok);
 
     SamplerDesc sd{};
     sd.filter = 0x15u;
@@ -429,6 +477,10 @@ void test_bind_group_cache_scans_heaps() {
     EXPECT_EQ(tsnap->tex2da_slots.size(), 1u);
     EXPECT_EQ(tsnap->tex2da_slots[0].slot, 9u);
     EXPECT_EQ(tsnap->tex2da_slots[0].resource_id, 2002u);
+    EXPECT_EQ(tsnap->cubearr_slots.size(), 1u);
+    EXPECT_EQ(tsnap->cubearr_slots[0].slot, 12u);
+    EXPECT_EQ(tsnap->cubearr_slots[0].resource_id, 3003u);
+    EXPECT_EQ(tsnap->cubearr_slots[0].layer_count, 18u);
     EXPECT_EQ(ssnap->slots.size(), 1u);
     EXPECT_EQ(ssnap->slots[0].slot, 2u);
 

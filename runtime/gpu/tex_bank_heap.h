@@ -38,6 +38,7 @@ enum class BankKind : uint8_t {
     Sampler = 3,
     ComparisonSampler = 4,
     Depth2dArray = 5,
+    CubeArray = 6,
 };
 
 // Maximum bank capacities supported by the runtime (shader BGL chooses exact K <= max).
@@ -47,14 +48,20 @@ inline constexpr uint32_t kMaxSamplerBankSlots = 16u;
 // Recommended default bank sizes (matching the shader/runtime contract).
 inline constexpr uint32_t kDefaultTex2dBankSlots = 32u;
 inline constexpr uint32_t kDefaultTex2dArrayBankSlots = 16u;
+inline constexpr uint32_t kDefaultCubeArrayBankSlots = 4u;
 inline constexpr uint32_t kDefaultSamplerBankSlots = 8u;
 
-// `GpuBindGroupLayoutEntry::storage_format` tags for ReadOnlyStorage LUT bindings.
+// UBO-backed LUT binding byte sizes (16-byte stride `array<vec4<u32>, N>` within WebGPU 64 KiB cap).
+inline constexpr uint64_t kUboTexLutBytes = 65536ull;   // 4096 vec4<u32> = 16,384 heap slots
+inline constexpr uint64_t kUboSampLutBytes = 8192ull;   //  512 vec4<u32> =  2,048 sampler slots
+
+// `GpuBindGroupLayoutEntry::storage_format` tags for ReadOnlyStorage / Uniform LUT bindings.
 inline constexpr uint8_t kLutTagTex2d = 1u;
 inline constexpr uint8_t kLutTagTex2dArray = 2u;
 inline constexpr uint8_t kLutTagSampler = 3u;
 inline constexpr uint8_t kLutTagComparisonSampler = 4u;
 inline constexpr uint8_t kLutTagDepth2dArray = 5u;
+inline constexpr uint8_t kLutTagCubeArray = 6u;
 
 // `GpuBindGroupLayoutEntry::storage_format` tag base for individual bank slot bindings.
 // Slots 0..63 map to 0x80..0xBF (disjoint from 0 and kCubeArrayHeapStorageFormatTag == 1).
@@ -69,6 +76,7 @@ inline constexpr uint32_t kMaxScannedSamplerSlots = 2048u;
 
 // GFX10 T# `SQ_RSRC_IMG_*` type codes (`(dword3 >> 28)`, gfx10_descriptors.h).
 inline constexpr uint32_t kGfx10ImageType2D = 9u;
+inline constexpr uint32_t kGfx10ImageTypeCube = 11u;
 inline constexpr uint32_t kGfx10ImageType2DArray = 13u;
 
 // DXGI_FORMAT_R9G9B9E5_SHAREDEXP (for lossless RGB9E5 twin selection on R32_UINT textures).
@@ -80,6 +88,7 @@ inline constexpr BankKind parse_bank_kind(std::string_view s) noexcept {
     if (s == "sampler") return BankKind::Sampler;
     if (s == "comparison-sampler") return BankKind::ComparisonSampler;
     if (s == "depth-2d-array") return BankKind::Depth2dArray;
+    if (s == "cube-array") return BankKind::CubeArray;
     return BankKind::None;
 }
 
@@ -90,6 +99,7 @@ inline constexpr const char* bank_kind_name(BankKind k) noexcept {
         case BankKind::Sampler: return "sampler";
         case BankKind::ComparisonSampler: return "comparison-sampler";
         case BankKind::Depth2dArray: return "depth-2d-array";
+        case BankKind::CubeArray: return "cube-array";
         case BankKind::None: break;
     }
     return "none";
@@ -100,6 +110,7 @@ inline constexpr uint32_t max_slots_for_kind(BankKind k) noexcept {
         case BankKind::Tex2d:
         case BankKind::Tex2dArray:
         case BankKind::Depth2dArray:
+        case BankKind::CubeArray:
             return kMaxTexBankSlots;
         case BankKind::Sampler:
         case BankKind::ComparisonSampler:
@@ -117,6 +128,7 @@ inline constexpr uint8_t lut_tag_for_kind(BankKind k) noexcept {
         case BankKind::Sampler: return kLutTagSampler;
         case BankKind::ComparisonSampler: return kLutTagComparisonSampler;
         case BankKind::Depth2dArray: return kLutTagDepth2dArray;
+        case BankKind::CubeArray: return kLutTagCubeArray;
         case BankKind::None: break;
     }
     return 0u;
@@ -129,6 +141,7 @@ inline constexpr BankKind bank_kind_from_lut_tag(uint8_t tag) noexcept {
         case kLutTagSampler: return BankKind::Sampler;
         case kLutTagComparisonSampler: return BankKind::ComparisonSampler;
         case kLutTagDepth2dArray: return BankKind::Depth2dArray;
+        case kLutTagCubeArray: return BankKind::CubeArray;
         default: return BankKind::None;
     }
 }
@@ -145,9 +158,9 @@ inline constexpr uint32_t decode_slot_tag(uint8_t sf) noexcept {
     return is_slot_tag(sf) ? static_cast<uint32_t>(sf - kSlotTagBase) : kUnmappedSlot;
 }
 
-// Identifies a LUT entry in `LayoutEntry` (`kind == 0`, `subtype == 2` ReadOnlyStorage).
+// Identifies a LUT entry in `LayoutEntry` (`kind == 0`, `subtype == 2` ReadOnlyStorage or `0` Uniform).
 inline constexpr BankKind bank_kind_from_layout_lut(uint8_t kind, uint8_t subtype, uint8_t storage_format) noexcept {
-    if (kind != 0u || subtype != 2u) return BankKind::None;
+    if (kind != 0u || (subtype != 2u && subtype != 0u)) return BankKind::None;
     return bank_kind_from_lut_tag(storage_format);
 }
 
@@ -160,6 +173,7 @@ inline constexpr BankKind bank_kind_from_layout_slot(uint8_t kind, uint8_t subty
         if (view_dim == 2u && subtype <= 1u) return BankKind::Tex2d;
         if (view_dim == 3u && subtype <= 1u) return BankKind::Tex2dArray;
         if (view_dim == 3u && subtype == 2u) return BankKind::Depth2dArray;
+        if (view_dim == 5u && subtype <= 1u) return BankKind::CubeArray;
     } else if (kind == 1u && slot < kMaxSamplerBankSlots) {
         return subtype == 2u ? BankKind::ComparisonSampler : BankKind::Sampler;
     }
@@ -168,7 +182,7 @@ inline constexpr BankKind bank_kind_from_layout_slot(uint8_t kind, uint8_t subty
 
 // Validates that a reflected binding's kind/view_dimension/sample_type match `tex_bank_slot`.
 // `binding_kind`: 3 = Texture, 5 = Sampler, 6 = ComparisonSampler (ReflectedBindingKind values).
-// `view_dim`: GpuTextureViewDimension (2 = Dim2D, 3 = Dim2DArray).
+// `view_dim`: GpuTextureViewDimension (2 = Dim2D, 3 = Dim2DArray, 5 = CubeArray).
 // `sample_type`: GpuTextureSampleType (0 = Float, 1 = UnfilterableFloat, 2 = Depth).
 inline constexpr bool validate_slot_binding_shape(BankKind k, uint32_t slot, uint8_t binding_kind,
                                                   uint8_t view_dim, uint8_t sample_type) noexcept {
@@ -180,6 +194,8 @@ inline constexpr bool validate_slot_binding_shape(BankKind k, uint32_t slot, uin
             return binding_kind == 3u && view_dim == 3u && sample_type <= 1u;
         case BankKind::Depth2dArray:
             return binding_kind == 3u && view_dim == 3u && sample_type == 2u;
+        case BankKind::CubeArray:
+            return binding_kind == 3u && view_dim == 5u && sample_type <= 1u;
         case BankKind::Sampler:
             return binding_kind == 5u;
         case BankKind::ComparisonSampler:
@@ -242,8 +258,10 @@ struct TexHeapSnapshot {
     uint32_t heap_serial = 0;
     uint32_t max_2d_slot = 0;
     uint32_t max_2da_slot = 0;
+    uint32_t max_cubearr_slot = 0;
     std::vector<TexHeapSlot> tex2d_slots;
     std::vector<TexHeapSlot> tex2da_slots;
+    std::vector<TexHeapSlot> cubearr_slots;
 };
 
 struct SamplerHeapSnapshot {
@@ -261,7 +279,7 @@ public:
     }
 
     uint64_t publish_textures(uint32_t heap_serial, std::vector<TexHeapSlot> tex2d,
-                              std::vector<TexHeapSlot> tex2da) {
+                              std::vector<TexHeapSlot> tex2da, std::vector<TexHeapSlot> cubearr = {}) {
         uint32_t max_2d = 0;
         for (const TexHeapSlot& s : tex2d) {
             if (s.slot > max_2d) max_2d = s.slot;
@@ -270,9 +288,14 @@ public:
         for (const TexHeapSlot& s : tex2da) {
             if (s.slot > max_2da) max_2da = s.slot;
         }
+        uint32_t max_ca = 0;
+        for (const TexHeapSlot& s : cubearr) {
+            if (s.slot > max_ca) max_ca = s.slot;
+        }
         std::lock_guard<std::mutex> lock(mu_);
         if (current_tex_ && current_tex_->heap_serial == heap_serial &&
-            current_tex_->tex2d_slots == tex2d && current_tex_->tex2da_slots == tex2da) {
+            current_tex_->tex2d_slots == tex2d && current_tex_->tex2da_slots == tex2da &&
+            current_tex_->cubearr_slots == cubearr) {
             return current_tex_->generation;
         }
         auto next = std::make_shared<TexHeapSnapshot>();
@@ -280,8 +303,10 @@ public:
         next->heap_serial = heap_serial;
         next->max_2d_slot = max_2d;
         next->max_2da_slot = max_2da;
+        next->max_cubearr_slot = max_ca;
         next->tex2d_slots = std::move(tex2d);
         next->tex2da_slots = std::move(tex2da);
+        next->cubearr_slots = std::move(cubearr);
         current_tex_ = std::move(next);
         return tex_generation_;
     }
@@ -403,11 +428,13 @@ private:
     uint64_t last_samp_pl_hash_ = 0;
 };
 
-// Fast FNV-1a mix for raw GFX10 2D & 2D-Array T# words in placed heaps (zero allocations).
+// Fast FNV-1a mix for raw GFX10 2D, 2D-Array & Cube/Cube-Array T# words in placed heaps (zero allocations).
 inline uint64_t hash_tex_tsharp_words(const uint8_t* bytes, uint32_t slot_count, uint32_t stride_bytes,
-                                      std::vector<uint32_t>* cand_2d, std::vector<uint32_t>* cand_2da) {
+                                      std::vector<uint32_t>* cand_2d, std::vector<uint32_t>* cand_2da,
+                                      std::vector<uint32_t>* cand_cubearr = nullptr) {
     cand_2d->clear();
     cand_2da->clear();
+    if (cand_cubearr != nullptr) cand_cubearr->clear();
     if (bytes == nullptr || stride_bytes < 32u) return 0;
     uint64_t h = 14695981039346656037ull;
     for (uint32_t slot = 0; slot < slot_count; ++slot) {
@@ -415,12 +442,14 @@ inline uint64_t hash_tex_tsharp_words(const uint8_t* bytes, uint32_t slot_count,
         uint32_t w3 = 0;
         std::memcpy(&w3, p + 12, 4);
         const uint32_t img_type = w3 >> 28;
-        if (img_type != kGfx10ImageType2D && img_type != kGfx10ImageType2DArray) continue;
+        const bool is_cube = (cand_cubearr != nullptr && img_type == kGfx10ImageTypeCube);
+        if (img_type != kGfx10ImageType2D && img_type != kGfx10ImageType2DArray && !is_cube) continue;
         uint32_t w2 = 0;
         std::memcpy(&w2, p + 8, 4);
         if ((w2 >> 30) != 2u) continue;  // GFX10 plausible_image check
         if (img_type == kGfx10ImageType2D) cand_2d->push_back(slot);
-        else cand_2da->push_back(slot);
+        else if (img_type == kGfx10ImageType2DArray) cand_2da->push_back(slot);
+        else cand_cubearr->push_back(slot);
         h = (h ^ slot) * 1099511628211ull;
         for (uint32_t dw = 0; dw < 8u; ++dw) {
             uint32_t w = 0;
@@ -464,12 +493,16 @@ template <typename StateT, typename SlotSourceT, typename HeapTypeEnum, typename
 inline void scan_bound_heaps_impl(const StateT& state, const SlotSourceT* slot_source,
                                   HeapTypeEnum cbv_srv_uav_type, HeapTypeEnum sampler_type,
                                   RangeTypeEnum srv_range, DescKindEnum srv_kind, DescKindEnum sampler_kind,
-                                  uint32_t dim_2d, uint32_t dim_2da, std::vector<uint64_t>* scratch_key) {
+                                  uint32_t dim_2d, uint32_t dim_2da, std::vector<uint64_t>* scratch_key,
+                                  uint32_t dim_cube = 9u, uint32_t dim_cube_arr = 10u) {
     auto& reg = TexBankHeapRegistry::global();
     const auto now_ns = []() -> int64_t {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
+    };
+    const auto cube_arr_slices = [](uint32_t num_cubes) noexcept -> uint32_t {
+        return (num_cubes == 0u || num_cubes == 0xffffu || num_cubes > 0xffffu / 6u) ? 0u : (num_cubes * 6u);
     };
     if (auto* tex_heap = state.bound_heap(cbv_srv_uav_type); tex_heap != nullptr) {
         const uint32_t cap = std::min<uint32_t>(tex_heap->capacity(), kMaxScannedHeapSlots);
@@ -483,18 +516,21 @@ inline void scan_bound_heaps_impl(const StateT& state, const SlotSourceT* slot_s
             thread_local std::vector<uint8_t> raw_snap;
             thread_local std::vector<uint32_t> cand_2d;
             thread_local std::vector<uint32_t> cand_2da;
+            thread_local std::vector<uint32_t> cand_ca;
             if (!throttled && slot_source->snapshot(*tex_heap, 0u, cap, &raw_snap) && tex_heap->increment() >= 32u) {
                 if (cap > 1024u) {
                     last_tex_serial = tex_heap->serial();
                     last_tex_scan_ns = t_now;
                 }
-                const uint64_t th =
-                    hash_tex_tsharp_words(raw_snap.data(), cap, tex_heap->increment(), &cand_2d, &cand_2da);
+                const uint64_t th = hash_tex_tsharp_words(raw_snap.data(), cap, tex_heap->increment(),
+                                                          &cand_2d, &cand_2da, &cand_ca);
                 if (!reg.tex_placed_hash_matches(tex_heap->serial(), th)) {
                     std::vector<TexHeapSlot> s2d;
                     std::vector<TexHeapSlot> s2da;
+                    std::vector<TexHeapSlot> sca;
                     s2d.reserve(cand_2d.size());
                     s2da.reserve(cand_2da.size());
+                    sca.reserve(cand_ca.size());
                     for (uint32_t idx : cand_2d) {
                         const auto v = slot_source->view_existing(*tex_heap, idx, srv_range);
                         if (v.kind == srv_kind && v.resource_id != 0 && v.dimension == dim_2d) {
@@ -509,13 +545,23 @@ inline void scan_bound_heaps_impl(const StateT& state, const SlotSourceT* slot_s
                                             v.first_array_slice, v.array_size, true});
                         }
                     }
-                    reg.publish_textures(tex_heap->serial(), std::move(s2d), std::move(s2da));
+                    for (uint32_t idx : cand_ca) {
+                        const auto v = slot_source->view_existing(*tex_heap, idx, srv_range);
+                        if (v.kind == srv_kind && v.resource_id != 0 &&
+                            (v.dimension == dim_cube || v.dimension == dim_cube_arr)) {
+                            const uint32_t slices = (v.dimension == dim_cube) ? 6u : cube_arr_slices(v.array_size);
+                            sca.push_back({idx, v.resource_id, v.format, v.first_mip, v.mip_levels,
+                                           v.first_array_slice, slices, true});
+                        }
+                    }
+                    reg.publish_textures(tex_heap->serial(), std::move(s2d), std::move(s2da), std::move(sca));
                     reg.mark_tex_placed_scanned(tex_heap->serial(), th);
                 }
             }
         } else if (!reg.tex_non_placed_up_to_date(tex_heap->serial(), tex_heap->generation())) {
             std::vector<TexHeapSlot> s2d;
             std::vector<TexHeapSlot> s2da;
+            std::vector<TexHeapSlot> sca;
             for (uint32_t idx = 0; idx < cap; ++idx) {
                 const auto* v = tex_heap->view(idx);
                 if (v == nullptr || v->kind != srv_kind || v->resource_id == 0) continue;
@@ -525,9 +571,13 @@ inline void scan_bound_heaps_impl(const StateT& state, const SlotSourceT* slot_s
                 } else if (v->dimension == dim_2da) {
                     s2da.push_back({idx, v->resource_id, v->format, v->first_mip, v->mip_levels,
                                     v->first_array_slice, v->array_size, true});
+                } else if (v->dimension == dim_cube || v->dimension == dim_cube_arr) {
+                    const uint32_t slices = (v->dimension == dim_cube) ? 6u : cube_arr_slices(v->array_size);
+                    sca.push_back({idx, v->resource_id, v->format, v->first_mip, v->mip_levels,
+                                   v->first_array_slice, slices, true});
                 }
             }
-            reg.publish_textures(tex_heap->serial(), std::move(s2d), std::move(s2da));
+            reg.publish_textures(tex_heap->serial(), std::move(s2d), std::move(s2da), std::move(sca));
             reg.mark_tex_non_placed_scanned(tex_heap->serial(), tex_heap->generation());
         }
     }
@@ -705,7 +755,7 @@ inline CanonicalSamplerState canonicalize_sampler_slot(const SamplerHeapSlot& s,
 
 // Per-BGL detected bank capacities (0 = bank not declared in this bind group layout).
 struct BglBankCaps {
-    std::array<uint32_t, 6> cap{};  // indexed by static_cast<uint8_t>(BankKind)
+    std::array<uint32_t, 7> cap{};  // indexed by static_cast<uint8_t>(BankKind)
     bool any = false;
 
     uint32_t capacity_of(BankKind k) const noexcept {
@@ -719,7 +769,7 @@ struct BglBankCaps {
 template <typename EntryVecT>
 inline BglBankCaps detect_bgl_bank_caps(const EntryVecT& entries) noexcept {
     BglBankCaps out{};
-    std::array<bool, 6> has_lut{};
+    std::array<bool, 7> has_lut{};
     for (const auto& le : entries) {
         if (const BankKind sk = bank_kind_from_layout_slot(le.kind, le.subtype, le.view_dim, le.storage_format);
             sk != BankKind::None) {
@@ -739,7 +789,8 @@ inline BglBankCaps detect_bgl_bank_caps(const EntryVecT& entries) noexcept {
             out.cap[idx] = (lk == BankKind::Tex2d)        ? kDefaultTex2dBankSlots
                          : (lk == BankKind::Tex2dArray || lk == BankKind::Depth2dArray)
                              ? kDefaultTex2dArrayBankSlots
-                             : kDefaultSamplerBankSlots;
+                         : (lk == BankKind::CubeArray)    ? kDefaultCubeArrayBankSlots
+                                                          : kDefaultSamplerBankSlots;
         }
     }
     return out;
@@ -816,10 +867,12 @@ inline bool try_parse_source_key(ReaderT& rd, int depth, std::string_view key, u
 // Returns: 0 = not a tex_bank source, 1 = applied successfully, -1 = validation error (`*err` set).
 template <typename ParsedSrcT, typename BindingT, typename SourceEnumT, typename KindEnumT>
 inline int try_apply_parsed_source(const ParsedSrcT& psrc, BindingT* r, std::string* err,
-                                   SourceEnumT lut_src, SourceEnumT slot_src, KindEnumT ro_storage_kind) {
+                                   SourceEnumT lut_src, SourceEnumT slot_src, KindEnumT ro_storage_kind,
+                                   KindEnumT uniform_kind = KindEnumT{}) {
     if (psrc.has_tex_bank_lut) {
-        if (psrc.member_count != 1u || psrc.tex_bank_lut_kind == 0u || r->kind != ro_storage_kind) {
-            *err = "tex_bank_lut must stand alone on read_only_storage with a valid bank kind";
+        if (psrc.member_count != 1u || psrc.tex_bank_lut_kind == 0u ||
+            (r->kind != ro_storage_kind && r->kind != uniform_kind)) {
+            *err = "tex_bank_lut must stand alone on read_only_storage or uniform with a valid bank kind";
             return -1;
         }
         r->source = lut_src;

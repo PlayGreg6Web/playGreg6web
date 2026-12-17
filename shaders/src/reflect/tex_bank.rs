@@ -13,6 +13,7 @@ pub enum TexBankKind {
     Depth2dArray,
     Sampler,
     ComparisonSampler,
+    CubeArray,
 }
 
 impl TexBankKind {
@@ -25,6 +26,7 @@ impl TexBankKind {
             Self::Depth2dArray => "depth-2d-array",
             Self::Sampler => "sampler",
             Self::ComparisonSampler => "comparison-sampler",
+            Self::CubeArray => "cube-array",
         }
     }
 
@@ -37,6 +39,7 @@ impl TexBankKind {
             "depth-2d-array" => Some(Self::Depth2dArray),
             "sampler" => Some(Self::Sampler),
             "comparison-sampler" => Some(Self::ComparisonSampler),
+            "cube-array" => Some(Self::CubeArray),
             _ => None,
         }
     }
@@ -50,6 +53,7 @@ impl TexBankKind {
             Self::Depth2dArray => 2,
             Self::Sampler => 3,
             Self::ComparisonSampler => 4,
+            Self::CubeArray => 5,
         }
     }
 
@@ -62,11 +66,12 @@ impl TexBankKind {
             2 => Some(Self::Depth2dArray),
             3 => Some(Self::Sampler),
             4 => Some(Self::ComparisonSampler),
+            5 => Some(Self::CubeArray),
             _ => None,
         }
     }
 
-    /// Canonical WGSL global name of the `array<u32>` LUT buffer for this bank.
+    /// Canonical WGSL global name of the LUT buffer for this bank.
     #[inline]
     pub const fn lut_name(self) -> &'static str {
         match self {
@@ -75,6 +80,7 @@ impl TexBankKind {
             Self::Depth2dArray => "pg6_depth2da_lut",
             Self::Sampler => "pg6_samp_lut",
             Self::ComparisonSampler => "pg6_csamp_lut",
+            Self::CubeArray => "pg6_cubearr_lut",
         }
     }
 
@@ -87,6 +93,7 @@ impl TexBankKind {
             Self::Depth2dArray => "pg6_tb_d2da_",
             Self::Sampler => "pg6_tb_samp_",
             Self::ComparisonSampler => "pg6_tb_csamp_",
+            Self::CubeArray => "pg6_tb_ca_",
         }
     }
 
@@ -98,7 +105,7 @@ impl TexBankKind {
         match self {
             Self::Tex2d => 16,
             Self::Tex2dArray | Self::Depth2dArray => 8,
-            Self::Sampler | Self::ComparisonSampler => 4,
+            Self::CubeArray | Self::Sampler | Self::ComparisonSampler => 4,
         }
     }
 
@@ -106,7 +113,7 @@ impl TexBankKind {
     #[inline]
     pub const fn max_k(self) -> usize {
         match self {
-            Self::Tex2d | Self::Tex2dArray | Self::Depth2dArray => 64,
+            Self::Tex2d | Self::Tex2dArray | Self::Depth2dArray | Self::CubeArray => 64,
             Self::Sampler | Self::ComparisonSampler => 16,
         }
     }
@@ -171,9 +178,12 @@ pub(super) fn validate_tex_bank_lut_binding(
     kind: TexBankKind,
     errors: &mut Vec<String>,
 ) {
-    if b.kind != SidecarBindingKind::ReadOnlyStorage {
+    if !matches!(
+        b.kind,
+        SidecarBindingKind::ReadOnlyStorage | SidecarBindingKind::Uniform
+    ) {
         errors.push(format!(
-            "stage {hash_hex}: tex_bank_lut({}) @group({}) @binding({}) must be read_only_storage, got {}",
+            "stage {hash_hex}: tex_bank_lut({}) @group({}) @binding({}) must be read_only_storage or uniform, got {}",
             kind.as_str(),
             b.group,
             b.binding,
@@ -239,6 +249,16 @@ pub(super) fn validate_tex_bank_slot_binding(
             if b.kind != SidecarBindingKind::ComparisonSampler {
                 errors.push(format!(
                     "stage {hash_hex}: tex_bank_slot(comparison-sampler, {slot}) must have kind comparison_sampler"
+                ));
+            }
+        }
+        TexBankKind::CubeArray => {
+            if b.kind != SidecarBindingKind::Texture
+                || b.view_dimension != Some("cube-array")
+                || !matches!(b.sample_type, None | Some("float") | Some("unfilterable-float"))
+            {
+                errors.push(format!(
+                    "stage {hash_hex}: tex_bank_slot(cube-array, {slot}) must be float texture/cube-array"
                 ));
             }
         }

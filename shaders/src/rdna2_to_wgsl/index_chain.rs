@@ -26,7 +26,7 @@ use super::origin_analysis::{
     inst_written_sgpr_mask,
 };
 use super::origin_lattice::{DescriptorAnalysis, decode_inline_u32_src};
-use super::types::CbvRefSource;
+use super::types::{CbvRefSource, LaneIndexedHeapSource};
 use super::unresolved_reason::UnresolvedReason;
 
 const TRACKED: usize = 108;
@@ -714,24 +714,38 @@ fn chain_json(offset: &Expr, sampler: bool) -> Option<String> {
     Some(s)
 }
 
+/// Outcome of `descriptor_chain`: either a CPU-evaluable `index_chain` JSON, a heap load whose
+/// dynamic offset failed CPU-chain emission (e.g. raw `Mem`/GPU buffer, >8 CBVs, >48 ops) that can
+/// still be evaluated on the GPU via TexBank, or not a dynamic heap load.
+enum ChainOutcome {
+    Chain(String),
+    GpuHeapOnly,
+    None,
+}
+
 /// The descriptor in `s[first..first+n]` at the state before an image instruction: all `n` words of
-/// one heap load whose offset is a CPU-evaluable chain. Returns the chain JSON.
+/// one heap load whose offset is a CPU-evaluable chain (or a GPU-only dynamic heap offset).
 /// A base that is also a static descriptor table is not the heap: a chain is relative to the heap start.
-fn descriptor_chain(state: &State, first: u8, n: u8, sampler: bool, tables: &BTreeSet<u32>) -> Option<String> {
-    let w0 = state.get(usize::from(first))?.as_ref()?;
+fn descriptor_chain(state: &State, first: u8, n: u8, sampler: bool, tables: &BTreeSet<u32>) -> ChainOutcome {
+    let Some(w0) = state.get(usize::from(first)).and_then(Option::as_ref) else {
+        return ChainOutcome::None;
+    };
     let Expr::Mem { user, offset, k: 0 } = &**w0 else {
-        return None;
+        return ChainOutcome::None;
     };
     if matches!(**offset, Expr::Const(_)) || tables.contains(user) {
-        return None;
+        return ChainOutcome::None;
     }
     for k in 1..n {
-        match state.get(usize::from(first) + usize::from(k))?.as_deref() {
+        match state.get(usize::from(first) + usize::from(k)).and_then(|s| s.as_deref()) {
             Some(Expr::Mem { user: u, offset: o, k: wk }) if u == user && *wk == k && o == offset => {}
-            _ => return None,
+            _ => return ChainOutcome::None,
         }
     }
-    chain_json(offset, sampler)
+    match chain_json(offset, sampler) {
+        Some(json) => ChainOutcome::Chain(json),
+        None => ChainOutcome::GpuHeapOnly,
+    }
 }
 
 /// Interns chain JSON so a [`ResourceKey`] / binding source can carry it as `&'static str`.
@@ -929,12 +943,30 @@ fn run_dataflow(
     Some((cfg, block_in, tables))
 }
 
-/// Runs the dataflow and answers `queries` (state before each instruction).
-fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries: &[Query]) -> Vec<Option<String>> {
-    let mut answers = vec![None; queries.len()];
+/// Runs the dataflow and answers `queries` (state before each instruction), returning each query's
+/// outcome together with the CFG-reaching `s_load_dwordx8`/`x4` descriptor fetches for `(first, sampler)`.
+fn solve(
+    active: &[Rdna2Instruction],
+    stage: ShaderStage,
+    is_mesh: bool,
+    queries: &[Query],
+) -> Vec<(ChainOutcome, Vec<(usize, bool)>)> {
+    let mut answers: Vec<(ChainOutcome, Vec<(usize, bool)>)> =
+        (0..queries.len()).map(|_| (ChainOutcome::None, Vec::new())).collect();
     let Some((cfg, block_in, tables)) = run_dataflow(active, stage, is_mesh) else {
         return answers;
     };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); cfg.blocks.len()];
+    for (bid, block) in cfg.blocks.iter().enumerate() {
+        if block.synthetic_exit {
+            continue;
+        }
+        for succ in block.terminator.successors() {
+            if let Some(p) = preds.get_mut(succ) {
+                p.push(bid);
+            }
+        }
+    }
     let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (qi, q) in queries.iter().enumerate() {
         if let Some(b) = cfg.block_of_instruction(q.inst) {
@@ -950,7 +982,13 @@ fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries
             for &qi in &qs {
                 let q = &queries[qi];
                 if q.inst == i {
-                    answers[qi] = descriptor_chain(&state, q.first, q.words, q.sampler, &tables);
+                    let out = descriptor_chain(&state, q.first, q.words, q.sampler, &tables);
+                    let fetches = if !matches!(out, ChainOutcome::None) {
+                        find_reaching_heap_fetches(&cfg, &preds, active, bid, q.inst, q.first, q.sampler)
+                    } else {
+                        Vec::new()
+                    };
+                    answers[qi] = (out, fetches);
                 }
             }
             step(&mut state, &active[i], &mut replay_tables);
@@ -959,9 +997,58 @@ fn solve(active: &[Rdna2Instruction], stage: ShaderStage, is_mesh: bool, queries
     answers
 }
 
+/// Finds all CFG-reaching `s_load_dwordx8`/`x4` fetches defining `s[first..]` before `inst`,
+/// returning `(fetch_inst_idx, uses_dynamic_soffset)` pairs.
+fn find_reaching_heap_fetches(
+    cfg: &ControlFlowGraph,
+    preds: &[Vec<usize>],
+    active: &[Rdna2Instruction],
+    start_bid: usize,
+    inst: usize,
+    first: u8,
+    sampler: bool,
+) -> Vec<(usize, bool)> {
+    let want_op = if sampler { 0x02u8 } else { 0x03u8 };
+    let rsrc_grp = first / 4;
+    let scan_range = |start: usize, end: usize| -> Option<(usize, bool)> {
+        for p in (start..end).rev() {
+            if let Rdna2Detail::Smem { op, sdata, soffset, .. } = active[p].detail
+                && op == want_op
+                && sdata / 4 == rsrc_grp
+            {
+                return Some((p, soffset <= 105 || soffset == 124));
+            }
+        }
+        None
+    };
+    let start_lo = cfg.blocks[start_bid].instr_range.start;
+    if let Some(hit) = scan_range(start_lo, inst) {
+        return vec![hit];
+    }
+    let mut out = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut work: Vec<usize> = preds[start_bid].clone();
+    while let Some(bid) = work.pop() {
+        if !visited.insert(bid) {
+            continue;
+        }
+        let r = &cfg.blocks[bid].instr_range;
+        if let Some(hit) = scan_range(r.start, r.end) {
+            out.push(hit);
+        } else {
+            for &pr in &preds[bid] {
+                if !visited.contains(&pr) {
+                    work.push(pr);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Gives every image instruction whose T# / S# the origin analysis left `dynamic_offset_unbounded`
-/// an [`ResourceKey::IndexChain`] key when its heap offset is a draw-uniform chain, so the binding
-/// is reflected as `{"index_chain": ...}` instead of `{"unresolved": "dynamic_offset_unbounded"}`.
+/// an [`ResourceKey::IndexChain`] key when its heap offset is a draw-uniform chain, or routes
+/// non-CPU-evaluable heap offsets (GPU-written / raw-memory / >8-CBV) through GPU-side TexBank.
 pub(super) fn attach_index_chains(
     active: &[Rdna2Instruction],
     stage: ShaderStage,
@@ -1005,11 +1092,39 @@ pub(super) fn attach_index_chains(
         return;
     }
     let answers = solve(active, stage, is_mesh, &queries);
-    for (q, a) in queries.iter().zip(answers) {
-        let Some(json) = a else {
-            continue;
+    for (q, (a, fetches)) in queries.iter().zip(answers) {
+        let all_dyn = !fetches.is_empty() && fetches.iter().all(|&(_, is_dyn)| is_dyn);
+        let key = match a {
+            ChainOutcome::Chain(json) => {
+                if all_dyn {
+                    for &(fi, _) in &fetches {
+                        analysis.vsharp_fetch_insts.insert(fi);
+                    }
+                }
+                ResourceKey::IndexChain(intern(json))
+            }
+            ChainOutcome::GpuHeapOnly if all_dyn => {
+                for &(fi, _) in &fetches {
+                    analysis.vsharp_fetch_insts.insert(fi);
+                }
+                if q.sampler {
+                    ResourceKey::LaneIndexedSamplerHeap(LaneIndexedHeapSource {
+                        max_count: 64,
+                        shift: 4,
+                        stride: 16,
+                        window_base: None,
+                    })
+                } else {
+                    ResourceKey::LaneIndexedResourceHeap(LaneIndexedHeapSource {
+                        max_count: 64,
+                        shift: 5,
+                        stride: 32,
+                        window_base: None,
+                    })
+                }
+            }
+            ChainOutcome::GpuHeapOnly | ChainOutcome::None => continue,
         };
-        let key = ResourceKey::IndexChain(intern(json));
         if q.sampler {
             analysis.inst_samp_keys.insert(q.inst, key);
             analysis.inst_samp_unresolved_reasons.remove(&q.inst);

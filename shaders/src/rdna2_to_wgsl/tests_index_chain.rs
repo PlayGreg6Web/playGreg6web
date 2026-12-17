@@ -168,4 +168,15 @@ fn five_and_eight_cbv_chains_resolve_and_nine_cbv_chain_stops_at_limit() {
         !matches!(src9, Some(WgslBindingSource::IndexChain(_))),
         "9-CBV chain exceeds MAX_CBV_REFS=8 and must not emit IndexChain: {src9:?}"
     );
+    // Fix D: non-CPU-evaluable 9-CBV chain with dynamic soffset routes cleanly through GPU-side TexBank!
+    assert!(
+        matches!(
+            src9,
+            Some(WgslBindingSource::TexBankSlot {
+                kind: crate::reflect::TexBankKind::Tex2d,
+                ..
+            })
+        ),
+        "9-CBV chain should fall back to GPU-side TexBank instead of unresolved dummy: {src9:?}"
+    );
 }

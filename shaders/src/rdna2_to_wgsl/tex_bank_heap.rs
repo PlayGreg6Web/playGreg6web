@@ -1,9 +1,10 @@
 //! Standard WebGPU 1.0 lowering for non-cubemap `lane_indexed_resource_heap` and
 //! `lane_indexed_sampler_heap` bindings via adaptive `K`-slot Texture/Sampler Banks + `u32` LUTs.
 //!
-//! Covers `"2d"`, `"2d-array"`, `"depth-2d-array"`, `"sampler"`, and `"comparison-sampler"`:
-//! - Declares one read-only storage LUT (`@group(0)` `array<u32>`, `{"tex_bank_lut": "<kind>"}`)
-//!   mapping dynamic descriptor-heap slot index -> bank slot `0..K-1` (or `0xFFFFFFFFu` unmapped).
+//! Covers `"2d"`, `"2d-array"`, `"depth-2d-array"`, `"cube-array"`, `"sampler"`, and `"comparison-sampler"`:
+//! - Declares one LUT (`var<storage, read> array<u32>`, or `var<uniform> array<vec4<u32>, N>` when
+//!   storage-buffer slots are exhausted, `{"tex_bank_lut": "<kind>"}`) mapping dynamic descriptor-heap
+//!   slot index -> bank slot `0..K-1` (or `0xFFFFFFFFu` unmapped).
 //! - Declares `K` individual WebGPU 1.0 texture/sampler globals (`{"tex_bank_slot": {"kind", "slot"}}`)
 //!   with adaptive `K` capped so total per-stage sampled textures `<= 128` and samplers `<= 16`.
 //! - Captures the dynamic descriptor-heap slot index at suppressed `s_load_dwordx8` (T#) and
@@ -13,10 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use naga::{
-    AddressSpace, ArraySize, BinaryOperator, DerivativeAxis, DerivativeControl, Expression,
-    Function, GlobalVariable, Handle, ImageClass, ImageDimension, ImageQuery, LocalVariable,
-    MathFunction, MemoryDecorations, ResourceBinding, ScalarKind, Span, StorageAccess, TypeInner,
-    VectorSize,
+    AddressSpace, BinaryOperator, DerivativeAxis, DerivativeControl, Expression, Function,
+    GlobalVariable, Handle, ImageClass, ImageDimension, ImageQuery, LocalVariable, MathFunction,
+    MemoryDecorations, ResourceBinding, ScalarKind, Span, TypeInner, VectorSize,
 };
 
 use crate::convert::ShaderStage;
@@ -28,6 +28,10 @@ use super::isa_helpers::{
     ProgramPlan, ResourceKey, StorageDispatch, TexDim, checked_vgpr_reg, mimg_addr_layout,
 };
 use super::origin_lattice::decode_inline_u32_src;
+use super::tex_bank_helpers::{
+    classify_index_chain_tex_for_bank, collect_live_tex_and_samp_sets, compute_cfg_reachable,
+    compute_lut_budgets, count_live_non_banked_slots, emit_bank_lut_global,
+};
 use super::types::{WgslBindingInfo, WgslBindingSource};
 
 /// Maximum sampled textures allowed per shader stage after bank expansion
@@ -45,6 +49,7 @@ const MAX_STAGE_STORAGE_BUFFERS: usize = 16;
 #[derive(Debug, Clone)]
 pub(super) struct BankSlotSet {
     pub(super) lut_global: Handle<GlobalVariable>,
+    pub(super) lut_ubo_elems: Option<u32>,
     pub(super) slot_globals: Vec<Handle<GlobalVariable>>,
 }
 
@@ -144,7 +149,11 @@ fn tex_key_shift_stride(key: ResourceKey) -> (u32, u32) {
     match key {
         ResourceKey::LaneIndexedResourceHeap(h)
         | ResourceKey::LaneIndexedResourceHeapWithCbvOffset { heap: h, .. } => {
-            (u32::from(h.shift), h.stride)
+            if h.shift == 0 && h.stride == 0 {
+                (5, 32)
+            } else {
+                (u32::from(h.shift), h.stride)
+            }
         }
         _ => (5, 32),
     }
@@ -155,7 +164,11 @@ fn samp_key_shift_stride(key: ResourceKey) -> (u32, u32) {
     match key {
         ResourceKey::LaneIndexedSamplerHeap(h)
         | ResourceKey::LaneIndexedSamplerHeapWithCbvOffset { heap: h, .. } => {
-            (u32::from(h.shift), h.stride)
+            if h.shift == 0 && h.stride == 0 {
+                (4, 16)
+            } else {
+                (u32::from(h.shift), h.stride)
+            }
         }
         _ => (4, 16),
     }
@@ -199,6 +212,9 @@ fn classify_tex_key(
                 Some((Some(TexBankKind::Tex2dArray), None))
             }
         }
+        TexDim::CubeArray if !is_depth && !has_cmp_split => {
+            Some((Some(TexBankKind::CubeArray), None))
+        }
         _ => None,
     }
 }
@@ -230,10 +246,14 @@ fn classify_samp_key(
 /// Ensures dynamic `soffset` SGPRs used by suppressed T# (`s_load_dwordx8`) and S#
 /// (`s_load_dwordx4`) descriptor fetches have materialized SGPR locals before `IrEmitter::new`.
 pub(super) fn reserve_sgprs(plan: &mut ProgramPlan, active: &[Rdna2Instruction]) {
-    let has_tex = plan
+    let has_lane_tex = plan
         .tex_slots
         .iter()
         .any(|&k| classify_tex_key(plan, k).is_some());
+    let has_ic_tex = plan.tex_slots.iter().any(|&k| {
+        matches!(k, ResourceKey::IndexChain(_)) && !dispatch_contains_key(&plan.inst_tex_dispatches, k)
+    });
+    let has_tex = has_lane_tex || has_ic_tex;
     let has_samp = plan
         .samp_slots
         .iter()
@@ -293,22 +313,17 @@ pub(super) fn allocate_adaptive_k(
     out
 }
 
-#[inline]
-fn is_sampled_tex_binding_kind(kind: &str) -> bool {
-    kind.starts_with("texture") && kind != "storage-texture"
-}
-
-#[inline]
-fn is_sampler_binding_kind(kind: &str) -> bool {
-    matches!(kind, "sampler" | "sampler_comparison")
-}
-
 /// Initializes `emitter.tex_bank_heap` with LUT + adaptive `K`-slot bindings and per-T#/S# locals.
 pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2Instruction]) {
+    let reachable = compute_cfg_reachable(active);
+    let live = collect_live_tex_and_samp_sets(plan, active, &reachable);
     let mut cand_tex = BTreeMap::new();
     let mut req_tex_kinds = BTreeSet::new();
     let (mut tsharp_shift, mut tsharp_stride) = (5u32, 32u32);
     for &key in &plan.tex_slots {
+        if !live.tex.contains(&key) {
+            continue;
+        }
         if let Some((norm, cmp)) = classify_tex_key(plan, key) {
             if cand_tex.is_empty() {
                 (tsharp_shift, tsharp_stride) = tex_key_shift_stride(key);
@@ -317,11 +332,47 @@ pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2I
             cand_tex.insert(key, (norm, cmp));
         }
     }
+    // Route eligible `IndexChain` textures through GPU-side TexBank when the stage uses standard
+    // 32-byte resource-heap T# addressing (`byte_off >> 5` or `byte_off / 32`).
+    let std_tsharp_32 = (tsharp_shift == 5 && (tsharp_stride == 0 || tsharp_stride == 32))
+        || (tsharp_shift == 0 && tsharp_stride == 32);
+    if std_tsharp_32 {
+        let lane_tex_kinds = req_tex_kinds.clone();
+        let total_ic_tex = plan
+            .tex_slots
+            .iter()
+            .filter(|&&k| live.tex.contains(&k) && matches!(k, ResourceKey::IndexChain(_)))
+            .count();
+        let live_total_tex = plan.tex_slots.iter().filter(|k| live.tex.contains(k)).count();
+        for &key in &plan.tex_slots {
+            if !live.tex.contains(&key)
+                || cand_tex.contains_key(&key)
+                || dispatch_contains_key(&plan.inst_tex_dispatches, key)
+            {
+                continue;
+            }
+            if let Some((norm, cmp)) = classify_index_chain_tex_for_bank(
+                plan,
+                active,
+                &reachable,
+                key,
+                &lane_tex_kinds,
+                total_ic_tex,
+                live_total_tex,
+            ) {
+                req_tex_kinds.extend(norm.into_iter().chain(cmp));
+                cand_tex.insert(key, (norm, cmp));
+            }
+        }
+    }
 
     let mut cand_samp = BTreeMap::new();
     let mut req_samp_kinds = BTreeSet::new();
     let (mut ssharp_shift, mut ssharp_stride) = (4u32, 16u32);
     for &key in &plan.samp_slots {
+        if !live.samp.contains(&key) {
+            continue;
+        }
         if let Some((norm, cmp)) = classify_samp_key(plan, key) {
             if cand_samp.is_empty() {
                 (ssharp_shift, ssharp_stride) = samp_key_shift_stride(key);
@@ -334,32 +385,35 @@ pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2I
         return;
     }
 
-    let count_replaced = |m: &BTreeMap<ResourceKey, (Option<TexBankKind>, Option<TexBankKind>)>| {
-        m.values()
-            .map(|&(n, c)| if n.is_some() && c.is_some() && n != c { 2 } else { 1 })
-            .sum::<usize>()
-    };
-    let count_kind = |pred: fn(&str) -> bool| {
-        emitter.emitted_bindings.iter().filter(|b| pred(b.kind)).count()
-    };
-    let existing_tex = count_kind(is_sampled_tex_binding_kind).saturating_sub(count_replaced(&cand_tex));
-    let existing_samp = count_kind(is_sampler_binding_kind).saturating_sub(count_replaced(&cand_samp));
-    let existing_storage = count_kind(|k| matches!(k, "storage" | "read-only-storage"));
-    let avail_luts = MAX_STAGE_STORAGE_BUFFERS.saturating_sub(existing_storage);
-    if avail_luts == 0 { return; }
+    let (existing_tex, existing_samp) =
+        count_live_non_banked_slots(plan, &live, &cand_tex, &cand_samp);
+    let (avail_storage_luts, avail_ubo_luts) =
+        compute_lut_budgets(&emitter.emitted_bindings, MAX_STAGE_STORAGE_BUFFERS);
+    let avail_luts = avail_storage_luts.saturating_add(avail_ubo_luts);
+    if avail_luts == 0 {
+        return;
+    }
 
     let req_tex_vec: Vec<_> = req_tex_kinds.into_iter().take(avail_luts).collect();
     let giant_compute = emitter.stage == ShaderStage::Compute && active.len() >= 10_000;
     // Giant (>= 10k-op) compute shaders keep texture banks compact (K<=4) without co-banked samplers.
-    let mut k_map = allocate_adaptive_k(&req_tex_vec, MAX_STAGE_SAMPLED_TEXTURES.saturating_sub(existing_tex));
-    if giant_compute { k_map.values_mut().for_each(|v| *v = (*v).min(4)); }
+    let mut k_map = allocate_adaptive_k(
+        &req_tex_vec,
+        MAX_STAGE_SAMPLED_TEXTURES.saturating_sub(existing_tex),
+    );
+    if giant_compute {
+        k_map.values_mut().for_each(|v| *v = (*v).min(4));
+    }
     let rem_luts = avail_luts.saturating_sub(k_map.len());
     let req_samp_vec: Vec<_> = if (giant_compute && !req_tex_vec.is_empty()) || rem_luts == 0 {
         Vec::new()
     } else {
         req_samp_kinds.into_iter().take(rem_luts).collect()
     };
-    k_map.extend(allocate_adaptive_k(&req_samp_vec, MAX_STAGE_SAMPLERS.saturating_sub(existing_samp)));
+    k_map.extend(allocate_adaptive_k(
+        &req_samp_vec,
+        MAX_STAGE_SAMPLERS.saturating_sub(existing_samp),
+    ));
 
     let tex_key_banks: BTreeMap<_, _> = cand_tex
         .into_iter()
@@ -394,16 +448,7 @@ pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2I
         b
     };
 
-    let u32_arr_ty = insert_type(
-        &mut emitter.module,
-        None,
-        TypeInner::Array {
-            base: emitter.types.u32_ty,
-            size: ArraySize::Dynamic,
-            stride: 4,
-        },
-    );
-
+    let mut rem_storage_luts = avail_storage_luts;
     let mut banks = BTreeMap::new();
     for (&kind, &k_slots) in &k_map {
         let used = tex_key_banks
@@ -414,107 +459,36 @@ pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2I
             continue;
         }
         let lut_binding = alloc_g0();
-        let lut_name = kind.lut_name();
-        let lut_global = emitter.module.global_variables.append(
-            GlobalVariable {
-                name: Some(lut_name.to_string()),
-                space: AddressSpace::Storage {
-                    access: StorageAccess::LOAD,
-                },
-                binding: Some(ResourceBinding {
-                    group: 0,
-                    binding: lut_binding,
-                }),
-                ty: u32_arr_ty,
-                init: None,
-                memory_decorations: MemoryDecorations::empty(),
-            },
-            Span::UNDEFINED,
-        );
-        emitter.emitted_bindings.push(WgslBindingInfo {
-            group: 0,
-            binding: lut_binding,
-            kind: "read-only-storage",
-            name: lut_name.to_string(),
-            view_dimension: None,
-            storage_format: None,
-            min_binding_size_bytes: Some(4),
-            highest_vec4_offset: None,
-            source: Some(WgslBindingSource::TexBankLut(kind)),
-            unresolved_reason: None,
-            sample_type: None,
-        });
+        let use_ubo = if rem_storage_luts > 0 {
+            rem_storage_luts -= 1;
+            false
+        } else {
+            true
+        };
+        let (lut_global, lut_ubo_elems) = emit_bank_lut_global(emitter, kind, lut_binding, use_ubo);
 
-        let (slot_ty, wgsl_kind, view_dim, sample_ty) = match kind {
+        let sampled_f32 = ImageClass::Sampled { kind: ScalarKind::Float, multi: false };
+        let (slot_ty_inner, wgsl_kind, view_dim, sample_ty) = match kind {
             TexBankKind::Tex2d => (
-                insert_type(
-                    &mut emitter.module,
-                    None,
-                    TypeInner::Image {
-                        dim: ImageDimension::D2,
-                        arrayed: false,
-                        class: ImageClass::Sampled {
-                            kind: ScalarKind::Float,
-                            multi: false,
-                        },
-                    },
-                ),
-                "texture_2d",
-                Some("2d"),
-                None,
+                TypeInner::Image { dim: ImageDimension::D2, arrayed: false, class: sampled_f32 },
+                "texture_2d", Some("2d"), None,
             ),
             TexBankKind::Tex2dArray => (
-                insert_type(
-                    &mut emitter.module,
-                    None,
-                    TypeInner::Image {
-                        dim: ImageDimension::D2,
-                        arrayed: true,
-                        class: ImageClass::Sampled {
-                            kind: ScalarKind::Float,
-                            multi: false,
-                        },
-                    },
-                ),
-                "texture_2d_array",
-                Some("2d-array"),
-                None,
+                TypeInner::Image { dim: ImageDimension::D2, arrayed: true, class: sampled_f32 },
+                "texture_2d_array", Some("2d-array"), None,
             ),
             TexBankKind::Depth2dArray => (
-                insert_type(
-                    &mut emitter.module,
-                    None,
-                    TypeInner::Image {
-                        dim: ImageDimension::D2,
-                        arrayed: true,
-                        class: ImageClass::Depth { multi: false },
-                    },
-                ),
-                "texture_depth_2d_array",
-                Some("2d-array"),
-                Some("depth"),
+                TypeInner::Image { dim: ImageDimension::D2, arrayed: true, class: ImageClass::Depth { multi: false } },
+                "texture_depth_2d_array", Some("2d-array"), Some("depth"),
             ),
-            TexBankKind::Sampler => (
-                insert_type(
-                    &mut emitter.module,
-                    None,
-                    TypeInner::Sampler { comparison: false },
-                ),
-                "sampler",
-                None,
-                None,
+            TexBankKind::CubeArray => (
+                TypeInner::Image { dim: ImageDimension::Cube, arrayed: true, class: sampled_f32 },
+                "texture_cube_array", Some("cube-array"), None,
             ),
-            TexBankKind::ComparisonSampler => (
-                insert_type(
-                    &mut emitter.module,
-                    None,
-                    TypeInner::Sampler { comparison: true },
-                ),
-                "sampler_comparison",
-                None,
-                None,
-            ),
+            TexBankKind::Sampler => (TypeInner::Sampler { comparison: false }, "sampler", None, None),
+            TexBankKind::ComparisonSampler => (TypeInner::Sampler { comparison: true }, "sampler_comparison", None, None),
         };
+        let slot_ty = insert_type(&mut emitter.module, None, slot_ty_inner);
 
         let mut slot_globals = Vec::with_capacity(k_slots);
         let prefix = kind.slot_prefix();
@@ -553,7 +527,14 @@ pub(super) fn init(emitter: &mut IrEmitter, plan: &ProgramPlan, active: &[Rdna2I
             });
             slot_globals.push(g);
         }
-        banks.insert(kind, BankSlotSet { lut_global, slot_globals });
+        banks.insert(
+            kind,
+            BankSlotSet {
+                lut_global,
+                lut_ubo_elems,
+                slot_globals,
+            },
+        );
     }
 
     let mut t_srsrcs = BTreeSet::new();
@@ -761,6 +742,7 @@ impl IrEmitter {
                     if let Some(b) = n.or(c) {
                         let bdim = match b {
                             TexBankKind::Tex2d => TexDim::D2,
+                            TexBankKind::CubeArray => TexDim::CubeArray,
                             _ => TexDim::D2Array,
                         };
                         if bdim == want {
@@ -832,6 +814,9 @@ impl IrEmitter {
         // Case A: `image_load` / `image_load_mip` on a banked texture.
         if layout.is_load {
             let bank = tex_banks?.0.or(tex_banks?.1)?;
+            if bank == TexBankKind::CubeArray {
+                return None;
+            }
             let is_array = matches!(bank, TexBankKind::Tex2dArray | TexBankKind::Depth2dArray);
             let is_depth = bank == TexBankKind::Depth2dArray;
             let (ix, iy, z_or_arr, level_val) = self.unpack_mimg_int_coords(
@@ -887,6 +872,7 @@ impl IrEmitter {
         let tex_dim = match tex_bank {
             Some(TexBankKind::Tex2d) => TexDim::D2,
             Some(TexBankKind::Tex2dArray | TexBankKind::Depth2dArray) => TexDim::D2Array,
+            Some(TexBankKind::CubeArray) => TexDim::CubeArray,
             None => normal_tex.unwrap().1,
             _ => return None,
         };

@@ -219,7 +219,8 @@ public:
 
         const uint32_t lut_elems =
             std::min<uint32_t>(max_heap_slot + 1u, tex_bank_heap::kMaxScannedHeapSlots);
-        lut_scratch_.assign(std::max<uint32_t>(lut_elems, 4u), tex_bank_heap::kUnmappedSlot);
+        const uint32_t min_ubo_elems = static_cast<uint32_t>(tex_bank_heap::kUboTexLutBytes / 4ull);
+        lut_scratch_.assign(std::max<uint32_t>(lut_elems, min_ubo_elems), tex_bank_heap::kUnmappedSlot);
         for (const auto& [heap_slot, cand_idx] : slot_to_cand_scratch_) {
             if (heap_slot < lut_scratch_.size() && cand_idx < cand_to_bank_scratch_.size()) {
                 lut_scratch_[heap_slot] = cand_to_bank_scratch_[cand_idx];
@@ -315,28 +316,28 @@ private:
     }
 
     void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
-        if (!v.lut_buf) {
+        constexpr uint64_t kEmptyBytes = tex_bank_heap::kUboTexLutBytes;
+        if (!v.lut_buf || v.lut_size < kEmptyBytes) {
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-tex-bank-lut", WGPU_STRLEN};
-            bd.size = 16u;
-            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            bd.size = kEmptyBytes;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
             v.lut_buf = device.CreateBuffer(&bd);
-            v.lut_size = 16u;
+            v.lut_size = kEmptyBytes;
         }
-        const uint32_t empty_words[4] = {tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot,
-                                         tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot};
-        queue.WriteBuffer(v.lut_buf, 0u, empty_words, sizeof(empty_words));
-        v.lut_valid_bytes = sizeof(empty_words);
+        lut_scratch_.assign(static_cast<size_t>(kEmptyBytes / 4ull), tex_bank_heap::kUnmappedSlot);
+        queue.WriteBuffer(v.lut_buf, 0u, lut_scratch_.data(), kEmptyBytes);
+        v.lut_valid_bytes = kEmptyBytes;
     }
 
     void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
         const uint64_t need_bytes = static_cast<uint64_t>(lut_scratch_.size()) * 4ull;
         if (!v.lut_buf || v.lut_size < need_bytes) {
-            const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, 256ull);
+            const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, tex_bank_heap::kUboTexLutBytes);
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-tex-bank-lut", WGPU_STRLEN};
             bd.size = (alloc_bytes + 3ull) & ~3ull;
-            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
             v.lut_buf = device.CreateBuffer(&bd);
             v.lut_size = bd.size;
         }
@@ -459,7 +460,8 @@ public:
 
         const uint32_t lut_elems =
             std::min<uint32_t>(snapshot->max_slot + 1u, tex_bank_heap::kMaxScannedSamplerSlots);
-        lut_scratch_.assign(std::max<uint32_t>(lut_elems, 4u), tex_bank_heap::kUnmappedSlot);
+        const uint32_t min_ubo_elems = static_cast<uint32_t>(tex_bank_heap::kUboSampLutBytes / 4ull);
+        lut_scratch_.assign(std::max<uint32_t>(lut_elems, min_ubo_elems), tex_bank_heap::kUnmappedSlot);
         for (const auto& [heap_slot, si] : slot_to_state_) {
             if (heap_slot < lut_scratch_.size() && si < state_to_bank_.size()) {
                 lut_scratch_[heap_slot] = state_to_bank_[si];
@@ -551,28 +553,28 @@ private:
     }
 
     void ensure_empty_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
-        if (!v.lut_buf) {
+        constexpr uint64_t kEmptyBytes = tex_bank_heap::kUboSampLutBytes;
+        if (!v.lut_buf || v.lut_size < kEmptyBytes) {
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-samp-bank-lut", WGPU_STRLEN};
-            bd.size = 16u;
-            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            bd.size = kEmptyBytes;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
             v.lut_buf = device.CreateBuffer(&bd);
-            v.lut_size = 16u;
+            v.lut_size = kEmptyBytes;
         }
-        const uint32_t empty_words[4] = {tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot,
-                                         tex_bank_heap::kUnmappedSlot, tex_bank_heap::kUnmappedSlot};
-        queue.WriteBuffer(v.lut_buf, 0u, empty_words, sizeof(empty_words));
-        v.lut_valid_bytes = sizeof(empty_words);
+        lut_scratch_.assign(static_cast<size_t>(kEmptyBytes / 4ull), tex_bank_heap::kUnmappedSlot);
+        queue.WriteBuffer(v.lut_buf, 0u, lut_scratch_.data(), kEmptyBytes);
+        v.lut_valid_bytes = kEmptyBytes;
     }
 
     void upload_lut(const wgpu::Device& device, const wgpu::Queue& queue, Variant& v) {
         const uint64_t need_bytes = static_cast<uint64_t>(lut_scratch_.size()) * 4ull;
         if (!v.lut_buf || v.lut_size < need_bytes) {
-            const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, 64ull);
+            const uint64_t alloc_bytes = std::max<uint64_t>(need_bytes, tex_bank_heap::kUboSampLutBytes);
             wgpu::BufferDescriptor bd{};
             bd.label = {"pg6-samp-bank-lut", WGPU_STRLEN};
             bd.size = (alloc_bytes + 3ull) & ~3ull;
-            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
             v.lut_buf = device.CreateBuffer(&bd);
             v.lut_size = bd.size;
         }
@@ -596,6 +598,7 @@ struct TexBankPackSet {
     TexBankPack tex2d;
     TexBankPack tex2d_array;
     TexBankPack depth_2d_array;
+    TexBankPack cube_array;
     SamplerBankPack sampler;
     SamplerBankPack comparison_sampler;
 
@@ -603,6 +606,7 @@ struct TexBankPackSet {
         tex2d.reset();
         tex2d_array.reset();
         depth_2d_array.reset();
+        cube_array.reset();
         sampler.reset();
         comparison_sampler.reset();
     }
@@ -638,6 +642,7 @@ public:
                     le.kind, le.subtype, le.view_dim, le.storage_format);
                 if (bk == tex_bank_heap::BankKind::Tex2d) tex2d_subtype_ = le.subtype;
                 else if (bk == tex_bank_heap::BankKind::Tex2dArray) tex2da_subtype_ = le.subtype;
+                else if (bk == tex_bank_heap::BankKind::CubeArray) cubearr_subtype_ = le.subtype;
             }
         }
     }
@@ -656,7 +661,8 @@ public:
             lk != BK::None) {
             wgpu::Buffer buf;
             uint64_t sz = 16;
-            if (lk == BK::Sampler || lk == BK::ComparisonSampler) {
+            const bool is_samp = (lk == BK::Sampler || lk == BK::ComparisonSampler);
+            if (is_samp) {
                 const auto& sr = ensure_sampler_bank(lk);
                 buf = sr.lut_buffer;
                 sz = sr.lut_size;
@@ -665,16 +671,20 @@ public:
                 buf = tr.lut_buffer;
                 sz = tr.lut_size;
             }
+            const bool is_uniform = (le->subtype == 0u);
+            const uint64_t max_ubo_bytes =
+                is_samp ? tex_bank_heap::kUboSampLutBytes : tex_bank_heap::kUboTexLutBytes;
+            const uint64_t bind_sz = is_uniform ? std::min<uint64_t>(sz, max_ubo_bytes) : sz;
             pe.buffer = buf;
             pe.offset = 0;
-            pe.size = sz;
+            pe.size = bind_sz;
             have = static_cast<bool>(pe.buffer);
             if (have) {
                 rec_real = true;
-                rm.kind = WgslBindingKind::ReadOnlyStorage;
-                rm.buffer_usage = 0x80u;
+                rm.kind = is_uniform ? WgslBindingKind::Uniform : WgslBindingKind::ReadOnlyStorage;
+                rm.buffer_usage = is_uniform ? 0x40u : 0x80u;
                 rm.buffer_offset = 0;
-                rm.buffer_size = sz;
+                rm.buffer_size = bind_sz;
                 rm.buffer_total = sz;
                 rh.buffer = pe.buffer;
             } else {
@@ -733,6 +743,7 @@ private:
         std::optional<TexBankPack::Result>& cache =
             (kind == BK::Tex2d)        ? tex2d_res_
           : (kind == BK::Tex2dArray)   ? tex2da_res_
+          : (kind == BK::CubeArray)    ? cubearr_res_
                                        : depth2da_res_;
         if (!cache) {
             if (!tex_snap_loaded_) {
@@ -742,16 +753,26 @@ private:
             auto& pack_set = tex_bank_pack_for(impl_);
             TexBankPack& pack = (kind == BK::Tex2d)      ? pack_set.tex2d
                               : (kind == BK::Tex2dArray) ? pack_set.tex2d_array
+                              : (kind == BK::CubeArray)  ? pack_set.cube_array
                                                          : pack_set.depth_2d_array;
             const std::vector<tex_bank_heap::TexHeapSlot>* hslots =
-                tex_snap_ ? (kind == BK::Tex2d ? &tex_snap_->tex2d_slots : &tex_snap_->tex2da_slots) : nullptr;
+                tex_snap_ ? (kind == BK::Tex2d       ? &tex_snap_->tex2d_slots
+                           : kind == BK::CubeArray   ? &tex_snap_->cubearr_slots
+                                                     : &tex_snap_->tex2da_slots)
+                          : nullptr;
             const uint64_t sgen = tex_snap_ ? tex_snap_->generation : 0ull;
             const uint32_t max_slot =
-                tex_snap_ ? (kind == BK::Tex2d ? tex_snap_->max_2d_slot : tex_snap_->max_2da_slot) : 0u;
+                tex_snap_ ? (kind == BK::Tex2d       ? tex_snap_->max_2d_slot
+                           : kind == BK::CubeArray   ? tex_snap_->max_cubearr_slot
+                                                     : tex_snap_->max_2da_slot)
+                          : 0u;
             const uint8_t lsub = (kind == BK::Tex2d)      ? tex2d_subtype_
                                : (kind == BK::Tex2dArray) ? tex2da_subtype_
+                               : (kind == BK::CubeArray)  ? cubearr_subtype_
                                                           : 2u;
-            const uint8_t want_dim = (kind == BK::Tex2d) ? 2u : 3u;
+            const uint8_t want_dim = (kind == BK::Tex2d)     ? 2u
+                                   : (kind == BK::CubeArray) ? 5u
+                                                             : 3u;
             cache = pack.ensure_updated(
                 impl_->device, impl_->queue, hslots, sgen, max_slot, caps_.capacity_of(kind), lsub,
                 impl_->stats.textures_created, impl_->stats.textures_destroyed, impl_->frame_count,
@@ -774,12 +795,20 @@ private:
                                                    : std::min<uint32_t>(hs.mip_count, rem_mips);
                     const uint32_t base_layer = std::min<uint32_t>(hs.base_layer, total_layers - 1u);
                     const uint32_t rem_layers = total_layers - base_layer;
-                    const uint32_t layer_count =
-                        (want_dim == 2u)
-                            ? 1u
-                            : ((hs.layer_count == 0u || hs.layer_count == 0xffffu)
-                                   ? rem_layers
-                                   : std::min<uint32_t>(hs.layer_count, rem_layers));
+                    uint32_t layer_count = 1u;
+                    if (want_dim == 5u) {
+                        if (total_layers < 6u || rem_layers < 6u) return false;
+                        const uint32_t avail_cube_layers = (rem_layers / 6u) * 6u;
+                        const uint32_t req_layers = (hs.layer_count == 0u || hs.layer_count == 0xffffu)
+                                                        ? avail_cube_layers
+                                                        : std::min<uint32_t>((hs.layer_count / 6u) * 6u, avail_cube_layers);
+                        if (req_layers < 6u) return false;
+                        layer_count = req_layers;
+                    } else if (want_dim != 2u) {
+                        layer_count = (hs.layer_count == 0u || hs.layer_count == 0xffffu)
+                                          ? rem_layers
+                                          : std::min<uint32_t>(hs.layer_count, rem_layers);
+                    }
 
                     GpuTextureViewDesc vd{};
                     vd.format = 0u;
@@ -925,6 +954,7 @@ private:
     tex_bank_heap::BglBankCaps caps_{};
     uint8_t tex2d_subtype_ = 0u;
     uint8_t tex2da_subtype_ = 0u;
+    uint8_t cubearr_subtype_ = 0u;
     bool tex_snap_loaded_ = false;
     bool samp_snap_loaded_ = false;
     std::shared_ptr<const tex_bank_heap::TexHeapSnapshot> tex_snap_;
@@ -932,6 +962,7 @@ private:
     std::optional<TexBankPack::Result> tex2d_res_;
     std::optional<TexBankPack::Result> tex2da_res_;
     std::optional<TexBankPack::Result> depth2da_res_;
+    std::optional<TexBankPack::Result> cubearr_res_;
     std::optional<SamplerBankPack::Result> samp_res_;
     std::optional<SamplerBankPack::Result> csamp_res_;
 };

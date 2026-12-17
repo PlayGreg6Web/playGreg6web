@@ -114,7 +114,7 @@ fn assert_wgsl_roundtrips(wgsl: &str) {
         .unwrap_or_else(|e| panic!("WGSL failed Naga parse:\n{}\n---\n{wgsl}", e.emit_to_string(wgsl)));
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::empty(),
+        naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
     );
     validator
         .validate(&parsed)
@@ -438,25 +438,30 @@ fn tex_bank_image_load_resinfo_and_skips_cube_and_int() {
 }
 
 #[test]
-fn tex_bank_sidecar_json_all_five_kinds_and_validation() {
+fn tex_bank_sidecar_json_all_six_kinds_and_ubo_lut_validation() {
     let mut sidecar_bindings = Vec::new();
     let mut b_idx = 128u32;
-    let specs: &[(TexBankKind, SidecarBindingKind, Option<&'static str>, Option<&'static str>)] = &[
-        (TexBankKind::Tex2d, SidecarBindingKind::Texture, Some("2d"), None),
-        (TexBankKind::Tex2dArray, SidecarBindingKind::Texture, Some("2d-array"), Some("unfilterable-float")),
-        (TexBankKind::Depth2dArray, SidecarBindingKind::Texture, Some("2d-array"), Some("depth")),
-        (TexBankKind::Sampler, SidecarBindingKind::Sampler, None, None),
-        (TexBankKind::ComparisonSampler, SidecarBindingKind::ComparisonSampler, None, None),
+    let specs: &[(TexBankKind, SidecarBindingKind, SidecarBindingKind, Option<&'static str>, Option<&'static str>)] = &[
+        (TexBankKind::Tex2d, SidecarBindingKind::ReadOnlyStorage, SidecarBindingKind::Texture, Some("2d"), None),
+        (TexBankKind::Tex2dArray, SidecarBindingKind::Uniform, SidecarBindingKind::Texture, Some("2d-array"), Some("unfilterable-float")),
+        (TexBankKind::Depth2dArray, SidecarBindingKind::Uniform, SidecarBindingKind::Texture, Some("2d-array"), Some("depth")),
+        (TexBankKind::CubeArray, SidecarBindingKind::Uniform, SidecarBindingKind::Texture, Some("cube-array"), None),
+        (TexBankKind::Sampler, SidecarBindingKind::ReadOnlyStorage, SidecarBindingKind::Sampler, None, None),
+        (TexBankKind::ComparisonSampler, SidecarBindingKind::Uniform, SidecarBindingKind::ComparisonSampler, None, None),
     ];
-    for &(kind, bkind, vdim, stype) in specs {
+    for &(kind, lut_kind, bkind, vdim, stype) in specs {
         sidecar_bindings.push(SidecarBinding {
             group: 0,
             binding: b_idx,
-            kind: SidecarBindingKind::ReadOnlyStorage,
+            kind: lut_kind,
             source: SidecarBindingSource::TexBankLut(kind),
             view_dimension: None,
             storage_format: None,
-            min_binding_size_bytes: Some(4),
+            min_binding_size_bytes: Some(if lut_kind == SidecarBindingKind::Uniform {
+                if kind.is_sampler() { 8192 } else { 65536 }
+            } else {
+                4
+            }),
             sample_type: None,
             multisampled: false,
         });
@@ -495,7 +500,7 @@ fn tex_bank_sidecar_json_all_five_kinds_and_validation() {
     );
     assert!(sidecar.validate().is_empty(), "errors: {:?}", sidecar.validate());
     let json = sidecar.render_json();
-    for tag in ["2d", "2d-array", "depth-2d-array", "sampler", "comparison-sampler"] {
+    for tag in ["2d", "2d-array", "depth-2d-array", "cube-array", "sampler", "comparison-sampler"] {
         assert!(json.contains(&format!("\"tex_bank_lut\": \"{tag}\"")), "missing LUT {tag}");
         assert!(
             json.contains(&format!("\"tex_bank_slot\": {{\"kind\": \"{tag}\", \"slot\": 0}}")),
@@ -504,14 +509,14 @@ fn tex_bank_sidecar_json_all_five_kinds_and_validation() {
     }
     let parsed = StageReflectionSidecar::parse_json(&json).expect("roundtrip parse");
     assert!(parsed.validate().is_empty(), "parsed errors: {:?}", parsed.validate());
-    assert_eq!(parsed.stages[&0xDEAD_BEEF_CAFE_BABEu64].bindings.len(), 10);
+    assert_eq!(parsed.stages[&0xDEAD_BEEF_CAFE_BABEu64].bindings.len(), 12);
 
     // Negative validation: sampler slot >= 16 must fail validation.
     let mut bad = parsed;
     bad.stages
         .get_mut(&0xDEAD_BEEF_CAFE_BABEu64)
         .unwrap()
-        .bindings[7]
+        .bindings[9]
         .source = SidecarBindingSource::TexBankSlot {
         kind: TexBankKind::Sampler,
         slot: 16,
@@ -578,4 +583,262 @@ fn tex_bank_sampler_caps_k_to_4_when_12_existing_samplers_present() {
         })
         .count();
     assert_eq!(banked_samplers, 4, "expected adaptive K = 16 - 12 = 4 banked samplers");
+}
+
+fn push_s_load_dwordx8_imm(buf: &mut Vec<u8>, sdata: u8, sbase_pair: u8, offset: u32) {
+    let w0 = (0b1111_01u32 << 26)
+        | (0x03u32 << 18)
+        | (u32::from(sdata) << 6)
+        | u32::from(sbase_pair);
+    let w1 = (0x7Du32 << 25) | (offset & 0x001F_FFFF);
+    push_u32(buf, w0);
+    push_u32(buf, w1);
+}
+
+fn push_s_buffer_load_dword_imm(buf: &mut Vec<u8>, sdata: u8, sbase_pair: u8, offset: u32) {
+    let w0 = (0b1111_01u32 << 26)
+        | (0x08u32 << 18)
+        | (u32::from(sdata) << 6)
+        | u32::from(sbase_pair);
+    let w1 = (0x7Du32 << 25) | (offset & 0x001F_FFFF);
+    push_u32(buf, w0);
+    push_u32(buf, w1);
+}
+
+fn push_mubuf_store_dword(buf: &mut Vec<u8>, vdata: u8, vaddr: u8, srsrc_grp: u8) {
+    // MUBUF op 0x1C = buffer_store_dword; offen=1, soffset=0x80 (0).
+    let w0 = (0b1110_00u32 << 26) | (0x1Cu32 << 18) | (1u32 << 12);
+    let w1 = (0x80u32 << 24)
+        | (u32::from(srsrc_grp) << 16)
+        | (u32::from(vdata) << 8)
+        | u32::from(vaddr);
+    push_u32(buf, w0);
+    push_u32(buf, w1);
+}
+
+fn push_s_branch(buf: &mut Vec<u8>, simm16: i16) {
+    // SOPP op 0x02 = s_branch.
+    push_u32(buf, (0b1011_1111_1u32 << 23) | (0x02u32 << 16) | u32::from(simm16 as u16));
+}
+
+#[test]
+fn tex_bank_ubo_lut_unlocks_16_storage_buffer_compute_giants() {
+    // Compute shader with 16 writable storage buffers (exhausting maxStorageBuffersPerShaderStage = 16)
+    // PLUS a lane-indexed 2D-array texture. Fix A must emit `pg6_tex2da_lut` as `var<uniform>`
+    // (`array<vec4<u32>, 4096>`) instead of giving up!
+    let mut code = Vec::new();
+    // 16 distinct writable storage buffers from table s[4:5] + (i * 32) -> buffer_store_dword.
+    for i in 0..16u32 {
+        let sdata = 16u8; // reuse s[16:19] (srsrc = 4)
+        push_s_load_dwordx4_imm(&mut code, sdata, 2, i * 32);
+        push_mubuf_store_dword(&mut code, 4, 0, 4);
+    }
+    // Static sampler S# from table s[4:5] + 512 into s[20:23] (ssamp = 5).
+    push_s_load_dwordx4_imm(&mut code, 20, 2, 512);
+    // Lane-indexed 2D-array T# into s[24:31] (srsrc = 6) from heap s[6:7].
+    push_v_readfirstlane(&mut code, 10, 0);
+    push_sop2(&mut code, 0x1E, 11, 10, 0x85);
+    push_s_load_dwordx8_soff(&mut code, 24, 3, 11);
+    push_mimg(&mut code, 0x24, 0xF, 5, 4, 0, 6, 5); // image_sample_l, dim=5 (2DArray)
+    // Keep sample live by storing v4 to storage buffer 0.
+    push_s_load_dwordx4_imm(&mut code, 16, 2, 0);
+    push_mubuf_store_dword(&mut code, 4, 0, 4);
+    push_endpgm(&mut code);
+
+    let cs_opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&code, &cs_opts).expect("translate 16-SB compute + UBO LUT");
+    assert!(out.naga_validated);
+    assert_wgsl_roundtrips(&out.wgsl);
+
+    let storage_count = out
+        .bindings
+        .iter()
+        .filter(|b| matches!(b.kind, "storage" | "read-only-storage"))
+        .count();
+    assert_eq!(storage_count, 16, "must stay strictly within 16 storage buffers");
+
+    let lut = out
+        .bindings
+        .iter()
+        .find(|b| b.source == Some(WgslBindingSource::TexBankLut(TexBankKind::Tex2dArray)))
+        .expect("expected UBO-backed Tex2dArray LUT");
+    assert_eq!(lut.kind, "uniform", "16-SB stage must emit TexBank LUT as uniform");
+    assert_eq!(lut.name, "pg6_tex2da_lut");
+    assert_eq!(lut.min_binding_size_bytes, Some(65_536));
+    assert!(out.wgsl.contains("var<uniform> pg6_tex2da_lut: array<vec4<u32>, 4096>"), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains(">> 2u") && out.wgsl.contains("& 3u"), "expected vec4 UBO LUT indexing:\n{}", out.wgsl);
+
+    // Sidecar JSON round-trip & validation must accept uniform TexBankLut.
+    let sidecar = StageReflectionSidecar::build(
+        &[SidecarStageInput {
+            hash: 0xDF1C_44CD_D209_AADA,
+            stage: ShaderStage::Compute,
+            bindings: &out.bindings,
+            vertex_inputs: &[],
+            vertex_input_mode: "none",
+            vs_outputs: &[],
+            ps_inputs: &[],
+            rt_arena: false,
+            rect_list_expanded: false,
+            mesh_output: None,
+            ro_pack: None,
+            st_spill: None,
+        }],
+        &SidecarBuildOptions::default(),
+    );
+    let json = sidecar.render_json();
+    let parsed = StageReflectionSidecar::parse_json(&json).expect("parse UBO LUT sidecar");
+    assert!(parsed.validate().is_empty(), "validate errors: {:?}", parsed.validate());
+}
+
+#[test]
+fn tex_bank_cube_array_dim7_emits_cube_array_bank_and_validates() {
+    let mut code = Vec::new();
+    // Static sampler S# in s[20:23] (ssamp = 5).
+    push_s_load_dwordx4_imm(&mut code, 20, 4, 0);
+    // Lane-indexed CubeArray (MIMG dim = 7) T# in s[24:31] (srsrc = 6).
+    push_v_readfirstlane(&mut code, 10, 0);
+    push_sop2(&mut code, 0x1E, 11, 10, 0x85);
+    push_s_load_dwordx8_soff(&mut code, 24, 3, 11);
+    // image_sample_l (0x24) + image_get_resinfo (0x0E) with dim=7 (CubeArray).
+    push_mimg(&mut code, 0x24, 0xF, 7, 4, 0, 6, 5);
+    push_mimg(&mut code, 0x0E, 0xF, 7, 8, 0, 6, 0);
+    push_exp_mrt0_done(&mut code, 4, 5, 8, 9);
+    push_endpgm(&mut code);
+
+    let out = translate_rdna2_to_wgsl(&code, &frag_opts()).expect("translate CubeArray bank");
+    assert!(out.naga_validated);
+    assert_wgsl_roundtrips(&out.wgsl);
+    assert!(
+        !out.bindings.iter().any(|b| matches!(
+            b.source,
+            Some(WgslBindingSource::LaneIndexedResourceHeap(_))
+        )),
+        "lane_indexed CubeArray must be banked: {:?}",
+        out.bindings
+    );
+    let lut = out
+        .bindings
+        .iter()
+        .find(|b| b.source == Some(WgslBindingSource::TexBankLut(TexBankKind::CubeArray)))
+        .expect("expected CubeArray LUT");
+    assert_eq!(lut.name, "pg6_cubearr_lut");
+    let slots: Vec<u32> = out
+        .bindings
+        .iter()
+        .filter_map(|b| match b.source {
+            Some(WgslBindingSource::TexBankSlot {
+                kind: TexBankKind::CubeArray,
+                slot,
+            }) => {
+                assert_eq!(b.kind, "texture_cube_array");
+                assert_eq!(b.view_dimension, Some("cube-array"));
+                Some(slot)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(slots, vec![0, 1, 2, 3]);
+    assert!(out.wgsl.contains("fn pg6_tb_ca_sl("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("fn pg6_tb_ca_dims("), "WGSL:\n{}", out.wgsl);
+}
+
+#[test]
+fn tex_bank_prunes_dead_static_textures_before_computing_k() {
+    // 1 live static texture + 1 live lane-indexed 2D texture + 40 CFG-unreachable static textures
+    // skipped over by an unconditional `s_branch`. Without Fix C, 41 static textures would squeeze
+    // TexBank to K = 48 - 41 = 7; with Fix C, dead textures are excluded so TexBank gets full K = 16.
+    let mut code = Vec::new();
+    // Static sampler s[20:23] (ssamp = 5).
+    push_s_load_dwordx4_imm(&mut code, 20, 4, 0);
+    // Live static texture T# s[16:23] (srsrc = 4) -> sample into v4.
+    push_s_load_dwordx8_imm(&mut code, 16, 4, 32);
+    push_mimg(&mut code, 0x24, 0xF, 1, 4, 0, 4, 5);
+    // Unconditional s_branch jumping over 40 dead static texture fetches + samples.
+    // Each dead entry = s_load_dwordx8 (2 dwords) + mimg (2 dwords) = 4 dwords -> 40 * 4 = 160 dwords.
+    push_s_branch(&mut code, 160);
+    for i in 0..40u32 {
+        push_s_load_dwordx8_imm(&mut code, 24, 4, 64 + i * 32);
+        push_mimg(&mut code, 0x24, 0xF, 1, 8, 0, 6, 5);
+    }
+    // Live lane-indexed 2D texture T# s[24:31] (srsrc = 6).
+    push_v_readfirstlane(&mut code, 10, 0);
+    push_sop2(&mut code, 0x1E, 11, 10, 0x85);
+    push_s_load_dwordx8_soff(&mut code, 24, 3, 11);
+    push_mimg(&mut code, 0x24, 0xF, 1, 8, 0, 6, 5);
+    push_exp_mrt0_done(&mut code, 4, 5, 8, 9);
+    push_endpgm(&mut code);
+
+    let out = translate_rdna2_to_wgsl(&code, &frag_opts()).expect("translate dead-prune test");
+    assert!(out.naga_validated);
+    assert_wgsl_roundtrips(&out.wgsl);
+    let k_2d = out
+        .bindings
+        .iter()
+        .filter(|b| {
+            matches!(
+                b.source,
+                Some(WgslBindingSource::TexBankSlot {
+                    kind: TexBankKind::Tex2d,
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(k_2d, 16, "dead static textures must not squeeze TexBank K below 16");
+}
+
+#[test]
+fn tex_bank_routes_index_chain_to_gpu_bank_when_stage_has_active_tex_bank() {
+    // Stage with BOTH a lane-indexed 2D texture AND a CBV-chained `IndexChain` 2D texture:
+    // Fix D routes the IndexChain lookup through GPU-side TexBank (reading the CBV chain in WGSL
+    // and looking up `pg6_tex2d_lut`), eliminating CPU-side IndexChain failures & slot bloat.
+    let mut code = Vec::new();
+    // Static sampler s[20:23] (ssamp = 5) + two CBVs s[24:27] (sbase=12) and s[28:31] (sbase=14).
+    push_s_load_dwordx4_imm(&mut code, 20, 4, 0x80);
+    push_s_load_dwordx4_imm(&mut code, 24, 4, 0x40);
+    push_s_load_dwordx4_imm(&mut code, 28, 4, 0x60);
+    // 1. IndexChain lookup: s0 = CB0[0x10]; s1 = CB1[s0]; s1 = (s1 + 3) << 5; s_load_dwordx8 s[32:39], heap(s[6:7]), s1.
+    // (Adding an extra ALU op ensures this becomes `ResourceKey::IndexChain` rather than simple `Cbv2IndexedResourceHeap`.)
+    push_s_buffer_load_dword_imm(&mut code, 0, 12, 0x10);
+    let w0 = (0b1111_01u32 << 26) | (0x08u32 << 18) | (1u32 << 6) | 14u32;
+    let w1 = 0u32 << 25; // soffset = s0
+    push_u32(&mut code, w0);
+    push_u32(&mut code, w1);
+    push_sop2(&mut code, 0x00, 1, 1, 0x83); // s_add_u32 s1, s1, 3
+    push_sop2(&mut code, 0x1E, 1, 1, 0x85); // s_lshl_b32 s1, s1, 5
+    push_s_load_dwordx8_soff(&mut code, 32, 3, 1);
+    push_mimg(&mut code, 0x24, 0xF, 1, 4, 0, 8, 5);
+    // 2. Lane-indexed lookup: v0 (varying via v_add_u32 with s0) -> s2 -> s3 = s2 << 5; s_load_dwordx8 s[40:47], heap(s[6:7]), s3.
+    push_v_readfirstlane(&mut code, 2, 0);
+    push_sop2(&mut code, 0x00, 2, 2, 0); // s_add_u32 s2, s2, s0 (prevents constant folding to 0u)
+    push_sop2(&mut code, 0x1E, 3, 2, 0x85);
+    push_s_load_dwordx8_soff(&mut code, 40, 3, 3);
+    push_mimg(&mut code, 0x24, 0xF, 1, 8, 0, 10, 5);
+    push_exp_mrt0_done(&mut code, 4, 5, 8, 9);
+    push_endpgm(&mut code);
+
+    let out = translate_rdna2_to_wgsl(&code, &frag_opts()).expect("translate GPU index_chain bank");
+    assert!(out.naga_validated);
+    assert_wgsl_roundtrips(&out.wgsl);
+    assert!(
+        !out.bindings
+            .iter()
+            .any(|b| matches!(b.source, Some(WgslBindingSource::IndexChain(_)))),
+        "IndexChain should route through GPU-side TexBank when Tex2d bank is active: {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.source == Some(WgslBindingSource::TexBankLut(TexBankKind::Tex2d))
+    }));
+    // Both s[32:39] (srsrc 8) and s[40:47] (srsrc 10) must call the GPU TexBank helper!
+    assert_eq!(
+        out.wgsl.matches("pg6_tb_2d_sl(").count(),
+        2,
+        "expected both IndexChain and lane-indexed MIMG sites to call pg6_tb_2d_sl:\n{}",
+        out.wgsl
+    );
 }

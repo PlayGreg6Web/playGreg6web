@@ -1087,10 +1087,10 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
         if (src.o.size() != 1)
             fail("tex_bank_lut source cannot be combined with other binding source fields", path);
         const Json* v = src.get("tex_bank_lut");
-        const uint8_t bk = !is_str(v) ? 0u : v->s == "2d" ? 1u : v->s == "2d-array" ? 2u : v->s == "sampler" ? 3u : v->s == "comparison-sampler" ? 4u : v->s == "depth-2d-array" ? 5u : 0u;
-        if (bk == 0u) fail("tex_bank_lut must be \"2d\", \"2d-array\", \"depth-2d-array\", \"sampler\", or \"comparison-sampler\"", path + ".tex_bank_lut");
-        if (!binding_kind.empty() && binding_kind != "read_only_storage")
-            fail("tex_bank_lut must stand alone on read_only_storage", path);
+        const uint8_t bk = !is_str(v) ? 0u : v->s == "2d" ? 1u : v->s == "2d-array" ? 2u : v->s == "sampler" ? 3u : v->s == "comparison-sampler" ? 4u : v->s == "depth-2d-array" ? 5u : v->s == "cube-array" ? 6u : 0u;
+        if (bk == 0u) fail("tex_bank_lut must be \"2d\", \"2d-array\", \"depth-2d-array\", \"cube-array\", \"sampler\", or \"comparison-sampler\"", path + ".tex_bank_lut");
+        if (!binding_kind.empty() && binding_kind != "read_only_storage" && binding_kind != "uniform")
+            fail("tex_bank_lut must stand alone on read_only_storage or uniform", path);
         SourceInfo si{K::TexBankLut};
         si.tex_bank_kind = bk;
         return si;
@@ -1102,8 +1102,8 @@ inline SourceInfo parse_binding_source(const Json& src, const std::string& path,
         const std::string tp = path + ".tex_bank_slot";
         if (!obj || !obj->is_obj()) fail("tex_bank_slot must be an object", tp);
         const Json* kv = obj->get("kind");
-        const uint8_t bk = !is_str(kv) ? 0u : kv->s == "2d" ? 1u : kv->s == "2d-array" ? 2u : kv->s == "sampler" ? 3u : kv->s == "comparison-sampler" ? 4u : kv->s == "depth-2d-array" ? 5u : 0u;
-        if (bk == 0u) fail("tex_bank_slot.kind must be \"2d\", \"2d-array\", \"depth-2d-array\", \"sampler\", or \"comparison-sampler\"", tp + ".kind");
+        const uint8_t bk = !is_str(kv) ? 0u : kv->s == "2d" ? 1u : kv->s == "2d-array" ? 2u : kv->s == "sampler" ? 3u : kv->s == "comparison-sampler" ? 4u : kv->s == "depth-2d-array" ? 5u : kv->s == "cube-array" ? 6u : 0u;
+        if (bk == 0u) fail("tex_bank_slot.kind must be \"2d\", \"2d-array\", \"depth-2d-array\", \"cube-array\", \"sampler\", or \"comparison-sampler\"", tp + ".kind");
         const Json* sv = obj->get("slot");
         const uint32_t max_s = (bk == 3u || bk == 4u) ? 16u : 64u;
         if (!is_u32_int(sv) || as_u32(sv) >= max_s) fail("tex_bank_slot.slot out of range", tp + ".slot");
@@ -1429,10 +1429,10 @@ inline void parse_single_sidecar_stage_into(
             if (sb.kind != "uniform")
                 fail("an sbuf_stride_table binding must have kind \"uniform\"", bp + ".kind");
         } else if (si.kind == SourceInfo::Kind::TexBankLut) {
-            if (sb.kind != "read_only_storage")
-                fail("a tex_bank_lut binding must have kind \"read_only_storage\"", bp + ".kind");
+            if (sb.kind != "read_only_storage" && sb.kind != "uniform")
+                fail("a tex_bank_lut binding must have kind \"read_only_storage\" or \"uniform\"", bp + ".kind");
         } else if (si.kind == SourceInfo::Kind::TexBankSlot) {
-            const bool want_tex = si.tex_bank_kind == 1u || si.tex_bank_kind == 2u || si.tex_bank_kind == 5u;
+            const bool want_tex = si.tex_bank_kind == 1u || si.tex_bank_kind == 2u || si.tex_bank_kind == 5u || si.tex_bank_kind == 6u;
             const bool want_samp = si.tex_bank_kind == 3u;
             const bool want_csamp = si.tex_bank_kind == 4u;
             if ((want_tex && sb.kind != "texture") || (want_samp && sb.kind != "sampler") ||

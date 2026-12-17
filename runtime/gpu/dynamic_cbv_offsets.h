@@ -100,7 +100,7 @@ inline void promote_layout_dynamic_buffers(GroupVec& groups,
                    b.entry.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform) &&
                    b.entry.binding_array_size == 0u &&
                    (b.entry.flags & GpuBindGroupLayoutEntryFlags::HasDynamicOffset) == 0u &&
-                   !b.join.root_constants && !b.join.sbuf_stride_table;
+                   !b.join.root_constants && !b.join.sbuf_stride_table && !b.join.cube_array_lut;
         };
 
         auto promote_cbv_pass = [&](bool direct_only) {
@@ -137,7 +137,7 @@ inline void promote_layout_dynamic_buffers(GroupVec& groups,
                    b.entry.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage) &&
                    b.entry.binding_array_size == 0u &&
                    (b.entry.flags & GpuBindGroupLayoutEntryFlags::HasDynamicOffset) == 0u &&
-                   !b.join.root_constants && !b.join.sbuf_stride_table;
+                   !b.join.root_constants && !b.join.sbuf_stride_table && !b.join.cube_array_lut;
         };
 
         auto promote_storage_pass = [&](bool table_or_heap_only) {

@@ -3,18 +3,36 @@
 //! Emits at most one WGSL helper per used `(bank_kind, op_signature)` and composes BOTH-banked
 //! `(texture + sampler)` calls as an `O(K_t + K_s)` two-level switch.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
 use naga::{
-    BinaryOperator, Block, DerivativeAxis, DerivativeControl, Expression, Function,
-    FunctionArgument, FunctionResult, GlobalVariable, Handle, ImageClass, ImageDimension,
-    ImageQuery, Literal, MathFunction, Range, SampleLevel, Scalar, ScalarKind, Span, Statement,
-    SwitchCase, SwitchValue, SwizzleComponent, Type, TypeInner, VectorSize,
+    AddressSpace, ArraySize, BinaryOperator, Block, DerivativeAxis, DerivativeControl, Expression,
+    Function, FunctionArgument, FunctionResult, GlobalVariable, Handle, ImageClass, ImageDimension,
+    ImageQuery, Literal, MathFunction, MemoryDecorations, Range, ResourceBinding, SampleLevel,
+    Scalar, ScalarKind, Span, Statement, StorageAccess, SwitchCase, SwitchValue, SwizzleComponent,
+    Type, TypeInner, VectorSize,
 };
 
+use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
+use crate::rdna2_cfg::ControlFlowGraph;
 use crate::reflect::TexBankKind;
 
 use super::ir_state::{IrEmitter, insert_type};
-use super::isa_helpers::{ResourceKey, TexDim};
+use super::isa_helpers::{ProgramPlan, ResourceKey, StorageDispatch, TexDim, mimg_addr_layout};
 use super::tex_bank_heap::{BankOp, TexBankHelperKey, tex_dim_ord};
+use super::types::{WgslBindingInfo, WgslBindingSource};
+
+/// Maximum uniform buffers allowed per shader stage (WebGPU / Dawn `maxUniformBuffersPerShaderStage = 12`).
+pub(super) const MAX_STAGE_UNIFORM_BUFFERS: usize = 12;
+
+/// Number of `vec4<u32>` entries in a UBO-backed texture bank LUT (`4096 * 16 = 65,536` bytes =
+/// WebGPU `maxUniformBufferBindingSize`, covering `16,384` descriptor-heap slots).
+pub(super) const UBO_LUT_TEX_VEC4S: u32 = 4096;
+
+/// Number of `vec4<u32>` entries in a UBO-backed sampler bank LUT (`512 * 16 = 8,192` bytes,
+/// covering `2,048` sampler-heap slots = runtime `kMaxScannedSamplerSlots`).
+pub(super) const UBO_LUT_SAMP_VEC4S: u32 = 512;
 
 struct FnBuild {
     func: Function,
@@ -75,15 +93,72 @@ impl FnBuild {
         res
     }
 
-    /// Emit `if (slot >= arrayLength(&lut)) { return zero; } let bs = lut[slot];` and return `bs`.
+    /// Emit bounds-checked LUT lookup into `bs`.
+    /// - Storage LUT (`lut_ubo_elems == None`): `if (slot >= arrayLength(&lut)) { return zero; } let bs = lut[slot];`
+    /// - Uniform LUT (`lut_ubo_elems == Some(n)`): `if (slot >= n) { return zero; } let bs = lut[slot >> 2u][slot & 3u];`
     fn emit_lut_lookup(
         &mut self,
         slot_arg: Handle<Expression>,
         lut_global: Handle<GlobalVariable>,
+        lut_ubo_elems: Option<u32>,
         zero_ret: Handle<Expression>,
         block: &mut Block,
     ) -> Handle<Expression> {
         let lut_ptr = self.raw(Expression::GlobalVariable(lut_global));
+        if let Some(n_elems) = lut_ubo_elems {
+            let max_elems = self.raw(Expression::Literal(Literal::U32(n_elems)));
+            let oob = self.emit(
+                Expression::Binary {
+                    op: BinaryOperator::GreaterEqual,
+                    left: slot_arg,
+                    right: max_elems,
+                },
+                block,
+            );
+            let mut accept = Block::new();
+            accept.push(Statement::Return { value: Some(zero_ret) }, Span::UNDEFINED);
+            block.push(
+                Statement::If {
+                    condition: oob,
+                    accept,
+                    reject: Block::new(),
+                },
+                Span::UNDEFINED,
+            );
+            let two = self.raw(Expression::Literal(Literal::U32(2)));
+            let three = self.raw(Expression::Literal(Literal::U32(3)));
+            let vec_idx = self.emit(
+                Expression::Binary {
+                    op: BinaryOperator::ShiftRight,
+                    left: slot_arg,
+                    right: two,
+                },
+                block,
+            );
+            let comp_idx = self.emit(
+                Expression::Binary {
+                    op: BinaryOperator::And,
+                    left: slot_arg,
+                    right: three,
+                },
+                block,
+            );
+            let vec_ptr = self.emit(
+                Expression::Access {
+                    base: lut_ptr,
+                    index: vec_idx,
+                },
+                block,
+            );
+            let vec_val = self.emit(Expression::Load { pointer: vec_ptr }, block);
+            return self.emit(
+                Expression::Access {
+                    base: vec_val,
+                    index: comp_idx,
+                },
+                block,
+            );
+        }
         let lut_len = self.emit(Expression::ArrayLength(lut_ptr), block);
         let oob = self.emit(
             Expression::Binary {
@@ -415,18 +490,26 @@ impl IrEmitter {
         if let Some(&f) = self.tex_bank_heap.as_ref().and_then(|p| p.helpers.get(&key)) {
             return Some(f);
         }
-        let (lut_global, slot_globals) = {
+        let (lut_global, lut_ubo_elems, slot_globals) = {
             let set = self.tex_bank_heap.as_ref()?.banks.get(&bank)?;
-            (set.lut_global, set.slot_globals.clone())
+            (set.lut_global, set.lut_ubo_elems, set.slot_globals.clone())
         };
-        let is_array = matches!(bank, TexBankKind::Tex2dArray | TexBankKind::Depth2dArray);
+        let is_cube_arr = bank == TexBankKind::CubeArray;
+        if is_cube_arr && op == BankOp::Load {
+            return None;
+        }
+        let is_array = matches!(
+            bank,
+            TexBankKind::Tex2dArray | TexBankKind::Depth2dArray | TexBankKind::CubeArray
+        );
         let is_depth = bank == TexBankKind::Depth2dArray;
         let (u32_ty, i32_ty, f32_ty) = (self.types.u32_ty, self.types.i32_ty, self.types.f32_ty);
-        let (vec2_f32_ty, vec2_i32_ty, vec4_f32_ty) = (
-            self.types.vec2_f32_ty,
-            self.types.vec2_i32_ty,
-            self.types.vec4_f32_ty,
-        );
+        let coord_f32_ty = if is_cube_arr {
+            self.types.vec3_f32_ty
+        } else {
+            self.types.vec2_f32_ty
+        };
+        let (vec2_i32_ty, vec4_f32_ty) = (self.types.vec2_i32_ty, self.types.vec4_f32_ty);
         let vec4_u32_ty = self.get_or_insert_vec4_u32_ty();
         let samp_ty = self.get_or_insert_sampler_ty(matches!(
             op,
@@ -452,7 +535,7 @@ impl IrEmitter {
                 if is_depth { f32_ty } else { vec4_f32_ty }
             }
             BankOp::SampleLevel => {
-                args.push(("uv", vec2_f32_ty));
+                args.push(("uv", coord_f32_ty));
                 if is_array {
                     args.push(("layer", i32_ty));
                 }
@@ -460,23 +543,23 @@ impl IrEmitter {
                 vec4_f32_ty
             }
             BankOp::SampleGrad => {
-                args.push(("uv", vec2_f32_ty));
+                args.push(("uv", coord_f32_ty));
                 if is_array {
                     args.push(("layer", i32_ty));
                 }
-                args.push(("ddx", vec2_f32_ty));
-                args.push(("ddy", vec2_f32_ty));
+                args.push(("ddx", coord_f32_ty));
+                args.push(("ddy", coord_f32_ty));
                 vec4_f32_ty
             }
             BankOp::Gather(_) => {
-                args.push(("uv", vec2_f32_ty));
+                args.push(("uv", coord_f32_ty));
                 if is_array {
                     args.push(("layer", i32_ty));
                 }
                 vec4_f32_ty
             }
             BankOp::SampleCompareAuto | BankOp::SampleCompareLevel => {
-                args.push(("uv", vec2_f32_ty));
+                args.push(("uv", coord_f32_ty));
                 if is_array {
                     args.push(("layer", i32_ty));
                 }
@@ -484,7 +567,7 @@ impl IrEmitter {
                 f32_ty
             }
             BankOp::GatherCompare => {
-                args.push(("uv", vec2_f32_ty));
+                args.push(("uv", coord_f32_ty));
                 if is_array {
                     args.push(("layer", i32_ty));
                 }
@@ -530,7 +613,7 @@ impl IrEmitter {
 
         let zero_ret = fb.raw(Expression::ZeroValue(ret_ty));
         let mut root = Block::new();
-        let bs = fb.emit_lut_lookup(slot_arg, lut_global, zero_ret, &mut root);
+        let bs = fb.emit_lut_lookup(slot_arg, lut_global, lut_ubo_elems, zero_ret, &mut root);
 
         let mut cases = Vec::with_capacity(slot_globals.len() + 1);
         for (s, &g) in slot_globals.iter().enumerate() {
@@ -588,9 +671,9 @@ impl IrEmitter {
         if let Some(&f) = self.tex_bank_heap.as_ref().and_then(|p| p.helpers.get(&key)) {
             return Some(f);
         }
-        let (lut_global, slot_globals) = {
+        let (lut_global, lut_ubo_elems, slot_globals) = {
             let set = self.tex_bank_heap.as_ref()?.banks.get(&samp_bank)?;
-            (set.lut_global, set.slot_globals.clone())
+            (set.lut_global, set.lut_ubo_elems, set.slot_globals.clone())
         };
         let is_array = matches!(tex_dim, TexDim::D2Array | TexDim::CubeArray);
         let coord_ty = match tex_dim {
@@ -662,7 +745,7 @@ impl IrEmitter {
 
         let zero_ret = fb.raw(Expression::ZeroValue(ret_ty));
         let mut root = Block::new();
-        let ss = fb.emit_lut_lookup(slot_arg, lut_global, zero_ret, &mut root);
+        let ss = fb.emit_lut_lookup(slot_arg, lut_global, lut_ubo_elems, zero_ret, &mut root);
 
         let mut cases = Vec::with_capacity(slot_globals.len() + 1);
         for (s, &g) in slot_globals.iter().enumerate() {
@@ -721,21 +804,28 @@ impl IrEmitter {
             return Some(f);
         }
         let inner_fn = self.get_or_build_tex_only_helper(tex_bank, op)?;
-        let (samp_lut, samp_slots) = {
+        let (samp_lut, samp_lut_ubo_elems, samp_slots) = {
             let set = self.tex_bank_heap.as_ref()?.banks.get(&samp_bank)?;
-            (set.lut_global, set.slot_globals.clone())
+            (set.lut_global, set.lut_ubo_elems, set.slot_globals.clone())
         };
-        let is_array = matches!(tex_bank, TexBankKind::Tex2dArray | TexBankKind::Depth2dArray);
-        let (u32_ty, i32_ty, f32_ty, vec2_f32_ty, vec4_f32_ty) = (
+        let is_array = matches!(
+            tex_bank,
+            TexBankKind::Tex2dArray | TexBankKind::Depth2dArray | TexBankKind::CubeArray
+        );
+        let coord_f32_ty = if tex_bank == TexBankKind::CubeArray {
+            self.types.vec3_f32_ty
+        } else {
+            self.types.vec2_f32_ty
+        };
+        let (u32_ty, i32_ty, f32_ty, vec4_f32_ty) = (
             self.types.u32_ty,
             self.types.i32_ty,
             self.types.f32_ty,
-            self.types.vec2_f32_ty,
             self.types.vec4_f32_ty,
         );
 
         let mut args: Vec<(&str, Handle<Type>)> =
-            vec![("tslot", u32_ty), ("sslot", u32_ty), ("uv", vec2_f32_ty)];
+            vec![("tslot", u32_ty), ("sslot", u32_ty), ("uv", coord_f32_ty)];
         if is_array {
             args.push(("layer", i32_ty));
         }
@@ -745,8 +835,8 @@ impl IrEmitter {
                 vec4_f32_ty
             }
             BankOp::SampleGrad => {
-                args.push(("ddx", vec2_f32_ty));
-                args.push(("ddy", vec2_f32_ty));
+                args.push(("ddx", coord_f32_ty));
+                args.push(("ddy", coord_f32_ty));
                 vec4_f32_ty
             }
             BankOp::Gather(_) => vec4_f32_ty,
@@ -780,7 +870,7 @@ impl IrEmitter {
 
         let zero_ret = fb.raw(Expression::ZeroValue(ret_ty));
         let mut root = Block::new();
-        let ss = fb.emit_lut_lookup(sslot_arg, samp_lut, zero_ret, &mut root);
+        let ss = fb.emit_lut_lookup(sslot_arg, samp_lut, samp_lut_ubo_elems, zero_ret, &mut root);
 
         let mut cases = Vec::with_capacity(samp_slots.len() + 1);
         for (s, &sg) in samp_slots.iter().enumerate() {
@@ -892,4 +982,504 @@ impl IrEmitter {
         args.extend(extra);
         Some(self.call_tex_bank_helper(f, args))
     }
+}
+
+/// Emits a TexBank LUT global variable and pushes its `WgslBindingInfo`.
+/// - `use_ubo == false`: `var<storage, read> pg6_*_lut: array<u32>;` (`lut_ubo_elems = None`).
+/// - `use_ubo == true`: `var<uniform> pg6_*_lut: array<vec4<u32>, N>;` (`lut_ubo_elems = Some(N * 4)`),
+///   using a uniform buffer slot instead of a storage buffer slot (16-byte uniform stride compliant).
+pub(super) fn emit_bank_lut_global(
+    emitter: &mut IrEmitter,
+    kind: TexBankKind,
+    lut_binding: u32,
+    use_ubo: bool,
+) -> (Handle<GlobalVariable>, Option<u32>) {
+    let lut_name = kind.lut_name();
+    if use_ubo {
+        let vec4_count = if kind.is_sampler() {
+            UBO_LUT_SAMP_VEC4S
+        } else {
+            UBO_LUT_TEX_VEC4S
+        };
+        let vec4_u32_ty = emitter.get_or_insert_vec4_u32_ty();
+        let ubo_arr_ty = insert_type(
+            &mut emitter.module,
+            None,
+            TypeInner::Array {
+                base: vec4_u32_ty,
+                size: ArraySize::Constant(NonZeroU32::new(vec4_count).unwrap()),
+                stride: 16,
+            },
+        );
+        let lut_global = emitter.module.global_variables.append(
+            GlobalVariable {
+                name: Some(lut_name.to_string()),
+                space: AddressSpace::Uniform,
+                binding: Some(ResourceBinding {
+                    group: 0,
+                    binding: lut_binding,
+                }),
+                ty: ubo_arr_ty,
+                init: None,
+                memory_decorations: MemoryDecorations::empty(),
+            },
+            Span::UNDEFINED,
+        );
+        emitter.emitted_bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: lut_binding,
+            kind: "uniform",
+            name: lut_name.to_string(),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(vec4_count.saturating_mul(16)),
+            highest_vec4_offset: Some(vec4_count.saturating_sub(1)),
+            source: Some(WgslBindingSource::TexBankLut(kind)),
+            unresolved_reason: None,
+            sample_type: None,
+        });
+        (lut_global, Some(vec4_count.saturating_mul(4)))
+    } else {
+        let u32_arr_ty = insert_type(
+            &mut emitter.module,
+            None,
+            TypeInner::Array {
+                base: emitter.types.u32_ty,
+                size: ArraySize::Dynamic,
+                stride: 4,
+            },
+        );
+        let lut_global = emitter.module.global_variables.append(
+            GlobalVariable {
+                name: Some(lut_name.to_string()),
+                space: AddressSpace::Storage {
+                    access: StorageAccess::LOAD,
+                },
+                binding: Some(ResourceBinding {
+                    group: 0,
+                    binding: lut_binding,
+                }),
+                ty: u32_arr_ty,
+                init: None,
+                memory_decorations: MemoryDecorations::empty(),
+            },
+            Span::UNDEFINED,
+        );
+        emitter.emitted_bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: lut_binding,
+            kind: "read-only-storage",
+            name: lut_name.to_string(),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(4),
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::TexBankLut(kind)),
+            unresolved_reason: None,
+            sample_type: None,
+        });
+        (lut_global, None)
+    }
+}
+
+/// Computes available `(storage_luts, ubo_luts)` for TexBank LUT allocation.
+/// When storage buffer slots are exhausted (`avail_storage == 0`, e.g. 16-SB deferred-lighting
+/// giants), falls back cleanly to uniform buffer slots (`maxUniformBuffersPerShaderStage = 12`).
+pub(super) fn compute_lut_budgets(
+    emitted_bindings: &[WgslBindingInfo],
+    max_stage_storage_buffers: usize,
+) -> (usize, usize) {
+    let existing_storage = emitted_bindings
+        .iter()
+        .filter(|b| matches!(b.kind, "storage" | "read-only-storage"))
+        .count();
+    let writable_storage = emitted_bindings
+        .iter()
+        .filter(|b| b.kind == "storage")
+        .count();
+    let existing_uniform = emitted_bindings
+        .iter()
+        .filter(|b| b.kind == "uniform")
+        .count();
+    let pinned_uniform = emitted_bindings
+        .iter()
+        .filter(|b| {
+            b.kind == "uniform"
+                && matches!(
+                    b.source,
+                    Some(
+                        WgslBindingSource::RootConstants { .. }
+                            | WgslBindingSource::SbufStrideTable
+                            | WgslBindingSource::TexBankLut(_)
+                    )
+                )
+        })
+        .count();
+    let avail_storage = max_stage_storage_buffers.saturating_sub(existing_storage);
+    // When `writable_storage + 1 < 16`, post-opt `ro_pack` can pack excess `Rdna2Cbv` uniform
+    // buffers into `pg6_ro_pack`, so only pinned uniforms permanently occupy the 12 UBO slots.
+    // Otherwise (15-16 writable storage buffers leave no slot for `ro_pack`), only currently
+    // free uniform slots are available.
+    let avail_ubo = if writable_storage + 1 < max_stage_storage_buffers {
+        MAX_STAGE_UNIFORM_BUFFERS.saturating_sub(pinned_uniform)
+    } else {
+        MAX_STAGE_UNIFORM_BUFFERS.saturating_sub(existing_uniform)
+    };
+    (avail_storage, avail_ubo)
+}
+
+/// Computes a per-instruction CFG reachability mask over `active`.
+pub(super) fn compute_cfg_reachable(active: &[Rdna2Instruction]) -> Vec<bool> {
+    let mut reachable = vec![false; active.len()];
+    let cfg = ControlFlowGraph::from_instructions(active);
+    let Some(entry) = cfg.entry() else {
+        return reachable;
+    };
+    let mut visited = vec![false; cfg.blocks.len()];
+    let mut stack = vec![entry];
+    visited[entry] = true;
+    while let Some(bid) = stack.pop() {
+        let block = &cfg.blocks[bid];
+        if block.synthetic_exit {
+            continue;
+        }
+        for i in block.instr_range.clone() {
+            if let Some(slot) = reachable.get_mut(i) {
+                *slot = true;
+            }
+        }
+        for succ in block.terminator.successors() {
+            if let Some(v) = visited.get_mut(succ)
+                && !*v
+            {
+                *v = true;
+                stack.push(succ);
+            }
+        }
+    }
+    reachable
+}
+
+/// Live (CFG-reachable, non-noop) texture and sampler resource keys referenced by `active`.
+pub(super) struct LiveTexSampSets {
+    pub(super) tex: BTreeSet<ResourceKey>,
+    pub(super) cmp_tex: BTreeSet<ResourceKey>,
+    pub(super) samp: BTreeSet<ResourceKey>,
+    pub(super) cmp_samp: BTreeSet<ResourceKey>,
+}
+
+fn push_dispatch_keys(disp: &StorageDispatch, out: &mut BTreeSet<ResourceKey>) {
+    match disp {
+        StorageDispatch::TwoWayChoice { keys, .. } => out.extend(keys.iter().copied()),
+        StorageDispatch::BoundedIndexed { keys, .. } => out.extend(keys.iter().copied()),
+    }
+}
+
+/// Collects CFG-reachable live sampled-texture and sampler keys, excluding dead/unreachable
+/// `dead_tex_dims` and `dmask == 0` no-op MIMG sites.
+pub(super) fn collect_live_tex_and_samp_sets(
+    plan: &ProgramPlan,
+    active: &[Rdna2Instruction],
+    reachable: &[bool],
+) -> LiveTexSampSets {
+    let mut out = LiveTexSampSets {
+        tex: BTreeSet::new(),
+        cmp_tex: BTreeSet::new(),
+        samp: BTreeSet::new(),
+        cmp_samp: BTreeSet::new(),
+    };
+    for (idx, inst) in active.iter().enumerate() {
+        if !reachable.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Rdna2Detail::Mimg {
+            op,
+            dmask,
+            srsrc,
+            ssamp,
+            ..
+        } = inst.detail
+        else {
+            continue;
+        };
+        if op == 0x0E {
+            if (dmask & 0xF) == 0 {
+                continue;
+            }
+            if let Some(d) = plan.inst_tex_dispatches.get(&idx) {
+                push_dispatch_keys(d, &mut out.tex);
+            } else {
+                let k = plan
+                    .inst_tex_keys
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(ResourceKey::RawSlot(srsrc));
+                out.tex.insert(k);
+            }
+            continue;
+        }
+        let Some(layout) = mimg_addr_layout(op) else {
+            continue;
+        };
+        if layout.is_store || layout.is_atomic {
+            continue;
+        }
+        if (dmask & 0xF) == 0 && !layout.is_gather4 && !layout.is_get_lod {
+            continue;
+        }
+        let is_cmp = layout.compare_off.is_some();
+        if let Some(d) = plan.inst_tex_dispatches.get(&idx) {
+            push_dispatch_keys(d, &mut out.tex);
+            if is_cmp {
+                push_dispatch_keys(d, &mut out.cmp_tex);
+            }
+        } else {
+            let k = plan
+                .inst_tex_keys
+                .get(&idx)
+                .copied()
+                .unwrap_or(ResourceKey::RawSlot(srsrc));
+            out.tex.insert(k);
+            if is_cmp {
+                out.cmp_tex.insert(k);
+            }
+        }
+        if !layout.is_load {
+            if let Some(d) = plan.inst_samp_dispatches.get(&idx) {
+                push_dispatch_keys(d, &mut out.samp);
+                if is_cmp {
+                    push_dispatch_keys(d, &mut out.cmp_samp);
+                }
+            } else {
+                let k = plan
+                    .inst_samp_keys
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or(ResourceKey::RawSlot(ssamp));
+                out.samp.insert(k);
+                if is_cmp {
+                    out.cmp_samp.insert(k);
+                }
+            }
+        }
+    }
+    for (&smem_idx, defs) in &plan.tsharp_dims.defs {
+        if !reachable.get(smem_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        for &(_, key, is_storage) in defs {
+            if !is_storage {
+                out.tex.insert(key);
+            }
+        }
+    }
+    out
+}
+
+/// Counts live (CFG-reachable, non-banked) sampled texture and sampler bindings so dead/unreferenced
+/// static bindings are excluded before computing adaptive TexBank `K` headroom.
+pub(super) fn count_live_non_banked_slots(
+    plan: &ProgramPlan,
+    live: &LiveTexSampSets,
+    cand_tex: &BTreeMap<ResourceKey, (Option<TexBankKind>, Option<TexBankKind>)>,
+    cand_samp: &BTreeMap<ResourceKey, (Option<TexBankKind>, Option<TexBankKind>)>,
+) -> (usize, usize) {
+    let mut live_tex_slots = 0usize;
+    for &key in &plan.tex_slots {
+        if cand_tex.contains_key(&key) || !live.tex.contains(&key) {
+            continue;
+        }
+        live_tex_slots += 1;
+        let raw_dim = plan.tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
+        let is_depth = plan.tex_is_depth.contains(&key) && raw_dim.supports_depth();
+        if !is_depth
+            && plan.tex_compare_split.contains(&key)
+            && raw_dim.supports_depth()
+            && live.cmp_tex.contains(&key)
+        {
+            live_tex_slots += 1;
+        }
+    }
+    let mut live_samp_slots = 0usize;
+    for &key in &plan.samp_slots {
+        if cand_samp.contains_key(&key) || !live.samp.contains(&key) {
+            continue;
+        }
+        live_samp_slots += 1;
+        let is_cmp = plan.samp_is_comparison.contains(&key);
+        if !is_cmp && plan.samp_compare_split.contains(&key) && live.cmp_samp.contains(&key) {
+            live_samp_slots += 1;
+        }
+    }
+    (live_tex_slots, live_samp_slots)
+}
+
+/// Returns `true` when every CFG-reachable MIMG site using `key` loads its T# via a suppressed
+/// `s_load_dwordx8` with a dynamic `soffset` (`<= 105` or `m0 == 124`), so GPU-side TexBank
+/// `record_tex_bank_desc_fetch` captures its exact heap slot index.
+pub(super) fn index_chain_uses_dynamic_soffset(
+    plan: &ProgramPlan,
+    active: &[Rdna2Instruction],
+    reachable: &[bool],
+    key: ResourceKey,
+) -> bool {
+    let mut branch_targets = vec![false; active.len()];
+    for inst in active {
+        if let Rdna2Detail::Sopp {
+            branch_target: Some(t),
+            ..
+        } = inst.detail
+            && let Ok(tu) = usize::try_from(t)
+            && let Ok(ti) = active.binary_search_by_key(&tu, |ins| ins.offset)
+        {
+            branch_targets[ti] = true;
+        }
+    }
+    let mut saw_mimg = false;
+    let mut srsrcs = BTreeSet::new();
+    for (idx, inst) in active.iter().enumerate() {
+        if !reachable.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if plan.inst_tex_keys.get(&idx) != Some(&key) {
+            continue;
+        }
+        let Rdna2Detail::Mimg { srsrc, .. } = inst.detail else {
+            continue;
+        };
+        saw_mimg = true;
+        srsrcs.insert(srsrc);
+        // Walk backwards within the same basic block (stopping at block-entry branch targets or
+        // terminator branches) for the nearest defining `s_load_dwordx8`.
+        let mut found_in_block = false;
+        let mut p = idx;
+        while p > 0 && !branch_targets[p] {
+            p -= 1;
+            match active[p].detail {
+                Rdna2Detail::Sopp { op, .. }
+                    if matches!(op, 0x01 | 0x02 | 0x04..=0x09 | 0x17..=0x1F) =>
+                {
+                    break;
+                }
+                Rdna2Detail::Smem {
+                    op: 0x03,
+                    sdata,
+                    soffset,
+                    ..
+                } if sdata / 4 == srsrc => {
+                    if !plan.vsharp_fetch_insts.contains(&p)
+                        || !(soffset <= 105 || soffset == 124)
+                    {
+                        return false;
+                    }
+                    found_in_block = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !found_in_block {
+            let has_dyn = active.iter().enumerate().any(|(fi, finst)| {
+                plan.vsharp_fetch_insts.contains(&fi)
+                    && matches!(
+                        finst.detail,
+                        Rdna2Detail::Smem {
+                            op: 0x03,
+                            sdata,
+                            soffset,
+                            ..
+                        } if sdata / 4 == srsrc && (soffset <= 105 || soffset == 124)
+                    )
+            });
+            if !has_dyn {
+                return false;
+            }
+        }
+    }
+    saw_mimg && !srsrcs.is_empty()
+}
+
+/// Returns `true` when `index_chain_json` references a CBV/buffer slot that this stage also writes
+/// as a `writable` storage buffer (`GPU-written`, so CPU chain evaluation cannot read live data).
+pub(super) fn index_chain_reads_writable_sbuf(plan: &ProgramPlan, json: &str) -> bool {
+    for sb in &plan.storage_buf_slots {
+        if !sb.writable {
+            continue;
+        }
+        let needle = match sb.key {
+            ResourceKey::Table {
+                user_sgpr,
+                table_byte_offset,
+            } => format!(
+                "{{\"user_sgpr\": {user_sgpr}, \"table_byte_offset\": {table_byte_offset}}}"
+            ),
+            ResourceKey::RootDescriptor { user_sgpr, .. } => {
+                format!("{{\"user_sgpr\": {user_sgpr}, \"root_descriptor\": true}}")
+            }
+            _ => continue,
+        };
+        if json.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Classifies a `ResourceKey::IndexChain` texture key for GPU-side TexBank evaluation when:
+/// 1. Its T# loads use a dynamic `soffset` (Form 1) and the bank stride is standard `(5, 32)`; AND
+/// 2. At least one of:
+///    - the stage already has a lane-indexed bank of the same `TexBankKind` (e.g. uber-materials
+///      like `0xa84e1a716bb231a6`), OR
+///    - the chain reads a GPU-written (writable) storage buffer, OR
+///    - the stage has `> 12` `IndexChain` textures (or `> 36` live textures with `>= 4` chains)
+///      that would otherwise saturate Dawn's 48 sampled-texture limit.
+pub(super) fn classify_index_chain_tex_for_bank(
+    plan: &ProgramPlan,
+    active: &[Rdna2Instruction],
+    reachable: &[bool],
+    key: ResourceKey,
+    lane_tex_kinds: &BTreeSet<TexBankKind>,
+    total_ic_tex: usize,
+    live_total_tex: usize,
+) -> Option<(Option<TexBankKind>, Option<TexBankKind>)> {
+    let ResourceKey::IndexChain(json) = key else {
+        return None;
+    };
+    if plan.tex_int_types.contains_key(&key) {
+        return None;
+    }
+    let raw_dim = plan.tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
+    let is_depth = plan.tex_is_depth.contains(&key) && raw_dim.supports_depth();
+    let has_cmp_split =
+        !is_depth && plan.tex_compare_split.contains(&key) && raw_dim.supports_depth();
+    let banks = match raw_dim {
+        TexDim::D2 if !is_depth && !has_cmp_split => (Some(TexBankKind::Tex2d), None),
+        TexDim::D2Array => {
+            if is_depth {
+                (
+                    Some(TexBankKind::Depth2dArray),
+                    Some(TexBankKind::Depth2dArray),
+                )
+            } else if has_cmp_split {
+                (
+                    Some(TexBankKind::Tex2dArray),
+                    Some(TexBankKind::Depth2dArray),
+                )
+            } else {
+                (Some(TexBankKind::Tex2dArray), None)
+            }
+        }
+        TexDim::CubeArray if !is_depth && !has_cmp_split => (Some(TexBankKind::CubeArray), None),
+        _ => return None,
+    };
+    let shares_lane_bank = banks.0.is_some_and(|k| lane_tex_kinds.contains(&k))
+        || banks.1.is_some_and(|k| lane_tex_kinds.contains(&k));
+    let crowd_out = total_ic_tex > 12 || (live_total_tex > 36 && total_ic_tex >= 4);
+    if !shares_lane_bank && !crowd_out && !index_chain_reads_writable_sbuf(plan, json) {
+        return None;
+    }
+    if !index_chain_uses_dynamic_soffset(plan, active, reachable, key) {
+        return None;
+    }
+    Some(banks)
 }

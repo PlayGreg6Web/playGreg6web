@@ -1236,12 +1236,37 @@ pub(super) fn expand_bounded_lane_indexed_textures(
             }
         }
     }
-    // Check if every resolved site fits within `MAX_EXPANDED_SAMPLED_TEXTURES`; if not, accept
-    // sites greedily in deterministic order while respecting the ceiling.
+    let mut expanded_unique: BTreeSet<ResourceKey> = BTreeSet::new();
+    for (_, _, keys) in &resolved {
+        expanded_unique.extend(keys.iter().copied());
+    }
+    let total_if_expanded = distinct_tex.union(&expanded_unique).count();
+    let has_remaining_lane_tex = analysis.inst_tex_keys.iter().any(|(&inst_idx, &k)| {
+        !expanded_insts.contains(&inst_idx)
+            && matches!(
+                k,
+                ResourceKey::LaneIndexedResourceHeap(_)
+                    | ResourceKey::LaneIndexedResourceHeapWithCbvOffset { .. }
+            )
+    }) || total_if_expanded > MAX_EXPANDED_SAMPLED_TEXTURES;
+    // When unexpanded `LaneIndexedResourceHeap` sites would remain (either not in `resolved` or
+    // dropped by the 48-texture ceiling), OR when expanding large multi-layer sites (> 8 unique
+    // arms) would crowd the stage past 32 sampled textures, skip CPU `index_chain` expansion so
+    // GPU-side TexBank handles all layers cleanly with generous K instead of squeezing K down to 1.
+    if expanded_unique.len() > 8 && (has_remaining_lane_tex || total_if_expanded > 32) {
+        return;
+    }
+    let tex_ceiling = if has_remaining_lane_tex {
+        MAX_EXPANDED_SAMPLED_TEXTURES.saturating_sub(16)
+    } else {
+        MAX_EXPANDED_SAMPLED_TEXTURES
+    };
+    // Check if every resolved site fits within `tex_ceiling`; if not, accept sites greedily in
+    // deterministic order while respecting the ceiling.
     let mut accepted: Vec<(usize, Rc<IdxSource>, Vec<ResourceKey>)> = Vec::new();
     for (mimg_inst, src, keys) in resolved {
         let added = keys.iter().filter(|k| !distinct_tex.contains(k)).count();
-        if distinct_tex.len() + added <= MAX_EXPANDED_SAMPLED_TEXTURES {
+        if distinct_tex.len() + added <= tex_ceiling {
             distinct_tex.extend(keys.iter().copied());
             accepted.push((mimg_inst, src, keys));
         }

@@ -1626,7 +1626,7 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
 bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, ReflectedBinding* r, std::string* err) {
     if (psrc.cube_array_lut) { if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::ReadOnlyStorage) { *err = "cube_array_lut must stand alone on read_only_storage"; return false; } r->source = ReflectedSource::CubeArrayLut; return true; }
     if (psrc.sbuf_stride_table) { if (psrc.member_count != 1 || r->kind != ReflectedBindingKind::Uniform) { *err = "sbuf_stride_table must stand alone on uniform"; return false; } r->source = ReflectedSource::SbufStrideTable; return true; }
-    if (const int tb = tex_bank_heap::try_apply_parsed_source(psrc, r, err, ReflectedSource::TexBankLut, ReflectedSource::TexBankSlot, ReflectedBindingKind::ReadOnlyStorage); tb != 0) return tb > 0;
+    if (const int tb = tex_bank_heap::try_apply_parsed_source(psrc, r, err, ReflectedSource::TexBankLut, ReflectedSource::TexBankSlot, ReflectedBindingKind::ReadOnlyStorage, ReflectedBindingKind::Uniform); tb != 0) return tb > 0;
     if (psrc.has_index_chain) {  // a dynamic_offset_unbounded texture / sampler with its index chain
         if (version < kStageReflectionVersionUnresolved || psrc.member_count != 1 ||
             (r->kind != ReflectedBindingKind::Texture && r->kind != ReflectedBindingKind::Sampler &&
@@ -4114,8 +4114,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                 }
             }
         } else if (b.source == ReflectedSource::CubeArrayLut || b.source == ReflectedSource::TexBankLut) {
-            if (b.kind != ReflectedBindingKind::ReadOnlyStorage) { fail(b, "bank lut must be read_only_storage"); continue; }
-            cls = d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
+            if (b.kind != ReflectedBindingKind::ReadOnlyStorage && !(b.source == ReflectedSource::TexBankLut && b.kind == ReflectedBindingKind::Uniform)) { fail(b, "bank lut must be read_only_storage or uniform"); continue; }
+            cls = (b.kind == ReflectedBindingKind::Uniform) ? d3d::DescriptorRangeType::Cbv : d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
         } else if (b.source == ReflectedSource::TexBankSlot) {
             cls = (b.kind == ReflectedBindingKind::Sampler || b.kind == ReflectedBindingKind::ComparisonSampler) ? d3d::DescriptorRangeType::Sampler : d3d::DescriptorRangeType::Srv; reg = space = d3d::kNoIndex; lb.join.cube_array_lut = true;
         } else if (b.source == ReflectedSource::SbufStrideTable) { if (b.kind != ReflectedBindingKind::Uniform) { fail(b, "sbuf_stride_table must be uniform"); continue; } cls = d3d::DescriptorRangeType::Cbv; reg = space = d3d::kNoIndex; lb.join.sbuf_stride_table = true;
