@@ -2,6 +2,7 @@
 
 #include "os/host_sleep.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -130,7 +131,8 @@ std::string agg_json(const TimedWaitAgg& a, bool with_hist) {
                                   n ? a.req_us.load() / 1000.0 / static_cast<double>(n) : 0.0,
                                   n ? a.act_us.load() / 1000.0 / static_cast<double>(n) : 0.0,
                                   a.max_act_us.load() / 1000.0);
-    std::string o(buf, static_cast<size_t>(len));
+    const size_t safe_len = len > 0 ? std::min<size_t>(static_cast<size_t>(len), sizeof(buf) - 1) : 0u;
+    std::string o(buf, safe_len);
     if (with_hist) {
         std::snprintf(buf, sizeof(buf),
                       ", \"max_overshoot_ms\": %.3f, \"overshoot_ms_buckets\": {\"lt0.5\": %llu, \"lt1\": %llu, "
@@ -188,19 +190,26 @@ HANDLE thread_timer() {
 
 std::string power_state_json() {
     char buf[512];
+    size_t pos = 0;
+    const auto advance = [&](int ret) {
+        if (ret > 0) {
+            const size_t avail = sizeof(buf) - 1 - pos;
+            pos += std::min<size_t>(static_cast<size_t>(ret), avail);
+        }
+    };
     const int applied = g_throttle_applied.load();
-    int n = std::snprintf(buf, sizeof(buf), "{\"execution_speed_optout\": \"%s\", \"error\": %lu",
-                          applied > 0 ? "applied" : applied < 0 ? "failed" : "not_attempted", g_throttle_error.load());
+    advance(std::snprintf(buf, sizeof(buf), "{\"execution_speed_optout\": \"%s\", \"error\": %lu",
+                          applied > 0 ? "applied" : applied < 0 ? "failed" : "not_attempted", g_throttle_error.load()));
 #ifdef _WIN32
     // What the OS reports for the process now (not what we asked for).
     PROCESS_POWER_THROTTLING_STATE st{};
     st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     if (GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st)) != 0) {
-        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n),
-                           ", \"os_control_mask\": %lu, \"os_state_mask\": %lu", static_cast<unsigned long>(st.ControlMask),
-                           static_cast<unsigned long>(st.StateMask));
+        advance(std::snprintf(buf + pos, sizeof(buf) - pos,
+                              ", \"os_control_mask\": %lu, \"os_state_mask\": %lu",
+                              static_cast<unsigned long>(st.ControlMask), static_cast<unsigned long>(st.StateMask)));
     } else {
-        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ", \"os_control_mask\": null, \"os_state_mask\": null");
+        advance(std::snprintf(buf + pos, sizeof(buf) - pos, ", \"os_control_mask\": null, \"os_state_mask\": null"));
     }
     // Timer resolution in effect, in ms (NtQueryTimerResolution: 100 ns units; the current value is what timeBeginPeriod gave us).
     using QueryFn = LONG(NTAPI*)(PULONG, PULONG, PULONG);
@@ -208,15 +217,16 @@ std::string power_state_json() {
     const auto query = nt ? reinterpret_cast<QueryFn>(reinterpret_cast<void*>(GetProcAddress(nt, "NtQueryTimerResolution"))) : nullptr;
     ULONG coarsest = 0, finest = 0, current = 0;
     if (query && query(&coarsest, &finest, &current) >= 0) {
-        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n),
-                           ", \"timer_resolution_ms\": {\"current\": %.3f, \"finest\": %.3f, \"coarsest\": %.3f}", current / 10000.0,
-                           finest / 10000.0, coarsest / 10000.0);
+        advance(std::snprintf(buf + pos, sizeof(buf) - pos,
+                              ", \"timer_resolution_ms\": {\"current\": %.3f, \"finest\": %.3f, \"coarsest\": %.3f}",
+                              current / 10000.0, finest / 10000.0, coarsest / 10000.0));
     } else {
-        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ", \"timer_resolution_ms\": null");
+        advance(std::snprintf(buf + pos, sizeof(buf) - pos, ", \"timer_resolution_ms\": null"));
     }
 #endif
-    std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), "}");
-    return buf;
+    advance(std::snprintf(buf + pos, sizeof(buf) - pos, "}"));
+    buf[pos] = '\0';
+    return std::string(buf, pos);
 }
 
 EmscriptenSleepCalibrator& emscripten_sleep_calibrator() noexcept {

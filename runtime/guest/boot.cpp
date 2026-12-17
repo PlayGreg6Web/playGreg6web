@@ -86,6 +86,19 @@
 #include "os/xbox_scarlett.h"
 #include "os/xbox_scarlett_guest.h"
 #include "os/xgameruntime_provider.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dbghelp.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "dbghelp.lib")
+#endif
+#endif
 
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND) || defined(__EXCEPTIONS)
 #define PG6_BOOT_HAS_EXCEPTIONS 1
@@ -259,6 +272,7 @@ struct HostFrame {
     uint64_t host_pc = 0;
     uint64_t function = 0;
     uint64_t offset = 0;
+    std::string symbol;  // populated for native C++/OS frames (function == 0)
 };
 
 // One dispatched (indirect or import) call: target, the return address the guest `call` pushed
@@ -1120,115 +1134,136 @@ bool in_exec_range(uint64_t va, bool* bytes) {
 
 // Do the 8 bytes before a return address end with a `call rel32` or `call r/m64` (FF /2)?
 bool ends_with_call(const uint8_t (&b)[8]) {
-    if (b[3] == 0xE8) {
-        return true;
-    }
+    if (b[3] == 0xE8) return true;
     for (size_t start = 0; start + 2 <= 8; ++start) {
-        if (b[start] != 0xFF) {
-            continue;
-        }
+        if (b[start] != 0xFF) continue;
         const uint8_t modrm = b[start + 1];
-        if (((modrm >> 3) & 7) != 2) {
-            continue;
-        }
-        const uint8_t mod = modrm >> 6;
-        const uint8_t rm = modrm & 7;
+        if (((modrm >> 3) & 7) != 2) continue;
+        const uint8_t mod = modrm >> 6, rm = modrm & 7;
         size_t length = 2;
         if (mod != 3) {
             if (rm == 4) {
-                if (start + 2 >= 8) {
-                    continue;
-                }
+                if (start + 2 >= 8) continue;
                 const uint8_t sib = b[start + 2];
-                length += 1;
-                if (mod == 0 && (sib & 7) == 5) {
-                    length += 4;
-                }
+                length += (mod == 0 && (sib & 7) == 5) ? 5 : 1;
             } else if (mod == 0 && rm == 5) {
                 length += 4;  // rip-relative
             }
-            if (mod == 1) {
-                length += 1;
-            } else if (mod == 2) {
-                length += 4;
-            }
+            if (mod == 1) length += 1;
+            else if (mod == 2) length += 4;
         }
-        if (start + length == 8) {
-            return true;
-        }
+        if (start + length == 8) return true;
     }
     return false;
 }
 
 void scan_backtrace(FaultRecord& record, uint64_t rsp, const GuestThreadContext* thread = nullptr) {
     BootState& b = boot();
-    if (b.arena == nullptr || rsp == 0) {
-        return;
-    }
+    if (b.arena == nullptr || rsp == 0) return;
     const uint64_t max_until_wrap = UINT64_MAX - rsp;
     uint64_t span = std::min<uint64_t>(0x10000u, max_until_wrap);
     const GuestThreadContext* owner = thread != nullptr ? thread : t_active;
-    if (owner != nullptr && rsp >= owner->thread.stack_limit &&
-        rsp < owner->thread.stack_top) {
+    if (owner != nullptr && rsp >= owner->thread.stack_limit && rsp < owner->thread.stack_top)
         span = owner->thread.stack_top - rsp;
-    }
     const uint64_t bytes = std::min<uint64_t>(span, kMaxScanBytes) & ~uint64_t{7};
     std::vector<uint64_t> words(static_cast<size_t>(bytes / 8));
     if (words.empty() || !read_guest_bytes(*b.arena, rsp, words.data(), words.size() * 8)) {
-        // Fall back to the largest readable prefix, word by word.
         words.clear();
         for (uint64_t off = 0; off + 8 <= bytes; off += 8) {
             uint64_t w = 0;
-            if (!read_guest_bytes(*b.arena, rsp + off, &w, sizeof(w))) {
-                break;
-            }
+            if (!read_guest_bytes(*b.arena, rsp + off, &w, sizeof(w))) break;
             words.push_back(w);
         }
     }
-    bool any_unverified = false;
-    bool any_verified = false;
+    bool any_unverified = false, any_verified = false;
     for (size_t i = 0; i < words.size() && record.frames.size() < b.max_frames; ++i) {
         const uint64_t q = words[i];
         bool has_bytes = false;
-        if (q < 8 || !in_exec_range(q, &has_bytes)) {
-            continue;
-        }
+        if (q < 8 || !in_exec_range(q, &has_bytes)) continue;
         const uint64_t entry = nearest_entry(q);
-        if (entry == 0 || entry == q) {
-            continue;
-        }
+        if (entry == 0 || entry == q) continue;
         if (has_bytes) {
             uint8_t code[8];
-            if (!read_guest_bytes(*b.arena, q - 8, code, sizeof(code)) || !ends_with_call(code)) {
-                continue;
-            }
+            if (!read_guest_bytes(*b.arena, q - 8, code, sizeof(code)) || !ends_with_call(code)) continue;
             any_verified = true;
         } else {
             any_unverified = true;
         }
         record.frames.push_back(Frame{rsp + 8 * i, q, entry});
     }
-    if (any_unverified) {
-        record.backtrace_method = any_verified ? "stack-scan-mixed" : "stack-scan-unverified";
-    } else {
-        record.backtrace_method = "stack-scan-call-verified";
+    record.backtrace_method =
+        any_unverified ? (any_verified ? "stack-scan-mixed" : "stack-scan-unverified") : "stack-scan-call-verified";
+}
+
+std::string describe_native_host_pc(uint64_t pc) {
+#ifdef _WIN32
+    auto base_of = [](const char* p) -> const char* {
+        if (!p) return "";
+        const char* s1 = std::strrchr(p, '\\'), *s2 = std::strrchr(p, '/');
+        const char* s = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+        return s ? s + 1 : p;
+    };
+    char mod_name[64] = "";
+    uint64_t rva = 0;
+    HMODULE mod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(static_cast<uintptr_t>(pc)), &mod) && mod != nullptr) {
+        char path[MAX_PATH] = {};
+        if (GetModuleFileNameA(mod, path, MAX_PATH) > 0) std::snprintf(mod_name, sizeof(mod_name), "%s", base_of(path));
+        rva = pc - static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mod));
     }
+    std::string out;
+    static std::mutex sym_mu;
+    if (std::unique_lock<std::mutex> lk(sym_mu, std::try_to_lock); lk.owns_lock()) {
+        const HANDLE proc = GetCurrentProcess();
+        SymSetOptions(SymGetOptions() | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+        (void)SymInitialize(proc, nullptr, TRUE);
+        alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + 256] = {};
+        auto* sym = reinterpret_cast<SYMBOL_INFO*>(buf);
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen = 255;
+        DWORD64 disp = 0;
+        if (SymFromAddr(proc, pc, &disp, sym)) {
+            char tmp[384];
+            if (mod_name[0] != '\0') std::snprintf(tmp, sizeof(tmp), "%s!%s+0x%" PRIx64, mod_name, sym->Name, static_cast<uint64_t>(disp));
+            else std::snprintf(tmp, sizeof(tmp), "%s+0x%" PRIx64, sym->Name, static_cast<uint64_t>(disp));
+            out = tmp;
+            IMAGEHLP_LINE64 li{sizeof(IMAGEHLP_LINE64)};
+            DWORD ldisp = 0;
+            if (SymGetLineFromAddr64(proc, pc, &ldisp, &li) && li.FileName != nullptr) {
+                char lb[160];
+                std::snprintf(lb, sizeof(lb), " (%s:%lu)", base_of(li.FileName), static_cast<unsigned long>(li.LineNumber));
+                out += lb;
+            }
+        }
+    }
+    if (out.empty() && mod_name[0] != '\0') {
+        char tmp[96];
+        std::snprintf(tmp, sizeof(tmp), "%s+0x%" PRIx64, mod_name, rva);
+        out = tmp;
+    }
+    return out;
+#else
+    (void)pc;
+    return {};
+#endif
 }
 
 void capture_host_frames(FaultRecord& record) {
     BootState& b = boot();
-    if (b.capture_host_stack == nullptr) {
-        return;
-    }
+    if (b.capture_host_stack == nullptr) return;
     void* frames[128];
     const size_t n = b.capture_host_stack(frames, 128);
     record.has_host_frames = true;
+    size_t native_count = 0;
     for (size_t i = 0; i < n && record.host_frames.size() < 64; ++i) {
         const uint64_t pc = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(frames[i]));
         uint64_t offset = 0;
-        const uint64_t fn = guest_function_for_host_pc(pc, &offset);
-        if (fn != 0) {
-            record.host_frames.push_back(HostFrame{pc, fn, offset});
+        if (const uint64_t fn = guest_function_for_host_pc(pc, &offset); fn != 0)
+            record.host_frames.push_back(HostFrame{pc, fn, offset, {}});
+        else if (native_count < 24) {
+            ++native_count;
+            record.host_frames.push_back(HostFrame{pc, 0, 0, describe_native_host_pc(pc)});
         }
     }
 }
@@ -1246,61 +1281,41 @@ bool unwind_backtrace(FaultRecord& record, const GuestState& state, uint64_t va,
     std::memcpy(ctx->gpr, state.gpr, sizeof(ctx->gpr));
     uint64_t stack_top = UINT64_MAX;
     if (t_active != nullptr && state.gpr[GuestReg::Rsp] >= t_active->thread.stack_limit &&
-        state.gpr[GuestReg::Rsp] < t_active->thread.stack_top) {
+        state.gpr[GuestReg::Rsp] < t_active->thread.stack_top)
         stack_top = t_active->thread.stack_top;
-    }
     std::vector<Frame> frames;
     uint64_t pc = va;
     if (!inside) {
         uint64_t ret = 0;
-        if (!read_u64(arena, ctx->gpr[GuestReg::Rsp], ret)) {
-            return false;
-        }
+        if (!read_u64(arena, ctx->gpr[GuestReg::Rsp], ret)) return false;
         frames.push_back(Frame{ctx->gpr[GuestReg::Rsp], ret, nearest_entry(ret)});
         ctx->gpr[GuestReg::Rsp] += 8;
         pc = ret;
     }
-    if (pc_to_image_base(pc) == 0) {
-        return false;  // no registered .pdata for this code: the stack scan does better
-    }
+    if (pc_to_image_base(pc) == 0) return false;  // no registered .pdata for this code: stack scan does better
     bool complete = false;
     for (size_t depth = 0; depth < 4 * b.max_frames && frames.size() < b.max_frames; ++depth) {
-        if (pc == kGuestReturnSentinel) {
-            complete = true;
-            break;
-        }
+        if (pc == kGuestReturnSentinel) { complete = true; break; }
         bool has_bytes = false;
-        if (!in_exec_range(pc, &has_bytes)) {
-            break;
-        }
+        if (!in_exec_range(pc, &has_bytes)) break;
         uint64_t image_base = 0;
         const uint64_t entry = lookup_function_entry(arena, pc, &image_base);
         const uint64_t rsp_before = ctx->gpr[GuestReg::Rsp];
         if (entry == 0) {
             uint64_t ret = 0;  // leaf: the return address is at rsp
-            if (!read_u64(arena, rsp_before, ret)) {
-                break;
-            }
+            if (!read_u64(arena, rsp_before, ret)) break;
             ctx->rip = ret;
             ctx->gpr[GuestReg::Rsp] = rsp_before + 8;
         } else {
             ctx->rip = pc;
-            uint64_t handler_data = 0;
-            uint64_t establisher = 0;
+            uint64_t handler_data = 0, establisher = 0;
             bool ok = false;
             virtual_unwind(arena, 0, image_base, pc, entry, *ctx, &handler_data, &establisher, nullptr, &ok);
-            if (!ok) {
-                break;
-            }
+            if (!ok) break;
         }
-        if (ctx->gpr[GuestReg::Rsp] <= rsp_before || ctx->gpr[GuestReg::Rsp] > stack_top) {
-            break;  // no progress or off the stack
-        }
+        if (ctx->gpr[GuestReg::Rsp] <= rsp_before || ctx->gpr[GuestReg::Rsp] > stack_top) break;
         pc = ctx->rip;
-        if (pc == kGuestReturnSentinel) {
-            complete = true;
-            break;
-        }
+        if (pc == kGuestReturnSentinel) { complete = true; break; }
         frames.push_back(Frame{ctx->gpr[GuestReg::Rsp] - 8, pc, nearest_entry(pc)});
     }
     record.frames = std::move(frames);
@@ -1324,9 +1339,7 @@ void capture_fault(const char* kind, GuestState* state, uint64_t va, uint64_t de
     if (regs != nullptr) {
         r.has_registers = true;
         r.registers = *regs;
-        if (!unwind_backtrace(r, *regs, va, inside)) {
-            scan_backtrace(r, regs->gpr[GuestReg::Rsp]);
-        }
+        if (!unwind_backtrace(r, *regs, va, inside)) scan_backtrace(r, regs->gpr[GuestReg::Rsp]);
     }
     capture_host_frames(r);
     r.thread_id = t_active != nullptr ? t_active->thread_id : 0;
@@ -1343,19 +1356,14 @@ void capture_fault(const char* kind, GuestState* state, uint64_t va, uint64_t de
     if (b.fault_record && b.filtered_observer.load(std::memory_order_relaxed)) {
         DispatchEntry entries[kDispatchEntryRing];
         const size_t n = recent_dispatch_entries(entries);
-        for (size_t i = 0; i < n; ++i) {
-            r.recent_dispatches.push_back(
-                DispatchRecord{entries[i].target, entries[i].return_address, entries[i].rcx, entries[i].rdx});
-        }
+        for (size_t i = 0; i < n; ++i)
+            r.recent_dispatches.push_back(DispatchRecord{entries[i].target, entries[i].return_address, entries[i].rcx, entries[i].rdx});
     } else {
         const uint64_t count = b.fault_record ? std::min<uint64_t>(t_dispatch_count, kDispatchRing) : 0;
-        for (uint64_t k = t_dispatch_count - count; k < t_dispatch_count; ++k) {
+        for (uint64_t k = t_dispatch_count - count; k < t_dispatch_count; ++k)
             r.recent_dispatches.push_back(t_dispatch_ring[k % kDispatchRing]);
-        }
     }
-    if (g_fault_hook != nullptr && b.fault_record) {
-        g_fault_hook(fault_record_json(r));
-    }
+    if (g_fault_hook != nullptr && b.fault_record) g_fault_hook(fault_record_json(r));
     os::xmem_ring::dump(0, 128, std::string("fault:") + kind, r.elapsed_ms);  // no-op unless recording (#2419)
 }
 
@@ -3341,7 +3349,8 @@ std::string build_report() {
             const HostFrame& h = f.host_frames[i];
             o += (i == 0 ? "\n    " : ",\n    ");
             o += "{\"host_pc\": " + hex(h.host_pc) + ", \"function\": " + hex(h.function) +
-                 ", \"offset\": " + hex(h.offset) + "}";
+                 ", \"offset\": " + hex(h.offset) +
+                 (h.symbol.empty() ? std::string() : ", \"symbol\": " + json_string(h.symbol)) + "}";
         }
         o += f.host_frames.empty() ? "],\n" : "\n  ],\n";
     } else {
@@ -3926,10 +3935,13 @@ std::string build_summary() {
             s += line;
         }
         if (f.has_host_frames) {
-            s += "  host frames (lifted functions, innermost first):\n";
+            s += "  host frames (innermost first):\n";
             for (const HostFrame& h : f.host_frames) {
-                std::snprintf(line, sizeof(line), "    sub_%" PRIX64 " (+0x%" PRIx64 " host)\n", h.function,
-                              h.offset);
+                if (h.function != 0)
+                    std::snprintf(line, sizeof(line), "    sub_%" PRIX64 " (+0x%" PRIx64 " host)\n", h.function, h.offset);
+                else
+                    std::snprintf(line, sizeof(line), "    [native] 0x%016" PRIx64 "%s%s\n", h.host_pc,
+                                  h.symbol.empty() ? "" : " ", h.symbol.c_str());
                 s += line;
             }
         }
@@ -4744,17 +4756,13 @@ bool late_guest_fault(const char* kind) {
 
 bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc) {
     BootState& b = boot();
-    if (!b.active) {
-        return false;
-    }
+    if (!b.active) return false;
     // The faulting thread may hold the arena lock (a host fault inside a held guest view): the
     // backtrace and report reads below must not block on it.
     const VirtualMemoryArena::DiagnosticReads diagnostic_reads;
     t_observer.flush_dispatches();
     const char* name = kind != nullptr ? kind : "host_fault";
     if (b.fault.present && (std::strcmp(name, "host_terminate") == 0 || std::strcmp(name, "host_abort") == 0)) {
-        // The guest fault was already recorded (the unwind that should have stopped the boot hit a
-        // noexcept frame or the CRT aborted): keep that record and write the report.
         b.message += std::string(" [process terminated while unwinding: ") + name + "]";
         log_trap();
         finish_report();
@@ -4771,17 +4779,11 @@ bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc
     f.detail = offset;
     b.status = BootStatus::Fault;
     char function[32] = "unknown";
-    if (fn != 0) {
-        std::snprintf(function, sizeof(function), "sub_%" PRIX64, fn);
-    }
+    if (fn != 0) std::snprintf(function, sizeof(function), "sub_%" PRIX64, fn);
     char where[64] = "outside the guest address space";
-    if (const uint64_t va = host_to_guest(host_address); va != 0) {
-        std::snprintf(where, sizeof(where), "guest VA 0x%" PRIx64, va);
-    }
+    if (const uint64_t va = host_to_guest(host_address); va != 0) std::snprintf(where, sizeof(where), "guest VA 0x%" PRIx64, va);
     char message[320];
-    std::snprintf(message, sizeof(message),
-                  "host %s at host address 0x%" PRIx64 " = %s (host pc 0x%" PRIx64
-                  ", lifted function %s)",
+    std::snprintf(message, sizeof(message), "host %s at host address 0x%" PRIx64 " = %s (host pc 0x%" PRIx64 ", lifted function %s)",
                   name, host_address, where, host_pc, function);
     b.message = message;
     log_trap();
@@ -4789,13 +4791,8 @@ bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc
     return true;
 }
 
-void set_fault_hook(FaultHookFn hook) {
-    g_fault_hook = hook;
-}
-
-std::string last_report_json() {
-    return boot().last_report;
-}
+void set_fault_hook(FaultHookFn hook) { g_fault_hook = hook; }
+std::string last_report_json() { return boot().last_report; }
 
 size_t snapshot_guest_threads(GuestThreadSnapshot* out, size_t max) {
     BootState& b = boot();

@@ -132,12 +132,12 @@ int main() {
         check(playgta6::os::host_alloc_collect(false), "host_alloc_collect(false) is registered and runs");
     }
 
-    // PG6_MI_PURGE=burst (the playgta6_host_alloc_purge_burst test sets it): the governor is registered, the delay
-    // is 0 while a compile is in flight and back to the normal one when the last compile ends. Otherwise no
-    // governor is registered and the delay is never touched.
+    // PG6_MI_PURGE defaults to burst (unset / "" / "1" / "burst"): the governor is registered, the delay
+    // is 0 while a compile is in flight and back to the normal one when the last compile ends. Explicit
+    // PG6_MI_PURGE=off / 0 disables registration and never touches the delay.
     {
         const char* mode = std::getenv("PG6_MI_PURGE");
-        const bool burst = mode != nullptr && std::strcmp(mode, "burst") == 0;
+        const bool burst = mode == nullptr || *mode == '\0' || std::strcmp(mode, "1") == 0 || std::strcmp(mode, "burst") == 0;
         const auto fn = playgta6::os::g_registered_purge.load();
         check(burst == (fn != nullptr), "the purge governor is registered exactly in burst mode");
         check(mi_option_get(mi_option_purge_delay) == 10, "normal purge delay is 10 ms");

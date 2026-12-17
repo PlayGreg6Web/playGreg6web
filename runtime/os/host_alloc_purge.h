@@ -20,9 +20,10 @@ enum class PurgeMode : uint8_t {
     kAlways = 2,  // delay 0 for the whole run (upper bound of what purging can give back; costs frame time)
 };
 
-// PG6_MI_PURGE: unset / "" / "0" / "off" -> kOff, "1" / "burst" -> kBurst, "always" -> kAlways; anything else is off.
+// PG6_MI_PURGE: unset / "" / "1" / "burst" -> kBurst (default: gentle compile-burst purge),
+// "0" / "off" -> kOff, "always" -> kAlways; anything else is off.
 inline PurgeMode parse_purge_mode(const char* s) {
-    if (s == nullptr) return PurgeMode::kOff;
+    if (s == nullptr || *s == '\0') return PurgeMode::kBurst;
     if (std::strcmp(s, "1") == 0 || std::strcmp(s, "burst") == 0) return PurgeMode::kBurst;
     if (std::strcmp(s, "always") == 0) return PurgeMode::kAlways;
     return PurgeMode::kOff;

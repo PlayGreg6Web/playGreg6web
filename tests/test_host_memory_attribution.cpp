@@ -667,9 +667,10 @@ void record_delay(long ms) {
 }
 
 void test_purge_governor() {
-    CHECK(parse_purge_mode(nullptr) == PurgeMode::kOff);
-    CHECK(parse_purge_mode("") == PurgeMode::kOff);
+    CHECK(parse_purge_mode(nullptr) == PurgeMode::kBurst);
+    CHECK(parse_purge_mode("") == PurgeMode::kBurst);
     CHECK(parse_purge_mode("0") == PurgeMode::kOff);
+    CHECK(parse_purge_mode("off") == PurgeMode::kOff);
     CHECK(parse_purge_mode("1") == PurgeMode::kBurst);
     CHECK(parse_purge_mode("burst") == PurgeMode::kBurst);
     CHECK(parse_purge_mode("always") == PurgeMode::kAlways);

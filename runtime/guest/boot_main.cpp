@@ -341,7 +341,7 @@ struct Options {
     std::string dawn_cache;         // --dawn-cache: Dawn blob cache root ("off" disables; default <PLAYGTA6_DATA_ROOT>/dawn-cache, else %LOCALAPPDATA%/playgta6/dawn-cache)
     uint64_t dawn_cache_max_mb = 8192;  // --dawn-cache-max-mb: LRU cap of the title's cache directory (0 = unbounded)
     std::string pipeline_replay;    // --pipeline-replay <file|off>: pipeline descriptor replay file (default beside the Dawn cache)
-    int64_t pipeline_replay_threads = -1;  // --pipeline-replay-threads N: background replay builders (0 = record only)
+    int64_t pipeline_replay_threads = -1;  // --pipeline-replay-threads N: background replay builders (default 2, 0 = record only)
     int64_t compile_concurrency = -1;      // --compile-concurrency N: most pipeline compiles at once (0 = not bounded; default from RAM)
     uint64_t pipeline_wait_ns = playgta6::gpu::native_exec::kDefaultPipeWaitFrameNs;  // --pipeline-wait-ms
     uint64_t pipeline_wait_fullscreen_ns = playgta6::gpu::native_exec::kDefaultPipeWaitFullscreenNs;
@@ -550,7 +550,7 @@ void apply_browser_profile(Options& o) {
                 k, playgta6::gpu::native_exec::shader_worker_count(std::thread::hardware_concurrency(), env_value), is_explicit);
             if (a.res.source == bp::Source::Profile) set_env_value(k.env, std::to_string(a.res.effective));
         } else if (key == "pipeline_replay_threads") {
-            a.res = bp::resolve(k, o.pipeline_replay_threads >= 0 ? o.pipeline_replay_threads : 0, is_explicit);
+            a.res = bp::resolve(k, o.pipeline_replay_threads >= 0 ? o.pipeline_replay_threads : 2, is_explicit);
             if (a.res.source == bp::Source::Profile) o.pipeline_replay_threads = a.res.effective;
         } else if (key == "submit_max_passes" || key == "submit_max_indirect") {
             const bool passes = key == "submit_max_passes";
@@ -2055,13 +2055,10 @@ bool start_live_window() {
     }
     options.async_pipelines = !g_options.no_async_pipelines;
     options.pipeline_replay = g_options.pipeline_replay;
-    // Default to 0 (record-only): background pipeline replay competes with prewarm + dyn_heap for
-    // host RAM on 32 GiB systems; enable builders only when explicitly requested via --pipeline-replay-threads.
-    if (g_options.pipeline_replay_threads >= 0) {
-        options.pipeline_replay_threads = static_cast<uint32_t>(g_options.pipeline_replay_threads);
-    } else {
-        options.pipeline_replay_threads = 0;
-    }
+    // Bounded background pipeline replay (default 2, matching browser_profile cap = 2) so pre-recorded
+    // gameplay shaders replay during loading screens; explicit --pipeline-replay-threads N (incl. 0) overrides.
+    options.pipeline_replay_threads =
+        g_options.pipeline_replay_threads >= 0 ? static_cast<uint32_t>(g_options.pipeline_replay_threads) : 2u;
     if (g_options.compile_concurrency >= 0) options.compile_concurrency = static_cast<int32_t>(std::min<int64_t>(g_options.compile_concurrency, 64));
     options.pipeline_wait_frame_ns = g_options.pipeline_wait_ns;
     options.pipeline_wait_fullscreen_ns = g_options.pipeline_wait_fullscreen_ns;
@@ -2423,12 +2420,8 @@ void park_late_guest_fault(const char* kind) {
     park_late_guest_fault(kind);
     arm_exit_backstop(code);
     if (claim_report()) {
-        if (guest::report_host_fault(kind, address, pc)) {
-            write_outputs(true);
-        } else {
-            std::fprintf(stderr, "[harness] host fault %s at 0x%" PRIx64 " (pc 0x%" PRIx64 ") outside a boot\n",
-                         kind, address, pc);
-        }
+        if (guest::report_host_fault(kind, address, pc)) write_outputs(true);
+        else std::fprintf(stderr, "[harness] host fault %s at 0x%" PRIx64 " (pc 0x%" PRIx64 ") outside a boot\n", kind, address, pc);
     } else if (!g_report_gate.owned_by_me()) {
         guest::FaultGate::park_forever();  // the owner is writing the report and ends the process
     }
@@ -2436,25 +2429,17 @@ void park_late_guest_fault(const char* kind) {
 }
 
 // A guest fault unwinds out of the guest with an exception; when that exception crosses a noexcept
-// frame (or the CRT aborts), the process would die with 0xC0000409 and no report. The terminate
-// and SIGABRT handlers write the already recorded fault record + report first.
+// frame (or the CRT aborts), the process would die with 0xC0000409 and no report.
 [[noreturn]] void terminate_handler_report() {
-    // Name the exception that reached std::terminate (the fault record itself has no host context).
     if (const std::exception_ptr ex = std::current_exception(); ex && !g_finishing.load()) {
-        try {
-            std::rethrow_exception(ex);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "[harness] std::terminate: uncaught %s: %s\n", typeid(e).name(), e.what());
-        } catch (...) {
-            std::fprintf(stderr, "[harness] std::terminate: uncaught non-std exception\n");
-        }
+        try { std::rethrow_exception(ex); }
+        catch (const std::exception& e) { std::fprintf(stderr, "[harness] std::terminate: uncaught %s: %s\n", typeid(e).name(), e.what()); }
+        catch (...) { std::fprintf(stderr, "[harness] std::terminate: uncaught non-std exception\n"); }
     }
     host_fault("host_terminate", 0, 0, kExitHostFault);
 }
 
 void abort_signal_report(int) {
-    // The CRT resets the handler to default before calling it: put it back so a second aborting
-    // thread is reported (parks behind the owner) instead of fast-failing with 0xC0000409.
     std::signal(SIGABRT, &abort_signal_report);
     host_fault("host_abort", 0, 0, kExitHostFault);
 }
@@ -2462,72 +2447,51 @@ void abort_signal_report(int) {
 // BootConfig::off_thread_fault: the boot already recorded the fault of a non-boot guest thread.
 void off_thread_fault() {
     arm_exit_backstop(static_cast<int>(guest::BootStatus::Fault));
-    if (claim_report()) {
-        write_outputs(true);
-    } else if (!g_report_gate.owned_by_me()) {
-        guest::FaultGate::park_forever();  // the owner is reporting and ends the process
-    }
+    if (claim_report()) write_outputs(true);
+    else if (!g_report_gate.owned_by_me()) guest::FaultGate::park_forever();
     terminate_now(static_cast<int>(guest::BootStatus::Fault));
 }
 
 #ifdef _WIN32
-// Writes the dump via the minidump helper process (guest/minidump_writer.h); `info` may be null
-// (guest faults). Returns true on success. Never throws; safe to call from the vectored handler.
 bool write_minidump(const std::string& path, EXCEPTION_POINTERS* info) {
     return guest::minidump::Writer::init() && guest::minidump::Writer::dump(path.c_str(), info);
 }
 
-// Fault hook (guest::set_fault_hook): runs on the faulting guest thread inside the fault path, so
-// RtlCaptureContext here is that thread's live host context (lifted sub_ frames below it). The
-// dump carries it as a synthetic exception stream plus the fault_record JSON user stream.
-// NOINLINE keeps the captured context a real frame.
 __declspec(noinline) void guest_fault_hook(const std::string& fault_record_json) {
     if (!g_options.dump_on_fault || !g_minidump_path.empty()) return;
     CONTEXT ctx;
     RtlCaptureContext(&ctx);
-    const std::string path = guest::minidump::select_path(g_options.report, "guest", "fault",
-                                                          static_cast<uint32_t>(GetCurrentProcessId()));
+    const std::string path = guest::minidump::select_path(g_options.report, "guest", "fault", static_cast<uint32_t>(GetCurrentProcessId()));
     if (guest::minidump::Writer::init() && guest::minidump::Writer::dump_guest_fault(path.c_str(), &ctx, fault_record_json))
         g_minidump_path = path;
 }
 
-// Start of the host function containing pc, from the image's unwind table (.pdata).
 uint64_t host_function_start(uint64_t pc) {
     DWORD64 image_base = 0;
-    if (PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(pc, &image_base, nullptr)) {
-        return image_base + entry->BeginAddress;
-    }
-    return 0;
+    PRUNTIME_FUNCTION entry = RtlLookupFunctionEntry(pc, &image_base, nullptr);
+    return entry ? image_base + entry->BeginAddress : 0;
 }
 
 size_t capture_host_stack(void** frames, size_t max_frames) {
     return RtlCaptureStackBackTrace(0, static_cast<DWORD>(std::min<size_t>(max_frames, 62)), frames, nullptr);
 }
 
-// Prints the first return-address-looking words on the faulting thread's stack as module+offset
-// (a call through a null pointer has pc 0 and no unwind info, so the caller is at [rsp]).
+// Prints the first return-address-looking words on the faulting thread's stack as module+offset.
 void print_host_stack_hint(uint64_t rsp) {
     std::fprintf(stderr, "[host-stack] fault thread %lu, rsp 0x%" PRIx64 ":", GetCurrentThreadId(), rsp);
     int printed = 0;
-    guest::host_probe_enter();  // an unreadable stack word ends the hint (see vectored_handler)
+    guest::host_probe_enter();
     for (int i = 0; i < 256 && printed < 12; ++i) {
         uint64_t word = 0;
-        __try {
-            word = *reinterpret_cast<const uint64_t*>(rsp + static_cast<uint64_t>(i) * 8);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            break;
-        }
+        __try { word = *reinterpret_cast<const uint64_t*>(rsp + static_cast<uint64_t>(i) * 8); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { break; }
         HMODULE module = nullptr;
-        if (word < 0x10000 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                                      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                                  reinterpret_cast<LPCSTR>(word), &module)) {
-            continue;
-        }
+        if (word < 0x10000 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                                  reinterpret_cast<LPCSTR>(word), &module)) continue;
         char name[MAX_PATH] = {};
         GetModuleFileNameA(module, name, MAX_PATH);
         const char* base = std::strrchr(name, '\\');
-        std::fprintf(stderr, " %s+0x%" PRIx64, base != nullptr ? base + 1 : name,
-                     word - reinterpret_cast<uint64_t>(module));
+        std::fprintf(stderr, " %s+0x%" PRIx64, base ? base + 1 : name, word - reinterpret_cast<uint64_t>(module));
         ++printed;
     }
     guest::host_probe_leave();
@@ -2535,49 +2499,85 @@ void print_host_stack_hint(uint64_t rsp) {
     std::fflush(stderr);
 }
 
+// Prints narrow _invalid_parameter diagnostics and top 24 symbolized native frames directly to stderr
+// (std::fwprintf on narrow stderr is UB/silent no-op on Windows UCRT). Returns top frame PC.
+uint64_t print_invalid_parameter_stack(const wchar_t* expr, const wchar_t* func, const wchar_t* file, unsigned line) {
+    auto w2a = [](const wchar_t* w, char* dst, size_t cap, bool basename_only) -> const char* {
+        if (!w) return "(null)";
+        if (basename_only) for (const wchar_t* p = w; *p; ++p) if (*p == L'\\' || *p == L'/') w = p + 1;
+        size_t i = 0;
+        for (; i + 1 < cap && w[i]; ++i) dst[i] = (w[i] >= 0x20 && w[i] < 0x7f) ? static_cast<char>(w[i]) : '?';
+        dst[i] = '\0';
+        return dst;
+    };
+    char ebuf[128], fbuf[128], pbuf[128];
+    std::fprintf(stderr, "[harness] _invalid_parameter: expr=%s func=%s file=%s:%u (tid=%lu)\n",
+                 w2a(expr, ebuf, sizeof(ebuf), false), w2a(func, fbuf, sizeof(fbuf), false),
+                 w2a(file, pbuf, sizeof(pbuf), true), line, static_cast<unsigned long>(GetCurrentThreadId()));
+    void* frames[24] = {};
+    const USHORT n = CaptureStackBackTrace(1, 24, frames, nullptr);
+    const HANDLE proc = GetCurrentProcess();
+    SymSetOptions(SymGetOptions() | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+    (void)SymInitialize(proc, nullptr, TRUE);
+    alignas(SYMBOL_INFO) char sym_buf[sizeof(SYMBOL_INFO) + 256] = {};
+    auto* sym = reinterpret_cast<SYMBOL_INFO*>(sym_buf);
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 255;
+    for (USHORT i = 0; i < n; ++i) {
+        const DWORD64 pc = static_cast<DWORD64>(reinterpret_cast<uintptr_t>(frames[i]));
+        char mod_name[64] = "?";
+        DWORD64 rva = 0;
+        HMODULE mod = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(frames[i]), &mod) && mod) {
+            char mp[MAX_PATH] = {};
+            if (GetModuleFileNameA(mod, mp, MAX_PATH) > 0) {
+                const char* b = std::strrchr(mp, '\\');
+                std::snprintf(mod_name, sizeof(mod_name), "%s", b ? b + 1 : mp);
+            }
+            rva = pc - static_cast<DWORD64>(reinterpret_cast<uintptr_t>(mod));
+        }
+        DWORD64 disp = 0;
+        const bool has_sym = SymFromAddr(proc, pc, &disp, sym) != FALSE;
+        IMAGEHLP_LINE64 li{sizeof(IMAGEHLP_LINE64)};
+        DWORD ldisp = 0;
+        const bool has_line = SymGetLineFromAddr64(proc, pc, &ldisp, &li) != FALSE && li.FileName != nullptr;
+        const char* src = has_line ? (std::strrchr(li.FileName, '\\') ? std::strrchr(li.FileName, '\\') + 1 : li.FileName) : "";
+        if (has_sym && has_line)
+            std::fprintf(stderr, "[harness]   #%02u 0x%016llx %s+0x%llx %s+0x%llx (%s:%lu)\n", i, pc, mod_name, rva, sym->Name, disp, src, li.LineNumber);
+        else if (has_sym)
+            std::fprintf(stderr, "[harness]   #%02u 0x%016llx %s+0x%llx %s+0x%llx\n", i, pc, mod_name, rva, sym->Name, disp);
+        else
+            std::fprintf(stderr, "[harness]   #%02u 0x%016llx %s+0x%llx\n", i, pc, mod_name, rva);
+    }
+    std::fflush(stderr);
+    return n > 0 ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(frames[0])) : 0;
+}
+
 LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
     const DWORD code = info->ExceptionRecord->ExceptionCode;
-    if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) && guest::host_probe_active()) {
+    if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) && guest::host_probe_active())
         return EXCEPTION_CONTINUE_SEARCH;  // a probe's own __except handles it (host_probe.h)
-    }
     const char* kind = nullptr;
     switch (code) {
-        case EXCEPTION_ACCESS_VIOLATION:
-            kind = "host_access_violation";
-            break;
-        case EXCEPTION_IN_PAGE_ERROR:
-            kind = "host_in_page_error";
-            break;
-        case EXCEPTION_ILLEGAL_INSTRUCTION:
-            kind = "host_illegal_instruction";
-            break;
-        case EXCEPTION_PRIV_INSTRUCTION:
-            kind = "host_privileged_instruction";
-            break;
+        case EXCEPTION_ACCESS_VIOLATION: kind = "host_access_violation"; break;
+        case EXCEPTION_IN_PAGE_ERROR: kind = "host_in_page_error"; break;
+        case EXCEPTION_ILLEGAL_INSTRUCTION: kind = "host_illegal_instruction"; break;
+        case EXCEPTION_PRIV_INSTRUCTION: kind = "host_privileged_instruction"; break;
         case EXCEPTION_INT_DIVIDE_BY_ZERO:
-        case EXCEPTION_INT_OVERFLOW:
-            kind = "host_integer_divide";
-            break;
-        case EXCEPTION_STACK_OVERFLOW:
-            kind = "host_stack_overflow";
-            break;
-        case EXCEPTION_BREAKPOINT:
-            kind = "host_breakpoint";
-            break;
-        default:
-            return EXCEPTION_CONTINUE_SEARCH;  // C++ exceptions etc.
+        case EXCEPTION_INT_OVERFLOW: kind = "host_integer_divide"; break;
+        case EXCEPTION_STACK_OVERFLOW: kind = "host_stack_overflow"; break;
+        case EXCEPTION_BREAKPOINT: kind = "host_breakpoint"; break;
+        default: return EXCEPTION_CONTINUE_SEARCH;  // C++ exceptions etc.
     }
     uint64_t address = 0;
-    if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) &&
-        info->ExceptionRecord->NumberParameters >= 2) {
+    if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) && info->ExceptionRecord->NumberParameters >= 2)
         address = static_cast<uint64_t>(info->ExceptionRecord->ExceptionInformation[1]);
-    }
     const uint64_t pc = reinterpret_cast<uint64_t>(info->ExceptionRecord->ExceptionAddress);
     park_late_guest_fault(kind);  // before the stack hint and minidump of a real fault
     print_host_stack_hint(info->ContextRecord->Rsp);
     if (code != EXCEPTION_BREAKPOINT && !g_finishing.load()) {
-        const std::string path = guest::minidump::select_path(g_options.report, "host", kind,
-                                                              static_cast<uint32_t>(GetCurrentProcessId()));
+        const std::string path = guest::minidump::select_path(g_options.report, "host", kind, static_cast<uint32_t>(GetCurrentProcessId()));
         if (write_minidump(path, info)) {
             g_minidump_path = path;
             std::fprintf(stderr, "[host-stack] minidump written to %s\n", path.c_str());
@@ -2917,23 +2917,17 @@ int main(int argc, char** argv) {
 
 #ifdef _WIN32
     install_host_fault_handlers();
-#endif
-#ifdef _WIN32
     guest::terminate_hook::install(&terminate_handler_report);  // every thread, not just this one
+    // abort() without a handler fast-fails (0xC0000409, no report, WER): exit with 3 instead.
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_invalid_parameter_handler([](const wchar_t* expr, const wchar_t* func, const wchar_t* file, unsigned line, uintptr_t) {
+        const uint64_t top_pc = print_invalid_parameter_stack(expr, func, file, line);
+        host_fault("host_invalid_parameter", 0, top_pc, kExitHostFault);
+    });
 #else
     std::set_terminate(&terminate_handler_report);
 #endif
     std::signal(SIGABRT, &abort_signal_report);
-#ifdef _WIN32
-    // abort() without a handler fast-fails (0xC0000409, no report, WER): exit with 3 instead.
-    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
-    _set_invalid_parameter_handler([](const wchar_t* expr, const wchar_t* func, const wchar_t* file, unsigned line, uintptr_t) {
-        std::fwprintf(stderr, L"[harness] _invalid_parameter: expr=%ls func=%ls file=%ls:%u\n",
-                      expr ? expr : L"(null)", func ? func : L"(null)", file ? file : L"(null)", line);
-        std::fflush(stderr);
-        host_fault("host_invalid_parameter", 0, 0, kExitHostFault);
-    });
-#endif
     {
         gpu::d3d12_guest::DeviceOptions device_options;
         device_options.refuse_native_pipelines = !g_options.native_pipelines;

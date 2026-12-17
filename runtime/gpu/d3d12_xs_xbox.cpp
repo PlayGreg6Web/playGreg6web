@@ -2612,6 +2612,11 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     if (!usable()) {
         return;
     }
+    // Snapshot bound pipelines at entry and keep strong COM refs to signature/args/count across
+    // the entire call so concurrent Release() on another guest thread cannot free them mid-call.
+    PipelineState* const gfx_pso = graphics_pso_;
+    PipelineState* const comp_pso = compute_pso_;
+    const bool last_compute = last_pso_was_compute_;
     const PipelineState* skip_pso = nullptr;  // tabled per shader identity once the work type is known
     const CommandSignature* signature = nullptr;
     bridge::IndirectExecution e;
@@ -2640,7 +2645,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         sample.count_offset = sample.count_pointer != 0 ? ctx.int_arg(6) : 0u;
         sample.max_count = static_cast<uint32_t>(ctx.int_arg(2));
         const PipelineState* bound = skip_pso != nullptr ? skip_pso
-                                     : graphics_pso_ != nullptr ? graphics_pso_ : compute_pso_;
+                                     : gfx_pso != nullptr ? gfx_pso : comp_pso;
         if (bound != nullptr && !bound->shader_identities().empty()) {
             sample.pipeline_hash = bound->shader_identities().front();
         }
@@ -2648,7 +2653,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         device_->count(counter);
         count_work(Work::IndirectExecutionsSkipped);
         if (skip_pso != nullptr) {
-            const bool dispatch = skip_pso == compute_pso_;
+            const bool dispatch = skip_pso == comp_pso;
             for (uint64_t id : skip_pso->shader_identities()) {
                 if (id != 0) {
                     drop_table().record(id, DropTable::Reason::IndirectSkipped, dispatch);
@@ -2673,7 +2678,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
             break;
         }
         if ((counter == xbox::Counter::IndirectMeshSkipped || counter == xbox::Counter::IndirectType105Skipped) &&
-            graphics_pso_ != nullptr && graphics_pso_->amplification()) {
+            gfx_pso != nullptr && gfx_pso->amplification()) {
             count_work(Work::IndirectAmplificationSkipped);
         }
         device_->note_skipped_draw();
@@ -2684,9 +2689,12 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::NullSignature);
         return;
     }
-    args = resource(InterfaceArg<IResourceHost>::resolve(ctx.int_arg(3)));
+    auto args_arg = InterfaceArg<IResourceHost>::resolve(ctx.int_arg(3));
+    args = resource(args_arg);
     const uint64_t count_pointer = ctx.int_arg(5);
-    count = count_pointer != 0 ? resource(InterfaceArg<IResourceHost>::resolve(count_pointer)) : nullptr;
+    auto count_arg = count_pointer != 0 ? InterfaceArg<IResourceHost>::resolve(count_pointer)
+                                        : InterfaceArg<IResourceHost>{};
+    count = count_pointer != 0 ? resource(count_arg) : nullptr;
     switch (signature->work_type()) {
     case CommandSignature::kIndirectArgDraw: e.kind = bridge::IndirectKind::Draw; break;
     case CommandSignature::kIndirectArgDrawIndexed: e.kind = bridge::IndirectKind::DrawIndexed; break;
@@ -2695,8 +2703,8 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         // G66: the bound graphics pipeline must be an emulated mesh pipeline.
         e.kind = bridge::IndirectKind::DispatchMesh;
         kind_known = true;
-        skip_pso = graphics_pso_;
-        if (graphics_pso_ == nullptr || graphics_pso_->mesh() == nullptr || !graphics_pso_->resolved()) {
+        skip_pso = gfx_pso;
+        if (gfx_pso == nullptr || gfx_pso->mesh() == nullptr || !gfx_pso->resolved()) {
             skip(xbox::Counter::IndirectMeshSkipped, IndirectSkipReason::MeshNoPipeline);
             return;
         }
@@ -2705,22 +2713,22 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         // Xbox-only 12-byte group-count dispatch: route according to the most recently bound
         // pipeline kind (compute vs mesh graphics) so binding a compute PSO after a mesh PSO
         // dispatches compute instead of re-dispatching the stale mesh PSO.
-        const bool mesh_bound = graphics_pso_ != nullptr && graphics_pso_->mesh() != nullptr;
-        const bool mesh_ready = mesh_bound && graphics_pso_->resolved();
-        const bool compute_ready = compute_pso_ != nullptr && compute_pso_->resolved();
-        if (last_pso_was_compute_ && compute_pso_ != nullptr) {
+        const bool mesh_bound = gfx_pso != nullptr && gfx_pso->mesh() != nullptr;
+        const bool mesh_ready = mesh_bound && gfx_pso->resolved();
+        const bool compute_ready = comp_pso != nullptr && comp_pso->resolved();
+        if (last_compute && comp_pso != nullptr) {
             e.kind = bridge::IndirectKind::Dispatch;
             if (!compute_ready) {
                 kind_known = true;
-                skip_pso = compute_pso_;
+                skip_pso = comp_pso;
                 skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
                 return;
             }
-        } else if (!last_pso_was_compute_ && mesh_bound) {
+        } else if (!last_compute && mesh_bound) {
             e.kind = bridge::IndirectKind::DispatchMesh;
             if (!mesh_ready) {
                 kind_known = true;
-                skip_pso = graphics_pso_;
+                skip_pso = gfx_pso;
                 skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
                 return;
             }
@@ -2729,9 +2737,9 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         } else if (compute_ready) {
             e.kind = bridge::IndirectKind::Dispatch;
         } else {
-            skip_pso = last_pso_was_compute_
-                           ? (compute_pso_ != nullptr ? compute_pso_ : graphics_pso_)
-                           : (graphics_pso_ != nullptr ? graphics_pso_ : compute_pso_);
+            skip_pso = last_compute
+                           ? (comp_pso != nullptr ? comp_pso : gfx_pso)
+                           : (gfx_pso != nullptr ? gfx_pso : comp_pso);
             skip(xbox::Counter::IndirectType105Skipped, IndirectSkipReason::Type105NoPipeline);
             return;
         }
@@ -2743,7 +2751,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     }
     kind_known = true;
     const bool graphics = e.kind != bridge::IndirectKind::Dispatch;
-    PipelineState* pso = graphics ? graphics_pso_ : compute_pso_;
+    PipelineState* pso = graphics ? gfx_pso : comp_pso;
     skip_pso = pso;
     // Only single-argument signatures (no root argument / view changes per command) are expressed.
     const uint32_t min_stride =
@@ -2758,7 +2766,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     const auto& sig_args = signature->args();
     const bool rect_list_draw =
         rect_list_ && (e.kind == bridge::IndirectKind::Draw || e.kind == bridge::IndirectKind::DrawIndexed);
-    const bool rect_list_unsupported = rect_list_draw && has_per_vertex_input_layout(graphics_pso_);
+    const bool rect_list_unsupported = rect_list_draw && has_per_vertex_input_layout(gfx_pso);
     if (sig_args.size() > 1 && sig_args.size() == signature->argument_count()) {
         const auto cls = indirect_view_args::classify_signature(sig_args, e.kind);
         if (cls.has_unsupported_arg) {
@@ -2779,7 +2787,9 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
                 skip(out.skip_counter, out.skip_reason);
                 return;
             }
-            pinned_.push_back(com::Ref<com::ComObject>::share(args));
+            if (args != nullptr) {
+                pinned_.push_back(com::Ref<com::ComObject>::share(args));
+            }
             if (count != nullptr) {
                 pinned_.push_back(com::Ref<com::ComObject>::share(count));
             }
@@ -2796,21 +2806,32 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
             count_work(Work::IndirectExecutionsEmitted);
             return;
         }
+        constexpr uint32_t kMaxIndirectConstWords = 64u;
         for (size_t a = 0; a + 1 < sig_args.size(); ++a) {
             const CommandSignature::Arg& arg = sig_args[a];
+            if (arg.type != CommandSignature::kIndirectArgConstant) {
+                skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::SigOtherArg);
+                return;
+            }
+            const uint32_t arg_words = CommandSignature::arg_bytes(arg) / 4u;
+            if (arg.num_words > kMaxIndirectConstWords || arg_words > (UINT32_MAX / 4u) - work_word) {
+                skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::SigOtherArg);
+                return;
+            }
             if (e.constant_count >= bridge::kMaxIndirectRootConstants) {
                 skip(xbox::Counter::IndirectSkipped, IndirectSkipReason::SigTooManyConstants);
                 return;
             }
             e.constants[e.constant_count++] = {arg.root_parameter, arg.dest_word, arg.num_words, work_word};
-            work_word += CommandSignature::arg_bytes(arg) / 4u;
+            work_word += arg_words;
         }
         e.work_word = work_word;
     }
+    const uint64_t work_bytes = uint64_t{work_word} * 4u;
     IndirectSkipReason invalid = IndirectSkipReason::None;
     if (signature->argument_count() != 1 && e.constant_count == 0) {
         invalid = IndirectSkipReason::SigArgCountMismatch;
-    } else if (signature->byte_stride() < min_stride + work_word * 4u) {
+    } else if (uint64_t{signature->byte_stride()} < uint64_t{min_stride} + work_bytes) {
         invalid = IndirectSkipReason::StrideTooSmall;
     } else if (args == nullptr || !args->is_buffer()) {
         invalid = IndirectSkipReason::ArgsUnresolved;
@@ -2834,14 +2855,14 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         device_->count(xbox::Counter::IndirectZeroCount);
         return;
     }
+    const uint64_t args_width = args->desc().Width;
     ExpandedRectBindings rect_binds{};
     if (rect_list_unsupported && e.kind == bridge::IndirectKind::DrawIndexed) {
         int32_t base_vertex = 0;
-        if (args->cpu_address() != 0 && !args->gpu_written() && e.max_count == 1u) {
-            const uint64_t bv_va = args->cpu_address() + args_offset + uint64_t{work_word} * 4u + 12u;
-            if (args_offset + uint64_t{work_word} * 4u + 16u <= args->desc().Width) {
-                (void)com::read_guest(bv_va, &base_vertex, sizeof(base_vertex));
-            }
+        if (args->cpu_address() != 0 && !args->gpu_written() && e.max_count == 1u &&
+            args_offset <= args_width && args_width - args_offset >= work_bytes + 16u) {
+            const uint64_t bv_va = args->cpu_address() + args_offset + work_bytes + 12u;
+            (void)com::read_guest(bv_va, &base_vertex, sizeof(base_vertex));
         }
         std::string rect_why;
         if (!prepare_rect_list_indexed_indirect(base_vertex, &rect_binds, &rect_why)) {
@@ -2857,14 +2878,22 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         bool active = false;
         ~RectVbRestoreGuard() {
             if (!active) { return; }
-            for (uint32_t pi = 0; pi < binds.count; ++pi) {
-                bridge.IASetVertexBuffers(binds.slots[pi], 1, &saved[binds.slots[pi]]);
+            const uint32_t n = std::min<uint32_t>(binds.count, ExpandedRectBindings::kMaxSlots);
+            for (uint32_t pi = 0; pi < n; ++pi) {
+                const uint32_t slot = binds.slots[pi];
+                if (slot < saved.size()) {
+                    bridge.IASetVertexBuffers(slot, 1, &saved[slot]);
+                }
             }
         }
     } rect_vb_guard{bridge_, bridge_vb_views_, rect_binds, false};
     if (e.rect_list_indexed_expand && rect_binds.count != 0) {
-        for (uint32_t pi = 0; pi < rect_binds.count; ++pi) {
-            bridge_.IASetVertexBuffers(rect_binds.slots[pi], 1, &rect_binds.views[pi]);
+        const uint32_t n = std::min<uint32_t>(rect_binds.count, ExpandedRectBindings::kMaxSlots);
+        for (uint32_t pi = 0; pi < n; ++pi) {
+            const uint32_t slot = rect_binds.slots[pi];
+            if (slot < bridge_vb_views_.size()) {
+                bridge_.IASetVertexBuffers(slot, 1, &rect_binds.views[pi]);
+            }
         }
         rect_vb_guard.active = true;
     }
@@ -2878,23 +2907,24 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         pinned_.push_back(com::Ref<com::ComObject>::share(count));
     }
     if (e.kind == bridge::IndirectKind::Dispatch && args->cpu_address() != 0 && !args->gpu_written() &&
-        pso != nullptr && !pso->shader_identities().empty()) {
+        pso != nullptr && !pso->shader_identities().empty() && args_offset <= args_width) {
         uint32_t peek_count = std::min<uint32_t>(e.max_count, 64u);
         if (count != nullptr && count->cpu_address() != 0 && !count->gpu_written() &&
-            count_offset + 4u <= count->desc().Width) {
+            count_offset <= count->desc().Width && count->desc().Width - count_offset >= 4u) {
             uint32_t cval = peek_count;
             if (com::read_guest(count->cpu_address() + count_offset, &cval, sizeof(cval))) {
                 peek_count = std::min(peek_count, cval);
             }
         }
+        const uint64_t args_avail = args_width - args_offset;
         uint32_t max_x = 0;
         constexpr uint32_t kMaxBogusDim = 16777216u;
         for (uint32_t i = 0; i < peek_count; ++i) {
-            const uint64_t off = args_offset + uint64_t{i} * e.stride + uint64_t{work_word} * 4u;
-            if (off + 4u > args->desc().Width) { break; }
+            const uint64_t rel = uint64_t{i} * uint64_t{e.stride} + work_bytes;
+            if (rel > args_avail || args_avail - rel < 4u) { break; }
             uint32_t x = 0;
-            if (com::read_guest(args->cpu_address() + off, &x, sizeof(x)) && x > indirect_split::kMaxDim &&
-                x <= kMaxBogusDim && x > max_x) {
+            if (com::read_guest(args->cpu_address() + args_offset + rel, &x, sizeof(x)) &&
+                x > indirect_split::kMaxDim && x <= kMaxBogusDim && x > max_x) {
                 max_x = x;
             }
         }
@@ -2902,9 +2932,10 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
             indirect_split::note_observed_oversize(pso->shader_identities().front(), max_x);
         }
     }
-    if (writer_trace::global().enabled() && args->cpu_address() != 0) [[unlikely]] {
+    if (writer_trace::global().enabled() && args->cpu_address() != 0 &&
+        args_offset <= args_width && args_width - args_offset >= work_bytes + sizeof(uint32_t) * 3u) [[unlikely]] {
         uint32_t words[3] = {0, 0, 0};  // #2419: the guest CPU view of the record (indirect_writer_trace.h)
-        const uint64_t record = args_offset + uint64_t{work_word} * 4u;
+        const uint64_t record = args_offset + work_bytes;
         if (com::read_guest(args->cpu_address() + record, words, sizeof(words))) {
             writer_trace::global().note_cpu_view(args->id(), record, words);
         }
@@ -2916,7 +2947,8 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         const va_watch::ScopedWork work("ExecuteIndirect", ids != nullptr && !ids->empty() ? ids->front() : 0);
         executed = bridge_.ExecuteIndirect(e);
     }
-    count_object_reuse(reuse_before, bridge_.stats());
+    const bridge::BridgeStats stats_after = bridge_.stats();
+    count_object_reuse(reuse_before, stats_after);
     if (!executed) {
         skip(e.kind == bridge::IndirectKind::DispatchMesh ? xbox::Counter::IndirectMeshSkipped
              : signature->work_type() == CommandSignature::kIndirectArgXbox105 ? xbox::Counter::IndirectType105Skipped
@@ -2929,8 +2961,10 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         : e.kind == bridge::IndirectKind::DrawIndexed ? IndirectSkipKind::DrawIndexed
         : e.kind == bridge::IndirectKind::Dispatch    ? IndirectSkipKind::Dispatch
                                                       : IndirectSkipKind::DispatchMesh,
-        bridge_.stats().indirect_commands - reuse_before.indirect_commands,
-        bridge_.stats().indirect_truncated - reuse_before.indirect_truncated);
+        stats_after.indirect_commands >= reuse_before.indirect_commands
+            ? stats_after.indirect_commands - reuse_before.indirect_commands : 0u,
+        stats_after.indirect_truncated >= reuse_before.indirect_truncated
+            ? stats_after.indirect_truncated - reuse_before.indirect_truncated : 0u);
     if (e.rect_list_indexed_expand) {
         device_->count(xbox::Counter::RectListDrawsExpanded);
     }

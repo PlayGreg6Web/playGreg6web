@@ -3,8 +3,18 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <span>
+#include <string>
 #include <thread>
+#include <vector>
 
+#include "abi/playgta6_abi.h"
+#include "guest/boot.h"
+#include "os/host_alloc_purge.h"
+#include "os/host_sleep.h"
+#include "os/image_loader.h"
+#include "os/vmem.h"
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
 
@@ -150,12 +160,152 @@ void test_sleep_follows_cap() {
     ResetHostStallForTesting();
 }
 
+void dummy_lifted_entry(Pg6GuestState* s) {
+    s->gpr[playgta6::GuestReg::Rax] = 0;
+    s->gpr[playgta6::GuestReg::Rsp] += 8;
+}
+
+void dummy_native_helper() {}
+
+size_t mock_capture_host_stack(void** frames, size_t max_frames) {
+    // Emit 30 native frames (exceeding the 24-frame native cap) plus 1 lifted frame at the end.
+    size_t n = 0;
+    void* native_fn = reinterpret_cast<void*>(&dummy_native_helper);
+    for (size_t i = 0; i < 30 && n < max_frames; ++i) {
+        frames[n++] = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(native_fn));
+    }
+    if (n < max_frames) {
+        frames[n++] = reinterpret_cast<void*>(&dummy_lifted_entry);
+    }
+    return n;
+}
+
+std::vector<uint8_t> make_minimal_pgim(uint64_t base, uint32_t entry_rva) {
+    auto put32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    auto put64 = [](std::vector<uint8_t>& out, uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    std::vector<uint8_t> text(4096, 0x90);
+    std::vector<uint8_t> out = {'P', 'G', 'I', 'M'};
+    put32(out, 1);         // version
+    put32(out, 64);        // header bytes
+    put32(out, 64);        // section entry bytes
+    put32(out, 0);         // flags
+    put32(out, 4096);      // page size
+    put64(out, base);      // preferred base
+    put32(out, 0x2000);    // size of image
+    put32(out, 0x1000);    // size of headers
+    put32(out, entry_rva); // entry rva
+    put32(out, 1);         // section count
+    put32(out, 0);         // reloc count
+    put32(out, 0);         // reserved
+    put64(out, 4096 + text.size());
+    std::string name = ".text";
+    name.resize(16, '\0');
+    out.insert(out.end(), name.begin(), name.end());
+    put32(out, 0x1000);    // rva
+    put32(out, 0x1000);    // vsize
+    put32(out, playgta6::os::pgim::kProtRead | playgta6::os::pgim::kProtExecute);
+    put32(out, 0);         // flags
+    put64(out, 4096);      // file offset
+    put64(out, text.size());
+    put64(out, playgta6::os::pgim::fnv1a_64(text.data(), text.size()));
+    put32(out, 0);
+    put32(out, 0);
+    out.resize(4096, 0);
+    out.insert(out.end(), text.begin(), text.end());
+    return out;
+}
+
+// Fix #1: capture_host_frames preserves native C++ frames (capped at 24) alongside lifted frames.
+void test_native_host_frames_preserved_on_fault() {
+    using namespace playgta6::guest;
+    constexpr uint64_t kTestBase = 0x140000000ULL;
+    constexpr uint32_t kTestEntryRva = 0x1000u;
+    constexpr uint64_t kTestEntry = kTestBase + kTestEntryRva;
+    const std::vector<uint8_t> pgim = make_minimal_pgim(kTestBase, kTestEntryRva);
+    playgta6::os::pgim::MemoryImageReader reader(pgim);
+    playgta6::os::VirtualMemoryArena arena;
+    playgta6::os::win32::set_vmem_arena(&arena);
+    static const LiftedFunctionEntry kTable[] = {{kTestEntry, &dummy_lifted_entry}};
+    BootModule exe;
+    exe.image = &reader;
+    exe.name = "fault_test.exe";
+    exe.lifted_tables.push_back(std::span<const LiftedFunctionEntry>(kTable));
+    BootConfig cfg;
+    cfg.modules.push_back(std::move(exe));
+    cfg.arena = &arena;
+    cfg.run_tls_callbacks = false;
+    cfg.call_entry = true;
+    cfg.log_progress = false;
+    cfg.capture_host_stack = &mock_capture_host_stack;
+    cfg.host_function_start = [](uint64_t pc) -> uint64_t {
+        const uint64_t lifted = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dummy_lifted_entry));
+        return pc == lifted ? lifted : 0;
+    };
+    const BootResult res = run_boot(cfg);
+    CHECK(res.status == BootStatus::Exited);
+
+    const uint64_t native_pc = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dummy_native_helper));
+    CHECK(report_host_fault("host_invalid_parameter", 0, native_pc));
+    const std::string report = last_report_json();
+    CHECK(report.find("\"kind\": \"host_invalid_parameter\"") != std::string::npos);
+    CHECK(report.find("\"host_frames\": [") != std::string::npos);
+    // Both native frames ("function": "0x0") and the lifted frame ("function": "0x140001000") are preserved.
+    size_t native_count = 0;
+    size_t pos = 0;
+    while ((pos = report.find("\"function\": \"0x0\"", pos)) != std::string::npos) {
+        ++native_count;
+        pos += 17;
+    }
+    CHECK(native_count == 24);
+    CHECK(report.find("\"function\": \"0x140001000\"") != std::string::npos);
+    const std::string summary = last_summary();
+    CHECK(summary.find("[native]") != std::string::npos);
+#ifdef _WIN32
+    CHECK(report.find("\"symbol\": \"") != std::string::npos);
+#endif
+    reset_boot();
+    playgta6::os::win32::set_vmem_arena(nullptr);
+}
+
+// Fix #2: host_sleep power_state_json / stats JSON never underflow snprintf buffer sizes.
+void test_host_sleep_power_state_json() {
+    using namespace playgta6::os::host_sleep;
+    const std::string p = power_state_json();
+    CHECK(!p.empty() && p.front() == '{' && p.back() == '}');
+    CHECK(p.find("\"execution_speed_optout\"") != std::string::npos);
+    CHECK(p.find("\"error\"") != std::string::npos);
+    const std::string s = guest_sleep_stats_json();
+    CHECK(!s.empty() && s.front() == '{' && s.back() == '}');
+    CHECK(s.find("\"power\": {") != std::string::npos);
+    const std::string tw = guest_timed_wait_stats_json();
+    CHECK(!tw.empty() && tw.front() == '{' && tw.back() == '}');
+}
+
+// Fix #5: PG6_MI_PURGE defaults to gentle burst purge while honoring explicit off/0/always overrides.
+void test_purge_mode_defaults() {
+    using namespace playgta6::os;
+    CHECK(parse_purge_mode(nullptr) == PurgeMode::kBurst);
+    CHECK(parse_purge_mode("") == PurgeMode::kBurst);
+    CHECK(parse_purge_mode("1") == PurgeMode::kBurst);
+    CHECK(parse_purge_mode("burst") == PurgeMode::kBurst);
+    CHECK(parse_purge_mode("off") == PurgeMode::kOff);
+    CHECK(parse_purge_mode("0") == PurgeMode::kOff);
+    CHECK(parse_purge_mode("always") == PurgeMode::kAlways);
+}
+
 }  // namespace
 
 int main() {
     test_hold_and_release();
     test_with_gpu_wait_hold();
     test_sleep_follows_cap();
+    test_host_sleep_power_state_json();
+    test_purge_mode_defaults();
+    test_native_host_frames_preserved_on_fault();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_clock_cap failed with %d failure(s)\n", g_failures);
         return 1;
