@@ -47,7 +47,7 @@
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/sample_type_hints_model.h"
-#include "gpu/native_exec/compile_cap_model.h"
+#include "gpu/native_exec/pipeline_compile_policy.h"
 #include "gpu/native_exec/shader_module_lru.h"
 #include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
@@ -3487,6 +3487,26 @@ void test_target_dump_model() {
     CHECK(st.find("vp 0,0 1280x720 depth 0..1 sref 3") != std::string::npos);
     CHECK(st.find("wmask 0xf") != std::string::npos);
     CHECK(draw_state_text(k, 0, nullptr, nullptr).find("ds none") != std::string::npos);
+    // Wave 14: append_snprintf guards against UCRT size_t underflow when chained calls truncate.
+    {
+        char tiny[12] = {}, one[1] = {'x'};
+        size_t pos = 0, p1 = 0;
+        append_snprintf(tiny, pos, "hello %s", "world-overflow");
+        CHECK(pos == 11 && tiny[11] == '\0' && std::string(tiny) == "hello world");
+        append_snprintf(tiny, pos, " | more %u %d", 12345u, -999);
+        append_snprintf(tiny, pos, " | tail");
+        append_snprintf(one, p1, "abc");
+        CHECK(pos == 11 && tiny[11] == '\0' && std::string(tiny) == "hello world" && p1 == 0 && one[0] == '\0');
+        GpuRenderPipelineKey ek = k;
+        ek.depth_stencil.depth_bias = std::numeric_limits<int32_t>::min();
+        const float fmax = std::numeric_limits<float>::max(), fnan = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(&ek.depth_stencil.depth_bias_slope_scale_bits, &fmax, 4);
+        std::memcpy(&ek.depth_stencil.depth_bias_clamp_bits, &fnan, 4);
+        const float evp[6] = {-fmax, fmax, fmax, -fmax, std::numeric_limits<float>::infinity(), fnan};
+        const uint32_t esref = std::numeric_limits<uint32_t>::max();
+        const std::string est = draw_state_text(ek, 255, evp, &esref);
+        CHECK(!est.empty() && est.size() < 512 && est.find("sref 4294967295") != std::string::npos);
+    }
 
     CHECK(probe_text(4, 0x5e, 0, 0).find("NO COVERAGE") != std::string::npos);
     CHECK(probe_text(4, 0x5e, 0, 10).find("NOTHING PASSED") != std::string::npos);
@@ -4082,6 +4102,38 @@ void test_compile_cap_model() {
     CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
     CHECK(!prewarm_has_compile_headroom_decoupled(4, 6u, 4, 16, 1u) && prewarm_has_compile_headroom_decoupled(5, 6u, 21, 16, 0u) && !prewarm_has_compile_headroom_decoupled(6, 6u, 6, 16, 0u));
+    // Wave 14: loading drain cap, anti-starvation cold-heavy lane promotion, sort priority, capture budgets, replay gate.
+    CHECK(effective_deferred_drain_pipe_cap(6u, 2u, false, false, false) == 5u &&
+          effective_deferred_drain_pipe_cap(8u, 2u, false, false, false) == 7u &&
+          effective_deferred_drain_pipe_cap(4u, 2u, false, false, false) == 3u);
+    CHECK(effective_deferred_drain_pipe_cap(6u, 2u, false, false, true) == 2u &&
+          effective_deferred_drain_pipe_cap(6u, 2u, false, true, true) == 3u &&
+          effective_deferred_drain_pipe_cap(6u, 2u, true, false, false) == 4u);
+    {
+        std::vector<DeferredCand> hq = {
+            {32u * 1024u, 1u, true, 10u, 0u, true, false, false},    // fast-lane mesh
+            {600u * 1024u, 2u, false, 20u, 2u, false, false, false}, // heavy generic
+            {600u * 1024u, 2u, false, 21u, 2u, false, true, false},  // heavy fullscreen lighting
+            {600u * 1024u, 354u, true, 22u, 2u, false, false, false},// heavy hot GI compute
+        };
+        sort_deferred_candidates_v2(hq, /*want_hot=*/true, /*warm_cache=*/true, kH);
+        CHECK(hq[0].id == 10u && hq[1].id == 22u && hq[2].id == 21u && hq[3].id == 20u);
+        CHECK(pick_cold_heavy_lane_candidate(hq, true, 0u, 0, 6u, kC, kG) == 1u &&
+              pick_cold_heavy_lane_candidate(hq, true, 1u, 0, 6u, kC, kG) == hq.size() &&
+              pick_cold_heavy_lane_candidate(hq, true, 0u, 4, 6u, kC, kG) == hq.size());
+        std::vector<DeferredCand> cq = {{600u * 1024u, 0u, false, 30u, 0u, false, false, false},
+                                        {600u * 1024u, 0u, false, 31u, 0u, false, true, false}};
+        sort_deferred_candidates_v2(cq, /*want_hot=*/false, /*warm_cache=*/true, kH);
+        CHECK(cq[0].id == 31u);
+    }
+    CHECK(kCaptureWarmFrameWaitMaxNs <= 6000ull * 1000000ull && kCaptureColdGiantFrameWaitMaxNs <= 2000ull * 1000000ull &&
+          kCaptureColdGiantFrameWaitMaxNs == 2u * kCaptureColdGiantPipeWaitMaxNs);
+    CHECK(replay_can_acquire_gate_slot(0, 6u, 0, false, 0u) && replay_can_acquire_gate_slot(4, 6u, 0, false, 0u) &&
+          !replay_can_acquire_gate_slot(5, 6u, 1, false, 0u) && !replay_can_acquire_gate_slot(6, 6u, 0, false, 0u) &&
+          replay_can_acquire_gate_slot(3, 6u, 0, true, 0u) && !replay_can_acquire_gate_slot(4, 6u, 0, true, 0u) &&
+          !replay_can_acquire_gate_slot(0, 6u, 0, true, 1u));
+    std::atomic<uint32_t> gslot{0u};
+    CHECK(try_acquire_capped_slot(gslot, 1u) && !try_acquire_capped_slot(gslot, 1u) && gslot.load() == 1u);
 
     // Builder threads: clamped to the cap, untouched when not bounded.
     CHECK(clamp_to_compile_cap(6, 2) == 2);
@@ -4828,75 +4880,20 @@ void test_reflection_cube_array_lut_sidecar() {
 }
 
 int main() {
-    test_memory_model();
-    test_mesh_output_gate();
-    test_present_model();
-    test_shader_payloads();
-    test_pack();
-    test_formats();
-    test_write_texture_plan();
-    test_clamps();
-    test_walk();
-    test_clear_color();
-    test_begin_render_pass();
-    test_write_buffer();
-    test_split_frames();
-    test_digest();
-    test_readback_decode();
-    test_readback_layout();
-    test_readback_deliver();
-    test_v1_vertex_layout();
-    test_negotiated_limits();
-    test_layout_remap();
-    test_blit_model();
-    test_show_target_model();
-    test_target_dump_model();
-    test_pipe_wait_budget();
-    test_recovery_replay_model();
-    test_recovery_hot_wait_parallel();
-    test_shader_workers();
-    test_remap_bindings_match();
-    test_raise_remap_min_sizes();
-    test_wgsl_declared_min_sizes();
-    test_shifted_pack_shader();
-    test_wgsl_group_bindings();
-    test_fit_missing_groups();
-    test_fit_stage_limits();
-    test_layout_over_limit_table();
-    test_reflected_remap_layout_limits();
-    test_fit_failure_classes();
-    test_fragment_outputs();
-    test_error_scope_model();
-    test_device_error_kinds();
-    test_binding_fit();
-    test_view_alias_model();
-    test_clear_model();
-    test_gpu_stall_watch();
-    test_gpu_stall_monitor_fake_fence();
-    test_gpu_stall_action_and_record();
-    test_inflight_record();
-    test_inflight_sub_pipes();
-    test_submit_gpu_times();
-    test_submit_split_trigger();
-    test_submit_count_cut();
-    test_breadcrumb_log();
-    test_compute_pass_split();
-    test_time_split();
-    test_inline_wgsl_signature();
-    test_dispatch_watch();
-    test_adapter_model();
-    test_usage_scope_model();
-    test_binding_access_model();
-    test_rt_prelude_model();
-    test_reorder_window_model();
-    test_pipeline_replay_model();
-    test_pipeline_join_model();
-    test_compile_cap_model();
-    test_reflection_cube_array_lut_sidecar();
-    test_shader_module_lru();
-    test_sample_type_hints();
-    test_alias_scratch_urgent_trim();
-    test_compile_budget_model();
+    test_memory_model(); test_mesh_output_gate(); test_present_model(); test_shader_payloads(); test_pack();
+    test_formats(); test_write_texture_plan(); test_clamps(); test_walk(); test_clear_color();
+    test_begin_render_pass(); test_write_buffer(); test_split_frames(); test_digest(); test_readback_decode();
+    test_readback_layout(); test_readback_deliver(); test_v1_vertex_layout(); test_negotiated_limits(); test_layout_remap();
+    test_blit_model(); test_show_target_model(); test_target_dump_model(); test_pipe_wait_budget(); test_recovery_replay_model();
+    test_recovery_hot_wait_parallel(); test_shader_workers(); test_remap_bindings_match(); test_raise_remap_min_sizes(); test_wgsl_declared_min_sizes();
+    test_shifted_pack_shader(); test_wgsl_group_bindings(); test_fit_missing_groups(); test_fit_stage_limits(); test_layout_over_limit_table();
+    test_reflected_remap_layout_limits(); test_fit_failure_classes(); test_fragment_outputs(); test_error_scope_model(); test_device_error_kinds();
+    test_binding_fit(); test_view_alias_model(); test_clear_model(); test_gpu_stall_watch(); test_gpu_stall_monitor_fake_fence();
+    test_gpu_stall_action_and_record(); test_inflight_record(); test_inflight_sub_pipes(); test_submit_gpu_times(); test_submit_split_trigger();
+    test_submit_count_cut(); test_breadcrumb_log(); test_compute_pass_split(); test_time_split(); test_inline_wgsl_signature();
+    test_dispatch_watch(); test_adapter_model(); test_usage_scope_model(); test_binding_access_model(); test_rt_prelude_model();
+    test_reorder_window_model(); test_pipeline_replay_model(); test_pipeline_join_model(); test_compile_cap_model(); test_reflection_cube_array_lut_sidecar();
+    test_shader_module_lru(); test_sample_type_hints(); test_alias_scratch_urgent_trim(); test_compile_budget_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

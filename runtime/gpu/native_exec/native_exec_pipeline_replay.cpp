@@ -1,5 +1,6 @@
 // NativeExecutor::Impl translation unit: native_exec_pipeline_replay.cpp
 #include "gpu/native_exec/native_executor_impl.h"
+#include "gpu/native_exec/pipeline_compile_policy.h"
 
 #include <list>
 
@@ -299,24 +300,39 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
         const bool is_huge = total_bytes >= kHugeShaderBytes;
         const bool is_giant = total_bytes >= kGiantShaderBytes;
         replay_rec->mark_loaded(i, 1);
+        bool acquired_gate = false;
+        bool acquired_giant = false;
         while (!run.stop.load()) {
-            // Keep at least 1 gate slot free for title compiles when active, and cap replay
-            // giants to 1 so two replay threads never occupy both Dawn worker threads at once.
+            // Respect the hard compile gate, reserve headroom for active title compiles, and
+            // atomically serialize replay giants to 1 so two replay threads never occupy both Dawn
+            // worker threads at once.
             const uint32_t cap = g_gate.cap();
-            const bool reserve_for_title =
-                cap >= 3u && g_compile_pending.load(std::memory_order_relaxed) > 0 &&
-                g_gate.inflight() + 1 >= static_cast<int64_t>(cap);
-            const bool giant_busy =
-                is_giant && g_giant_compiles_inflight.load(std::memory_order_relaxed) >= kMaxGiantCompilesInflight;
-            if (!reserve_for_title && !giant_busy && g_gate.try_begin()) break;
+            if (replay_can_acquire_gate_slot(g_gate.inflight(), cap, g_compile_pending.load(std::memory_order_relaxed),
+                                             is_giant, g_giant_compiles_inflight.load(std::memory_order_relaxed))) {
+                if (!is_giant || try_acquire_capped_slot(g_giant_compiles_inflight, kMaxGiantCompilesInflight)) {
+                    acquired_giant = is_giant;
+                    if (g_gate.try_begin()) {
+                        acquired_gate = true;
+                        break;
+                    }
+                    if (acquired_giant) {
+                        g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
+                        acquired_giant = false;
+                    }
+                }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        if (run.stop.load()) break;
+        if (!acquired_gate) break;
+        if (run.stop.load()) {
+            if (acquired_giant) g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
+            g_gate.end();
+            break;
+        }
         if (is_huge) g_huge_compiles_inflight.fetch_add(1, std::memory_order_relaxed);
-        if (is_giant) g_giant_compiles_inflight.fetch_add(1, std::memory_order_relaxed);
         const uint64_t t0 = now_ns();
         const int r = replay_build(run, p, mods);  // 1 built, 0 failed, 2 the title created it first, -1 stopped
-        if (is_giant) g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
+        if (acquired_giant) g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
         if (is_huge) g_huge_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
         g_gate.end();
         if (r < 0) break;

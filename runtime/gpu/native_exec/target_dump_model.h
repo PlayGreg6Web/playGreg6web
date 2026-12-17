@@ -241,6 +241,40 @@ inline const char* dump_compare_name(uint8_t c) {
     static const char* kN[9] = {"undef", "never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always"};
     return c < 9 ? kN[c] : "bad";
 }
+// Safe bounded append into a fixed char buffer: guards against MSVC UCRT `_invalid_parameter_noinfo()`
+// when a prior `snprintf` returns an untruncated length >= remaining size (or < 0 on error).
+template <size_t N>
+inline void append_snprintf(char (&buf)[N], size_t& pos, const char* text) noexcept {
+    if (pos >= N || !text) return;
+    const size_t rem = N - pos;
+    if (rem <= 1) {
+        buf[N - 1] = '\0';
+        pos = N - 1;
+        return;
+    }
+    const size_t len = std::min<size_t>(std::strlen(text), rem - 1);
+    std::memcpy(buf + pos, text, len);
+    pos += len;
+    buf[pos] = '\0';
+}
+
+template <size_t N, class First, class... Rest>
+inline void append_snprintf(char (&buf)[N], size_t& pos, const char* fmt, First first, Rest... rest) noexcept {
+    if (pos >= N || !fmt) return;
+    const size_t rem = N - pos;
+    if (rem <= 1) {
+        buf[N - 1] = '\0';
+        pos = N - 1;
+        return;
+    }
+    const int n = std::snprintf(buf + pos, rem, fmt, first, rest...);
+    if (n > 0) {
+        pos += std::min<size_t>(static_cast<size_t>(n), rem - 1);
+    } else if (n < 0) {
+        buf[pos] = '\0';
+    }
+}
+
 inline std::string draw_state_text(const GpuRenderPipelineKey& k, uint8_t depth_fmt, const float* viewport6,
                                    const uint32_t* stencil_ref) {
     const GpuDepthStencilKey& d = k.depth_stencil;
@@ -249,34 +283,35 @@ inline std::string draw_state_text(const GpuRenderPipelineKey& k, uint8_t depth_
     std::memcpy(&slope, &d.depth_bias_slope_scale_bits, 4);
     std::memcpy(&clamp, &d.depth_bias_clamp_bits, 4);
     char buf[512];
-    int n;
+    buf[0] = '\0';
+    size_t pos = 0;
     if (depth_fmt == 0) {
-        n = std::snprintf(buf, sizeof buf, " | ds none");
+        append_snprintf(buf, pos, " | ds none");
     } else {
-        n = std::snprintf(buf, sizeof buf,
-                          " | ds fmt%u cmp %s write %u bias %d/%g/%g stencil f %s %u/%u/%u b %s %u/%u/%u rm 0x%x wm 0x%x",
-                          depth_fmt, dump_compare_name(d.depth_compare), d.depth_write_enabled, d.depth_bias,
-                          static_cast<double>(slope), static_cast<double>(clamp), dump_compare_name(d.stencil_front.compare),
-                          d.stencil_front.fail_op, d.stencil_front.depth_fail_op, d.stencil_front.pass_op,
-                          dump_compare_name(d.stencil_back.compare), d.stencil_back.fail_op, d.stencil_back.depth_fail_op,
-                          d.stencil_back.pass_op, d.stencil_read_mask, d.stencil_write_mask);
+        append_snprintf(buf, pos,
+                        " | ds fmt%u cmp %s write %u bias %d/%g/%g stencil f %s %u/%u/%u b %s %u/%u/%u rm 0x%x wm 0x%x",
+                        depth_fmt, dump_compare_name(d.depth_compare), d.depth_write_enabled, d.depth_bias,
+                        static_cast<double>(slope), static_cast<double>(clamp), dump_compare_name(d.stencil_front.compare),
+                        d.stencil_front.fail_op, d.stencil_front.depth_fail_op, d.stencil_front.pass_op,
+                        dump_compare_name(d.stencil_back.compare), d.stencil_back.fail_op, d.stencil_back.depth_fail_op,
+                        d.stencil_back.pass_op, d.stencil_read_mask, d.stencil_write_mask);
     }
     static const char* kCull[3] = {"none", "front", "back"};
     uint32_t wm = 0;
     for (uint32_t i = 0; i < std::min<uint32_t>(k.color_target_count, 8); ++i)
         wm |= uint32_t{k.color_targets[i].write_mask & 0xfu} << (4 * i);
-    n += std::snprintf(buf + n, sizeof buf - n, " | prim topo %u cull %s front %s unclipped %u | ms %u mask 0x%x a2c %u wmask 0x%x",
-                       p.topology, p.cull_mode < 3 ? kCull[p.cull_mode] : "bad", p.front_face == 1 ? "cw" : "ccw",
-                       p.unclipped_depth, k.multisample.count, k.multisample.mask, k.multisample.alpha_to_coverage_enabled, wm);
+    append_snprintf(buf, pos, " | prim topo %u cull %s front %s unclipped %u | ms %u mask 0x%x a2c %u wmask 0x%x",
+                    p.topology, p.cull_mode < 3 ? kCull[p.cull_mode] : "bad", p.front_face == 1 ? "cw" : "ccw",
+                    p.unclipped_depth, k.multisample.count, k.multisample.mask, k.multisample.alpha_to_coverage_enabled, wm);
     if (viewport6)
-        n += std::snprintf(buf + n, sizeof buf - n, " | vp %g,%g %gx%g depth %g..%g", static_cast<double>(viewport6[0]),
-                           static_cast<double>(viewport6[1]), static_cast<double>(viewport6[2]),
-                           static_cast<double>(viewport6[3]), static_cast<double>(viewport6[4]),
-                           static_cast<double>(viewport6[5]));
+        append_snprintf(buf, pos, " | vp %g,%g %gx%g depth %g..%g", static_cast<double>(viewport6[0]),
+                        static_cast<double>(viewport6[1]), static_cast<double>(viewport6[2]),
+                        static_cast<double>(viewport6[3]), static_cast<double>(viewport6[4]),
+                        static_cast<double>(viewport6[5]));
     else
-        n += std::snprintf(buf + n, sizeof buf - n, " | vp default");
-    if (stencil_ref) std::snprintf(buf + n, sizeof buf - n, " sref %u", *stencil_ref);
-    return buf;
+        append_snprintf(buf, pos, " | vp default");
+    if (stencil_ref) append_snprintf(buf, pos, " sref %u", *stencil_ref);
+    return std::string(buf, pos);
 }
 
 // --dump-probe all | 0x<hash>[,0x<hash>...]: the draws to probe (pipeline hash, or its vertex / fragment shader).

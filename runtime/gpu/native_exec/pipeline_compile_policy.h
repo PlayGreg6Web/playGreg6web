@@ -62,16 +62,17 @@ inline constexpr uint64_t kWarmFastSyncSlowMissNs = 250ull * 1000000ull;
 inline constexpr uint64_t kWarmSmallShaderWaitNs = 500ull * 1000000ull;
 inline constexpr uint64_t kWarmVerifiedFastSyncMaxBytes = 2ull * 1024ull * 1024ull;
 
-// Wave 12: Separated capture-frame budgets (cold giants vs. warm/small drain).
-// Worst-case combined (1 s + 5 s = 6 s) stays safely below the ~20 s guest render-thread watchdog (sub_1423CF620).
-inline constexpr uint64_t kCaptureColdGiantSlotWaitMaxNs = 250ull * 1000000ull;
-inline constexpr uint64_t kCaptureColdGiantPipeWaitMaxNs = 500ull * 1000000ull;
-inline constexpr uint64_t kCaptureColdGiantFrameWaitMaxNs = 1000ull * 1000000ull;
-inline constexpr uint64_t kScreenshotColdGiantFrameWaitMaxNs = 500ull * 1000000ull;
-inline constexpr uint64_t kCaptureWarmSlotWaitMaxNs = 250ull * 1000000ull;
-inline constexpr uint64_t kCaptureWarmPipeWaitMaxNs = 1000ull * 1000000ull;
-inline constexpr uint64_t kCaptureWarmFrameWaitMaxNs = 5000ull * 1000000ull;
-inline constexpr uint64_t kScreenshotWarmFrameWaitMaxNs = 4000ull * 1000000ull;
+// Wave 12/14: Separated capture-frame budgets (cold giants vs. warm/small drain).
+// Worst-case combined (2 s + 6 s = 8 s) stays safely below the ~20 s guest render-thread watchdog (sub_1423CF620),
+// while giving hot deferred lighting/GI/post pipelines enough headroom to compile and execute on capture frames.
+inline constexpr uint64_t kCaptureColdGiantSlotWaitMaxNs = 500ull * 1000000ull;
+inline constexpr uint64_t kCaptureColdGiantPipeWaitMaxNs = 1000ull * 1000000ull;
+inline constexpr uint64_t kCaptureColdGiantFrameWaitMaxNs = 2000ull * 1000000ull;
+inline constexpr uint64_t kScreenshotColdGiantFrameWaitMaxNs = 1000ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmSlotWaitMaxNs = 500ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmPipeWaitMaxNs = 1500ull * 1000000ull;
+inline constexpr uint64_t kCaptureWarmFrameWaitMaxNs = 6000ull * 1000000ull;
+inline constexpr uint64_t kScreenshotWarmFrameWaitMaxNs = 5000ull * 1000000ull;
 
 // Single source of truth for BOTH pipeline arrival (`create_*_pipeline2`) AND build (`build_*_pipeline2` /
 // `settle_budgeted`): guarantees arrival never bypasses `compile_gated()` only for `build_*_pipeline2` to
@@ -731,6 +732,7 @@ inline constexpr bool deferred_hot_precedes_priority(const DeferredCand& a, cons
     if ((ba == 0 || ba == 2 || ba == 3) && pa != pb) return pa;
     if (a.skipped_frames != b.skipped_frames) return a.skipped_frames > b.skipped_frames;
     if ((ba == 1 || ba >= 3) && a.hot_hits != b.hot_hits) return a.hot_hits > b.hot_hits;
+    if (ba >= 4 && pa != pb) return pa;
     return a.bytes < b.bytes;
 }
 
@@ -747,7 +749,7 @@ inline constexpr bool deferred_cold_precedes_fast_first(const DeferredCand& a, c
     if (ba != bb) return ba < bb;
     const bool pa = a.mesh_output || a.fullscreen;
     const bool pb = b.mesh_output || b.fullscreen;
-    if (ba == 0 && pa != pb) return pa;
+    if (pa != pb) return pa;
     return a.bytes < b.bytes;
 }
 
@@ -764,6 +766,69 @@ inline void sort_deferred_candidates_v2(std::vector<DeferredCand>& cands, bool w
         if (a.compute != b.compute) return a.compute < b.compute;
         return a.id < b.id;
     });
+}
+
+// Wave 14: During loading/menu/intro frames (`!scene_entered`), aggressively drain cold deferred
+// pipelines up to `gate_cap` (reserving at most 1 slot for active shader workers when `gate_cap > 2`)
+// so world/skinning/lighting/GI pipelines compile ahead of gameplay instead of leaving `g_gate` idle.
+inline constexpr uint32_t effective_deferred_drain_pipe_cap(uint32_t gate_cap, uint32_t shader_worker_threads,
+                                                            bool want_hot, bool warm_cache,
+                                                            bool scene_entered) noexcept {
+    if (want_hot || scene_entered) {
+        return effective_async_pipeline_cap_for_cache(gate_cap, shader_worker_threads, want_hot, warm_cache);
+    }
+    if (gate_cap == 0u) return 0u;
+    if (gate_cap <= 2u) return 1u;
+    const uint32_t reserve = shader_worker_threads > 0u ? 1u : 0u;
+    return gate_cap > reserve ? (gate_cap - reserve) : 1u;
+}
+
+// Wave 14: Picks the highest-priority cold-heavy candidate in sorted `cands` for the idle 1-slot
+// cold-heavy lane BEFORE fast-lane fills `gate_inflight` to `cold_giant_gate_ceiling(gate_cap)`.
+// Prevents continuous fast-lane arrivals from starving hot deferred lighting/GI pipelines while
+// strictly preserving the 1-in-flight cap so Dawn's 2nd worker thread stays open for fast-lane.
+inline size_t pick_cold_heavy_lane_candidate(const std::vector<DeferredCand>& cands, bool warm_cache,
+                                             uint32_t cold_heavy_inflight, int64_t gate_inflight,
+                                             uint32_t gate_cap, uint64_t cold_defer_huge_bytes,
+                                             uint64_t giant_bytes) noexcept {
+    if (cold_heavy_inflight >= kMaxColdHeavyLaneInflight) return cands.size();
+    const uint32_t ceiling = cold_giant_gate_ceiling(gate_cap);
+    if (ceiling != 0u && gate_inflight >= static_cast<int64_t>(ceiling)) return cands.size();
+    for (size_t i = 0; i < cands.size(); ++i) {
+        if (is_cold_heavy_pipeline(cands[i].bytes, warm_cache, cands[i].verified_warm,
+                                   cold_defer_huge_bytes, giant_bytes)) {
+            return i;
+        }
+    }
+    return cands.size();
+}
+
+// Wave 14: Replay worker compile-gate admission — enforces `hard_compile_gate_limit(gate_cap)` and
+// `gate_cap`, yields a slot to active title compiles, and keeps replay giants below
+// `cold_giant_gate_ceiling(gate_cap)` and `kMaxGiantCompilesInflight`.
+inline constexpr bool replay_can_acquire_gate_slot(int64_t gate_inflight, uint32_t gate_cap,
+                                                   int64_t compile_pending, bool is_giant,
+                                                   uint32_t giant_inflight) noexcept {
+    if (!compile_gate_hard_allows_launch(gate_inflight, gate_cap)) return false;
+    if (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(gate_cap)) return false;
+    if (gate_cap >= 3u && compile_pending > 0 && gate_inflight + 1 >= static_cast<int64_t>(gate_cap)) {
+        return false;
+    }
+    if (is_giant) {
+        if (giant_inflight >= kMaxGiantCompilesInflight) return false;
+        const uint32_t ceiling = cold_giant_gate_ceiling(gate_cap);
+        if (gate_cap >= 4u && gate_inflight >= static_cast<int64_t>(ceiling)) return false;
+    }
+    return true;
+}
+
+template <class T>
+inline bool try_acquire_capped_slot(std::atomic<T>& counter, T limit) noexcept {
+    T cur = counter.load(std::memory_order_relaxed);
+    do {
+        if (cur >= limit) return false;
+    } while (!counter.compare_exchange_weak(cur, static_cast<T>(cur + 1), std::memory_order_relaxed));
+    return true;
 }
 
 // Per-device decoupled lane counters (device-loss safe: late callbacks only decrement their own

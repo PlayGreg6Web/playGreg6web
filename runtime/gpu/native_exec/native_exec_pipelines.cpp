@@ -22,10 +22,10 @@ struct ExecPipelinePolicyState {
     PendingPipeMetaTable pending_meta;
     WarmProvenanceCache warm_provenance;
     ExecLaneCounters lanes;
+    uint64_t last_pump_present = UINT64_MAX;
     void ensure_lanes(const NativeExecutor::Impl& s) {
         if (lanes.ensure(s.device.Get(), s.stats.recoveries, &g_compile_pending)) {
-            pending_meta.clear();
-            g_active_cold_heavy.store(0u, std::memory_order_relaxed);
+            pending_meta.clear(); g_active_cold_heavy.store(0u, std::memory_order_relaxed);
         }
     }
 };
@@ -711,13 +711,13 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
             dit = dm.find(slot.deferred_id);
         }
         if (dit == dm.end()) { tracker.erase(def_key); return true; }
-        if (compile_slots_busy(total_bytes) && (hard_blocked() || !dump_active || is_cold_giant || !compile_gate_allows_launch(g_gate.inflight(), gate_cap) || stop_wait())) {
+        if (compile_slots_busy(total_bytes) && (hard_blocked() || !capture_frame || is_cold_giant || !compile_gate_allows_launch(g_gate.inflight(), gate_cap) || stop_wait())) {
             if ((total_bytes < kGiantShaderBytes || can_prepare_hot_giant_shader(hdc.prepared_hot_giants, false)) &&
                 kick_pair(dit->second.a, dit->second.b) && total_bytes >= kGiantShaderBytes) note_hot_deferred_dirty(this);
             return fail_settle();
         }
     }
-    if (dit == dm.end()) return settle(slot, wd.sync_required ? kCaptureWarmPipeWaitMaxNs : allow);
+    if (dit == dm.end()) return settle(slot, wd.sync_required ? wd.wait_ns : allow);
     const ShaderRef a = dit->second.a, b = dit->second.b;
     const uint64_t t0 = now_ns();
     if (fast_hot_sync && total_bytes < kFastLaneSmallBytes) {
@@ -734,7 +734,7 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
     } else {
         kick_pair(a, b);
         auto ready = [&] { return shader_ready_for_deferred(a) && shader_ready_for_deferred(b); };
-        const uint64_t shader_wait = wd.sync_required ? kCaptureWarmPipeWaitMaxNs : (wd.mode != PipeWaitMode::Normal ? wd.wait_ns : allow);
+        const uint64_t shader_wait = wd.sync_required ? wd.wait_ns : (wd.mode != PipeWaitMode::Normal ? wd.wait_ns : allow);
         if (!ready()) {
             if (shader_wait == 0) return fail_settle();
             ++stats.shader_async_waits;
@@ -838,33 +838,26 @@ void NativeExecutor::Impl::pump_deferred() {
     if (deferred_render.empty() && deferred_compute.empty()) return;
     if (instance) {  // prompt delivery of finished async pipeline callbacks frees g_gate slots
         const uint64_t t = now_ns();
-        if (t - gate_events_ns >= 2000000ull) {
-            gate_events_ns = t;
-            instance.ProcessEvents();
-        }
+        if (t - gate_events_ns >= 2000000ull) { gate_events_ns = t; instance.ProcessEvents(); }
     }
-    const uint64_t done = shader_workers.completed();
-    const uint64_t ended = g_gate.ended();
-    if (!deferred_pump_dirty && done == deferred_seen_completed && ended == deferred_seen_ended) return;
-    deferred_pump_dirty = false;
-    deferred_seen_completed = done;
-    deferred_seen_ended = ended;
-    std::vector<DeferredCand> cands;
-    bool hot_fast_remaining = false;
-    bool hot_heavy_remaining = false;
-    const uint32_t gate_cap = g_gate.cap();
-    const uint32_t workers = active_shader_workers();
-    const bool warm_cache = is_blob_cache_warm(this);
     auto& ps = policy_state_for(this);
+    const uint64_t done = shader_workers.completed(), ended = g_gate.ended();
+    const bool new_frame = ps.last_pump_present != stats.present_packets;
+    if (!deferred_pump_dirty && !new_frame && done == deferred_seen_completed && ended == deferred_seen_ended) return;
+    deferred_pump_dirty = false; deferred_seen_completed = done; deferred_seen_ended = ended;
+    ps.last_pump_present = stats.present_packets;
+    std::vector<DeferredCand> cands;
+    bool hot_fast_remaining = false, hot_heavy_remaining = false;
+    const uint32_t gate_cap = g_gate.cap(), workers = active_shader_workers();
+    const bool warm_cache = is_blob_cache_warm(this), capture_now = capture_frame_now(*this);
     PipeStarvationTracker& tracker = ps.tracker;
     tracker.begin_frame(stats.present_packets);
     for (int prio = 0; prio < 2; ++prio) {
         const bool want_hot = (prio == 0);
         if (!want_hot && hot_fast_remaining) break;
-        const uint32_t pipe_cap = effective_async_pipeline_cap_for_cache(gate_cap, workers, want_hot, warm_cache);
+        const uint32_t pipe_cap = effective_deferred_drain_pipe_cap(gate_cap, workers, want_hot, warm_cache, scene_entered);
         cands.clear();
-        bool any_hot_sub_giant = false;
-        bool any_hot_small = false;
+        bool any_hot_sub_giant = false, any_hot_small = false;
         const bool allow_cold_heavy = cold_heavy_pipeline_allowed(hot_fast_remaining, hot_heavy_remaining);
         for (int kind = 0; kind < 2; ++kind) {
             const bool is_compute = (kind == 1);
@@ -872,10 +865,7 @@ void NativeExecutor::Impl::pump_deferred() {
             for (const auto& [id, d] : m) {
                 if (d.hot != want_hot) continue;
                 const uint64_t bytes = shader_wgsl_bytes(d.a) + shader_wgsl_bytes(d.b);
-                if (want_hot) {
-                    if (bytes < kGiantShaderBytes) any_hot_sub_giant = true;
-                    if (bytes < kHugeShaderBytes) any_hot_small = true;
-                }
+                if (want_hot) { any_hot_sub_giant |= bytes < kGiantShaderBytes; any_hot_small |= bytes < kHugeShaderBytes; }
                 if (!shader_ready_for_deferred(d.a) || !shader_ready_for_deferred(d.b)) {
                     if (want_hot) (bytes < kColdDeferHugeBytes ? hot_fast_remaining : hot_heavy_remaining) = true;
                     continue;
@@ -886,22 +876,32 @@ void NativeExecutor::Impl::pump_deferred() {
                 if (is_compute) {
                     if (auto cit = compute_pipelines.find(id); cit != compute_pipelines.end()) mesh_out = cit->second.mesh_output;
                 } else if (auto rit = render_pipelines.find(id); rit != render_pipelines.end()) {
-                    mesh_out = rit->second.mesh_output;
-                    fullscr = rit->second.fullscreen;
+                    mesh_out = rit->second.mesh_output; fullscr = rit->second.fullscreen;
                 }
                 const uint32_t skips = want_hot ? tracker.skipped_frames(deferred_slot_track_key(is_compute, id)) : 0u;
                 cands.push_back({bytes, d.hot_hits, is_compute, id, skips, mesh_out, fullscr, verified_warm});
             }
         }
         sort_deferred_candidates_v2(cands, want_hot, warm_cache, kHugeShaderBytes);
-        const uint32_t giant_cap =
-            want_hot ? effective_hot_giant_cap_for_cache(any_hot_sub_giant, gate_cap, warm_cache)
-                     : effective_cold_giant_cap_for_cache(allow_cold_heavy, gate_cap, warm_cache);
-        const uint32_t huge_cap =
-            want_hot ? effective_hot_huge_cap_for_cache(any_hot_small, gate_cap, warm_cache)
-                     : effective_cold_huge_cap_for_cache(allow_cold_heavy, gate_cap, warm_cache);
-        for (const auto& c : cands) {
-            const bool can_fast_sync = want_hot && should_fast_sync_pipeline(*this, false, c.bytes, true, c.verified_warm, true, false);
+        const uint32_t giant_cap = want_hot ? effective_hot_giant_cap_for_cache(any_hot_sub_giant, gate_cap, warm_cache)
+                                            : effective_cold_giant_cap_for_cache(allow_cold_heavy, gate_cap, warm_cache);
+        const uint32_t huge_cap = want_hot ? effective_hot_huge_cap_for_cache(any_hot_small, gate_cap, warm_cache)
+                                           : effective_cold_huge_cap_for_cache(allow_cold_heavy, gate_cap, warm_cache);
+        size_t ch_built = cands.size();
+        if (want_hot || allow_cold_heavy) {
+            const size_t ch_idx = pick_cold_heavy_lane_candidate(cands, warm_cache, ps.lanes.cold_heavy_count(),
+                                                                 g_gate.inflight(), gate_cap, kColdDeferHugeBytes, kGiantShaderBytes);
+            if (ch_idx < cands.size() && !slots_busy_for_exec(*this, ps, cands[ch_idx].bytes, warm_cache,
+                                                              cands[ch_idx].verified_warm, pipe_cap, giant_cap, huge_cap)) {
+                build_deferred(cands[ch_idx].compute, cands[ch_idx].id);
+                ch_built = ch_idx;
+            }
+        }
+        for (size_t ci = 0; ci < cands.size(); ++ci) {
+            if (ci == ch_built) continue;
+            const auto& c = cands[ci];
+            const bool cap_fs = want_hot && capture_now;
+            const bool can_fast_sync = should_fast_sync_pipeline(*this, false, c.bytes, want_hot, c.verified_warm, true, cap_fs);
             if (!can_fast_sync && slots_busy_for_exec(*this, ps, c.bytes, warm_cache, c.verified_warm, pipe_cap, giant_cap, huge_cap)) {
                 if (want_hot) (c.bytes < kColdDeferHugeBytes ? hot_fast_remaining : hot_heavy_remaining) = true;
                 continue;  // never let a blocked cold giant stop smaller/fast-lane candidates behind it
@@ -909,7 +909,7 @@ void NativeExecutor::Impl::pump_deferred() {
             const uint64_t t_fs = can_fast_sync ? now_ns() : 0u;
             ScopedBoolFlag fss{g_force_fast_sync, can_fast_sync};
             build_deferred(c.compute, c.id);
-            if (t_fs) charge_fast_sync_dt(tracker, stats.present_packets, now_ns() - t_fs, c.bytes, true, false);
+            if (t_fs) charge_fast_sync_dt(tracker, stats.present_packets, now_ns() - t_fs, c.bytes, want_hot, cap_fs);
         }
     }
     kick_deferred_shaders();

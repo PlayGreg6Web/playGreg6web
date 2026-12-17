@@ -1026,15 +1026,28 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         };
         CHECK(plan_alias_merge_candidates(bs, plan_alias_copies(bs)).empty());
     }
-    //    (b) Type mismatch (array<u32> vs array<atomic<u32>> / array<f32>) -> rejected.
+    //    (b) Incompatible type mismatch (array<u32> vs array<f32> / array<atomic<i32>> / twin rw->atomic) -> rejected.
     {
         AliasMergeCandidate mc{0, 0, 3, false, {{0u, 4u}}};
-        const std::string bad_type = R"(
+        const std::string bad_f32 = R"(
 @group(0) @binding(3) var<storage> s0: array<u32>;
-@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
-@compute @workgroup_size(64) fn cs_main() { let v = s0[0]; atomicStore(&u0[0], v); }
+@group(0) @binding(4) var<storage, read_write> u0: array<f32>;
+@compute @workgroup_size(64) fn cs_main() { u0[0] = f32(s0[0]); }
 )";
-        CHECK(!rewrite_wgsl_alias_merge(bad_type, {mc}).ok);
+        CHECK(!rewrite_wgsl_alias_merge(bad_f32, {mc}).ok);
+        const std::string bad_sign = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<i32>>;
+@compute @workgroup_size(64) fn cs_main() { let v = s0[0]; atomicStore(&u0[0], i32(v)); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(bad_sign, {mc}).ok);
+        AliasMergeCandidate twin_mc{0, 0, 3, true, {{0u, 4u}}};
+        const std::string bad_twin = R"(
+@group(0) @binding(3) var<storage, read_write> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
+@compute @workgroup_size(64) fn cs_main() { s0[0] = 1u; atomicAdd(&u0[0], 1u); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(bad_twin, {twin_mc}).ok);
     }
     //    (c) Lexical shadowing (local `let` or function param) -> rejected.
     {
@@ -1078,6 +1091,125 @@ fn rd(p: ptr<storage, array<u32>, read>) -> u32 { return (*p)[0]; }
     }
 }
 
+void test_wave14_atomic_alias_merge_specialization() {
+    struct MockPipe { uint64_t id = 0; explicit operator bool() const { return id != 0; } };
+    static_assert(AliasSpecPipeCache<MockPipe, MockBuffer>::kMinSpecializeBufferBytes == 64u * 1024u);
+
+    auto bind = [](uint64_t buf, uint32_t g, uint32_t b, uint64_t off, uint64_t sz, bool w) {
+        AliasBinding ab;
+        ab.buffer = buf;
+        ab.group = g;
+        ab.binding = b;
+        ab.offset = off;
+        ab.size = sz;
+        ab.writable = w;
+        return ab;
+    };
+
+    // 1. 174 MiB buffer pattern: read-only `array<u32>` -> `read_write` `array<atomic<u32>>`,
+    //    covering arrayLength (whitespace & parenthesized), nested brackets `sbuf0_[a[i] + 1u]`,
+    //    self-nested `sbuf0_[sbuf0_[i] + 1u]`, bitwise `&` before `sbuf0_[i]`, and `.sbuf0_` member.
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(7, 0, 3, 0, 174 * kMiB, false),
+            bind(7, 0, 4, 0, 174 * kMiB, true),
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.copy.size() == 1 && plan.twin.empty());
+        const auto cands = plan_alias_merge_candidates(bs, plan);
+        CHECK(cands.size() == 1 && cands[0].src_binding == 3 && cands[0].dst_candidates.size() == 1 &&
+              cands[0].dst_candidates[0].second == 4u);
+        const std::string wgsl = R"(
+struct Aux { sbuf0_: u32 };
+@group(0) @binding(3) var<storage> sbuf0_: array<u32>;
+@group(0) @binding(4) var<storage, read_write> uav_buf0_: array<atomic<u32>>;
+@group(0) @binding(5) var<storage> a: array<u32>;
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    var aux: Aux;
+    let keep = aux.sbuf0_;
+    let n0 = arrayLength(&sbuf0_) + arrayLength( & sbuf0_ ) + arrayLength((&sbuf0_));
+    let i = gid.x;
+    let v0 = sbuf0_[a[i] + 1u];
+    let v1 = sbuf0_[sbuf0_[i] + 1u];
+    let v2 = 0xffu & sbuf0_[i];
+    let v3 = n0 & (sbuf0_[i]);
+    atomicStore(&uav_buf0_[i], v0 + v1 + v2 + v3 + keep);
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, cands);
+        CHECK(rw.ok && rw.entry_point == "cs_main" && rw.merged_candidates.size() == 1);
+        CHECK(rw.wgsl.find("var<storage> sbuf0_") == std::string::npos);
+        CHECK(rw.wgsl.find("var<storage, read_write> uav_buf0_: array<atomic<u32>>;") != std::string::npos);
+        CHECK(rw.wgsl.find("aux.sbuf0_") != std::string::npos);
+        CHECK(rw.wgsl.find("arrayLength(&uav_buf0_) + arrayLength( & uav_buf0_ ) + arrayLength((&uav_buf0_))") !=
+              std::string::npos);
+        CHECK(rw.wgsl.find("let v0 = atomicLoad(&uav_buf0_[a[i] + 1u]);") != std::string::npos);
+        CHECK(rw.wgsl.find("let v1 = atomicLoad(&uav_buf0_[atomicLoad(&uav_buf0_[i]) + 1u]);") != std::string::npos);
+        CHECK(rw.wgsl.find("let v2 = 0xffu & atomicLoad(&uav_buf0_[i]);") != std::string::npos);
+        CHECK(rw.wgsl.find("let v3 = n0 & (atomicLoad(&uav_buf0_[i]));") != std::string::npos);
+    }
+
+    // 2. Signed `array<i32>` -> `array<atomic<i32>>` with multiple RO aliases into one atomic UAV.
+    {
+        AliasMergeCandidate mc0{0, 0, 2, false, {{0u, 4u}}};
+        AliasMergeCandidate mc1{1, 0, 3, false, {{0u, 4u}}};
+        const std::string wgsl = R"(
+@group(0) @binding(2) var<storage, read> s0: array<i32>;
+@group(0) @binding(3) var<storage> s1: array<i32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<i32>>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let sum = s0[id.x] + s1[id.x + 1u];
+    atomicAdd(&u0[id.x], sum);
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, {mc0, mc1});
+        CHECK(rw.ok && rw.merged_candidates.size() == 2);
+        CHECK(rw.wgsl.find("let sum = atomicLoad(&u0[id.x]) + atomicLoad(&u0[id.x + 1u]);") != std::string::npos);
+    }
+
+    // 3. Safe rejections for unsupported syntactic forms on atomic-merged `src`:
+    //    (a) Bare `&src` outside `arrayLength(&src)`
+    {
+        AliasMergeCandidate mc{0, 0, 3, false, {{0u, 4u}}};
+        const std::string bare_amp = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
+fn rd(p: ptr<storage, array<u32>, read>) -> u32 { return (*p)[0]; }
+@compute @workgroup_size(64) fn cs_main() { atomicStore(&u0[0], rd(&s0)); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(bare_amp, {mc}).ok);
+    }
+    //    (b) Element pointer `&s0[0]` or `&(s0[0])`
+    {
+        AliasMergeCandidate mc{0, 0, 3, false, {{0u, 4u}}};
+        const std::string elem_amp = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
+fn rd(p: ptr<storage, u32, read>) -> u32 { return *p; }
+@compute @workgroup_size(64) fn cs_main() { atomicStore(&u0[0], rd(&s0[0])); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(elem_amp, {mc}).ok);
+        const std::string paren_elem_amp = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
+fn rd(p: ptr<storage, u32, read>) -> u32 { return *p; }
+@compute @workgroup_size(64) fn cs_main() { atomicStore(&u0[0], rd(&(s0[0]))); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(paren_elem_amp, {mc}).ok);
+    }
+    //    (c) Bare identifier `s0` not followed by `[`
+    {
+        AliasMergeCandidate mc{0, 0, 3, false, {{0u, 4u}}};
+        const std::string bare_ident = R"(
+@group(0) @binding(3) var<storage> s0: array<u32>;
+@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
+@compute @workgroup_size(64) fn cs_main() { let bad = s0; atomicStore(&u0[0], bad[0]); }
+)";
+        CHECK(!rewrite_wgsl_alias_merge(bare_ident, {mc}).ok);
+    }
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -1092,6 +1224,7 @@ int main() {
     test_wave11_write_tracker_subrange_and_pool_matching();
     test_wave12_alias_subrange_split_tracker_and_histogram();
     test_wave13_alias_merge_24mib_storm_and_wgsl_rewrite();
+    test_wave14_atomic_alias_merge_specialization();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
