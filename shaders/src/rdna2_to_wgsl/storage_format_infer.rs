@@ -894,8 +894,8 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
 }
 
 use super::tsharp_dims::{
-    SlotEvidence, inst_writes_vgpr, is_const_literal_vgpr_def, is_splatted_1ch_d16_store,
-    is_splatted_1ch_store, is_sw_rgb9e5_pack_vdata, resolve_slot_format,
+    SlotEvidence, analyze_hdr_float_store_vdata, inst_writes_vgpr, is_const_literal_vgpr_def,
+    is_splatted_1ch_d16_store, is_splatted_1ch_store, is_sw_rgb9e5_pack_vdata, resolve_slot_format,
 };
 
 /// Detect self-preserving predicated select (`v_cndmask_b32 vdst, vdst, src1, cond` or
@@ -1405,6 +1405,11 @@ pub(super) fn resolve_storage_tex_formats(
                         && splatted_1ch
                         && state.get_vgpr(*vdata) == ScalarClass::Float
                         && !is_const_literal_vgpr_def(active, block.instr_range.start, inst_idx, *vdata);
+                    let (hdr_float_vdata, sdr_unorm8_scale) = if !*d16 && (eff_mask & 0xC) != 0 && !splatted_1ch {
+                        analyze_hdr_float_store_vdata(active, block.instr_range.start, inst_idx, *vdata, eff_mask)
+                    } else {
+                        (false, false)
+                    };
                     for_each_rsrc_target(inst_idx, *srsrc, inst_storage_tex_keys, inst_storage_tex_dispatches, |key| {
                         if !unresolved.contains(&key) { return; }
                         let ev = evidence.entry(key).or_default();
@@ -1416,6 +1421,8 @@ pub(super) fn resolve_storage_tex_formats(
                         }
                         if splatted_1ch { ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1); }
                         if dyn_f32_splat { ev.has_dyn_f32_splat = true; }
+                        if hdr_float_vdata { ev.has_hdr_float_vdata = true; }
+                        if sdr_unorm8_scale { ev.has_sdr_unorm8_scale = true; }
                         if sw_rgb9e5_splat {
                             ev.sw_rgb9e5_splat = true;
                             ev.record_scalar(ScalarClass::Uint);
@@ -1433,33 +1440,30 @@ pub(super) fn resolve_storage_tex_formats(
         }
     }
 
-    // Fallback for slots whose `image_store*` vdata had zero scalar-class evidence: inspect
-    // forward ALU consumers of any `image_load*` targeting the exact same storage-texture slot.
+    // Record same-slot `image_load*` read-modify-write evidence, and for slots whose `image_store*`
+    // vdata had zero scalar-class evidence, inspect forward ALU consumers of the loaded values.
     let needs_load_fallback: BTreeSet<ResourceKey> = unresolved
         .iter()
         .copied()
-        .filter(|k| {
-            evidence
-                .get(k)
-                .is_some_and(|ev| ev.store_count > 0 && !ev.has_any_scalar_evidence())
-        })
+        .filter(|k| evidence.get(k).is_some_and(|ev| ev.store_count > 0 && !ev.has_any_scalar_evidence()))
         .collect();
-    if !needs_load_fallback.is_empty() && !load_sites.is_empty() {
-        let fallback_by_table: BTreeMap<(u32, u32), ResourceKey> = needs_load_fallback
-            .iter()
+    if !load_sites.is_empty() && !evidence.is_empty() {
+        let evidence_by_table: BTreeMap<(u32, u32), ResourceKey> = evidence
+            .keys()
             .filter_map(|&k| slot_table_key(k).map(|tk| (tk, k)))
             .collect();
         for (inst_idx, block_end, srsrc, vdata, data_vgprs) in load_sites {
             for_each_rsrc_target(inst_idx, srsrc, inst_tex_keys, inst_tex_dispatches, |load_key| {
-                let matched = if needs_load_fallback.contains(&load_key) {
+                let matched = if evidence.contains_key(&load_key) {
                     Some(load_key)
                 } else {
-                    slot_table_key(load_key).and_then(|tk| fallback_by_table.get(&tk).copied())
+                    slot_table_key(load_key).and_then(|tk| evidence_by_table.get(&tk).copied())
                 };
                 if let Some(stex_key) = matched && let Some(ev) = evidence.get_mut(&stex_key) {
-                    scan_image_load_consumers_in_block(
-                        active, inst_idx, block_end, vdata, data_vgprs, ev,
-                    );
+                    ev.has_same_slot_load = true;
+                    if needs_load_fallback.contains(&stex_key) {
+                        scan_image_load_consumers_in_block(active, inst_idx, block_end, vdata, data_vgprs, ev);
+                    }
                 }
             });
         }

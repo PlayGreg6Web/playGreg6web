@@ -69,8 +69,16 @@ fn enc_vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
 }
 
 fn enc_vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
-    let w0 = (0b110101u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(vdst);
-    let w1 = (u32::from(src2 & 0x1FF) << 18)
+    enc_vop3_mod(op, vdst, src0, src1, src2, false, 0)
+}
+
+fn enc_vop3_mod(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, clamp: bool, neg: u8) -> [u32; 2] {
+    let w0 = (0b110101u32 << 26)
+        | (u32::from(op & 0x3FF) << 16)
+        | (u32::from(clamp) << 15)
+        | u32::from(vdst);
+    let w1 = (u32::from(neg & 0x7) << 29)
+        | (u32::from(src2 & 0x1FF) << 18)
         | (u32::from(src1 & 0x1FF) << 9)
         | u32::from(src0 & 0x1FF);
     [w0, w1]
@@ -482,27 +490,43 @@ fn bitwise_pack_f16_pknorm_and_unknown_inputs_never_infer_r32uint() {
         );
     };
 
-    // 1) `d16=true` with `dmask=0x1` or `0x3` (f16 / packed half-float store) -> never `r32uint`!
-    assert_fallback(
-        "d16=true dmask=0x1 v_cvt_pkrtz_f16_f32",
-        &[
-            enc_vop1(0x06, 6, 256),        // v_cvt_f32_u32 v6, v0
-            enc_vop2(0x2F, 8, 256 + 6, 6), // v_cvt_pkrtz_f16_f32 v8, v6, v6
-        ],
-        0x1,
-        true,
-    );
-    assert_fallback(
-        "d16=true dmask=0x3 v_pack_b32_f16",
-        &[
-            enc_vop1(0x06, 6, 256), // v_cvt_f32_u32 v6, v0
-            enc_vop1(0x0A, 7, 256 + 6), // v_cvt_f16_f32 v7, v6
-            enc_vop3(0x311, 8, 256 + 7, 256 + 7, 0)[0],
-            enc_vop3(0x311, 8, 256 + 7, 256 + 7, 0)[1],
-        ],
-        0x3,
-        true,
-    );
+    // 1) `d16=true` with `dmask=0x1` or `0x3`: explicit f16 half-float packs infer lossless
+    //    `rgba16float` (never `r32uint` / `rg32uint`), while integer ALU stays `rgba8unorm`.
+    for (label, body, dmask) in [
+        (
+            "d16=true dmask=0x1 v_cvt_pkrtz_f16_f32",
+            vec![
+                enc_vop1(0x06, 6, 256),        // v_cvt_f32_u32 v6, v0
+                enc_vop2(0x2F, 8, 256 + 6, 6), // v_cvt_pkrtz_f16_f32 v8, v6, v6
+            ],
+            0x1u8,
+        ),
+        (
+            "d16=true dmask=0x3 v_pack_b32_f16",
+            vec![
+                enc_vop1(0x06, 6, 256),     // v_cvt_f32_u32 v6, v0
+                enc_vop1(0x0A, 7, 256 + 6), // v_cvt_f16_f32 v7, v6
+                enc_vop3(0x311, 8, 256 + 7, 256 + 7, 0)[0],
+                enc_vop3(0x311, 8, 256 + 7, 256 + 7, 0)[1],
+            ],
+            0x3u8,
+        ),
+    ] {
+        let mut words = uav_preamble();
+        words.extend_from_slice(&body);
+        words.extend_from_slice(&enc_mimg(0x08, dmask, 1, 0, 8, 8, 0, true));
+        words.push(enc_sopp(0x01, 0));
+        let wgsl = translate_and_expect_uav(
+            &words,
+            BTreeMap::new(),
+            StorageFormat::Rgba16Float,
+            "rgba16float",
+        );
+        assert!(
+            !wgsl.contains("r32uint") && !wgsl.contains("rg32uint"),
+            "{label} must not infer integer UAV:\n{wgsl}"
+        );
+    }
     assert_fallback(
         "d16=true dmask=0x1 integer ALU",
         &[enc_vop2(0x25, 8, 128 + 3, 0)],
@@ -828,4 +852,98 @@ fn mixed_d32_uint_splat_and_d16_const_clear_infers_r32uint_while_d16_only_stays_
     d16_only.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, true));
     d16_only.push(enc_sopp(0x01, 0));
     translate_and_expect_uav(&d16_only, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+}
+
+#[test]
+fn hdr_2d_dmask_0xf_unclamped_fma_sub_max_and_rmw_infer_rgba16float() {
+    // 1) Unclamped 4-channel float store with `v_fmac_f32` / negated `v_fma_f32` (motion vectors
+    //    and HDR lighting outputs) -> `rgba16float` so HDR / signed values are never clamped.
+    let mut hdr_fma = uav_preamble();
+    hdr_fma.push(enc_vop1(0x06, 8, 256)); // v_cvt_f32_u32 v8, v0
+    hdr_fma.push(enc_vop1(0x06, 9, 257)); // v_cvt_f32_u32 v9, v1
+    hdr_fma.push(enc_vop2(0x2B, 8, 240, 9)); // v_fmac_f32 v8, 0.5, v9 (unclamped)
+    hdr_fma.extend_from_slice(&enc_vop3_mod(0x14B, 9, 256 + 8, 242, 256 + 9, false, 0x1)); // v_fma_f32 v9, -v8, 1.0, v9
+    hdr_fma.push(enc_vop2(0x08, 10, 240, 8)); // v_mul_f32 v10, 0.5, v8
+    hdr_fma.push(enc_vop1(0x2A, 11, 256 + 9)); // v_rcp_f32 v11, v9
+    hdr_fma.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    hdr_fma.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&hdr_fma, BTreeMap::new(), StorageFormat::Rgba16Float, "rgba16float");
+
+    // 2) Same-slot Read-Modify-Write (`image_load dmask=0xF` -> `v_fmac_f32` -> `image_store dmask=0xF`)
+    //    targeting an `r16float` / `rgba16float` HDR accumulation UAV -> `rgba16float`.
+    let mut rmw_accum = uav_preamble();
+    rmw_accum.extend_from_slice(&enc_mimg(0x00, 0xF, 1, 0, 8, 8, 0, false)); // image_load v[8:11]
+    rmw_accum.push(enc_vop1(0x06, 12, 256)); // v12 = f32(v0)
+    rmw_accum.push(enc_vop2(0x2B, 12, 256 + 8, 12)); // v_fmac_f32 v12, v8, v12
+    rmw_accum.push(enc_vop1(0x01, 8, 256 + 12)); // v_mov_b32 v8, v12
+    rmw_accum.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false)); // image_store v[8:11]
+    rmw_accum.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&rmw_accum, BTreeMap::new(), StorageFormat::Rgba16Float, "rgba16float");
+
+    // 3) Partial same-slot RMW (`image_load dmask=0xE` GBA -> unclamped `v_max_f32` R -> `image_store dmask=0xF`)
+    //    -> `rgba16float`.
+    let mut rmw_partial = uav_preamble();
+    rmw_partial.extend_from_slice(&enc_mimg(0x00, 0xE, 1, 0, 9, 8, 0, false)); // image_load v[9:11]
+    rmw_partial.push(enc_vop1(0x06, 12, 256)); // v12 = f32(v0)
+    rmw_partial.push(enc_vop2(0x10, 8, 0xFF, 12)); // v_max_f32 v8, 1e-6, v12
+    rmw_partial.push(0x3586_37BD);
+    rmw_partial.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false)); // image_store v[8:11]
+    rmw_partial.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&rmw_partial, BTreeMap::new(), StorageFormat::Rgba16Float, "rgba16float");
+
+    // 4) Negative guard: clamped VOP3 `v_fma_f32 ... clamp` (explicit `[0, 1]` saturation) stays `rgba8unorm`.
+    let mut clamped_sdr = uav_preamble();
+    clamped_sdr.push(enc_vop1(0x06, 6, 256));
+    clamped_sdr.extend_from_slice(&enc_vop3_mod(0x14B, 8, 256 + 6, 240, 240, true, 0));
+    clamped_sdr.extend_from_slice(&enc_vop3_mod(0x14B, 9, 256 + 6, 240, 240, true, 0));
+    clamped_sdr.extend_from_slice(&enc_vop3_mod(0x14B, 10, 256 + 6, 240, 240, true, 0));
+    clamped_sdr.push(enc_vop1(0x01, 11, 242));
+    clamped_sdr.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    clamped_sdr.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&clamped_sdr, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+
+    // 5) Negative guard: SDR 8-bit unorm pack multiplying a channel by `1.0 / 255.0` (`0x3B80_8081`)
+    //    stays `rgba8unorm` even when other channels use FMA (e.g. sRGB OETF).
+    let mut sdr_unorm8 = uav_preamble();
+    sdr_unorm8.push(enc_vop1(0x06, 8, 256));
+    sdr_unorm8.push(enc_vop2(0x2B, 8, 240, 8)); // v_fmac_f32 v8, 0.5, v8
+    sdr_unorm8.push(enc_vop1(0x06, 9, 257));
+    sdr_unorm8.push(enc_vop1(0x06, 10, 258));
+    sdr_unorm8.push(enc_vop2(0x08, 11, 0xFF, 10)); // v_mul_f32 v11, (1/255), v10
+    sdr_unorm8.push(0x3B80_8081);
+    sdr_unorm8.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0, false));
+    sdr_unorm8.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&sdr_unorm8, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+}
+
+#[test]
+fn d16_narrow_1ch_and_2ch_float_and_zero_clear_infer_rgba16float() {
+    // 1) `d16=true`, `dmask=0x1` zero-clear (`v_lshrrev_b64 v8, 0, 0`) infers `rgba16float`
+    //    and emits Naga-valid `unpack2x16float(` without clamping HDR textures to `rgba8unorm`.
+    let mut d16_zero = uav_preamble();
+    d16_zero.extend_from_slice(&enc_vop3(0x300, 8, 128, 128, 0)); // v_lshrrev_b64 v8, 0, 0
+    d16_zero.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, true));
+    d16_zero.push(enc_sopp(0x01, 0));
+    let wgsl = translate_and_expect_uav(&d16_zero, BTreeMap::new(), StorageFormat::Rgba16Float, "rgba16float");
+    assert!(wgsl.contains("unpack2x16float("), "WGSL:\n{wgsl}");
+
+    // 2) Explicit hint still overrides `d16=true, dmask=0x1` zero-clear (e.g. `r16uint` -> `r32uint`).
+    let mut r32u_hint = BTreeMap::new();
+    r32u_hint.insert((4, 0x20), StorageFormat::R32Uint);
+    translate_and_expect_uav(&d16_zero, r32u_hint, StorageFormat::R32Uint, "r32uint");
+
+    // 3) Negative guard: `d16=false`, `dmask=0x1` zero-only store stays conservative `rgba8unorm`.
+    let mut d32_zero = uav_preamble();
+    d32_zero.extend_from_slice(&enc_vop3(0x300, 8, 128, 128, 0));
+    d32_zero.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, false));
+    d32_zero.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&d32_zero, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
+
+    // 4) Negative guard: `d16=true`, `dmask=0x1` with untyped `buffer_load_ushort` stays `rgba8unorm`.
+    let mut d16_unk = uav_preamble();
+    d16_unk.extend_from_slice(&enc_smem(0x02, 40, 10, 0x7D, 0x60));
+    d16_unk.extend_from_slice(&enc_mubuf(0x0A, 0, false, true, 0, 8, 10)); // buffer_load_ushort
+    d16_unk.extend_from_slice(&enc_mimg(0x08, 0x1, 1, 0, 8, 8, 0, true));
+    d16_unk.push(enc_sopp(0x01, 0));
+    translate_and_expect_uav(&d16_unk, BTreeMap::new(), StorageFormat::Rgba8Unorm, "rgba8unorm");
 }
