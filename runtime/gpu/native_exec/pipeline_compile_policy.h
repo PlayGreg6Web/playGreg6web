@@ -768,17 +768,23 @@ inline void sort_deferred_candidates_v2(std::vector<DeferredCand>& cands, bool w
 }
 
 // Per-device decoupled lane counters (device-loss safe: late callbacks only decrement their own
-// shared_ptr, never poisoning a recreated device).
+// shared_ptr, never poisoning a recreated device; any leaked async pending count is reclaimed on recovery).
 struct ExecLaneCounters {
     std::shared_ptr<std::atomic<uint32_t>> fast_lane;
     std::shared_ptr<std::atomic<uint32_t>> cold_heavy;
+    std::shared_ptr<std::atomic<int64_t>> live_async;
     const void* device_key = nullptr;
     uint64_t recovery_epoch = 0;
 
-    bool ensure(const void* dev, uint64_t epoch) {
-        if (!fast_lane || !cold_heavy || device_key != dev || recovery_epoch != epoch) {
+    bool ensure(const void* dev, uint64_t epoch, std::atomic<int64_t>* compile_pending = nullptr) {
+        if (!fast_lane || !cold_heavy || !live_async || device_key != dev || recovery_epoch != epoch) {
+            if (compile_pending && live_async) {
+                const int64_t leaked = live_async->exchange(0, std::memory_order_relaxed);
+                if (leaked > 0) compile_pending->fetch_sub(leaked, std::memory_order_relaxed);
+            }
             fast_lane = std::make_shared<std::atomic<uint32_t>>(0u);
             cold_heavy = std::make_shared<std::atomic<uint32_t>>(0u);
+            live_async = std::make_shared<std::atomic<int64_t>>(0);
             device_key = dev;
             recovery_epoch = epoch;
             return true;
@@ -787,7 +793,40 @@ struct ExecLaneCounters {
     }
     uint32_t fast_lane_count() const noexcept { return fast_lane ? fast_lane->load(std::memory_order_relaxed) : 0u; }
     uint32_t cold_heavy_count() const noexcept { return cold_heavy ? cold_heavy->load(std::memory_order_relaxed) : 0u; }
+    int64_t live_async_count() const noexcept { return live_async ? live_async->load(std::memory_order_relaxed) : 0; }
 };
+
+inline void release_device_async_pending(const std::shared_ptr<std::atomic<int64_t>>& live_async,
+                                         std::atomic<int64_t>& compile_pending) noexcept {
+    if (!live_async) {
+        compile_pending.fetch_sub(1, std::memory_order_relaxed);
+        return;
+    }
+    int64_t cur = live_async->load(std::memory_order_relaxed);
+    while (cur > 0 && !live_async->compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {}
+    if (cur > 0) compile_pending.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// Deadlock-free hard compile-gate waiter: pumps Dawn callbacks until total in-flight drops below
+// `hard_compile_gate_limit(gate.cap())` (e.g. 8 for cap=6) or `max_ns` / `stop()` fires.
+template <class PumpFn, class StopFn, class SleepFn, class NowFn>
+inline bool wait_for_hard_compile_slot(const CompileGate& gate, uint64_t max_ns, PumpFn&& pump_events,
+                                       StopFn&& stop, SleepFn&& sleep_slice, NowFn&& now_fn) {
+    const uint32_t cap = gate.cap();
+    if (compile_gate_hard_allows_launch(gate.inflight(), cap)) return true;
+    if (max_ns == 0u) {
+        pump_events();
+        return compile_gate_hard_allows_launch(gate.inflight(), cap);
+    }
+    const uint64_t t0 = now_fn();
+    while (!compile_gate_hard_allows_launch(gate.inflight(), cap) && !stop()) {
+        pump_events();
+        if (compile_gate_hard_allows_launch(gate.inflight(), cap)) return true;
+        if (max_ns != ~uint64_t{0} && now_fn() - t0 >= max_ns) break;
+        sleep_slice();
+    }
+    return compile_gate_hard_allows_launch(gate.inflight(), cap);
+}
 
 template <class DeferredMap, class BytesFn, class KickFn>
 inline bool prekick_capture_deferred_slot(DeferredMap& dm, uint32_t id, BytesFn&& bytes_fn, KickFn&& kick_fn) {

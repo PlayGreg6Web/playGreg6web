@@ -15,6 +15,8 @@
 #include "gpu/native_exec/live_pump.h"
 #include "gpu/native_exec/pipeline_compile_policy.h"
 #include "gpu/native_exec/pipeline_replay_model.h"
+#include "gpu/pipeline_prewarm.h"
+#include "gpu/pipeline_prewarm_host.h"
 
 namespace {
 int g_failures = 0;
@@ -550,28 +552,34 @@ void test_replay_cross_pack_fallback_and_filter() {
 void test_wave12_zero_skip_warm_pipeline_scheduling() {
     constexpr uint64_t kH = 128u * 1024u, kC = 256u * 1024u, kG = 512u * 1024u;
 
-    // (a) Full cold-giant slots + oversubscribed g_gate (live-69: inflight=8 > cap=6) MUST NEVER
-    // starve warm/small (<256 KiB) mesh/lighting/fog/exposure/tonemap pipelines or verified-warm giants.
+    // (a) Full cold-giant slots + main gate at cap=6 MUST NEVER starve warm/small (<256 KiB) or
+    // 256..512 KiB verified-warm pipelines (2 reserved fast-lane slots up to hard guard limit 8),
+    // while >=512 KiB giants ALWAYS serialize in the cold-heavy lane (never fast-lane).
     CHECK(is_fast_lane_pipeline(10u * 1024u, false, false));
     CHECK(is_fast_lane_pipeline(180u * 1024u, true, false));
-    CHECK(is_fast_lane_pipeline(600u * 1024u, true, true));
+    CHECK(is_fast_lane_pipeline(320u * 1024u, true, true));
+    CHECK(!is_fast_lane_pipeline(600u * 1024u, true, true));
     CHECK(!is_fast_lane_pipeline(600u * 1024u, true, false));
     CHECK(is_cold_heavy_pipeline(600u * 1024u, true, false, kC, kG));
+    CHECK(is_cold_heavy_pipeline(600u * 1024u, true, true, kC, kG));
     CHECK(is_cold_heavy_pipeline(300u * 1024u, true, false, kC, kG));
-    CHECK(!is_cold_heavy_pipeline(600u * 1024u, true, true, kC, kG));
+    CHECK(!is_cold_heavy_pipeline(300u * 1024u, true, true, kC, kG));
     CHECK(!is_cold_heavy_pipeline(28u * 1024u, false, false, kC, kG));
 
-    // Even with g_gate=8 (cap=6), async=4 (cap=4), giant=2 (cap=2), cold_heavy=1 (cap=1),
-    // reserved fast-lane slots admit <256 KiB and verified-warm pipelines up to kFastLaneReservedSlots (2).
-    CHECK(!compile_slots_busy_decoupled(15u * 1024u, true, false, 8, 6u, 0u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
-    CHECK(!compile_slots_busy_decoupled(15u * 1024u, true, false, 8, 6u, 1u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(15u * 1024u, true, false, 8, 6u, 2u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
+    // At g_gate=6..7 (cap=6, hard guard limit=8), reserved fast-lane slots admit up to
+    // kFastLaneReservedSlots (2); once total in-flight reaches 8, ALL launches are strictly blocked.
+    CHECK(!compile_slots_busy_decoupled(15u * 1024u, true, false, 6, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(15u * 1024u, true, false, 7, 6u, 1u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(15u * 1024u, true, false, 7, 6u, 2u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(15u * 1024u, true, false, 8, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
     // Under normal gate occupancy (< cap=6), fast-lane expands up to kFastLaneMaxInflight (4).
     CHECK(!compile_slots_busy_decoupled(180u * 1024u, true, true, 3, 6u, 3u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(180u * 1024u, true, true, 3, 6u, 4u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
-    // Cold unverified giant is blocked when 1 cold heavy is already in flight OR gate reached ceiling (4 of 6).
+    // Giants (>=512 KiB, even verified-warm) are blocked when 1 cold heavy is in flight OR gate >= ceiling (4 of 6).
     CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
     CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, false, 3, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
 
     // (b) Strictly per-pipeline-key is_recent_settle_fail() isolation:
@@ -683,6 +691,161 @@ void test_wave12_zero_skip_warm_pipeline_scheduling() {
     CHECK(lanes.fast_lane_count() == 0u);
 }
 
+void test_wave13_hard_compile_gate_and_prewarm() {
+    constexpr uint64_t kH = 128u * 1024u, kC = 256u * 1024u, kG = 512u * 1024u;
+    constexpr uint32_t kCap = 6u;
+    constexpr uint32_t kGuardLimit = hard_compile_gate_limit(kCap);
+    CHECK(kGuardLimit == kCap + kFastLaneReservedSlots && kGuardLimit == 8u);
+    CHECK(hard_compile_gate_limit(0u) == 0u);
+    CHECK(compile_gate_hard_allows_launch(7, kCap));
+    CHECK(!compile_gate_hard_allows_launch(8, kCap));
+
+    // (1) Flood of 200 fast-lane pipelines NEVER exceeds `gate_cap + kFastLaneReservedSlots` (8)
+    // across every initial occupancy (0, 4, 6, 7, 8 background compiles), and >=512 KiB giants
+    // stay strictly capped at 1 in-flight and below `cold_giant_gate_ceiling(6) == 4`.
+    for (int bg : {0, 4, 6, 7, 8}) {
+        CompileGate gate;
+        gate.configure(kCap);
+        for (int i = 0; i < bg; ++i) gate.begin();
+        uint32_t fl_inflight = 0u, ch_inflight = 0u, async_inflight = 0u;
+        uint32_t giant_inflight = 0u, huge_inflight = 0u;
+        for (int i = 0; i < 200; ++i) {
+            const uint64_t sz = (i % 2 == 0) ? (32u * 1024u) : (320u * 1024u);  // small & verified-warm medium
+            if (!compile_slots_busy_decoupled(sz, /*warm=*/true, /*vw=*/true, gate.inflight(), gate.cap(),
+                                              fl_inflight, ch_inflight, 4u, async_inflight, giant_inflight, 2u,
+                                              huge_inflight, 2u, kH, kC, kG)) {
+                gate.begin();
+                ++fl_inflight;
+                ++async_inflight;
+            }
+            // Interleave >=512 KiB giants (both cold and verified-warm).
+            if ((i % 4 == 0) &&
+                !compile_slots_busy_decoupled(600u * 1024u, /*warm=*/true, /*vw=*/(i % 8 == 0), gate.inflight(),
+                                              gate.cap(), fl_inflight, ch_inflight, 4u, async_inflight,
+                                              giant_inflight, 2u, huge_inflight, 2u, kH, kC, kG)) {
+                gate.begin();
+                ++ch_inflight;
+                ++async_inflight;
+                ++giant_inflight;
+                ++huge_inflight;
+            }
+            CHECK(gate.inflight() <= static_cast<int64_t>(kGuardLimit));
+            CHECK(ch_inflight <= kMaxColdHeavyLaneInflight);
+        }
+        CHECK(gate.max_inflight() <= static_cast<int64_t>(kGuardLimit));
+        if (bg == 6) CHECK(fl_inflight == kFastLaneReservedSlots && gate.max_inflight() == 8);
+        if (bg == 7) CHECK(fl_inflight == 1u && gate.max_inflight() == 8);
+        if (bg == 8) CHECK(fl_inflight == 0u && gate.max_inflight() == 8);
+        if (bg >= 4) CHECK(ch_inflight == 0u);  // giants respect cold_giant_gate_ceiling(6) == 4
+    }
+
+    // (2) wait_for_hard_compile_slot pumps callbacks until inflight < 8 and exits cleanly when stopped.
+    {
+        CompileGate gate;
+        gate.configure(kCap);
+        for (int i = 0; i < 8; ++i) gate.begin();
+        int pumps = 0;
+        uint64_t now = 0;
+        const bool ok = wait_for_hard_compile_slot(
+            gate, 100ull * 1000000ull,
+            [&] {
+                if (++pumps == 3) gate.end();  // 3rd ProcessEvents frees slot 8 -> 7
+            },
+            [] { return false; }, [&] { now += 1000000ull; }, [&] { return now; });
+        CHECK(ok && pumps == 3 && gate.inflight() == 7);
+
+        // Wedged at 8: bounded wait returns false instead of deadlocking.
+        gate.begin();
+        CHECK(gate.inflight() == 8);
+        now = 0;
+        const bool timed_out = wait_for_hard_compile_slot(
+            gate, 5ull * 1000000ull, [] {}, [] { return false; }, [&] { now += 1000000ull; }, [&] { return now; });
+        CHECK(!timed_out && gate.inflight() == 8);
+    }
+
+    // (3) Device recovery reclaims leaked compile_pending without double-subtracting late callbacks.
+    {
+        ExecLaneCounters lanes;
+        std::atomic<int64_t> pending{0};
+        int d1 = 1, d2 = 2;
+        CHECK(lanes.ensure(&d1, 0u, &pending));
+        auto old_async = lanes.live_async;
+        old_async->fetch_add(3);
+        pending.fetch_add(3);
+        release_device_async_pending(old_async, pending);  // 1 completes normally -> 2 leaked
+        CHECK(pending.load() == 2 && old_async->load() == 2);
+        CHECK(lanes.ensure(&d2, 1u, &pending));  // recovery reclaims the 2 leaked entries
+        CHECK(pending.load() == 0 && old_async->load() == 0);
+        release_device_async_pending(old_async, pending);  // late callback from lost d1 is a no-op
+        CHECK(pending.load() == 0);
+    }
+
+    // (4) prewarm_host_start + prewarm_has_compile_headroom_decoupled builds pipelines when the gate
+    // has headroom (including gate_inflight = 4..5 with cold_heavy = 0 and queued title shaders),
+    // pauses when the gate is full or cold_heavy >= 1 at ceiling 4, and drains to completion.
+    {
+        using namespace playgta6::gpu;
+        PipelinePrewarm src;
+        for (uint8_t i = 1; i <= 12; ++i) {
+            std::vector<uint8_t> det(24, i);
+            src.note_title_pipeline_full(kPrewarmKindCompute, 1000ull + i, 0, det);
+        }
+        const std::vector<uint8_t> warm_bytes = src.save_warm_list();
+        pipeline_prewarm().reset();
+        CHECK(pipeline_prewarm().load_warm_list(warm_bytes.data(), warm_bytes.size(), nullptr));
+
+        CompileGate gate;
+        gate.configure(kCap);
+        for (int i = 0; i < 6; ++i) gate.begin();  // start full at cap=6
+        std::atomic<int64_t> compile_pending{14};  // 6 active + 8 queued shader worker jobs
+        std::atomic<uint32_t> cold_heavy{0};
+        std::atomic<bool> pump_idle{false};
+        std::atomic<uint32_t> built{0};
+        std::atomic<int> headroom_polls{0};
+
+        PrewarmBuilder b;
+        b.ready = [] { return true; };
+        b.build = [](uint32_t, uint64_t, uint64_t) { return true; };
+        b.build_pipeline = [&](uint32_t, uint32_t, uint64_t, uint64_t, const std::vector<uint8_t>&) {
+            // Confirm prewarm never oversubscribes the compile gate.
+            CHECK(gate.inflight() < static_cast<int64_t>(kCap));
+            built.fetch_add(1u);
+            return PrewarmBuild::Built;
+        };
+        b.may_build = [&] { return pump_idle.load(); };
+        b.may_build_busy = [&] {
+            headroom_polls.fetch_add(1);
+            return prewarm_has_compile_headroom_decoupled(
+                gate.inflight(), gate.cap(), compile_pending.load(), /*allowed_shader_backlog=*/16, cold_heavy.load());
+        };
+        b.busy_interval_ms = 5;
+
+        prewarm_host_start(b);
+        CHECK(wait_until([&] { return headroom_polls.load() > 2; }));
+        CHECK(built.load() == 0u);  // gate full at 6: yields without oversubscribing
+
+        // Drop gate to 4 (cold_heavy == 0, compile_pending == 14 < 6 + 16): prewarm MUST build (no 0-built stall)!
+        gate.end();
+        gate.end();
+        CHECK(gate.inflight() == 4);
+        CHECK(wait_until([&] { return built.load() >= 4u; }));
+
+        // Cold heavy active at ceiling=4 -> prewarm pauses to preserve reserved fast-lane slots.
+        cold_heavy.store(1u);
+        const uint32_t paused_at = built.load();
+        std::this_thread::sleep_for(25ms);
+        CHECK(built.load() <= paused_at + 1u);
+
+        // Drop gate to 3 and pump idle -> prewarm drains all 12 pipelines cleanly.
+        gate.end();
+        pump_idle.store(true);
+        prewarm_host_wait();
+        CHECK(built.load() == 12u);
+        CHECK(pipeline_prewarm().use_stats().pipelines_prewarmed == 12u);
+        pipeline_prewarm().reset();
+    }
+}
+
 int main() {
     test_order_and_threads();
     test_backpressure_blocks_and_counts();
@@ -700,6 +863,7 @@ int main() {
     test_low_backlog_and_prewarm_compile_policies();
     test_replay_cross_pack_fallback_and_filter();
     test_wave12_zero_skip_warm_pipeline_scheduling();
+    test_wave13_hard_compile_gate_and_prewarm();
     if (g_failures == 0) std::printf("test_live_pump: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

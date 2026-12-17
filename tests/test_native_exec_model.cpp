@@ -4073,15 +4073,15 @@ void test_compile_cap_model() {
     CHECK(cold_heavy_pipeline_allowed(false, false) && !cold_heavy_pipeline_allowed(true, false) && !cold_heavy_pipeline_allowed(false, true));
     CHECK(deferred_cold_precedes(790u * 1024u, 550u * 1024u, kC) && deferred_cold_precedes(300u * 1024u, 64u * 1024u, kC));
     CHECK(deferred_cold_precedes(32u * 1024u, 120u * 1024u, kC) && !deferred_cold_precedes(64u * 1024u, 300u * 1024u, kC));
-    // Wave 12 decoupled fast-lane vs. cold-giant slots: full cold-giant slots + oversubscribed g_gate (8>6)
-    // NEVER starve <256 KiB mesh/lighting/fog pipelines or verified-warm pipelines, while a 2nd cold giant is blocked.
-    CHECK(cold_giant_gate_ceiling(6u) == 4u && effective_fast_lane_cap_for_gate(8, 6u) == kFastLaneReservedSlots);
-    CHECK(!compile_slots_busy_decoupled(16u * 1024u, true, false, 8, 6u, 0u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
-    CHECK(!compile_slots_busy_decoupled(180u * 1024u, true, true, 8, 6u, 1u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
-    CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, true, 8, 6u, 1u, 1u, 4u, 4u, 2u, 2u, 2u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 2, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    // Wave 12/13 decoupled fast-lane vs. cold-giant slots + hard guard limit (gate_cap + 2 = 8):
+    // reserved fast-lane slots admit at gate=6..7, hard-block ALL launches at gate=8, and >=512 KiB giants stay <=1 & <4.
+    CHECK(cold_giant_gate_ceiling(6u) == 4u && hard_compile_gate_limit(6u) == 8u && effective_fast_lane_cap_for_gate(6, 6u) == kFastLaneReservedSlots);
+    CHECK(!compile_slots_busy_decoupled(16u * 1024u, true, false, 6, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(320u * 1024u, true, true, 7, 6u, 1u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(16u * 1024u, true, false, 8, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
-    CHECK(!prewarm_has_compile_headroom_decoupled(4, 6u, 4, 4, 1u) && prewarm_has_compile_headroom_decoupled(3, 6u, 3, 4, 0u));
+    CHECK(!prewarm_has_compile_headroom_decoupled(4, 6u, 4, 16, 1u) && prewarm_has_compile_headroom_decoupled(5, 6u, 21, 16, 0u) && !prewarm_has_compile_headroom_decoupled(6, 6u, 6, 16, 0u));
 
     // Builder threads: clamped to the cap, untouched when not bounded.
     CHECK(clamp_to_compile_cap(6, 2) == 2);

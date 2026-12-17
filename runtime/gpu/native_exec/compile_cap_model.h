@@ -396,12 +396,27 @@ inline constexpr uint64_t effective_async_pipe_wait_ns(uint64_t allowance_ns, bo
 //     size to drain even when cold giants + shader workers have filled the main `CompileGate`.
 inline constexpr uint64_t kFastLaneSmallBytes = 256u * 1024u;
 inline constexpr uint64_t kFastLanePrioritySmallBytes = 64u * 1024u;
+inline constexpr uint64_t kFastLaneGiantBytes = 512u * 1024u;
 inline constexpr uint32_t kMaxColdHeavyLaneInflight = 1u;
 inline constexpr uint32_t kFastLaneReservedSlots = 2u;
 inline constexpr uint32_t kFastLaneMaxInflight = 4u;
 
+// Strict hard total cap across all concurrent compiles (`g_gate.inflight()`):
+// `gate_cap + kFastLaneReservedSlots` (e.g. 6 + 2 = 8 = browser guard limit on 32 GiB RAM).
+// Returns 0 when `gate_cap == 0` (explicitly unbounded).
+inline constexpr uint32_t hard_compile_gate_limit(uint32_t gate_cap) noexcept {
+    return gate_cap == 0u ? 0u : (gate_cap + kFastLaneReservedSlots);
+}
+
+inline constexpr bool compile_gate_hard_allows_launch(int64_t gate_inflight, uint32_t gate_cap) noexcept {
+    const uint32_t hard_cap = hard_compile_gate_limit(gate_cap);
+    return hard_cap == 0u || gate_inflight < static_cast<int64_t>(hard_cap);
+}
+
 inline constexpr bool is_fast_lane_pipeline(uint64_t total_bytes, bool warm_cache, bool verified_warm) noexcept {
     if (total_bytes < kFastLaneSmallBytes) return true;
+    // >= 512 KiB giants always serialize via the cold-heavy lane, never fast-lane.
+    if (total_bytes >= kFastLaneGiantBytes) return false;
     return warm_cache && verified_warm;
 }
 
@@ -441,13 +456,13 @@ inline constexpr bool prewarm_has_compile_headroom_decoupled(int64_t gate_inflig
                                                              int64_t compile_pending,
                                                              int64_t allowed_shader_backlog,
                                                              uint32_t cold_heavy_inflight) noexcept {
+    const int64_t base_limit =
+        gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
     const int64_t ceiling = gate_cap > 0u ? static_cast<int64_t>(cold_giant_gate_ceiling(gate_cap))
                                           : static_cast<int64_t>(kBrowserCompileBudget);
     if (cold_heavy_inflight >= kMaxColdHeavyLaneInflight && gate_inflight >= ceiling) return false;
-    const int64_t base_limit =
-        gate_cap > 0u ? static_cast<int64_t>(gate_cap) : static_cast<int64_t>(kBrowserCompileBudget);
     const int64_t pending_limit = base_limit + (allowed_shader_backlog > 0 ? allowed_shader_backlog : 0);
-    return gate_inflight < ceiling && compile_pending < pending_limit;
+    return gate_inflight < base_limit && compile_pending < pending_limit;
 }
 
 inline constexpr bool compile_slots_busy_decoupled(uint64_t bytes, bool warm_cache, bool verified_warm,
@@ -458,14 +473,22 @@ inline constexpr bool compile_slots_busy_decoupled(uint64_t bytes, bool warm_cac
                                                    uint32_t huge_inflight, uint32_t huge_cap,
                                                    uint64_t huge_bytes, uint64_t cold_defer_huge_bytes,
                                                    uint64_t giant_bytes) noexcept {
-    if (is_fast_lane_pipeline(bytes, warm_cache, verified_warm)) {
-        const uint32_t fl_cap = effective_fast_lane_cap_for_gate(gate_inflight, gate_cap);
-        return fl_cap != 0u && fast_lane_inflight >= fl_cap;
-    }
+    // Hard total in-flight guard (`gate_cap + kFastLaneReservedSlots`, e.g. 8 for cap=6):
+    // NEVER admit another async pipeline once total in-flight reaches the guard limit.
+    if (!compile_gate_hard_allows_launch(gate_inflight, gate_cap)) return true;
     if (is_cold_heavy_pipeline(bytes, warm_cache, verified_warm, cold_defer_huge_bytes, giant_bytes)) {
         if (cold_heavy_inflight >= kMaxColdHeavyLaneInflight) return true;
         const uint32_t ceiling = cold_giant_gate_ceiling(gate_cap);
         if (ceiling != 0u && gate_inflight >= static_cast<int64_t>(ceiling)) return true;
+        if (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(gate_cap)) return true;
+        if (async_pipe_cap != 0u && async_inflight >= async_pipe_cap) return true;
+        if (bytes >= giant_bytes && giant_inflight >= giant_cap) return true;
+        if (bytes >= huge_bytes && huge_inflight >= huge_cap) return true;
+        return false;
+    }
+    if (is_fast_lane_pipeline(bytes, warm_cache, verified_warm)) {
+        const uint32_t fl_cap = effective_fast_lane_cap_for_gate(gate_inflight, gate_cap);
+        return fl_cap != 0u && fast_lane_inflight >= fl_cap;
     }
     if (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(gate_cap)) return true;
     if (async_pipe_cap != 0u && async_inflight >= async_pipe_cap) return true;

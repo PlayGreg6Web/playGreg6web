@@ -23,7 +23,7 @@ struct ExecPipelinePolicyState {
     WarmProvenanceCache warm_provenance;
     ExecLaneCounters lanes;
     void ensure_lanes(const NativeExecutor::Impl& s) {
-        if (lanes.ensure(s.device.Get(), s.stats.recoveries)) {
+        if (lanes.ensure(s.device.Get(), s.stats.recoveries, &g_compile_pending)) {
             pending_meta.clear();
             g_active_cold_heavy.store(0u, std::memory_order_relaxed);
         }
@@ -63,6 +63,7 @@ void charge_fast_sync_dt(PipeStarvationTracker& tr, uint64_t present, uint64_t d
 
 struct AsyncCompileToken {
     std::shared_ptr<std::atomic<uint32_t>> pipes_inflight, fast_lane_inflight, cold_heavy_inflight;
+    std::shared_ptr<std::atomic<int64_t>> live_async;
     bool is_huge = false, is_giant = false, is_fast_lane = false, is_cold_heavy = false, log_slow = false;
     uint64_t t_start = 0, sh_hash = 0;
     const char* kind = "";
@@ -70,16 +71,17 @@ struct AsyncCompileToken {
         auto& ps = policy_state_for(&s);
         ps.ensure_lanes(s);
         const bool warm = is_blob_cache_warm(&s), vw = stages_verified_warm(ps, h0, h1);
-        const bool fl = is_fast_lane_pipeline(total_bytes, warm, vw);
         const bool ch = is_cold_heavy_pipeline(total_bytes, warm, vw, kColdDeferHugeBytes, kGiantShaderBytes);
+        const bool fl = !ch && is_fast_lane_pipeline(total_bytes, warm, vw);
         ps.pending_meta.put(state_key, PendingPipeMeta{total_bytes, ch, fl, vw});
+        if (ps.lanes.live_async) ps.lanes.live_async->fetch_add(1, std::memory_order_relaxed);
         g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         g_gate.begin();
         auto pipes = s.async_pipes_counter();
         pipes->fetch_add(1u, std::memory_order_relaxed);
         const uint64_t hash = h1 ? h1 : h0;
-        AsyncCompileToken tok{std::move(pipes), ps.lanes.fast_lane, ps.lanes.cold_heavy, total_bytes >= kHugeShaderBytes,
-                              total_bytes >= kGiantShaderBytes, fl, ch, false, 0u, hash, k};
+        AsyncCompileToken tok{std::move(pipes), ps.lanes.fast_lane, ps.lanes.cold_heavy, ps.lanes.live_async,
+                              total_bytes >= kHugeShaderBytes, total_bytes >= kGiantShaderBytes, fl, ch, false, 0u, hash, k};
         tok.log_slow = tok.is_huge && std::getenv("PG6_LOG_SLOW_COMPILES") != nullptr;
         if (tok.log_slow) {
             tok.t_start = NativeExecutor::Impl::now_ns();
@@ -95,7 +97,7 @@ struct AsyncCompileToken {
         return tok;
     }
     void end(int status) const {
-        g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+        release_device_async_pending(live_async, g_compile_pending);
         pipes_inflight->fetch_sub(1u, std::memory_order_relaxed);
         if (is_fast_lane && fast_lane_inflight) fast_lane_inflight->fetch_sub(1u, std::memory_order_relaxed);
         if (is_cold_heavy) {
@@ -112,6 +114,13 @@ struct AsyncCompileToken {
     }
 };
 
+bool wait_hard_slot(NativeExecutor::Impl& s, uint64_t max_ns) {
+    return wait_for_hard_compile_slot(
+        g_gate, max_ns, [&] { if (s.instance) { s.gate_events_ns = NativeExecutor::Impl::now_ns(); s.instance.ProcessEvents(); } },
+        [&] { return s.lost || s.fatal || s.gpu_stall_stop.load(std::memory_order_relaxed); },
+        [] { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }, [] { return NativeExecutor::Impl::now_ns(); });
+}
+
 bool slots_busy_for_exec(NativeExecutor::Impl& s, ExecPipelinePolicyState& ps, uint64_t bytes, bool warm_cache,
                          bool verified_warm, uint32_t pipe_cap, uint32_t giant_cap, uint32_t huge_cap) {
     ps.ensure_lanes(s);
@@ -125,7 +134,12 @@ bool slots_busy_for_exec(NativeExecutor::Impl& s, ExecPipelinePolicyState& ps, u
 
 bool arrival_compile_gated(NativeExecutor::Impl& s, ExecPipelinePolicyState& ps, bool synthetic, bool fast_sync,
                            bool any_inflight, uint64_t bytes, bool warm_cache, bool verified_warm) {
-    if (synthetic || fast_sync || any_inflight || !s.options.async_pipelines || s.replaying) return false;
+    if (fast_sync || any_inflight || !s.options.async_pipelines) return false;
+    if (synthetic) {
+        if (compile_gate_hard_allows_launch(g_gate.inflight(), g_gate.cap())) return false;
+        ++s.stats.compile_gated;
+        return true;
+    }
     const uint32_t cap = effective_async_pipeline_cap_for_cache(g_gate.cap(), s.active_shader_workers(), false, warm_cache);
     const bool busy = slots_busy_for_exec(s, ps, bytes, warm_cache, verified_warm, cap, kMaxGiantCompilesInflight, 1u) ||
                       is_cold_heavy_pipeline(bytes, warm_cache, verified_warm, kColdDeferHugeBytes, kGiantShaderBytes);
@@ -137,7 +151,7 @@ bool arrival_compile_gated(NativeExecutor::Impl& s, ExecPipelinePolicyState& ps,
 bool prewarm_compile_headroom() noexcept {
     return prewarm_has_compile_headroom_decoupled(
         g_gate.inflight(), g_gate.cap(), g_compile_pending.load(std::memory_order_relaxed),
-        static_cast<int64_t>(NativeExecutor::Impl::kMaxColdShaderWorkerBacklog),
+        static_cast<int64_t>(NativeExecutor::Impl::kMaxShaderWorkerBacklog),
         g_active_cold_heavy.load(std::memory_order_relaxed));
 }
 
@@ -218,14 +232,11 @@ bool NativeExecutor::Impl::create_render_pipeline2(const Packet& p) {
     return true;
 }
 
-// True when a pipeline created now would start a compile past the gate or async-pipeline cap:
-// it waits for a free slot instead (reserving headroom for shader-module workers so they never
-// stall on compile_slot_timeouts, #3380).
 bool NativeExecutor::Impl::compile_gated(bool want_hot) {
-    if (!options.async_pipelines || replaying) return false;
-    const uint32_t pipe_cap = effective_async_pipeline_cap_for_cache(
-        g_gate.cap(), active_shader_workers(), want_hot, is_blob_cache_warm(this));
-    if (!g_gate.full() && !(pipe_cap && async_pipes_inflight_count() >= pipe_cap)) return false;
+    if (!options.async_pipelines) return false;
+    const uint32_t pipe_cap = effective_async_pipeline_cap_for_cache(g_gate.cap(), active_shader_workers(), want_hot, is_blob_cache_warm(this));
+    if (compile_gate_hard_allows_launch(g_gate.inflight(), g_gate.cap()) && !g_gate.full() && !(pipe_cap && async_pipes_inflight_count() >= pipe_cap))
+        return false;
     ++stats.compile_gated;
     return true;
 }
@@ -530,93 +541,64 @@ bool NativeExecutor::Impl::build_render_pipeline2(const GpuCreateRenderPipeline2
     return true;
 }
 
-void NativeExecutor::Impl::keep_rebuild(uint32_t id, const GpuCreateRenderPipeline2Payload& h, const PlEntry* pl, const ShaderRef& vs,
-                      const ShaderRef& fs) {
+void NativeExecutor::Impl::keep_rebuild(uint32_t id, const GpuCreateRenderPipeline2Payload& h, const PlEntry* pl, const ShaderRef& vs, const ShaderRef& fs) {
     auto it = render_pipelines.find(id);
     if (it == render_pipelines.end()) return;
     auto rb = std::make_shared<PipelineRebuild>();
-    rb->h = h;
-    if (pl) rb->layout = *pl;
-    rb->vs = vs;
-    rb->fs = fs;
+    rb->h = h; if (pl) rb->layout = *pl; rb->vs = vs; rb->fs = fs;
     it->second.rebuild = std::move(rb);
 }
 
-void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e,
-                                               uint64_t total_bytes, bool fast_sync) {
+void NativeExecutor::Impl::create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e, uint64_t total_bytes, bool fast_sync) {
     auto state = std::make_shared<PendingPipe>();
     std::shared_ptr<ReplayCapture> cap = replay_capture(&rd, nullptr);
-    if (join_replay(cap, state)) {
-        e->pending = std::move(state);
-        ++stats.async_pipelines;
-        return;
-    }
+    if (join_replay(cap, state)) { e->pending = std::move(state); ++stats.async_pipelines; return; }
     if (fast_sync) {
         const uint64_t t0 = now_ns();
-        if (!created_valid([&] {
-                SyncCompileScope compiling;
-                e->pipeline = device.CreateRenderPipeline(&rd);
-            })) {
-            e->failed = true;
-            e->pipeline = error_render_placeholder();
-            ++stats.invalid_pipelines;
-        } else if (cap && replay_rec) {
-            replay_commit(*replay_rec, *cap);
-        }
+        if (!created_valid([&] { SyncCompileScope compiling; e->pipeline = device.CreateRenderPipeline(&rd); })) {
+            e->failed = true; e->pipeline = error_render_placeholder(); ++stats.invalid_pipelines;
+        } else if (cap && replay_rec) replay_commit(*replay_rec, *cap);
         if (!is_blob_cache_warm(this)) pipe_budget.charge(false, now_ns() - t0);
         return;
     }
+    wait_hard_slot(*this, kCaptureSlotWaitMaxNs);
     AsyncCompileToken tok = AsyncCompileToken::begin(*this, state.get(), total_bytes, e->vs_hash, e->fs_hash, "render");
     e->future = device.CreateRenderPipelineAsync(
         &rd, wgpu::CallbackMode::AllowProcessEvents,
-        [state, rec = replay_rec, cap, tok = std::move(tok)](wgpu::CreatePipelineAsyncStatus s,
-                                                             wgpu::RenderPipeline pl, wgpu::StringView msg) {
+        [state, rec = replay_rec, cap, tok = std::move(tok)](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
             tok.end(static_cast<int>(s));
-            state->done = true;
-            state->status = s;
+            state->done = true; state->status = s;
             if (s == wgpu::CreatePipelineAsyncStatus::Success) state->render = std::move(pl);
             else state->message = to_string(msg);
             if (s == wgpu::CreatePipelineAsyncStatus::Success && cap) replay_commit(*rec, *cap);
         });
-    e->pending = std::move(state);
-    ++stats.async_pipelines;
+    e->pending = std::move(state); ++stats.async_pipelines;
 }
 
-void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e,
-                                                uint64_t total_bytes, bool fast_sync) {
+void NativeExecutor::Impl::create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e, uint64_t total_bytes, bool fast_sync) {
     auto state = std::make_shared<PendingPipe>();
     std::shared_ptr<ReplayCapture> cap = replay_capture(nullptr, &cd);
-    if (join_replay(cap, state)) {
-        e->pending = std::move(state);
-        ++stats.async_pipelines;
-        return;
-    }
+    if (join_replay(cap, state)) { e->pending = std::move(state); ++stats.async_pipelines; return; }
     if (fast_sync) {
         const uint64_t t0 = now_ns();
         if (!created_valid([&] { SyncCompileScope compiling; e->pipeline = device.CreateComputePipeline(&cd); })) {
-            e->failed = true;
-            e->pipeline = error_compute_placeholder();
-            ++stats.invalid_pipelines;
-        } else if (cap && replay_rec) {
-            replay_commit(*replay_rec, *cap);
-        }
+            e->failed = true; e->pipeline = error_compute_placeholder(); ++stats.invalid_pipelines;
+        } else if (cap && replay_rec) replay_commit(*replay_rec, *cap);
         if (!is_blob_cache_warm(this)) pipe_budget.charge(false, now_ns() - t0);
         return;
     }
+    wait_hard_slot(*this, kCaptureSlotWaitMaxNs);
     AsyncCompileToken tok = AsyncCompileToken::begin(*this, state.get(), total_bytes, e->vs_hash, 0, "compute");
     e->future = device.CreateComputePipelineAsync(
         &cd, wgpu::CallbackMode::AllowProcessEvents,
-        [state, rec = replay_rec, cap, tok = std::move(tok)](wgpu::CreatePipelineAsyncStatus s,
-                                                             wgpu::ComputePipeline pl, wgpu::StringView msg) {
+        [state, rec = replay_rec, cap, tok = std::move(tok)](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
             tok.end(static_cast<int>(s));
-            state->done = true;
-            state->status = s;
+            state->done = true; state->status = s;
             if (s == wgpu::CreatePipelineAsyncStatus::Success) state->compute = std::move(pl);
             else state->message = to_string(msg);
             if (s == wgpu::CreatePipelineAsyncStatus::Success && cap) replay_commit(*rec, *cap);
         });
-    e->pending = std::move(state);
-    ++stats.async_pipelines;
+    e->pending = std::move(state); ++stats.async_pipelines;
 }
 
 // Waits up to `timeout_ns` (kPipeWaitUnlimited = no limit) for the shaders of a deferred pipeline,
@@ -639,6 +621,7 @@ bool NativeExecutor::Impl::settle(const AsyncSlot& slot, uint64_t timeout_ns) {
         if (b && b->pending) shader_on_worker(b, /*priority=*/true);
     }
     auto ready = [&] { return shader_ready_for_deferred(a) && shader_ready_for_deferred(b); };
+    const uint64_t t_start = timeout_ns == kPipeWaitUnlimited ? 0u : now_ns();
     if (!ready()) {
         if (timeout_ns == 0) return false;
         const uint64_t t0 = now_ns();
@@ -647,6 +630,8 @@ bool NativeExecutor::Impl::settle(const AsyncSlot& slot, uint64_t timeout_ns) {
         stats.shader_async_wait_ns += now_ns() - t0;
         if (!ok) return false;
     }
+    const uint64_t rem = timeout_ns == kPipeWaitUnlimited ? kCaptureSlotWaitMaxNs : (now_ns() - t_start >= timeout_ns ? 0u : timeout_ns - (now_ns() - t_start));
+    if (!wait_hard_slot(*this, rem) && timeout_ns != kPipeWaitUnlimited) return false;
     build_deferred(compute, slot.deferred_id, true);
     return true;
 }
@@ -705,7 +690,8 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
         return k;
     };
     const bool bounded = !fast_hot_sync && !wd.sync_required && allow != kPipeWaitUnlimited;
-    if ((bounded || wd.slot_wait_ns > 0u) && compile_slots_busy(total_bytes)) {
+    const auto hard_blocked = [&] { return !fast_hot_sync && !compile_gate_hard_allows_launch(g_gate.inflight(), gate_cap); };
+    if ((bounded || wd.slot_wait_ns > 0u || hard_blocked()) && compile_slots_busy(total_bytes)) {
         if (wd.slot_wait_ns > 0u) {
             if (dit != dm.end()) kick_pair(dit->second.a, dit->second.b);
             const uint64_t waited = run_bounded_wait_slices(
@@ -720,12 +706,12 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
             if (wd.mode != PipeWaitMode::Normal)
                 charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, waited);
             dit = dm.find(slot.deferred_id);
-        } else if (instance && now_ns() - gate_events_ns >= 2000000ull) {
+        } else if (instance && (hard_blocked() || now_ns() - gate_events_ns >= 2000000ull)) {
             pump_events_and_deferred();
             dit = dm.find(slot.deferred_id);
         }
         if (dit == dm.end()) { tracker.erase(def_key); return true; }
-        if (compile_slots_busy(total_bytes) && (!dump_active || is_cold_giant || !compile_gate_allows_launch(g_gate.inflight(), gate_cap) || stop_wait())) {
+        if (compile_slots_busy(total_bytes) && (hard_blocked() || !dump_active || is_cold_giant || !compile_gate_allows_launch(g_gate.inflight(), gate_cap) || stop_wait())) {
             if ((total_bytes < kGiantShaderBytes || can_prepare_hot_giant_shader(hdc.prepared_hot_giants, false)) &&
                 kick_pair(dit->second.a, dit->second.b) && total_bytes >= kGiantShaderBytes) note_hot_deferred_dirty(this);
             return fail_settle();
@@ -757,16 +743,17 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
             stats.shader_async_wait_ns += dt;
             if (!ok) { charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, dt); return fail_settle(); }
             if (!fast_hot_sync) fast_hot_sync = should_fast_sync_pipeline(*this, false, total_bytes, true, verified_warm, true, capture_frame);
-            if (!fast_hot_sync && ((bounded && compile_slots_busy(total_bytes)) || (is_cold_giant && !compile_gate_allows_launch(g_gate.inflight(), gate_cap)))) {
+            const auto post_blocked = [&] {
+                return !fast_hot_sync && (hard_blocked() || (bounded && compile_slots_busy(total_bytes)) || (is_cold_giant && !compile_gate_allows_launch(g_gate.inflight(), gate_cap)));
+            };
+            if (post_blocked()) {
                 pump_events_and_deferred();
                 if (dm.find(slot.deferred_id) == dm.end()) { tracker.erase(def_key); return true; }
-                if ((bounded && compile_slots_busy(total_bytes)) || (is_cold_giant && !compile_gate_allows_launch(g_gate.inflight(), gate_cap))) {
-                    charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, now_ns() - t0);
-                    return fail_settle();
-                }
+                if (post_blocked()) { charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, is_cold_giant, now_ns() - t0); return fail_settle(); }
             }
         }
     }
+    if (hard_blocked()) return fail_settle();
     { ScopedBoolFlag fss{g_force_fast_sync, fast_hot_sync}; build_deferred(slot.deferred_compute, slot.deferred_id, wd.sync_required || !bounded); }
     tracker.erase(def_key);
     const uint64_t dt = now_ns() - t0;
