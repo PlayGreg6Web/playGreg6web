@@ -121,6 +121,7 @@
 
 mod address_sources;
 mod bindless;
+mod dynamic_sources;
 mod manifest;
 mod multistage;
 mod naga_ir;

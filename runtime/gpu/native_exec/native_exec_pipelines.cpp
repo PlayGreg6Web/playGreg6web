@@ -1037,6 +1037,7 @@ void NativeExecutor::Impl::note_pipeline_pending(uint64_t hash, bool dispatch) {
     ++stats.pipeline_pending_skips;
     pipeline_pending_table().record(hash, dispatch, stats.present_packets);
     d3d12_guest::drop_table().record(hash, d3d12_guest::DropTable::Reason::PipelinePending, dispatch);
+    if (dump_wanted_now() && dump_work.size() < 2000) { const uint32_t after = static_cast<uint32_t>(dump_passes.size()); const std::string t = pending_skip_work_text(hash, dispatch); if (!dump_work.empty() && dump_work.back().after == after && dump_work.back().text == t) ++dump_work.back().repeat; else dump_work.push_back(DumpWork{after, t, 1}); }
 }
 
 // A draw / dispatch skipped because its async pipeline failed to compile: counted per hash, never submitted

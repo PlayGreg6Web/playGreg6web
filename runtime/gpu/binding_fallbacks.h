@@ -48,6 +48,14 @@ public:
         const size_t idx = static_cast<size_t>(unresolved_reason);
         const size_t slot = idx < kUnresolvedReasonKinds ? idx : static_cast<size_t>(UnresolvedReasonKind::Other);
         (dispatch ? unresolved_reasons_.dispatches : unresolved_reasons_.draws)[slot] += n;
+        if (slot > 0 && slot < 32) {
+            auto it = per_hash_unresolved_masks_.find(hash);
+            if (it != per_hash_unresolved_masks_.end()) {
+                it->second |= (uint32_t{1} << slot);
+            } else if (per_hash_unresolved_masks_.size() < kMaxHashes) {
+                per_hash_unresolved_masks_.emplace(hash, uint32_t{1} << slot);
+            }
+        }
     }
     void record_unresolved(uint64_t hash, std::string_view unresolved_reason, bool dispatch, uint64_t n = 1) {
         record_unresolved(hash, classify_unresolved_reason(unresolved_reason), dispatch, n);
@@ -57,6 +65,7 @@ public:
         map_.clear();
         phases_.clear();
         unresolved_reasons_ = {};
+        per_hash_unresolved_masks_.clear();
     }
     // Draws + dispatches recorded with a null / dummy binding so far (lock-free: the GPU stall watcher reads it).
     uint64_t total() const { return total_.load(std::memory_order_relaxed); }
@@ -68,6 +77,11 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         return unresolved_reasons_;
     }
+    uint32_t unresolved_reason_mask_for(uint64_t hash) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = per_hash_unresolved_masks_.find(hash);
+        return it != per_hash_unresolved_masks_.end() ? it->second : 0u;
+    }
     // {"tracked","max_hashes","evicted","other":{...},"entries":[...],"phases":[...],"unresolved_reasons":{...}}
     std::string detail_json() const;
 
@@ -76,6 +90,7 @@ private:
     BoundedHashCounts<kReasons> map_;
     PhaseHashMaps<kReasons> phases_;
     UnresolvedReasonCounts unresolved_reasons_{};
+    std::unordered_map<uint64_t, uint32_t> per_hash_unresolved_masks_;  // bounded to kMaxHashes
     std::atomic<uint64_t> total_{0};
 };
 

@@ -275,6 +275,23 @@ inline void append_snprintf(char (&buf)[N], size_t& pos, const char* fmt, First 
     }
 }
 
+inline const char* dump_blend_op_name(uint8_t op) {
+    static const char* kOp[5] = {"add", "sub", "rev-sub", "min", "max"};
+    return op < 5 ? kOp[op] : "bad";
+}
+inline const char* dump_blend_factor_name(uint8_t f) {
+    static const char* kFac[17] = {"0",    "1",     "src",  "1-src",   "srcA",   "1-srcA",  "dst",   "1-dst", "dstA",
+                                   "1-dstA", "srcAsat", "const", "1-const", "src1", "1-src1", "src1A", "1-src1A"};
+    return f < 17 ? kFac[f] : "bad";
+}
+// One index.txt work line for a draw / dispatch skipped because its pipeline was still compiling.
+inline std::string pending_skip_work_text(uint64_t hash, bool dispatch) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "pending-skip %s 0x%016llx", dispatch ? "dispatch" : "draw",
+                  static_cast<unsigned long long>(hash));
+    return buf;
+}
+
 inline std::string draw_state_text(const GpuRenderPipelineKey& k, uint8_t depth_fmt, const float* viewport6,
                                    const uint32_t* stencil_ref) {
     const GpuDepthStencilKey& d = k.depth_stencil;
@@ -282,7 +299,7 @@ inline std::string draw_state_text(const GpuRenderPipelineKey& k, uint8_t depth_
     float slope = 0, clamp = 0;
     std::memcpy(&slope, &d.depth_bias_slope_scale_bits, 4);
     std::memcpy(&clamp, &d.depth_bias_clamp_bits, 4);
-    char buf[512];
+    char buf[768];
     buf[0] = '\0';
     size_t pos = 0;
     if (depth_fmt == 0) {
@@ -297,8 +314,9 @@ inline std::string draw_state_text(const GpuRenderPipelineKey& k, uint8_t depth_
                         d.stencil_back.pass_op, d.stencil_read_mask, d.stencil_write_mask);
     }
     static const char* kCull[3] = {"none", "front", "back"};
+    const uint32_t target_count = std::min<uint32_t>(k.color_target_count, 8);
     uint32_t wm = 0;
-    for (uint32_t i = 0; i < std::min<uint32_t>(k.color_target_count, 8); ++i)
+    for (uint32_t i = 0; i < target_count; ++i)
         wm |= uint32_t{k.color_targets[i].write_mask & 0xfu} << (4 * i);
     append_snprintf(buf, pos, " | prim topo %u cull %s front %s unclipped %u | ms %u mask 0x%x a2c %u wmask 0x%x",
                     p.topology, p.cull_mode < 3 ? kCull[p.cull_mode] : "bad", p.front_face == 1 ? "cw" : "ccw",
@@ -311,6 +329,28 @@ inline std::string draw_state_text(const GpuRenderPipelineKey& k, uint8_t depth_
     else
         append_snprintf(buf, pos, " | vp default");
     if (stencil_ref) append_snprintf(buf, pos, " sref %u", *stencil_ref);
+    bool any_blend = false;
+    for (uint32_t i = 0; i < target_count; ++i) {
+        const GpuColorTargetKey& ct = k.color_targets[i];
+        if (!ct.blend_enabled) continue;
+        if (!any_blend) {
+            append_snprintf(buf, pos, " | blend");
+            any_blend = true;
+        }
+        const bool same_ca = ct.color.operation == ct.alpha.operation &&
+                             ct.color.src_factor == ct.alpha.src_factor &&
+                             ct.color.dst_factor == ct.alpha.dst_factor;
+        if (same_ca) {
+            append_snprintf(buf, pos, " c%u(%s %s,%s)", i, dump_blend_op_name(ct.color.operation),
+                            dump_blend_factor_name(ct.color.src_factor), dump_blend_factor_name(ct.color.dst_factor));
+        } else {
+            append_snprintf(buf, pos, " c%u(%s %s,%s/%s %s,%s)", i, dump_blend_op_name(ct.color.operation),
+                            dump_blend_factor_name(ct.color.src_factor), dump_blend_factor_name(ct.color.dst_factor),
+                            dump_blend_op_name(ct.alpha.operation), dump_blend_factor_name(ct.alpha.src_factor),
+                            dump_blend_factor_name(ct.alpha.dst_factor));
+        }
+    }
+    if (!any_blend) append_snprintf(buf, pos, " | blend off");
     return std::string(buf, pos);
 }
 
