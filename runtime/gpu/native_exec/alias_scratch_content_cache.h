@@ -751,18 +751,26 @@ inline void note_bound_bgl_shader_hashes_for(Impl* self, const Encoder& e) {
 }
 
 #ifdef WGPU_STRLEN
-// Restores the original compute pipeline after a dispatch that ran on a specialized alias-merged pipeline.
+// Restores the original compute pipeline (and stream bind groups when no alias merges ran)
+// after a dispatch that ran on a specialized alias-merged pipeline with 256 B dummy swaps.
 template <typename Impl, typename Encoder>
 inline void restore_alias_spec_pipe_if_active(Impl* self, Encoder& e, bool restored_already) {
     auto& spec_cache = alias_spec_pipe_cache_for<wgpu::ComputePipeline, wgpu::Buffer>(self);
     if (!spec_cache.spec_pipe_active()) return;
     spec_cache.set_spec_pipe_active(false);
-    if (!restored_already && e.cpass && e.active_compute && e.compute_valid) {
-        auto pit = self->compute_pipelines.find(*e.active_compute);
-        if (pit != self->compute_pipelines.end()) {
-            if (const wgpu::ComputePipeline* cp = self->resolve_budgeted(pit->second)) {
-                e.set_compute_pipeline(*cp);
-                e.cur_cpipe = *cp;
+    if (!restored_already && e.cpass) {
+        if (e.alias_replaced != 0) {
+            e.alias_replaced = 0;
+            self->alias_restore_state(e, {});
+            return;
+        }
+        if (e.active_compute && e.compute_valid) {
+            auto pit = self->compute_pipelines.find(*e.active_compute);
+            if (pit != self->compute_pipelines.end()) {
+                if (const wgpu::ComputePipeline* cp = self->resolve_budgeted(pit->second)) {
+                    e.set_compute_pipeline(*cp);
+                    e.cur_cpipe = *cp;
+                }
             }
         }
     }

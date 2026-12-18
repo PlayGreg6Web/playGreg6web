@@ -4363,7 +4363,7 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
             storage_relocations_, va, need, bridge::kUniformOffsetAlignment,
             [&](RelocatedStorage& rs) { touch_storage_lru(rs, present_epoch()); }, buffer_id, offset)) return true;
     std::lock_guard<std::mutex> lock(relocation_mutex_);
-    const uint64_t present = present_epoch();
+    uint64_t present = present_epoch();
     auto it = relocations_.find({va, size, need});
     if (it == relocations_.end()) {
         // Keep enough homes for a full 3D frame of unaligned/raw per-draw CBVs (~15k-30k) and never
@@ -4469,7 +4469,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     const bool dedicated = require_zero_offset || wide || need > kChunk;
     const RelocatedStorageKey key{va, size, dedicated};
 
-    const uint64_t present = present_epoch();
+    uint64_t present = present_epoch();
     // A hit only touches the LRU; false on a miss. Called with storage_relocation_mutex_ held.
     // Also hits covering homes (256B aligned sub-offset, or exact same VA at offset 0 when
     // require_zero_offset is set) so overlapping views emit 0 WriteBuffer bytes (#2419).
@@ -4536,8 +4536,16 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     const uint64_t fresh_upload_bytes = reloc_policy::plan_fresh_nonzero_spans(bytes.data(), write_len, &fresh_spans);
 
     std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
+    present = std::max(present, present_epoch());
     if (take_hit()) {
         return true;  // another thread placed the same range meanwhile
+    }
+    const RelocatedStorageKey place_key{home_va, home_size, dedicated};
+    if (const auto pit = storage_relocations_.find(place_key); pit != storage_relocations_.end()) {
+        touch_storage_lru(pit->second, present);
+        *buffer_id = pit->second.buffer_id;
+        *offset = pit->second.offset + (va - home_va);
+        return reloc_home_stats::global().note_hit();
     }
     wide_storage::WideEvictionPlan<decltype(storage_relocations_), RelocatedStorageKey> wide_ev{};
     wide_ev.reuse_victim = storage_relocations_.end();
@@ -4549,7 +4557,6 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             return false;
         }
     }
-    const RelocatedStorageKey place_key{home_va, home_size, dedicated};
     count_work(Work::StorageRelocationMisses);
     reloc_policy_stats_.note_miss(
         home_va, dedicated,

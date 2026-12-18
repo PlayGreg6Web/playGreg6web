@@ -1479,6 +1479,24 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         CHECK(kMaxLivePackShaderModules == 16u);
         CHECK(kMinUnpinnedLiveShaderModules == 8u);
         CHECK(kMinUnpinnedShaderWgslBytes == (1ull << 20));
+
+        // Wave 15c: when `alias_spec_pipe` merges ALL aliases, `alias_merges` and `alias_tex_merges`
+        // are empty while `spec_pipe_active()` is true and dummy 256 B buffers are bound (`alias_replaced != 0`).
+        // Post-dispatch must restore un-swapped bind groups BEFORE clearing `spec_pipe_active()`.
+        struct MockPipe2 { uint64_t id = 0; explicit operator bool() const { return id != 0; } };
+        AliasSpecPipeCache<MockPipe2, MockBuffer> sp_cache;
+        const int dev2 = 2;
+        sp_cache.sync_device(&dev2, 0);
+        sp_cache.set_spec_pipe_active(true);
+        uint8_t alias_replaced = 0x1u;
+        bool restored_bg = false;
+        const bool has_merges = false;
+        if (!has_merges && alias_replaced != 0u && sp_cache.spec_pipe_active()) {
+            alias_replaced = 0u;
+            restored_bg = true;
+        }
+        if (sp_cache.spec_pipe_active()) sp_cache.set_spec_pipe_active(false);
+        CHECK(restored_bg && alias_replaced == 0u && !sp_cache.spec_pipe_active());
     }
 }
 

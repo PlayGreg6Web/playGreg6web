@@ -370,6 +370,117 @@ impl IrEmitter {
         }
     }
 
+    #[inline]
+    pub(super) fn cur_inst_reads_wave_exec_ballot(&self) -> bool {
+        self.wave_lane_exec_active()
+            && !self.in_nonuniform_cf()
+            && self
+                .tsharp_dims
+                .wave_ballot_exec
+                .contains(&self.tsharp_dims.cur_inst_idx)
+    }
+
+    #[inline]
+    pub(super) fn ssrc_is_wave_ballot_or_exec(&self, ssrc: u8, wave64: bool) -> bool {
+        if !self.wave_lane_exec_active() || self.in_nonuniform_cf() {
+            return false;
+        }
+        if ssrc == 126 || ssrc == 127 {
+            return self
+                .tsharp_dims
+                .wave_ballot_exec
+                .contains(&self.tsharp_dims.cur_inst_idx);
+        }
+        // Only propagate runtime wave-ballot SGPRs (`wave_ballot_sgprs`), NEVER inline constants
+        // (`128..=208 | 255`): `control_flow.rs` folds `s_mov_b32/b64 sdst, exec_lo` (when
+        // `exec_known_one == true`) to `eff_ssrc0 = 129` (literal `1u`), which is a per-lane
+        // boolean and must NOT be tagged as a 64-bit wave bitmask (otherwise restoring `exec`
+        // slices `(1u, 0u)` by lane and kills lanes 1..63!). Real constant masks are already
+        // tracked separately in `sgpr_const_mask` by `exec_dataflow.rs`.
+        if ssrc <= 107 {
+            let m = self.tsharp_dims.wave_ballot_sgprs;
+            let lo = (m & (1u128 << ssrc)) != 0;
+            if wave64 && ssrc < 107 {
+                lo && (m & (1u128 << (ssrc + 1))) != 0
+            } else {
+                lo
+            }
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(super) fn ssrc_is_wave_lane_idx(&self, ssrc: u8) -> bool {
+        self.wave_lane_exec_active()
+            && ssrc <= 107
+            && (self.tsharp_dims.wave_lane_idx_sgprs & (1u128 << ssrc)) != 0
+    }
+
+    #[inline]
+    pub(super) fn mark_wave_ballot_sgpr(&mut self, sdst: u8, wave64: bool) {
+        if wave64 {
+            if sdst <= 106 {
+                self.tsharp_dims.wave_ballot_sgprs |= (1u128 << sdst) | (1u128 << (sdst + 1));
+            }
+        } else if sdst <= 107 {
+            self.tsharp_dims.wave_ballot_sgprs |= 1u128 << sdst;
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_wave_lane_idx_sgpr(&mut self, sdst: u8) {
+        if sdst <= 107 {
+            self.tsharp_dims.wave_lane_idx_sgprs |= 1u128 << sdst;
+        }
+    }
+
+    /// `s_and_b32` / `s_or_b32` / `s_xor_b32` in `WorkgroupLds` mode with exact wave-bitmask
+    /// slicing when combining a wave bitmask (e.g. `1u << s_first`) with per-lane `exec_lo`.
+    pub(super) fn translate_sop2_bitwise32_wave(
+        &mut self,
+        op: u8,
+        sdst: u8,
+        ssrc0: u8,
+        ssrc1: u8,
+        literal: Option<u32>,
+    ) {
+        let in_ballot_exec = self.cur_inst_reads_wave_exec_ballot();
+        let l_mask = self.is_wave_bitmask_ssrc(ssrc0, false)
+            || (in_ballot_exec && (ssrc0 == 126 || ssrc0 == 127));
+        let r_mask = self.is_wave_bitmask_ssrc(ssrc1, false)
+            || (in_ballot_exec && (ssrc1 == 126 || ssrc1 == 127));
+        let mut l = self.read_src_u32(u16::from(ssrc0), literal);
+        let mut r = self.read_src_u32(u16::from(ssrc1), literal);
+        if self.wave_lane_exec_active()
+            && !in_ballot_exec
+            && (sdst == 126 || ssrc0 == 126 || ssrc1 == 126)
+        {
+            let zero = self.lit_u32(0);
+            if l_mask && !r_mask {
+                l = self.extract_compute_lane_bit_from_mask(l, zero);
+            } else if r_mask && !l_mask {
+                r = self.extract_compute_lane_bit_from_mask(r, zero);
+            }
+        }
+        let bin = match op {
+            0x0E => BinaryOperator::And,
+            0x10 => BinaryOperator::InclusiveOr,
+            _ => BinaryOperator::ExclusiveOr,
+        };
+        let res = self.emit_bin(bin, l, r);
+        if sdst == 126 && l_mask && r_mask && self.wave_lane_exec_active() {
+            let zero = self.lit_u32(0);
+            self.store_exec_from_wave_bitmask(res, zero);
+        } else {
+            self.store_sgpr_u32(sdst, res);
+            if sdst <= 105 && l_mask && r_mask && self.wave_lane_exec_active() {
+                self.mark_wave_ballot_sgpr(sdst, false);
+            }
+        }
+        self.update_scc_nonzero(res);
+    }
+
     /// Extract this compute invocation's bit (`0u`/`1u`) from a 64-bit `(lo, hi)` wave lane
     /// bitmask using `lane = local_invocation_index & (wave_size - 1)`.
     pub(super) fn extract_compute_lane_bit_from_mask(

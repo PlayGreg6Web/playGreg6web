@@ -357,7 +357,7 @@ void NativeExecutor::Impl::alias_restore_state(Encoder& e, const std::vector<Ali
     if (e.active_compute && e.compute_valid) {
         auto pit = compute_pipelines.find(*e.active_compute);
         if (pit != compute_pipelines.end())
-            if (const wgpu::ComputePipeline* cp = resolve_budgeted(pit->second)) e.set_compute_pipeline(*cp);
+            if (const wgpu::ComputePipeline* cp = resolve_budgeted(pit->second)) { e.set_compute_pipeline(*cp); e.cur_cpipe = *cp; }
     }
     for (uint32_t g = 0; g < e.cbound.size(); ++g) {
         const auto& sg = e.cbound[g];

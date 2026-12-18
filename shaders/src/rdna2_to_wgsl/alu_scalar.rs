@@ -262,6 +262,8 @@ impl IrEmitter {
             }
             // s_mov_b32 / s_wqm_b32 (whole-quad-mode exec mask setup is identity in WGSL)
             0x03 | 0x09 => {
+                let src_ballot = self.ssrc_is_wave_ballot_or_exec(ssrc0, false);
+                let src_lane = self.ssrc_is_wave_lane_idx(ssrc0);
                 let v = self.read_src_u32(u16::from(ssrc0), literal);
                 if (sdst == 126 || sdst == 127) && self.is_wave_bitmask_ssrc(ssrc0, false) {
                     self.store_compute_exec_half_from_wave_bitmask(ssrc0, v, sdst == 127);
@@ -272,6 +274,8 @@ impl IrEmitter {
                     self.store_compute_vcc_half_from_wave_bitmask(v, sdst == 107);
                 } else {
                     self.store_sgpr_u32(sdst, v);
+                    if src_ballot && sdst <= 105 { self.mark_wave_ballot_sgpr(sdst, false); }
+                    if src_lane && sdst <= 105 { self.mark_wave_lane_idx_sgpr(sdst); }
                 }
                 if op == 0x09 {
                     self.update_scc_nonzero(v);
@@ -281,6 +285,7 @@ impl IrEmitter {
             // s_mov_b64 / s_wqm_b64: 64-bit scalar register-pair move (evaluate both halves before storing).
             // s_wqm_b64 (0x0A) also updates SCC = (D.u64 != 0).
             0x04 | 0x0A => {
+                let src_ballot = self.ssrc_is_wave_ballot_or_exec(ssrc0, true);
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
                 let single_lane_mask = !self.subgroups_active()
                     && ((self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
@@ -289,6 +294,7 @@ impl IrEmitter {
                     0..=104 => {
                         self.store_sgpr_u32(sdst, lo);
                         self.store_sgpr_u32(sdst + 1, hi);
+                        if src_ballot { self.mark_wave_ballot_sgpr(sdst, true); }
                     }
                     105 => {
                         self.store_sgpr_u32(105, lo);
@@ -512,24 +518,21 @@ impl IrEmitter {
             }
             // s_ff0_i32_b32: find first 0 bit from LSB; returns -1 (0xFFFFFFFF) when src0 == ~0
             0x11 => {
+                let is_ballot = self.ssrc_is_wave_ballot_or_exec(ssrc0, false);
                 let v = self.read_src_u32(u16::from(ssrc0), literal);
                 let inv = self.emit_bit_not(v);
-                let ctz = self.emit_expr(Expression::Math {
-                    fun: MathFunction::CountTrailingZeros,
-                    arg: inv,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
+                let ctz = self.emit_math(MathFunction::CountTrailingZeros, inv, None, None);
                 let zero = self.lit_u32(0);
                 let is_zero = self.emit_bin(BinaryOperator::Equal, inv, zero);
                 let neg_one = self.lit_u32(0xFFFF_FFFF);
                 let res = self.emit_select(is_zero, neg_one, ctz);
                 self.store_sgpr_u32(sdst, res);
+                if is_ballot { self.mark_wave_lane_idx_sgpr(sdst); }
                 true
             }
             // s_ff0_i32_b64 (0x12) / s_ff1_i32_b64 (0x14): find first 0/1 bit from LSB in 64-bit src0
             0x12 | 0x14 => {
+                let is_ballot = self.ssrc_is_wave_ballot_or_exec(ssrc0, true);
                 let (lo_raw, hi_raw) = self.read_ssrc_pair(ssrc0, literal);
                 let (lo, hi) = if op == 0x12 {
                     (self.emit_bit_not(lo_raw), self.emit_bit_not(hi_raw))
@@ -559,10 +562,12 @@ impl IrEmitter {
                 let lo_nz = self.emit_bin(BinaryOperator::NotEqual, lo, zero);
                 let res = self.emit_select(lo_nz, ctz_lo, from_hi);
                 self.store_sgpr_u32(sdst, res);
+                if is_ballot { self.mark_wave_lane_idx_sgpr(sdst); }
                 true
             }
             // s_ff1_i32_b32: find first 1 bit from LSB; returns -1 (0xFFFFFFFF) when src0 == 0
             0x13 => {
+                let is_ballot = self.ssrc_is_wave_ballot_or_exec(ssrc0, false);
                 let v = self.read_src_u32(u16::from(ssrc0), literal);
                 let ctz = self.emit_expr(Expression::Math {
                     fun: MathFunction::CountTrailingZeros,
@@ -576,6 +581,7 @@ impl IrEmitter {
                 let neg_one = self.lit_u32(0xFFFF_FFFF);
                 let res = self.emit_select(is_zero, neg_one, ctz);
                 self.store_sgpr_u32(sdst, res);
+                if is_ballot { self.mark_wave_lane_idx_sgpr(sdst); }
                 true
             }
             // s_flbit_i32_b32: count leading zeros from MSB; returns -1 (0xFFFFFFFF) when src0 == 0
@@ -685,6 +691,7 @@ impl IrEmitter {
             }
             // s_bitset0_b32 (0x1B) / s_bitset1_b32 (0x1D): clear/set bit (src0 & 31) in sdst
             0x1B | 0x1D => {
+                let makes_mask = op == 0x1D && self.ssrc_is_wave_lane_idx(ssrc0);
                 let idx_raw = self.read_src_u32(u16::from(ssrc0), literal);
                 let mask31 = self.lit_u32(31);
                 let idx = self.emit_bin(BinaryOperator::And, idx_raw, mask31);
@@ -698,10 +705,12 @@ impl IrEmitter {
                     self.emit_bin(BinaryOperator::And, cur, nbit)
                 };
                 self.store_sgpr_u32(sdst, res);
+                if makes_mask { self.mark_wave_ballot_sgpr(sdst, false); }
                 true
             }
             // s_bitset0_b64 (0x1C) / s_bitset1_b64 (0x1E): clear/set bit (src0 & 63) in 64-bit sdst
             0x1C | 0x1E => {
+                let makes_mask = op == 0x1E && self.ssrc_is_wave_lane_idx(ssrc0);
                 let idx_raw = self.read_src_u32(u16::from(ssrc0), literal);
                 let (cur_lo, cur_hi) = self.read_ssrc_pair(sdst, None);
                 let (out_lo, out_hi) = if let Expression::Literal(Literal::U32(raw_i)) =
@@ -749,6 +758,7 @@ impl IrEmitter {
                     )
                 };
                 self.store_sdst_pair(sdst, out_lo, out_hi);
+                if makes_mask { self.mark_wave_ballot_sgpr(sdst, true); }
                 true
             }
             // s_swappc_b64: Xbox FSSM driver-generated vertex fetch shader call.
@@ -1198,6 +1208,7 @@ impl IrEmitter {
             }
             // s_lshl_b64 / s_lshr_b64 / s_ashr_i64: 64-bit pair shift by (src1 & 63); scc = result != 0
             0x1F | 0x21 | 0x23 => {
+                let makes_mask = op == 0x1F && ssrc0 == 129 && self.ssrc_is_wave_lane_idx(ssrc1);
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
                 let amount = self.read_src_u32(s1_u(), literal);
                 let kind = match op {
@@ -1207,6 +1218,7 @@ impl IrEmitter {
                 };
                 let (rlo, rhi) = self.emit_shift64(kind, lo, hi, amount);
                 self.store_sdst_pair(sdst, rlo, rhi);
+                if makes_mask { self.mark_wave_ballot_sgpr(sdst, true); }
                 self.update_scc_nonzero_pair(rlo, rhi);
                 true
             }
@@ -1224,20 +1236,7 @@ impl IrEmitter {
             }
             // s_and_b32 / s_or_b32 / s_xor_b32
             0x0E | 0x10 | 0x12 => {
-                let l = self.read_src_u32(s0_u(), literal);
-                let r = self.read_src_u32(s1_u(), literal);
-                let bin = match op {
-                    0x0E => BinaryOperator::And,
-                    0x10 => BinaryOperator::InclusiveOr,
-                    _ => BinaryOperator::ExclusiveOr,
-                };
-                let res = self.emit_expr(Expression::Binary {
-                    op: bin,
-                    left: l,
-                    right: r,
-                });
-                self.store_sgpr_u32(sdst, res);
-                self.update_scc_nonzero(res);
+                self.translate_sop2_bitwise32_wave(op, sdst, ssrc0, ssrc1, literal);
                 true
             }
             // s_andn2_b32 / s_orn2_b32: s0 & ~s1 / s0 | ~s1
@@ -1286,6 +1285,7 @@ impl IrEmitter {
             }
             // s_lshl_b32 / s_lshr_b32
             0x1E | 0x20 => {
+                let makes_mask = op == 0x1E && ssrc0 == 129 && self.ssrc_is_wave_lane_idx(ssrc1);
                 let l = self.read_src_u32(s0_u(), literal);
                 let r = self.read_src_u32(s1_u(), literal);
                 let mask = self.lit_u32(31);
@@ -1305,6 +1305,7 @@ impl IrEmitter {
                     right: shift,
                 });
                 self.store_sgpr_u32(sdst, res);
+                if makes_mask { self.mark_wave_ballot_sgpr(sdst, false); }
                 self.update_scc_nonzero(res);
                 true
             }

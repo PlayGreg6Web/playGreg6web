@@ -48,6 +48,9 @@ pub(super) struct TSharpDimsContext {
     pub(super) wave_ballot_exec: BTreeSet<usize>,
     /// Dynamic bitmask of SGPR indices (`0..106`) currently holding a `WorkgroupLds` wave ballot.
     pub(super) wave_ballot_sgprs: u128,
+    /// Dynamic bitmask of SGPR indices (`0..106`) currently holding a wave lane index produced by
+    /// `s_ff0`/`s_ff1` on a full `WorkgroupLds` wave ballot (e.g. `1u << s_first` -> wave mask).
+    pub(super) wave_lane_idx_sgprs: u128,
 }
 
 impl TSharpDimsContext {
@@ -69,6 +72,7 @@ impl TSharpDimsContext {
             wave_ballot_vopc,
             wave_ballot_exec,
             wave_ballot_sgprs: 0,
+            wave_lane_idx_sgprs: 0,
         }
     }
 

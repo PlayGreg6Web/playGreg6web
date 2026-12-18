@@ -3061,12 +3061,28 @@ impl IrEmitter {
                     self.stage == ShaderStage::Compute && !self.is_wave32 && is_all_ones_mask;
                 let lane = if self.subgroups_active() && !use_workgroup_lane {
                     let sg_lane = self.emit_subgroup_invocation_id();
-                    self.emit_bin(BinaryOperator::And, sg_lane, mask63)
+                    self.emit_bin(
+                        BinaryOperator::And,
+                        sg_lane,
+                        if self.is_wave32 { mask31 } else { mask63 },
+                    )
                 } else {
                     let local_idx = self.emit_compute_local_index();
-                    let lane = self.emit_bin(BinaryOperator::And, local_idx, mask63);
+                    let lane = self.emit_bin(
+                        BinaryOperator::And,
+                        local_idx,
+                        if self.is_wave32 { mask31 } else { mask63 },
+                    );
+                    let exec_wave_ballot = (src0 == 126 || src0 == 127)
+                        && self.wave_lane_exec_active()
+                        && !self.in_nonuniform_cf()
+                        && self
+                            .tsharp_dims
+                            .wave_ballot_exec
+                            .contains(&self.tsharp_dims.cur_inst_idx);
                     if self.subgroups_active()
                         || use_workgroup_lane
+                        || exec_wave_ballot
                         || (src0 <= 105 && self.is_wave_bitmask_ssrc(src0 as u8, false))
                     {
                         lane
@@ -3080,18 +3096,24 @@ impl IrEmitter {
                         self.emit_select(own_bit, zero, lane)
                     }
                 };
-                let in_hi = self.emit_bin(BinaryOperator::GreaterEqual, lane, c32);
-                let bit_mask = if op == 0x365 {
-                    let sh = self.emit_bin(BinaryOperator::And, lane, mask31);
-                    let sh_bit = self.emit_bin(BinaryOperator::ShiftLeft, one, sh);
-                    let lo_mask = self.emit_bin(BinaryOperator::Subtract, sh_bit, one);
-                    self.emit_select(in_hi, all_ones, lo_mask)
+                let bit_mask = if self.is_wave32 {
+                    if op == 0x365 {
+                        let sh = self.emit_bin(BinaryOperator::And, lane, mask31);
+                        let sh_bit = self.emit_bin(BinaryOperator::ShiftLeft, one, sh);
+                        self.emit_bin(BinaryOperator::Subtract, sh_bit, one)
+                    } else {
+                        zero
+                    }
                 } else {
-                    // `(lane - 32u) & 31u == lane & 31u` for all u32.
+                    let in_hi = self.emit_bin(BinaryOperator::GreaterEqual, lane, c32);
                     let sh = self.emit_bin(BinaryOperator::And, lane, mask31);
                     let sh_bit = self.emit_bin(BinaryOperator::ShiftLeft, one, sh);
-                    let hi_mask = self.emit_bin(BinaryOperator::Subtract, sh_bit, one);
-                    self.emit_select(in_hi, hi_mask, zero)
+                    let half_mask = self.emit_bin(BinaryOperator::Subtract, sh_bit, one);
+                    if op == 0x365 {
+                        self.emit_select(in_hi, all_ones, half_mask)
+                    } else {
+                        self.emit_select(in_hi, half_mask, zero)
+                    }
                 };
                 let masked = self.emit_bin(BinaryOperator::And, a, bit_mask);
                 let cnt = self.emit_expr(Expression::Math {

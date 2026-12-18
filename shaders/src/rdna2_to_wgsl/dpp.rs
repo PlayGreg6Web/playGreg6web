@@ -357,8 +357,10 @@ impl IrEmitter {
         let first_lane = if self.exec_local.is_none() || self.exec_known_one {
             self.lit_u32(0)
         } else {
-            let (lo, hi) = self.read_exec_pair();
+            let exec_u = self.load_exec();
             let zero = self.lit_u32(0);
+            let active = self.emit_bin(BinaryOperator::NotEqual, exec_u, zero);
+            let (lo, hi) = self.emit_wave_lds_ballot(active)?;
             let lo_nz = self.emit_bin(BinaryOperator::NotEqual, lo, zero);
             let lo_tz = self.emit_expr(Expression::Math {
                 fun: naga::MathFunction::CountTrailingZeros,
@@ -1291,6 +1293,16 @@ pub(super) fn collect_wave_ballot_sites(
                     } else if ssrc0 <= 107 {
                         add_reg(&mut demanded_any, ssrc0, is_64);
                     }
+                }
+                // `v_mbcnt_{lo,hi} vdst, exec_{lo,hi}, acc` wave prefix-sum directly reading `exec`:
+                // must read the full 32/64-bit wave active-lane ballot in uniform `WorkgroupLds` mode
+                // to stay consistent with `s_bcnt1`/`s_ff1` wave compaction.
+                Rdna2Detail::Vop3 {
+                    op: 0x365 | 0x366,
+                    src0,
+                    ..
+                } if src0 == 126 || src0 == 127 => {
+                    ballot_exec.insert(idx);
                 }
                 // s_cmp_eq/lg_{u32,u64} comparing an SGPR/vcc mask against `exec`.
                 Rdna2Detail::Sopc {

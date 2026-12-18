@@ -616,3 +616,150 @@ fn d16_zero_only_1ch_store_promotes_2d_to_rgba16float_but_keeps_3d_rgba8unorm() 
         out_3d.wgsl
     );
 }
+
+#[test]
+fn flattened_execnz_wave_compaction_uses_wave_ballot_for_leader_readfirstlane_and_mbcnt() {
+    // Models the exact RDNA2 Wave32 compaction append sequence (e.g. volumetric cloud tile-list
+    // builder `0xaa89c7542c0f2d42`) inside a flattened top-level `Execnz` block:
+    //   v_and_b32 v1, 3, v0
+    //   v_cmp_eq_u32 vcc_lo, 0, v1
+    //   s_and_saveexec_b32 s10, vcc_lo
+    //   s_cbranch_execz +skip
+    //     s_bcnt1_i32_b32 s11, exec_lo
+    //     s_ff1_i32_b32 s12, exec_lo
+    //     s_lshl_b32 s13, 1, s12
+    //     s_and_saveexec_b32 s14, s13
+    //     s_cbranch_execz +2
+    //       v_mov_b32 v2, s11                // leader computes base (stands in for atomicAdd)
+    //     s_mov_b32 exec_lo, s14
+    //     v_readfirstlane_b32 s15, v2        // broadcast leader's base to active lanes
+    //     v_mbcnt_lo_u32_b32 v3, exec_lo, s15 // per-lane unique slot = base + prefix_count(exec)
+    //     buffer_store_dword v3 -> uav_buf0[v3]
+    //   s_mov_b32 exec_lo, s10
+    //   s_endpgm
+    //
+    // In `WorkgroupLds` mode (no hardware subgroups):
+    //   1) `s_lshl_b32 s13, 1, s_first` must mark `s13` as a wave bitmask so `s_and_saveexec_b32`
+    //      slices bit `lane` (`>> (local_id & 31u)`), electing lane 4 when lane 0 is inactive.
+    //   2) `v_readfirstlane_b32` must ballot `exec_mask != 0u` via `pg6_wave_lds` so it reads
+    //      from the first active lane (not always lane 0).
+    //   3) `v_mbcnt_lo_u32_b32 ..., exec_lo, s15` must read the 32-bit wave ballot and count
+    //      lower active lanes with `countOneBits(...)` (not fall back to `+ 0` per lane).
+    let mut w = Vec::new();
+    // Load V# into s[8:11] from root table s[4:5] + 0x20
+    w.extend_from_slice(&enc_smem(0x02, 8, 2, NULL_SOFFSET, 0x20));
+    // v1 = v0 & 3
+    w.push(enc_vop2(0x1B, 1, 128 + 3, 0));
+    // v_cmp_eq_u32 vcc_lo, 0, v1
+    w.push(enc_vopc(0xC2, 128, 1));
+    // s_and_saveexec_b32 s16, vcc_lo (SOP1 0x3C)
+    w.push(enc_sop1(0x3C, 16, 106));
+    let br_outer = w.len();
+    w.push(enc_sopp(0x08, 0)); // s_cbranch_execz -> end
+    // s_bcnt1_i32_b32 s17, exec_lo (SOP1 0x0F)
+    w.push(enc_sop1(0x0F, 17, 126));
+    // s_ff1_i32_b32 s18, exec_lo (SOP1 0x13)
+    w.push(enc_sop1(0x13, 18, 126));
+    // s_lshl_b32 s19, 1, s18 (SOP2 0x1E)
+    w.push(enc_sop2(0x1E, 19, 129, 18));
+    // s_and_saveexec_b32 s20, s19 (SOP1 0x3C)
+    w.push(enc_sop1(0x3C, 20, 19));
+    let br_leader = w.len();
+    w.push(enc_sopp(0x08, 0)); // s_cbranch_execz -> after_leader
+    // v_mov_b32 v2, s17
+    w.push(enc_vop1(0x01, 2, 17));
+    let after_leader = w.len();
+    w[br_leader] = enc_sopp(0x08, (after_leader - br_leader - 1) as u16);
+    // s_mov_b32 exec_lo, s20
+    w.push(enc_sop1(0x03, 126, 20));
+    // v_readfirstlane_b32 s21, v2 (VOP1 0x02)
+    w.push(enc_vop1(0x02, 21, 256 + 2));
+    // v_mbcnt_lo_u32_b32 v3, exec_lo, s21 (VOP3 0x365)
+    w.extend_from_slice(&enc_vop3(0x365, 3, 126, 21, 0));
+    // buffer_store_dword v3, v3, s[8:11], 0 offen
+    w.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 3, 3, 2, NULL_SOFFSET));
+    let after_outer = w.len();
+    w[br_outer] = enc_sopp(0x08, (after_outer - br_outer - 1) as u16);
+    // s_mov_b32 exec_lo, s16
+    w.push(enc_sop1(0x03, 126, 16));
+    w.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let mut opts = Rdna2TranslateOptions::default();
+    opts.stage = Rdna2StageOverride::Compute;
+    opts.workgroup_size = [8, 8, 1];
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&w), &opts)
+        .expect("wave compaction compute shader must translate");
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    validate_wgsl_roundtrip(&out.wgsl);
+
+    // 1. Must emit `countOneBits(` for BOTH `s_bcnt1` and `v_mbcnt_lo_u32_b32` (at least 2 sites).
+    let popcnt_sites = out.wgsl.matches("countOneBits(").count();
+    assert!(
+        popcnt_sites >= 2,
+        "expected >= 2 countOneBits() sites (s_bcnt1 + v_mbcnt_lo), got {popcnt_sites}:\n{}",
+        out.wgsl
+    );
+    // 2. Must NOT have the broken `select(0u, countTrailingZeros(exec_mask)` 1-bit readfirstlane bug.
+    assert!(
+        !out.wgsl.contains("countTrailingZeros(exec_mask)"),
+        "v_readfirstlane_b32 must ballot exec_mask via pg6_wave_lds, not ctz(1-bit exec_mask):\n{}",
+        out.wgsl
+    );
+    // 3. `s_and_saveexec_b32` on `1u << s_first` must slice by lane (`>> (`) before `& 1u`.
+    assert!(
+        out.wgsl.contains("1u << ") && out.wgsl.contains("pg6_wave_lds["),
+        "expected wave-mask shift + pg6_wave_lds ballot:\n{}",
+        out.wgsl
+    );
+    // 4. Wave32 `v_mbcnt_lo_u32_b32` must use `lane & 31u` (never `>= 32u` which saturates Wave 1
+    //    threads 32..63 in an 8x8 workgroup to `0xFFFF_FFFF`).
+    assert!(
+        !out.wgsl.contains(">= 32u"),
+        "Wave32 v_mbcnt_lo must NOT clamp Wave 1 (lanes 32..63) to 0xFFFFFFFF:\n{}",
+        out.wgsl
+    );
+}
+
+#[test]
+fn wave64_save_restore_exec_mov_b64_does_not_slice_per_lane_one_as_wave_bitmask() {
+    // Regression test for Wave64 mesh/compute shaders (`0xf2aa2ba8bd4492d7`):
+    // `s_mov_b64 exec, -1; s_mov_b64 s[36:37], exec; v_cmpx_gt_u32 exec, 64, v0;
+    //  s_cbranch_execz +1; v_mov_b32 v1, 42; s_mov_b64 exec, s[36:37]`
+    // Restoring `exec` from saved `s[36:37]` MUST restore per-lane `1u`, NEVER slice `(1u, 0u)`
+    // by `lane` (`(select(1u, 0u, lane >= 32u) >> (lane & 31u)) & 1u`, which kills lanes 1..63!).
+    let mut w: Vec<u32> = Vec::new();
+    // s_mov_b64 exec, -1 (op=0x04, sdst=126, ssrc0=193)
+    w.push(enc_sop1(0x04, 126, 193));
+    // s_mov_b64 s[36:37], exec (op=0x04, sdst=36, ssrc0=126)
+    w.push(enc_sop1(0x04, 36, 126));
+    // v_cmpx_gt_u32 exec, 64, v0 (VOPC op=0x7C? use v_cmpx_lt_u32 op=0x79: v0 < 64)
+    // VOPC: 0x7C00_0000 | (op << 17) | (vsrc1 << 9) | src0
+    w.push(0x7C00_0000 | (0x79u32 << 17) | (0u32 << 9) | (128 + 64));
+    // s_cbranch_execz +1 (skip 1 dword)
+    w.push(enc_sopp(0x08, 1));
+    // v_mov_b32 v1, 42
+    w.push(enc_vop1(0x01, 1, 128 + 42));
+    // s_mov_b64 exec, s[36:37] (op=0x04, sdst=126, ssrc0=36)
+    w.push(enc_sop1(0x04, 126, 36));
+    // v_cmpx_lt_u32 exec, 32, v0 (uses restored exec!)
+    w.push(0x7C00_0000 | (0x79u32 << 17) | (0u32 << 9) | (128 + 32));
+    // s_cbranch_execz +1
+    w.push(enc_sopp(0x08, 1));
+    // v_mov_b32 v2, 7
+    w.push(enc_vop1(0x01, 2, 128 + 7));
+    // s_endpgm
+    w.push(enc_sopp(0x01, 0));
+
+    let mut opts = Rdna2TranslateOptions::default();
+    opts.stage = Rdna2StageOverride::Compute;
+    opts.workgroup_size = [128, 1, 1];
+
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&w), &opts)
+        .expect("wave64 exec save/restore shader must translate");
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert!(
+        !out.wgsl.contains("select(1u, 0u"),
+        "s_mov_b64 exec, s[36:37] must NOT slice per-lane 1u as a 64-bit wave bitmask (kills lanes 1..63!):\n{}",
+        out.wgsl
+    );
+}
