@@ -207,9 +207,7 @@ pub(super) fn init_sbuf_idxen_strides(
 ) {
     let mut acc_map: BTreeMap<ResourceKey, IdxenStrideAcc> = BTreeMap::new();
     for (inst_idx, inst) in active.iter().enumerate() {
-        if plan.rodata_buf_loads.contains_key(&inst_idx)
-            || emitter.mubuf_format_narrow_insts.contains_key(&inst_idx)
-        {
+        if plan.rodata_buf_loads.contains_key(&inst_idx) {
             continue;
         }
         match inst.detail {
@@ -225,7 +223,11 @@ pub(super) fn init_sbuf_idxen_strides(
                 {
                     continue;
                 }
-                let width = if let Some(buf_op) = mubuf_storage_op(op) {
+                let width = if let Some(&narrow_w) =
+                    emitter.mubuf_format_analysis.narrow_insts.get(&inst_idx)
+                {
+                    u32::from(narrow_w) * 4
+                } else if let Some(buf_op) = mubuf_storage_op(op) {
                     buf_op.elem_stride_bytes()
                 } else if plan.stage != ShaderStage::Vertex
                     && (op == 0x35 || op == 0x37 || mubuf_atomic_op(op).is_some())
@@ -479,7 +481,7 @@ impl IrEmitter {
     #[inline]
     pub(super) fn resolve_sbuf_idxen_stride_expr(
         &mut self,
-        inst_idx: usize,
+        _inst_idx: usize,
         sbuf_key: Option<ResourceKey>,
         idxen: bool,
         mtbuf_layout: Option<MtbufLayout>,
@@ -488,10 +490,7 @@ impl IrEmitter {
         let natural = mtbuf_layout
             .map(MtbufLayout::byte_width)
             .unwrap_or_else(|| buf_op.elem_stride_bytes());
-        if idxen
-            && !self.mubuf_format_narrow_insts.contains_key(&inst_idx)
-            && let Some(key) = sbuf_key
-        {
+        if idxen && let Some(key) = sbuf_key {
             let static_stride = self
                 .sbuf_idxen_strides
                 .static_strides

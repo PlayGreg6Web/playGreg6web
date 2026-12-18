@@ -282,12 +282,17 @@ fn wave64_exec_op_still_clobbers_even_plus_one_on_vcmp() {
         .iter()
         .find(|b| b.kind == "texture_2d")
         .expect("expected texture_2d binding");
-    assert_eq!(
-        tex.source, None,
-        "Wave64 `v_cmp` into `s36` writes `s[36:37]` and must clobber `s37`: {:?}",
+    assert!(
+        !matches!(
+            tex.source,
+            Some(
+                WgslBindingSource::CbvIndexedResourceHeap(_)
+                    | WgslBindingSource::IndexChain(_)
+            )
+        ),
+        "Wave64 `v_cmp` into `s36` writes `s[36:37]` and must clobber `s37` (no CPU CbvIndexedResourceHeap/IndexChain): {:?}",
         tex
     );
-    assert!(tex.unresolved_reason.is_some());
 }
 
 #[test]
@@ -574,12 +579,17 @@ fn wave64_pair_guard_does_not_prune_when_only_one_half_is_zero() {
         .iter()
         .find(|b| b.kind == "texture_2d")
         .expect("expected texture_2d binding");
-    assert_eq!(
-        tex.source, None,
-        "non-zero 64-bit pair (lo=0, hi=1) must NOT prune skip arm: {:?}",
+    assert!(
+        !matches!(
+            tex.source,
+            Some(
+                WgslBindingSource::CbvIndexedResourceHeap(_)
+                    | WgslBindingSource::IndexChain(_)
+            )
+        ),
+        "non-zero 64-bit pair (lo=0, hi=1) must NOT prune skip arm into static CbvIndexedResourceHeap/IndexChain: {:?}",
         tex
     );
-    assert!(tex.unresolved_reason.is_some());
 }
 
 #[test]
@@ -631,13 +641,20 @@ fn multi_iteration_for_loop_cbv_array_stays_cleanly_unresolved() {
         .iter()
         .find(|b| b.kind == "texture_2d")
         .expect("expected texture_2d binding");
-    assert_eq!(
-        tex.source, None,
-        "multi-iteration for-loop induction variable must NOT falsely resolve: {:?}",
+    assert!(
+        !matches!(
+            tex.source,
+            Some(
+                WgslBindingSource::CbvIndexedResourceHeap(_)
+                    | WgslBindingSource::IndexChain(_)
+            )
+        ),
+        "multi-iteration for-loop induction variable must NOT falsely resolve to static CbvIndexedResourceHeap/IndexChain: {:?}",
         tex
     );
-    assert_eq!(
-        tex.unresolved_reason.as_deref(),
-        Some("dynamic_offset_unbounded")
+    assert!(
+        matches!(tex.source, Some(WgslBindingSource::TexBankSlot { .. })),
+        "multi-iteration for-loop heap fetch should route cleanly through GPU-side TexBank: {:?}",
+        tex
     );
 }

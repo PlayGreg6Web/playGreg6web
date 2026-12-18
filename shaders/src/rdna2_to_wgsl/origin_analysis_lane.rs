@@ -1882,6 +1882,30 @@ mod tests {
         w.extend_from_slice(&enc_mimg_sample_lz(0, 4, 8, 10));
         w.push(enc_sopp(0x01, 0));
 
+        let bytes: Vec<u8> = w.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let active = crate::rdna2::decode_program(&bytes);
+        let origin = super::super::analyze_vsharp_indirections_with_excluded_user_sgprs(
+            &bytes,
+            &active,
+            crate::convert::ShaderStage::Compute,
+            false,
+            0,
+        );
+        assert!(
+            !origin.inst_tex_keys.is_empty(),
+            "swapped lane-derived s21 must resolve in origin_analysis: {:?}",
+            origin.inst_tex_keys
+        );
+        assert!(
+            origin.inst_samp_keys.is_empty()
+                && origin.inst_samp_unresolved_reasons.values().any(|r| {
+                    *r == crate::rdna2_to_wgsl::unresolved_reason::UnresolvedReason::DynamicOffsetUnbounded
+                }),
+            "swapped non-lane s20 must NOT be cross-tainted in origin_analysis: keys={:?} reasons={:?}",
+            origin.inst_samp_keys,
+            origin.inst_samp_unresolved_reasons
+        );
+
         let out = translate_compute(&w);
         assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
         assert!(
@@ -1889,17 +1913,6 @@ mod tests {
             "swapped lane-derived s21 must resolve: {:?}",
             out.bindings
         );
-        let samp = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "sampler")
-            .expect("expected sampler");
-        assert_eq!(
-            samp.source, None,
-            "swapped non-lane s20 must NOT be cross-tainted: {:?}",
-            out.bindings
-        );
-        assert_eq!(samp.unresolved_reason, Some("dynamic_offset_unbounded"));
         assert_naga_roundtrip(&out.wgsl);
     }
 
@@ -1987,15 +2000,26 @@ mod tests {
             w.extend_from_slice(&enc_mimg_load(0, 4, 8));
             w.push(enc_sopp(0x01, 0));
 
+            let bytes: Vec<u8> = w.iter().flat_map(|d| d.to_le_bytes()).collect();
+            let active = crate::rdna2::decode_program(&bytes);
+            let origin = super::super::analyze_vsharp_indirections_with_excluded_user_sgprs(
+                &bytes,
+                &active,
+                crate::convert::ShaderStage::Compute,
+                false,
+                0,
+            );
+            assert!(
+                origin.inst_tex_keys.is_empty()
+                    && origin.inst_tex_unresolved_reasons.values().any(|r| {
+                        *r == crate::rdna2_to_wgsl::unresolved_reason::UnresolvedReason::DynamicOffsetUnbounded
+                    }),
+                "non-lane v_writelane/v_readlane must NOT promote to LaneIndex in origin_analysis: keys={:?} reasons={:?}",
+                origin.inst_tex_keys,
+                origin.inst_tex_unresolved_reasons
+            );
             let out = translate_compute(&w);
             assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
-            let tex = out
-                .bindings
-                .iter()
-                .find(|b| b.kind == "texture_2d")
-                .expect("expected texture_2d");
-            assert_eq!(tex.source, None, "{tex:?}");
-            assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
             assert_naga_roundtrip(&out.wgsl);
         }
 

@@ -518,14 +518,14 @@ impl IrEmitter {
 /// Returns true when a `dmask:0xf` `image_store` writes 4 provably identical copies of the same
 /// 32-bit value (e.g. AMD DXC `v_mov_b32 v[d+1..d+3], v[d]` or `v_lshrrev_b64 v[d], 0, 0|-1`
 /// pair splats for `RWTexture*<uint>`).
-pub(super) fn is_splatted_1ch_store(
+pub(super) fn classify_xyzw_store_splat(
     active: &[Rdna2Instruction],
     block_start: usize,
     inst_idx: usize,
     vdata: u8,
-) -> bool {
+) -> (bool, bool) {
     if vdata > 252 {
-        return false;
+        return (false, false);
     }
     let (mut copy_src, mut clobbered) = ([None::<u16>; 4], [false; 4]);
     for i in (block_start.max(inst_idx.saturating_sub(24))..inst_idx).rev() {
@@ -697,8 +697,15 @@ pub(super) fn is_splatted_1ch_store(
                 || (copy_src[ch].is_none() && !clobbered[ch] && s == 256u16 + u16::from(vdata) + ch as u16)
         })
     };
-    copy_src.iter().flatten().any(|&s| all_same(s))
-        || matches!(resolved(0), Some(s) if all_same(s) && copy_src.iter().any(Option::is_some))
+    let is_splat_1ch = copy_src.iter().flatten().any(|&s| all_same(s))
+        || matches!(resolved(0), Some(s) if all_same(s) && copy_src.iter().any(Option::is_some));
+    // 2-channel `.x`-padded store `(x, y, x, x)` with non-constant `.x` (e.g. BC1 `RG32_UINT`):
+    let is_pad_2ch = !is_splat_1ch
+        && copy_src[2].is_some()
+        && copy_src[2] == copy_src[3]
+        && matches!(resolved(0), Some(s0) if Some(s0) == copy_src[2] && resolved(1) != Some(s0))
+        && !is_const_literal_vgpr_def(active, block_start, inst_idx, vdata);
+    (is_splat_1ch, is_pad_2ch)
 }
 
 /// Decode a constant 32-bit value directly moved into `reg` by a single `v_mov_b32` or
@@ -1019,114 +1026,6 @@ pub(super) fn is_sw_rgb9e5_pack_vdata(
     saw_sh9 && saw_sh18 && saw_m511
 }
 
-/// Inspect the producing instructions of a non-splatted, `d16=false` 3/4-channel `image_store`
-/// within `[block_start..inst_idx)` to distinguish unclamped HDR/signed float writes from SDR
-/// 8-bit unorm packing (`* (1.0 / 255.0)`).
-///
-/// Returns `(has_hdr_float, has_sdr_unorm8_scale)`.
-pub(super) fn analyze_hdr_float_store_vdata(
-    active: &[Rdna2Instruction],
-    block_start: usize,
-    inst_idx: usize,
-    vdata: u8,
-    eff_mask: u8,
-) -> (bool, bool) {
-    const INV_255_BITS: u32 = 0x3B80_8081;
-    let comp_cnt = (eff_mask & 0xF).count_ones().min(4) as usize;
-    if comp_cnt == 0 {
-        return (false, false);
-    }
-    let (mut cur_reg, mut done) = ([0u8; 4], [true; 4]);
-    for ch in 0..comp_cnt {
-        if let Some(r) = checked_vgpr_reg(vdata, ch as u8) {
-            cur_reg[ch] = r;
-            done[ch] = false;
-        }
-    }
-    let (mut has_hdr, mut has_sdr_unorm8) = (false, false);
-    for i in (block_start.max(inst_idx.saturating_sub(32))..inst_idx).rev() {
-        if done.iter().all(|&d| d) {
-            break;
-        }
-        let Some(inst) = active.get(i) else { continue };
-        match &inst.detail {
-            Rdna2Detail::Vop1 { op: 0x01, vdst, src0, literal } => {
-                for ch in 0..comp_cnt {
-                    if !done[ch] && cur_reg[ch] == *vdst {
-                        if (256..=511).contains(src0) && literal.is_none() {
-                            cur_reg[ch] = (*src0 - 256) as u8;
-                        } else {
-                            done[ch] = true;
-                        }
-                    }
-                }
-            }
-            Rdna2Detail::Vop1 { op, vdst, src0, .. } if !matches!(*op, 0x00 | 0x02 | 0x1B | 0x41) => {
-                let is_hdr = *src0 != 0xF9 && matches!(*op, 0x25 | 0x27 | 0x2A | 0x2E);
-                let hi = super::storage_format_infer::vop1_is_64_dst(*op).then(|| checked_vgpr_reg(*vdst, 1)).flatten();
-                for ch in 0..comp_cnt {
-                    if !done[ch] && (cur_reg[ch] == *vdst || hi == Some(cur_reg[ch])) {
-                        if is_hdr && cur_reg[ch] == *vdst { has_hdr = true; }
-                        done[ch] = true;
-                    }
-                }
-            }
-            Rdna2Detail::Vop2 { op, vdst, src0, literal, .. } => {
-                let is_sdr = matches!(*op, 0x07 | 0x08) && *src0 == 0xFF && *literal == Some(INV_255_BITS);
-                let is_hdr = *src0 != 0xF9 && matches!(*op, 0x04 | 0x05 | 0x10 | 0x2B..=0x2D);
-                for ch in 0..comp_cnt {
-                    if !done[ch] && cur_reg[ch] == *vdst {
-                        if is_sdr { has_sdr_unorm8 = true; } else if is_hdr { has_hdr = true; }
-                        done[ch] = true;
-                    }
-                }
-            }
-            Rdna2Detail::Vop3 { op, vdst, src0, src1, clamp, neg, literal, .. }
-                if *op > 0xFF && !matches!(*op, 0x182 | 0x360) =>
-            {
-                if *op == 0x181 {
-                    for ch in 0..comp_cnt {
-                        if !done[ch] && cur_reg[ch] == *vdst {
-                            if !*clamp && *neg != 0 { has_hdr = true; done[ch] = true; }
-                            else if !*clamp && (256..=511).contains(src0) && literal.is_none() { cur_reg[ch] = (*src0 - 256) as u8; }
-                            else { done[ch] = true; }
-                        }
-                    }
-                    continue;
-                }
-                let is_sdr = matches!(*op, 0x107 | 0x108) && (*src0 == 0xFF || *src1 == 0xFF) && *literal == Some(INV_255_BITS);
-                let is_hdr = !*clamp && (matches!(*op, 0x104 | 0x105 | 0x110 | 0x12B | 0x14B | 0x154 | 0x1A5 | 0x1A7 | 0x1AA | 0x1AE)
-                    || (*neg != 0 && super::storage_format_infer::classify_vop3_fixed(*op, false) == ScalarClass::Float));
-                let hi = matches!(*op, 0x14C | 0x160 | 0x164 | 0x16E | 0x170 | 0x171 | 0x280 | 0x2FF..=0x301 | 0x367)
-                    .then(|| checked_vgpr_reg(*vdst, 1)).flatten();
-                for ch in 0..comp_cnt {
-                    if !done[ch] && (cur_reg[ch] == *vdst || hi == Some(cur_reg[ch])) {
-                        if cur_reg[ch] == *vdst {
-                            if is_sdr { has_sdr_unorm8 = true; } else if is_hdr { has_hdr = true; }
-                        }
-                        done[ch] = true;
-                    }
-                }
-            }
-            Rdna2Detail::Vop3P { op, vdst, clamp, .. } => {
-                for ch in 0..comp_cnt {
-                    if !done[ch] && cur_reg[ch] == *vdst {
-                        if !*clamp && *op == 0x20 { has_hdr = true; }
-                        done[ch] = true;
-                    }
-                }
-            }
-            Rdna2Detail::Mimg { op, .. } if mimg_addr_layout(*op).is_some_and(|l| l.is_store) => {}
-            _ => {
-                for ch in 0..comp_cnt {
-                    if !done[ch] && inst_writes_vgpr(inst, cur_reg[ch]) { done[ch] = true; }
-                }
-            }
-        }
-    }
-    (has_hdr, has_sdr_unorm8)
-}
-
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct SlotEvidence {
     pub(super) union_dmask: u8,
@@ -1134,6 +1033,7 @@ pub(super) struct SlotEvidence {
     pub(super) d16_count: u32,
     pub(super) d16_wide_count: u32,
     pub(super) splatted_1ch_count: u32,
+    pub(super) padded_2ch_count: u32,
     pub(super) has_dyn_f32_splat: bool,
     pub(super) sw_rgb9e5_splat: bool,
     pub(super) has_same_slot_load: bool,
@@ -1208,6 +1108,18 @@ pub(super) fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<naga
                 return Some(StorageFormat::R32Float);
             }
         }
+        if !any_d16
+            && ev.padded_2ch_count == ev.store_count
+            && ev.conflict_votes == 0
+            && ev.float_votes == 0
+            && total_int > 0
+        {
+            return Some(if ev.sint_votes > 0 && ev.uint_votes == 0 {
+                StorageFormat::Rg32Sint
+            } else {
+                StorageFormat::Rg32Uint
+            });
+        }
         let hdr_2d_f32 = !any_d16
             && ev.splatted_1ch_count < ev.store_count
             && !ev.has_sdr_unorm8_scale
@@ -1235,7 +1147,8 @@ pub(super) fn resolve_slot_format(ev: &SlotEvidence, dim: TexDim) -> Option<naga
         }
         return (ev.conflict_votes == 0
             && total_int == 0
-            && (ev.float_votes > 0 || (ev.union_dmask == 0x1 && ev.zero_votes > 0)))
+            && (ev.float_votes > 0
+                || (ev.union_dmask == 0x1 && ev.zero_votes > 0 && dim != TexDim::D3)))
             .then_some(StorageFormat::Rgba16Float);
     }
     let resolved = if ev.conflict_votes == 0 && ev.float_votes == 0 && total_int > 0 {

@@ -542,7 +542,7 @@ impl IrEmitter {
     }
 
 
-    fn ensure_storage_buf_global_atomic(
+    pub(super) fn ensure_storage_buf_global_atomic(
         &mut self,
         key: ResourceKey,
     ) -> Option<Handle<GlobalVariable>> {
@@ -1716,7 +1716,7 @@ impl IrEmitter {
         acc.unwrap_or_else(|| self.lit_u32(0))
     }
 
-    fn emit_storage_buf_store_dwords_guarded(
+    pub(super) fn emit_storage_buf_store_dwords_guarded(
         &mut self,
         buf_global: Handle<GlobalVariable>,
         base_dword: Handle<Expression>,
@@ -2157,21 +2157,26 @@ impl IrEmitter {
                 }
             }
 
+            let fmt_a = &self.mubuf_format_analysis;
+            let dyn_subdword_fmt_store = (!is_mtbuf && matches!(buf_op, StorageBufOpKind::StoreDwords(1))
+                && matches!(op, 0x04..=0x07) && idxen && subdword_store.is_none()
+                && fmt_a.subdword_store_insts.contains(&inst_idx)).then_some(elem_stride_expr).flatten();
+            let dyn_xyzw_u16_fmt_store = (!is_mtbuf && matches!(buf_op, StorageBufOpKind::StoreDwords(4))
+                && op == 0x07 && idxen && subdword_store.is_none()
+                && fmt_a.xyzw_u16_insts.contains(&inst_idx)).then_some(elem_stride_expr).flatten();
+            if dyn_subdword_fmt_store.is_some() {
+                self.upgrade_sbuf_store_targets_atomic(inst_idx, two_way_dispatch, bounded_dispatch, sbuf_key);
+            }
+
             let emit_store_on_global = |s: &mut Self, g: Handle<GlobalVariable>| {
                 if let Some((packed_val, width_bytes)) = subdword_store {
-                    s.emit_storage_buf_store_subdword_guarded(
-                        g,
-                        base_dword,
-                        eff_byte_addr,
-                        packed_val,
-                        width_bytes,
-                    );
+                    s.emit_storage_buf_store_subdword_guarded(g, base_dword, eff_byte_addr, packed_val, width_bytes);
+                } else if let Some(stride_e) = dyn_subdword_fmt_store && let Some(val) = store_dwords[0] {
+                    s.emit_mubuf_fmt_dyn_subdword_store(g, base_dword, eff_byte_addr, stride_e, val);
+                } else if let Some(stride_e) = dyn_xyzw_u16_fmt_store {
+                    s.emit_mubuf_fmt_xyzw_u16_store(g, base_dword, stride_e, &store_dwords);
                 } else {
-                    s.emit_storage_buf_store_dwords_guarded(
-                        g,
-                        base_dword,
-                        &store_dwords[..store_dword_count],
-                    );
+                    s.emit_storage_buf_store_dwords_guarded(g, base_dword, &store_dwords[..store_dword_count]);
                 }
             };
 
@@ -2576,6 +2581,13 @@ impl IrEmitter {
                 true
             }
             StorageBufOpKind::LoadDwords(comps) => {
+                if comps == 4 && !is_mtbuf && op == 0x03 && idxen
+                    && self.mubuf_format_analysis.xyzw_u16_insts.contains(&inst_idx)
+                    && let Some(stride_e) = elem_stride_expr
+                {
+                    self.emit_mubuf_fmt_xyzw_u16_load(vdata, base_dword, stride_e, load_word);
+                    return true;
+                }
                 let n = usize::from(comps.min(4));
                 let mut loaded = [None; 4];
                 for (k, slot) in loaded.iter_mut().enumerate().take(n) {
@@ -2587,7 +2599,11 @@ impl IrEmitter {
                     };
                     let word = load_word(self, idx_k);
                     *slot = Some(if k == 0 {
-                        word
+                        if comps == 1 && !is_mtbuf && matches!(op, 0x00..=0x03) && idxen {
+                            self.emit_mubuf_fmt_subdword_extract(word, eff_byte_addr, elem_stride, elem_stride_expr)
+                        } else {
+                            word
+                        }
                     } else {
                         let no_wrap = self.emit_bin(BinaryOperator::GreaterEqual, idx_k, base_dword);
                         let zero = self.lit_u32(0);

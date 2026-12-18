@@ -106,13 +106,17 @@ enum Expr {
     Cbv(CbvRefSource, Val),
     /// Word `k` of the 32-bit table / heap memory at user SGPR `user` + `offset` (`s_load_dword*`).
     Mem { user: u32, offset: Val, k: u8 },
+    /// Dynamic (non-draw-uniform) offset into a descriptor heap (e.g. loop-varying scalar index or
+    /// merged multi-branch heap fetch). Never CPU-evaluable (`Emitter::emit` returns `None`), so
+    /// `descriptor_chain` returns `ChainOutcome::GpuHeapOnly` and routes cleanly through TexBank.
+    DynamicHeapOffset,
 }
 
 type Val = Rc<Expr>;
 
 fn nodes(v: &Expr) -> u32 {
     match v {
-        Expr::Const(_) | Expr::User(_) => 1,
+        Expr::Const(_) | Expr::User(_) | Expr::DynamicHeapOffset => 1,
         Expr::Bin(_, a, b) => 1 + nodes(a) + nodes(b),
         Expr::Cbv(_, o) | Expr::Mem { offset: o, .. } => 1 + nodes(o),
     }
@@ -166,8 +170,58 @@ fn join(into: &mut State, other: &State) -> bool {
             (Some(_), None) => false,
         };
         if !same {
-            *a = None;
-            changed = true;
+            // Preserve shared descriptor-heap provenance across branches/loops when both sides
+            // loaded the same word `k` from the same heap `user` with different dynamic offsets.
+            let merged_heap = match (&*a, b) {
+                (
+                    Some(x),
+                    Some(y),
+                ) => match (&**x, &**y) {
+                    (
+                        Expr::Mem { user: u1, offset: o1, k: k1 },
+                        Expr::Mem { user: u2, offset: o2, k: k2 },
+                    ) if u1 == u2
+                        && k1 == k2
+                        && !matches!((&**o1, &**o2), (Expr::Const(_), Expr::Const(_))) =>
+                    {
+                        if matches!(**o1, Expr::DynamicHeapOffset) {
+                            None // already at fixed point
+                        } else {
+                            Some(Rc::new(Expr::Mem {
+                                user: *u1,
+                                offset: Rc::new(Expr::DynamicHeapOffset),
+                                k: *k1,
+                            }))
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(m) = merged_heap {
+                *a = Some(m);
+                changed = true;
+            } else if matches!(
+                (&*a, b),
+                (
+                    Some(x),
+                    Some(y),
+                ) if matches!(
+                    (&**x, &**y),
+                    (
+                        Expr::Mem { user: u1, offset: o1, k: k1 },
+                        Expr::Mem { user: u2, offset: o2, k: k2 },
+                    ) if u1 == u2
+                        && k1 == k2
+                        && matches!(**o1, Expr::DynamicHeapOffset)
+                        && !matches!(**o2, Expr::Const(_))
+                )
+            ) {
+                // Already widened to `DynamicHeapOffset` on `a`: keep fixed point without change.
+            } else {
+                *a = None;
+                changed = true;
+            }
         }
     }
     changed
@@ -358,7 +412,7 @@ fn expr_is_user_hi(e: &Expr, hi_user: u32) -> bool {
         Expr::Const(_) => true,
         Expr::User(u) => *u == hi_user,
         Expr::Bin(_, a, b) => expr_is_user_hi(a, hi_user) && expr_is_user_hi(b, hi_user),
-        Expr::Cbv(_, _) | Expr::Mem { .. } => false,
+        Expr::Cbv(_, _) | Expr::Mem { .. } | Expr::DynamicHeapOffset => false,
     }
 }
 
@@ -603,28 +657,48 @@ fn step(state: &mut State, inst: &Rdna2Instruction, tables: &mut BTreeSet<u32>) 
                 let soff = read(state, *soffset, None);
                 let total = soff.and_then(|s| bin(Op::Add, s, konst(*offset as u32)));
                 for k in 0..n {
-                    let v = total.clone().and_then(|t| {
+                    let v = if let Some(t) = total.clone() {
                         if is_buffer {
-                            let (cbv, base_off) = vsharp_cbv(state, base_reg)?;
-                            let at = bin(Op::Add, base_off, t)
-                                .and_then(|x| bin(Op::Add, x, konst(4 * u32::from(k))))?;
-                            Some(Rc::new(Expr::Cbv(cbv, at)))
-                        } else {
-                            let base = state.get(usize::from(base_reg))?.as_ref()?;
-                            if let Some((user, ptr_off)) = split_ptr_base(state, base_reg, base) {
-                                let total_off = bin(Op::Add, ptr_off, t)?;
-                                if n >= 4 && matches!(*total_off, Expr::Const(_)) {
-                                    tables.insert(user);
-                                }
-                                Some(Rc::new(Expr::Mem { user, offset: total_off, k }))
-                            } else {
-                                let (cbv, base_off) = table_cbv_ptr(state, base_reg, base, tables)?;
+                            vsharp_cbv(state, base_reg).and_then(|(cbv, base_off)| {
                                 let at = bin(Op::Add, base_off, t)
                                     .and_then(|x| bin(Op::Add, x, konst(4 * u32::from(k))))?;
                                 Some(Rc::new(Expr::Cbv(cbv, at)))
-                            }
+                            })
+                        } else {
+                            state.get(usize::from(base_reg)).and_then(|b| b.as_ref()).and_then(|base| {
+                                if let Some((user, ptr_off)) = split_ptr_base(state, base_reg, base) {
+                                    let total_off = bin(Op::Add, ptr_off, t)?;
+                                    if n >= 4 && matches!(*total_off, Expr::Const(_)) {
+                                        tables.insert(user);
+                                    }
+                                    Some(Rc::new(Expr::Mem { user, offset: total_off, k }))
+                                } else {
+                                    let (cbv, base_off) = table_cbv_ptr(state, base_reg, base, tables)?;
+                                    let at = bin(Op::Add, base_off, t)
+                                        .and_then(|x| bin(Op::Add, x, konst(4 * u32::from(k))))?;
+                                    Some(Rc::new(Expr::Cbv(cbv, at)))
+                                }
+                            })
                         }
-                    });
+                    } else if !is_buffer
+                        && matches!(n, 4 | 8)
+                        && (*soffset <= 105 || *soffset == 124)
+                    {
+                        // Loop-varying or opaque dynamic `soffset` on a descriptor heap base:
+                        // track heap provenance so `descriptor_chain` emits `GpuHeapOnly` -> TexBank.
+                        state.get(usize::from(base_reg)).and_then(|b| b.as_ref()).and_then(|base| {
+                            let (user, ptr_off) = split_ptr_base(state, base_reg, base)?;
+                            matches!(*ptr_off, Expr::Const(0)).then(|| {
+                                Rc::new(Expr::Mem {
+                                    user,
+                                    offset: Rc::new(Expr::DynamicHeapOffset),
+                                    k,
+                                })
+                            })
+                        })
+                    } else {
+                        None
+                    };
                     out.push((sdata.saturating_add(k), v));
                 }
             }
@@ -637,7 +711,22 @@ fn step(state: &mut State, inst: &Rdna2Instruction, tables: &mut BTreeSet<u32>) 
         }
     }
     for (reg, v) in out {
-        set(state, reg, v.filter(|v| nodes(v) <= MAX_NODES));
+        let kept = v.and_then(|val| {
+            if nodes(&val) <= MAX_NODES {
+                Some(val)
+            } else if let Expr::Mem { user, offset, k } = &*val
+                && !matches!(**offset, Expr::Const(_))
+            {
+                Some(Rc::new(Expr::Mem {
+                    user: *user,
+                    offset: Rc::new(Expr::DynamicHeapOffset),
+                    k: *k,
+                }))
+            } else {
+                None
+            }
+        });
+        set(state, reg, kept);
     }
 }
 
@@ -681,7 +770,7 @@ impl Emitter {
                 self.ops.push(format!("[\"cbv\", {r}]"));
                 Some(d)
             }
-            Expr::Mem { .. } => None, // raw table / heap memory is not a CPU-visible constant
+            Expr::Mem { .. } | Expr::DynamicHeapOffset => None, // raw table / heap memory is not a CPU-visible constant
         }
     }
 }
@@ -940,7 +1029,19 @@ fn run_dataflow(
             }
         }
     }
-    Some((cfg, block_in, tables))
+    // Recompute static descriptor tables from the converged CFG states so loop-varying
+    // heap offsets that were transiently constant on iteration 1 do not poison `tables`.
+    let mut final_tables = BTreeSet::new();
+    for (bid, block) in cfg.blocks.iter().enumerate() {
+        if block.synthetic_exit {
+            continue;
+        }
+        let Some(mut state) = block_in[bid].clone() else {
+            continue;
+        };
+        step_chain_block(&mut state, active, block.instr_range.clone(), &mut final_tables);
+    }
+    Some((cfg, block_in, final_tables))
 }
 
 /// Runs the dataflow and answers `queries` (state before each instruction), returning each query's

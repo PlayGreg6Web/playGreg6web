@@ -898,8 +898,8 @@ pub fn translate_rdna2_to_wgsl(
     emitter.dyn_heap = dyn_plan;
     super::cube_array_heap::init(&mut emitter, &plan, active);
     super::tex_bank_heap::init(&mut emitter, &plan, active);
-    emitter.mubuf_format_narrow_insts =
-        super::mubuf_format_width::analyze_narrow_mubuf_format_insts(bytes, active, &cfg, &plan);
+    emitter.mubuf_format_analysis =
+        super::mubuf_format_width::analyze_mubuf_format(bytes, active, &cfg, &plan);
     super::sbuf_idxen_stride::init_sbuf_idxen_strides(&mut emitter, &plan, active);
     emitter.exp_compr_unpack_insts =
         super::exp_compr_format::analyze_exp_compr_unpack(active, &cfg);

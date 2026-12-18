@@ -386,15 +386,41 @@ fn negative_invalid_masks_unmasked_unaligned_and_system_sgpr_do_not_emit_stride_
         w.extend_from_slice(&enc_exp_mrt0(4, 5, 6, 7));
         w.push(enc_sopp(0x01, 0));
 
+        let bytes: Vec<u8> = w.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let active = crate::rdna2::decode_program(&bytes);
+        let origin = analyze_vsharp_indirections_with_excluded_user_sgprs(
+            &bytes,
+            &active,
+            ShaderStage::Fragment,
+            false,
+            0,
+        );
+        assert!(
+            origin.inst_tex_keys.is_empty(),
+            "system SGPR s2 must NOT emit CbvIndexedResourceHeap stride=1 in origin_analysis: {:?}",
+            origin.inst_tex_keys
+        );
+        assert!(
+            origin
+                .inst_tex_unresolved_reasons
+                .values()
+                .any(|r| *r == crate::rdna2_to_wgsl::unresolved_reason::UnresolvedReason::DynamicOffsetUnbounded),
+            "origin_analysis must leave system SGPR s2 as DynamicOffsetUnbounded"
+        );
+
         let out = translate_stage(&w, Rdna2StageOverride::Pixel);
         assert_naga_and_sidecar_valid(&out, ShaderStage::Fragment);
-        let tex = out
-            .bindings
-            .iter()
-            .find(|b| b.kind == "texture_2d")
-            .expect("expected texture_2d binding");
-        assert_eq!(tex.source, None, "{tex:?}");
-        assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+        assert!(
+            out.bindings.iter().all(|b| !matches!(
+                b.source,
+                Some(
+                    crate::rdna2_to_wgsl::WgslBindingSource::CbvIndexedResourceHeap(_)
+                        | crate::rdna2_to_wgsl::WgslBindingSource::IndexChain(_)
+                )
+            )),
+            "system SGPR s2 must NOT emit CPU CbvIndexedResourceHeap or IndexChain: {:?}",
+            out.bindings
+        );
     }
 }
 
