@@ -841,8 +841,17 @@ inline PipeHandle try_specialize_alias_merge_compute(Impl* self, Encoder& e, con
             }
         }
         if (!bgl) {
-            spec_cache.note_reject(AliasSpecRejectReason::MissingBgInfo);
-            return out_pipe;
+            // `register_bg_info` intentionally omits empty bind groups (zero buffers/textures/dummies)
+            // and `create_bind_group2` omits empty `bg_usage`, so a non-null empty bind group at
+            // `g1`/`g2` (including on auto-layout pipelines) must fall back to `empty_bgl()` instead
+            // of rejecting with `MissingBgInfo`. Dawn's `CreateComputePipeline` inside `created_valid`
+            // safely rejects any layout mismatch if the shader actually expects bindings in group `g`.
+            auto eb = self->empty_bgl();
+            if (!eb) {
+                spec_cache.note_reject(AliasSpecRejectReason::EmptyBgl);
+                return out_pipe;
+            }
+            bgl = std::move(eb);
         }
         bgl_handles[static_cast<size_t>(g)] = bgl;
         bgl_ptrs[static_cast<size_t>(g)] = bgl.Get();

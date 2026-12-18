@@ -16,7 +16,7 @@
 
 namespace playgta6::gpu::native_exec {
 
-inline constexpr size_t kMaxLivePackShaderModules = 32;
+inline constexpr size_t kMaxLivePackShaderModules = 16;
 
 class ShaderModuleLru {
 public:

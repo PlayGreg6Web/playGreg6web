@@ -21,9 +21,10 @@ namespace playgta6::gpu::native_exec {
 inline constexpr uint32_t kMaxPreparedHotGiantShaders = 4u;
 
 // Minimum unpinned shader-module headroom preserved in ShaderModuleLru whenever deferred
-// pipelines are holding pinned modules, preventing instant thrashing eviction of shared shaders.
-inline constexpr size_t kMinUnpinnedLiveShaderModules = 16u;
-inline constexpr uint64_t kMinUnpinnedShaderWgslBytes = 2ull << 20;
+// pipelines are holding pinned modules, preventing instant thrashing eviction of shared shaders
+// while keeping unpinned Tint AST host RAM tightly bounded.
+inline constexpr size_t kMinUnpinnedLiveShaderModules = 8u;
+inline constexpr uint64_t kMinUnpinnedShaderWgslBytes = 1ull << 20;
 
 // Bounded deadlock-free wait ceilings (nanoseconds). Kept safely below the guest's 30 s
 // render-thread hang watchdog (`sub_1423CF620`) so cold capture/screenshot frames never stall
@@ -50,7 +51,8 @@ inline constexpr uint64_t kStarvationRescueSlotWaitCapNs = 200ull * 1000000ull; 
 // deferred entries and burning 60-90 s in async_pipeline_wait_ns.
 inline constexpr uint64_t kFastSyncFrameBudgetNs = 150ull * 1000000ull;
 inline constexpr uint64_t kWarmFastSyncFrameBudgetNs = 400ull * 1000000ull;
-inline constexpr uint64_t kWarmFastSyncHotMaxBytes = 96ull * 1024ull;
+inline constexpr uint64_t kWarmFastSyncHotUnverifiedMaxBytes = 96ull * 1024ull;
+inline constexpr uint64_t kWarmFastSyncHotMaxBytes = 256ull * 1024ull;
 inline constexpr uint64_t kWarmFastSyncColdMaxBytes = 48ull * 1024ull;
 
 // Wave 12: Separate warm fast-sync budgets (cold arrivals vs. hot draws/dispatches vs. capture)
@@ -112,6 +114,11 @@ inline constexpr bool should_fast_sync_decoupled(
         if (spent >= budget) return false;
         if (total_bytes <= kFastLanePrioritySmallBytes) {
             return warm_cache || capture_frame || huge_inflight > 0u || cold_heavy_inflight > 0u;
+        }
+        // 96..256 KiB deferred lighting/world pixel shaders fast-sync ONLY when blob-cache-warm
+        // and verified-warm (never blocking the frame on a cold DXC compile).
+        if (total_bytes > kWarmFastSyncHotUnverifiedMaxBytes) {
+            return warm_cache && verified_warm && !slow_miss_backoff;
         }
         return warm_cache && !slow_miss_backoff && (verified_warm || shaders_ready || capture_frame);
     }
@@ -715,10 +722,11 @@ inline void sort_deferred_candidates(std::vector<DeferredCand>& cands, bool want
 //     2: Cold heavy/giant >= 256 KiB (always LAST, never blocking small/warm shaders)
 inline constexpr int deferred_hot_priority_band(const DeferredCand& c, bool warm_cache, uint64_t huge_bytes) noexcept {
     const bool fast_lane = is_fast_lane_pipeline(c.bytes, warm_cache, c.verified_warm);
-    if (fast_lane && c.skipped_frames > 0u) return 0;
+    const bool warm_verified = warm_cache && c.verified_warm;
+    if ((fast_lane || warm_verified) && c.skipped_frames > 0u) return 0;
     if (c.bytes <= kFastLanePrioritySmallBytes && (c.mesh_output || c.fullscreen || c.compute)) return 1;
     if (c.bytes < huge_bytes) return 2;
-    if (fast_lane) return 3;
+    if (fast_lane || warm_verified) return 3;
     if (c.skipped_frames > kStarvationSkipFrameThreshold) return 4;
     if (c.skipped_frames >= kStarvationSkipFrameThreshold) return 5;
     if (c.skipped_frames > 0u) return 6;
@@ -881,6 +889,59 @@ inline ReplayPriorityQueues build_replay_priority_queues(
     q.non_giant_order.insert(q.non_giant_order.end(), mid_small.begin(), mid_small.end());
     q.non_giant_order.insert(q.non_giant_order.end(), tiny.begin(), tiny.end());
     return q;
+}
+
+// Wave 15: Size-aware retained replay pipeline slot selection (RAM-bounded at `cap`, protecting
+// heavy >= 128 KiB lighting and >= 512 KiB GI pipelines from being evicted by subsequent small/UI
+// pipelines in the replay tail). Returns slot index to write/replace, or `SIZE_MAX` when `cap` is
+// full of heavier pipelines and the incoming small pipeline should not evict them.
+inline size_t replay_retain_slot_select(std::vector<uint64_t>& slot_bytes, size_t& small_cursor,
+                                        size_t& heavy_cursor, size_t cap, uint64_t new_bytes,
+                                        uint64_t heavy_bytes = 128u * 1024u,
+                                        uint64_t giant_bytes = 512u * 1024u) {
+    if (cap == 0u) return SIZE_MAX;
+    if (slot_bytes.size() < cap) {
+        slot_bytes.push_back(new_bytes);
+        return slot_bytes.size() - 1u;
+    }
+    // 1) Always evict a small (< heavy_bytes) slot first, round-robin.
+    for (size_t step = 0; step < cap; ++step) {
+        const size_t idx = (small_cursor + step) % cap;
+        if (slot_bytes[idx] < heavy_bytes) {
+            slot_bytes[idx] = new_bytes;
+            small_cursor = (idx + 1u) % cap;
+            return idx;
+        }
+    }
+    // 2) All slots hold heavy pipelines: never let a small pipeline evict a heavy/lighting pipeline.
+    if (new_bytes < heavy_bytes) return SIZE_MAX;
+    // 3) If incoming is a giant (>= giant_bytes), prefer evicting a non-giant heavy slot first.
+    if (new_bytes >= giant_bytes) {
+        for (size_t step = 0; step < cap; ++step) {
+            const size_t idx = (heavy_cursor + step) % cap;
+            if (slot_bytes[idx] < giant_bytes) {
+                slot_bytes[idx] = new_bytes;
+                heavy_cursor = (idx + 1u) % cap;
+                return idx;
+            }
+        }
+    }
+    // 4) Otherwise evict round-robin among heavy slots (never evicting a giant for a non-giant).
+    if (new_bytes < giant_bytes) {
+        for (size_t step = 0; step < cap; ++step) {
+            const size_t idx = (heavy_cursor + step) % cap;
+            if (slot_bytes[idx] < giant_bytes) {
+                slot_bytes[idx] = new_bytes;
+                heavy_cursor = (idx + 1u) % cap;
+                return idx;
+            }
+        }
+        return SIZE_MAX;
+    }
+    const size_t idx = heavy_cursor % cap;
+    slot_bytes[idx] = new_bytes;
+    heavy_cursor = (idx + 1u) % cap;
+    return idx;
 }
 
 // Wave 15: Scales multi-thread replay workers to 3-4 on >= 8-core hosts for large replay files

@@ -553,15 +553,17 @@ void test_wave12_zero_skip_warm_pipeline_scheduling() {
     constexpr uint64_t kH = 128u * 1024u, kC = 256u * 1024u, kG = 512u * 1024u;
 
     // (a) Full cold-giant slots + main gate at cap=6 MUST NEVER starve warm/small (<256 KiB) or
-    // 256..512 KiB verified-warm pipelines (2 reserved fast-lane slots up to hard guard limit 8),
-    // while >=512 KiB giants ALWAYS serialize in the cold-heavy lane (never fast-lane).
+    // 256..512 KiB verified-warm pipelines (2 reserved fast-lane slots up to hard guard limit 8).
+    // Cold/unverified >=512 KiB giants ALWAYS serialize in the cold-heavy lane, while blob-cache-warm
+    // verified >=512 KiB RTGI shaders bypass the 1-slot cold-heavy throttle (capped by giant_cap=2).
     CHECK(is_fast_lane_pipeline(10u * 1024u, false, false));
     CHECK(is_fast_lane_pipeline(180u * 1024u, true, false));
     CHECK(is_fast_lane_pipeline(320u * 1024u, true, true));
     CHECK(!is_fast_lane_pipeline(600u * 1024u, true, true));
     CHECK(!is_fast_lane_pipeline(600u * 1024u, true, false));
     CHECK(is_cold_heavy_pipeline(600u * 1024u, true, false, kC, kG));
-    CHECK(is_cold_heavy_pipeline(600u * 1024u, true, true, kC, kG));
+    CHECK(!is_cold_heavy_pipeline(600u * 1024u, true, true, kC, kG));
+    CHECK(is_cold_heavy_pipeline(600u * 1024u, false, true, kC, kG));
     CHECK(is_cold_heavy_pipeline(300u * 1024u, true, false, kC, kG));
     CHECK(!is_cold_heavy_pipeline(300u * 1024u, true, true, kC, kG));
     CHECK(!is_cold_heavy_pipeline(28u * 1024u, false, false, kC, kG));
@@ -575,11 +577,12 @@ void test_wave12_zero_skip_warm_pipeline_scheduling() {
     // Under normal gate occupancy (< cap=6), fast-lane expands up to kFastLaneMaxInflight (4).
     CHECK(!compile_slots_busy_decoupled(180u * 1024u, true, true, 3, 6u, 3u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(180u * 1024u, true, true, 3, 6u, 4u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
-    // Giants (>=512 KiB, even verified-warm) are blocked when 1 cold heavy is in flight OR gate >= ceiling (4 of 6).
+    // Cold/unverified giants (>=512 KiB) are blocked when 1 cold heavy is in flight OR gate >= ceiling (4 of 6);
+    // warm verified giants bypass cold_heavy throttling up to giant_cap=2 & gate_cap=6.
     CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, true, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
     CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, false, 3, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
 
     // (b) Strictly per-pipeline-key is_recent_settle_fail() isolation:
@@ -718,9 +721,9 @@ void test_wave13_hard_compile_gate_and_prewarm() {
                 ++fl_inflight;
                 ++async_inflight;
             }
-            // Interleave >=512 KiB giants (both cold and verified-warm).
+            // Interleave cold/unverified >=512 KiB giants.
             if ((i % 4 == 0) &&
-                !compile_slots_busy_decoupled(600u * 1024u, /*warm=*/true, /*vw=*/(i % 8 == 0), gate.inflight(),
+                !compile_slots_busy_decoupled(600u * 1024u, /*warm=*/true, /*vw=*/false, gate.inflight(),
                                               gate.cap(), fl_inflight, ch_inflight, 4u, async_inflight,
                                               giant_inflight, 2u, huge_inflight, 2u, kH, kC, kG)) {
                 gate.begin();

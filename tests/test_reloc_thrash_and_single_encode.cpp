@@ -808,6 +808,59 @@ void test_wave11_prior_frame_soft_caps_and_cold_reclaim() {
     com::set_guest_memory(nullptr);
 }
 
+void test_wave15_wide_home_soft_cap_and_2present_cold_reclaim() {
+    // Pure policy checks: 2-present idle threshold protects current AND previous present for wide homes.
+    static_assert(rp::kColdReclaimIdlePresents == 2);
+    CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/5));
+    CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/4));
+    CHECK(rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/3));
+
+    os::set_write_tracking(true);
+    gw::reset_for_testing();
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        std::vector<uint8_t> stream;
+        dg::DeviceOptions opts;
+        opts.sink = [&](const uint8_t* data, size_t n) { stream.insert(stream.end(), data, data + n); };
+        auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        dev->initialize_guest_payload();
+
+        // Seed 40 x 4 MiB (160 MiB > kStorageColdSoftBudgetBytes = 128 MiB) dedicated homes at present 0.
+        constexpr uint64_t k4M = uint64_t{4u} << 20;
+        const uint64_t cpu_buf = com::guest_alloc(k4M);
+        CHECK(cpu_buf != 0);
+        std::vector<uint8_t> data(k4M, 0x33u);
+        CHECK(com::write_guest(cpu_buf, data.data(), k4M));
+
+        constexpr uint64_t kBase = 0xA00000000ull;
+        for (size_t i = 0; i < 40; ++i) {
+            const uint64_t gva = kBase + i * k4M;
+            dev->register_gpu_alias(gva, cpu_buf, k4M);
+            uint32_t id = 0;
+            uint64_t off = 0;
+            CHECK(dev->relocate_storage_buffer(gva, k4M, &id, &off, /*require_zero_offset=*/true));
+        }
+        CHECK(dev->relocated_storage_dedicated_bytes() == 40u * k4M);
+
+        // Advance only 1 present -> still protected (previous present): 0 reclaimed.
+        dev->on_frame_presented();
+        gpu::CommandEncoder reclaim_enc;
+        CHECK(dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc) == 0u);
+
+        // Advance 1 more present (total 2 idle presents == kColdReclaimIdlePresents) -> reclaimed down to <= 96 MiB!
+        dev->on_frame_presented();
+        const size_t reclaimed = dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc);
+        CHECK(reclaimed >= 16u);
+        CHECK(dev->relocated_storage_dedicated_bytes() <= dg::Device::kStorageColdTargetBudgetBytes);
+
+        com::guest_free(cpu_buf);
+    }
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -818,6 +871,7 @@ int main() {
     test_evicted_ring_stats_and_covering_lookup();
     test_wave9f_device_integration();
     test_wave11_prior_frame_soft_caps_and_cold_reclaim();
+    test_wave15_wide_home_soft_cap_and_2present_cold_reclaim();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_reloc_thrash_and_single_encode: %d failure(s)\n", g_failures);
         return 1;

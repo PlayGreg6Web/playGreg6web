@@ -209,9 +209,9 @@ struct ExecutorOptions {
     // Over the budget, content goes first (the most often rewritten resources, then the incoming write):
     // those resources come back empty after a recovery (counted, the next upload fills them); only
     // creations that outgrow the budget make a recovery impossible.
-    static constexpr uint64_t kDefaultRecoveryJournalBytes = 512ull << 20;
+    static constexpr uint64_t kDefaultRecoveryJournalBytes = 128ull << 20;
     uint64_t recovery_journal_bytes = kDefaultRecoveryJournalBytes;
-    // With the default budget: scale between 256 MiB and 512 MiB from 1/16 of free physical RAM (never auto-inflating above 512 MiB).
+    // With the default budget: scale between 64 MiB and 128 MiB from 1/16 of free physical RAM (never auto-inflating above 128 MiB).
     bool recovery_journal_auto = true;
     // Opt-in cap (--recovery-journal-cap-mb / PG6_RECOVERY_JOURNAL_CAP_MB), MiB, 0 = off (the budget above
     // is the only limit). Creations (what a recovery cannot do without) and content share the cap, and

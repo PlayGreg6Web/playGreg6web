@@ -43,6 +43,17 @@ inline constexpr bool can_evict_soft_home(uint64_t present, uint64_t last_used_p
     return last_used_present < present;
 }
 
+// Effective idle presents before reclaiming cold dedicated storage homes (both wide & non-wide):
+// protects homes used in the current AND previous present while reclaiming genuinely idle homes
+// twice as fast as the legacy 4-present wait.
+inline constexpr uint64_t kColdReclaimIdlePresents = 2;
+
+// Wide storage homes count toward total `soft_max_bytes()` enforcement once idle for at least
+// `kColdReclaimIdlePresents` presents (never evicting homes used in the current or previous present).
+inline constexpr bool can_evict_soft_wide_home(uint64_t present, uint64_t last_used_present) noexcept {
+    return present >= last_used_present + kColdReclaimIdlePresents;
+}
+
 // A shared-chunk slot may only be returned to `storage_relocation_free_` for immediate in-place
 // overwrite once at least `reuse_after_presents` presents have elapsed since its last bind.
 inline constexpr bool can_recycle_shared_slot(uint64_t present, uint64_t last_used_present,

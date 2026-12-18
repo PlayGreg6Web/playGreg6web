@@ -9,11 +9,13 @@ namespace playgta6::gpu::native_exec {
 namespace {
 // Bound replay module & layout caches so background pipeline replay never pins thousands of
 // Tint ASTs (2.67+ GiB) or retained pipelines (7+ GiB) in host RAM while prewarm/dyn_heap run.
-constexpr size_t kReplayModuleLruMaxCount = 64;
-constexpr uint64_t kReplayModuleLruMaxWgslBytes = uint64_t{8} << 20;
+// Retain up to 512 pipelines per kind with heavy-first protection so >= 128 KiB lighting/GI
+// pipelines built first are never evicted by trailing small/UI pipelines before gameplay starts.
+constexpr size_t kReplayModuleLruMaxCount = 16;
+constexpr uint64_t kReplayModuleLruMaxWgslBytes = uint64_t{4} << 20;
 constexpr uint64_t kReplayModuleLruMaxSingleBytes = uint64_t{2} << 20;
 constexpr size_t kReplayLayoutCacheMaxCount = 256;
-constexpr size_t kReplayRetainedPipeCap = 256;
+constexpr size_t kReplayRetainedPipeCap = 512;
 
 struct ReplayScheduleState {
     ReplayPriorityQueues queues;
@@ -30,7 +32,11 @@ struct ReplayModuleLru {
     std::unordered_map<uint64_t, std::list<Entry>::iterator> pos;
     uint64_t total_wgsl_bytes = 0;
     size_t render_cursor = 0;
+    size_t render_heavy_cursor = 0;
     size_t compute_cursor = 0;
+    size_t compute_heavy_cursor = 0;
+    std::vector<uint64_t> render_slot_bytes;
+    std::vector<uint64_t> compute_slot_bytes;
     std::shared_ptr<ReplayScheduleState> schedule;
 
     void touch(uint64_t key) {
@@ -568,16 +574,27 @@ int NativeExecutor::Impl::replay_build(ReplayRun& run, const ReplayPipeline& p, 
     }
     join_table.finish(key, o);
     if (!o.ok) return 0;
+    uint64_t retained_bytes = 0;
+    for (const ReplayModule& m : mods) {
+        if (m.kind == kReplayModulePack && run.pack) retained_bytes += run.pack->entry_length(m.pack_hash);
+        else retained_bytes += m.text.size();
+    }
     std::lock_guard<std::mutex> lock(run.mu);
     std::lock_guard<std::mutex> llock(g_replay_lru_mu);
     ReplayModuleLru& lru = g_replay_lrus[&run];
     if (state->render) {
-        if (run.render.size() < kReplayRetainedPipeCap) run.render.push_back(std::move(state->render));
-        else run.render[lru.render_cursor++ % kReplayRetainedPipeCap] = std::move(state->render);
+        const size_t slot = replay_retain_slot_select(lru.render_slot_bytes, lru.render_cursor,
+                                                      lru.render_heavy_cursor, kReplayRetainedPipeCap,
+                                                      retained_bytes, kHugeShaderBytes, kGiantShaderBytes);
+        if (slot < run.render.size()) run.render[slot] = std::move(state->render);
+        else if (slot == run.render.size()) run.render.push_back(std::move(state->render));
     }
     if (state->compute) {
-        if (run.compute.size() < kReplayRetainedPipeCap) run.compute.push_back(std::move(state->compute));
-        else run.compute[lru.compute_cursor++ % kReplayRetainedPipeCap] = std::move(state->compute);
+        const size_t slot = replay_retain_slot_select(lru.compute_slot_bytes, lru.compute_cursor,
+                                                      lru.compute_heavy_cursor, kReplayRetainedPipeCap,
+                                                      retained_bytes, kHugeShaderBytes, kGiantShaderBytes);
+        if (slot < run.compute.size()) run.compute[slot] = std::move(state->compute);
+        else if (slot == run.compute.size()) run.compute.push_back(std::move(state->compute));
     }
     return 1;
 }

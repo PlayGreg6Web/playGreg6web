@@ -4099,8 +4099,8 @@ void test_compile_cap_model() {
     CHECK(!compile_slots_busy_decoupled(16u * 1024u, true, false, 6, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(!compile_slots_busy_decoupled(320u * 1024u, true, true, 7, 6u, 1u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(16u * 1024u, true, false, 8, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG) && compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
     CHECK(!prewarm_has_compile_headroom_decoupled(4, 6u, 4, 16, 1u) && prewarm_has_compile_headroom_decoupled(5, 6u, 21, 16, 0u) && !prewarm_has_compile_headroom_decoupled(6, 6u, 6, 16, 0u));
     // Wave 14: loading drain cap, anti-starvation cold-heavy lane promotion, sort priority, capture budgets, replay gate.
     CHECK(effective_deferred_drain_pipe_cap(6u, 2u, false, false, false) == 5u &&

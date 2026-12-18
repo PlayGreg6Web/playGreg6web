@@ -11,7 +11,9 @@
 
 #include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/alias_scratch_model.h"
+#include "gpu/native_exec/native_executor.h"
 #include "gpu/native_exec/pipeline_compile_policy.h"
+#include "gpu/native_exec/shader_module_lru.h"
 #include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 
@@ -1389,27 +1391,34 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         CHECK(effective_replay_worker_count(2, 16, 2, 4000, false) == 2);  // clamped by gate_cap
     }
 
-    // 6. Wave 15 deferred lighting & GI anti-starvation:
-    //    (a) A live-skipped medium-heavy lighting render pipeline (227 KiB, skipped=1, hits=198)
-    //        beats never-skipped small/mesh/compute shaders (32 KiB, skipped=0) in Band 0!
-    //    (b) Live-skipped GI compute giants (607 KiB, skipped=1) acquire the 1 idle cold-heavy lane
-    //        at gate_inflight=4..5 (< gate_cap=6) while never-skipped giants stay below ceiling=4,
-    //        and kMaxGiantCompilesInflight=1 and gate_cap=6 are strictly enforced!
+    // 6. Wave 15 deferred lighting & GI anti-starvation + Track E warm-cache unblocks:
+    //    (a) Live-skipped lighting render pipelines (227 KiB) AND live-skipped warm-verified GI
+    //        giants (607 KiB) sort in Band 0 ahead of never-skipped small shaders!
+    //    (b) Warm-verified >=512 KiB RTGI compute shaders are NOT throttled as cold_heavy (allowing
+    //        both Dawn worker threads up to giant_cap=2), while cold/unverified >=512 KiB giants
+    //        stay strictly serialized to 1 and rescued at gate=4..5 when live-skipped!
     {
         constexpr uint64_t kH = 128 * kKiB, kC = 256 * kKiB, kG = 512 * kKiB;
+        CHECK(!is_cold_heavy_pipeline(607 * kKiB, /*warm=*/true, /*vw=*/true, kC, kG));
+        CHECK(is_cold_heavy_pipeline(607 * kKiB, /*warm=*/true, /*vw=*/false, kC, kG));
+        CHECK(is_cold_heavy_pipeline(607 * kKiB, /*warm=*/false, /*vw=*/true, kC, kG));
+        CHECK(!compile_slots_busy_decoupled(607 * kKiB, true, true, 4, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+        CHECK(compile_slots_busy_decoupled(607 * kKiB, true, true, 4, 6u, 0u, 0u, 4u, 1u, 2u, 2u, 1u, 2u, kH, kC, kG));
+        CHECK(compile_slots_busy_decoupled(607 * kKiB, true, false, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+
         std::vector<DeferredCand> hq = {
             {32 * kKiB, 1u, true, 1u, 0u, true, false, false},    // never-skipped small mesh
             {96 * kKiB, 1u, false, 2u, 0u, false, true, false},   // never-skipped small fullscreen
             {227 * kKiB, 198u, false, 3u, 1u, false, false, true},// live-skipped lighting render #1
             {233 * kKiB, 66u, false, 4u, 1u, false, false, true}, // live-skipped lighting render #2
-            {607 * kKiB, 48u, true, 5u, 1u, false, false, true},  // live-skipped GI giant
-            {575 * kKiB, 1u, true, 6u, 0u, false, false, true},   // never-skipped GI giant
+            {607 * kKiB, 48u, true, 5u, 1u, false, false, false}, // live-skipped cold GI giant
+            {575 * kKiB, 1u, true, 6u, 0u, false, false, false},  // never-skipped cold GI giant
         };
         sort_deferred_candidates_v2(hq, /*want_hot=*/true, /*warm_cache=*/true, kH);
         CHECK(hq[0].id == 3u && hq[1].id == 4u);  // live-skipped lighting shaders first (198 hits > 66 hits)!
         CHECK(hq[2].id == 1u && hq[3].id == 2u);  // never-skipped fast-lane next
-        CHECK(hq[4].id == 5u && hq[5].id == 6u);  // live-skipped giant beats never-skipped giant!
-        // At gate_inflight=5 (< gate_cap=6): rescues live-skipped giant (hq[4]), rejects when giant/cold-heavy busy or at gate_cap=6!
+        CHECK(hq[4].id == 5u && hq[5].id == 6u);  // live-skipped cold giant beats never-skipped cold giant!
+        // At gate_inflight=5 (< gate_cap=6): rescues live-skipped cold giant (hq[4]), rejects when busy or at gate_cap=6!
         CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == 4u);
         CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 1u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
         CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 1u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
@@ -1419,6 +1428,55 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         CHECK(pick_deferred_drain_cold_heavy_candidate(unskipped_only, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 4, 6u, kH, kC, kG) ==
               unskipped_only.size());
         CHECK(pick_deferred_drain_cold_heavy_candidate(unskipped_only, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 3, 6u, kH, kC, kG) == 0u);
+    }
+
+    // 7. Wave 15 Track E: 256 KiB verified-warm fast-sync ceiling, heavy-preserving replay retention,
+    //    and browser-parity RAM defaults (128 MiB recovery journal, 16-module shader LRU).
+    {
+        constexpr uint64_t kH = 128 * kKiB;
+        CHECK(kWarmFastSyncHotMaxBytes == 256 * kKiB);
+        // 171..248 KiB deferred lighting pixel shaders fast-sync ONLY when warm_cache && verified_warm!
+        CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 248 * kKiB, /*warm=*/true,
+                                         /*vw=*/true, true, false, 0u, 0u, 4, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 248 * kKiB, /*warm=*/true,
+                                          /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, /*capture=*/true, 200 * kKiB, /*warm=*/true,
+                                          /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 200 * kKiB, /*warm=*/false,
+                                          /*vw=*/true, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 200 * kKiB, /*warm=*/true,
+                                          /*vw=*/true, true, /*slow_miss_backoff=*/true, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 300 * kKiB, /*warm=*/true,
+                                          /*vw=*/true, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+
+        // Heavy-preserving replay retention: 4 heavy lighting/GI pipelines built first are NEVER
+        // evicted by 100 trailing small/UI pipelines in a cap=6 retained pool!
+        std::vector<uint64_t> slots;
+        size_t small_cur = 0, heavy_cur = 0;
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 600 * kKiB) == 0u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 550 * kKiB) == 1u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 240 * kKiB) == 2u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 180 * kKiB) == 3u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 16 * kKiB) == 4u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 32 * kKiB) == 5u);
+        for (int i = 0; i < 100; ++i) {
+            const size_t idx = replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 20 * kKiB);
+            CHECK(idx == 4u || idx == 5u);  // ONLY evicts small slots 4..5, preserving heavy slots 0..3!
+        }
+        CHECK(slots[0] == 600 * kKiB && slots[1] == 550 * kKiB && slots[2] == 240 * kKiB && slots[3] == 180 * kKiB);
+        // When all 6 slots hold heavy pipelines, a small pipeline returns SIZE_MAX (never evicts heavy!).
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 210 * kKiB) == 4u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 220 * kKiB) == 5u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 16 * kKiB) == SIZE_MAX);
+        // An incoming giant evicts a 128..512 KiB slot before touching another >=512 KiB giant.
+        const size_t gidx = replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 620 * kKiB);
+        CHECK(gidx >= 2u && gidx <= 5u && slots[0] == 600 * kKiB && slots[1] == 550 * kKiB);
+
+        // Browser-parity host RAM defaults:
+        CHECK(ExecutorOptions::kDefaultRecoveryJournalBytes == (128ull << 20));
+        CHECK(kMaxLivePackShaderModules == 16u);
+        CHECK(kMinUnpinnedLiveShaderModules == 8u);
+        CHECK(kMinUnpinnedShaderWgslBytes == (1ull << 20));
     }
 }
 

@@ -361,7 +361,10 @@ TextureBudget& texture_budget() noexcept;
 // `kDefaultNativeMaxTextureBudgetBytes` for Native Dawn desktop GPUs), or that cap when VRAM is unknown.
 // `configured_source` names where a configured budget came from (null: "boot_options").
 inline constexpr uint64_t kDefaultMaxTextureBudgetBytes = 768ull << 20;
-inline constexpr uint64_t kDefaultNativeMaxTextureBudgetBytes = 3072ull << 20;
+// Browser-parity native ceiling (1.5 GiB): triggers lossless cold-texture LRU reclamation at 80%
+// (~1,228 MiB) toward 68% (~1,044 MiB) with zero mip capping while protecting active 2-frame
+// working sets (overridable via --gpu-budget-mb / PG6_GPU_BUDGET_MB / boot-options.json).
+inline constexpr uint64_t kDefaultNativeMaxTextureBudgetBytes = 1536ull << 20;
 struct TextureBudgetChoice {
     uint64_t bytes = 0;
     const char* source = "";

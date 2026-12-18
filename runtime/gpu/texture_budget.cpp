@@ -145,7 +145,8 @@ TextureBudgetChoice resolve_texture_budget(uint32_t configured_mb, const char* c
     }
     // Browser/Wasm64 keeps the 768 MiB default ceiling (shared with buffers, render targets, Dawn
     // allocator overhead and the desktop); Native Dawn desktop callers pass
-    // kDefaultNativeMaxTextureBudgetBytes (3 GiB) so 8-24 GB GPUs avoid LRU eviction thrashing.
+    // kDefaultNativeMaxTextureBudgetBytes (1.5 GiB) so lossless cold-texture LRU reclaim engages
+    // around 1.2 GiB instead of letting >1 GiB of cold/unused evictable textures pile up in VRAM.
     const uint64_t cap = max_default_bytes != 0 ? max_default_bytes : kDefaultMaxTextureBudgetBytes;
     const uint64_t scaled = dedicated_vram_bytes / 10 * 6;
     if (scaled != 0) {
