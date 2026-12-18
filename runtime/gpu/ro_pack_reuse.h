@@ -74,13 +74,13 @@ bool enabled() noexcept;
 
 inline constexpr uint64_t kPageBytes = 4096;
 inline constexpr uint64_t kSliceAlign = ro_pack::kSliceAlignBytes;  // slices start and grow in 256 B steps
-inline constexpr uint64_t kSlabBytes = 16ull << 20;  // one set's cap (ro_pack::kDefaultMaxSlabBytes)
+inline constexpr uint64_t kSlabBytes = 32ull << 20;  // slab size (32 MiB lets larger sets cache within the 128 MiB store)
 inline constexpr uint32_t kDefaultStoreMb = 128;     // cap of cached sets' slabs (PG6_RO_PACK_REUSE_MB)
 inline constexpr uint32_t kMaxStoreMb = 1024;
 inline constexpr uint32_t kAutoSlabs = 0xffffffffu;  // Store: max slabs from store_mb() at first use
 inline constexpr uint32_t kMaxEntries = 16384;
 
-// Store cap in MiB (boot option `ro_pack_reuse_mb`, PG6_RO_PACK_REUSE_MB; clamped to 16..kMaxStoreMb).
+// Store cap in MiB (boot option `ro_pack_reuse_mb`, PG6_RO_PACK_REUSE_MB; clamped to 32..kMaxStoreMb).
 void set_store_mb(uint32_t mb) noexcept;
 uint32_t store_mb() noexcept;
 
@@ -291,8 +291,8 @@ public:
     bool unchanged_since(uint32_t buffer, uint64_t offset, uint64_t bytes, uint64_t seq) const;
     uint64_t seq() const noexcept { return seq_; }
     uint64_t presents() const noexcept { return presents_; }
-    // Dispatch writes to `buffer` inside a segment are the segment's own copies (its slice): the
-    // segment state covers them. Outside a segment they count like any other write.
+    // Dispatch and CopyBuffer writes to `buffer` inside a segment are the segment's own copies (its
+    // slice): the segment state covers them. Outside a segment they count like any other write.
     void set_in_segment(bool in_segment) noexcept;
     void note_managed(uint32_t buffer) { managed_.insert(buffer); }
     void invalidate_all() noexcept { global_seq_ = ++seq_; }

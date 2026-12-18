@@ -26,13 +26,14 @@ namespace playgta6::gpu::reloc_policy {
 
 // Effective soft bounds for Device::relocate_storage_buffer:
 // - 12288 entries keeps in-world 3D gameplay storage working sets resident across presents.
-// - 512 MiB soft byte cap bounds settled VRAM well below the 1 GiB hard bound.
+// - 512 MiB soft byte cap prevents intra-frame thrashing of active scene storage working sets while
+//   2-present idle reclaim promptly sheds cold wide/dedicated homes.
 inline constexpr size_t kSoftMaxEntries = 12288;
 inline constexpr uint64_t kSoftMaxBytes = uint64_t{512u} << 20;
 // Bounded victims evicted per miss when over kSoftMaxEntries / kSoftMaxBytes so each miss stays O(1).
 inline constexpr size_t kSoftByteEvictCap = 64;
 // Bounded prior-frame non-wide dedicated buffers defer-destroyed per miss when tiny LRU-front
-// shared slots fail to bring non-wide bytes back under soft_max_bytes().
+// shared slots fail to bring total bytes back under soft_max_bytes().
 inline constexpr size_t kSoftDedicatedByteEvictCap = 16;
 
 // Any prior-frame home (`last_used_present < present`) may be safely evicted from the relocation map
@@ -44,9 +45,9 @@ inline constexpr bool can_evict_soft_home(uint64_t present, uint64_t last_used_p
 }
 
 // Effective idle presents before reclaiming cold dedicated storage homes (both wide & non-wide):
-// 4 idle presents prevents per-present soft-eviction thrash on active scene buffers while still
-// reclaiming genuinely idle wide homes.
-inline constexpr uint64_t kColdReclaimIdlePresents = 4;
+// 2 idle presents protects current & previous present active scene buffers while promptly
+// reclaiming genuinely cold wide/dedicated homes.
+inline constexpr uint64_t kColdReclaimIdlePresents = 2;
 
 // Wide storage homes count toward total `soft_max_bytes()` enforcement once idle for at least
 // `kColdReclaimIdlePresents` presents (never evicting homes used in the current or previous present).

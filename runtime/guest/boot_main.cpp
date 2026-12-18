@@ -3063,14 +3063,13 @@ int main(int argc, char** argv) {
                          }
                      },
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
-                     // --live-executor: build only while the pump is idle, so a prewarm compile never
-                     // queues ahead of the title's own batches (it starved the menu-to-ingame load).
+                     // --live-executor: full speed while the pump is idle (with compile headroom),
+                     // and steady bounded bursts (2 per 5 ms) while active frames have < 50% pump
+                     // backlog (<= 32 of 64) and Dawn compile headroom, preventing 188 s starvation.
                      []() { return !g_live_started || g_live.idle(); },
-                     // ... but a busy pump still takes one build per interval while the pump queue
-                     // has low backlog and the compile gate has headroom, so prewarm is not starved
-                     // for hundreds of seconds by a single giant DXC compile in flight.
-                     []() { return g_live_started && g_live.low_backlog(2) && ne::prewarm_compile_headroom(); },
-                     10u
+                     []() { return g_live_started && g_live.low_backlog(32) && ne::prewarm_compile_headroom(); },
+                     5u,
+                     2u
 #else
                      {}
 #endif

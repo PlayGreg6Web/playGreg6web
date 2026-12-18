@@ -28,8 +28,12 @@ use super::exec_predication::{
 };
 use super::ir_state::{IrEmitter, LdsAccessKind, LdsHazard, insert_type};
 use super::isa_helpers::vopc_sdwab_sdst;
+use super::lds_extended::{
+    can_flatten_pure_wave_if, is_expr_workgroup_uniform_at_body, structured_has_early_exit,
+    structured_has_wave_op,
+};
 use super::subgroup_exec::emit_dispatch_switch_body;
-use super::types::WgslBindingInfo;
+use super::types::{LDS_WORKGROUP_DWORDS, WgslBindingInfo};
 
 impl IrEmitter {
     // -- Instruction dispatch --
@@ -545,6 +549,16 @@ impl IrEmitter {
         std::mem::replace(&mut self.func.body, saved)
     }
 
+    /// Lower `f` into a fresh nested block of a provably workgroup-uniform `if`, preserving
+    /// `self.cf_depth` so enclosed `pg6_wave_lds` wave reductions remain in uniform control flow.
+    fn lower_nested_uniform(&mut self, f: impl FnOnce(&mut Self)) -> naga::Block {
+        let saved = std::mem::replace(&mut self.func.body, naga::Block::new());
+        let saved_pending_vm = self.ps_pending_vm_discard;
+        f(self);
+        self.ps_pending_vm_discard = saved_pending_vm;
+        std::mem::replace(&mut self.func.body, saved)
+    }
+
     pub(super) fn new_cf_local(&mut self, prefix: &str) -> Handle<LocalVariable> {
         let name = format!("{prefix}{}", self.cf_local_counter);
         self.cf_local_counter += 1;
@@ -803,6 +817,7 @@ impl IrEmitter {
             sel,
             ngg_handshake_barriers: &ngg_handshake_barriers,
             flattened_exec: false,
+            in_uniform_if: false,
         };
         let exec_cfg = ExecCfgAnalysis::analyze(
             cfg,
@@ -934,39 +949,84 @@ impl IrEmitter {
                         return;
                     }
                 }
+                let mut uniform_if = false;
                 let condition = self.branch_condition(*cond);
+                if self.stage == ShaderStage::Compute
+                    && !self.in_nonuniform_cf()
+                    && !self.subgroups_active()
+                {
+                    let lane_spill_vgprs: BTreeSet<u8> =
+                        self.vgpr_lane_slots.keys().copied().collect();
+                    let has_wave = structured_has_wave_op(then_branch, cfg, insts, &lane_spill_vgprs)
+                        || else_branch
+                            .as_deref()
+                            .is_some_and(|e| structured_has_wave_op(e, cfg, insts, &lane_spill_vgprs));
+                    if has_wave {
+                        let no_exit = !structured_has_early_exit(then_branch)
+                            && else_branch.as_deref().is_none_or(|e| !structured_has_early_exit(e));
+                        if matches!(cond, BranchKind::Scc0 | BranchKind::Scc1)
+                            && no_exit
+                            && is_expr_workgroup_uniform_at_body(
+                                &self.module,
+                                &self.func,
+                                condition,
+                                !locals.in_uniform_if,
+                            )
+                        {
+                            uniform_if = true;
+                        } else if !(self.lds_global.is_some()
+                            && self.lds_dwords > LDS_WORKGROUP_DWORDS)
+                            && can_flatten_pure_wave_if(
+                                then_branch,
+                                else_branch.as_deref(),
+                                cfg,
+                                insts,
+                                &lane_spill_vgprs,
+                            )
+                        {
+                            self.lower_flattened_pure_wave_if(
+                                *cond,
+                                then_branch,
+                                else_branch.as_deref(),
+                                cfg,
+                                insts,
+                                locals,
+                                exec_cfg,
+                                exec_state,
+                            );
+                            return;
+                        }
+                    }
+                }
+                let child_locals = if uniform_if {
+                    CfLocals { in_uniform_if: true, ..locals }
+                } else {
+                    locals
+                };
                 let entry_state = *exec_state;
                 let subgroups_active = self.subgroups_active();
                 let mut then_state = refine_branch_edge(entry_state, *cond, true, subgroups_active);
                 let mut then_terminated = false;
-                let accept = self.lower_nested(|s| {
-                    s.sync_exec_state(then_state);
-                    s.lower_structured_with_budget(
-                        then_branch,
-                        cfg,
-                        insts,
-                        locals,
-                        exec_cfg,
-                        &mut then_state,
-                    );
-                    then_terminated = s.body_terminated();
-                });
+                let lower_arm = |s: &mut Self, arm: &StructuredNode, state: &mut ExecFlowState, term: &mut bool| {
+                    s.sync_exec_state(*state);
+                    s.lower_structured_with_budget(arm, cfg, insts, child_locals, exec_cfg, state);
+                    *term = s.body_terminated();
+                };
+                let accept = if uniform_if {
+                    self.lower_nested_uniform(|s| lower_arm(s, then_branch, &mut then_state, &mut then_terminated))
+                } else {
+                    self.lower_nested(|s| lower_arm(s, then_branch, &mut then_state, &mut then_terminated))
+                };
                 let mut else_state =
                     refine_branch_edge(entry_state, *cond, false, subgroups_active);
                 let mut else_terminated = false;
                 let reject = match else_branch {
-                    Some(e) => self.lower_nested(|s| {
-                        s.sync_exec_state(else_state);
-                        s.lower_structured_with_budget(
-                            e,
-                            cfg,
-                            insts,
-                            locals,
-                            exec_cfg,
-                            &mut else_state,
-                        );
-                        else_terminated = s.body_terminated();
-                    }),
+                    Some(e) if uniform_if => {
+                        self.lower_nested_uniform(|s| lower_arm(s, e, &mut else_state, &mut else_terminated))
+                    }
+                    Some(e) => {
+                        self.lower_nested(|s| lower_arm(s, e, &mut else_state, &mut else_terminated))
+                    }
                     None => naga::Block::new(),
                 };
                 *exec_state = match (then_terminated, else_terminated) {
@@ -1420,4 +1480,7 @@ pub(super) struct CfLocals<'a> {
     /// `true` inside a flattened top-level `Execnz` wave-reduction subtree where `exec_mask` may
     /// be `0u` on inactive lanes (disables `exec_cfg.block_in` known-1 assumption).
     pub(super) flattened_exec: bool,
+    /// `true` inside a provably workgroup-uniform `if` where `func.body` only holds the current
+    /// arm's statements rather than the full function entry prefix.
+    pub(super) in_uniform_if: bool,
 }

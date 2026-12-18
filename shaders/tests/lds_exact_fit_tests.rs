@@ -155,7 +155,10 @@ fn wave_lds_exact_fit_small_workgroup_gets_64_dwords_and_scales_safely() {
         ([192, 1, 1], 192),
         ([256, 1, 1], 256),
         ([16, 16, 1], 256),
-        ([512, 1, 1], 256),
+        ([512, 1, 1], 512),
+        ([256, 2, 1], 512),
+        ([1024, 1, 1], 1024),
+        ([2048, 1, 1], 1024),
     ];
 
     for &(wg_size, expected_dwords) in cases {

@@ -3,6 +3,56 @@
 
 namespace playgta6::gpu::native_exec {
 
+namespace {
+struct SubmitCopyBaseline {
+    uint64_t submit_seq = 0;
+    uint64_t submit_epoch = 0;
+    uint64_t copy_dispatches = 0;
+    uint64_t copy_bytes = 0;
+};
+constexpr size_t kMaxSubmitCopyBaselines = 64;
+std::mutex g_submit_copy_mu;
+std::unordered_map<const NativeExecutor::Impl*, SubmitCopyBaseline> g_submit_copy_baselines;
+
+void submit_copy_totals(const NativeExecutor::Impl& s, uint64_t* dispatches, uint64_t* bytes) noexcept {
+    *dispatches = s.stats.storage_alias_copy_dispatches + s.stats.depth_float_copies +
+                  s.stats.norm16_twin_copies + s.stats.float_depth_twin_copies +
+                  s.stats.rgb9e5_twin_copies + s.stats.bitcast_twin_copies;
+    *bytes = s.stats.storage_alias_copy_bytes;
+}
+
+void submit_copy_delta(const NativeExecutor::Impl& s, uint64_t* dispatches, uint64_t* bytes) {
+    uint64_t cur_d = 0, cur_b = 0;
+    submit_copy_totals(s, &cur_d, &cur_b);
+    std::lock_guard<std::mutex> lock(g_submit_copy_mu);
+    auto it = g_submit_copy_baselines.find(&s);
+    if (it == g_submit_copy_baselines.end() || cur_d < it->second.copy_dispatches || cur_b < it->second.copy_bytes) {
+        *dispatches = cur_d;
+        *bytes = cur_b;
+        return;
+    }
+    if (it->second.submit_epoch != s.submit_epoch || it->second.submit_seq != s.submit_seq) {
+        it->second = SubmitCopyBaseline{s.submit_seq, s.submit_epoch, cur_d, cur_b};
+        *dispatches = 0;
+        *bytes = 0;
+        return;
+    }
+    *dispatches = cur_d - it->second.copy_dispatches;
+    *bytes = cur_b - it->second.copy_bytes;
+}
+
+void note_submit_copy_baseline(const NativeExecutor::Impl& s) {
+    uint64_t cur_d = 0, cur_b = 0;
+    submit_copy_totals(s, &cur_d, &cur_b);
+    std::lock_guard<std::mutex> lock(g_submit_copy_mu);
+    if (g_submit_copy_baselines.size() >= kMaxSubmitCopyBaselines &&
+        g_submit_copy_baselines.find(&s) == g_submit_copy_baselines.end()) {
+        g_submit_copy_baselines.clear();
+    }
+    g_submit_copy_baselines[&s] = SubmitCopyBaseline{s.submit_seq, s.submit_epoch, cur_d, cur_b};
+}
+}  // namespace
+
 bool NativeExecutor::Impl::ds_proxyable(const BeginPassCmd& b) const {
     if (!b.has_ds || b.ds.texture_id == 0 || !format_is_depth(b.ds_fmt)) return false;
     auto it = textures.find(b.ds.texture_id);
@@ -490,11 +540,16 @@ void NativeExecutor::Impl::Encoder::occ_seg_close() {
 }
 
 void NativeExecutor::Impl::Encoder::cut() {
+    if (rpass || cpass) return;  // never finish/submit while a render or compute pass is still open
+    uint64_t copy_dispatches = 0, copy_bytes = 0;
+    submit_copy_delta(s, &copy_dispatches, &copy_bytes);
+    const uint64_t eff_dispatches = effective_submit_dispatch_weight(
+        s.options.submit_max_dispatches, s.sub_direct, copy_dispatches, copy_bytes, s.sub_max_groups);
     const SubmitSplit trigger = submit_split_trigger(s.options.submit_budget_ns, s.sub_est_ns,
                                                      s.options.submit_worst_budget_ns, s.sub_est_worst_ns,
                                                      s.options.breadcrumbs ? 1 : s.options.submit_max_passes, s.sub_passes,
                                                      s.options.submit_max_indirect, s.sub_indirect,
-                                                     s.options.submit_max_dispatches, s.sub_direct);
+                                                     s.options.submit_max_dispatches, eff_dispatches);
     const bool over = trigger != SubmitSplit::None;
     if (!s.options.split_passes && !over) return;
     done.push_back(enc.Finish());
@@ -512,6 +567,7 @@ void NativeExecutor::Impl::Encoder::cut() {
     }
     if (splitting_compute) ++s.stats.compute_pass_split_submits;
     s.track_submit(done.size());
+    note_submit_copy_baseline(s);
     done.clear();
     s.maybe_trim_alias_scratch_midframe();
     s.pump_deferred();
@@ -524,6 +580,7 @@ void NativeExecutor::Impl::Encoder::submit_now() {
     s.pending_queue_write_bytes = 0;
     s.stats.command_buffers += done.size();
     s.track_submit(done.size());
+    note_submit_copy_baseline(s);
     done.clear();
     s.maybe_trim_alias_scratch_midframe();
     s.pump_deferred();
@@ -535,6 +592,7 @@ void NativeExecutor::Impl::Encoder::submit() {
     s.pending_queue_write_bytes = 0;
     s.stats.command_buffers += done.size();
     s.track_submit(done.size());
+    note_submit_copy_baseline(s);
     done.clear();
     s.pump_deferred();
 }

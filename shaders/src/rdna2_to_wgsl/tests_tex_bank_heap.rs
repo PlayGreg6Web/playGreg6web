@@ -792,17 +792,18 @@ fn tex_bank_prunes_dead_static_textures_before_computing_k() {
 }
 
 #[test]
-fn tex_bank_routes_index_chain_to_gpu_bank_when_stage_has_active_tex_bank() {
-    // Stage with BOTH a lane-indexed 2D texture AND a CBV-chained `IndexChain` 2D texture:
-    // Fix D routes the IndexChain lookup through GPU-side TexBank (reading the CBV chain in WGSL
-    // and looking up `pg6_tex2d_lut`), eliminating CPU-side IndexChain failures & slot bloat.
+fn tex_bank_keeps_cpu_resolvable_index_chain_direct_within_stage_budget() {
+    // Stage with BOTH a lane-indexed 2D texture AND a CPU-resolvable CBV-chained `IndexChain` 2D
+    // texture well within the 48 sampled-texture budget:
+    // Wave 16 keeps the CPU-resolvable `IndexChain` directly bound (avoiding global Tex2d top-16
+    // eviction of character/material textures) while routing the lane-indexed fetch via `TexBank`.
     let mut code = Vec::new();
     // Static sampler s[20:23] (ssamp = 5) + two CBVs s[24:27] (sbase=12) and s[28:31] (sbase=14).
     push_s_load_dwordx4_imm(&mut code, 20, 4, 0x80);
     push_s_load_dwordx4_imm(&mut code, 24, 4, 0x40);
     push_s_load_dwordx4_imm(&mut code, 28, 4, 0x60);
-    // 1. IndexChain lookup: s0 = CB0[0x10]; s1 = CB1[s0]; s1 = (s1 + 3) << 5; s_load_dwordx8 s[32:39], heap(s[6:7]), s1.
-    // (Adding an extra ALU op ensures this becomes `ResourceKey::IndexChain` rather than simple `Cbv2IndexedResourceHeap`.)
+    // 1. IndexChain lookup: s0 = CB0[0x10]; s1 = CB1[s0]; s1 = (s1 + 3) << 5; s_load_dwordx8 s[32:39], heap(s[14:15]), s1.
+    // (s[14:15] is >= initial_user_sgpr_base(Fragment) = 8 so `index_chain` resolves it to `ResourceKey::IndexChain`.)
     push_s_buffer_load_dword_imm(&mut code, 0, 12, 0x10);
     let w0 = (0b1111_01u32 << 26) | (0x08u32 << 18) | (1u32 << 6) | 14u32;
     let w1 = 0u32 << 25; // soffset = s0
@@ -810,35 +811,37 @@ fn tex_bank_routes_index_chain_to_gpu_bank_when_stage_has_active_tex_bank() {
     push_u32(&mut code, w1);
     push_sop2(&mut code, 0x00, 1, 1, 0x83); // s_add_u32 s1, s1, 3
     push_sop2(&mut code, 0x1E, 1, 1, 0x85); // s_lshl_b32 s1, s1, 5
-    push_s_load_dwordx8_soff(&mut code, 32, 3, 1);
+    push_s_load_dwordx8_soff(&mut code, 32, 7, 1);
     push_mimg(&mut code, 0x24, 0xF, 1, 4, 0, 8, 5);
-    // 2. Lane-indexed lookup: v0 (varying via v_add_u32 with s0) -> s2 -> s3 = s2 << 5; s_load_dwordx8 s[40:47], heap(s[6:7]), s3.
+    // 2. Lane-indexed lookup: v0 (varying via s_add_u32 with s0) -> s2 -> s3 = s2 << 5; s_load_dwordx8 s[40:47], heap(s[14:15]), s3.
     push_v_readfirstlane(&mut code, 2, 0);
     push_sop2(&mut code, 0x00, 2, 2, 0); // s_add_u32 s2, s2, s0 (prevents constant folding to 0u)
     push_sop2(&mut code, 0x1E, 3, 2, 0x85);
-    push_s_load_dwordx8_soff(&mut code, 40, 3, 3);
+    push_s_load_dwordx8_soff(&mut code, 40, 7, 3);
     push_mimg(&mut code, 0x24, 0xF, 1, 8, 0, 10, 5);
     push_exp_mrt0_done(&mut code, 4, 5, 8, 9);
     push_endpgm(&mut code);
 
-    let out = translate_rdna2_to_wgsl(&code, &frag_opts()).expect("translate GPU index_chain bank");
+    let out = translate_rdna2_to_wgsl(&code, &frag_opts()).expect("translate direct index_chain + bank");
     assert!(out.naga_validated);
     assert_wgsl_roundtrips(&out.wgsl);
-    assert!(
-        !out.bindings
+    assert_eq!(
+        out.bindings
             .iter()
-            .any(|b| matches!(b.source, Some(WgslBindingSource::IndexChain(_)))),
-        "IndexChain should route through GPU-side TexBank when Tex2d bank is active: {:?}",
+            .filter(|b| matches!(b.source, Some(WgslBindingSource::IndexChain(_))))
+            .count(),
+        1,
+        "CPU-resolvable IndexChain must stay directly bound when within budget: {:?}",
         out.bindings
     );
     assert!(out.bindings.iter().any(|b| {
         b.source == Some(WgslBindingSource::TexBankLut(TexBankKind::Tex2d))
     }));
-    // Both s[32:39] (srsrc 8) and s[40:47] (srsrc 10) must call the GPU TexBank helper!
+    // 1 helper definition (`fn pg6_tb_2d_sl(`) + 1 call site (only lane-indexed srsrc 10); IndexChain samples directly.
     assert_eq!(
         out.wgsl.matches("pg6_tb_2d_sl(").count(),
         2,
-        "expected both IndexChain and lane-indexed MIMG sites to call pg6_tb_2d_sl:\n{}",
+        "expected 1 def + 1 lane-indexed call to pg6_tb_2d_sl:\n{}",
         out.wgsl
     );
 }

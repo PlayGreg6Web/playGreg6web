@@ -20,8 +20,12 @@ namespace playgta6::gpu::rt_arena {
 constexpr uint32_t kPageShift = 16;
 constexpr uint64_t kPageBytes = 1ull << kPageShift;  // 64 KiB
 constexpr uint32_t kArenaCount = 4;
-constexpr uint64_t kArenaBytes = 512ull << 20;  // 512 MiB each
+constexpr uint64_t kArenaBytes = 512ull << 20;  // 512 MiB max per arena
 constexpr uint32_t kPagesPerArena = static_cast<uint32_t>(kArenaBytes / kPageBytes);  // 8192
+// Browser-parity default per-arena size for StateBridgeDevice: 4 demand-allocated 128 MiB arenas
+// grow 0 -> 128 -> 256 -> 384 -> 512 MiB on demand with zero copy-on-grow stalls.
+constexpr uint64_t kDefaultBridgeArenaBytes = 128ull << 20;
+constexpr uint32_t kDefaultBridgePagesPerArena = static_cast<uint32_t>(kDefaultBridgeArenaBytes / kPageBytes);  // 2048
 constexpr uint64_t kSlabBytes = 64ull << 20;  // 64 MiB lazy grow-on-demand slab granularity
 constexpr uint32_t kPagesPerSlab = static_cast<uint32_t>(kSlabBytes / kPageBytes);  // 1024
 constexpr uint32_t kAddressBits = 40;

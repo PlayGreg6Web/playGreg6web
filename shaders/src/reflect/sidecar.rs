@@ -19,6 +19,7 @@ use super::bindless::{
     BindlessHeapKind, BindlessStrideViolation, infer_resource_heap_kind, push_heap_stride_check,
     validate_bindless_array_strides, validate_bindless_binding_strides,
 };
+use super::dynamic_sources::{SidecarDynamicSources, try_parse_dynamic_source};
 use super::manifest::write_hash_object;
 use super::sbuf_strides::{StageSbufStrides, parse_stage_sbuf_strides, validate_stage_sbuf_strides};
 use super::tex_bank::{TexBankKind, parse_tex_bank_source_json, validate_tex_bank_lut_binding, validate_tex_bank_slot_binding};
@@ -582,7 +583,7 @@ pub struct SidecarBinding {
 }
 
 impl SidecarBinding {
-    fn write_json(&self, out: &mut String) {
+    fn write_json(&self, out: &mut String, hash: u64, dyn_sources: &SidecarDynamicSources) {
         let _ = write!(
             out,
             "{{\"group\": {}, \"binding\": {}, \"kind\": \"{}\"",
@@ -608,7 +609,9 @@ impl SidecarBinding {
             let _ = write!(out, ", \"min_binding_size_bytes\": {min_bytes}");
         }
         out.push_str(", \"source\": ");
-        self.source.write_json(out);
+        if !dyn_sources.write_override_source(hash, self.group, self.binding, out) {
+            self.source.write_json(out);
+        }
         out.push('}');
     }
 }
@@ -834,6 +837,7 @@ pub struct StageReflectionSidecar {
     /// Per-stage RT arena address sources (omitted from JSON when empty so non-RT stages remain
     /// byte-identical).
     pub address_sources: BTreeMap<u64, Vec<RtAddressSource>>,
+    pub(super) dynamic_sources: SidecarDynamicSources,
 }
 
 impl StageReflectionSidecar {
@@ -841,13 +845,7 @@ impl StageReflectionSidecar {
     /// version `1`, `2`, or `3` for full v1/v2 backward compatibility) while preserving vertex,
     /// fragment, and compute stages and validating bindless descriptor strides.
     pub fn build(inputs: &[SidecarStageInput<'_>], options: &SidecarBuildOptions) -> Self {
-        let mut sidecar = Self {
-            version: STAGE_REFLECTION_VERSION_V1,
-            stages: BTreeMap::new(),
-            census: SidecarStageCensus::default(),
-            stride_violations: Vec::new(),
-            address_sources: BTreeMap::new(),
-        };
+        let mut sidecar = Self { version: STAGE_REFLECTION_VERSION_V1, ..Self::default() };
 
         for input in inputs {
             sidecar.census.total_input_stages += 1;
@@ -885,7 +883,7 @@ impl StageReflectionSidecar {
                     break;
                 };
                 let source = match b.source {
-                    Some(src) => SidecarBindingSource::from(src),
+                    Some(src) => { sidecar.dynamic_sources.record_wgsl_source(input.hash, b.group, b.binding, src); SidecarBindingSource::from(src) }
                     None => {
                         // Soundness invariant (matching `runtime/gpu/stage_reflection.cpp`):
                         // writable bindings (`storage` and `storage_texture`) MUST NEVER be
@@ -1015,6 +1013,7 @@ impl StageReflectionSidecar {
             }
 
             if stage_skipped {
+                sidecar.dynamic_sources.remove_stage(input.hash);
                 sidecar.census.skipped_stages += 1;
                 if input.stage == ShaderStage::Compute {
                     sidecar.census.skipped_compute_stages += 1;
@@ -1094,11 +1093,10 @@ impl StageReflectionSidecar {
 
     /// Borrow a stage's reflected RT `address_sources` slice (empty when none).
     pub fn stage_address_sources(&self, hash: u64) -> &[RtAddressSource] {
-        self.address_sources
-            .get(&hash)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.address_sources.get(&hash).map(Vec::as_slice).unwrap_or(&[])
     }
+    pub fn index_chain(&self, hash: u64, group: u32, binding: u32) -> Option<&str> { self.dynamic_sources.index_chain(hash, group, binding) }
+    pub fn dyn_heap_part(&self, hash: u64, group: u32, binding: u32) -> Option<&'static str> { self.dynamic_sources.dyn_heap_part(hash, group, binding) }
 
     fn recompute_counts_from_stages(&mut self) {
         self.census.emitted_stages = self.stages.len();
@@ -1123,7 +1121,7 @@ impl StageReflectionSidecar {
             let unresolved = entry
                 .bindings
                 .iter()
-                .filter(|b| b.source.is_unresolved())
+                .filter(|b| b.source.is_unresolved() && !self.dynamic_sources.has_any(entry.hash, b.group, b.binding))
                 .count()
                 + entry.ro_pack.as_ref().map_or(0, |rp| {
                     rp.entries
@@ -2193,6 +2191,7 @@ impl StageReflectionSidecar {
                 ));
             }
             validate_stage_sbuf_strides(&hash_hex, entry.sbuf_strides.as_ref(), &entry.bindings, entry.ro_pack.as_ref(), &mut errors);
+            self.dynamic_sources.validate_stage(hash, &hash_hex, &entry.bindings, &mut errors);
             if let Some(sources) = self.address_sources.get(&hash) {
                 validate_stage_address_sources(&hash_hex, sources, &mut errors);
             }
@@ -2220,7 +2219,7 @@ impl StageReflectionSidecar {
                 out.push_str("      \"bindings\": [\n");
                 for (i, b) in entry.bindings.iter().enumerate() {
                     out.push_str("        ");
-                    b.write_json(out);
+                    b.write_json(out, entry.hash, &self.dynamic_sources);
                     out.push_str(if i + 1 < entry.bindings.len() {
                         ",\n"
                     } else {
@@ -2299,6 +2298,7 @@ impl StageReflectionSidecar {
 
         let mut stages = BTreeMap::new();
         let mut address_sources = BTreeMap::new();
+        let mut dynamic_sources = SidecarDynamicSources::default();
         for (hash_key, stage_val) in stages_obj {
             let hash = parse_sidecar_hex_u64(hash_key)?;
             let stage_str = stage_val
@@ -2320,7 +2320,7 @@ impl StageReflectionSidecar {
                 .ok_or_else(|| format!("stage {hash_key}: missing array \"bindings\""))?;
             let mut bindings = Vec::with_capacity(bindings_arr.len());
             for (idx, bval) in bindings_arr.iter().enumerate() {
-                bindings.push(parse_sidecar_binding(bval).map_err(|e| {
+                bindings.push(parse_sidecar_binding(bval, hash, &mut dynamic_sources).map_err(|e| {
                     format!("stage {hash_key}: bindings[{idx}]: {e}")
                 })?);
             }
@@ -2401,13 +2401,7 @@ impl StageReflectionSidecar {
             );
         }
 
-        let mut sidecar = Self {
-            version,
-            stages,
-            census: SidecarStageCensus::default(),
-            stride_violations: Vec::new(),
-            address_sources,
-        };
+        let mut sidecar = Self { version, stages, address_sources, dynamic_sources, ..Self::default() };
         sidecar.census.total_input_stages = sidecar.stages.len();
         sidecar.recompute_counts_from_stages();
         Ok(sidecar)
@@ -3179,7 +3173,7 @@ fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBi
     Err("unrecognized binding source object".to_string())
 }
 
-fn parse_sidecar_binding(val: &SidecarJson) -> Result<SidecarBinding, String> {
+fn parse_sidecar_binding(val: &SidecarJson, hash: u64, dyn_sources: &mut SidecarDynamicSources) -> Result<SidecarBinding, String> {
     let group = val
         .get("group")
         .and_then(SidecarJson::as_u32)
@@ -3226,7 +3220,10 @@ fn parse_sidecar_binding(val: &SidecarJson) -> Result<SidecarBinding, String> {
     let source_val = val
         .get("source")
         .ok_or_else(|| "missing \"source\"".to_string())?;
-    let source = parse_sidecar_source(source_val, false)?;
+    let source = match try_parse_dynamic_source(source_val, hash, group, binding, dyn_sources) {
+        Some(res) => res?,
+        None => parse_sidecar_source(source_val, false)?,
+    };
     Ok(SidecarBinding {
         group,
         binding,

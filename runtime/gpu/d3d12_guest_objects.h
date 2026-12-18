@@ -1050,7 +1050,7 @@ public:
     // eviction of oldest idle dedicated homes when above soft budget.
     static constexpr uint64_t kStorageColdSoftBudgetBytes = uint64_t{128u} << 20;
     static constexpr uint64_t kStorageColdTargetBudgetBytes = uint64_t{96u} << 20;
-    static constexpr uint64_t kStorageColdIdlePresents = 4;
+    static constexpr uint64_t kStorageColdIdlePresents = 2;
     static constexpr size_t kStorageColdMaxVictimsPerPresent = 256;
     uint64_t relocated_storage_bytes() const;
     uint64_t relocated_storage_dedicated_bytes() const;

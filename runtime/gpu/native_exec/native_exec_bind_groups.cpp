@@ -477,7 +477,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
         }
         return *cube_pack_res;
     };
-    TexBankBindContext tex_banks(this, rec.entries);
+    TexBankBindContext tex_banks(this, rec.entries, h.id);
     for (uint32_t i = 0; i < h.entry_count; ++i) {
         const auto e = read_payload<GpuBindGroupEntry2>(p, 16 + size_t{i} * 48);
         if (e.binding < 256) {
@@ -728,7 +728,7 @@ bool NativeExecutor::Impl::create_bind_group2(const Packet& p) {
             GpuTextureViewDesc ev = e.view;
             const GpuTextureViewDesc* vd = &ev;
             if (tp) {
-                TextureEntry& t = *tp;
+                TextureEntry& t = *tp; if (le && le->kind == 2) tex_banks.note_sampled_texture(e.resource_id);
                 // Fit view dimension to layout entry (coerce when possible; 2D -> Cube/CubeArray via cube twin).
                 bool dim_unfixable = false;
                 bool use_cube_twin = false;
@@ -1149,7 +1149,7 @@ bool NativeExecutor::Impl::set_bind_group2(const Packet& p) {
     if (it == bind_groups.end() && bg_evicted.count(h.bind_group_id) && recreate_bind_group(h.bind_group_id))
         it = bind_groups.find(h.bind_group_id);
     if (it == bind_groups.end()) return fail("unknown bind group " + std::to_string(h.bind_group_id));
-    if (auto tit = bg_track.find(h.bind_group_id); tit != bg_track.end()) tit->second.last_use = stats.present_packets;
+    if (auto tit = bg_track.find(h.bind_group_id); tit != bg_track.end()) tit->second.last_use = stats.present_packets; tex_bank_pack_for(this).note_bind_group_used(h.bind_group_id, frame_count, device.Get());
     SetBindGroup2Cmd c;
     c.group = h.group_index;
     c.bind_group = it->second;

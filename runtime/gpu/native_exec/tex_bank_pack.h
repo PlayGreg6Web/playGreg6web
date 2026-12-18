@@ -59,6 +59,7 @@ struct TexBankSlotSource {
     uint64_t content_gen = 0;
     bool has_content = false;
     bool is_asset = false;
+    bool is_true_depth = false;   // native depth texture (ViewMode::DepthOnly)
     bool uses_twin = false;       // bound via rgb9e5/norm16/float_depth twin (add to read_texs)
     bool uses_depth_twin = false; // bound via depth_twin (add to twin_texs)
     bool needs_tex_use = false;   // backing texture has StorageBinding | RenderAttachment
@@ -109,20 +110,23 @@ public:
                           uint64_t tex_destroyed,
                           uint64_t frame_count,
                           ProbeFn&& probe_src,
-                          MaterializeFn&& materialize_view) {
+                          MaterializeFn&& materialize_view,
+                          tex_bank_heap::BankKind bank_kind = tex_bank_heap::BankKind::None,
+                          const tex_bank_heap::ActiveFrameTexTracker* active_hints = nullptr) {
         if (device.Get() != device_ptr_) {
             reset();
             device_ptr_ = device.Get();
         }
         const uint32_t eff_cap = std::clamp<uint32_t>(capacity, 1u, tex_bank_heap::kMaxTexBankSlots);
         Variant& v = find_or_create_variant(eff_cap, layout_subtype);
+        const uint64_t hint_epoch = active_hints ? active_hints->epoch() : 0ull;
 
         // O(1) fast-path cache hit: zero heap-slot scanning, zero Dawn API calls.
         const bool maybe_new_resident =
             v.had_unresolved_slots && (tex_created >= v.cached_tex_created + 16u);
         if (v.valid && v.lut_buf && snap_gen == v.cached_snap_gen &&
             tex_destroyed == v.cached_tex_destroyed && frame_count == v.cached_frame_count &&
-            !maybe_new_resident) {
+            hint_epoch == v.cached_hint_epoch && !maybe_new_resident) {
             return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, v.active_slots, rebuilds_};
         }
 
@@ -161,14 +165,25 @@ public:
                     c.height = src.height;
                     c.mip_count = src.mip_count;
                     c.heap_ref_count = 1u;
+                    const uint32_t active_refs =
+                        active_hints ? active_hints->active_refs(src.resource_id, frame_count) : 0u;
                     c.has_content = src.has_content;
                     c.is_asset = src.is_asset;
+                    // Never boost RenderAttachment/StorageBinding textures into Tex2d/Tex2dArray banks:
+                    // sampling a render target in the same render pass as its color attachment is a WebGPU hazard.
+                    c.active_draw_hint = (active_refs > 0u) && src.is_asset;
+                    c.is_true_depth = src.is_true_depth;
+                    c.active_draw_refs = src.is_asset ? active_refs : 0u;
                     cands_scratch_.push_back(c);
                 }
                 slot_to_cand_scratch_.push_back({hs.slot, cand_idx});
                 sig = mix64(sig, (uint64_t{hs.slot} << 32) | cand_idx);
                 sig = mix64(sig, reinterpret_cast<uintptr_t>(src.tex_ptr));
-                sig = mix64(sig, src.content_gen);
+                const auto& cand_ref = cands_scratch_[cand_idx];
+                const uint64_t hint_bits = (cand_ref.is_true_depth ? 1ull : 0ull) |
+                                           (cand_ref.active_draw_hint ? 2ull : 0ull) |
+                                           (cand_ref.active_draw_refs >= 8u ? 4ull : 0ull);
+                sig = mix64(sig, (src.content_gen << 3) | hint_bits);
             }
         }
 
@@ -177,6 +192,7 @@ public:
             v.cached_snap_gen = snap_gen;
             v.cached_tex_created = tex_created;
             v.cached_frame_count = frame_count;
+            v.cached_hint_epoch = hint_epoch;
             v.had_unresolved_slots = any_unresolved;
             return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, v.active_slots, rebuilds_};
         }
@@ -190,13 +206,14 @@ public:
             v.cached_tex_created = tex_created;
             v.cached_tex_destroyed = tex_destroyed;
             v.cached_frame_count = frame_count;
+            v.cached_hint_epoch = hint_epoch;
             v.had_unresolved_slots = any_unresolved;
             v.valid = true;
             return Result{&v.slots, v.lut_buf, v.lut_valid_bytes, 0u, rebuilds_};
         }
 
         // Phase 2: Select top <= eff_cap winners and materialize Dawn views/twins ONLY for winners.
-        tex_bank_heap::select_tex_bank_candidates(cands_scratch_, eff_cap, &order_scratch_);
+        tex_bank_heap::select_tex_bank_candidates(cands_scratch_, eff_cap, &order_scratch_, bank_kind);
         cand_to_bank_scratch_.assign(sources_scratch_.size(), tex_bank_heap::kUnmappedSlot);
         uint32_t active = 0u;
         for (const uint32_t ci : order_scratch_) {
@@ -234,6 +251,7 @@ public:
         v.cached_tex_created = tex_created;
         v.cached_tex_destroyed = tex_destroyed;
         v.cached_frame_count = frame_count;
+        v.cached_hint_epoch = hint_epoch;
         v.had_unresolved_slots = any_unresolved;
         v.valid = true;
         ++rebuilds_;
@@ -254,6 +272,7 @@ private:
         uint64_t cached_tex_created = 0;
         uint64_t cached_tex_destroyed = 0;
         uint64_t cached_frame_count = UINT64_MAX;
+        uint64_t cached_hint_epoch = UINT64_MAX;
         uint32_t active_slots = 0;
         bool had_unresolved_slots = false;
         bool valid = false;
@@ -601,6 +620,12 @@ struct TexBankPackSet {
     TexBankPack cube_array;
     SamplerBankPack sampler;
     SamplerBankPack comparison_sampler;
+    tex_bank_heap::ActiveFrameTexTracker active_hints;
+
+    void note_bind_group_used(uint32_t bg_id, uint64_t frame_count, const void* device_ptr) {
+        active_hints.ensure_device(device_ptr);
+        active_hints.note_bind_group_used(bg_id, frame_count);
+    }
 
     void reset() {
         tex2d.reset();
@@ -609,6 +634,7 @@ struct TexBankPackSet {
         cube_array.reset();
         sampler.reset();
         comparison_sampler.reset();
+        active_hints.reset();
     }
 };
 
@@ -634,8 +660,8 @@ inline TexBankPackSet& tex_bank_pack_for(const void* impl_key) {
 template <typename ImplT, typename LayoutEntryT>
 class TexBankBindContext {
 public:
-    TexBankBindContext(ImplT* impl, const std::vector<LayoutEntryT>& layout_entries)
-        : impl_(impl), caps_(tex_bank_heap::detect_bgl_bank_caps(layout_entries)) {
+    TexBankBindContext(ImplT* impl, const std::vector<LayoutEntryT>& layout_entries, uint32_t bg_id = 0u)
+        : impl_(impl), bg_id_(bg_id), caps_(tex_bank_heap::detect_bgl_bank_caps(layout_entries)) {
         if (caps_.any) {
             for (const auto& le : layout_entries) {
                 const auto bk = tex_bank_heap::bank_kind_from_layout_slot(
@@ -645,6 +671,17 @@ public:
                 else if (bk == tex_bank_heap::BankKind::CubeArray) cubearr_subtype_ = le.subtype;
             }
         }
+    }
+
+    void note_sampled_texture(uint32_t resource_id) {
+        if (impl_ == nullptr || resource_id == 0u) return;
+        TexBankPackSet& ps = pack_set();
+        if (!bg_hint_started_) {
+            ps.active_hints.ensure_device(impl_->device.Get());
+            ps.active_hints.begin_bind_group(bg_id_, impl_->frame_count);
+            bg_hint_started_ = true;
+        }
+        ps.active_hints.note_bind_group_sampled_texture(bg_id_, resource_id, impl_->frame_count);
     }
 
     bool any() const noexcept { return caps_.any; }
@@ -750,7 +787,8 @@ private:
                 tex_snap_ = tex_bank_heap::TexBankHeapRegistry::global().latest_textures();
                 tex_snap_loaded_ = true;
             }
-            auto& pack_set = tex_bank_pack_for(impl_);
+            auto& pack_set = this->pack_set();
+            pack_set.active_hints.ensure_device(impl_->device.Get());
             TexBankPack& pack = (kind == BK::Tex2d)      ? pack_set.tex2d
                               : (kind == BK::Tex2dArray) ? pack_set.tex2d_array
                               : (kind == BK::CubeArray)  ? pack_set.cube_array
@@ -836,6 +874,7 @@ private:
                     out->content_gen = tp->depth_gen;
                     out->has_content = (tp->dirty_by != 0u) || ((tp->usage & 0x18u) != 0u);
                     out->is_asset = (tp->usage & 0x18u) == 0u;
+                    out->is_true_depth = false;
                     out->needs_tex_use = (tp->usage & 0x8u) != 0u;
 
                     if (kind == BK::Depth2dArray) {
@@ -843,6 +882,7 @@ private:
                             vd.aspect = 1u;  // DepthOnly
                             out->view_desc = vd;
                             out->view_mode = TexBankSlotSource::ViewMode::DepthOnly;
+                            out->is_true_depth = true;
                             return true;
                         }
                         if (float_depth_twin_wanted(2u, false, fmt, tp->sample_count, tp->geom.dimension)) {
@@ -929,7 +969,8 @@ private:
                             return {};
                     }
                     return {};
-                });
+                },
+                kind, &pack_set.active_hints);
         }
         return *cache;
     }
@@ -942,7 +983,7 @@ private:
                 samp_snap_ = tex_bank_heap::TexBankHeapRegistry::global().latest_samplers();
                 samp_snap_loaded_ = true;
             }
-            auto& pack_set = tex_bank_pack_for(impl_);
+            auto& pack_set = this->pack_set();
             SamplerBankPack& pack = is_cmp ? pack_set.comparison_sampler : pack_set.sampler;
             cache = pack.ensure_updated(impl_->device, impl_->queue, samp_snap_.get(),
                                         caps_.capacity_of(kind), is_cmp);
@@ -950,7 +991,15 @@ private:
         return *cache;
     }
 
+    TexBankPackSet& pack_set() {
+        if (pack_set_ == nullptr) pack_set_ = &tex_bank_pack_for(impl_);
+        return *pack_set_;
+    }
+
     ImplT* impl_ = nullptr;
+    uint32_t bg_id_ = 0u;
+    bool bg_hint_started_ = false;
+    TexBankPackSet* pack_set_ = nullptr;
     tex_bank_heap::BglBankCaps caps_{};
     uint8_t tex2d_subtype_ = 0u;
     uint8_t tex2da_subtype_ = 0u;

@@ -188,8 +188,8 @@ impl IrEmitter {
             0x12 | 0x13 => {
                 let (a_lo, a_hi) = self.read_ssrc_pair(ssrc0, literal);
                 let (b_lo, b_hi) = self.read_ssrc_pair(ssrc1, literal);
-                let single_lane_exec =
-                    !self.subgroups_active() && self.exec_local.is_some() && (ssrc0 == 126 || ssrc1 == 126);
+                let single_lane_exec = !self.subgroups_active() && !self.cur_inst_reads_wave_exec_ballot()
+                    && self.exec_local.is_some() && (ssrc0 == 126 || ssrc1 == 126);
                 let cmp = if single_lane_exec {
                     let one = self.lit_u32(1);
                     let a_bit = self.emit_bin(BinaryOperator::And, a_lo, one);
@@ -287,7 +287,7 @@ impl IrEmitter {
             0x04 | 0x0A => {
                 let src_ballot = self.ssrc_is_wave_ballot_or_exec(ssrc0, true);
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
-                let single_lane_mask = !self.subgroups_active()
+                let single_lane_mask = !self.subgroups_active() && !src_ballot
                     && ((self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
                         || sdst == 106);
                 match sdst {
@@ -302,6 +302,7 @@ impl IrEmitter {
                     106 if self.subgroups_active() => self.store_vcc_from_mask(lo, hi),
                     106 if self.is_wave_bitmask_ssrc(ssrc0, true) => {
                         self.store_compute_vcc_from_wave_bitmask(lo, hi);
+                        if src_ballot && self.vcc_is_u32 { self.mark_wave_ballot_sgpr(106, !self.is_wave32); }
                     }
                     106 => {
                         let combined = self.emit_expr(Expression::Binary {
@@ -1168,6 +1169,7 @@ impl IrEmitter {
                 let lo = self.emit_select(cond, a_lo, b_lo);
                 let hi = self.emit_select(cond, a_hi, b_hi);
                 self.store_sdst_pair(sdst, lo, hi);
+                self.maybe_mark_cselect64_wave_ballot(sdst, ssrc0, ssrc1);
                 true
             }
             // s_{and,or,xor,andn2,orn2,nand,nor,xnor}_b64 on SGPR pairs; scc = ((lo | hi) != 0u).
@@ -1177,6 +1179,7 @@ impl IrEmitter {
             // inverted upper bits `[63:1]` from keeping `scc` permanently true on `s_andn2_b64` /
             // `s_orn2_b64` / `s_nand_b64` / `s_nor_b64` loop-exit checks (#663).
             0x0F | 0x11 | 0x13 | 0x15 | 0x17 | 0x19 | 0x1B | 0x1D => {
+                if self.try_translate_sop2_bitwise64_wave(op, sdst, ssrc0, ssrc1, literal) { return true; }
                 let (l_lo, l_hi) = self.read_ssrc_pair(ssrc0, literal);
                 let (r_lo, r_hi) = self.read_ssrc_pair(ssrc1, literal);
                 let single_lane_mask = !self.subgroups_active()

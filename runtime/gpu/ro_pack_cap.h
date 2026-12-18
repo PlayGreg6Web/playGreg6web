@@ -26,8 +26,11 @@
 namespace playgta6::gpu::ro_pack {
 
 // WebGPU baseline maxStorageBufferBindingSize: the largest slice any adapter binds.
+// With ro_pack_reuse handling steady-state sets and ro_pack_direct sharing large views in place,
+// a single 128 MiB pool budget still guarantees any set up to kUncappedSetBytes fits without
+// truncation while saving 128 MiB of fallback slab VRAM.
 inline constexpr uint64_t kUncappedSetBytes = 128ull << 20;
-inline constexpr uint64_t kUncappedPoolBytes = 2ull * kUncappedSetBytes;
+inline constexpr uint64_t kUncappedPoolBytes = kUncappedSetBytes;
 
 // Process-wide switch (boot option `ro_pack_uncapped`, PG6_RO_PACK_UNCAPPED=0|1).
 void set_uncapped(bool uncapped) noexcept;

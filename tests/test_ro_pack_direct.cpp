@@ -1,9 +1,10 @@
 // ro_pack direct alternates (#2419, gpu/ro_pack_direct.h): a CPU model runs the plan the way the
 // GPU does (header write + packed copies into the slice, alternates bound in place) and reads every
 // slot back the way the translated shader does (`pg6_ro_pack_u32` with the direct flag, then
-// `pg6_ro_direct_j[(base & 0xff) + word_idx]`). Checks: every word equals an unpacked read of the
-// view (0 past its end), nothing is truncated while each view fits one binding, the stage stays at
-// 16 storage bindings, and only a single view larger than one binding is cut (and counted).
+// `pg6_ro_direct_j[(base & 0x0fffffffu) + word_idx]` with `j = base >> 28u`). Checks: every word
+// equals an unpacked read of the view (0 past its end), multiple views into the same buffer share
+// one direct binding, nothing is truncated while each view fits one binding, the stage stays at 16
+// storage bindings, and only a single view larger than one binding is cut (and counted).
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -94,9 +95,9 @@ uint32_t shader_read(const Gpu& g, const std::vector<Source>& sources, uint32_t 
     if ((len & ro_pack_direct::kFlag) == 0u) {
         return g.slice[base + word_idx];
     }
-    const uint32_t j = base >> 8;
+    const uint32_t j = base >> ro_pack_direct::kSlotShift;
     const ro_pack_direct::Binding& b = g.direct.b[j];
-    const uint64_t i = (base & 0xffu) + word_idx;
+    const uint64_t i = (base & ro_pack_direct::kRelWordMask) + word_idx;
     const Source* src = find(sources, b.buffer_id);
     if (src == nullptr || i >= b.byte_size / 4u) {
         return 0xdeadbeefu;  // out of the binding: the header must never allow this
@@ -269,6 +270,97 @@ void test_sidecar_direct_list_parses_to_the_alternate_count() {
 
 }  // namespace
 
+void test_same_buffer_views_share_one_direct_binding() {
+    // 6 non-256B-aligned views spread across one 12 MiB buffer + 2 views in a second buffer,
+    // with only 2 direct alternates available: all 8 slots must be served directly with 0 copies.
+    std::vector<Source> sources{make_source(7, 12 * kMiB), make_source(11, 2 * kMiB)};
+    std::vector<ro_pack::ResolvedEntry> entries{
+        {7, 12, 4 * kKiB},
+        {7, 1 * kMiB + 28, 64 * kKiB},
+        {11, 40, 128 * kKiB},
+        {7, 4 * kMiB + 100, 128 * kKiB},
+        {7, 8 * kMiB + 4, 256 * kKiB},
+        {11, 1 * kMiB + 16, 64 * kKiB},
+        {7, 11 * kMiB + 252, 64 * kKiB},
+        {7, 12, 4 * kKiB},  // identical view inside the same shared buffer
+    };
+    ro_pack::PackPlan plan;
+    const Gpu g = run(entries, sources, 2, &plan);
+    CHECK(g.direct.count == 2);
+    CHECK(g.direct.b[0].buffer_id == 7);
+    CHECK(g.direct.b[1].buffer_id == 11);
+    CHECK(g.direct.b[0].byte_offset == 0);
+    CHECK(g.direct.b[0].byte_size == 11 * kMiB + 252 + 64 * kKiB);
+    CHECK(plan.direct_entries == 8);
+    CHECK(plan.copies.empty());
+    CHECK(plan.copied_bytes == 0);
+    CHECK(plan.truncated_entries == 0);
+    CHECK(mismatches(g, entries, sources) == 0);
+}
+
+void test_same_buffer_exceeding_binding_limit_splits_into_windows() {
+    // Two views into buffer 7 separated beyond the 1 MiB binding limit must split into two
+    // non-truncating windows instead of overflowing a single binding.
+    std::vector<Source> sources{make_source(7, 2 * kMiB)};
+    std::vector<ro_pack::ResolvedEntry> entries{
+        {7, 36, 128 * kKiB},
+        {7, 1536 * kKiB + 20, 256 * kKiB},
+    };
+    // With 2 direct slots: both windows bind directly, zero copies, zero truncation.
+    {
+        ro_pack::PackPlan plan;
+        const Gpu g = run(entries, sources, 2, &plan, 1 * kMiB);
+        CHECK(g.direct.count == 2);
+        CHECK(plan.direct_entries == 2);
+        CHECK(plan.copies.empty());
+        CHECK(plan.truncated_entries == 0);
+        CHECK(g.direct.b[0].byte_size <= 1 * kMiB && g.direct.b[1].byte_size <= 1 * kMiB);
+        CHECK(mismatches(g, entries, sources) == 0);
+    }
+    // With 1 direct slot: larger window (256 KiB) takes slot 0, smaller (128 KiB) packs cleanly.
+    {
+        ro_pack::PackPlan plan;
+        const Gpu g = run(entries, sources, 1, &plan, 1 * kMiB);
+        CHECK(g.direct.count == 1);
+        CHECK(plan.direct_entries == 1);
+        CHECK(plan.copies.size() == 1);
+        CHECK(plan.truncated_entries == 0);
+        CHECK(g.direct.b[0].byte_offset == 1536 * kKiB);
+        CHECK(mismatches(g, entries, sources) == 0);
+    }
+}
+
+void test_direct_header_encodes_28bit_rel_word_offset_at_high_slot() {
+    // 15 distinct buffers so the smallest (buffer 15, two views spanning 174 MiB) lands on j = 14
+    // (the highest 4-bit slot index), exercising both high j and large 28-bit rel_word_offset.
+    std::vector<ro_pack::ResolvedEntry> entries;
+    for (uint32_t i = 0; i < 14; ++i) {
+        entries.push_back(ro_pack::ResolvedEntry{i + 1u, 0, (300ull - i) * kMiB});
+    }
+    constexpr uint64_t kSecondOff = 174ull * kMiB + 12ull;
+    entries.push_back(ro_pack::ResolvedEntry{15u, 256ull, 64ull * kKiB});
+    entries.push_back(ro_pack::ResolvedEntry{15u, kSecondOff, 64ull * kKiB});
+
+    ro_pack_direct::Scratch scratch;
+    ro_pack::PackPlan plan;
+    ro_pack_direct::Bindings out;
+    ro_pack_direct::build_plan(entries, ro_pack_direct::kMaxDirect, ro_pack::kDefaultMaxEntryBytes,
+                               ro_pack::kDefaultMaxSlabBytes, &scratch, &plan, &out);
+    CHECK(out.count == ro_pack_direct::kMaxDirect);
+    CHECK(out.b[14].buffer_id == 15u);
+    CHECK(out.b[14].byte_offset == 256ull);
+    CHECK(plan.direct_entries == 16u);
+    CHECK(plan.copies.empty());
+    CHECK(plan.truncated_entries == 0u);
+
+    const uint32_t hdr_base = plan.header_words[15u * 2u + 0u];
+    const uint32_t hdr_len = plan.header_words[15u * 2u + 1u];
+    CHECK((hdr_len & ro_pack_direct::kFlag) != 0u);
+    CHECK((hdr_len & ~ro_pack_direct::kFlag) == (64u * kKiB) / 4u);
+    CHECK((hdr_base >> ro_pack_direct::kSlotShift) == 14u);
+    CHECK((hdr_base & ro_pack_direct::kRelWordMask) == static_cast<uint32_t>((kSecondOff - 256ull) / 4ull));
+}
+
 int main() {
     test_sidecar_direct_list_parses_to_the_alternate_count();
     test_direct_alternates_read_back_exactly_without_truncation();
@@ -276,6 +368,9 @@ int main() {
     test_unused_alternates_bind_the_slice_and_few_views_fit();
     test_only_a_view_larger_than_one_binding_is_cut();
     test_ties_pick_lower_slots_and_bindings_compare_by_range();
+    test_same_buffer_views_share_one_direct_binding();
+    test_same_buffer_exceeding_binding_limit_splits_into_windows();
+    test_direct_header_encodes_28bit_rel_word_offset_at_high_slot();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

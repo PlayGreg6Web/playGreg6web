@@ -98,7 +98,7 @@ void NativeExecutor::Impl::trim_alias_scratch(bool include_tex_pool) {
     if (include_tex_pool && !alias_tex_pool.empty()) {
         const bool vram_pressure = ensure_pressure_bytes() >= kAliasScratchVramPressureBytes;
         const uint64_t normal_idle =
-            std::max<uint64_t>(options.alias_scratch_idle_frames, kAliasScratchPressureMinIdleFrames);
+            std::clamp<uint64_t>(options.alias_scratch_idle_frames, kAliasScratchPressureMinIdleFrames, 4u);
         const uint64_t tex_idle_limit = vram_pressure ? kAliasScratchPressureMinIdleFrames : normal_idle;
         for (auto it = alias_tex_pool.begin(); it != alias_tex_pool.end();) {
             auto& entries = it->second;
@@ -143,9 +143,9 @@ void NativeExecutor::Impl::maybe_trim_alias_scratch_midframe() {
                                             alias_snaps.size())) {
         return;
     }
-    // Avoid thrashing active working-set scratch buffers (<= 256 MiB) mid-frame across spill/split
+    // Avoid thrashing small active scratch buffers (<= 64 MiB) mid-frame across spill/split
     // submits when VRAM is not under pressure; present() still trims everything at frame end.
-    constexpr uint64_t kMidframeTrimForceBytes = uint64_t{256} << 20;
+    constexpr uint64_t kMidframeTrimForceBytes = uint64_t{64} << 20;
     if (alias_scratch_pool.live_bytes() <= kMidframeTrimForceBytes) {
         const uint64_t alloc = dawn::native::GetAllocatorMemoryInfo(device.Get()).totalAllocatedMemory;
         if (alloc < kAliasScratchVramPressureBytes) return;

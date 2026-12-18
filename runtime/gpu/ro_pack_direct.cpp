@@ -47,59 +47,131 @@ void build_plan(std::span<const ro_pack::ResolvedEntry> entries,
         return;
     }
     const uint32_t n = static_cast<uint32_t>(entries.size());
+    const uint64_t kMaxRelSpanBytes = (uint64_t{kRelWordMask} + 1ull) * 4ull;
+    const uint64_t span_limit_bytes = std::min(max_binding_bytes, kMaxRelSpanBytes) & ~3ull;
+
     scratch->order.clear();
     for (uint32_t k = 0; k < n; ++k) {
-        if (entries[k].buffer_id != 0 && entries[k].src_byte_size >= 4ull) {
-            scratch->order.push_back(k);
+        const ro_pack::ResolvedEntry& e = entries[k];
+        if (e.buffer_id == 0u || e.src_byte_size < 4ull) {
+            continue;
         }
+        const uint64_t src = e.src_byte_offset & ~3ull;
+        const uint64_t view_bytes = (e.src_byte_size / 4ull) * 4ull;
+        const uint64_t aligned = src & ~(kOffsetAlign - 1ull);
+        if (src > UINT64_MAX - view_bytes || (src - aligned) + 4ull > span_limit_bytes) {
+            continue;
+        }
+        scratch->order.push_back(k);
     }
-    const size_t picked = std::min<size_t>(direct_count, scratch->order.size());
+
+    // Group eligible views by (buffer_id, offset) into <= span_limit_bytes windows so multiple
+    // views into the same buffer share one direct binding slot without extra truncation.
+    std::sort(scratch->order.begin(), scratch->order.end(), [&](uint32_t a, uint32_t b) {
+        const ro_pack::ResolvedEntry& ea = entries[a];
+        const ro_pack::ResolvedEntry& eb = entries[b];
+        if (ea.buffer_id != eb.buffer_id) {
+            return ea.buffer_id < eb.buffer_id;
+        }
+        const uint64_t sa = ea.src_byte_offset & ~3ull;
+        const uint64_t sb = eb.src_byte_offset & ~3ull;
+        return sa != sb ? sa < sb : a < b;
+    });
+
+    scratch->groups.clear();
+    for (uint32_t idx = 0; idx < static_cast<uint32_t>(scratch->order.size()); ++idx) {
+        const uint32_t k = scratch->order[idx];
+        const ro_pack::ResolvedEntry& e = entries[k];
+        const uint64_t src = e.src_byte_offset & ~3ull;
+        const uint64_t view_bytes = (e.src_byte_size / 4ull) * 4ull;
+        const uint64_t end = src + view_bytes;
+        const uint64_t aligned = src & ~(kOffsetAlign - 1ull);
+
+        if (!scratch->groups.empty()) {
+            Scratch::Group& g = scratch->groups.back();
+            if (g.buffer_id == e.buffer_id && end - g.byte_offset <= span_limit_bytes) {
+                g.count += 1u;
+                g.min_slot = std::min(g.min_slot, k);
+                g.byte_size = std::max(g.byte_size, end - g.byte_offset);
+                if (end > g.covered_end) {
+                    g.unique_view_bytes += end - std::max(src, g.covered_end);
+                    g.covered_end = end;
+                }
+                continue;
+            }
+        }
+        Scratch::Group g{};
+        g.buffer_id = e.buffer_id;
+        g.min_slot = k;
+        g.first = idx;
+        g.count = 1u;
+        g.byte_offset = aligned;
+        g.byte_size = std::min(end - aligned, span_limit_bytes);
+        g.covered_end = end;
+        g.unique_view_bytes = view_bytes;
+        scratch->groups.push_back(g);
+    }
+
+    const size_t group_count = scratch->groups.size();
+    scratch->group_order.resize(group_count);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(group_count); ++i) {
+        scratch->group_order[i] = i;
+    }
+    const size_t picked = std::min<size_t>(direct_count, group_count);
     auto larger = [&](uint32_t a, uint32_t b) {
-        return entries[a].src_byte_size != entries[b].src_byte_size
-                   ? entries[a].src_byte_size > entries[b].src_byte_size
-                   : a < b;
+        const Scratch::Group& ga = scratch->groups[a];
+        const Scratch::Group& gb = scratch->groups[b];
+        return ga.unique_view_bytes != gb.unique_view_bytes ? ga.unique_view_bytes > gb.unique_view_bytes
+                                                            : ga.min_slot < gb.min_slot;
     };
-    std::partial_sort(scratch->order.begin(), scratch->order.begin() + static_cast<ptrdiff_t>(picked),
-                      scratch->order.end(), larger);
+    std::partial_sort(scratch->group_order.begin(), scratch->group_order.begin() + static_cast<ptrdiff_t>(picked),
+                      scratch->group_order.end(), larger);
 
     scratch->packed.assign(entries.begin(), entries.end());
     for (size_t j = 0; j < picked; ++j) {
-        scratch->packed[scratch->order[j]] = ro_pack::ResolvedEntry{};
+        const Scratch::Group& g = scratch->groups[scratch->group_order[j]];
+        for (uint32_t m = 0; m < g.count; ++m) {
+            scratch->packed[scratch->order[g.first + m]] = ro_pack::ResolvedEntry{};
+        }
     }
     ro_pack::build_pack_plan(scratch->packed, plan, max_entry_bytes, max_total_bytes);
 
-    const uint64_t max_words = max_binding_bytes / 4ull;
+    const uint64_t max_words = span_limit_bytes / 4ull;
     for (size_t j = 0; j < picked; ++j) {
-        const uint32_t k = scratch->order[j];
-        const ro_pack::ResolvedEntry& e = entries[k];
-        const uint64_t src = e.src_byte_offset & ~3ull;
-        const uint64_t aligned = src & ~(kOffsetAlign - 1ull);
-        const uint64_t delta_words = (src - aligned) / 4ull;
-        const uint64_t view_words = e.src_byte_size / 4ull;
-        const uint64_t words = std::min(view_words, max_words - delta_words);
+        const Scratch::Group& g = scratch->groups[scratch->group_order[j]];
         Binding& bd = out->b[j];
-        bd.buffer_id = e.buffer_id;
-        bd.slot = k;
-        bd.byte_offset = aligned;
-        bd.byte_size = (delta_words + words) * 4ull;
-        plan->header_words[size_t{k} * 2u + 0u] = (static_cast<uint32_t>(j) << 8) | static_cast<uint32_t>(delta_words);
-        plan->header_words[size_t{k} * 2u + 1u] = kFlag | static_cast<uint32_t>(words);
+        bd.buffer_id = g.buffer_id;
+        bd.slot = g.min_slot;
+        bd.byte_offset = g.byte_offset;
+        bd.byte_size = g.byte_size;
 
-        // build_pack_plan saw an empty slot here; account the view as bound directly instead.
-        --plan->zero_entries;
-        ++plan->non_zero_entries;
-        ++plan->direct_entries;
-        plan->direct_bytes += words * 4ull;
-        plan->view_bytes += view_words * 4ull;
-        plan->max_view_bytes = std::max<uint64_t>(plan->max_view_bytes, view_words * 4ull);
-        if (view_words * 4ull > ro_pack::kDefaultMaxEntryBytes) {
-            ++plan->over_default_entries;
-            plan->over_default_bytes += view_words * 4ull;
-        }
-        if (words < view_words) {
-            ++plan->truncated_entries;
-            plan->truncated_bytes += (view_words - words) * 4ull;
-            ++plan->direct_truncated_entries;
+        for (uint32_t m = 0; m < g.count; ++m) {
+            const uint32_t k = scratch->order[g.first + m];
+            const ro_pack::ResolvedEntry& e = entries[k];
+            const uint64_t src = e.src_byte_offset & ~3ull;
+            const uint64_t rel_words = (src - g.byte_offset) / 4ull;
+            const uint64_t view_words = e.src_byte_size / 4ull;
+            const uint64_t words = std::min(view_words, max_words - rel_words);
+            plan->header_words[size_t{k} * 2u + 0u] =
+                (static_cast<uint32_t>(j) << kSlotShift) | static_cast<uint32_t>(rel_words);
+            plan->header_words[size_t{k} * 2u + 1u] = kFlag | static_cast<uint32_t>(words);
+
+            // build_pack_plan saw an empty slot here; account the view as bound directly instead.
+            --plan->zero_entries;
+            ++plan->non_zero_entries;
+            ++plan->direct_entries;
+            plan->direct_bytes += words * 4ull;
+            plan->view_bytes += view_words * 4ull;
+            plan->max_view_bytes = std::max<uint64_t>(plan->max_view_bytes, view_words * 4ull);
+            if (view_words * 4ull > ro_pack::kDefaultMaxEntryBytes) {
+                ++plan->over_default_entries;
+                plan->over_default_bytes += view_words * 4ull;
+            }
+            if (words < view_words) {
+                ++plan->truncated_entries;
+                plan->truncated_bytes += (view_words - words) * 4ull;
+                ++plan->direct_truncated_entries;
+            }
         }
     }
     out->count = static_cast<uint32_t>(picked);

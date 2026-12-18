@@ -792,7 +792,7 @@ void test_compute_pass_split() {
 void test_submit_count_cut() {
     const ExecutorOptions defaults;
     CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256 &&
-          defaults.submit_max_dispatches == 0 && !defaults.breadcrumbs && defaults.dawn_trim);
+          defaults.submit_max_dispatches == ExecutorOptions::kDefaultSubmitMaxDispatches && !defaults.breadcrumbs && defaults.dawn_trim);
     NativeExecutor::CreateStatus status;
     std::string error;
     auto setup_scene = [](gpu::CommandEncoder& setup) {

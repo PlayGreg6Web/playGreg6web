@@ -9,11 +9,14 @@
 //
 // Buffer layout inside a 256-byte-aligned mega-buffer slice (`BufferUsage::Storage | CopyDst`):
 //   - Header: `2 * N` u32 words at `[0 .. 2*N - 1]`:
-//       `header[2*k + 0] = word_offset` (16-byte / 4-word aligned, relative to slice start)
+//       `header[2*k + 0] = word_offset` (u32 word index relative to slice start; 4-word aligned for
+//                                        copied owners, word-aligned when aliased into a containing
+//                                        copy within the same set)
 //       `header[2*k + 1] = word_len`    (number of valid u32 words; 0 for unbound / null / OOB)
 //   - Data region starts at `data_start_word = (2 * N + 3) & ~3u` (16-byte aligned).
-//   - Each non-zero entry k occupies `[word_offset .. word_offset + word_len - 1]`, followed by
-//     padding to the next 4-word (16-byte) boundary.
+//   - Each unique copied span occupies `[word_offset .. word_offset + word_len - 1]`, followed by
+//     padding to the next 4-word (16-byte) boundary; identical or contained spans in the same set
+//     alias into the containing copy without emitting a duplicate CopyOp.
 //   - Unbound / dummy / unresolved / zero-sized / OOB entries emit `(0, 0)` and require zero copies.
 //
 // Execution with zero new GPU ring opcodes (both Native Dawn and Browser Wasm64):

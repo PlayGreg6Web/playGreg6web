@@ -337,7 +337,7 @@ struct BridgeOptions {
     // and counted (`rt_off`). The arena is created on the first RT-class dispatch with this geometry.
     bool rt_enabled = true;
     uint32_t rt_arenas = rt_arena::kArenaCount;
-    uint32_t rt_pages_per_arena = rt_arena::kPagesPerArena;
+    uint32_t rt_pages_per_arena = rt_arena::kDefaultBridgePagesPerArena;
     // Copies `bytes` of guest memory at the 40-bit address `addr` into `dst` (a 64 KiB page upload).
     // False: unreadable (a zero page is uploaded and counted).
     std::function<bool(uint64_t addr, void* dst, size_t bytes)> rt_page_reader;

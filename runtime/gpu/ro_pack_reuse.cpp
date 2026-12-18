@@ -823,7 +823,11 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
             return;
         }
         if (const uint32_t data_len = rd32(p + offsetof(GpuWriteBufferPayload, data_len)); data_len != 0) {
-            write(rd32(p), rd32(p + offsetof(GpuWriteBufferPayload, dst_offset)), data_len);
+            const uint32_t dst_id = rd32(p);
+            if (in_segment_ && managed_.contains(dst_id)) {
+                return;
+            }
+            write(dst_id, rd32(p + offsetof(GpuWriteBufferPayload, dst_offset)), data_len);
         }
         return;
     case GpuOpcode::CreateBindGroupLayout: {
@@ -1045,8 +1049,12 @@ void WriteTracker::note_packet(uint16_t op, const uint8_t* p, uint32_t len) {
             invalidate_all();
             return;
         }
-        write(rd32(p + offsetof(GpuCopyBufferPayload, dst_id)), rd64(p + offsetof(GpuCopyBufferPayload, dst_offset)),
-              rd64(p + offsetof(GpuCopyBufferPayload, size)));
+        const uint32_t dst_id = rd32(p + offsetof(GpuCopyBufferPayload, dst_id));
+        const uint64_t copy_size = rd64(p + offsetof(GpuCopyBufferPayload, size));
+        if (copy_size == 0 || (in_segment_ && managed_.contains(dst_id))) {
+            return;
+        }
+        write(dst_id, rd64(p + offsetof(GpuCopyBufferPayload, dst_offset)), copy_size);
         return;
     }
     if (op == static_cast<uint16_t>(kGpuOpcodeResolveQuery)) {

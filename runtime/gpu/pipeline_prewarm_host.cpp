@@ -129,7 +129,7 @@ void prewarm_host_start(PrewarmBuilder builder) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         PrewarmTask task{};
-        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : 1u;
+        const uint32_t effective_burst = b.busy_burst != 0u ? b.busy_burst : (b.build_pipeline ? 2u : 1u);
         // In live full-pipeline mode (both build_pipeline and may_build set on a v2 list), drain
         // only reached full pipelines so unreached tail entries and module-only stubs never waste
         // compile slots or live-pump packets (save_warm_list() still preserves kept_unreached).
@@ -195,11 +195,17 @@ void prewarm_host_start(PrewarmBuilder builder) {
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - t0).count();
             if (busy_build) {
-                if (busy_burst_remaining == 0u) {
-                    last_busy_build = (effective_burst == 1u) ? std::chrono::steady_clock::now() : t0;
-                    have_busy_build = true;
+                if (result == PrewarmBuild::Built) {
+                    if (busy_burst_remaining == 0u) {
+                        last_busy_build = (effective_burst == 1u) ? std::chrono::steady_clock::now() : t0;
+                        have_busy_build = true;
+                    }
+                    ++g_busy_builds;
+                } else if (busy_burst_remaining < effective_burst) {
+                    // Lost/Failed emitted no GPU packet: refund the burst slot so cache-hit skips
+                    // do not burn busy_interval_ms and fall behind the title.
+                    ++busy_burst_remaining;
                 }
-                ++g_busy_builds;
             }
             if (result == PrewarmBuild::Lost) {
                 pipeline_prewarm().complete_lost(task.id);

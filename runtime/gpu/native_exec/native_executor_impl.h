@@ -2,6 +2,7 @@
 // Private definition of NativeExecutor::Impl shared by native_exec_*.cpp translation units.
 #include "gpu/native_exec/mesh_output_model.h"
 #include "gpu/native_exec/native_executor_types.h"
+#include "gpu/native_exec/cube_array_pack.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -450,7 +451,14 @@ struct NativeExecutor::Impl {
                     auto mit = view_meta.find(be.textureView.Get());
                     const void* th = mit != view_meta.end() ? mit->second.tex.Get() : nullptr;
                     const uint32_t id = th ? dump_tex_id(th) : 0;
-                    item = "b" + std::to_string(be.binding) + "=tex" + (id ? std::to_string(id) : std::string("?"));
+                    const auto& cube_pack = cube_array_pack_for(this);
+                    const bool is_cube_pack =
+                        !id && cube_pack.cube_view() && be.textureView.Get() == cube_pack.cube_view().Get();
+                    item = "b" + std::to_string(be.binding) + "=" +
+                           (id ? ("tex" + std::to_string(id))
+                               : is_cube_pack
+                                     ? ("cube_pack(" + std::to_string(cube_pack.active_layers().size()) + ")")
+                                     : std::string("tex?"));
                     if (id && mit != view_meta.end()) {
                         const TargetRef r{id, false, mit->second.base_mip, mit->second.base_layer};
                         bool seen = false;

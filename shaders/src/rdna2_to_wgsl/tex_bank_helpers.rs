@@ -1427,12 +1427,10 @@ pub(super) fn index_chain_reads_writable_sbuf(plan: &ProgramPlan, json: &str) ->
 
 /// Classifies a `ResourceKey::IndexChain` texture key for GPU-side TexBank evaluation when:
 /// 1. Its T# loads use a dynamic `soffset` (Form 1) and the bank stride is standard `(5, 32)`; AND
-/// 2. At least one of:
-///    - the stage already has a lane-indexed bank of the same `TexBankKind` (e.g. uber-materials
-///      like `0xa84e1a716bb231a6`), OR
-///    - the chain reads a GPU-written (writable) storage buffer, OR
-///    - the stage has `> 12` `IndexChain` textures (or `> 36` live textures with `>= 4` chains)
-///      that would otherwise saturate Dawn's 48 sampled-texture limit.
+/// 2. Either the chain reads a GPU-written (writable) storage buffer (cannot be evaluated on CPU),
+///    OR keeping `IndexChain` textures directly bound would exceed Dawn's 48 sampled-texture stage
+///    budget after reserving slots for any active lane banks.
+/// CPU-resolvable `IndexChain` textures that fit within the stage budget stay directly bound.
 pub(super) fn classify_index_chain_tex_for_bank(
     plan: &ProgramPlan,
     active: &[Rdna2Instruction],
@@ -1474,8 +1472,25 @@ pub(super) fn classify_index_chain_tex_for_bank(
     };
     let shares_lane_bank = banks.0.is_some_and(|k| lane_tex_kinds.contains(&k))
         || banks.1.is_some_and(|k| lane_tex_kinds.contains(&k));
-    let crowd_out = total_ic_tex > 12 || (live_total_tex > 36 && total_ic_tex >= 4);
-    if !shares_lane_bank && !crowd_out && !index_chain_reads_writable_sbuf(plan, json) {
+    let cmp_split_extra = plan
+        .tex_compare_split
+        .iter()
+        .filter(|k| {
+            !plan.tex_is_depth.contains(*k)
+                && !matches!(
+                    k,
+                    ResourceKey::LaneIndexedResourceHeap(_)
+                        | ResourceKey::LaneIndexedResourceHeapWithCbvOffset { .. }
+                )
+        })
+        .count();
+    let est_non_lane = live_total_tex
+        .saturating_sub(lane_tex_kinds.len())
+        .saturating_add(cmp_split_extra);
+    let lane_bank_reserve = lane_tex_kinds.len().saturating_mul(4);
+    let overflows_budget = est_non_lane.saturating_add(lane_bank_reserve) > 48
+        && (shares_lane_bank || total_ic_tex >= 4);
+    if !overflows_budget && !index_chain_reads_writable_sbuf(plan, json) {
         return None;
     }
     if !index_chain_uses_dynamic_soffset(plan, active, reachable, key) {

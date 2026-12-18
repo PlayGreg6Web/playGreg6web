@@ -11,6 +11,7 @@
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/reloc_eviction_policy.h"
 #include "gpu/ring_byte_stats.h"
+#include "gpu/texture_budget.h"
 #include "gpu/upload_diff_helpers.h"
 #include "guest/com_bridge.h"
 #include "os/guest_window.h"
@@ -736,7 +737,7 @@ void test_wave11_prior_frame_soft_caps_and_cold_reclaim() {
     CHECK(!rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/4, 3));
     CHECK(!rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/3, 3));
     CHECK(rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/2, 3));
-    static_assert(dg::Device::kStorageColdIdlePresents == 4);
+    static_assert(dg::Device::kStorageColdIdlePresents == 2);
     static_assert(dg::Device::kRawRootWideBudgetBytes == (uint64_t{768u} << 20));
     static_assert(dg::Device::kStorageRelocationHardBytes == (uint64_t{1280u} << 20));
 
@@ -772,7 +773,8 @@ void test_wave11_prior_frame_soft_caps_and_cold_reclaim() {
         }
 
         constexpr uint64_t kDedAliasBase = 0x900000000ull;
-        for (size_t i = 0; i < 130; ++i) {
+        constexpr size_t kDedSeed = static_cast<size_t>(rp::kSoftMaxBytes / k4M) + 2u;  // 392 MiB > 384 MiB soft, < 512 MiB hard
+        for (size_t i = 0; i < kDedSeed; ++i) {
             const uint64_t gva = kDedAliasBase + i * k4M;
             dev->register_gpu_alias(gva, cpu_buf, k4M);
             uint32_t id = 0;
@@ -809,11 +811,11 @@ void test_wave11_prior_frame_soft_caps_and_cold_reclaim() {
 }
 
 void test_wave15_wide_home_soft_cap_and_2present_cold_reclaim() {
-    // Pure policy checks: 4-present idle threshold protects active scene wide homes without per-present thrash.
-    static_assert(rp::kColdReclaimIdlePresents == 4);
+    // Pure policy checks: 2-present idle threshold protects active/prev-frame wide homes while promptly reclaiming cold ones.
+    static_assert(rp::kColdReclaimIdlePresents == 2);
     CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/5));
     CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/4));
-    CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/2));
+    CHECK(rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/3));
     CHECK(rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/1));
 
     os::set_write_tracking(true);
@@ -845,18 +847,52 @@ void test_wave15_wide_home_soft_cap_and_2present_cold_reclaim() {
         }
         CHECK(dev->relocated_storage_dedicated_bytes() == 40u * k4M);
 
-        // Advance 3 presents -> still protected (< 4 idle presents): 0 reclaimed.
-        dev->on_frame_presented();
-        dev->on_frame_presented();
+        // Advance 1 present -> still protected (< 2 idle presents): 0 reclaimed.
         dev->on_frame_presented();
         gpu::CommandEncoder reclaim_enc;
         CHECK(dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc) == 0u);
 
-        // Advance 1 more present (total 4 idle presents == kColdReclaimIdlePresents) -> reclaimed down to <= 96 MiB!
+        // Advance 1 more present (total 2 idle presents == kColdReclaimIdlePresents) -> reclaimed down to <= 96 MiB!
         dev->on_frame_presented();
         const size_t reclaimed = dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc);
         CHECK(reclaimed >= 16u);
         CHECK(dev->relocated_storage_dedicated_bytes() <= dg::Device::kStorageColdTargetBudgetBytes);
+
+        // Wave 16: texture pool release wiring on guest texture teardown when gpu_texture_clear() is active.
+        gpu::small_texture_pool().reset();
+        gpu::large_texture_pool().reset();
+        gpu::texture_budget().reset();
+        gpu::set_gpu_texture_clear(true);
+        {
+            dg::GuestResourceDesc td{};
+            td.Dimension = dg::ResourceDimension::Texture2D;
+            td.Width = 64;
+            td.Height = 64;
+            td.DepthOrArraySize = 1;
+            td.MipLevels = 1;
+            td.Format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM (16 KiB <= 64 KiB -> small_texture_pool)
+            td.SampleCount = 1;
+            dg::Resource::Placement pl{};
+            pl.heap.Type = dg::HeapType::Default;
+            auto res = com::create_object<dg::Resource>(com::implements(dg::kID3D12Resource), dev, td, std::move(pl), 0u);
+            CHECK(res->initialize());
+            gpu::CommandEncoder use_enc;
+            use_enc.set_vertex_buffer(0, res->id());  // trigger deferred CreateTexture2 materialization
+            dev->submit(use_enc);
+            dev->present();
+            res.reset();
+            CHECK(gpu::small_texture_pool().stats().parked_total >= 1u);
+            CHECK(gpu::small_texture_pool().stats().parked_count >= 1u);
+            const uint32_t reused = dev->ensure_address_texture(
+                dg::Device::kFakeGpuVaBase + 0xB0000000ull, 28u, 64u, 64u, 1u, 1u, 0u,
+                playgta6::GpuTextureDimension::Dim2D, false, false);
+            CHECK(reused != 0u);
+            CHECK(gpu::small_texture_pool().stats().hits >= 1u);
+        }
+        gpu::set_gpu_texture_clear(false);
+        gpu::small_texture_pool().reset();
+        gpu::large_texture_pool().reset();
+        gpu::texture_budget().reset();
 
         com::guest_free(cpu_buf);
     }

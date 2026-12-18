@@ -21,6 +21,7 @@ struct ReplayScheduleState {
     ReplayPriorityQueues queues;
     std::atomic<size_t> giant_next{0};
     std::atomic<size_t> non_giant_next{0};
+    std::atomic<size_t> ng_cooldown{0};
 };
 
 struct ReplayModuleLru {
@@ -288,6 +289,8 @@ void NativeExecutor::Impl::replay_begin() {
         const size_t total = replay_rec->loaded_count();
         std::vector<ReplayScheduleEntry> entries;
         entries.reserve(total);
+        std::vector<uint64_t> record_bytes(total, 0u);
+        std::vector<uint8_t> record_is_compute(total, 0u);
         ReplayPipeline sp;
         std::vector<ReplayModule> smods;
         for (size_t i = 0; i < total; ++i) {
@@ -300,11 +303,15 @@ void NativeExecutor::Impl::replay_begin() {
                     else total_bytes += m.text.size();
                 }
             }
+            record_bytes[i] = total_bytes;
+            record_is_compute[i] = is_compute ? 1u : 0u;
             entries.push_back(ReplayScheduleEntry{i, total_bytes, is_compute});
         }
         auto sched = std::make_shared<ReplayScheduleState>();
         sched->queues = build_replay_priority_queues(entries, kHugeShaderBytes, kGiantShaderBytes,
                                                      kFastLanePrioritySmallBytes);
+        sched->queues.non_giant_order = interleave_replay_lighting_compute(
+            sched->queues.non_giant_order, record_bytes, record_is_compute, kHugeShaderBytes);
         std::lock_guard<std::mutex> llock(g_replay_lru_mu);
         g_replay_lrus[run.get()].schedule = std::move(sched);
     }
@@ -340,15 +347,17 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
         if (sched) {
             const size_t g_total = sched->queues.giant_order.size();
             const size_t ng_total = sched->queues.non_giant_order.size();
-            // Let fast/medium lighting & world pipelines (128..256 KiB lighting + top <128 KiB world)
-            // warm up first before dedicating a worker to 30-45s cold >=512 KiB giant DXC compiles,
-            // and never start a replay giant while the title has pending compiles.
-            const size_t giant_unlock_after = std::min(ng_total, size_t{512});
-            if (sched->non_giant_next.load(std::memory_order_relaxed) >= giant_unlock_after &&
-                sched->giant_next.load(std::memory_order_relaxed) < g_total &&
-                g_compile_pending.load(std::memory_order_relaxed) == 0u) {
+            // After the early chronological prefix warms up, interleave 1 giant (>=512 KiB) per 8
+            // real non-giants whenever no huge/giant compile is in flight and the gate has headroom,
+            // so --pipeline-replay-threads 1 never starves either P2187/P2359 lighting shaders or giants.
+            const size_t ng_pos = sched->non_giant_next.load(std::memory_order_relaxed);
+            const size_t g_pos = sched->giant_next.load(std::memory_order_relaxed);
+            if (replay_giant_turn_ready(ng_pos, ng_total, g_pos, g_total,
+                                        sched->ng_cooldown.load(std::memory_order_relaxed),
+                                        g_huge_compiles_inflight.load(std::memory_order_relaxed))) {
                 const uint32_t cap = g_gate.cap();
-                if (replay_can_acquire_gate_slot(g_gate.inflight(), cap, 0u, /*is_giant=*/true,
+                const int64_t pending = g_compile_pending.load(std::memory_order_relaxed);
+                if (replay_can_acquire_gate_slot(g_gate.inflight(), cap, pending, /*is_giant=*/true,
                                                  g_giant_compiles_inflight.load(std::memory_order_relaxed)) &&
                     try_acquire_capped_slot(g_giant_compiles_inflight, kMaxGiantCompilesInflight)) {
                     if (g_gate.try_begin()) {
@@ -357,6 +366,7 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
                             i = sched->queues.giant_order[gi];
                             acquired_giant = true;
                             acquired_gate = true;
+                            sched->ng_cooldown.store(kReplayNonGiantsPerGiant, std::memory_order_relaxed);
                         } else {
                             g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
                             g_gate.end();
@@ -432,8 +442,13 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
         run.build_ns += now_ns() - t0;
         replay_rec->mark_loaded(i, r ? 2 : 3);
         if (r == 2) {  // the title own creation of it is the record; nothing was built here
+            if (sched && acquired_giant) sched->ng_cooldown.store(0u, std::memory_order_relaxed);
             run.finished_ns = now_ns() - run.start_ns;
             continue;
+        }
+        if (sched && !is_giant) {
+            size_t cd = sched->ng_cooldown.load(std::memory_order_relaxed);
+            while (cd > 0u && !sched->ng_cooldown.compare_exchange_weak(cd, cd - 1u, std::memory_order_relaxed)) {}
         }
         ++(r ? run.built : run.failed);
         run.finished_ns = now_ns() - run.start_ns;
@@ -516,25 +531,36 @@ wgpu::PipelineLayout NativeExecutor::Impl::replay_layout(ReplayRun& run, const R
 
 // One recorded pipeline, created like the title would (async, so Dawn's worker threads compile it).
 int NativeExecutor::Impl::replay_build(ReplayRun& run, const ReplayPipeline& p, const std::vector<ReplayModule>& mods) {
-    std::unordered_map<uint64_t, wgpu::ShaderModule> local;
-    for (const ReplayModule& m : mods) {
-        wgpu::ShaderModule sm = replay_module(run, m);
-        if (!sm) return 0;
-        local.emplace(m.key, std::move(sm));
-    }
-    wgpu::PipelineLayout layout;
-    if (p.has_layout && !(layout = replay_layout(run, p.layout))) return 0;
-    ReplayDescriptor d;
-    auto module_of = [&](uint64_t k) {
-        auto it = local.find(k);
-        return it == local.end() ? wgpu::ShaderModule() : it->second;
-    };
-    if (!d.build(p, module_of, layout)) return 0;
+    // Claim in join_table BEFORE parsing Tint WGSL modules or creating layouts, so title_first
+    // pipelines skip in microseconds instead of stalling 1-thread replay on wasted Tint parses.
     const std::string key = replay_key(p);
     if (join_table.claim_replay(key) != JoinTable<JoinedPipe>::ReplayClaim::Build) {
         ++run.skipped_title;  // the title asked for it first: it compiles it, nothing to replay
         return 2;
     }
+    auto fail_claim = [&]() -> int {
+        const int code = run.stop.load() ? -1 : 0;
+        if (join_table.abandon(key)) return code;
+        JoinOutcome<JoinedPipe> o;
+        o.message = run.stop.load() ? "the pipeline replay stopped before the compile finished"
+                                    : "the pipeline replay build failed";
+        join_table.finish(key, o);
+        return code;
+    };
+    std::unordered_map<uint64_t, wgpu::ShaderModule> local;
+    for (const ReplayModule& m : mods) {
+        wgpu::ShaderModule sm = replay_module(run, m);
+        if (!sm) return fail_claim();
+        local.emplace(m.key, std::move(sm));
+    }
+    wgpu::PipelineLayout layout;
+    if (p.has_layout && !(layout = replay_layout(run, p.layout))) return fail_claim();
+    ReplayDescriptor d;
+    auto module_of = [&](uint64_t k) {
+        auto it = local.find(k);
+        return it == local.end() ? wgpu::ShaderModule() : it->second;
+    };
+    if (!d.build(p, module_of, layout)) return fail_claim();
     auto state = std::make_shared<PendingPipe>();
     wgpu::Future f;
     if (p.kind == kReplayCompute) {

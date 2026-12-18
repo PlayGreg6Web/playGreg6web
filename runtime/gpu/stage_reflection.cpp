@@ -3727,7 +3727,7 @@ ShiftedBaseCandidates collect_shifted_user_data_bases(const d3d::RootSignatureDe
                 min_sgpr = std::min(min_sgpr, ext != nullptr ? ext->heap_index_sgpr : 0u);
                 break;
             case ReflectedSource::StaticSampler:
-            case ReflectedSource::InlineSampler: case ReflectedSource::CubeArrayLut: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
+            case ReflectedSource::InlineSampler: case ReflectedSource::CubeArrayLut: case ReflectedSource::SbufStrideTable: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                 break;
             case ReflectedSource::Unresolved:
                 if (const dyn_index::ReflectedChain* ch = dyn_index::reflected_chain(b.index_chain()); ch != nullptr) {
@@ -3889,7 +3889,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage || b.kind == ReflectedBindingKind::Uniform;
             lb.join.heap_index_parameter = static_cast<uint32_t>(pi); lb.join.heap_index_dword = dword;
             lb.join.heap_shift = b_heap_shift;
             if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
@@ -3943,7 +3943,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage || b.kind == ReflectedBindingKind::Uniform;
             lb.join.heap_index_parameter = jcb.pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(jcb.pi); lb.join.heap_index_source = jcb.from;
             lb.join.cb_table_slot = jcb.cb_table_slot;
             lb.join.heap_shift = b_heap_shift;
@@ -4028,7 +4028,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage || b.kind == ReflectedBindingKind::Uniform;
             lb.join.heap_index_source = jcb.from; lb.join.heap_shift = b_heap_shift;
             // S63 emits a non-power-of-two scale (s_mul_i32 * 24) as shift 0 plus that stride;
             // a power-of-two stride is the shift itself.
@@ -4106,7 +4106,6 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             if (const uint32_t chain = b.index_chain(); chain != 0 && dyn_index::enabled()) {
                 // Per-draw index chain (#2419): heap-indexed at the offset the chain evaluates to.
                 lb.join.index_chain = join_index_chain(rs, compute, chain, sampler_kind, stage_base);
-                dyn_index::note_join(lb.join.index_chain != 0);
                 if (lb.join.index_chain != 0) {
                     lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
                     reg = space = 0;
@@ -4186,7 +4185,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                               : d3d::DescriptorRangeType::Srv;
                     reg = space = 0;
                     lb.join.heap = is_sampler_heap ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-                    lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+                    lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage || b.kind == ReflectedBindingKind::Uniform;
                     lb.join.heap_index_source = d3d::HeapIndexSource::Constant; lb.join.heap_index_parameter = d3d::kNoIndex;
                     lb.join.heap_index_dword = slot_index;
                     lb.join.heap_shift = is_sampler_heap ? 4u : 5u;
@@ -4265,7 +4264,7 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                         reg = space = 0;
                         lb.join.table_parameter = static_cast<uint32_t>(pi);
                         lb.join.table_slot = slot_index;
-                        lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+                        lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage || b.kind == ReflectedBindingKind::Uniform;
                         is_outside_rs = true;
                     }
                     break;
@@ -4630,6 +4629,10 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                     case ReflectedSource::InlineSampler:
                 case ReflectedSource::CubeArrayLut: case ReflectedSource::SbufStrideTable: case ReflectedSource::TexBankLut: case ReflectedSource::TexBankSlot:
                     case ReflectedSource::Unresolved:
+                        if (const dyn_index::ReflectedChain* ch = dyn_index::reflected_chain(b.index_chain()); ch != nullptr) {
+                            for (const dyn_index::Insn& in : ch->program.insns) if (in.op == dyn_index::Op::Sgpr) note_sgpr(in.arg);
+                            for (const dyn_index::ReflectedCbvRef& c : ch->cbvs) note_sgpr(c.user_sgpr);
+                        }
                         break;
                 }
             };
@@ -4645,65 +4648,62 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             allow_covered_shift =
                 min_sgpr != UINT32_MAX && (min_sgpr >= kMeshUserDataBase || has_two_distinct_sgprs);
         }
-        if (!stage_ok && (had_uncovered_user_sgpr || allow_covered_shift) && explicit_base == 0 &&
+        auto count_chains = [](const std::vector<StageJoinedBinding>& list, uint32_t* joined_out) noexcept {
+            uint32_t failed = 0, ok_n = 0;
+            for (const StageJoinedBinding& sb : list)
+                if (sb.src != nullptr && sb.src->index_chain() != 0) (sb.lb.join.index_chain != 0 ? ok_n : failed)++;
+            if (joined_out != nullptr) *joined_out = ok_n;
+            return failed;
+        };
+        uint32_t base_joined_chains = 0;
+        const bool chain_shift_probe = stage_ok && dyn_index::enabled() && count_chains(stage_bindings, &base_joined_chains) > 0;
+        if (((!stage_ok && (had_uncovered_user_sgpr || allow_covered_shift)) || chain_shift_probe) && explicit_base == 0 &&
             is_non_compute_stage && has_rs_sgprs) {
-            bool found_exact = false;
-            bool found_fallback = false;
-            std::vector<StageJoinedBinding> best_bindings;
-            std::vector<StageJoinedBinding> best_ro_pack;
-            std::vector<StageJoinedBinding> best_st_spill;
+            bool found_exact = false, found_fallback = false;
+            uint32_t best_chains = base_joined_chains;
+            std::vector<StageJoinedBinding> best_bindings, best_ro_pack, best_st_spill;
             for (const uint32_t cand_base : collect_shifted_user_data_bases(rs, *st.reflection)) {
-                std::vector<StageJoinedBinding> cand_bindings;
-                std::vector<StageJoinedBinding> cand_ro_pack;
-                std::vector<StageJoinedBinding> cand_st_spill;
+                std::vector<StageJoinedBinding> cand_bindings, cand_ro_pack, cand_st_spill;
                 std::string cand_report;
                 bool cand_uncovered = false;
                 uint64_t cand_coercions = 0;
                 if (resolve_stage_bindings(rs, false, st, cand_base, options, &cand_bindings, &cand_ro_pack,
                                            &cand_st_spill, &cand_report, &cand_uncovered, &cand_coercions)) {
+                    uint32_t cand_chains = 0;
+                    const uint32_t cand_failed = count_chains(cand_bindings, &cand_chains);
+                    if (chain_shift_probe) {
+                        if (cand_coercions == 0 && cand_chains > best_chains) {
+                            best_bindings = std::move(cand_bindings); best_ro_pack = std::move(cand_ro_pack); best_st_spill = std::move(cand_st_spill);
+                            best_chains = cand_chains; found_exact = true;
+                            if (cand_failed == 0) break;
+                        }
+                        continue;
+                    }
                     if (cand_coercions == 0) {
-                        best_bindings = std::move(cand_bindings);
-                        best_ro_pack = std::move(cand_ro_pack);
-                        best_st_spill = std::move(cand_st_spill);
-                        found_exact = true;
-                        break;
+                        best_bindings = std::move(cand_bindings); best_ro_pack = std::move(cand_ro_pack); best_st_spill = std::move(cand_st_spill);
+                        found_exact = true; break;
                     }
                     if (had_uncovered_user_sgpr && !found_fallback) {
-                        best_bindings = std::move(cand_bindings);
-                        best_ro_pack = std::move(cand_ro_pack);
-                        best_st_spill = std::move(cand_st_spill);
+                        best_bindings = std::move(cand_bindings); best_ro_pack = std::move(cand_ro_pack); best_st_spill = std::move(cand_st_spill);
                         found_fallback = true;
                     }
                 }
             }
             if (found_exact || found_fallback) {
-                stage_bindings = std::move(best_bindings);
-                stage_ro_pack = std::move(best_ro_pack);
-                stage_st_spill = std::move(best_st_spill);
-                stage_report.clear();
-                stage_ok = true;
-                ++shifted_stages;
+                stage_bindings = std::move(best_bindings); stage_ro_pack = std::move(best_ro_pack); stage_st_spill = std::move(best_st_spill);
+                stage_report.clear(); stage_ok = true; ++shifted_stages;
             }
+        }
+        if (dyn_index::enabled()) {
+            for (const StageJoinedBinding& sb : stage_bindings)
+                if (sb.src != nullptr && sb.src->index_chain() != 0) dyn_index::note_join(sb.lb.join.index_chain != 0);
         }
 
         if (!stage_ok) {
             *report += stage_report;
             ok = false;
-            for (const StageJoinedBinding& sb : stage_bindings) {
-                if (sb.lane_scalar) {
-                    ++failed_lane_indexed;
-                }
-            }
-            for (const StageJoinedBinding& sb : stage_ro_pack) {
-                if (sb.lane_scalar) {
-                    ++failed_lane_indexed;
-                }
-            }
-            for (const StageJoinedBinding& sb : stage_st_spill) {
-                if (sb.lane_scalar) {
-                    ++failed_lane_indexed;
-                }
-            }
+            for (const auto* list : {&stage_bindings, &stage_ro_pack, &stage_st_spill})
+                for (const StageJoinedBinding& sb : *list) if (sb.lane_scalar) ++failed_lane_indexed;
             continue;
         }
 
@@ -4888,21 +4888,8 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
     }
     uint64_t lane_indexed = failed_lane_indexed;
-    for (const JoinedBinding& jb : joined) {
-        if (jb.lane_scalar) {
-            ++lane_indexed;
-        }
-    }
-    for (const JoinedBinding& jb : ro_pack_joined) {
-        if (jb.lane_scalar) {
-            ++lane_indexed;
-        }
-    }
-    for (const JoinedBinding& jb : st_spill_joined) {
-        if (jb.lane_scalar) {
-            ++lane_indexed;
-        }
-    }
+    for (const auto* list : {&joined, &ro_pack_joined, &st_spill_joined})
+        for (const JoinedBinding& jb : *list) if (jb.lane_scalar) ++lane_indexed;
     if (stats != nullptr) {
         stats->lane_indexed_bindings += lane_indexed;
     }
