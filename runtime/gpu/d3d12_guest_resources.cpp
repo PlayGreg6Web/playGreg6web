@@ -1649,23 +1649,36 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         src_size == tight_mip0_bytes && tight_mip0_bytes < console_linear_bytes;
     const bool single_linear_direct =
         subs.size() == 1u && (!is_tiled || tight_fallback) && !convert_norm16 && !convert_widen &&
-        (explicit_pitch == 0u || explicit_pitch == tight_row_bytes) && src_size == tight_mip0_bytes;
+        ((explicit_pitch == 0u && src_size == tight_mip0_bytes) ||
+         (explicit_pitch == tight_row_bytes && src_size >= tight_mip0_bytes));
     const bool single_console_linear_direct =
         !single_linear_direct && subs.size() == 1u && mips == 1u && layers == 1u && d == 1u &&
         !convert_norm16 && !convert_widen && src_size >= console_linear_bytes &&
         ((explicit_pitch != 0u && explicit_pitch == console_linear_pitch) ||
          (explicit_pitch == 0u && using_default_detile && tt.layout == gfx10::kConsoleLinearLayout &&
           whole_surface && tiled_bytes == console_linear_bytes));
-    const bool direct_2d_linear = (single_linear_direct || single_console_linear_direct) && d == 1u;
+    const bool single_strided_explicit_direct =
+        !single_linear_direct && !single_console_linear_direct && subs.size() == 1u && mips == 1u &&
+        layers == 1u && d == 1u && !convert_norm16 && !convert_widen &&
+        explicit_pitch > tight_row_bytes && (explicit_pitch % 256u) != 0u &&
+        src_size >= explicit_pitch * blocks_y;
+    const bool direct_2d_linear =
+        (single_linear_direct || single_console_linear_direct || single_strided_explicit_direct) && d == 1u;
     // G75 (#663, #2419): guard streaming hash-skip with dirty_slots.fraction_dirty() >= 0.75f.
     const bool streaming_eligible = in_window && !verify_marks && direct_2d_linear && blocks_y > kUploadBandRows;
     const bool skip_streaming_hash =
         streaming_eligible && tt.ever_uploaded && tt.streaming_full_frames >= 3u &&
         active_dirty.fraction_dirty() >= 0.75f;
+    // Wave 15: snapshot actively updated 2D linear surfaces (frame 0 included, both translated-window
+    // and native shared-view paths, and even under skip_streaming_hash) into pooled sync_scratch so
+    // async CPU decoders (Bink2) cannot tear across 64-row bands or 64 KiB window slots between hash and emit.
     const bool streaming_async_race_guard =
-        streaming_eligible && !skip_streaming_hash && tt.streaming_full_frames > 0u &&
-        active_dirty.fraction_dirty() >= 0.25f;
-    const uint64_t direct_row_stride = single_console_linear_direct ? console_linear_pitch : tight_row_bytes;
+        direct_2d_linear && blocks_y > kUploadBandRows && !verify_marks &&
+        (in_window ? (active_dirty.fraction_dirty() >= 0.25f) : (view && view->held()));
+    const uint64_t direct_row_stride = single_console_linear_direct
+        ? console_linear_pitch
+        : (single_strided_explicit_direct ? explicit_pitch : tight_row_bytes);
+    const uint64_t direct_surface_bytes = direct_row_stride * blocks_y;
     const uint32_t direct_num_bands = (blocks_y + kUploadBandRows - 1u) / kUploadBandRows;
     const bool can_partial_bands =
         in_window && !verify_marks && !skip_streaming_hash && !streaming_async_race_guard && direct_2d_linear &&
@@ -1681,9 +1694,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     auto clear_host_evicted_if_zero = [&]() {
         if (tt.host_evicted) {
             std::unique_lock<std::shared_mutex> lock(tracked_textures_mutex_);
-            if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
-                it->second.host_evicted = false;
-            }
+            if (auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) it->second.host_evicted = false;
         }
         note_window_checked();
     };
@@ -1692,9 +1703,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     uint64_t hash = 0;
     uint64_t scanned_bytes = 0;
     bool partial_unchanged = false;
-    const size_t inspect_bytes = single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
-    // Wave 14: snapshot actively streaming linear video planes (contiguous or split-window) into
-    // sync_scratch before band hashing so hash + emit observe identical bytes (eliminates Bink2 async tear).
+    const size_t inspect_bytes = direct_2d_linear ? static_cast<size_t>(direct_surface_bytes) : src_size;
     if (streaming_async_race_guard && inspect_bytes != 0u) {
         if (split_window_in_place) {
             uint8_t* snap = sync_scratch.ensure(inspect_bytes);
@@ -1735,40 +1744,20 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 cpu_va, blocks_y, kUploadBandRows, direct_row_stride,
                 can_partial_bands ? &tt.subresource_bands[0] : nullptr,
                 can_partial_bands ? &dirty_band_mask : nullptr, !tt.ever_uploaded, &direct_bands);
-            if (!probe.any_readable) {
-                return false;
-            }
-            if (!tt.ever_uploaded && probe.all_zero) {
-                clear_host_evicted_if_zero();
-                return false;
-            }
+            if (!probe.any_readable) return false;
+            if (!tt.ever_uploaded && probe.all_zero) { clear_host_evicted_if_zero(); return false; }
             scanned_bytes = probe.scanned_bytes;
-            if (can_partial_bands && !probe.any_band_changed) {
-                partial_unchanged = true;
-            } else {
-                hash = probe.surface_hash;
-            }
+            if (can_partial_bands && !probe.any_band_changed) partial_unchanged = true;
+            else hash = probe.surface_hash;
         } else {
-            const size_t inspect_bytes =
-                single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
             const auto probe = texture_band_upload::inspect_split_window_surface(cpu_va, inspect_bytes, true);
-            if (!probe.any_readable) {
-                return false;
-            }
-            if (!tt.ever_uploaded && probe.all_zero) {
-                clear_host_evicted_if_zero();
-                return false;
-            }
+            if (!probe.any_readable) return false;
+            if (!tt.ever_uploaded && probe.all_zero) { clear_host_evicted_if_zero(); return false; }
             scanned_bytes = probe.scanned_bytes;
             hash = probe.hash;
         }
     } else {
-        const size_t initial_zero_bytes =
-            single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
-        if (!tt.ever_uploaded && all_zero_bytes(src_data, initial_zero_bytes)) {
-            clear_host_evicted_if_zero();
-            return false;
-        }
+        if (!tt.ever_uploaded && all_zero_bytes(src_data, inspect_bytes)) { clear_host_evicted_if_zero(); return false; }
         if (skip_streaming_hash) {
             // Streaming fast path: skip content_hash() and emit full surface directly.
         } else if (direct_2d_linear && blocks_y > kUploadBandRows) {
@@ -1777,17 +1766,11 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                 can_partial_bands ? &tt.subresource_bands[0] : nullptr,
                 can_partial_bands ? &dirty_band_mask : nullptr, &direct_bands);
             scanned_bytes = bres.scanned_bytes;
-            if (can_partial_bands && !bres.any_band_changed) {
-                partial_unchanged = true;
-            } else {
-                hash = bres.surface_hash;
-            }
-        } else if (single_console_linear_direct) {
-            hash = content_hash(src_data, static_cast<size_t>(console_linear_bytes));
-            scanned_bytes = console_linear_bytes;
+            if (can_partial_bands && !bres.any_band_changed) partial_unchanged = true;
+            else hash = bres.surface_hash;
         } else {
-            hash = content_hash(src_data, src_size);
-            scanned_bytes = src_size;
+            hash = content_hash(src_data, inspect_bytes);
+            scanned_bytes = inspect_bytes;
         }
     }
 
@@ -1898,38 +1881,51 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             held_floor = bridge::held_mip_floor(cur.subresource_hashes, mips, layers, cur.streamable);
         }
         if (should_emit && host_floor_now == 0u) {
-            texture_band_upload::LinearEmitDesc emit_desc{};
-            emit_desc.resource_id = resource_id;
-            emit_desc.mip_level = 0u;
-            emit_desc.array_slice = 0u;
-            emit_desc.copy_w = blocks_x * l.block_width;
-            emit_desc.copy_h = blocks_y * l.block_height;
-            emit_desc.copy_d = 1u;
-            emit_desc.rows = blocks_y;
-            emit_desc.block_height = l.block_height;
-            emit_desc.row_pitch = static_cast<uint32_t>(single_console_linear_direct ? console_linear_pitch : aligned_row_pitch);
-            emit_desc.src_row_bytes = static_cast<uint32_t>(tight_row_bytes);
-            emit_desc.needs_row_pad = !single_console_linear_direct && aligned_row_pitch != tight_row_bytes;
-            emit_desc.band_is_z = false;
-            const size_t emit_src_size =
-                single_console_linear_direct ? static_cast<size_t>(console_linear_bytes) : src_size;
             uint64_t split_copied_bytes = 0;
-            for (const DirtyBandRun& run : runs) {
-                const texture_band_upload::EmitResult em =
-                    split_window_in_place
-                        ? texture_band_upload::emit_split_window_linear_run(encoder, emit_desc, cpu_va, run.first,
-                                                                            run.count, pad_scratch, &split_copied_bytes)
-                        : texture_band_upload::emit_linear_run(encoder, emit_desc, src_data, emit_src_size, run.first,
-                                                               run.count, pad_scratch);
-                if (em.runs_emitted != 0) {
-                    count_work(Work::TextureUploads);
-                    note_upload(em.total_bytes);
-                    note_texture_upload();
+            if (single_strided_explicit_direct) {
+                const size_t pad_tail = static_cast<size_t>(aligned_row_pitch - tight_row_bytes);
+                for (const DirtyBandRun& run : runs) {
+                    const size_t dst_bytes = size_t{run.count} * static_cast<size_t>(aligned_row_pitch);
+                    const size_t src_bytes = size_t{run.count} * static_cast<size_t>(explicit_pitch);
+                    uint8_t* buf = pad_scratch.ensure(std::max(dst_bytes, src_bytes));
+                    if (split_window_in_place) {
+                        streamed_residency::PartialReadResult pr{};
+                        streamed_residency::read_guest_partial_best_effort(cpu_va + uint64_t{run.first} * explicit_pitch, buf, src_bytes, &pr);
+                        split_copied_bytes += src_bytes;
+                        const auto repack_row = [&](size_t r) {
+                            uint8_t* dst = buf + r * static_cast<size_t>(aligned_row_pitch);
+                            std::memmove(dst, buf + r * static_cast<size_t>(explicit_pitch), static_cast<size_t>(tight_row_bytes));
+                            if (pad_tail != 0) std::memset(dst + tight_row_bytes, 0, pad_tail);
+                        };
+                        if (aligned_row_pitch >= explicit_pitch) { for (size_t r = run.count; r-- > 0;) repack_row(r); }
+                        else { for (size_t r = 0; r < run.count; ++r) repack_row(r); }
+                    } else {
+                        const uint8_t* base = src_data + size_t{run.first} * static_cast<size_t>(explicit_pitch);
+                        for (size_t r = 0; r < run.count; ++r) {
+                            uint8_t* dst = buf + r * static_cast<size_t>(aligned_row_pitch);
+                            std::memcpy(dst, base + r * static_cast<size_t>(explicit_pitch), static_cast<size_t>(tight_row_bytes));
+                            if (pad_tail != 0) std::memset(dst + tight_row_bytes, 0, pad_tail);
+                        }
+                    }
+                    encoder.write_texture(resource_id, 0u, 0u, run.first * l.block_height, 0u, blocks_x * l.block_width,
+                                          run.count * l.block_height, 1u, static_cast<uint32_t>(aligned_row_pitch),
+                                          run.count, buf, static_cast<uint32_t>(dst_bytes));
+                    count_work(Work::TextureUploads); note_upload(dst_bytes); note_texture_upload();
+                }
+            } else {
+                texture_band_upload::LinearEmitDesc emit_desc{
+                    resource_id, 0u, 0u, blocks_x * l.block_width, blocks_y * l.block_height, 1u, blocks_y,
+                    l.block_height, static_cast<uint32_t>(single_console_linear_direct ? console_linear_pitch : aligned_row_pitch),
+                    static_cast<uint32_t>(tight_row_bytes), !single_console_linear_direct && aligned_row_pitch != tight_row_bytes, false};
+                const size_t emit_src_size = static_cast<size_t>(direct_surface_bytes);
+                for (const DirtyBandRun& run : runs) {
+                    const texture_band_upload::EmitResult em = split_window_in_place
+                        ? texture_band_upload::emit_split_window_linear_run(encoder, emit_desc, cpu_va, run.first, run.count, pad_scratch, &split_copied_bytes)
+                        : texture_band_upload::emit_linear_run(encoder, emit_desc, src_data, emit_src_size, run.first, run.count, pad_scratch);
+                    if (em.runs_emitted != 0) { count_work(Work::TextureUploads); note_upload(em.total_bytes); note_texture_upload(); }
                 }
             }
-            if (split_copied_bytes != 0) {
-                texture_budget().note_sync_copy(split_copied_bytes);
-            }
+            if (split_copied_bytes != 0) texture_budget().note_sync_copy(split_copied_bytes);
         }
         view.reset();
         bridge_->set_resident_mip_floor(resource_id, held_floor);
@@ -2059,7 +2055,7 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             if (convert_norm16 || convert_widen) {
                 linear_src = src_data + static_cast<size_t>(slice_off);
                 linear_src_pitch = copy_src_stride;
-            } else if (row_pitch == copy_src_stride) {
+            } else if (row_pitch == copy_src_stride && slice_off + row_pitch * by * md <= src_size) {
                 st.borrowed = src_data + static_cast<size_t>(slice_off);
                 st.borrowed_size = static_cast<size_t>(row_pitch * by * md);
             } else if (single_linear_direct) {
@@ -3025,9 +3021,13 @@ void set_flush_crosscheck_every(uint32_t n) {
     g_crosscheck_every.store(n == 0 ? 1u : n, std::memory_order_relaxed);
 }
 
-void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch) {
+void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch,
+                               FlushChunkFn chunk_flush, void* chunk_flush_ctx) {
     os::lock_with_span(flush_mutex_, os::SpanKind::D3dLock);
     std::lock_guard<std::mutex> flush_lock(flush_mutex_, std::adopt_lock);
+    auto maybe_flush_chunk = [&]() {
+        if (chunk_flush != nullptr && encoder.size() >= (size_t{8} << 20)) chunk_flush(chunk_flush_ctx, encoder);
+    };
     // Odd while a flush runs: bumped before any write mark is taken and again when it ends.
     flush_epoch_.fetch_add(1, std::memory_order_acq_rel);
     struct FlushEpochEnd {
@@ -3482,6 +3482,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                                                                 std::chrono::steady_clock::now() - buffers_t0)
                                                                 .count()));
     }
+    maybe_flush_chunk();
     // G68 / R14 Fix 3 (#663, #2419): propagate the same submission MarkPass's exact dirty 64 KiB
     // slots to tracked window textures so textures sharing a slot with buffers never lose marks
     // and only re-hash bands overlapping those exact dirty slots.
@@ -3718,6 +3719,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                                                                  std::chrono::steady_clock::now() - uniforms_t0)
                                                                  .count()));
     }
+    maybe_flush_chunk();
     // Relocated storage buffers (G51): refresh any relocated range whose guest bytes changed.
     {
         std::unique_lock<std::mutex> lock(storage_relocation_mutex_);
@@ -4115,6 +4117,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             reloc_home_stats::global().note_dirty_upload(job.upload_bytes);
         }
     }
+    maybe_flush_chunk();
     // Relocated index / vertex buffers (G58): re-upload ring buffers the title wrote since.
     {
         std::lock_guard<std::mutex> lock(ia_relocation_mutex_);

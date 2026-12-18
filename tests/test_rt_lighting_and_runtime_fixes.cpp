@@ -35,6 +35,7 @@
 #include "gpu/texture_budget.h"
 #include "gpu/texture_sync_scratch.h"
 #include "guest/com_bridge.h"
+#include "os/host_memory.h"
 #include "os/vmem.h"
 
 namespace {
@@ -1288,6 +1289,350 @@ void test_wave14_address_texture_cache_cap_and_cold_storage_reclaim() {
     com::set_guest_memory(nullptr);
 }
 
+// 9a. Wave 15 Track B: Bink2 half-res 960x540 R8_UNORM tight (960) & strided non-256 (992 / 2112)
+//     explicit linear pitches under kConsoleLinearLayout 0x100 + TexBank view_existing T# pitch sync.
+void test_wave15_bink2_non256_linear_pitch_and_race_guard() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+    namespace gfx10 = playgta6::gpu::gfx10;
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    gpu::texture_budget().reset();
+
+    auto decode_wts = [](const gpu::CommandEncoder& enc, uint32_t tex_id,
+                         std::vector<GpuWriteTexturePayload>* hdrs,
+                         std::vector<std::vector<uint8_t>>* payloads) {
+        hdrs->clear();
+        payloads->clear();
+        const uint8_t* raw = enc.data();
+        const size_t total = enc.size();
+        size_t pos = 0;
+        while (pos + sizeof(GpuPacketHeader) <= total) {
+            GpuPacketHeader ph{};
+            std::memcpy(&ph, raw + pos, sizeof(ph));
+            const size_t next = pos + sizeof(GpuPacketHeader) + ph.payload_bytes;
+            if (next > total) break;
+            if (ph.opcode == static_cast<uint16_t>(GpuOpcode::WriteTexture) &&
+                ph.payload_bytes >= sizeof(GpuWriteTexturePayload)) {
+                GpuWriteTexturePayload wt{};
+                std::memcpy(&wt, raw + pos + sizeof(GpuPacketHeader), sizeof(wt));
+                if (wt.texture_id == tex_id) {
+                    hdrs->push_back(wt);
+                    const uint8_t* bytes = raw + pos + sizeof(GpuPacketHeader) + sizeof(wt);
+                    payloads->emplace_back(bytes, bytes + (ph.payload_bytes - sizeof(wt)));
+                }
+            }
+            pos = next;
+        }
+    };
+
+    {
+        dg::DeviceOptions opts{};
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        dev->initialize_guest_payload();
+
+        constexpr uint32_t kDxgiR8Unorm = 61u;
+        std::vector<GpuWriteTexturePayload> hdrs;
+        std::vector<std::vector<uint8_t>> payloads;
+
+        // A) 960x540 R8_UNORM Bink2 chroma plane with tight pitch 960 followed by 0xEE poison (no 6.25% bar).
+        constexpr uint32_t kCW = 960u, kCH = 540u, kCAligned = 1024u;
+        const size_t tight_bytes = size_t{kCW} * kCH;
+        const size_t pad_poison = size_t{kCAligned} * kCH - tight_bytes;
+        const uint64_t mem_c = com::guest_alloc(tight_bytes + pad_poison);
+        CHECK(mem_c != 0);
+        std::vector<uint8_t> chroma(tight_bytes);
+        for (uint32_t y = 0; y < kCH; ++y) {
+            std::memset(chroma.data() + size_t{y} * kCW, static_cast<uint8_t>(0x80u ^ (y & 0x3Fu)), kCW);
+            chroma[size_t{y} * kCW + (kCW - 1u)] = static_cast<uint8_t>((y * 3u) & 0xFFu);
+        }
+        std::vector<uint8_t> poison(pad_poison, 0xEEu);
+        CHECK(com::write_guest(mem_c, chroma.data(), chroma.size()));
+        CHECK(com::write_guest(mem_c + tight_bytes, poison.data(), poison.size()));
+
+        const uint32_t tid_tight = dev->ensure_address_texture(
+            mem_c, kDxgiR8Unorm, kCW, kCH, 1u, 1u, gfx10::kConsoleLinearLayout,
+            GpuTextureDimension::Dim2D, false, false, /*explicit_row_pitch=*/kCW);
+        CHECK(tid_tight != 0u);
+        gpu::CommandEncoder enc_c;
+        CHECK(dev->sync_bound_texture_memory(tid_tight, enc_c));
+        decode_wts(enc_c, tid_tight, &hdrs, &payloads);
+        uint32_t rows_c = 0;
+        bool exact_c = !hdrs.empty();
+        for (size_t i = 0; i < hdrs.size(); ++i) {
+            const auto& wt = hdrs[i];
+            if (wt.width != kCW || wt.bytes_per_row != kCAligned || wt.origin_y != rows_c) exact_c = false;
+            for (uint32_t r = 0; r < wt.height; ++r) {
+                const uint8_t* got = payloads[i].data() + size_t{r} * kCAligned;
+                const uint8_t* exp = chroma.data() + size_t{wt.origin_y + r} * kCW;
+                if (std::memcmp(got, exp, kCW) != 0) exact_c = false;
+                for (uint32_t x = kCW; x < kCAligned; ++x) if (got[x] != 0u) exact_c = false;
+            }
+            rows_c += wt.height;
+        }
+        CHECK(rows_c == kCH && exact_c);
+
+        // B1) 960x540 R8_UNORM with 64B-aligned non-256 pitch 992 (tight < pitch < aligned 1024):
+        //     takes direct strided path, repacks active [0..960), zero-pads [960..1024), and updates dirty bands.
+        constexpr uint32_t kPitch992 = 992u;
+        const uint64_t mem_992 = com::guest_alloc(size_t{kPitch992} * kCH);
+        CHECK(mem_992 != 0);
+        std::vector<uint8_t> buf992(size_t{kPitch992} * kCH, 0xA5u);
+        for (uint32_t y = 0; y < kCH; ++y) {
+            for (uint32_t x = 0; x < kCW; ++x) {
+                buf992[size_t{y} * kPitch992 + x] = static_cast<uint8_t>(((y * 5u + x) & 0xFEu) | 1u);
+            }
+        }
+        CHECK(com::write_guest(mem_992, buf992.data(), buf992.size()));
+        const uint32_t tid_992 = dev->ensure_address_texture(
+            mem_992, kDxgiR8Unorm, kCW, kCH, 1u, 1u, gfx10::kConsoleLinearLayout,
+            GpuTextureDimension::Dim2D, false, false, /*explicit_row_pitch=*/kPitch992);
+        CHECK(tid_992 != 0u);
+        gpu::CommandEncoder enc_992;
+        CHECK(dev->sync_bound_texture_memory(tid_992, enc_992));
+        decode_wts(enc_992, tid_992, &hdrs, &payloads);
+        uint32_t rows_992 = 0;
+        bool exact_992 = !hdrs.empty();
+        for (size_t i = 0; i < hdrs.size(); ++i) {
+            const auto& wt = hdrs[i];
+            if (wt.width != kCW || wt.bytes_per_row != kCAligned) exact_992 = false;
+            for (uint32_t r = 0; r < wt.height; ++r) {
+                const uint8_t* got = payloads[i].data() + size_t{r} * kCAligned;
+                const uint8_t* exp = buf992.data() + size_t{wt.origin_y + r} * kPitch992;
+                if (std::memcmp(got, exp, kCW) != 0) exact_992 = false;
+                for (uint32_t x = kCW; x < kCAligned; ++x) if (got[x] != 0u) exact_992 = false;
+            }
+            rows_992 += wt.height;
+        }
+        CHECK(rows_992 == kCH && exact_992);
+
+        // Mutate a single row (row 100, inside band 1 [64..128)) and verify incremental dirty-band re-upload.
+        std::memset(buf992.data() + size_t{100u} * kPitch992, 0x42u, kCW);
+        CHECK(com::write_guest(mem_992 + size_t{100u} * kPitch992, buf992.data() + size_t{100u} * kPitch992, kCW));
+        gpu::CommandEncoder enc_992_upd;
+        CHECK(dev->sync_bound_texture_memory(tid_992, enc_992_upd));
+        decode_wts(enc_992_upd, tid_992, &hdrs, &payloads);
+        CHECK(hdrs.size() == 1u && hdrs[0].origin_y == 64u && hdrs[0].height == 64u);
+        if (hdrs.size() == 1u && hdrs[0].height == 64u) {
+            const uint8_t* row100 = payloads[0].data() + size_t{100u - 64u} * kCAligned;
+            CHECK(row100[0] == 0x42u && row100[kCW - 1u] == 0x42u && row100[kCW] == 0u);
+        }
+
+        // B2) 1920x128 R8_UNORM with non-256 pitch 2112 > aligned_row_pitch 2048.
+        constexpr uint32_t kYW = 1920u, kYH = 128u, kYAligned = 2048u, kPitch2112 = 2112u;
+        const uint64_t mem_2112 = com::guest_alloc(size_t{kPitch2112} * kYH);
+        CHECK(mem_2112 != 0);
+        std::vector<uint8_t> buf2112(size_t{kPitch2112} * kYH, 0xCCu);
+        for (uint32_t y = 0; y < kYH; ++y) {
+            std::memset(buf2112.data() + size_t{y} * kPitch2112, static_cast<uint8_t>((y + 17u) & 0xFFu), kYW);
+        }
+        CHECK(com::write_guest(mem_2112, buf2112.data(), buf2112.size()));
+        const uint32_t tid_2112 = dev->ensure_address_texture(
+            mem_2112, kDxgiR8Unorm, kYW, kYH, 1u, 1u, gfx10::kConsoleLinearLayout,
+            GpuTextureDimension::Dim2D, false, false, /*explicit_row_pitch=*/kPitch2112);
+        CHECK(tid_2112 != 0u);
+        gpu::CommandEncoder enc_2112;
+        CHECK(dev->sync_bound_texture_memory(tid_2112, enc_2112));
+        decode_wts(enc_2112, tid_2112, &hdrs, &payloads);
+        uint32_t rows_2112 = 0;
+        bool exact_2112 = !hdrs.empty();
+        for (size_t i = 0; i < hdrs.size(); ++i) {
+            const auto& wt = hdrs[i];
+            if (wt.width != kYW || wt.bytes_per_row != kYAligned) exact_2112 = false;
+            for (uint32_t r = 0; r < wt.height; ++r) {
+                const uint8_t* got = payloads[i].data() + size_t{r} * kYAligned;
+                const uint8_t* exp = buf2112.data() + size_t{wt.origin_y + r} * kPitch2112;
+                if (std::memcmp(got, exp, kYW) != 0) exact_2112 = false;
+                for (uint32_t x = kYW; x < kYAligned; ++x) if (got[x] != 0u) exact_2112 = false;
+            }
+            rows_2112 += wt.height;
+        }
+        CHECK(rows_2112 == kYH && exact_2112);
+
+        // C) TexBank view_existing() extracts GFX10.3 linear T# WORD4 pitch onto an existing 0x100 texture.
+        const uint32_t tid_tb = dev->ensure_address_texture(
+            mem_c, kDxgiR8Unorm, kCW, kCH, 1u, 1u, gfx10::kConsoleLinearLayout,
+            GpuTextureDimension::Dim2D, false, false, /*explicit_row_pitch=*/0u);
+        CHECK(tid_tb != 0u);
+        dg::TrackedTexture tinfo{};
+        CHECK(dev->tracked_texture_info(tid_tb, &tinfo) && tinfo.explicit_row_pitch == 0u);
+        const uint64_t heap_va = com::guest_alloc(4096u);
+        CHECK(heap_va != 0);
+        d3d::DescriptorHeapDesc hd{};
+        hd.type = d3d::DescriptorHeapType::CbvSrvUav;
+        hd.num_descriptors = 4u;
+        hd.flags = 1u;
+        hd.cpu_address = heap_va;
+        d3d::DescriptorHeap* srv_heap = nullptr;
+        CHECK(dev->heaps().create_heap(hd, &srv_heap) == d3d::Status::Ok && srv_heap != nullptr);
+        gfx10::HardwareFormat hwf{};
+        CHECK(gfx10::hardware_format(kDxgiR8Unorm, &hwf));
+        gfx10::ImageResource tsharp{};
+        tsharp.base = mem_c;
+        tsharp.format = hwf.format;
+        tsharp.dst_sel = hwf.swizzle;
+        tsharp.width = kCW;
+        tsharp.height = kCH;
+        tsharp.sw_mode = 0u;
+        tsharp.type = gfx10::ImageType::Tex2D;
+        tsharp.depth = kCW;  // WORD4[13:0] = 959 -> pitch 960 texels
+        uint32_t words[8] = {};
+        gfx10::encode(tsharp, words);
+        CHECK(com::write_guest(heap_va, words, sizeof(words)));
+        const d3d::DescriptorSlotSource* slot_src = dev->state_bridge().options().slot_source;
+        CHECK(slot_src != nullptr);
+        if (slot_src != nullptr) {
+            const d3d::ViewDescriptor vd = slot_src->view_existing(*srv_heap, 0u, d3d::DescriptorRangeType::Srv);
+            CHECK(vd.resource_id != 0u);
+            CHECK(dev->tracked_texture_info(vd.resource_id, &tinfo) && tinfo.explicit_row_pitch == kCW);
+        }
+        dev->heaps().destroy_heap(srv_heap);
+        com::guest_free(heap_va);
+        com::guest_free(mem_2112);
+        com::guest_free(mem_992);
+        com::guest_free(mem_c);
+    }
+
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
+// 9b. Wave 15 Track B: CommandEncoder burst-trim, tail shrink-to-fit, 1.5x large growth,
+//     and CommandList Close/Reset immediate burst reclamation (cuts 1.04 GiB cmd_encoders RAM).
+void test_wave15_cmd_encoder_burst_trim_and_tail_shrink() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    constexpr size_t kKiB = 1024u;
+    constexpr size_t kMiB = 1024u * 1024u;
+    const auto owner_bytes = []() { return os::host_memory_owner_bytes(os::HostOwner::kCmdEncoders); };
+    const uint64_t base_bytes = owner_bytes();
+
+    // A) clear_and_trim_burst keeps <= 2 MiB steady-state zero-alloc, but trims > 2 MiB bursts immediately.
+    {
+        gpu::CommandEncoder enc;
+        const std::vector<uint8_t> steady(100u * kKiB, 0x33u);
+        enc.append_raw(steady.data(), steady.size());
+        const size_t steady_cap = enc.capacity();
+        const uint8_t* steady_ptr = enc.data();
+        CHECK(steady_cap == 128u * kKiB);
+        for (int i = 0; i < 16; ++i) {
+            enc.clear_and_trim_burst(64u * kKiB, 2u * kMiB, 256u * kKiB);
+            CHECK(enc.empty() && enc.capacity() == steady_cap && enc.data() == steady_ptr);
+            enc.append_raw(steady.data(), steady.size());
+        }
+        // Spike to 16 MiB with 10 MiB used -> single clear_and_trim_burst trims immediately to 256 KiB!
+        enc.reserve(16u * kMiB);
+        CHECK(enc.capacity() == 16u * kMiB);
+        const std::vector<uint8_t> burst(10u * kMiB, 0x5Au);
+        enc.append_raw(burst.data(), burst.size());
+        enc.clear_and_trim_burst(64u * kKiB, 2u * kMiB, 256u * kKiB);
+        CHECK(enc.empty() && enc.capacity() == 256u * kKiB);
+        CHECK(owner_bytes() == base_bytes + 256u * kKiB);
+
+        // Spike to 8 MiB with small usage (<= 64 KiB) -> trims immediately down to 64 KiB floor.
+        enc.reserve(8u * kMiB);
+        enc.append_raw(steady.data(), 16u * kKiB);
+        enc.clear_and_trim_burst(64u * kKiB, 2u * kMiB, 256u * kKiB);
+        CHECK(enc.empty() && enc.capacity() == 64u * kKiB);
+    }
+    CHECK(owner_bytes() == base_bytes);
+
+    // B) shrink_tail_to_fit preserves 100% of recorded payload while freeing wasted doubling tail.
+    {
+        gpu::CommandEncoder enc;
+        enc.reserve(8u * kMiB);
+        std::vector<uint8_t> pattern(2500u * kKiB);
+        for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+        enc.append_raw(pattern.data(), pattern.size());
+        CHECK(enc.capacity() == 8u * kMiB);
+        enc.shrink_tail_to_fit(256u * kKiB);
+        CHECK(enc.size() == pattern.size());
+        CHECK(enc.capacity() == ((pattern.size() + 4095u) & ~size_t{4095u}));
+        CHECK(std::memcmp(enc.data(), pattern.data(), pattern.size()) == 0);
+        CHECK(owner_bytes() == base_bytes + enc.capacity());
+    }
+    CHECK(owner_bytes() == base_bytes);
+
+    // C) Large growth (> 16 MiB) uses 1.5x aligned to 4 MiB instead of 2x power-of-two doubling.
+    {
+        gpu::CommandEncoder enc;
+        enc.reserve(16u * kMiB);
+        CHECK(enc.capacity() == 16u * kMiB);
+        enc.reserve(16u * kMiB + 1u);
+        CHECK(enc.capacity() == 24u * kMiB);  // 1.5x of 16 MiB, NOT 32 MiB!
+        enc.reserve(24u * kMiB + 1u);
+        CHECK(enc.capacity() == 36u * kMiB);  // 1.5x of 24 MiB, NOT 64 MiB!
+    }
+    CHECK(owner_bytes() == base_bytes);
+
+    // D) Real CommandList: Close() trims excess tail safely for re-execution, and first Reset() trims > 2 MiB burst to <= 256 KiB.
+    {
+        os::VirtualMemoryArena arena;
+        com::reset_com_bridge();
+        com::set_guest_memory(&arena);
+        gpu::texture_budget().reset();
+
+        {
+            dg::DeviceOptions opts{};
+            std::vector<uint8_t> captured;
+            opts.sink = [&](const uint8_t* p, size_t n) { captured.insert(captured.end(), p, p + n); };
+            auto dev = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+            dev->initialize_guest_payload();
+
+            dg::GuestResourceDesc bdesc{};
+            bdesc.Dimension = dg::ResourceDimension::Buffer;
+            bdesc.Width = 4096u;
+            bdesc.Height = 1u;
+            bdesc.DepthOrArraySize = 1u;
+            bdesc.MipLevels = 1u;
+            bdesc.SampleCount = 1u;
+            bdesc.Layout = 1u;
+            dg::Resource::Placement place{};
+            place.heap.Type = dg::HeapType::Default;
+            auto src_buf = com::create_object<dg::Resource>(com::implements(dg::kID3D12Resource),
+                                                            dev, bdesc, place, 0u);
+            auto dst_buf = com::create_object<dg::Resource>(com::implements(dg::kID3D12Resource),
+                                                            dev, bdesc, place, 0u);
+            CHECK(src_buf && src_buf->initialize() && dst_buf && dst_buf->initialize());
+
+            auto cmd_list = com::create_object<dg::CommandList>(com::implements(dg::kID3D12GraphicsCommandList),
+                                                                dev, 0u);
+            CHECK(cmd_list);
+            const auto src_arg = com::InterfaceArg<dg::IResourceHost>::resolve(src_buf->interface_pointer(dg::kID3D12Resource));
+            const auto dst_arg = com::InterfaceArg<dg::IResourceHost>::resolve(dst_buf->interface_pointer(dg::kID3D12Resource));
+            CHECK(src_arg && dst_arg);
+
+            // Record ~2.1 MiB of copies -> capacity grows to 4 MiB, leaving ~1.9 MiB unused tail.
+            cmd_list->reset(nullptr);
+            for (int i = 0; i < 60000; ++i) {
+                cmd_list->CopyBufferRegion(dst_arg, 0, src_arg, 0, 64);
+            }
+            const size_t open_cap = cmd_list->encoder().capacity();
+            const size_t open_sz = cmd_list->encoder().size();
+            CHECK(open_sz > 2u * kMiB && open_cap >= 4u * kMiB);
+            std::vector<uint8_t> expected_bytes(cmd_list->encoder().data(), cmd_list->encoder().data() + open_sz);
+            CHECK(cmd_list->Close() == dg::kSOk);
+            // Close() trimmed the >= 1 MiB wasted tail while preserving every single recorded byte!
+            CHECK(cmd_list->encoder().size() == open_sz);
+            CHECK(cmd_list->encoder().capacity() < open_cap);
+            CHECK(std::memcmp(cmd_list->encoder().data(), expected_bytes.data(), open_sz) == 0);
+            // First Reset() immediately reclaims > 2 MiB burst down to <= 256 KiB (not waiting for a 2nd reset!).
+            cmd_list->reset(nullptr);
+            CHECK(cmd_list->encoder().empty() && cmd_list->encoder().capacity() <= 256u * kKiB);
+            CHECK(cmd_list->Close() == dg::kSOk);
+        }
+
+        com::reset_com_bridge();
+        com::set_guest_memory(nullptr);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1306,6 +1651,8 @@ int main() {
     test_wave14_bink2_linear_pitch_and_streaming_guard();
     test_wave14_rt_arena_lazy_slab_accounting();
     test_wave14_address_texture_cache_cap_and_cold_storage_reclaim();
+    test_wave15_bink2_non256_linear_pitch_and_race_guard();
+    test_wave15_cmd_encoder_burst_trim_and_tail_shrink();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
