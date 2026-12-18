@@ -1481,11 +1481,11 @@ pub(super) fn pack_over_limit_readonly_buffers(
     // (`binding_pack_ro_direct`) can bind large views directly without copies. On high-load
     // compute stages (>64 RO-SB loads, e.g. deferred lighting ubershaders with 300-700+ loads),
     // inlining a 13-15-way switch at every call site causes DXC to take 180s+ and >8 GiB RAM;
-    // keeping the hottest `(avail_slots - 3)` RO-SBs statically direct and reserving 3 dynamic
-    // `pg6_ro_direct_*` alternates for the remaining cold packed slots cuts DXC compile time >40x
-    // while still binding giant cold views without copy/truncation (#3380).
+    // keeping the hottest `(avail_slots - 5)` RO-SBs statically direct and reserving 5 dynamic
+    // `pg6_ro_direct_*` alternates (each shared per `buffer_id`) for the remaining cold packed
+    // slots keeps the switch compact while eliminating >4 MiB spills on scene dispatches (#3380).
     const RO_PACK_HOT_DIRECT_LOAD_THRESHOLD: usize = 64;
-    const RO_PACK_HOT_DIRECT_DYN_SLOTS: usize = 3;
+    const RO_PACK_HOT_DIRECT_DYN_SLOTS: usize = 5;
     let all_sb = need_sb_pack > 0
         && module.entry_points.len() == 1
         && module.entry_points[0].stage == naga::ShaderStage::Compute;

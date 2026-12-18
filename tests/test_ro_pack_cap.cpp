@@ -151,9 +151,14 @@ void test_uncapped_reads_match() {
     ro_pack::MegaBufferPool capped_pool(base);
     CHECK(!capped_pool.allocate_slice(plan.total_bytes, alloc, create, nullptr).valid());
     ro_pack::MegaBufferPool pool(ro_pack::effective_pool_config(base));
+    CHECK(pool.config().max_total_bytes == ro_pack::kUncappedSetBytes);
     const ro_pack::Slice slice_ref = pool.allocate_slice(plan.total_bytes, alloc, create, nullptr);
     CHECK(slice_ref.valid());
     CHECK(slice_ref.byte_size >= plan.total_bytes);
+    // Even after smaller slices populate the pool, a full kUncappedSetBytes (128 MiB) set still fits.
+    const ro_pack::Slice max_slice = pool.allocate_slice(ro_pack::kUncappedSetBytes, alloc, create, nullptr);
+    CHECK(max_slice.valid());
+    CHECK(max_slice.byte_size == ro_pack::kUncappedSetBytes);
     ro_pack::set_uncapped(false);
 }
 
@@ -210,12 +215,64 @@ void test_report_window() {
 
 }  // namespace
 
+void test_within_set_span_dedup_identical_and_contained() {
+    ro_pack::set_uncapped(false);
+    const std::vector<Source> sources = {make_source(10u, 4096u), make_source(11u, 4096u)};
+
+    // Identical, contained-after, contained-before, transitive containment, and distinct-buffer views.
+    const std::vector<ro_pack::ResolvedEntry> entries = {
+        {10u, 300u, 64u},   // slot 0: contained BEFORE larger slot 2 ([256, 768)), non-16B-aligned delta
+        {10u, 280u, 120u},  // slot 1: transitively contained in slot 2
+        {10u, 256u, 512u},  // slot 2: maximal owner for buffer 10 [256, 768)
+        {10u, 256u, 512u},  // slot 3: exact duplicate of slot 2
+        {10u, 516u, 128u},  // slot 4: contained AFTER larger slot 2
+        {11u, 256u, 512u},  // slot 5: same offset/len in a DIFFERENT buffer -> must NOT alias slot 2
+        {10u, 900u, 64u},   // slot 6: disjoint span in buffer 10 -> own copy
+    };
+    ro_pack::PackPlan plan;
+    ro_pack::build_pack_plan(entries, &plan);
+    CHECK(plan.non_zero_entries == 7u);
+    CHECK(plan.zero_entries == 0u);
+    CHECK(plan.truncated_entries == 0u);
+    CHECK(plan.copies.size() == 3u);  // only slots 2, 5, and 6
+    CHECK(plan.copies[0].entry_index == 2u && plan.copies[1].entry_index == 5u && plan.copies[2].entry_index == 6u);
+    CHECK(plan.copied_bytes == 512u + 512u + 64u);
+    // Aliased offsets match their relative word offsets inside slot 2's copy.
+    const uint32_t owner_word = plan.header_words[2u * 2u + 0u];
+    CHECK(plan.header_words[0u * 2u + 0u] == owner_word + (300u - 256u) / 4u);
+    CHECK(plan.header_words[1u * 2u + 0u] == owner_word + (280u - 256u) / 4u);
+    CHECK(plan.header_words[3u * 2u + 0u] == owner_word);
+    CHECK(plan.header_words[4u * 2u + 0u] == owner_word + (516u - 256u) / 4u);
+
+    const std::vector<uint32_t> slice = run_pack(plan, sources);
+    for (uint32_t k = 0; k < entries.size(); ++k) {
+        CHECK(mismatches(slice, entries, sources, k) == 0u);
+    }
+
+    // Clamping interaction: if max_entry_bytes clamps slot 0 to [0, 256), slot 1 ([200, 328)) extends
+    // past the clamped range and must NOT falsely alias into slot 0.
+    const std::vector<ro_pack::ResolvedEntry> clamped_entries = {
+        {10u, 0u, 512u},    // clamped to [0, 256)
+        {10u, 200u, 128u},  // [200, 328) -> NOT contained in [0, 256)
+        {10u, 64u, 128u},   // [64, 192)  -> IS contained in [0, 256)
+    };
+    ro_pack::PackPlan clamped_plan;
+    ro_pack::build_pack_plan(clamped_entries, &clamped_plan, /*max_entry_bytes=*/256u, ro_pack::kDefaultMaxSlabBytes);
+    CHECK(clamped_plan.copies.size() == 2u);
+    CHECK(clamped_plan.copies[0].entry_index == 0u && clamped_plan.copies[1].entry_index == 1u);
+    CHECK(clamped_plan.truncated_entries == 1u && clamped_plan.truncated_bytes == 256u);
+    const std::vector<uint32_t> clamped_slice = run_pack(clamped_plan, sources);
+    CHECK(mismatches(clamped_slice, clamped_entries, sources, 1u) == 0u);
+    CHECK(mismatches(clamped_slice, clamped_entries, sources, 2u) == 0u);
+}
+
 int main() {
     test_capped_truncates();
     test_uncapped_reads_match();
     test_small_sets_unchanged();
     test_over_binding_limit_still_counted();
     test_report_window();
+    test_within_set_span_dedup_identical_and_contained();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

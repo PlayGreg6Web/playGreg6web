@@ -314,12 +314,12 @@ fn sidecar_carries_direct_bindings_and_round_trips() {
 }
 
 #[test]
-fn high_load_compute_keeps_hottest_ro_buffers_direct_and_caps_dynamic_switch_to_3() {
+fn high_load_compute_keeps_hottest_ro_buffers_direct_and_caps_dynamic_switch_to_5() {
     // 20 read-only storage buffers + 2 RW storage buffers (total 22 > 16).
     // Give the first 10 RO buffers 10 loads each (100 loads > threshold 64) and the remaining 10
-    // RO buffers 1 load each (10 loads). With 2 RW + 1 pg6_ro_pack + 3 dynamic alternates = 6,
-    // exactly 10 hottest RO buffers stay statically direct and only 10 cold buffers pack into
-    // `pg6_ro_pack` with 3 dynamic alternates (`[40, 41, 42]`).
+    // RO buffers 1 load each (10 loads). With 2 RW + 1 pg6_ro_pack + 5 dynamic alternates = 8,
+    // exactly 8 hottest RO buffers stay statically direct and 12 colder buffers pack into
+    // `pg6_ro_pack` with 5 dynamic alternates (`[40, 41, 42, 43, 44]`).
     let mut wgsl = String::new();
     let mut bindings = Vec::new();
     for i in 0..20u32 {
@@ -349,23 +349,56 @@ fn high_load_compute_keeps_hottest_ro_buffers_direct_and_caps_dynamic_switch_to_
 
     let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse");
     let rp = pack(&mut module, &mut bindings).expect("ro_pack fires");
-    assert_eq!(rp.entries.len(), 10, "only the 10 cold RO buffers should pack");
-    assert_eq!(rp.direct, vec![40, 41, 42], "dynamic switch capped to 3 alternates");
+    assert_eq!(rp.entries.len(), 12, "only the 12 colder RO buffers should pack");
+    assert_eq!(
+        rp.direct,
+        vec![40, 41, 42, 43, 44],
+        "dynamic switch capped to 5 alternates"
+    );
     assert_eq!(
         StageBindingCounts::from_naga_module(&module).storage_buffers,
         16,
-        "2 RW + 10 hot direct + 1 pg6_ro_pack + 3 dynamic alternates = 16"
+        "2 RW + 8 hot direct + 1 pg6_ro_pack + 5 dynamic alternates = 16"
     );
-    // Verify the 10 hottest buffers (bindings 0..10) stayed unpacked as direct bindings.
-    for i in 0..10u32 {
-        assert!(
-            bindings.iter().any(|b| b.group == 0 && b.binding == i),
-            "hot RO buffer binding {i} must stay direct"
-        );
-    }
+    // Verify at least 8 of the 10 hot buffers (bindings 0..10) stayed unpacked as direct bindings.
+    let kept_hot = (0..10u32)
+        .filter(|&i| bindings.iter().any(|b| b.group == 0 && b.binding == i))
+        .count();
+    assert_eq!(kept_hot, 8, "8 hottest RO buffers must stay direct");
     let out_wgsl = roundtrip(&module);
-    assert!(out_wgsl.contains("pg6_ro_direct_2"));
-    assert!(!out_wgsl.contains("pg6_ro_direct_3"));
+    assert!(out_wgsl.contains("pg6_ro_direct_4"));
+    assert!(!out_wgsl.contains("pg6_ro_direct_5"));
+}
+
+#[test]
+fn direct_header_uses_28bit_rel_offset_and_4bit_slot_shift() {
+    assert_eq!(RO_DIRECT_SLOT_SHIFT, 28);
+    assert_eq!(RO_DIRECT_REL_WORD_MASK, 0x0fff_ffff);
+    // Verify every direct slot j in 0..RO_PACK_MAX_DIRECT round-trips cleanly with a 28-bit offset.
+    for j in 0..RO_PACK_MAX_DIRECT {
+        for rel in [0u32, 63, 45_613_056, RO_DIRECT_REL_WORD_MASK] {
+            let hdr = (j << RO_DIRECT_SLOT_SHIFT) | rel;
+            assert_eq!(hdr >> RO_DIRECT_SLOT_SHIFT, j);
+            assert_eq!(hdr & RO_DIRECT_REL_WORD_MASK, rel);
+        }
+    }
+
+    let (mut module, mut bindings) = shader(6, 12, true);
+    let rp = pack(&mut module, &mut bindings).expect("ro_pack fires");
+    assert!(!rp.direct.is_empty());
+    let wgsl = roundtrip(&module);
+    assert!(
+        wgsl.contains("268435455u"),
+        "pg6_ro_pack_u32 must mask 28-bit relative word offset (0x0fffffffu):\n{wgsl}"
+    );
+    assert!(
+        wgsl.contains(">> 28u"),
+        "pg6_ro_pack_u32 must extract 4-bit direct slot index via `>> 28u`:\n{wgsl}"
+    );
+    assert!(
+        !wgsl.contains(">> 8u"),
+        "old 8-bit direct slot shift must not remain:\n{wgsl}"
+    );
 }
 
 #[test]

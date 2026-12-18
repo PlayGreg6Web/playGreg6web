@@ -1603,6 +1603,85 @@ void test_split_elision_command_list_bridge_e2e() {
     }
 }
 
+// Regression test: CopyBuffer packets inside a managed reuse segment must NOT mark the slab's
+// 4 KiB page dirty and poison adjacent 256B-aligned slices (or unchanged copies during Send::Part),
+// while an external CopyBuffer into the slab outside a segment MUST still invalidate it.
+void test_copy_buffer_inside_segment_does_not_poison_adjacent_slices() {
+    SubmitState st;
+    setup(st);
+
+    auto make_copy_packet_list = [](const Placement& place, uint64_t src_off0, uint64_t src_off1,
+                                    bool split_segment) {
+        ListStream l;
+        l.enc.emit_pod(GpuOpcode::SetViewport, GpuSetViewportPayload{});
+        const size_t begin = l.enc.size();
+        write(l.enc, kRing, 0, 32);
+        const GpuCopyBufferPayload hdr_copy{place.buffer_id, kRing, place.offset, 0, 32};
+        l.enc.emit_packet(kGpuOpcodeCopyBuffer, &hdr_copy, sizeof(hdr_copy));
+        const size_t header_end = l.enc.size();
+
+        ro_pack::PackPlan plan;
+        plan.total_bytes = place.size;
+        plan.header_words = {8, 16, 24, 16};
+        std::vector<std::pair<size_t, size_t>> ranges;
+        const uint64_t offs[2] = {src_off0, src_off1};
+        for (uint32_t i = 0; i < 2u; ++i) {
+            ro_pack::CopyOp op{};
+            op.src_buffer_id = kSrc;
+            op.dst_buffer_id = place.buffer_id;
+            op.src_byte_offset = offs[i];
+            op.word_offset = 8u + 16u * i;
+            op.word_len = 16u;
+            op.dst_byte_offset = place.offset + uint64_t{op.word_offset} * 4u;
+            plan.copies.push_back(op);
+            const size_t cb_begin = l.enc.size();
+            ro_pack::emit_copy_buffer(l.enc, op);
+            ranges.emplace_back(cb_begin, l.enc.size());
+        }
+        if (split_segment) {
+            l.segs.add(begin, header_end, l.enc.size(), place, plan, ranges);
+        } else {
+            l.segs.add(begin, l.enc.size(), place, plan);
+        }
+        l.enc.emit_pod(GpuOpcode::Draw, GpuDrawPayload{});
+        return l;
+    };
+
+    // Two adjacent 256B-aligned slices sharing the same 4 KiB page (page 0 of kSlab).
+    const Placement slice_a{kSlab, 0, 256, 1, false};
+    const Placement slice_b{kSlab, 256, 256, 2, false};
+    const ListStream la = make_copy_packet_list(slice_a, 128u << 10, 132u << 10, /*split_segment=*/true);
+    const ListStream lb = make_copy_packet_list(slice_b, 140u << 10, 144u << 10, /*split_segment=*/true);
+    const size_t seg_a = la.segs.segs[0].end - la.segs.segs[0].begin;
+    const size_t seg_b = lb.segs.segs[0].end - lb.segs.segs[0].begin;
+
+    // First builds go out in full.
+    CHECK(submit(st, la).size() == la.enc.size());
+    CHECK(submit(st, lb).size() == lb.enc.size());
+
+    // Neither slice may have poisoned the other even though both live in 4 KiB page 0!
+    CHECK(submit(st, la).size() == la.enc.size() - seg_a);
+    CHECK(submit(st, lb).size() == lb.enc.size() - seg_b);
+    CHECK(st.stats().skipped == 2u && st.stats().miss_slice == 0u && st.stats().copy_dest == 0u);
+
+    // Partial update of slice_a (copy 1 moves): sends ONLY copy 1 via CopyBuffer, leaving slice_a's
+    // header + copy 0 AND adjacent slice_b completely unpoisoned on the next submit.
+    const ListStream la_moved = make_copy_packet_list(slice_a, 128u << 10, 160u << 10, /*split_segment=*/true);
+    CHECK(submit(st, la_moved) == expected(la_moved, false, 2));
+    CHECK(st.stats().partial == 1u && st.stats().header_skipped == 1u);
+    CHECK(submit(st, la_moved) == expected(la_moved, false, 0));
+    CHECK(submit(st, lb).size() == lb.enc.size() - seg_b);
+    CHECK(st.stats().miss_slice == 0u && st.stats().copy_dest == 0u);
+
+    // An external CopyBuffer writing kSlab OUTSIDE a segment MUST still invalidate slice_a.
+    CommandEncoder ext;
+    const GpuCopyBufferPayload ext_copy{kSlab, kOther, 0, 0, 32};
+    ext.emit_packet(kGpuOpcodeCopyBuffer, &ext_copy, sizeof(ext_copy));
+    st.note_stream(ext.data(), ext.size());
+    CHECK(submit(st, la_moved).size() == la_moved.enc.size());
+    CHECK(st.stats().miss_slice == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -1623,6 +1702,7 @@ int main() {
     test_split_elision_hit_and_miss();
     test_split_elision_safety_bailouts();
     test_split_elision_command_list_bridge_e2e();
+    test_copy_buffer_inside_segment_does_not_poison_adjacent_slices();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

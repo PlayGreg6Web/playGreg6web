@@ -27,7 +27,30 @@ void build_pack_plan(std::span<const ResolvedEntry> entries,
     const uint32_t max_total_words = static_cast<uint32_t>(max_words_u64);
     const uint32_t max_entry_words = max_entry_bytes / 4u;
 
-    uint32_t cursor_word = data_start;
+    struct Candidate {
+        uint32_t buffer_id = 0;
+        uint32_t clamped_words = 0;
+        uint32_t owner = 0;
+        uint32_t copied_word_offset = 0;
+        uint32_t copied_words = 0;
+        uint64_t src_off = 0;
+        uint64_t src_end = 0;
+        uint64_t view_words = 0;
+        bool valid = false;
+    };
+    Candidate stack_candidates[kMaxEntries];
+    std::vector<Candidate> heap_candidates;
+    Candidate* info = stack_candidates;
+    if (n > kMaxEntries) {
+        heap_candidates.resize(n);
+        info = heap_candidates.data();
+    } else {
+        for (uint32_t k = 0; k < n; ++k) {
+            info[k] = Candidate{};
+        }
+    }
+
+    uint32_t valid_count = 0u;
     for (uint32_t k = 0; k < n; ++k) {
         const ResolvedEntry& e = entries[k];
         const uint64_t aligned_src_off = e.src_byte_offset & ~3ull;
@@ -45,15 +68,66 @@ void build_pack_plan(std::span<const ResolvedEntry> entries,
             out->over_default_bytes += view_words * 4ull;
         }
         const uint64_t clamped_bytes = std::min<uint64_t>(e.src_byte_size, uint64_t{max_entry_words} * 4ull);
-        uint32_t word_len = static_cast<uint32_t>(clamped_bytes / 4ull);
+        const uint32_t clamped_words = static_cast<uint32_t>(clamped_bytes / 4ull);
+        if (clamped_words == 0u || aligned_src_off > UINT64_MAX - uint64_t{clamped_words} * 4ull) {
+            ++out->truncated_entries;
+            out->truncated_bytes += view_words * 4ull;
+            out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
+            out->header_words[static_cast<size_t>(k) * 2u + 1u] = 0u;
+            ++out->zero_entries;
+            continue;
+        }
+        Candidate& c = info[k];
+        c.buffer_id = e.buffer_id;
+        c.clamped_words = clamped_words;
+        c.owner = k;
+        c.src_off = aligned_src_off;
+        c.src_end = aligned_src_off + uint64_t{clamped_words} * 4ull;
+        c.view_words = view_words;
+        c.valid = true;
+        ++valid_count;
+    }
+
+    // Deduplicate identical or contained spans within the same set: each entry points to the
+    // largest containing span in the same buffer (ties broken by lowest slot index).
+    if (valid_count > 1u) {
+        for (uint32_t k = 0; k < n; ++k) {
+            if (!info[k].valid) {
+                continue;
+            }
+            uint32_t best = k;
+            uint64_t best_span = info[k].src_end - info[k].src_off;
+            for (uint32_t m = 0; m < n; ++m) {
+                if (m == k || !info[m].valid || info[m].buffer_id != info[k].buffer_id) {
+                    continue;
+                }
+                if (info[m].src_off <= info[k].src_off && info[m].src_end >= info[k].src_end) {
+                    const uint64_t span = info[m].src_end - info[m].src_off;
+                    if (span > best_span || (span == best_span && m < best)) {
+                        best = m;
+                        best_span = span;
+                    }
+                }
+            }
+            info[k].owner = best;
+        }
+    }
+
+    // Pass 1: emit copies for maximal owner spans in ascending slot order.
+    uint32_t cursor_word = data_start;
+    for (uint32_t k = 0; k < n; ++k) {
+        if (!info[k].valid || info[k].owner != k) {
+            continue;
+        }
+        uint32_t word_len = info[k].clamped_words;
         if (word_len != 0u && cursor_word < max_total_words) {
             word_len = std::min(word_len, max_total_words - cursor_word);
         } else {
             word_len = 0u;
         }
-        if (word_len < view_words) {
+        if (word_len < info[k].view_words) {
             ++out->truncated_entries;
-            out->truncated_bytes += (view_words - word_len) * 4ull;
+            out->truncated_bytes += (info[k].view_words - word_len) * 4ull;
         }
         if (word_len == 0u) {
             out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
@@ -66,18 +140,48 @@ void build_pack_plan(std::span<const ResolvedEntry> entries,
         const uint32_t word_offset = cursor_word;
         out->header_words[static_cast<size_t>(k) * 2u + 0u] = word_offset;
         out->header_words[static_cast<size_t>(k) * 2u + 1u] = word_len;
+        info[k].copied_word_offset = word_offset;
+        info[k].copied_words = word_len;
 
         CopyOp op{};
         op.entry_index = k;
-        op.src_buffer_id = e.buffer_id;
+        op.src_buffer_id = info[k].buffer_id;
         op.dst_buffer_id = 0u;
-        op.src_byte_offset = aligned_src_off;
+        op.src_byte_offset = info[k].src_off;
         op.dst_byte_offset = static_cast<uint64_t>(word_offset) * 4ull;
         op.word_offset = word_offset;
         op.word_len = word_len;
         out->copies.push_back(op);
 
         cursor_word = align_up_u32(cursor_word + word_len, kDataAlignWords);
+        ++out->non_zero_entries;
+    }
+
+    // Pass 2: alias identical or contained spans directly into their owner's copied slice range.
+    for (uint32_t k = 0; k < n; ++k) {
+        if (!info[k].valid || info[k].owner == k) {
+            continue;
+        }
+        const Candidate& ow = info[info[k].owner];
+        const uint64_t rel_words_u64 = (info[k].src_off - ow.src_off) / 4ull;
+        uint32_t word_len = 0u;
+        if (rel_words_u64 < uint64_t{ow.copied_words}) {
+            word_len = std::min<uint32_t>(info[k].clamped_words,
+                                          ow.copied_words - static_cast<uint32_t>(rel_words_u64));
+        }
+        if (word_len < info[k].view_words) {
+            ++out->truncated_entries;
+            out->truncated_bytes += (info[k].view_words - word_len) * 4ull;
+        }
+        if (word_len == 0u) {
+            out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
+            out->header_words[static_cast<size_t>(k) * 2u + 1u] = 0u;
+            ++out->zero_entries;
+            continue;
+        }
+        const uint32_t word_offset = ow.copied_word_offset + static_cast<uint32_t>(rel_words_u64);
+        out->header_words[static_cast<size_t>(k) * 2u + 0u] = word_offset;
+        out->header_words[static_cast<size_t>(k) * 2u + 1u] = word_len;
         ++out->non_zero_entries;
     }
 

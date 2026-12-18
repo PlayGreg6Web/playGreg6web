@@ -13,8 +13,9 @@
 //! which the runtime points at the largest packed views of each dispatch instead of copying them.
 //! Header contract per slot `k` (backward compatible: a packed slot never sets bit 31):
 //! * packed: `hdr[2k] = word_offset`, `hdr[2k + 1] = word_len`
-//! * direct: `hdr[2k] = (j << 8) | delta_words` (the view's word offset inside its 256-byte
-//!   aligned binding, `< 64`), `hdr[2k + 1] = 0x80000000 | word_len`
+//! * direct: `hdr[2k] = (j << 28) | rel_word_offset` (4-bit direct slot `j` in `0..14`, 28-bit
+//!   relative word offset up to 1 GiB inside the shared 256-byte-aligned binding),
+//!   `hdr[2k + 1] = 0x80000000 | word_len`
 //!
 //! `pg6_ro_pack_u32` branches on the slot's header, which is the same for every invocation of a
 //! dispatch (dynamically uniform), and `pg6_ro_pack_len` masks the flag. Only single-entry compute
@@ -39,6 +40,12 @@ pub const RO_DIRECT_GLOBAL_PREFIX: &str = "pg6_ro_direct_";
 
 /// Header length-word flag of a slot served by a direct alternate.
 pub const RO_DIRECT_FLAG: u32 = 0x8000_0000;
+
+/// Bit shift of the 4-bit direct alternate index `j` (`0..14`) inside `hdr[2k]`.
+pub const RO_DIRECT_SLOT_SHIFT: u32 = 28;
+
+/// Mask of the 28-bit relative word offset inside `hdr[2k]` (up to 1 GiB window).
+pub const RO_DIRECT_REL_WORD_MASK: u32 = 0x0fff_ffff;
 
 /// Number of direct alternates a stage can declare: its free storage-buffer slots, at most one per
 /// packed read-only storage slot and at most [`RO_PACK_MAX_DIRECT`].
@@ -211,8 +218,8 @@ fn emit(block: &mut Block, first: Handle<Expression>, last: Handle<Expression>) 
 ///   let len = pg6_ro_pack[slot * 2u + 1u];
 ///   if (word_idx < (len & 0x7fffffffu)) {
 ///     if ((len & 0x80000000u) == 0u) { return pg6_ro_pack[base + word_idx]; }
-///     let i = (base & 0xffu) + word_idx;
-///     switch (base >> 8u) { case 0u: { return pg6_ro_direct_0[i]; } ... default: {} }
+///     let i = (base & 0x0fffffffu) + word_idx;
+///     switch (base >> 28u) { case 0u: { return pg6_ro_direct_0[i]; } ... default: {} }
 ///   }
 ///   return 0u;
 /// }
@@ -238,8 +245,8 @@ fn build_fn_u32_with_direct(
     let two = lit(&mut f, 2);
     let len_mask = lit(&mut f, !RO_DIRECT_FLAG);
     let flag = lit(&mut f, RO_DIRECT_FLAG);
-    let delta_mask = lit(&mut f, 0xff);
-    let eight = lit(&mut f, 8);
+    let rel_mask = lit(&mut f, RO_DIRECT_REL_WORD_MASK);
+    let slot_shift = lit(&mut f, RO_DIRECT_SLOT_SHIFT);
 
     // Header lookup and bounds check.
     let dir_idx = bin(&mut f, BinaryOperator::Multiply, slot, two);
@@ -263,10 +270,10 @@ fn build_fn_u32_with_direct(
         Span::UNDEFINED,
     );
 
-    // Direct slot: read alternate `base >> 8` at `(base & 0xff) + word_idx`.
-    let delta = bin(&mut f, BinaryOperator::And, base, delta_mask);
-    let idx = bin(&mut f, BinaryOperator::Add, delta, word);
-    let sel = bin(&mut f, BinaryOperator::ShiftRight, base, eight);
+    // Direct slot: read alternate `base >> 28` at `(base & 0x0fffffff) + word_idx`.
+    let rel = bin(&mut f, BinaryOperator::And, base, rel_mask);
+    let idx = bin(&mut f, BinaryOperator::Add, rel, word);
+    let sel = bin(&mut f, BinaryOperator::ShiftRight, base, slot_shift);
     let mut cases: Vec<SwitchCase> = Vec::with_capacity(direct.len() + 1);
     for (j, &g) in direct_exprs.iter().enumerate() {
         let ptr = push(
@@ -302,7 +309,7 @@ fn build_fn_u32_with_direct(
         },
         Span::UNDEFINED,
     );
-    emit(&mut accept, delta, sel);
+    emit(&mut accept, rel, sel);
     accept.push(
         Statement::Switch {
             selector: sel,
