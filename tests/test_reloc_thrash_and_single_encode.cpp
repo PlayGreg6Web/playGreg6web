@@ -103,7 +103,7 @@ StreamSummary parse_stream(const uint8_t* data, size_t size) {
 // ---------------------------------------------------------------------------------------------
 void test_policy_bounds_and_span_planning() {
     static_assert(rp::kSoftMaxEntries == 12288);
-    static_assert(rp::kSoftMaxBytes == (uint64_t{384u} << 20));
+    static_assert(rp::kSoftMaxBytes == (uint64_t{512u} << 20));
     static_assert(rp::kDedicatedFreshZeroMinSavedBytes == (uint64_t{32u} << 10));
 
     // Entry & byte soft bounds.
@@ -738,8 +738,8 @@ void test_wave11_prior_frame_soft_caps_and_cold_reclaim() {
     CHECK(!rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/3, 3));
     CHECK(rp::can_recycle_shared_slot(/*present=*/5, /*last_used_present=*/2, 3));
     static_assert(dg::Device::kStorageColdIdlePresents == 2);
-    static_assert(dg::Device::kRawRootWideBudgetBytes == (uint64_t{384u} << 20));
-    static_assert(dg::Device::kStorageRelocationHardBytes == (uint64_t{512u} << 20));
+    static_assert(dg::Device::kRawRootWideBudgetBytes == (uint64_t{768u} << 20));
+    static_assert(dg::Device::kStorageRelocationHardBytes == (uint64_t{1280u} << 20));
 
     os::set_write_tracking(true);
     gw::reset_for_testing();

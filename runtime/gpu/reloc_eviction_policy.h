@@ -26,9 +26,10 @@ namespace playgta6::gpu::reloc_policy {
 
 // Effective soft bounds for Device::relocate_storage_buffer:
 // - 12288 entries keeps in-world 3D gameplay storage working sets resident across presents.
-// - 384 MiB unified soft byte cap (wide + non-wide) bounds settled VRAM well below the 512 MiB hard bound.
+// - 512 MiB soft byte cap prevents intra-frame thrashing of active scene storage working sets while
+//   2-present idle reclaim promptly sheds cold wide/dedicated homes.
 inline constexpr size_t kSoftMaxEntries = 12288;
-inline constexpr uint64_t kSoftMaxBytes = uint64_t{384u} << 20;
+inline constexpr uint64_t kSoftMaxBytes = uint64_t{512u} << 20;
 // Bounded victims evicted per miss when over kSoftMaxEntries / kSoftMaxBytes so each miss stays O(1).
 inline constexpr size_t kSoftByteEvictCap = 64;
 // Bounded prior-frame non-wide dedicated buffers defer-destroyed per miss when tiny LRU-front

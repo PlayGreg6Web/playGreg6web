@@ -169,9 +169,11 @@ public:
                         active_hints ? active_hints->active_refs(src.resource_id, frame_count) : 0u;
                     c.has_content = src.has_content;
                     c.is_asset = src.is_asset;
-                    c.active_draw_hint = (active_refs > 0u);
+                    // Never boost RenderAttachment/StorageBinding textures into Tex2d/Tex2dArray banks:
+                    // sampling a render target in the same render pass as its color attachment is a WebGPU hazard.
+                    c.active_draw_hint = (active_refs > 0u) && src.is_asset;
                     c.is_true_depth = src.is_true_depth;
-                    c.active_draw_refs = active_refs;
+                    c.active_draw_refs = src.is_asset ? active_refs : 0u;
                     cands_scratch_.push_back(c);
                 }
                 slot_to_cand_scratch_.push_back({hs.slot, cand_idx});
