@@ -11,6 +11,7 @@
 
 #include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/alias_scratch_model.h"
+#include "gpu/native_exec/pipeline_compile_policy.h"
 #include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 
@@ -1042,12 +1043,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 )";
         CHECK(!rewrite_wgsl_alias_merge(bad_sign, {mc}).ok);
         AliasMergeCandidate twin_mc{0, 0, 3, true, {{0u, 4u}}};
-        const std::string bad_twin = R"(
+        const std::string bad_twin_compound = R"(
 @group(0) @binding(3) var<storage, read_write> s0: array<u32>;
 @group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
-@compute @workgroup_size(64) fn cs_main() { s0[0] = 1u; atomicAdd(&u0[0], 1u); }
+@compute @workgroup_size(64) fn cs_main() { s0[0] += 1u; atomicAdd(&u0[0], 1u); }
 )";
-        CHECK(!rewrite_wgsl_alias_merge(bad_twin, {twin_mc}).ok);
+        CHECK(!rewrite_wgsl_alias_merge(bad_twin_compound, {twin_mc}).ok);
     }
     //    (c) Lexical shadowing (local `let` or function param) -> rejected.
     {
@@ -1210,6 +1211,217 @@ fn rd(p: ptr<storage, u32, read>) -> u32 { return *p; }
     }
 }
 
+void test_wave15_multi_twin_atomic_store_and_lighting_unstarve() {
+    auto bind = [](uint64_t buf, uint32_t g, uint32_t b, uint64_t off, uint64_t sz, bool w, bool nw = false) {
+        AliasBinding ab;
+        ab.buffer = buf;
+        ab.group = g;
+        ab.binding = b;
+        ab.offset = off;
+        ab.size = sz;
+        ab.writable = w;
+        ab.never_written = nw;
+        return ab;
+    };
+
+    // 1. Multi-twin 174 MiB buffer_id:7 compute pattern (groups [0, 3] with unbound g1/g2):
+    //    sbuf0_ (RO array<u32>) + uav_buf0_ (RW atomic<u32>, direct) + uav_buf1_ (RW atomic<u32>, twin)
+    //    + uav_buf2_ (RW plain array<u32>, twin) + uav_buf3_ (RW atomic<u32>, twin).
+    //    ALL 4 aliases merge into uav_buf0_ (atomicLoad for sbuf0_, atomicStore/atomicLoad for uav_buf2_,
+    //    direct rename for uav_buf1_/uav_buf3_) with 0 copy bytes and 0 twin writers!
+    {
+        constexpr uint64_t k174MiB = 182452224ull;
+        const std::vector<AliasBinding> bs = {
+            bind(7, 0, 4, 0, k174MiB, false),  // sbuf0_
+            bind(7, 0, 5, 0, k174MiB, true),   // uav_buf0_ (direct)
+            bind(7, 0, 6, 0, k174MiB, true),   // uav_buf1_ (twin)
+            bind(7, 0, 7, 0, k174MiB, true),   // uav_buf2_ (twin, plain array<u32>)
+            bind(7, 0, 8, 0, k174MiB, true),   // uav_buf3_ (twin)
+            bind(99, 3, 25, 0, 64 * kMiB, false),  // group 3 dyn_arena on separate buffer
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.copy.size() == 1 && plan.copy[0] == 0);
+        CHECK(plan.twin.size() == 3 && plan.twin[0] == 2 && plan.twin[1] == 3 && plan.twin[2] == 4);
+        const auto cands = plan_alias_merge_candidates(bs, plan);
+        CHECK(cands.size() == 4);
+        const std::string wgsl = R"(
+@group(3) @binding(25) var<storage, read> dyn_arena: array<u32>;
+@group(0) @binding(4) var<storage> sbuf0_: array<u32>;
+@group(0) @binding(5) var<storage, read_write> uav_buf0_: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> uav_buf1_: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> uav_buf2_: array<u32>;
+@group(0) @binding(8) var<storage, read_write> uav_buf3_: array<atomic<u32>>;
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&sbuf0_) + arrayLength(&uav_buf1_) + arrayLength(&uav_buf2_) + arrayLength(&uav_buf3_);
+    let i = gid.x;
+    if (i < n) {
+        let a = sbuf0_[i] + dyn_arena[0];
+        let b = uav_buf2_[i + 1u];
+        uav_buf2_[i] = a + b;
+        uav_buf2_[sbuf0_[i]] = sbuf0_[i + 2u];
+        atomicAdd(&uav_buf1_[i], a);
+        atomicStore(&uav_buf3_[i], b);
+        atomicAdd(&uav_buf0_[i], 1u);
+    }
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, cands);
+        CHECK(rw.ok && rw.entry_point == "cs_main" && rw.merged_candidates.size() == 4);
+        CHECK(rw.wgsl.find("var<storage> sbuf0_") == std::string::npos);
+        CHECK(rw.wgsl.find("uav_buf1_: array<atomic<u32>>") == std::string::npos);
+        CHECK(rw.wgsl.find("uav_buf2_: array<u32>") == std::string::npos);
+        CHECK(rw.wgsl.find("uav_buf3_: array<atomic<u32>>") == std::string::npos);
+        CHECK(rw.wgsl.find("arrayLength(&uav_buf0_) + arrayLength(&uav_buf0_) + arrayLength(&uav_buf0_) + arrayLength(&uav_buf0_)") !=
+              std::string::npos);
+        CHECK(rw.wgsl.find("let a = atomicLoad(&uav_buf0_[i]) + dyn_arena[0];") != std::string::npos);
+        CHECK(rw.wgsl.find("let b = atomicLoad(&uav_buf0_[i + 1u]);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&uav_buf0_[i],  a + b);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&uav_buf0_[atomicLoad(&uav_buf0_[i])],  atomicLoad(&uav_buf0_[i + 2u]));") !=
+              std::string::npos);
+        CHECK(rw.wgsl.find("atomicAdd(&uav_buf0_[i], a);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&uav_buf0_[i], b);") != std::string::npos);
+    }
+
+    // 2. Signed RW `array<i32>` -> `array<atomic<i32>>` + `never_written` RW binding in `plan.copy`.
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(7, 0, 2, 0, 128 * kKiB, true, /*never_written=*/true),   // goes to plan.copy!
+            bind(7, 0, 3, 0, 128 * kKiB, true, /*never_written=*/false),  // direct
+            bind(7, 0, 4, 0, 128 * kKiB, true, /*never_written=*/false),  // twin
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.copy.size() == 1 && plan.copy[0] == 0);
+        CHECK(plan.twin.size() == 1 && plan.twin[0] == 2);
+        const auto cands = plan_alias_merge_candidates(bs, plan);
+        CHECK(cands.size() == 2);
+        const std::string wgsl = R"(
+@group(0) @binding(2) var<storage, read_write> rw_ro: array<i32>;
+@group(0) @binding(3) var<storage, read_write> dst_a: array<atomic<i32>>;
+@group(0) @binding(4) var<storage, read_write> twin_i: array<i32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let v = rw_ro[id.x];
+    twin_i[id.x] = v + 1i;
+    atomicAdd(&dst_a[id.x], v);
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, cands);
+        CHECK(rw.ok && rw.merged_candidates.size() == 2);
+        CHECK(rw.wgsl.find("let v = atomicLoad(&dst_a[id.x]);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&dst_a[id.x],  v + 1i);") != std::string::npos);
+    }
+
+    // 3. Strict safety rejections on RW `array<u32>` -> `array<atomic<u32>>`:
+    //    compound assignments (`+=`, `<<=`, `|=`), `++`, `&src[idx]`, `&(src[idx])`, and for-header assign.
+    {
+        AliasMergeCandidate twin_mc{0, 0, 3, true, {{0u, 4u}}};
+        const char* bad_cases[] = {
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { s0[0] += 1u; }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { s0[0] <<= 1u; }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { s0[0]++; }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "fn wr(p: ptr<storage, u32, read_write>) { *p = 1u; }\n"
+            "@compute @workgroup_size(1) fn cs_main() { wr(&s0[0]); }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "fn wr(p: ptr<storage, u32, read_write>) { *p = 1u; }\n"
+            "@compute @workgroup_size(1) fn cs_main() { wr(&(s0[0])); }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { for (var i = 0u; i < 4u; s0[i] = i) { i += 1u; } }\n",
+        };
+        for (const char* wgsl : bad_cases) {
+            CHECK(!rewrite_wgsl_alias_merge(wgsl, {twin_mc}).ok);
+        }
+    }
+
+    // 4. AliasSpecPipeCache reject telemetry & JSON serialization.
+    {
+        struct MockPipe { uint64_t id = 0; explicit operator bool() const { return id != 0; } };
+        AliasSpecPipeCache<MockPipe, MockBuffer> sc;
+        sc.note_reject(AliasSpecRejectReason::EmptyBgl);
+        sc.note_reject(AliasSpecRejectReason::MissingBgInfo);
+        sc.note_reject(AliasSpecRejectReason::WgslRewriteFailed);
+        sc.note_compile(true);
+        sc.note_hit(182452224ull);
+        CHECK(sc.reject_empty_bgl() == 1 && sc.reject_missing_bg_info() == 1 && sc.reject_wgsl_rewrite() == 1);
+        const std::string j = sc.json();
+        CHECK(j.find("\"compiles\": 1") != std::string::npos);
+        CHECK(j.find("\"bytes_saved\": 182452224") != std::string::npos);
+        CHECK(j.find("\"reject_empty_bgl\": 1") != std::string::npos);
+    }
+
+    // 5. Wave 15 replay priority ordering & worker scaling:
+    //    Heavy lighting/GI pipelines recorded late in `.pg6r` jump ahead of small/UI pipelines,
+    //    with >=512 KiB giants separated into their own 1-at-a-time queue and 128..512 KiB lighting
+    //    render pipelines leading the non-giant queue!
+    {
+        std::vector<ReplayScheduleEntry> entries = {
+            {0, 8 * kKiB, false},    // early startup/menu UI
+            {1, 48 * kKiB, false},   // early UI
+            {2, 96 * kKiB, false},   // mid-small
+            {3, 227 * kKiB, false},  // deferred lighting fragment #1
+            {4, 607 * kKiB, true},   // GI compute giant #1
+            {5, 16 * kKiB, true},    // small compute
+            {6, 233 * kKiB, false},  // deferred lighting fragment #2
+            {7, 575 * kKiB, true},   // GI compute giant #2
+        };
+        const ReplayPriorityQueues q = build_replay_priority_queues(entries);
+        CHECK(q.giant_order.size() == 2 && q.giant_order[0] == 4 && q.giant_order[1] == 7);
+        CHECK(q.non_giant_order.size() == 6);
+        CHECK(q.non_giant_order[0] == 3 && q.non_giant_order[1] == 6);  // 128..512 KiB lighting first!
+        CHECK(q.non_giant_order[2] == 2);                               // 64..128 KiB next
+        CHECK(q.non_giant_order[3] == 0 && q.non_giant_order[4] == 1 && q.non_giant_order[5] == 5);  // <64 KiB last
+        // Worker scaling: scales 2->3 on 8-core, 2->4 on 16-core for large files; preserves 0/1/WARP/cap!
+        CHECK(effective_replay_worker_count(0, 16, 6, 4000, false) == 0);
+        CHECK(effective_replay_worker_count(1, 16, 6, 4000, false) == 1);
+        CHECK(effective_replay_worker_count(2, 16, 6, 100, false) == 2);   // small test file untouched
+        CHECK(effective_replay_worker_count(2, 16, 6, 4000, true) == 2);   // WARP untouched
+        CHECK(effective_replay_worker_count(2, 8, 6, 4000, false) == 3);
+        CHECK(effective_replay_worker_count(2, 16, 6, 4000, false) == 4);
+        CHECK(effective_replay_worker_count(2, 16, 2, 4000, false) == 2);  // clamped by gate_cap
+    }
+
+    // 6. Wave 15 deferred lighting & GI anti-starvation:
+    //    (a) A live-skipped medium-heavy lighting render pipeline (227 KiB, skipped=1, hits=198)
+    //        beats never-skipped small/mesh/compute shaders (32 KiB, skipped=0) in Band 0!
+    //    (b) Live-skipped GI compute giants (607 KiB, skipped=1) acquire the 1 idle cold-heavy lane
+    //        at gate_inflight=4..5 (< gate_cap=6) while never-skipped giants stay below ceiling=4,
+    //        and kMaxGiantCompilesInflight=1 and gate_cap=6 are strictly enforced!
+    {
+        constexpr uint64_t kH = 128 * kKiB, kC = 256 * kKiB, kG = 512 * kKiB;
+        std::vector<DeferredCand> hq = {
+            {32 * kKiB, 1u, true, 1u, 0u, true, false, false},    // never-skipped small mesh
+            {96 * kKiB, 1u, false, 2u, 0u, false, true, false},   // never-skipped small fullscreen
+            {227 * kKiB, 198u, false, 3u, 1u, false, false, true},// live-skipped lighting render #1
+            {233 * kKiB, 66u, false, 4u, 1u, false, false, true}, // live-skipped lighting render #2
+            {607 * kKiB, 48u, true, 5u, 1u, false, false, true},  // live-skipped GI giant
+            {575 * kKiB, 1u, true, 6u, 0u, false, false, true},   // never-skipped GI giant
+        };
+        sort_deferred_candidates_v2(hq, /*want_hot=*/true, /*warm_cache=*/true, kH);
+        CHECK(hq[0].id == 3u && hq[1].id == 4u);  // live-skipped lighting shaders first (198 hits > 66 hits)!
+        CHECK(hq[2].id == 1u && hq[3].id == 2u);  // never-skipped fast-lane next
+        CHECK(hq[4].id == 5u && hq[5].id == 6u);  // live-skipped giant beats never-skipped giant!
+        // At gate_inflight=5 (< gate_cap=6): rescues live-skipped giant (hq[4]), rejects when giant/cold-heavy busy or at gate_cap=6!
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == 4u);
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 1u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 1u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 6, 6u, kH, kC, kG) == hq.size());
+        // Never-skipped cold-heavy giant is NOT rescued above ceiling=4 (gate_inflight=4):
+        std::vector<DeferredCand> unskipped_only = {hq[5]};
+        CHECK(pick_deferred_drain_cold_heavy_candidate(unskipped_only, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 4, 6u, kH, kC, kG) ==
+              unskipped_only.size());
+        CHECK(pick_deferred_drain_cold_heavy_candidate(unskipped_only, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 3, 6u, kH, kC, kG) == 0u);
+    }
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -1225,6 +1437,7 @@ int main() {
     test_wave12_alias_subrange_split_tracker_and_histogram();
     test_wave13_alias_merge_24mib_storm_and_wgsl_rewrite();
     test_wave14_atomic_alias_merge_specialization();
+    test_wave15_multi_twin_atomic_store_and_lighting_unstarve();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -529,6 +529,14 @@ inline AliasSpecPipeKey make_alias_spec_pipe_key(uint64_t shader_hash, uint32_t 
     return k;
 }
 
+enum class AliasSpecRejectReason : uint8_t {
+    EmptyBgl = 0,
+    MissingBgInfo = 1,
+    WgslUnavailableOrTooLarge = 2,
+    WgslRewriteFailed = 3,
+    CompileInvalid = 4,
+};
+
 // Bounded cache of alias-merged compute pipelines + dedicated non-colliding merge dummy buffers.
 // Templated on GPU handle types so pure unit tests compile without Dawn/WebGPU headers.
 template <typename PipeHandle, typename BufHandle>
@@ -585,11 +593,40 @@ public:
     void set_spec_pipe_active(bool v) noexcept { spec_pipe_active_ = v; }
     void note_hit(uint64_t saved_bytes) noexcept { ++hits_; bytes_saved_ += saved_bytes; }
     void note_compile(bool ok) noexcept { if (ok) ++compiles_; else ++failures_; }
+    void note_reject(AliasSpecRejectReason r) noexcept {
+        switch (r) {
+            case AliasSpecRejectReason::EmptyBgl: ++reject_empty_bgl_; break;
+            case AliasSpecRejectReason::MissingBgInfo: ++reject_missing_bg_info_; break;
+            case AliasSpecRejectReason::WgslUnavailableOrTooLarge: ++reject_wgsl_size_; break;
+            case AliasSpecRejectReason::WgslRewriteFailed: ++reject_wgsl_rewrite_; break;
+            case AliasSpecRejectReason::CompileInvalid: ++reject_compile_invalid_; break;
+        }
+    }
     uint64_t hits() const noexcept { return hits_; }
     uint64_t compiles() const noexcept { return compiles_; }
     uint64_t failures() const noexcept { return failures_; }
     uint64_t bytes_saved() const noexcept { return bytes_saved_; }
+    uint64_t reject_empty_bgl() const noexcept { return reject_empty_bgl_; }
+    uint64_t reject_missing_bg_info() const noexcept { return reject_missing_bg_info_; }
+    uint64_t reject_wgsl_size() const noexcept { return reject_wgsl_size_; }
+    uint64_t reject_wgsl_rewrite() const noexcept { return reject_wgsl_rewrite_; }
+    uint64_t reject_compile_invalid() const noexcept { return reject_compile_invalid_; }
     size_t size() const noexcept { return entries_.size(); }
+
+    std::string json() const {
+        char buf[384];
+        std::snprintf(
+            buf, sizeof buf,
+            "{\"entries\": %llu, \"compiles\": %llu, \"failures\": %llu, \"hits\": %llu, \"bytes_saved\": %llu, "
+            "\"reject_empty_bgl\": %llu, \"reject_missing_bg_info\": %llu, \"reject_wgsl_size\": %llu, "
+            "\"reject_wgsl_rewrite\": %llu, \"reject_compile_invalid\": %llu}",
+            static_cast<unsigned long long>(entries_.size()), static_cast<unsigned long long>(compiles_),
+            static_cast<unsigned long long>(failures_), static_cast<unsigned long long>(hits_),
+            static_cast<unsigned long long>(bytes_saved_), static_cast<unsigned long long>(reject_empty_bgl_),
+            static_cast<unsigned long long>(reject_missing_bg_info_), static_cast<unsigned long long>(reject_wgsl_size_),
+            static_cast<unsigned long long>(reject_wgsl_rewrite_), static_cast<unsigned long long>(reject_compile_invalid_));
+        return std::string(buf);
+    }
 
     void clear() {
         entries_.clear();
@@ -609,6 +646,11 @@ private:
     uint64_t compiles_ = 0;
     uint64_t failures_ = 0;
     uint64_t bytes_saved_ = 0;
+    uint64_t reject_empty_bgl_ = 0;
+    uint64_t reject_missing_bg_info_ = 0;
+    uint64_t reject_wgsl_size_ = 0;
+    uint64_t reject_wgsl_rewrite_ = 0;
+    uint64_t reject_compile_invalid_ = 0;
 };
 
 inline std::unordered_map<const void*, AliasScratchContentCache>& alias_scratch_contents_map() {
@@ -752,18 +794,24 @@ inline PipeHandle try_specialize_alias_merge_compute(Impl* self, Encoder& e, con
     const uint64_t sh = pit->second.vs_hash;
     const uint32_t g0_shift = pit->second.vs_g0_shift;
 
-    // Collect exact BindGroupLayouts for groups 0..max_g (filling unbound gaps with empty_layout).
+    // Collect exact BindGroupLayouts for groups 0..max_g (filling unbound gaps via empty_bgl()).
     int max_g = -1;
     for (uint32_t g = 0; g < e.cbound.size(); ++g) if (e.cbound[g].group) max_g = static_cast<int>(g);
     if (max_g < 0) return out_pipe;
+    auto& spec_cache = alias_spec_pipe_cache_for<PipeHandle, BufHandle>(self);
+    spec_cache.sync_device(self->device.Get(), self->stats.recoveries);
     std::vector<decltype(self->empty_layout)> bgl_handles(static_cast<size_t>(max_g) + 1);
     std::vector<const void*> bgl_ptrs(static_cast<size_t>(max_g) + 1, nullptr);
     for (int g = 0; g <= max_g; ++g) {
         const auto& sg = e.cbound[static_cast<size_t>(g)];
         if (!sg.group) {
-            if (!self->empty_layout) return out_pipe;
-            bgl_handles[static_cast<size_t>(g)] = self->empty_layout;
-            bgl_ptrs[static_cast<size_t>(g)] = self->empty_layout.Get();
+            auto eb = self->empty_bgl();
+            if (!eb) {
+                spec_cache.note_reject(AliasSpecRejectReason::EmptyBgl);
+                return out_pipe;
+            }
+            bgl_handles[static_cast<size_t>(g)] = eb;
+            bgl_ptrs[static_cast<size_t>(g)] = eb.Get();
             continue;
         }
         auto sit = e.subst_bg_infos.find(sg.group.Get());
@@ -773,13 +821,33 @@ inline PipeHandle try_specialize_alias_merge_compute(Impl* self, Encoder& e, con
             auto it = self->bg_infos.find(sg.group.Get());
             info = (it != self->bg_infos.end() && it->second->group.Get() == sg.group.Get()) ? it->second.get() : nullptr;
         }
-        if (!info || !info->layout) return out_pipe;
-        bgl_handles[static_cast<size_t>(g)] = info->layout;
-        bgl_ptrs[static_cast<size_t>(g)] = info->layout.Get();
+        decltype(self->empty_layout) bgl{};
+        if (info && info->layout) {
+            bgl = info->layout;
+        } else if (static_cast<size_t>(g) < Encoder::kBindSlots && e.want[static_cast<size_t>(g)].group &&
+                   e.want[static_cast<size_t>(g)].group.Get() == sg.group.Get() &&
+                   e.want[static_cast<size_t>(g)].usage && e.want[static_cast<size_t>(g)].usage->layout) {
+            bgl = e.want[static_cast<size_t>(g)].usage->layout;
+        } else if (pit->second.pipeline) {
+            const auto mit = self->compute_meta.find(*e.active_compute);
+            const bool is_auto = mit != self->compute_meta.end() && mit->second.remap && !mit->second.reflected_bgl0 &&
+                                 pit->second.fit.mask == 0;
+            if (!is_auto) {
+                decltype(self->empty_layout) probed{};
+                if (self->created_valid([&] { probed = pit->second.pipeline.GetBindGroupLayout(static_cast<uint32_t>(g)); }) &&
+                    probed) {
+                    bgl = std::move(probed);
+                }
+            }
+        }
+        if (!bgl) {
+            spec_cache.note_reject(AliasSpecRejectReason::MissingBgInfo);
+            return out_pipe;
+        }
+        bgl_handles[static_cast<size_t>(g)] = bgl;
+        bgl_ptrs[static_cast<size_t>(g)] = bgl.Get();
     }
 
-    auto& spec_cache = alias_spec_pipe_cache_for<PipeHandle, BufHandle>(self);
-    spec_cache.sync_device(self->device.Get(), self->stats.recoveries);
     AliasSpecPipeKey key = make_alias_spec_pipe_key(sh, g0_shift, std::move(bgl_ptrs), cands);
     const typename AliasSpecPipeCache<PipeHandle, BufHandle>::Entry* hit = spec_cache.find(key);
     if (!hit) {
@@ -814,10 +882,15 @@ inline PipeHandle try_specialize_alias_merge_compute(Impl* self, Encoder& e, con
                     spec_cache.note_compile(true);
                 } else {
                     spec_cache.note_compile(false);
+                    spec_cache.note_reject(AliasSpecRejectReason::CompileInvalid);
                 }
             } else {
                 spec_cache.note_compile(false);
+                spec_cache.note_reject(AliasSpecRejectReason::WgslRewriteFailed);
             }
+        } else {
+            spec_cache.note_compile(false);
+            spec_cache.note_reject(AliasSpecRejectReason::WgslUnavailableOrTooLarge);
         }
         hit = &spec_cache.store(std::move(key), std::move(built));
     }

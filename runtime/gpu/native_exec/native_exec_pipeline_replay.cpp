@@ -15,6 +15,12 @@ constexpr uint64_t kReplayModuleLruMaxSingleBytes = uint64_t{2} << 20;
 constexpr size_t kReplayLayoutCacheMaxCount = 256;
 constexpr size_t kReplayRetainedPipeCap = 256;
 
+struct ReplayScheduleState {
+    ReplayPriorityQueues queues;
+    std::atomic<size_t> giant_next{0};
+    std::atomic<size_t> non_giant_next{0};
+};
+
 struct ReplayModuleLru {
     struct Entry {
         uint64_t key = 0;
@@ -25,6 +31,7 @@ struct ReplayModuleLru {
     uint64_t total_wgsl_bytes = 0;
     size_t render_cursor = 0;
     size_t compute_cursor = 0;
+    std::shared_ptr<ReplayScheduleState> schedule;
 
     void touch(uint64_t key) {
         auto it = pos.find(key);
@@ -261,11 +268,42 @@ void NativeExecutor::Impl::replay_begin() {
     std::fprintf(stderr, "[native_exec] pipeline replay: %s (%llu pipelines), %s\n", replay_status.c_str(),
                  static_cast<unsigned long long>(replay_loaded), replay_path.c_str());
     if (replay_loaded == 0 || options.pipeline_replay_threads == 0) return;
+    const uint32_t worker_count = effective_replay_worker_count(
+        options.pipeline_replay_threads, std::thread::hardware_concurrency(), g_gate.cap(), replay_loaded,
+        options.force_fallback_adapter);
+    if (worker_count == 0) return;
+    options.pipeline_replay_threads = worker_count;
     auto run = std::make_shared<ReplayRun>();
     run->start_ns = now_ns();
     run->pack = pack;
+    {
+        // Prioritize heavy 3D lighting/GI pipelines (>= 128 KiB, with >= 512 KiB giants on a
+        // dedicated 1-at-a-time queue) ahead of small/early-menu pipelines without changing `.pg6r`.
+        const size_t total = replay_rec->loaded_count();
+        std::vector<ReplayScheduleEntry> entries;
+        entries.reserve(total);
+        ReplayPipeline sp;
+        std::vector<ReplayModule> smods;
+        for (size_t i = 0; i < total; ++i) {
+            uint64_t total_bytes = 0;
+            bool is_compute = false;
+            if (replay_rec->loaded_record(i, &sp, &smods)) {
+                is_compute = sp.kind == kReplayCompute;
+                for (const ReplayModule& m : smods) {
+                    if (m.kind == kReplayModulePack && run->pack) total_bytes += run->pack->entry_length(m.pack_hash);
+                    else total_bytes += m.text.size();
+                }
+            }
+            entries.push_back(ReplayScheduleEntry{i, total_bytes, is_compute});
+        }
+        auto sched = std::make_shared<ReplayScheduleState>();
+        sched->queues = build_replay_priority_queues(entries, kHugeShaderBytes, kGiantShaderBytes,
+                                                     kFastLanePrioritySmallBytes);
+        std::lock_guard<std::mutex> llock(g_replay_lru_mu);
+        g_replay_lrus[run.get()].schedule = std::move(sched);
+    }
     replay_run = run;
-    for (uint32_t i = 0; i < options.pipeline_replay_threads; ++i) {
+    for (uint32_t i = 0; i < worker_count; ++i) {
         run->active.fetch_add(1);
         replay_workers.emplace_back([this, run] {
             os::name_this_thread(L"pg6-pipe-replay");
@@ -284,10 +322,56 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
     ReplayPipeline p;
     std::vector<ReplayModule> mods;
     const size_t total = replay_rec->loaded_count();
+    std::shared_ptr<ReplayScheduleState> sched;
+    {
+        std::lock_guard<std::mutex> llock(g_replay_lru_mu);
+        if (auto lit = g_replay_lrus.find(&run); lit != g_replay_lrus.end()) sched = lit->second.schedule;
+    }
     while (!run.stop.load()) {
-        const size_t i = run.next.fetch_add(1);
-        if (i >= total) break;
+        size_t i = SIZE_MAX;
+        bool acquired_gate = false;
+        bool acquired_giant = false;
+        if (sched) {
+            const size_t g_total = sched->queues.giant_order.size();
+            const size_t ng_total = sched->queues.non_giant_order.size();
+            if (sched->giant_next.load(std::memory_order_relaxed) < g_total) {
+                const uint32_t cap = g_gate.cap();
+                if (replay_can_acquire_gate_slot(g_gate.inflight(), cap,
+                                                 g_compile_pending.load(std::memory_order_relaxed), /*is_giant=*/true,
+                                                 g_giant_compiles_inflight.load(std::memory_order_relaxed)) &&
+                    try_acquire_capped_slot(g_giant_compiles_inflight, kMaxGiantCompilesInflight)) {
+                    if (g_gate.try_begin()) {
+                        const size_t gi = sched->giant_next.fetch_add(1, std::memory_order_relaxed);
+                        if (gi < g_total) {
+                            i = sched->queues.giant_order[gi];
+                            acquired_giant = true;
+                            acquired_gate = true;
+                        } else {
+                            g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
+                            g_gate.end();
+                        }
+                    } else {
+                        g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            if (i == SIZE_MAX) {
+                const size_t ngi = sched->non_giant_next.fetch_add(1, std::memory_order_relaxed);
+                if (ngi < ng_total) {
+                    i = sched->queues.non_giant_order[ngi];
+                } else {
+                    const size_t gi = sched->giant_next.fetch_add(1, std::memory_order_relaxed);
+                    if (gi < g_total) i = sched->queues.giant_order[gi];
+                }
+            }
+        } else {
+            const size_t idx = run.next.fetch_add(1);
+            if (idx < total) i = idx;
+        }
+        if (i == SIZE_MAX) break;
         if (!replay_rec->loaded_record(i, &p, &mods)) {
+            if (acquired_giant) g_giant_compiles_inflight.fetch_sub(1, std::memory_order_relaxed);
+            if (acquired_gate) g_gate.end();
             ++run.skipped;
             replay_rec->mark_loaded(i, 3);
             continue;
@@ -298,11 +382,9 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
             else total_bytes += m.text.size();
         }
         const bool is_huge = total_bytes >= kHugeShaderBytes;
-        const bool is_giant = total_bytes >= kGiantShaderBytes;
+        const bool is_giant = acquired_giant || (total_bytes >= kGiantShaderBytes);
         replay_rec->mark_loaded(i, 1);
-        bool acquired_gate = false;
-        bool acquired_giant = false;
-        while (!run.stop.load()) {
+        while (!acquired_gate && !run.stop.load()) {
             // Respect the hard compile gate, reserve headroom for active title compiles, and
             // atomically serialize replay giants to 1 so two replay threads never occupy both Dawn
             // worker threads at once.

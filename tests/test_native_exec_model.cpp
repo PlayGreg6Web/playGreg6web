@@ -4120,7 +4120,10 @@ void test_compile_cap_model() {
         CHECK(hq[0].id == 10u && hq[1].id == 22u && hq[2].id == 21u && hq[3].id == 20u);
         CHECK(pick_cold_heavy_lane_candidate(hq, true, 0u, 0, 6u, kC, kG) == 1u &&
               pick_cold_heavy_lane_candidate(hq, true, 1u, 0, 6u, kC, kG) == hq.size() &&
-              pick_cold_heavy_lane_candidate(hq, true, 0u, 4, 6u, kC, kG) == hq.size());
+              pick_cold_heavy_lane_candidate(hq, true, 0u, 4, 6u, kC, kG) == hq.size() &&
+              pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == 1u &&
+              pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 1u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
+        CHECK(effective_replay_worker_count(2u, 8u, 6u, 4000u, false) == 3u && effective_replay_worker_count(2u, 16u, 6u, 4000u, true) == 2u);
         std::vector<DeferredCand> cq = {{600u * 1024u, 0u, false, 30u, 0u, false, false, false},
                                         {600u * 1024u, 0u, false, 31u, 0u, false, true, false}};
         sort_deferred_candidates_v2(cq, /*want_hot=*/false, /*warm_cache=*/true, kH);

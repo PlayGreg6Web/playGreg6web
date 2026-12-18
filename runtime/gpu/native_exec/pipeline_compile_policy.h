@@ -698,28 +698,31 @@ inline void sort_deferred_candidates(std::vector<DeferredCand>& cands, bool want
     });
 }
 
-// Wave 12 priority ordering:
+// Wave 12/15 priority ordering:
 //   Hot:
-//     0: Small priority/mesh/compute shaders (<= 64 KiB, mesh_output || fullscreen || compute)
-//     1: Critically starved (> 2 frames) fast-lane pipelines (< 256 KiB or warm+verified)
-//     2: Remaining Tier-0 small shaders (< 128 KiB)
-//     3: Medium / verified-warm world/lighting/fog/exposure/tonemap fast-lane pipelines
+//     0: Live-skipped (`skipped_frames > 0`) fast-lane pipelines (any fast-lane size, including
+//        150-400 KiB deferred-lighting render pipelines) — beats all never-skipped pipelines!
+//     1: Never-skipped small priority/mesh/compute shaders (<= 64 KiB, mesh_output || fullscreen || compute)
+//     2: Never-skipped remaining Tier-0 small shaders (< 128 KiB)
+//     3: Never-skipped medium / verified-warm world/lighting/fog/exposure/tonemap fast-lane pipelines
 //     4: Critically starved (> 2 frames) cold heavy/giant shaders
 //     5: Starved (2 frames) cold heavy/giant shaders
-//     6: Unverified cold heavy/giant shaders (always LAST)
+//     6: Live-skipped (1 frame) cold heavy/giant shaders — beats never-skipped cold heavy/giant
+//     7: Unskipped cold heavy/giant shaders (always LAST)
 //   Cold:
 //     0: Small <= 64 KiB (mesh/fullscreen first, then shortest)
 //     1: Medium < 256 KiB or verified-warm fast-lane (shortest first)
 //     2: Cold heavy/giant >= 256 KiB (always LAST, never blocking small/warm shaders)
 inline constexpr int deferred_hot_priority_band(const DeferredCand& c, bool warm_cache, uint64_t huge_bytes) noexcept {
-    if (c.bytes <= kFastLanePrioritySmallBytes && (c.mesh_output || c.fullscreen || c.compute)) return 0;
     const bool fast_lane = is_fast_lane_pipeline(c.bytes, warm_cache, c.verified_warm);
-    if (fast_lane && c.skipped_frames > kStarvationSkipFrameThreshold) return 1;
+    if (fast_lane && c.skipped_frames > 0u) return 0;
+    if (c.bytes <= kFastLanePrioritySmallBytes && (c.mesh_output || c.fullscreen || c.compute)) return 1;
     if (c.bytes < huge_bytes) return 2;
     if (fast_lane) return 3;
     if (c.skipped_frames > kStarvationSkipFrameThreshold) return 4;
     if (c.skipped_frames >= kStarvationSkipFrameThreshold) return 5;
-    return 6;
+    if (c.skipped_frames > 0u) return 6;
+    return 7;
 }
 
 inline constexpr bool deferred_hot_precedes_priority(const DeferredCand& a, const DeferredCand& b, bool warm_cache,
@@ -729,9 +732,15 @@ inline constexpr bool deferred_hot_precedes_priority(const DeferredCand& a, cons
     if (ba != bb) return ba < bb;
     const bool pa = a.mesh_output || a.fullscreen;
     const bool pb = b.mesh_output || b.fullscreen;
-    if ((ba == 0 || ba == 2 || ba == 3) && pa != pb) return pa;
+    if (ba == 0) {
+        if (a.skipped_frames != b.skipped_frames) return a.skipped_frames > b.skipped_frames;
+        if (a.hot_hits != b.hot_hits) return a.hot_hits > b.hot_hits;
+        if (pa != pb) return pa;
+        return a.bytes < b.bytes;
+    }
+    if ((ba == 1 || ba == 2 || ba == 3) && pa != pb) return pa;
     if (a.skipped_frames != b.skipped_frames) return a.skipped_frames > b.skipped_frames;
-    if ((ba == 1 || ba >= 3) && a.hot_hits != b.hot_hits) return a.hot_hits > b.hot_hits;
+    if (ba >= 3 && a.hot_hits != b.hot_hits) return a.hot_hits > b.hot_hits;
     if (ba >= 4 && pa != pb) return pa;
     return a.bytes < b.bytes;
 }
@@ -801,6 +810,92 @@ inline size_t pick_cold_heavy_lane_candidate(const std::vector<DeferredCand>& ca
         }
     }
     return cands.size();
+}
+
+// Wave 15: Live-skipped cold-heavy lane selector for `pump_deferred`.
+// Normal cold-heavy pipelines respect `cold_giant_gate_ceiling(gate_cap)` (e.g. 4 on cap=6).
+// When a hot cold-heavy lighting/GI pipeline has ALREADY been skipped by live draws/dispatches
+// (`skipped_frames > 0`), allows the single cold-heavy lane (`cold_heavy_inflight == 0`,
+// `giant_inflight < kMaxGiantCompilesInflight`) to launch while `gate_inflight < gate_cap`,
+// leaving the 2 reserved fast-lane slots up to `hard_compile_gate_limit(gate_cap)` untouched.
+inline size_t pick_deferred_drain_cold_heavy_candidate(
+    const std::vector<DeferredCand>& cands, bool want_hot, bool warm_cache,
+    uint32_t cold_heavy_inflight, uint32_t giant_inflight, uint32_t giant_cap,
+    uint32_t huge_inflight, uint32_t huge_cap, uint32_t async_pipe_cap, uint32_t async_inflight,
+    int64_t gate_inflight, uint32_t gate_cap, uint64_t huge_bytes,
+    uint64_t cold_defer_huge_bytes, uint64_t giant_bytes) noexcept {
+    if (!compile_gate_hard_allows_launch(gate_inflight, gate_cap)) return cands.size();
+    if (gate_cap != 0u && gate_inflight >= static_cast<int64_t>(gate_cap)) return cands.size();
+    if (cold_heavy_inflight >= kMaxColdHeavyLaneInflight) return cands.size();
+    if (async_pipe_cap != 0u && async_inflight >= async_pipe_cap) return cands.size();
+    const uint32_t ceiling = cold_giant_gate_ceiling(gate_cap);
+    const bool above_ceiling = ceiling != 0u && gate_inflight >= static_cast<int64_t>(ceiling);
+    if (above_ceiling && !want_hot) return cands.size();
+    const uint32_t eff_giant_cap = above_ceiling ? std::min(giant_cap, kMaxGiantCompilesInflight) : giant_cap;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        const DeferredCand& c = cands[i];
+        if (!is_cold_heavy_pipeline(c.bytes, warm_cache, c.verified_warm, cold_defer_huge_bytes, giant_bytes)) continue;
+        if (above_ceiling && c.skipped_frames == 0u) continue;
+        if (c.bytes >= giant_bytes && giant_inflight >= eff_giant_cap) continue;
+        if (c.bytes >= huge_bytes && huge_inflight >= huge_cap) continue;
+        return i;
+    }
+    return cands.size();
+}
+
+// Wave 15: Prioritized two-queue pipeline replay scheduling (zero `.pg6r` format changes).
+// Partitions loaded replay records into:
+//   - `giant_order`: `>= giant_bytes` (512 KiB) GI/lighting giants in ascending record order,
+//     drained strictly 1-at-a-time (`kMaxGiantCompilesInflight = 1`) without blocking other workers;
+//   - `non_giant_order`: `128..512 KiB` medium-heavy lighting/world pipelines FIRST, then
+//     `64..128 KiB`, then `< 64 KiB` small/UI pipelines, so 3D world lighting compiles ahead of
+//     thousands of menu/startup shaders.
+struct ReplayScheduleEntry {
+    size_t record_index = 0;
+    uint64_t total_bytes = 0;
+    bool is_compute = false;
+};
+
+struct ReplayPriorityQueues {
+    std::vector<size_t> giant_order;
+    std::vector<size_t> non_giant_order;
+};
+
+inline ReplayPriorityQueues build_replay_priority_queues(
+    const std::vector<ReplayScheduleEntry>& entries,
+    uint64_t huge_bytes = 128u * 1024u,
+    uint64_t giant_bytes = 512u * 1024u,
+    uint64_t small_priority_bytes = 64u * 1024u) {
+    ReplayPriorityQueues q;
+    std::vector<size_t> med_heavy;
+    std::vector<size_t> mid_small;
+    std::vector<size_t> tiny;
+    for (const ReplayScheduleEntry& e : entries) {
+        if (e.total_bytes >= giant_bytes) q.giant_order.push_back(e.record_index);
+        else if (e.total_bytes >= huge_bytes) med_heavy.push_back(e.record_index);
+        else if (e.total_bytes >= small_priority_bytes) mid_small.push_back(e.record_index);
+        else tiny.push_back(e.record_index);
+    }
+    q.non_giant_order.reserve(med_heavy.size() + mid_small.size() + tiny.size());
+    q.non_giant_order.insert(q.non_giant_order.end(), med_heavy.begin(), med_heavy.end());
+    q.non_giant_order.insert(q.non_giant_order.end(), mid_small.begin(), mid_small.end());
+    q.non_giant_order.insert(q.non_giant_order.end(), tiny.begin(), tiny.end());
+    return q;
+}
+
+// Wave 15: Scales multi-thread replay workers to 3-4 on >= 8-core hosts for large replay files
+// (>= 256 records) while preserving 0/1-thread configs, WARP fallback-adapter budgets, and
+// strict `clamp_to_compile_cap` enforcement.
+inline constexpr uint32_t effective_replay_worker_count(uint32_t requested, uint32_t hw_threads,
+                                                        uint32_t gate_cap, size_t loaded_records,
+                                                        bool force_fallback_adapter) noexcept {
+    if (requested == 0u) return 0u;
+    uint32_t target = requested;
+    if (!force_fallback_adapter && requested >= 2u && loaded_records >= 256u) {
+        if (hw_threads >= 16u && target < 4u) target = 4u;
+        else if (hw_threads >= 8u && target < 3u) target = 3u;
+    }
+    return clamp_to_compile_cap(target, gate_cap);
 }
 
 // Wave 14: Replay worker compile-gate admission — enforces `hard_compile_gate_limit(gate_cap)` and
