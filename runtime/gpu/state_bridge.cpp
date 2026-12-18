@@ -8116,11 +8116,11 @@ bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
         const GpuBindGroupLayoutEntry& le = layout->ro_pack_entries[idx].entry;
         const bool is_uniform = le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform);
         if (e.kind == d3d::BindResourceKind::RootConstants) {
-            const uint32_t dyn_off = upload_root_constants(bind_point, e.root_parameter_index, 0u, /*defer_flush=*/true);
+            const uint32_t dyn_off = upload_root_constants(bind_point, e.root_parameter_index, e.root_constants_dword_offset, /*defer_flush=*/true);
             const uint32_t ring_id = device_.ensure_root_constant_ring(encoder_);
             const std::span<const uint32_t> vals = root_args_.root_constants(bind_point, e.root_parameter_index);
-            const uint32_t bytes =
-                align_up(std::max<uint32_t>(static_cast<uint32_t>(vals.size()) * 4u, 1u), kRootConstantAlignment);
+            const uint32_t rem = vals.size() > e.root_constants_dword_offset ? static_cast<uint32_t>(vals.size() - e.root_constants_dword_offset) : 0u;
+            const uint32_t bytes = align_up(std::max<uint32_t>(rem * 4u, 1u), kRootConstantAlignment);
             return ro_pack::ResolvedEntry{ring_id, dyn_off, bytes};
         }
         if (e.kind == d3d::BindResourceKind::Buffer) {
@@ -9081,7 +9081,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     const bool has_dyn_heap = state->layout_ != nullptr && state->layout_->dyn_heap &&
                               state->layout_->groups.size() > dyn_heap::kBindGroup;
     if (has_dyn_heap && !prepare_dyn_heap(&dyn_bindings)) {
-        pending_st_spill_active_ = false;
+        pending_st_spill_active_ = false; pending_st_spill_slice_ = {};
         return nullptr;
     }
     if (has_dyn_heap) { const uint8_t ex = state->layout_->dyn_heap_extra_arenas; if (ex < 1u) { dyn_bindings.arena1 = 0u; dyn_bindings.arena1_bytes = 0u; } if (ex < 2u) { dyn_bindings.arena2 = 0u; dyn_bindings.arena2_bytes = 0u; } if (ex < 3u) { dyn_bindings.arena3 = 0u; dyn_bindings.arena3_bytes = 0u; } }
@@ -9099,14 +9099,14 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
     if (state->layout_ != nullptr && state->plans_ != nullptr &&
         state->plans_->size() == state->layout_->groups.size() &&
         !apply_bind_groups(bind_point, state->layout_, state->plans_, &compute_groups_, false)) {
-        pending_st_spill_active_ = false;
+        pending_st_spill_active_ = false; pending_st_spill_slice_ = {};
         return nullptr;
     }
     if (state->layout_ != nullptr && state->layout_->rt_arena) {
         if (!prepare_rt_dispatch(state, has_ro_pack_slice ? &ro_pack_slice : nullptr,
                                  has_st_spill_slice ? &st_spill_slice : nullptr, has_mesh_output, bind_point,
                                  has_dyn_heap ? &dyn_bindings : nullptr, has_ro_pack_slice ? &ro_direct : nullptr)) {
-            pending_st_spill_active_ = false;
+            pending_st_spill_active_ = false; pending_st_spill_slice_ = {};
             return nullptr;
         }
     } else if (has_ro_pack_slice || has_st_spill_slice || has_dyn_heap || has_mesh_output) {
@@ -9115,7 +9115,7 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
             has_st_spill_slice ? &st_spill_slice : nullptr, encoder_, has_dyn_heap ? &dyn_bindings : nullptr,
             has_mesh_output, has_ro_pack_slice ? &ro_direct : nullptr, &group3_mru_);
         if (group == 0) {
-            pending_st_spill_active_ = false;
+            pending_st_spill_active_ = false; pending_st_spill_slice_ = {};
             return nullptr;
         }
         note_recorded_resource(group);
@@ -9282,8 +9282,8 @@ void CommandListBridge::trace_writer_after() {
 void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
                                  uint32_t thread_group_count_y,
                                  uint32_t thread_group_count_z) {
-    if (!writable()) {
-        return;
+    if (!writable() || thread_group_count_x == 0 || thread_group_count_y == 0 || thread_group_count_z == 0) {
+        pending_st_spill_active_ = false; pending_st_spill_slice_ = {}; return;
     }
     dispatch_clamp_batch_.close();
     ComputePipelineState* state = prepare_compute_dispatch();
@@ -9291,7 +9291,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
         return;
     }
     if (drop_null_storage_dispatch(state->pipeline_id_)) {
-        pending_st_spill_active_ = false;
+        pending_st_spill_active_ = false; pending_st_spill_slice_ = {};
         trace_compute_writes(state, false, false);
         return;
     }
@@ -9679,7 +9679,7 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
                 return false;
             }
             if (drop_null_storage_dispatch(prepared_compute_state->pipeline_id_)) {
-                pending_st_spill_active_ = false;
+                pending_st_spill_active_ = false; pending_st_spill_slice_ = {};
                 prepare_failure = IndirectSkipReason::BridgeNullStorage;
                 trace_compute_writes(prepared_compute_state, true, false);
                 return false;

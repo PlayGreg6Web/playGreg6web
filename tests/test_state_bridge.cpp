@@ -29,6 +29,7 @@
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/pso_cache.h"
 #include "gpu/ro_pack_bridge.h"
+#include "gpu/root_descriptor_reloc.h"
 #include "gpu/xbox_embedded_native.h"
 #include "wasm_boot.h"
 #include "gpu/state_bridge.h"
@@ -10494,83 +10495,30 @@ void test_st_spill_group3_compositions_and_packets() {
     //   u2 (kTexLarge): 256x256 2D RGBA8_UNORM, storage=true (dirty = 8192B > 4096B -> compute clear pass!)
     //   u3 (kTexSrgb): 16x8 2D R8G8B8A8_UNORM_SRGB, storage=false, render_target=true (-> render-out fallback!)
     //   kBufCbv / kBufInd: buffers for ro_pack + DispatchIndirect
-    constexpr uint32_t kTex2d = 501;
-    constexpr uint32_t kTex3d = 502;
-    constexpr uint32_t kTexLarge = 503;
-    constexpr uint32_t kTexSrgb = 504;
-    constexpr uint32_t kBufCbv = 505;
-    constexpr uint32_t kBufInd = 506;
-
-    bridge::TextureInfo ti2d{};
-    ti2d.format = pso::DxgiFormat::R8G8B8A8_UNORM;
-    ti2d.width = 32;
-    ti2d.height = 16;
-    ti2d.mip_levels = 2;
-    ti2d.dimension = GpuTextureDimension::Dim2D;
-    ti2d.storage = true;
-    device.register_texture(kTex2d, ti2d);
-
-    bridge::TextureInfo ti3d{};
-    ti3d.format = pso::DxgiFormat::R32_UINT;
-    ti3d.width = 8;
-    ti3d.height = 4;
-    ti3d.depth_or_array_size = 2;
-    ti3d.mip_levels = 1;
-    ti3d.dimension = GpuTextureDimension::Dim3D;
-    ti3d.storage = true;
-    device.register_texture(kTex3d, ti3d);
-
-    bridge::TextureInfo ti_large{};
-    ti_large.format = pso::DxgiFormat::R8G8B8A8_UNORM;
-    ti_large.width = 256;
-    ti_large.height = 256;
-    ti_large.mip_levels = 1;
-    ti_large.dimension = GpuTextureDimension::Dim2D;
-    ti_large.storage = true;
-    device.register_texture(kTexLarge, ti_large);
-
-    bridge::TextureInfo ti_srgb{};
-    ti_srgb.format = pso::DxgiFormat::R8G8B8A8_UNORM_SRGB;
-    ti_srgb.width = 16;
-    ti_srgb.height = 8;
-    ti_srgb.mip_levels = 1;
-    ti_srgb.dimension = GpuTextureDimension::Dim2D;
-    ti_srgb.storage = false;
-    ti_srgb.render_target = true;
-    device.register_texture(kTexSrgb, ti_srgb);
-
+    constexpr uint32_t kTex2d = 501, kTex3d = 502, kTexLarge = 503, kTexSrgb = 504, kBufCbv = 505, kBufInd = 506;
+    auto reg_tex = [&](uint32_t id, pso::DxgiFormat fmt, uint32_t w, uint32_t h, uint32_t d, uint32_t mips,
+                       GpuTextureDimension dim, bool st, bool rt) {
+        bridge::TextureInfo ti{}; ti.format = fmt; ti.width = w; ti.height = h; ti.depth_or_array_size = d;
+        ti.mip_levels = mips; ti.dimension = dim; ti.storage = st; ti.render_target = rt;
+        device.register_texture(id, ti);
+    };
+    reg_tex(kTex2d, pso::DxgiFormat::R8G8B8A8_UNORM, 32, 16, 1, 2, GpuTextureDimension::Dim2D, true, false);
+    reg_tex(kTex3d, pso::DxgiFormat::R32_UINT, 8, 4, 2, 1, GpuTextureDimension::Dim3D, true, false);
+    reg_tex(kTexLarge, pso::DxgiFormat::R8G8B8A8_UNORM, 256, 256, 1, 1, GpuTextureDimension::Dim2D, true, false);
+    reg_tex(kTexSrgb, pso::DxgiFormat::R8G8B8A8_UNORM_SRGB, 16, 8, 1, 1, GpuTextureDimension::Dim2D, false, true);
     device.register_buffer(kBufCbv, 0x500000ull, 256u);
     device.register_buffer(kBufInd, 0x600000ull, 64u);
 
     // Populate UAV descriptors in heap slots 0..3 and CBV in slot 6.
-    d3d::ViewDesc u0_desc{};
-    u0_desc.dimension = d3d::ViewDimension::Texture2D;
-    u0_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R8G8B8A8_UNORM);
-    u0_desc.first_mip = 1;
-    u0_desc.mip_levels = 1;
-    CHECK(heaps.create_unordered_access_view(kTex2d, 0, &u0_desc, uav_heap->cpu_handle(0)) == d3d::Status::Ok);
-
-    d3d::ViewDesc u1_desc{};
-    u1_desc.dimension = d3d::ViewDimension::Texture3D;
-    u1_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R32_UINT);
-    u1_desc.first_mip = 0;
-    u1_desc.mip_levels = 1;
-    CHECK(heaps.create_unordered_access_view(kTex3d, 0, &u1_desc, uav_heap->cpu_handle(1)) == d3d::Status::Ok);
-
-    d3d::ViewDesc u2_desc{};
-    u2_desc.dimension = d3d::ViewDimension::Texture2D;
-    u2_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R8G8B8A8_UNORM);
-    u2_desc.first_mip = 0;
-    u2_desc.mip_levels = 1;
-    CHECK(heaps.create_unordered_access_view(kTexLarge, 0, &u2_desc, uav_heap->cpu_handle(2)) == d3d::Status::Ok);
-
-    d3d::ViewDesc u3_desc{};
-    u3_desc.dimension = d3d::ViewDimension::Texture2D;
-    u3_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R8G8B8A8_UNORM_SRGB);
-    u3_desc.first_mip = 0;
-    u3_desc.mip_levels = 1;
-    CHECK(heaps.create_unordered_access_view(kTexSrgb, 0, &u3_desc, uav_heap->cpu_handle(3)) == d3d::Status::Ok);
-
+    auto add_uav = [&](uint32_t tex, uint32_t slot, d3d::ViewDimension dim, pso::DxgiFormat fmt, uint32_t mip) {
+        d3d::ViewDesc vd{}; vd.dimension = dim; vd.format = static_cast<uint32_t>(fmt);
+        vd.first_mip = mip; vd.mip_levels = 1;
+        CHECK(heaps.create_unordered_access_view(tex, 0, &vd, uav_heap->cpu_handle(slot)) == d3d::Status::Ok);
+    };
+    add_uav(kTex2d, 0, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM, 1);
+    add_uav(kTex3d, 1, d3d::ViewDimension::Texture3D, pso::DxgiFormat::R32_UINT, 0);
+    add_uav(kTexLarge, 2, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM, 0);
+    add_uav(kTexSrgb, 3, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM_SRGB, 0);
     d3d::ConstantBufferViewDesc cbv0{0x500000ull, 256u};
     CHECK(heaps.create_constant_buffer_view(&cbv0, uav_heap->cpu_handle(6)) == d3d::Status::Ok);
 
@@ -10620,6 +10568,10 @@ void test_st_spill_group3_compositions_and_packets() {
     CHECK(list.SetComputeRootDescriptorTable(0, uav_heap->gpu_handle(0)) == d3d::Status::Ok);
     CHECK(list.SetComputeRootConstantBufferView(1, 0x500000ull) == d3d::Status::Ok);
     list.SetComputePipelineState(cs_only.get());
+    const size_t mark_zero = enc.size();
+    list.Dispatch(0, 1, 1); list.Dispatch(1, 0, 1); list.Dispatch(1, 1, 0);
+    CHECK(enc.size() == mark_zero && list.stats().dispatches == 0u &&
+          list.stats().st_spill_dispatches == 0u && list.stats().st_spill_scatters == 0u);
     list.Dispatch(4, 2, 1);
 
     CHECK(list.stats().dispatches == 1u);
@@ -10718,181 +10670,108 @@ void test_st_spill_group3_compositions_and_packets() {
     constexpr uint64_t kCsRoSpill = 0x6102ull;
     device.register_shader_module(kCsRoSpill, 802);
     bridge::PipelineLayoutDesc pl_ro_spill{};
+    auto find_g3_bgl = [](const std::vector<Packet>& pkts) -> uint32_t {
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreatePipelineLayout) {
+                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
+                if (plp.bind_group_layout_count == 4u) return pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
+            }
+        }
+        return 0u;
+    };
     pl_ro_spill.groups.resize(1);
-    pl_ro_spill.ro_pack = true;
-    pl_ro_spill.ro_pack_visibility = GpuShaderStageBits::Compute;
+    pl_ro_spill.ro_pack = true; pl_ro_spill.ro_pack_visibility = GpuShaderStageBits::Compute;
     pl_ro_spill.ro_pack_entries = {make_ro_entry(0, 0)};
-    pl_ro_spill.st_spill = true;
-    pl_ro_spill.st_spill_visibility = GpuShaderStageBits::Compute;
+    pl_ro_spill.st_spill = true; pl_ro_spill.st_spill_visibility = GpuShaderStageBits::Compute;
     pl_ro_spill.st_spill_entries = {make_st_entry(0, 0, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
     device.register_pipeline_layout(kCsRoSpill, 0, pl_ro_spill);
     auto cs_ro_spill = device.create_compute_pipeline_state({0, kCsRoSpill}, &sig);
     CHECK(cs_ro_spill != nullptr && cs_ro_spill->diagnostics() == 0);
-
     const size_t mark_ro_spill = enc.size();
-    list.SetComputePipelineState(cs_ro_spill.get());
-    list.Dispatch(2, 1, 1);
+    list.SetComputePipelineState(cs_ro_spill.get()); list.Dispatch(2, 1, 1);
     {
         const std::vector<Packet> pkts = decode(enc, mark_ro_spill);
-        uint32_t g3_bgl = 0;
+        const uint32_t g3_bgl = find_g3_bgl(pkts); CHECK(g3_bgl != 0u);
+        bool checked_bgl = false, checked_bg = false;
         for (const Packet& pkt : pkts) {
-            if (pkt.opcode == O::CreatePipelineLayout) {
-                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
-                if (plp.bind_group_layout_count == 4u) {
-                    g3_bgl = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
-                }
-            }
-        }
-        CHECK(g3_bgl != 0u);
-        bool checked_bgl = false;
-        bool checked_bg = false;
-        for (const Packet& pkt : pkts) {
-            if (pkt.opcode == O::CreateBindGroupLayout) {
+            if (pkt.opcode == O::CreateBindGroupLayout && pod<GpuCreateBindGroupLayoutPayload>(pkt).id == g3_bgl) {
                 const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
-                if (bgl.id == g3_bgl) {
-                    checked_bgl = true;
-                    CHECK(bgl.entry_count == 2u);
-                    const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
-                    const auto e1 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry));
-                    CHECK(e0.binding == ro::kBindBuffer &&
-                          e0.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
-                    CHECK(e1.binding == sp::kBindBuffer &&
-                          e1.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage));
-                }
-            } else if (pkt.opcode == O::CreateBindGroup2) {
+                checked_bgl = true; CHECK(bgl.entry_count == 2u);
+                const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
+                const auto e1 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry));
+                CHECK(e0.binding == ro::kBindBuffer && e0.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage) &&
+                      e1.binding == sp::kBindBuffer && e1.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage));
+            } else if (pkt.opcode == O::CreateBindGroup2 && pod<GpuCreateBindGroup2Payload>(pkt).layout_id == g3_bgl) {
                 const auto bg = pod<GpuCreateBindGroup2Payload>(pkt);
-                if (bg.layout_id == g3_bgl) {
-                    checked_bg = true;
-                    CHECK(bg.entry_count == 2u);
-                    const auto e0 = pod<GpuBindGroupEntry2>(pkt, sizeof(bg));
-                    const auto e1 = pod<GpuBindGroupEntry2>(pkt, sizeof(bg) + sizeof(GpuBindGroupEntry2));
-                    CHECK(e0.binding == ro::kBindBuffer && e0.resource_id != 0u);
-                    CHECK(e1.binding == sp::kBindBuffer && e1.resource_id != 0u);
-                }
+                checked_bg = true; CHECK(bg.entry_count == 2u);
+                const auto e0 = pod<GpuBindGroupEntry2>(pkt, sizeof(bg));
+                const auto e1 = pod<GpuBindGroupEntry2>(pkt, sizeof(bg) + sizeof(GpuBindGroupEntry2));
+                CHECK(e0.binding == ro::kBindBuffer && e0.resource_id != 0u && e1.binding == sp::kBindBuffer && e1.resource_id != 0u);
             }
         }
         CHECK(checked_bgl && checked_bg);
     }
 
     // --- Case C: st_spill + rt_arena TOGETHER (group 3 bindings 6, 16..21 -> 7 entries) ---
-    constexpr uint64_t kCsRtSpill = 0x6103ull;
-    device.register_shader_module(kCsRtSpill, 803);
-    bridge::PipelineLayoutDesc pl_rt_spill{};
-    pl_rt_spill.groups.resize(1);
-    pl_rt_spill.rt_arena = true;
-    pl_rt_spill.st_spill = true;
-    pl_rt_spill.st_spill_visibility = GpuShaderStageBits::Compute;
+    constexpr uint64_t kCsRtSpill = 0x6103ull; device.register_shader_module(kCsRtSpill, 803);
+    bridge::PipelineLayoutDesc pl_rt_spill{}; pl_rt_spill.groups.resize(1); pl_rt_spill.rt_arena = true;
+    pl_rt_spill.st_spill = true; pl_rt_spill.st_spill_visibility = GpuShaderStageBits::Compute;
     pl_rt_spill.st_spill_entries = {make_st_entry(0, 0, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
     device.register_pipeline_layout(kCsRtSpill, 0, pl_rt_spill);
     auto cs_rt_spill = device.create_compute_pipeline_state({0, kCsRtSpill}, &sig);
     CHECK(cs_rt_spill != nullptr && cs_rt_spill->diagnostics() == 0);
-
     const size_t mark_rt_spill = enc.size();
-    list.SetComputePipelineState(cs_rt_spill.get());
-    list.RtRequireRange(0x1000, 64);
-    list.Dispatch(1, 1, 1);
+    list.SetComputePipelineState(cs_rt_spill.get()); list.RtRequireRange(0x1000, 64); list.Dispatch(1, 1, 1);
     {
         const std::vector<Packet> pkts = decode(enc, mark_rt_spill);
-        uint32_t g3_bgl = 0;
+        const uint32_t g3_bgl = find_g3_bgl(pkts); CHECK(g3_bgl != 0u);
+        bool checked_bgl = false, checked_bg = false;
         for (const Packet& pkt : pkts) {
-            if (pkt.opcode == O::CreatePipelineLayout) {
-                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
-                if (plp.bind_group_layout_count == 4u) {
-                    g3_bgl = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
-                }
-            }
-        }
-        CHECK(g3_bgl != 0u);
-        bool checked_bgl = false;
-        bool checked_bg = false;
-        for (const Packet& pkt : pkts) {
-            if (pkt.opcode == O::CreateBindGroupLayout) {
+            if (pkt.opcode == O::CreateBindGroupLayout && pod<GpuCreateBindGroupLayoutPayload>(pkt).id == g3_bgl) {
                 const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
-                if (bgl.id == g3_bgl) {
-                    checked_bgl = true;
-                    CHECK(bgl.entry_count == 7u);
-                    const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
-                    CHECK(e0.binding == sp::kBindBuffer);
-                    const auto e1 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry));
-                    CHECK(e1.binding == gpu::rt_arena::kBindArena0);
-                }
-            } else if (pkt.opcode == O::CreateBindGroup2) {
-                const auto bg = pod<GpuCreateBindGroup2Payload>(pkt);
-                if (bg.layout_id == g3_bgl) {
-                    checked_bg = true;
-                    CHECK(bg.entry_count == 7u);
-                }
+                checked_bgl = true; CHECK(bgl.entry_count == 7u);
+                CHECK(pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl)).binding == sp::kBindBuffer &&
+                      pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry)).binding == gpu::rt_arena::kBindArena0);
+            } else if (pkt.opcode == O::CreateBindGroup2 && pod<GpuCreateBindGroup2Payload>(pkt).layout_id == g3_bgl) {
+                checked_bg = true; CHECK(pod<GpuCreateBindGroup2Payload>(pkt).entry_count == 7u);
             }
         }
         CHECK(checked_bgl && checked_bg);
     }
 
     // --- Case D: ALL THREE TOGETHER (ro_pack + st_spill + rt_arena -> 8 entries: 5, 6, 16..21) ---
-    constexpr uint64_t kCsAll3 = 0x6104ull;
-    device.register_shader_module(kCsAll3, 804);
-    bridge::PipelineLayoutDesc pl_all3{};
-    pl_all3.groups.resize(1);
-    pl_all3.rt_arena = true;
-    pl_all3.ro_pack = true;
-    pl_all3.ro_pack_visibility = GpuShaderStageBits::Compute;
-    pl_all3.ro_pack_entries = {make_ro_entry(0, 1)};
-    pl_all3.st_spill = true;
-    pl_all3.st_spill_visibility = GpuShaderStageBits::Compute;
+    constexpr uint64_t kCsAll3 = 0x6104ull; device.register_shader_module(kCsAll3, 804);
+    bridge::PipelineLayoutDesc pl_all3{}; pl_all3.groups.resize(1); pl_all3.rt_arena = true;
+    pl_all3.ro_pack = true; pl_all3.ro_pack_visibility = GpuShaderStageBits::Compute; pl_all3.ro_pack_entries = {make_ro_entry(0, 1)};
+    pl_all3.st_spill = true; pl_all3.st_spill_visibility = GpuShaderStageBits::Compute;
     pl_all3.st_spill_entries = {make_st_entry(0, 0, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
     device.register_pipeline_layout(kCsAll3, 0, pl_all3);
     auto cs_all3 = device.create_compute_pipeline_state({0, kCsAll3}, &sig);
     CHECK(cs_all3 != nullptr && cs_all3->diagnostics() == 0);
-
     const size_t mark_all3 = enc.size();
-    list.SetComputePipelineState(cs_all3.get());
-    list.RtRequireRange(0x1000, 64);
-    list.Dispatch(1, 1, 1);
+    list.SetComputePipelineState(cs_all3.get()); list.RtRequireRange(0x1000, 64); list.Dispatch(1, 1, 1);
     {
         const std::vector<Packet> pkts = decode(enc, mark_all3);
-        uint32_t g3_bgl = 0;
+        const uint32_t g3_bgl = find_g3_bgl(pkts); CHECK(g3_bgl != 0u);
+        bool checked_bgl = false, checked_bg = false;
         for (const Packet& pkt : pkts) {
-            if (pkt.opcode == O::CreatePipelineLayout) {
-                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
-                if (plp.bind_group_layout_count == 4u) {
-                    g3_bgl = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
-                }
-            }
-        }
-        CHECK(g3_bgl != 0u);
-        bool checked_bgl = false;
-        bool checked_bg = false;
-        for (const Packet& pkt : pkts) {
-            if (pkt.opcode == O::CreateBindGroupLayout) {
+            if (pkt.opcode == O::CreateBindGroupLayout && pod<GpuCreateBindGroupLayoutPayload>(pkt).id == g3_bgl) {
                 const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
-                if (bgl.id == g3_bgl) {
-                    checked_bgl = true;
-                    CHECK(bgl.entry_count == 8u);
-                    const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
-                    const auto e1 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry));
-                    const auto e2 =
-                        pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + 2u * sizeof(GpuBindGroupLayoutEntry));
-                    CHECK(e0.binding == ro::kBindBuffer);
-                    CHECK(e1.binding == sp::kBindBuffer);
-                    CHECK(e2.binding == gpu::rt_arena::kBindArena0);
-                }
-            } else if (pkt.opcode == O::CreateBindGroup2) {
-                const auto bg = pod<GpuCreateBindGroup2Payload>(pkt);
-                if (bg.layout_id == g3_bgl) {
-                    checked_bg = true;
-                    CHECK(bg.entry_count == 8u);
-                }
+                checked_bgl = true; CHECK(bgl.entry_count == 8u);
+                CHECK(pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl)).binding == ro::kBindBuffer &&
+                      pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry)).binding == sp::kBindBuffer &&
+                      pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + 2u * sizeof(GpuBindGroupLayoutEntry)).binding == gpu::rt_arena::kBindArena0);
+            } else if (pkt.opcode == O::CreateBindGroup2 && pod<GpuCreateBindGroup2Payload>(pkt).layout_id == g3_bgl) {
+                checked_bg = true; CHECK(pod<GpuCreateBindGroup2Payload>(pkt).entry_count == 8u);
             }
         }
         CHECK(checked_bgl && checked_bg);
     }
 
     // --- Case E: Large 256x256 spilled texture (> 4 KiB dirty mask) uses GPU clear compute pass ---
-    constexpr uint64_t kCsLarge = 0x6105ull;
-    device.register_shader_module(kCsLarge, 805);
-    bridge::PipelineLayoutDesc pl_large{};
-    pl_large.groups.resize(1);
-    pl_large.st_spill = true;
-    pl_large.st_spill_visibility = GpuShaderStageBits::Compute;
+    constexpr uint64_t kCsLarge = 0x6105ull; device.register_shader_module(kCsLarge, 805);
+    bridge::PipelineLayoutDesc pl_large{}; pl_large.groups.resize(1);
+    pl_large.st_spill = true; pl_large.st_spill_visibility = GpuShaderStageBits::Compute;
     pl_large.st_spill_entries = {make_st_entry(0, 2, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
     device.register_pipeline_layout(kCsLarge, 0, pl_large);
     auto cs_large = device.create_compute_pipeline_state({0, kCsLarge}, &sig);
@@ -11046,173 +10925,281 @@ void test_mesh_pso_layout_join_failure_logs_ps_key() {
     com::reset_com_bridge();
     com::set_guest_memory(&arena);
     {
-        const uint64_t mem =
-            arena.virtual_alloc(0, 64u << 10, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
+        const uint64_t mem = arena.virtual_alloc(0, 64u << 10, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
         CHECK(mem != 0);
         const uint64_t out_slot = mem + 0x100;
-
         const std::array<uint8_t, 16> ms_ok_bytes = {'M', 'S', 'O', 'K', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
         const std::array<uint8_t, 16> ms_bad_bytes = {'M', 'S', 'B', 'D', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13};
         const std::array<uint8_t, 16> ps1_bytes = {'P', 'S', 'F', '1', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14};
         const std::array<uint8_t, 16> ps2_bytes = {'P', 'S', 'F', '2', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15};
-
-        const uint64_t ms_ok_va = mem + 0x1000;
-        const uint64_t ms_bad_va = mem + 0x1100;
-        const uint64_t ps1_va = mem + 0x1200;
-        const uint64_t ps2_va = mem + 0x1300;
-        CHECK(com::write_guest(ms_ok_va, ms_ok_bytes.data(), ms_ok_bytes.size()));
-        CHECK(com::write_guest(ms_bad_va, ms_bad_bytes.data(), ms_bad_bytes.size()));
-        CHECK(com::write_guest(ps1_va, ps1_bytes.data(), ps1_bytes.size()));
-        CHECK(com::write_guest(ps2_va, ps2_bytes.data(), ps2_bytes.size()));
-
+        const uint64_t ms_ok_va = mem + 0x1000, ms_bad_va = mem + 0x1100, ps1_va = mem + 0x1200, ps2_va = mem + 0x1300;
+        CHECK(com::write_guest(ms_ok_va, ms_ok_bytes.data(), ms_ok_bytes.size()) &&
+              com::write_guest(ms_bad_va, ms_bad_bytes.data(), ms_bad_bytes.size()) &&
+              com::write_guest(ps1_va, ps1_bytes.data(), ps1_bytes.size()) &&
+              com::write_guest(ps2_va, ps2_bytes.data(), ps2_bytes.size()));
         const uint64_t ms_ok_id = dg::shader_identity(ms_ok_bytes.data(), ms_ok_bytes.size());
         const uint64_t ms_bad_id = dg::shader_identity(ms_bad_bytes.data(), ms_bad_bytes.size());
         const uint64_t ps1_id = dg::shader_identity(ps1_bytes.data(), ps1_bytes.size());
         const uint64_t ps2_id = dg::shader_identity(ps2_bytes.data(), ps2_bytes.size());
-        const uint64_t ms_ok_key = bridge::mesh_compute_pack_key(ms_ok_id);
-        const uint64_t ms_bad_key = bridge::mesh_compute_pack_key(ms_bad_id);
-
+        const uint64_t ms_ok_key = bridge::mesh_compute_pack_key(ms_ok_id), ms_bad_key = bridge::mesh_compute_pack_key(ms_bad_id);
         auto pack = std::make_shared<gpu::ShaderPackIndex>();
-        pack->emplace(ms_ok_key, gpu::PackStage::Compute);
-        pack->emplace(ms_bad_key, gpu::PackStage::Compute);
-        pack->emplace(ps1_id, gpu::PackStage::Fragment);
-        pack->emplace(ps2_id, gpu::PackStage::Fragment);
+        pack->emplace(ms_ok_key, gpu::PackStage::Compute); pack->emplace(ms_bad_key, gpu::PackStage::Compute);
+        pack->emplace(ps1_id, gpu::PackStage::Fragment); pack->emplace(ps2_id, gpu::PackStage::Fragment);
 
         auto refl = std::make_shared<gpu::StageReflectionIndex>();
-        gpu::StageReflection mr_ok{};
-        mr_ok.stage = gpu::ReflectedStage::Compute;
-        mr_ok.has_mesh_output = true;
-        mr_ok.mesh_output = bridge::MeshOutputLayout{64, 64, 8};
-        refl->emplace(ms_ok_key, mr_ok);
+        gpu::StageReflection mr_ok{}; mr_ok.stage = gpu::ReflectedStage::Compute; mr_ok.has_mesh_output = true;
+        mr_ok.mesh_output = bridge::MeshOutputLayout{64, 64, 8}; refl->emplace(ms_ok_key, mr_ok);
+        gpu::ReflectedBinding bad_ms_binding{}; bad_ms_binding.binding = 1; bad_ms_binding.kind = gpu::ReflectedBindingKind::Uniform;
+        bad_ms_binding.source = gpu::ReflectedSource::Table; bad_ms_binding.set_user_sgpr(9);
+        gpu::StageReflection mr_bad = mr_ok; mr_bad.bindings.push_back(bad_ms_binding); refl->emplace(ms_bad_key, mr_bad);
+        gpu::ReflectedBinding bad_ps_binding{}; bad_ps_binding.binding = 133; bad_ps_binding.kind = gpu::ReflectedBindingKind::Texture;
+        bad_ps_binding.source = gpu::ReflectedSource::Table; bad_ps_binding.set_user_sgpr(12);
+        gpu::StageReflection pr1{}; pr1.stage = gpu::ReflectedStage::Fragment; pr1.bindings.push_back(bad_ps_binding); refl->emplace(ps1_id, pr1);
+        gpu::ReflectedBinding bad_ps2_binding = bad_ps_binding; bad_ps2_binding.binding = 140;
+        gpu::StageReflection pr2{}; pr2.stage = gpu::ReflectedStage::Fragment; pr2.bindings.push_back(bad_ps2_binding); refl->emplace(ps2_id, pr2);
 
-        gpu::ReflectedBinding bad_ms_binding{};
-        bad_ms_binding.group = 0;
-        bad_ms_binding.binding = 1;
-        bad_ms_binding.kind = gpu::ReflectedBindingKind::Uniform;
-        bad_ms_binding.source = gpu::ReflectedSource::Table;
-        bad_ms_binding.set_user_sgpr(9);
-        gpu::StageReflection mr_bad{};
-        mr_bad.stage = gpu::ReflectedStage::Compute;
-        mr_bad.has_mesh_output = true;
-        mr_bad.mesh_output = bridge::MeshOutputLayout{64, 64, 8};
-        mr_bad.bindings.push_back(bad_ms_binding);
-        refl->emplace(ms_bad_key, mr_bad);
-
-        gpu::ReflectedBinding bad_ps_binding{};
-        bad_ps_binding.group = 0;
-        bad_ps_binding.binding = 133;  // >= 128 (FRAGMENT_REFLECTED_BINDING_OFFSET)
-        bad_ps_binding.kind = gpu::ReflectedBindingKind::Texture;
-        bad_ps_binding.source = gpu::ReflectedSource::Table;
-        bad_ps_binding.set_user_sgpr(12);
-        gpu::StageReflection pr1{};
-        pr1.stage = gpu::ReflectedStage::Fragment;
-        pr1.bindings.push_back(bad_ps_binding);
-        refl->emplace(ps1_id, pr1);
-
-        gpu::ReflectedBinding bad_ps2_binding = bad_ps_binding;
-        bad_ps2_binding.binding = 140;
-        gpu::StageReflection pr2{};
-        pr2.stage = gpu::ReflectedStage::Fragment;
-        pr2.bindings.push_back(bad_ps2_binding);
-        refl->emplace(ps2_id, pr2);
-
-        dg::DeviceOptions opts;
-        opts.shader_pack = pack;
-        opts.stage_reflection = refl;
-        opts.sink = [](const uint8_t*, size_t) {};
+        dg::DeviceOptions opts; opts.shader_pack = pack; opts.stage_reflection = refl; opts.sink = [](const uint8_t*, size_t) {};
         auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
-        CHECK(device);
-        device->initialize_guest_payload();
-
-        auto rs_obj = std::make_unique<d3d::RootSignature>();
-        CHECK(d3d::RootSignature::build(d3d::RootSignatureDesc{}, rs_obj.get()).ok());
-        auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
-                                                        dg::device_ref(device.get()), std::move(rs_obj));
+        CHECK(device); device->initialize_guest_payload();
+        auto rs_obj = std::make_unique<d3d::RootSignature>(); CHECK(d3d::RootSignature::build(d3d::RootSignatureDesc{}, rs_obj.get()).ok());
+        auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature), dg::device_ref(device.get()), std::move(rs_obj));
         CHECK(rs);
 
-        auto format_hex = [](uint64_t v) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "0x%016" PRIx64, v);
-            return std::string(buf);
-        };
+        auto format_hex = [](uint64_t v) { char buf[32]; std::snprintf(buf, sizeof(buf), "0x%016" PRIx64, v); return std::string(buf); };
         auto find_mesh_join_logs = [&logs]() {
             std::vector<std::string> out;
-            for (const std::string& s : logs) {
-                if (s.find("d3d12_xs: mesh pipeline layout join failed (") != std::string::npos) {
-                    out.push_back(s);
-                }
-            }
+            for (const std::string& s : logs) if (s.find("d3d12_xs: mesh pipeline layout join failed (") != std::string::npos) out.push_back(s);
             return out;
         };
-
-        dg::GuestGraphicsPipelineStateDesc g{};
-        g.pRootSignature = rs->identity();
-        g.NumRenderTargets = 1;
-        g.RTVFormats[0] = 28;
-        g.SampleMask = 0xFFFFFFFFu;
-        g.SampleCount = 1;
-
-        auto create_and_expect_layout_placeholder = [&](const dg::GuestShaderBytecode& ms_code,
-                                                        const dg::GuestShaderBytecode& ps_code) {
-            g.PS = ps_code;
-            uint64_t pso_ptr = 0;
-            CHECK(com::write_guest(out_slot, pso_ptr));
-            CHECK(device->create_mesh_pso(g, ms_code, false, dg::IID_ID3D12PipelineState, com::OutPtr{out_slot}) ==
-                  dg::kSOk);
+        dg::GuestGraphicsPipelineStateDesc g{}; g.pRootSignature = rs->identity();
+        g.NumRenderTargets = 1; g.RTVFormats[0] = 28; g.SampleMask = 0xFFFFFFFFu; g.SampleCount = 1;
+        auto create_and_expect_layout_placeholder = [&](const dg::GuestShaderBytecode& ms_code, const dg::GuestShaderBytecode& ps_code) {
+            g.PS = ps_code; uint64_t pso_ptr = 0; CHECK(com::write_guest(out_slot, pso_ptr));
+            CHECK(device->create_mesh_pso(g, ms_code, false, dg::IID_ID3D12PipelineState, com::OutPtr{out_slot}) == dg::kSOk);
             CHECK(com::read_guest(out_slot, pso_ptr) && pso_ptr != 0);
-            com::detail::Resolved resolved{};
-            CHECK(com::detail::lookup_interface(pso_ptr, &resolved));
-            auto* ps_obj = static_cast<dg::PipelineState*>(resolved.object.get());
-            CHECK(ps_obj->unsupported_reason() == "mesh shaders (pipeline layout)");
+            com::detail::Resolved resolved{}; CHECK(com::detail::lookup_interface(pso_ptr, &resolved));
+            CHECK(static_cast<dg::PipelineState*>(resolved.object.get())->unsupported_reason() == "mesh shaders (pipeline layout)");
             resolved.object->release();
         };
-
-        // 1) Paired MS+PS where MS joins cleanly and PS fails at @binding(133): log must include BOTH
-        //    `mesh 0x<ms_ok_key>` and `ps 0x<ps1_id>` and record the failure in reflection_join_failures().
         create_and_expect_layout_placeholder({ms_ok_va, ms_ok_bytes.size()}, {ps1_va, ps1_bytes.size()});
         CHECK(device->reflection_join_failures() == 1);
-        auto join_logs = find_mesh_join_logs();
-        CHECK(join_logs.size() == 1);
+        auto join_logs = find_mesh_join_logs(); CHECK(join_logs.size() == 1);
         if (!join_logs.empty()) {
-            const std::string expected_head = "d3d12_xs: mesh pipeline layout join failed (mesh " +
-                                              format_hex(ms_ok_key) + ", ps " + format_hex(ps1_id) + "):\n";
-            CHECK(join_logs[0].find(expected_head) == 0);
-            CHECK(join_logs[0].find("@group(0) @binding(133)") != std::string::npos);
+            const std::string expected_head = "d3d12_xs: mesh pipeline layout join failed (mesh " + format_hex(ms_ok_key) + ", ps " + format_hex(ps1_id) + "):\n";
+            CHECK(join_logs[0].find(expected_head) == 0 && join_logs[0].find("@group(0) @binding(133)") != std::string::npos);
         }
-
-        // 2) Re-creating the identical failing (ms_ok, ps1, rs) pair is deduplicated.
         create_and_expect_layout_placeholder({ms_ok_va, ms_ok_bytes.size()}, {ps1_va, ps1_bytes.size()});
-        CHECK(device->reflection_join_failures() == 1);
-        CHECK(find_mesh_join_logs().size() == 1);
-
-        // 3) Same MS paired with a DIFFERENT failing PS (ps2) must be logged and counted distinctly.
+        CHECK(device->reflection_join_failures() == 1 && find_mesh_join_logs().size() == 1);
         create_and_expect_layout_placeholder({ms_ok_va, ms_ok_bytes.size()}, {ps2_va, ps2_bytes.size()});
         CHECK(device->reflection_join_failures() == 2);
-        join_logs = find_mesh_join_logs();
-        CHECK(join_logs.size() == 2);
+        join_logs = find_mesh_join_logs(); CHECK(join_logs.size() == 2);
         if (join_logs.size() >= 2) {
-            const std::string expected_head = "d3d12_xs: mesh pipeline layout join failed (mesh " +
-                                              format_hex(ms_ok_key) + ", ps " + format_hex(ps2_id) + "):\n";
-            CHECK(join_logs[1].find(expected_head) == 0);
-            CHECK(join_logs[1].find("@group(0) @binding(140)") != std::string::npos);
+            const std::string expected_head = "d3d12_xs: mesh pipeline layout join failed (mesh " + format_hex(ms_ok_key) + ", ps " + format_hex(ps2_id) + "):\n";
+            CHECK(join_logs[1].find(expected_head) == 0 && join_logs[1].find("@group(0) @binding(140)") != std::string::npos);
         }
-
-        // 4) Depth-only mesh PSO (no PS) where MS fails keeps the `(mesh 0x<ms_bad_key>)` header without `ps`.
         g.NumRenderTargets = 0;
         create_and_expect_layout_placeholder({ms_bad_va, ms_bad_bytes.size()}, {0, 0});
         CHECK(device->reflection_join_failures() == 3);
-        join_logs = find_mesh_join_logs();
-        CHECK(join_logs.size() == 3);
+        join_logs = find_mesh_join_logs(); CHECK(join_logs.size() == 3);
         if (join_logs.size() >= 3) {
-            const std::string expected_head =
-                "d3d12_xs: mesh pipeline layout join failed (mesh " + format_hex(ms_bad_key) + "):\n";
-            CHECK(join_logs[2].find(expected_head) == 0);
-            CHECK(join_logs[2].find(", ps 0x") == std::string::npos);
-            CHECK(join_logs[2].find("@group(0) @binding(1)") != std::string::npos);
+            const std::string expected_head = "d3d12_xs: mesh pipeline layout join failed (mesh " + format_hex(ms_bad_key) + "):\n";
+            CHECK(join_logs[2].find(expected_head) == 0 && join_logs[2].find(", ps 0x") == std::string::npos &&
+                  join_logs[2].find("@group(0) @binding(1)") != std::string::npos);
         }
     }
     com::reset_com_bridge();
     com::set_guest_memory(nullptr);
+}
+
+void test_w14_root_phase_cbv_and_heap_indexed_ro_buffer() {
+    // Part A: root_len_phase + RootDescriptor Cbv bound as ReadOnlyStorage must NOT truncate at 64 KiB
+    // (both reflection-joined and prewarmed layouts lacking allow_any_readonly_buffer), while Uniform keeps 64 KiB cap.
+    {
+        d3d::DescriptorHeapRegistry heaps; d3d::ResourceStateRegistry states;
+        uint64_t uniform_reloc_size = 0;
+        bridge::BridgeOptions opts = counting_options(9100); opts.share_bind_groups = false;
+        opts.relocate_uniform = [&](uint64_t, uint64_t size, uint64_t, uint32_t* id, uint64_t* off) {
+            uniform_reloc_size = size; *id = 777; *off = 512; return true;
+        };
+        bridge::StateBridgeDevice device(heaps, opts, &states);
+        constexpr uint32_t kRtv = 100, kBuf = 301;
+        constexpr uint64_t kBufVa = 0x800000ull, kBufBytes = 256u << 10, kViewOff = 0x140u;
+        device.register_texture(kRtv, {pso::DxgiFormat::B8G8R8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+        device.register_buffer(kBuf, kBufVa, kBufBytes);
+        d3d::DescriptorHeap* rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 1, false);
+        CHECK(heaps.create_render_target_view(kRtv, nullptr, rtv_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+        d3d::RootSignatureDesc rsd{}; d3d::RootParameterDesc p0{}; p0.parameter_type = d3d::RootParameterType::Cbv;
+        rsd.parameters.push_back(p0);
+        d3d::RootSignature root; CHECK(d3d::RootSignature::build(rsd, &root).ok());
+        const bridge::MeshOutputLayout out{64, 32, 8};
+        gpu::StageReflection ms_refl{}; ms_refl.stage = gpu::ReflectedStage::Compute;
+        ms_refl.has_mesh_output = true; ms_refl.mesh_output = out; ms_refl.mesh_root_len_phase = true;
+        gpu::ReflectedBinding rb_u{}; rb_u.binding = 0; rb_u.kind = gpu::ReflectedBindingKind::Uniform;
+        rb_u.min_binding_size = 64; rb_u.source = gpu::ReflectedSource::RootDescriptor; rb_u.set_user_sgpr(gpu::kMeshUserDataBase);
+        gpu::ReflectedBinding rb_s{}; rb_s.binding = 1; rb_s.kind = gpu::ReflectedBindingKind::ReadOnlyStorage;
+        rb_s.source = gpu::ReflectedSource::RootDescriptor; rb_s.set_user_sgpr(gpu::kMeshUserDataBase);
+        ms_refl.bindings.push_back(rb_u); ms_refl.bindings.push_back(rb_s);
+
+        bridge::PipelineLayoutDesc ms_layout{}; std::string report;
+        gpu::JoinOptions jopts{}; jopts.user_data_base = gpu::kMeshUserDataBase; jopts.root_len_phase = true;
+        CHECK(gpu::join_pipeline_layout(rsd, false, {{GpuShaderStageBits::Compute, &ms_refl, gpu::kMeshUserDataBase}},
+                                        &ms_layout, &report, nullptr, jopts));
+        CHECK(ms_layout.groups.size() == 1u && ms_layout.groups[0].bindings.size() == 2u);
+        const auto& b0 = ms_layout.groups[0].bindings[0].join;
+        const auto& b1 = ms_layout.groups[0].bindings[1].join;
+        CHECK(!b0.allow_any_readonly_buffer && !b0.root_len_phase);
+        CHECK(b1.allow_any_readonly_buffer && b1.root_len_phase && b1.register_class == d3d::DescriptorRangeType::Cbv);
+
+        const uint64_t kMsKey = bridge::mesh_compute_pack_key(0x9101ull), kMsPrewarm = bridge::mesh_compute_pack_key(0x9103ull);
+        const uint64_t kDrawVs = bridge::mesh_draw_vertex_identity(out), kPs = 0x9102ull;
+        device.register_shader_module(kMsKey, 11); device.register_shader_module(kMsPrewarm, 12);
+        device.register_shader_module(kDrawVs, 13); device.register_shader_module(kPs, 14);
+        device.register_pipeline_layout(kMsKey, 0, ms_layout);
+        bridge::PipelineLayoutDesc prewarm_layout = ms_layout;
+        prewarm_layout.groups[0].bindings[1].join.allow_any_readonly_buffer = false;
+        device.register_pipeline_layout(kMsPrewarm, 0, prewarm_layout);
+        bridge::PipelineLayoutDesc draw_layout{}; draw_layout.groups.resize(1);
+        device.register_pipeline_layout(kDrawVs, kPs, draw_layout);
+
+        pso::D3D12GraphicsPsoDesc desc = Scene::pso_desc(); desc.vs = kDrawVs; desc.ps = kPs;
+        desc.DSVFormat = pso::DxgiFormat::UNKNOWN; desc.pInputElementDescs = nullptr; desc.NumInputElements = 0;
+        auto mesh = device.create_mesh_pipeline_state(desc, kMsKey, out, &root);
+        auto mesh_prewarm = device.create_mesh_pipeline_state(desc, kMsPrewarm, out, &root);
+        CHECK(mesh != nullptr && mesh->diagnostics() == 0 && mesh_prewarm != nullptr && mesh_prewarm->diagnostics() == 0);
+
+        gpu::CommandEncoder enc; bridge::CommandListBridge list(device, enc);
+        const d3d::CpuDescriptorHandle rtv0 = rtv_heap->cpu_handle(0);
+        CHECK(list.SetGraphicsRootSignature(&root) == d3d::Status::Ok);
+        CHECK(list.SetGraphicsRootConstantBufferView(0, kBufVa + kViewOff) == d3d::Status::Ok);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        const uint64_t want_size = bridge::root_phase_view_size(kBufBytes - 0x100u, 0x40u);
+        CHECK(want_size > d3d::kMaxUniformBindingSize && (want_size & 255u) == 0x40u);
+        auto check_mesh_bg = [&](bridge::MeshPipelineState* m) {
+            const size_t mark = enc.size();
+            list.SetMeshPipelineState(m); CHECK(list.DispatchMesh(1, 1, 1));
+            const Packet* bg = nullptr;
+            const auto pkts = decode(enc, mark);
+            for (const Packet& p : pkts) {
+                if (p.opcode == GpuOpcode::CreateBindGroup2 &&
+                    pod<GpuCreateBindGroup2Payload>(p).entry_count == 2u) { bg = &p; break; }
+            }
+            CHECK(bg != nullptr);
+            if (bg != nullptr) {
+                const auto e0 = pod<GpuBindGroupEntry2>(*bg, sizeof(GpuCreateBindGroup2Payload));
+                const auto e1 = pod<GpuBindGroupEntry2>(*bg, sizeof(GpuCreateBindGroup2Payload) + sizeof(GpuBindGroupEntry2));
+                CHECK(e0.binding == 0u && e0.resource_id == 777u);
+                CHECK(e1.binding == 1u && e1.resource_id == kBuf && e1.offset == 0x100u && e1.size == want_size);
+            }
+        };
+        check_mesh_bg(mesh.get());
+        CHECK(uniform_reloc_size == d3d::kMaxUniformBindingSize);
+        check_mesh_bg(mesh_prewarm.get());
+        const size_t mark_zero_m = enc.size();
+        CHECK(list.DispatchMesh(0, 1, 1) && enc.size() == mark_zero_m);
+    }
+
+    // Part B: cbv_indexed_resource_heap (s8 inside s5 root constants, stride 336) + allow_any_readonly_buffer on
+    // PlanSource::HeapIndexed + sliced ro_pack root constants (root_constants_dword_offset = 3).
+    {
+        struct MemOnlySource final : d3d::DescriptorSlotSource {
+            uint64_t base = 0; std::vector<uint8_t> mem;
+            bool reads(const d3d::DescriptorHeap&) const override { return false; }
+            bool snapshot(const d3d::DescriptorHeap&, uint32_t, uint32_t, std::vector<uint8_t>*) const override { return false; }
+            d3d::ViewDescriptor view(const d3d::DescriptorHeap&, uint32_t, d3d::DescriptorRangeType) const override { return {}; }
+            bool sampler(const d3d::DescriptorHeap&, uint32_t, d3d::SamplerDesc*) const override { return false; }
+            bool read_gpu_memory(uint64_t addr, void* out, size_t n) const override {
+                if (addr < base || addr - base + n > mem.size()) return false;
+                std::memcpy(out, mem.data() + (addr - base), n); return true;
+            }
+        } src;
+        src.base = 0x900000ull; src.mem.assign(4096u, 0u);
+        const uint32_t slot_a = 5u, slot_b = 7u;
+        std::memcpy(src.mem.data() + 288u, &slot_a, 4u);
+        std::memcpy(src.mem.data() + 288u + 336u, &slot_b, 4u);
+
+        d3d::DescriptorHeapRegistry heaps; d3d::ResourceStateRegistry states;
+        bridge::BridgeOptions opts = counting_options(9200); opts.slot_source = &src;
+        bridge::StateBridgeDevice device(heaps, opts, &states);
+        constexpr uint32_t kSkinA = 401, kSkinB = 402;
+        device.register_buffer(kSkinA, 0x910000ull, 512u);
+        device.register_buffer(kSkinB, 0x920000ull, 768u);
+        d3d::DescriptorHeap* heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 32, true);
+        d3d::ConstantBufferViewDesc cb_tbl{src.base, 4096u}, cb_a{0x910000ull, 512u}, cb_b{0x920000ull, 768u};
+        CHECK(heaps.create_constant_buffer_view(&cb_a, heap->cpu_handle(5)) == d3d::Status::Ok &&
+              heaps.create_constant_buffer_view(&cb_b, heap->cpu_handle(7)) == d3d::Status::Ok &&
+              heaps.create_constant_buffer_view(&cb_tbl, heap->cpu_handle(21)) == d3d::Status::Ok);
+
+        d3d::RootSignatureDesc crs{};
+        d3d::RootParameterDesc p_tbl{}; p_tbl.parameter_type = d3d::RootParameterType::DescriptorTable;
+        d3d::DescriptorRangeDesc r_cbv{}; r_cbv.range_type = d3d::DescriptorRangeType::Cbv; r_cbv.num_descriptors = 32;
+        p_tbl.ranges = {r_cbv};
+        d3d::RootParameterDesc p_rc{}; p_rc.parameter_type = d3d::RootParameterType::Constants32Bit;
+        p_rc.shader_register = 1; p_rc.num_32bit_values = 4;
+        crs.parameters = {p_tbl, p_rc};
+        d3d::RootSignature csig; CHECK(d3d::RootSignature::build(crs, &csig).ok());
+
+        gpu::StageReflection cs_refl{}; cs_refl.stage = gpu::ReflectedStage::Compute;
+        gpu::ReflectedBinding rb{}; rb.binding = 0; rb.kind = gpu::ReflectedBindingKind::ReadOnlyStorage;
+        rb.source = gpu::ReflectedSource::CbvIndexedResourceHeap; rb.set_cbv(gpu::ReflectedCbv::Table);
+        rb.set_user_sgpr(4); rb.set_table_byte_offset(672); rb.set_cb_byte_offset(288);
+        rb.set_heap_shift(5); rb.set_heap_stride(32); rb.set_cb_index_user_sgpr(8); rb.set_cb_index_stride(336);
+        cs_refl.bindings.push_back(rb);
+        bridge::PipelineLayoutDesc cs_layout{}; std::string report;
+        CHECK(gpu::join_pipeline_layout(crs, true, {{GpuShaderStageBits::Compute, &cs_refl}}, &cs_layout, &report));
+        CHECK(cs_layout.groups.size() == 1u && cs_layout.groups[0].bindings.size() == 1u);
+        const auto& cj = cs_layout.groups[0].bindings[0].join;
+        CHECK(cj.allow_any_readonly_buffer && cj.cb_index_parameter == 1u && cj.cb_index_dword == 3u && cj.cb_index_stride == 336u);
+
+        constexpr uint64_t kCsSkin = 0x9201ull, kCsRo = 0x9202ull;
+        device.register_shader_module(kCsSkin, 21); device.register_pipeline_layout(kCsSkin, 0, cs_layout);
+        auto skin_pso = device.create_compute_pipeline_state({0, kCsSkin}, &csig);
+        CHECK(skin_pso != nullptr && skin_pso->diagnostics() == 0);
+
+        bridge::PipelineLayoutDesc ro_layout{}; ro_layout.groups.resize(1);
+        ro_layout.ro_pack = true; ro_layout.ro_pack_visibility = GpuShaderStageBits::Compute;
+        bridge::LayoutBinding ro_rc{}; ro_rc.entry = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                                                  static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+        ro_rc.join = join(0, d3d::DescriptorRangeType::Cbv, 1, true); ro_rc.join.root_constants_dword_offset = 3u;
+        ro_layout.ro_pack_entries.push_back(ro_rc);
+        device.register_shader_module(kCsRo, 22); device.register_pipeline_layout(kCsRo, 0, ro_layout);
+        auto ro_pso = device.create_compute_pipeline_state({0, kCsRo}, &csig);
+        CHECK(ro_pso != nullptr && ro_pso->diagnostics() == 0);
+
+        gpu::CommandEncoder enc; bridge::CommandListBridge list(device, enc);
+        d3d::DescriptorHeap* bound_heaps[] = {heap};
+        CHECK(list.SetDescriptorHeaps(1, bound_heaps) == d3d::Status::Ok &&
+              list.SetComputeRootSignature(&csig) == d3d::Status::Ok &&
+              list.SetComputeRootDescriptorTable(0, heap->gpu_handle(0)) == d3d::Status::Ok);
+        list.SetComputePipelineState(skin_pso.get());
+        auto check_skin = [&](uint32_t s8_val, uint32_t want_id, uint64_t want_sz) {
+            const uint32_t rc[4] = {11u, 22u, 33u, s8_val};
+            CHECK(list.SetComputeRoot32BitConstants(1, 4, rc, 0) == d3d::Status::Ok);
+            const size_t mark = enc.size(); list.Dispatch(1, 1, 1);
+            const auto pkts = decode(enc, mark);
+            const Packet* bg = nullptr;
+            for (const Packet& p : pkts) if (p.opcode == GpuOpcode::CreateBindGroup2) { bg = &p; break; }
+            CHECK(bg != nullptr);
+            if (bg != nullptr) {
+                const auto e0 = pod<GpuBindGroupEntry2>(*bg, sizeof(GpuCreateBindGroup2Payload));
+                CHECK(e0.binding == 0u && e0.resource_id == want_id && e0.offset == 0u && e0.size == want_sz);
+            }
+        };
+        check_skin(0u, kSkinA, 512u);
+        check_skin(1u, kSkinB, 768u);
+
+        const uint32_t rc_slice[4] = {11u, 22u, 33u, 0xCAFEBABEu};
+        CHECK(list.SetComputeRoot32BitConstants(1, 4, rc_slice, 0) == d3d::Status::Ok);
+        list.SetComputePipelineState(ro_pso.get());
+        const size_t mark_ro = enc.size(); list.Dispatch(1, 1, 1); list.Close();
+        bool saw_sliced_rc = false;
+        for (const Packet& p : decode(enc, mark_ro)) {
+            if (p.opcode != GpuOpcode::WriteBuffer) continue;
+            const auto w = pod<GpuWriteBufferPayload>(p);
+            if (w.data_len >= 4u && pod<uint32_t>(p, sizeof(w)) == 0xCAFEBABEu) { saw_sliced_rc = true; break; }
+        }
+        CHECK(saw_sliced_rc);
+    }
 }
 
 int main() {
@@ -11302,6 +11289,7 @@ int main() {
     test_bind_group_plan_dedup_and_weak_expiration();
     test_lazy_mesh_pipeline_state_and_plan_sharing();
     test_mesh_pso_layout_join_failure_logs_ps_key();
+    test_w14_root_phase_cbv_and_heap_indexed_ro_buffer();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

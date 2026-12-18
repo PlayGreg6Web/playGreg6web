@@ -1042,9 +1042,13 @@ bool CommandListBridge::DispatchMesh(uint32_t x, uint32_t y, uint32_t z) {
         }
         ++stats_.mesh_skipped;
         diagnostics_ |= BridgeDiag::DrawSkipped;
+        pending_st_spill_active_ = false;
+        pending_st_spill_slice_ = {};
         return false;
     }
     if (groups == 0) {
+        pending_st_spill_active_ = false;
+        pending_st_spill_slice_ = {};
         return true;  // no groups
     }
     if (!prepare_mesh_stage()) {
@@ -1096,7 +1100,11 @@ bool CommandListBridge::bind_root_phase_entry(const StateBridgeDevice::GroupLayo
         const uint64_t aligned = e.offset & ~(kRootPhaseAlign - 1u);
         const uint64_t allocated = device_.buffer_allocated_size(e.resource_id);
         uint64_t avail = allocated > aligned ? allocated - aligned : 0;
-        if (e.size != 0) {
+        // A root CBV bound as ReadOnlyStorage with root_len_phase covers the remainder of the buffer,
+        // never a 64 KiB uniform slice (including prewarmed layouts lacking allow_any_readonly_buffer).
+        const bool truncated_root_cbv = e.size == d3d::kMaxUniformBindingSize &&
+                                        group.joins[i].register_class == d3d::DescriptorRangeType::Cbv;
+        if (e.size != 0 && !truncated_root_cbv) {
             avail = std::min(avail, e.offset - aligned + e.size);
         }
         id = e.resource_id;
@@ -1108,7 +1116,8 @@ bool CommandListBridge::bind_root_phase_entry(const StateBridgeDevice::GroupLayo
             const uint64_t room = allocated > e.offset ? allocated - e.offset : 0;
             const uint64_t base = device_.buffer_gpu_va(e.resource_id);
             va = base + e.offset;
-            size = (std::min(e.size != 0 ? e.size : room, kMaxRootStorageRelocBytes) + kRootPhaseAlign - 1u) & ~(kRootPhaseAlign - 1u);
+            const uint64_t reloc_span = (e.size != 0 && !truncated_root_cbv) ? e.size : room;
+            size = (std::min(reloc_span, kMaxRootStorageRelocBytes) + kRootPhaseAlign - 1u) & ~(kRootPhaseAlign - 1u);
             if (base == 0 || size == 0 || !device_.options().relocate_storage ||
                 !device_.options().relocate_storage(va, size, &id, &home)) {
                 return false;

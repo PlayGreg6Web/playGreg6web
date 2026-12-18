@@ -2614,7 +2614,7 @@ BindGroupPlan BindGroupPlan::build(
             }
             if (index_ok && b.heap_shift < 32 &&
                 (b.heap == HeapAccess::Sampler) == (b.register_class == DescriptorRangeType::Sampler)) {
-                e.source = PlanSource::HeapIndexed;
+                e.source = PlanSource::HeapIndexed; e.allow_any_readonly_buffer = b.allow_any_readonly_buffer;
                 plan.has_heap_indexed_ = true;
                 e.root_parameter_index = b.heap_index_source == HeapIndexSource::Constant ? kNoIndex
                                                                                            : b.heap_index_parameter;
@@ -2719,7 +2719,7 @@ BindGroupPlan BindGroupPlan::build(
                 e.table_offset = table_offset;
                 break;
             case SlotSource::RootDescriptor:
-                e.source = PlanSource::RootDescriptor;
+                e.source = PlanSource::RootDescriptor; e.allow_any_readonly_buffer = b.allow_any_readonly_buffer;
                 break;
             case SlotSource::RootConstants:
                 e.source = PlanSource::RootConstants;
@@ -3274,7 +3274,7 @@ void BindGroupCache::resolve_entries(
                     e.kind = BindResourceKind::Buffer;
                     e.resource_id = res.resource_id;
                     e.offset = res.offset;
-                    if (p.register_class == DescriptorRangeType::Cbv) {
+                    if (p.register_class == DescriptorRangeType::Cbv && !p.allow_any_readonly_buffer) {
                         const uint64_t remaining = res.resource_size > res.offset ? res.resource_size - res.offset : 0;
                         e.size = std::min(remaining, kMaxUniformBindingSize);
                     }
@@ -3310,7 +3310,7 @@ void BindGroupCache::resolve_entries(
                 if (rs.valid) {
                     slot.gpu_handle = rs.heap->gpu_handle(rs.index).ptr;
                     slot.generation = rs.heap->generation();
-                    table_entry(slot_source_, *rs.heap, rs.index, p.register_class, resolver, resolver_user, &e);
+                    table_entry(slot_source_, *rs.heap, rs.index, p.register_class, resolver, resolver_user, &e, p.allow_any_readonly_buffer);
                 } else {
                     ++out->heap_index_misses;  // index outside the bound heap: bound as null, counted
                     out->cb_index_misses += rs.cb_miss ? 1u : 0u;
@@ -3322,7 +3322,7 @@ void BindGroupCache::resolve_entries(
                 if (heap_slot(state, bind_point, p, slot_source_, &heap, &index, &cb_miss)) {
                     slot.gpu_handle = heap->gpu_handle(index).ptr;
                     slot.generation = heap->generation();
-                    table_entry(slot_source_, *heap, index, p.register_class, resolver, resolver_user, &e);
+                    table_entry(slot_source_, *heap, index, p.register_class, resolver, resolver_user, &e, p.allow_any_readonly_buffer);
                 } else {
                     ++out->heap_index_misses;
                     out->cb_index_misses += cb_miss ? 1u : 0u;
@@ -4205,7 +4205,7 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
             e.binding = p.binding;
             e.root_parameter_index = p.root_parameter_index;
             if (slot_desc != nullptr) {
-                table_entry(&source, *slot_desc->heap, slot_desc->index, p.register_class, resolver, resolver_user, &e);
+                table_entry(&source, *slot_desc->heap, slot_desc->index, p.register_class, resolver, resolver_user, &e, p.allow_any_readonly_buffer);
             }
         }
         group->null_entries += e.kind == BindResourceKind::Null ? 1u : 0u;

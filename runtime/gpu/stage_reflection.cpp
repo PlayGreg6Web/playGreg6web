@@ -3889,8 +3889,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.heap_index_parameter = static_cast<uint32_t>(pi);
-            lb.join.heap_index_dword = dword;
+            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+            lb.join.heap_index_parameter = static_cast<uint32_t>(pi); lb.join.heap_index_dword = dword;
             lb.join.heap_shift = b_heap_shift;
             if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
                 lb.join.heap_stride = b_heap_stride;
@@ -3943,8 +3943,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.heap_index_parameter = jcb.pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(jcb.pi);
-            lb.join.heap_index_source = jcb.from;
+            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+            lb.join.heap_index_parameter = jcb.pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(jcb.pi); lb.join.heap_index_source = jcb.from;
             lb.join.cb_table_slot = jcb.cb_table_slot;
             lb.join.heap_shift = b_heap_shift;
             if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
@@ -4028,8 +4028,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                       ? d3d::DescriptorRangeType::Uav
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-            lb.join.heap_index_source = jcb.from;
-            lb.join.heap_shift = b_heap_shift;
+            lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+            lb.join.heap_index_source = jcb.from; lb.join.heap_shift = b_heap_shift;
             // S63 emits a non-power-of-two scale (s_mul_i32 * 24) as shift 0 plus that stride;
             // a power-of-two stride is the shift itself.
             if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
@@ -4186,8 +4186,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                               : d3d::DescriptorRangeType::Srv;
                     reg = space = 0;
                     lb.join.heap = is_sampler_heap ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
-                    lb.join.heap_index_source = d3d::HeapIndexSource::Constant;
-                    lb.join.heap_index_parameter = d3d::kNoIndex;
+                    lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
+                    lb.join.heap_index_source = d3d::HeapIndexSource::Constant; lb.join.heap_index_parameter = d3d::kNoIndex;
                     lb.join.heap_index_dword = slot_index;
                     lb.join.heap_shift = is_sampler_heap ? 4u : 5u;
                     is_implicit_heap = true;
@@ -4292,8 +4292,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
                         fail(b, pname() + " is not a root descriptor");
                         continue;
                     }
-                    reg = p.shader_register;
-                    space = p.register_space;
+                    reg = p.shader_register; space = p.register_space;
+                    lb.join.allow_any_readonly_buffer = b.kind == ReflectedBindingKind::ReadOnlyStorage;
                     break;
                 case ReflectedSource::StaticSampler:
                 case ReflectedSource::SamplerHeap:
