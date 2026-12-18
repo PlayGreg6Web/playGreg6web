@@ -2689,6 +2689,16 @@ pub(super) fn plan_program(
         } else {
             (Vec::new(), None)
         };
+    if stage == ShaderStage::Compute
+        && !is_mesh
+        && options.workgroup_size == DEFAULT_COMPUTE_WORKGROUP_SIZE
+        && options.fssm_meta.as_ref().and_then(|m| m.cs_num_threads).is_none()
+        && !read_before_write_vgprs.contains(&1)
+        && !read_before_write_vgprs.contains(&2)
+        && let Some(inferred) = super::lds_extended::infer_1d_workgroup_from_tgid_shift(active, &compute_seed_wg_sgprs)
+    {
+        workgroup_size = inferred;
+    }
 
     let mut ps_mrts: Vec<u8> = ps_mrt_set.into_iter().collect();
     if stage == ShaderStage::Fragment
@@ -3594,11 +3604,11 @@ mod tests {
     }
 }
 
-/// Whether a native `COMPUTE_NUM_THREAD_*` shape fits WebGPU's default compute limits
-/// (`maxComputeWorkgroupSizeX/Y/Z` 256/256/64, `maxComputeInvocationsPerWorkgroup` 256).
+/// Whether a native `COMPUTE_NUM_THREAD_*` shape fits WebGPU's negotiated compute limits
+/// (`maxComputeWorkgroupSizeX/Y/Z` 1024/1024/64, `maxComputeInvocationsPerWorkgroup` 1024).
 fn native_workgroup_size_fits([x, y, z]: [u32; 3]) -> bool {
-    (1..=256).contains(&x)
-        && (1..=256).contains(&y)
+    (1..=1024).contains(&x)
+        && (1..=1024).contains(&y)
         && (1..=64).contains(&z)
-        && x * y * z <= 256
+        && x * y * z <= 1024
 }

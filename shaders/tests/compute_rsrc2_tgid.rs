@@ -201,8 +201,15 @@ fn num_threads_sets_workgroup_size_within_webgpu_limits() {
         "{}",
         out.wgsl
     );
-    // Over WebGPU's default 256 invocations: keep the default shape.
+    // Up to WebGPU's negotiated 1024 invocations: preserve native shape.
     let out = translate(&words, meta(r2, [32, 32, 1]));
+    assert!(
+        out.wgsl.contains("@workgroup_size(32, 32, 1)"),
+        "{}",
+        out.wgsl
+    );
+    // Over 1024 invocations: keep the default shape.
+    let out = translate(&words, meta(r2, [32, 64, 1]));
     assert!(
         out.wgsl.contains("@workgroup_size(64, 1, 1)"),
         "{}",

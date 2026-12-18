@@ -9,25 +9,31 @@
 //!   hardware subgroup (32-wide NVIDIA/Apple/Intel or 64-wide AMD) claims a disjoint slice in
 //!   uniform control flow, with an exact per-active-lane fallback in LDS emulation mode.
 //! - Exact-fit dynamic LDS array sizing (`compute_lds_dwords` & `compute_wave_lds_dwords`):
-//!   - `pg6_wave_lds` is sized to the exact workgroup wave footprint (`64`, `128`, `192`, `256`
-//!     dwords; falling back to `256` when unknown or > 256).
+//!   - `pg6_wave_lds` is sized to the exact workgroup wave footprint (`64`..=`1024` dwords in
+//!     64-lane steps, up to 4 KiB; falling back to `1024` when unknown or > 1024).
 //!   - `lds` shrinks to the exact power-of-2 size (`64`..=`2048` dwords) ONLY when a sound static
 //!     bound analysis proves every LDS access is strictly in-bounds; whenever any dynamic or
 //!     unproven LDS address exists it retains the full `4096` dwords (16 KiB), upgrading to
 //!     `8192` dwords (32 KiB) when offsets exceed 16 KiB (and `wave_lds` is absent).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use naga::{
-    AtomicFunction, BinaryOperator, Block, CollectiveOperation, Expression, Handle,
-    PredeclaredType, Scalar, Statement, SubgroupOperation,
+    AddressSpace, AtomicFunction, BinaryOperator, Binding, Block, BuiltIn, CollectiveOperation,
+    Expression, Function, Handle, LocalVariable, Module, PredeclaredType, Scalar, Statement,
+    StorageAccess, SubgroupOperation, TypeInner, UnaryOperator,
 };
 
 use crate::convert::ShaderStage;
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
+use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, StructuredNode};
 use crate::wave_emul::emit_subgroup_collective;
 
+use super::control_flow::CfLocals;
+use super::dpp::is_dpp_src0;
+use super::exec_dataflow::{ExecCfgAnalysis, ExecFlowState};
 use super::ir_state::IrEmitter;
+use super::isa_helpers::{DsLdsOp, ds_lds_op};
 use super::types::LDS_WORKGROUP_DWORDS;
 
 /// Minimum power-of-2 LDS capacity (64 dwords = 256 B) when all LDS accesses are provably bounded.
@@ -52,8 +58,9 @@ pub(crate) fn rsrc2_lds_size_bytes(compute_pgm_rsrc2: u32) -> Option<u32> {
 /// LDS offsets >= 16 KiB (`0x4000`) and does not also allocate `wave_lds`.
 pub(super) const EXTENDED_LDS_WORKGROUP_DWORDS: u32 = 8192;
 
-/// Maximum `pg6_wave_lds` capacity (256 u32 dwords = 1 KiB, matching `local_idx & 255u`).
-pub(super) const MAX_WAVE_LDS_DWORDS: u32 = 256;
+/// Maximum `pg6_wave_lds` capacity (1024 u32 dwords = 4 KiB, matching max 1024-thread
+/// compute workgroups while staying within the 32 KiB workgroup storage budget alongside 16 KiB `lds`).
+pub(super) const MAX_WAVE_LDS_DWORDS: u32 = 1024;
 
 /// Wave-lane alignment granularity (64 lanes) for `pg6_wave_lds` indexing
 /// (`(slot & !63u) | (lane & 63u)`).
@@ -62,8 +69,8 @@ const WAVE_LDS_LANE_GRANULARITY: u32 = 64;
 /// Compute the exact lossless `pg6_wave_lds` element count for `workgroup_size`.
 ///
 /// Never allocates fewer than `wg_x * wg_y * wg_z` elements (rounded up to the 64-lane wave
-/// granularity required by `wave_base | (lane & 63u)`), and falls back to `256` whenever the
-/// workgroup size is unknown/zero, overflows, or exceeds `256` threads.
+/// granularity required by `wave_base | (lane & 63u)`), and falls back to `1024` whenever the
+/// workgroup size is unknown/zero, overflows, or exceeds `1024` threads.
 pub(super) fn compute_wave_lds_dwords(workgroup_size: [u32; 3]) -> u32 {
     let [wx, wy, wz] = workgroup_size;
     if wx == 0 || wy == 0 || wz == 0 {
@@ -1028,4 +1035,459 @@ impl IrEmitter {
         self.store_vgpr_u32(vdst, val);
         true
     }
+
+    /// Lower a side-effect-free wave-reduction `StructuredNode::If` branchlessly at workgroup-
+    /// uniform control flow (`cf_depth == 0`) with a `pg6_wave_lds` ballot (`WaveActiveAnyTrue`)
+    /// predicate and `select` merges on all modified scalar locals.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lower_flattened_pure_wave_if(
+        &mut self,
+        cond: BranchKind,
+        then_branch: &StructuredNode,
+        else_branch: Option<&StructuredNode>,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+        locals: CfLocals<'_>,
+        exec_cfg: &ExecCfgAnalysis,
+        exec_state: &mut ExecFlowState,
+    ) {
+        let (raw_pred, invert) = match cond {
+            BranchKind::Unconditional => (self.lit_bool(true), false),
+            BranchKind::Scc1 | BranchKind::Scc0 => (self.load_scc(), cond == BranchKind::Scc0),
+            BranchKind::Vccnz | BranchKind::Vccz => (self.load_vcc_nonzero(), cond == BranchKind::Vccz),
+            BranchKind::Execnz | BranchKind::Execz => {
+                let (e, z) = (self.load_exec(), self.lit_u32(0));
+                (self.emit_bin(BinaryOperator::NotEqual, e, z), cond == BranchKind::Execz)
+            }
+        };
+        let wave_any = if cond == BranchKind::Unconditional {
+            raw_pred
+        } else if let Some((lo, hi)) = self.emit_wave_lds_ballot(raw_pred) {
+            let any_bits = self.emit_bin(BinaryOperator::InclusiveOr, lo, hi);
+            let z = self.lit_u32(0);
+            self.emit_bin(BinaryOperator::NotEqual, any_bits, z)
+        } else {
+            raw_pred
+        };
+        let take_then = if invert {
+            self.emit_expr(Expression::Unary { op: UnaryOperator::LogicalNot, expr: wave_any })
+        } else {
+            wave_any
+        };
+
+        let entry_state = *exec_state;
+        let flat_locals = CfLocals { flattened_exec: true, ..locals };
+        let mut then_state = entry_state;
+        let saved = std::mem::replace(&mut self.func.body, Block::new());
+        self.sync_exec_state(then_state);
+        self.lower_structured_with_budget(then_branch, cfg, insts, flat_locals, exec_cfg, &mut then_state);
+        let then_block = std::mem::replace(&mut self.func.body, saved);
+        let then_written = collect_stored_scalar_locals(&then_block, &self.func, &self.module);
+
+        let pre_vals: Vec<_> = then_written.iter().map(|&lv| (lv, self.load_local(lv))).collect();
+        for (stmt, span) in then_block.span_into_iter() {
+            self.func.body.push(stmt, span);
+        }
+        let mut then_vals: BTreeMap<_, _> = then_written.iter().map(|&lv| (lv, self.load_local(lv))).collect();
+
+        if let Some(eb) = else_branch {
+            for &(lv, pre) in &pre_vals {
+                self.store_local(lv, pre);
+            }
+            let mut else_state = entry_state;
+            let saved = std::mem::replace(&mut self.func.body, Block::new());
+            self.sync_exec_state(else_state);
+            self.lower_structured_with_budget(eb, cfg, insts, flat_locals, exec_cfg, &mut else_state);
+            let else_block = std::mem::replace(&mut self.func.body, saved);
+            let else_written = collect_stored_scalar_locals(&else_block, &self.func, &self.module);
+            for &lv in &else_written {
+                then_vals.entry(lv).or_insert_with(|| self.load_local(lv));
+            }
+            for (stmt, span) in else_block.span_into_iter() {
+                self.func.body.push(stmt, span);
+            }
+            let mut all_written = then_written;
+            all_written.extend(else_written);
+            for lv in all_written {
+                let else_v = self.load_local(lv);
+                let merged = self.emit_select(take_then, then_vals[&lv], else_v);
+                self.store_local(lv, merged);
+            }
+            *exec_state = entry_state.meet(then_state).meet(else_state);
+        } else {
+            for &(lv, pre_v) in &pre_vals {
+                let merged = self.emit_select(take_then, then_vals[&lv], pre_v);
+                self.store_local(lv, merged);
+            }
+            *exec_state = entry_state.meet(then_state);
+        }
+        self.sync_exec_state(*exec_state);
+    }
+}
+
+/// Infer a 1D compute workgroup size `[1 << shift, 1, 1]` (`shift in 7..=10`, i.e. 128..=1024)
+/// when `fssm_meta.cs_num_threads` is absent and the entry prologue computes
+/// `(tgid_x << shift) + v0` or `(tgid_x << shift) | v0` before overwriting `v0` or branching.
+pub(super) fn infer_1d_workgroup_from_tgid_shift(
+    active: &[Rdna2Instruction],
+    compute_seed_wg_sgprs: &[(u8, u32)],
+) -> Option<[u32; 3]> {
+    let tgid_x = compute_seed_wg_sgprs.iter().find_map(|&(reg, comp)| (comp == 0).then_some(reg))?;
+    let decode_const = |src: u16, lit: Option<u32>| match src {
+        128..=192 => Some(u32::from(src - 128)),
+        255 => lit,
+        _ => None,
+    };
+    let mut is_tgid_x = [false; 106];
+    if usize::from(tgid_x) < is_tgid_x.len() {
+        is_tgid_x[usize::from(tgid_x)] = true;
+    }
+    let mut shifted: [Option<u32>; 106] = [None; 106];
+
+    for inst in active {
+        if inst.truncated {
+            break;
+        }
+        match &inst.detail {
+            Rdna2Detail::Sopp { branch_target: Some(_), .. }
+            | Rdna2Detail::Sopk { branch_target: Some(_), .. }
+            | Rdna2Detail::Sopp { op: 0x01, .. } => break,
+            Rdna2Detail::Sop1 { op, sdst, ssrc0, .. } if *sdst <= 105 => {
+                let d = usize::from(*sdst);
+                if *op == 0x03 && *ssrc0 <= 105 {
+                    let s = usize::from(*ssrc0);
+                    is_tgid_x[d] = is_tgid_x[s];
+                    shifted[d] = shifted[s];
+                } else {
+                    is_tgid_x[d] = false;
+                    shifted[d] = None;
+                }
+            }
+            Rdna2Detail::Sop2 { op, sdst, ssrc0, ssrc1, literal } if *sdst <= 105 => {
+                let d = usize::from(*sdst);
+                shifted[d] = (*op == 0x1E && *ssrc0 <= 105 && is_tgid_x[usize::from(*ssrc0)])
+                    .then(|| decode_const(u16::from(*ssrc1), *literal).filter(|sh| (7..=10).contains(sh)))
+                    .flatten();
+                is_tgid_x[d] = false;
+            }
+            Rdna2Detail::Vop3 { op, vdst, src0, src1, src2, abs, neg, clamp, omod, op_sel, literal, .. } => {
+                let clean = *abs == 0 && *neg == 0 && !*clamp && *omod == 0 && *op_sel == 0;
+                if clean && matches!(*op, 0x346 | 0x36F) && *src0 <= 105 && is_tgid_x[usize::from(*src0)] && *src2 == 256
+                    && let Some(sh) = decode_const(*src1, *literal).filter(|sh| (7..=10).contains(sh))
+                {
+                    return Some([1u32 << sh, 1, 1]);
+                }
+                if clean && matches!(*op, 0x11C | 0x125) {
+                    if *src0 <= 105 && *src1 == 256 && let Some(sh) = shifted[usize::from(*src0)] {
+                        return Some([1u32 << sh, 1, 1]);
+                    }
+                    if *src1 <= 105 && *src0 == 256 && let Some(sh) = shifted[usize::from(*src1)] {
+                        return Some([1u32 << sh, 1, 1]);
+                    }
+                }
+                if *vdst == 0 { break; }
+            }
+            Rdna2Detail::Vop2 { op, vdst, src0, vsrc1, .. } => {
+                if matches!(*op, 0x1C | 0x25) && *vsrc1 == 0 && *src0 <= 105 && let Some(sh) = shifted[usize::from(*src0)] {
+                    return Some([1u32 << sh, 1, 1]);
+                }
+                if *vdst == 0 { break; }
+            }
+            Rdna2Detail::Vop1 { vdst, .. } | Rdna2Detail::Vop3P { vdst, .. } if *vdst == 0 => break,
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_wave_cf_op(inst: &Rdna2Instruction, lane_spill_vgprs: &BTreeSet<u8>) -> bool {
+    if inst.truncated { return false; }
+    match inst.detail {
+        Rdna2Detail::Vop1 { op, src0, .. } => is_dpp_src0(src0) || op == 0x02,
+        Rdna2Detail::Vop2 { src0, .. } | Rdna2Detail::Vopc { src0, .. } => is_dpp_src0(src0),
+        Rdna2Detail::Vop3 { op, src0, .. } => matches!(op, 0x182 | 0x362 | 0x377 | 0x378)
+            || (op == 0x360 && (256..=511).contains(&src0) && !lane_spill_vgprs.contains(&((src0 - 256) as u8))),
+        Rdna2Detail::Ds { op, .. } => matches!(ds_lds_op(op), Some(DsLdsOp::Swizzle | DsLdsOp::Permute | DsLdsOp::BPermute)),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `node` contains at least one cross-lane wave/DPP op.
+pub(super) fn structured_has_wave_op(
+    node: &StructuredNode,
+    cfg: &ControlFlowGraph,
+    insts: &[Rdna2Instruction],
+    lane_spill_vgprs: &BTreeSet<u8>,
+) -> bool {
+    let blk_has = |id: BlockId| cfg.blocks.get(id).is_some_and(|b| {
+        b.instr_range.clone().any(|i| insts.get(i).is_some_and(|ins| is_wave_cf_op(ins, lane_spill_vgprs)))
+    });
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            StructuredNode::Block(id) if blk_has(*id) => return true,
+            StructuredNode::Dispatch { blocks, .. } if blocks.iter().any(|&b| blk_has(b)) => return true,
+            StructuredNode::Seq(nodes) => stack.extend(nodes.iter()),
+            StructuredNode::If { then_branch, else_branch, .. } => {
+                stack.push(then_branch);
+                if let Some(e) = else_branch { stack.push(e); }
+            }
+            StructuredNode::Loop { body } | StructuredNode::Breakable { body } => stack.push(body),
+            StructuredNode::IfSel { then_branch, .. } => stack.push(then_branch),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` if `node` contains any `Return`, `Break`, or `Continue` statement.
+pub(super) fn structured_has_early_exit(node: &StructuredNode) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            StructuredNode::Return | StructuredNode::Break | StructuredNode::Continue => return true,
+            StructuredNode::Seq(nodes) => stack.extend(nodes.iter()),
+            StructuredNode::If { then_branch, else_branch, .. } => {
+                stack.push(then_branch);
+                if let Some(e) = else_branch { stack.push(e); }
+            }
+            StructuredNode::Loop { body } | StructuredNode::Breakable { body } => stack.push(body),
+            StructuredNode::IfSel { then_branch, .. } => stack.push(then_branch),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` when `then_branch` (and optional `else_branch`) consist purely of straight-line
+/// register/wave ALU ops (zero memory/image/LDS accesses, barriers, sendmsg, exports, loops, or
+/// branches) and contain at least one wave op.
+pub(super) fn can_flatten_pure_wave_if(
+    then_branch: &StructuredNode,
+    else_branch: Option<&StructuredNode>,
+    cfg: &ControlFlowGraph,
+    insts: &[Rdna2Instruction],
+    lane_spill_vgprs: &BTreeSet<u8>,
+) -> bool {
+    fn check(
+        node: &StructuredNode,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+        lane_spill_vgprs: &BTreeSet<u8>,
+        has_wave: &mut bool,
+    ) -> bool {
+        match node {
+            StructuredNode::Seq(ns) => ns.iter().all(|n| check(n, cfg, insts, lane_spill_vgprs, has_wave)),
+            StructuredNode::Block(id) => cfg.blocks.get(*id).is_some_and(|b| {
+                b.instr_range.clone().all(|idx| {
+                    let Some(inst) = insts.get(idx).filter(|i| !i.truncated) else { return false };
+                    if is_wave_cf_op(inst, lane_spill_vgprs) { *has_wave = true; }
+                    match inst.detail {
+                        Rdna2Detail::Sop1 { op, .. } => !matches!(op, 0x20 | 0x21 | 0x24),
+                        Rdna2Detail::Sop2 { .. } | Rdna2Detail::Sopc { .. } => true,
+                        Rdna2Detail::Sopk { branch_target, .. } => branch_target.is_none(),
+                        Rdna2Detail::Sopp { op, .. } => matches!(
+                            op, 0x00 | 0x02 | 0x04..=0x09 | 0x0C | 0x0E | 0x0F | 0x13..=0x16 | 0x20..=0x23
+                        ),
+                        Rdna2Detail::Vop1 { .. } | Rdna2Detail::Vop2 { .. }
+                        | Rdna2Detail::Vopc { .. } | Rdna2Detail::Vop3P { .. } => true,
+                        Rdna2Detail::Vop3 { op, .. } => op != 0x361,
+                        Rdna2Detail::Ds { op, .. } => matches!(
+                            ds_lds_op(op), Some(DsLdsOp::Swizzle | DsLdsOp::Permute | DsLdsOp::BPermute)
+                        ),
+                        _ => false,
+                    }
+                })
+            }),
+            _ => false,
+        }
+    }
+    let mut has_wave = false;
+    check(then_branch, cfg, insts, lane_spill_vgprs, &mut has_wave)
+        && else_branch.is_none_or(|eb| check(eb, cfg, insts, lane_spill_vgprs, &mut has_wave))
+        && has_wave
+}
+
+fn collect_stored_scalar_locals(
+    block: &Block,
+    func: &Function,
+    module: &Module,
+) -> BTreeSet<Handle<LocalVariable>> {
+    fn visit(block: &Block, func: &Function, module: &Module, out: &mut BTreeSet<Handle<LocalVariable>>) {
+        for stmt in block.iter() {
+            match *stmt {
+                Statement::Store { pointer, .. } => {
+                    if let Expression::LocalVariable(lv) = func.expressions[pointer]
+                        && matches!(module.types[func.local_variables[lv].ty].inner, TypeInner::Scalar(_))
+                    { out.insert(lv); }
+                }
+                Statement::Block(ref b) => visit(b, func, module, out),
+                Statement::If { ref accept, ref reject, .. } => {
+                    visit(accept, func, module, out); visit(reject, func, module, out);
+                }
+                Statement::Switch { ref cases, .. } => for c in cases { visit(&c.body, func, module, out); },
+                Statement::Loop { ref body, ref continuing, .. } => {
+                    visit(body, func, module, out); visit(continuing, func, module, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    visit(block, func, module, &mut out);
+    out
+}
+
+/// Sound WGSL §16.4 / Tint workgroup-uniformity check for a branch `cond` at the end of `func.body`.
+/// When `top_level` is `false` (already inside a uniform `if`), starts with an empty `uniform_locals`
+/// set so only locals explicitly assigned uniform values inside the current block are trusted.
+pub(super) fn is_expr_workgroup_uniform_at_body(
+    module: &Module,
+    func: &Function,
+    cond: Handle<Expression>,
+    top_level: bool,
+) -> bool {
+    fn root_local(func: &Function, mut expr: Handle<Expression>) -> Option<Handle<LocalVariable>> {
+        loop {
+            match func.expressions[expr] {
+                Expression::LocalVariable(lv) => return Some(lv),
+                Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => expr = base,
+                _ => return None,
+            }
+        }
+    }
+    fn invalidate_block(block: &Block, func: &Function, ul: &mut BTreeSet<Handle<LocalVariable>>) -> bool {
+        let mut exit = false;
+        for stmt in block.iter() {
+            match *stmt {
+                Statement::Store { pointer, .. } | Statement::Atomic { pointer, .. } => {
+                    if let Some(lv) = root_local(func, pointer) { ul.remove(&lv); }
+                }
+                Statement::Call { ref arguments, .. } => for &a in arguments {
+                    if let Some(lv) = root_local(func, a) { ul.remove(&lv); }
+                },
+                Statement::RayQuery { query, .. } => if let Some(lv) = root_local(func, query) { ul.remove(&lv); },
+                Statement::Block(ref b) => exit |= invalidate_block(b, func, ul),
+                Statement::If { ref accept, ref reject, .. } => {
+                    exit |= invalidate_block(accept, func, ul) | invalidate_block(reject, func, ul);
+                }
+                Statement::Switch { ref cases, .. } => for c in cases { exit |= invalidate_block(&c.body, func, ul); },
+                Statement::Loop { ref body, ref continuing, .. } => {
+                    exit |= invalidate_block(body, func, ul) | invalidate_block(continuing, func, ul);
+                }
+                Statement::Return { .. } | Statement::Kill => exit = true,
+                _ => {}
+            }
+        }
+        exit
+    }
+    fn expr_uniform(
+        expr: Handle<Expression>,
+        ul: &BTreeSet<Handle<LocalVariable>>,
+        memo: &HashMap<Handle<Expression>, bool>,
+        module: &Module,
+        func: &Function,
+    ) -> bool {
+        if let Some(&c) = memo.get(&expr) { return c; }
+        match func.expressions[expr] {
+            Expression::Literal(_) | Expression::Constant(_) | Expression::ZeroValue(_)
+            | Expression::ArrayLength(_) => true,
+            Expression::FunctionArgument(i) => func.arguments.get(i as usize).is_some_and(|a| {
+                matches!(a.binding, Some(Binding::BuiltIn(BuiltIn::WorkGroupId | BuiltIn::NumWorkGroups)))
+            }),
+            Expression::Load { pointer } => {
+                if let Expression::LocalVariable(lv) = func.expressions[pointer] {
+                    return ul.contains(&lv);
+                }
+                let mut cur = pointer;
+                loop {
+                    match func.expressions[cur] {
+                        Expression::GlobalVariable(gv) => {
+                            return matches!(
+                                module.global_variables[gv].space,
+                                AddressSpace::Uniform | AddressSpace::Storage { access: StorageAccess::LOAD }
+                            );
+                        }
+                        Expression::AccessIndex { base, .. } => cur = base,
+                        Expression::Access { base, index } => {
+                            if !expr_uniform(index, ul, memo, module, func) { return false; }
+                            cur = base;
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            Expression::Unary { expr: e, .. } | Expression::As { expr: e, .. }
+            | Expression::Swizzle { vector: e, .. } | Expression::Splat { value: e, .. }
+            | Expression::AccessIndex { base: e, .. } | Expression::Relational { argument: e, .. } => {
+                expr_uniform(e, ul, memo, module, func)
+            }
+            Expression::Binary { left, right, .. } | Expression::Access { base: left, index: right } => {
+                expr_uniform(left, ul, memo, module, func) && expr_uniform(right, ul, memo, module, func)
+            }
+            Expression::Select { condition, accept, reject } => {
+                expr_uniform(condition, ul, memo, module, func)
+                    && expr_uniform(accept, ul, memo, module, func)
+                    && expr_uniform(reject, ul, memo, module, func)
+            }
+            Expression::Compose { ref components, .. } => {
+                components.iter().all(|&c| expr_uniform(c, ul, memo, module, func))
+            }
+            Expression::Math { arg, arg1, arg2, arg3, .. } => {
+                expr_uniform(arg, ul, memo, module, func)
+                    && arg1.is_none_or(|e| expr_uniform(e, ul, memo, module, func))
+                    && arg2.is_none_or(|e| expr_uniform(e, ul, memo, module, func))
+                    && arg3.is_none_or(|e| expr_uniform(e, ul, memo, module, func))
+            }
+            _ => false,
+        }
+    }
+
+    let mut ul: BTreeSet<Handle<LocalVariable>> = BTreeSet::new();
+    let mut memo: HashMap<Handle<Expression>, bool> = HashMap::new();
+    if top_level {
+        for (lh, lv) in func.local_variables.iter() {
+            if lv.init.is_none_or(|e| expr_uniform(e, &ul, &memo, module, func)) {
+                ul.insert(lh);
+            }
+        }
+    }
+    for stmt in func.body.iter() {
+        match *stmt {
+            Statement::Emit(ref range) => {
+                for h in range.clone() {
+                    memo.insert(h, expr_uniform(h, &ul, &memo, module, func));
+                }
+            }
+            Statement::Store { pointer, value } => {
+                if let Expression::LocalVariable(lv) = func.expressions[pointer] {
+                    if expr_uniform(value, &ul, &memo, module, func) { ul.insert(lv); } else { ul.remove(&lv); }
+                } else if let Some(lv) = root_local(func, pointer) {
+                    ul.remove(&lv);
+                }
+            }
+            Statement::Call { ref arguments, .. } => {
+                for &a in arguments { if let Some(lv) = root_local(func, a) { ul.remove(&lv); } }
+            }
+            Statement::Atomic { pointer, .. } => {
+                if let Some(lv) = root_local(func, pointer) { ul.remove(&lv); }
+            }
+            Statement::RayQuery { query, .. } => {
+                if let Some(lv) = root_local(func, query) { ul.remove(&lv); }
+            }
+            Statement::Block(ref b) => if invalidate_block(b, func, &mut ul) { return false; },
+            Statement::If { ref accept, ref reject, .. } => {
+                if invalidate_block(accept, func, &mut ul) || invalidate_block(reject, func, &mut ul) { return false; }
+            }
+            Statement::Switch { ref cases, .. } => {
+                if cases.iter().any(|c| invalidate_block(&c.body, func, &mut ul)) { return false; }
+            }
+            Statement::Loop { ref body, ref continuing, .. } => {
+                if invalidate_block(body, func, &mut ul) || invalidate_block(continuing, func, &mut ul) { return false; }
+            }
+            Statement::Return { .. } | Statement::Kill | Statement::Break | Statement::Continue => return false,
+            _ => {}
+        }
+    }
+    expr_uniform(cond, &ul, &memo, module, func)
 }
