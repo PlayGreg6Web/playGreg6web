@@ -1608,9 +1608,9 @@ void test_wave15_cmd_encoder_burst_trim_and_tail_shrink() {
             const auto dst_arg = com::InterfaceArg<dg::IResourceHost>::resolve(dst_buf->interface_pointer(dg::kID3D12Resource));
             CHECK(src_arg && dst_arg);
 
-            // Record ~2.1 MiB of copies -> capacity grows to 4 MiB, leaving ~1.9 MiB unused tail.
+            // Record ~2.3 MiB of copies -> capacity grows to 4 MiB, leaving ~1.7 MiB unused tail (>= 1 MiB).
             cmd_list->reset(nullptr);
-            for (int i = 0; i < 60000; ++i) {
+            for (int i = 0; i < 42000; ++i) {
                 cmd_list->CopyBufferRegion(dst_arg, 0, src_arg, 0, 64);
             }
             const size_t open_cap = cmd_list->encoder().capacity();
