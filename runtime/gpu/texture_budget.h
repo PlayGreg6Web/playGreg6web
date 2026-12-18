@@ -361,7 +361,11 @@ TextureBudget& texture_budget() noexcept;
 // `kDefaultNativeMaxTextureBudgetBytes` for Native Dawn desktop GPUs), or that cap when VRAM is unknown.
 // `configured_source` names where a configured budget came from (null: "boot_options").
 inline constexpr uint64_t kDefaultMaxTextureBudgetBytes = 768ull << 20;
-inline constexpr uint64_t kDefaultNativeMaxTextureBudgetBytes = 3072ull << 20;
+// Native desktop ceiling (2.5 GiB): stays comfortably above the ~2.1 GiB 2-frame active 3D scene
+// working set to prevent frame-by-frame LRU evict/re-upload staging storms while reclaiming idle
+// textures 512 MiB earlier than the legacy 3 GiB cap with zero mip capping (overridable via
+// --gpu-budget-mb / PG6_GPU_BUDGET_MB / boot-options.json).
+inline constexpr uint64_t kDefaultNativeMaxTextureBudgetBytes = 2560ull << 20;
 struct TextureBudgetChoice {
     uint64_t bytes = 0;
     const char* source = "";

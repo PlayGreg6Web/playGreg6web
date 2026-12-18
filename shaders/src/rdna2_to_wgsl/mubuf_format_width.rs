@@ -36,6 +36,19 @@ use super::isa_helpers::{
     checked_vgpr_reg, ds_lds_op, mubuf_is_atomic, mubuf_storage_op, smem_load_dword_count,
 };
 
+/// Combined MUBUF formatted buffer analysis:
+/// - `narrow_insts`: 32-bit `xyzw` ops narrowed to `1` or `2` dwords (`stride = 4` or `8`).
+/// - `xyzw_u16_insts`: un-narrowed `buffer_{load,store}_format_xyzw` ops whose 4 channels are
+///   proven 16-bit (`R16G16B16A16_UINT`, `stride = 8` -> unpack/pack 4x16-bit across 2 dwords).
+/// - `subdword_store_insts`: 1-component `buffer_store_format_x` / narrowed 1-comp `xyzw` stores
+///   whose value is proven 16-bit/8-bit (needs atomic sub-dword RMW when runtime `V#.STRIDE < 4`).
+#[derive(Clone, Debug, Default)]
+pub(super) struct MubufFormatAnalysis {
+    pub(super) narrow_insts: BTreeMap<usize, u8>,
+    pub(super) xyzw_u16_insts: BTreeSet<usize>,
+    pub(super) subdword_store_insts: BTreeSet<usize>,
+}
+
 /// Upper bound on CFG worklist visits per basic block (matches `exec_dataflow.rs`).
 const MAX_BLOCK_VISITS: u8 = 8;
 
@@ -125,7 +138,7 @@ impl FlowState {
 
 /// Returns `true` when the raw GFX10.3 MUBUF instruction word has bit 25 (`OP[7]`, `d16`) set.
 #[inline]
-fn mubuf_is_d16_raw(bytes: &[u8], offset: usize) -> bool {
+pub(super) fn mubuf_is_d16_raw(bytes: &[u8], offset: usize) -> bool {
     bytes
         .get(offset..offset + 4)
         .and_then(|s| <[u8; 4]>::try_from(s).ok())
@@ -884,6 +897,24 @@ pub(super) fn analyze_narrow_mubuf_format_insts(
     result
 }
 
+/// Run combined MUBUF formatted buffer analysis: width narrowing (`1|2` dwords) plus 16-bit
+/// typed-buffer detection (`R16G16B16A16_UINT` `stride == 8` and `R16_UINT` `stride < 4` stores).
+pub(super) fn analyze_mubuf_format(
+    bytes: &[u8],
+    active: &[Rdna2Instruction],
+    cfg: &ControlFlowGraph,
+    plan: &ProgramPlan,
+) -> MubufFormatAnalysis {
+    let narrow_insts = analyze_narrow_mubuf_format_insts(bytes, active, cfg, plan);
+    let (xyzw_u16_insts, subdword_store_insts) =
+        super::mubuf_format_u16::analyze_mubuf_format_16bit(bytes, active, cfg, &narrow_insts);
+    MubufFormatAnalysis {
+        narrow_insts,
+        xyzw_u16_insts,
+        subdword_store_insts,
+    }
+}
+
 impl IrEmitter {
     /// Narrow a 32-bit MUBUF formatted `xyzw` op (`LoadDwords(4)` / `StoreDwords(4)`) to `1` or
     /// `2` dwords (`stride = 4` or `8`) when `analyze_narrow_mubuf_format_insts` proved the target
@@ -896,7 +927,7 @@ impl IrEmitter {
         buf_op: StorageBufOpKind,
     ) -> (StorageBufOpKind, Option<u8>) {
         if !is_mtbuf
-            && let Some(&w) = self.mubuf_format_narrow_insts.get(&inst_idx)
+            && let Some(&w) = self.mubuf_format_analysis.narrow_insts.get(&inst_idx)
             && matches!(w, 1 | 2)
         {
             match buf_op {

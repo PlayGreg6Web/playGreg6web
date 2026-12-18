@@ -670,17 +670,29 @@ pub(in crate::rdna2_to_wgsl) fn inst_written_sgpr_mask(inst: &Rdna2Instruction) 
             op, src0, literal, ..
         } if (*op & 0x10) == 0 => {
             let dst = vopc_sdwab_sdst(*op, *src0, *literal).unwrap_or(106);
-            sgpr_bit(dst) | sgpr_bit(dst.saturating_add(1))
+            let mut m = sgpr_bit(dst);
+            if (dst & 1) == 0 {
+                m |= sgpr_bit(dst.saturating_add(1));
+            }
+            m
         }
         Rdna2Detail::Vop3 { op, vdst, sdst, .. } => {
             let mut m = 0u128;
             if let Some(sd) = sdst {
                 let sd7 = *sd & 0x7F;
-                m |= sgpr_bit(sd7) | sgpr_bit(sd7.saturating_add(1));
+                m |= sgpr_bit(sd7);
+                // RDNA2 Wave64 64-bit SGPR mask pairs are strictly even-aligned; odd `sd` can
+                // only occur in Wave32 mode and writes a single 32-bit SGPR (never `sd + 1`).
+                if (sd7 & 1) == 0 {
+                    m |= sgpr_bit(sd7.saturating_add(1));
+                }
             }
             if *op <= 0xFF && (*op & 0x10) == 0 {
                 let sd = *vdst & 0x7F;
-                m |= sgpr_bit(sd) | sgpr_bit(sd.saturating_add(1));
+                m |= sgpr_bit(sd);
+                if (sd & 1) == 0 {
+                    m |= sgpr_bit(sd.saturating_add(1));
+                }
             } else if matches!(*op, 0x182 | 0x360) {
                 m |= sgpr_bit(*vdst & 0x7F);
             }
@@ -1858,6 +1870,18 @@ mod tests {
         Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl,
     };
 
+    fn origin_only_compute(words: &[u32]) -> crate::rdna2_to_wgsl::origin_lattice::DescriptorAnalysis {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let active = crate::rdna2::decode_program(&bytes);
+        super::super::analyze_vsharp_indirections_with_excluded_user_sgprs(
+            &bytes,
+            &active,
+            crate::convert::ShaderStage::Compute,
+            false,
+            0,
+        )
+    }
+
     fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
         (0b1011_1110_1u32 << 23)
             | (u32::from(sdst & 0x7F) << 16)
@@ -2103,17 +2127,18 @@ mod tests {
         w[br_merge_idx] = enc_sopp(0x02, (merge_word as i32 - br_merge_idx as i32 - 1) as i16);
         w[br_exit_idx] = enc_sopp(0x04, (exit_word as i32 - br_exit_idx as i32 - 1) as i16);
 
+        let origin = origin_only_compute(&w);
+        assert!(
+            origin.inst_tex_keys.is_empty()
+                && origin.inst_tex_unresolved_reasons.values().any(|r| {
+                    *r == crate::rdna2_to_wgsl::unresolved_reason::UnresolvedReason::DynamicOffsetUnbounded
+                }),
+            "non-zero guard flag must NOT prune stale non-lane arm in origin_analysis: keys={:?} reasons={:?}",
+            origin.inst_tex_keys,
+            origin.inst_tex_unresolved_reasons
+        );
         let out = translate(&w, Rdna2StageOverride::Compute);
         assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
-        assert!(
-            out.bindings.iter().any(|b| {
-                b.kind == "texture_2d"
-                    && b.source.is_none()
-                    && b.unresolved_reason == Some("dynamic_offset_unbounded")
-            }),
-            "non-zero guard flag must NOT prune stale non-lane arm: {:?}",
-            out.bindings
-        );
     }
 
     #[test]
@@ -2289,17 +2314,18 @@ mod tests {
             w[br_merge_idx] = enc_sopp(0x02, (merge_word as i32 - br_merge_idx as i32 - 1) as i16);
             w[br_exit_idx] = enc_sopp(0x05, (exit_word as i32 - br_exit_idx as i32 - 1) as i16);
 
+            let origin = origin_only_compute(&w);
+            assert!(
+                origin.inst_tex_keys.is_empty()
+                    && origin.inst_tex_unresolved_reasons.values().any(|r| {
+                        *r == crate::rdna2_to_wgsl::unresolved_reason::UnresolvedReason::DynamicOffsetUnbounded
+                    }),
+                "clobbered scc before s_mov_b32 src_scc must NOT prune stale arm in origin_analysis: keys={:?} reasons={:?}",
+                origin.inst_tex_keys,
+                origin.inst_tex_unresolved_reasons
+            );
             let out = translate(&w, Rdna2StageOverride::Compute);
             assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
-            assert!(
-                out.bindings.iter().any(|b| {
-                    b.kind == "texture_2d"
-                        && b.source.is_none()
-                        && b.unresolved_reason == Some("dynamic_offset_unbounded")
-                }),
-                "clobbered scc before s_mov_b32 src_scc must NOT prune stale arm: {:?}",
-                out.bindings
-            );
         }
 
         // Soundness guard 2: if ARM 2 sets `v49 = -1` (MATCHES `v_cmp_eq_u32 vcc, -1, v49`),
@@ -2342,17 +2368,18 @@ mod tests {
             w[br_merge_idx] = enc_sopp(0x02, (merge_word as i32 - br_merge_idx as i32 - 1) as i16);
             w[br_exit_idx] = enc_sopp(0x07, (exit_word as i32 - br_exit_idx as i32 - 1) as i16);
 
+            let origin = origin_only_compute(&w);
+            assert!(
+                origin.inst_tex_keys.is_empty()
+                    && origin.inst_tex_unresolved_reasons.values().any(|r| {
+                        *r == crate::rdna2_to_wgsl::unresolved_reason::UnresolvedReason::DynamicOffsetUnbounded
+                    }),
+                "matching VGPR sentinel (-1) must NOT prune stale arm in origin_analysis: keys={:?} reasons={:?}",
+                origin.inst_tex_keys,
+                origin.inst_tex_unresolved_reasons
+            );
             let out = translate(&w, Rdna2StageOverride::Compute);
             assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
-            assert!(
-                out.bindings.iter().any(|b| {
-                    b.kind == "texture_2d"
-                        && b.source.is_none()
-                        && b.unresolved_reason == Some("dynamic_offset_unbounded")
-                }),
-                "matching VGPR sentinel (-1) must NOT prune stale arm: {:?}",
-                out.bindings
-            );
         }
     }
 }

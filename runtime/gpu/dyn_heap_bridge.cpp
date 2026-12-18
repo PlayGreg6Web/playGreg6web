@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -63,7 +64,17 @@ uint64_t meta_bytes_for(uint32_t heap_slots) {
 void configure(const Options& options) {
     std::lock_guard lock(g_options_mutex);
     g_options = options;
-    g_options.arena_bytes = std::clamp<uint64_t>(options.arena_bytes, kArenaAlign, kMaxArenaBytes);
+    uint64_t requested = options.arena_bytes;
+    if (requested == kDefaultArenaBytes) {
+        if (const char* v = std::getenv("PG6_DYN_HEAP_ARENA_MB"); v != nullptr && *v != '\0' && v[0] != '-') {
+            char* end = nullptr;
+            const unsigned long long mb = std::strtoull(v, &end, 10);
+            if (end != v && *end == '\0' && mb > 0ull) {
+                requested = static_cast<uint64_t>(mb) << 20;
+            }
+        }
+    }
+    g_options.arena_bytes = std::clamp<uint64_t>(requested, kArenaAlign, kMaxArenaBytes);
     g_enabled.store(options.enabled, std::memory_order_release);
 }
 
@@ -658,15 +669,15 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         plan_dirty_ = true;
     }
     // Size the arena(s) to the selection (a quarter of slack for fragmentation), never shrinking.
-    // Arena 0 grows in powers of two up to 512 MiB; above 512 MiB, arenas 1..3 grow in 256 MiB
-    // steps (768 -> 1024 -> ... -> 2048 MiB) so moderate overflows don't allocate extra arenas prematurely.
+    // Arena 0 grows in powers of two up to 512 MiB; above 512 MiB, arenas 1..3 grow in 128 MiB
+    // steps (640 -> 768 -> ...) up to `budget` so moderate overflows stay compact.
     const uint64_t need = total + total / 4u;
     uint64_t want = kMinArenaBytes;
     while (want < need && want < std::min(budget, kMaxSingleArenaBytes)) {
         want <<= 1;
     }
     if (need > kMaxSingleArenaBytes && budget > kMaxSingleArenaBytes) {
-        const uint64_t extra = align_up(need - kMaxSingleArenaBytes, 256ull << 20);
+        const uint64_t extra = align_up(need - kMaxSingleArenaBytes, 128ull << 20);
         want = std::min(kMaxSingleArenaBytes + extra, budget);
     }
     want = std::min(want, budget);

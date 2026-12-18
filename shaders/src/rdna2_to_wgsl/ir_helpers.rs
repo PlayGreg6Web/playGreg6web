@@ -2081,7 +2081,7 @@ impl IrEmitter {
     }
 
     pub(super) fn store_sgpr_u32(&mut self, reg: u8, val: Handle<Expression>) {
-        if reg <= 107 { self.tsharp_dims.wave_ballot_sgprs &= !(1u128 << reg); }
+        if reg <= 107 { self.tsharp_dims.wave_ballot_sgprs &= !(1u128 << reg); self.tsharp_dims.wave_lane_idx_sgprs &= !(1u128 << reg); }
         if !self.structured_cf && reg <= 107 {
             if matches!(self.func.expressions[val], Expression::Literal(Literal::U32(v)) if v != 1 || self.exec_local.is_none()) {
                 self.sgpr_const_mask |= 1u128 << reg;

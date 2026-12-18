@@ -801,7 +801,7 @@ fn fs_main(in: FragIn) -> FragOut {
 
 void test_texture_budget_native_vs_browser_defaults() {
     CHECK(kDefaultMaxTextureBudgetBytes == (768ull << 20));
-    CHECK(kDefaultNativeMaxTextureBudgetBytes == (3072ull << 20));
+    CHECK(kDefaultNativeMaxTextureBudgetBytes == (2560ull << 20));
 
     const auto browser_def = resolve_texture_budget(0, nullptr, 0);
     CHECK(browser_def.bytes == (768ull << 20) && std::string(browser_def.source) == "default");
@@ -810,16 +810,77 @@ void test_texture_budget_native_vs_browser_defaults() {
     CHECK(browser_vram.bytes == (768ull << 20) && std::string(browser_vram.source) == "vram");
 
     const auto native_16g = resolve_texture_budget(0, nullptr, 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
-    CHECK(native_16g.bytes == (3072ull << 20) && std::string(native_16g.source) == "vram");
+    CHECK(native_16g.bytes == (2560ull << 20) && std::string(native_16g.source) == "vram");
 
-    const auto native_4g = resolve_texture_budget(0, nullptr, 4ull << 30, kDefaultNativeMaxTextureBudgetBytes);
-    CHECK(native_4g.bytes == (4ull << 30) / 10u * 6u && std::string(native_4g.source) == "vram");
+    const auto native_2g = resolve_texture_budget(0, nullptr, 2ull << 30, kDefaultNativeMaxTextureBudgetBytes);
+    CHECK(native_2g.bytes == (2ull << 30) / 10u * 6u && std::string(native_2g.source) == "vram");
 
     const auto native_unknown = resolve_texture_budget(0, nullptr, 0, kDefaultNativeMaxTextureBudgetBytes);
-    CHECK(native_unknown.bytes == (3072ull << 20) && std::string(native_unknown.source) == "default");
+    CHECK(native_unknown.bytes == (2560ull << 20) && std::string(native_unknown.source) == "default");
 
     const auto native_cli = resolve_texture_budget(4096, "cli", 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
     CHECK(native_cli.bytes == (4096ull << 20) && std::string(native_cli.source) == "cli");
+
+    // Lossless cold-texture LRU reclaim under 2.5 GiB native ceiling: triggers at 80% (~2048 MiB)
+    // toward 68% (~1740 MiB) with ZERO mip capping (current_cap() == 0) while protecting active frames.
+    TextureBudget tb;
+    tb.set_budget_bytes(kDefaultNativeMaxTextureBudgetBytes);
+    tb.register_texture(1, 1200ull << 20, /*frame=*/1, /*pinned=*/true, /*evictable=*/false);
+    tb.register_texture(2, 900ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    tb.register_texture(3, 500ull << 20, /*frame=*/4, /*pinned=*/false, /*evictable=*/true);
+    tb.note_created(2600ull << 20);
+    CHECK(tb.current_cap() == 0u);  // strictly lossless: zero mip capping!
+    CHECK(tb.bytes_to_reclaim() > 0u);
+    const auto cands = tb.select_eviction_candidates(/*current_frame=*/5);
+    CHECK(cands.size() == 1u && cands[0].resource_id == 2u);  // cold frame-1 texture reclaimed; frame-4 active protected!
+}
+
+void test_wave15_dyn_heap_768mib_default_and_tail_defrag() {
+    // Default budget is 768 MiB (512 + 256 MiB across arenas 0..1), saving ~1.0 GiB VRAM vs 2048 MiB,
+    // while still overridable by explicit Options (dynamic_descriptors_mb) up to 2048 MiB.
+    CHECK(dh::kDefaultArenaBytes == (768ull << 20));
+    CHECK(dh::Options{}.arena_bytes == dh::kDefaultArenaBytes);
+    dh::configure(dh::Options{true, 1024ull << 20});
+    CHECK(dh::options().arena_bytes == (1024ull << 20));
+    dh::configure(dh::Options{true, dh::kDefaultArenaBytes});
+    CHECK(dh::options().arena_bytes == (768ull << 20));
+
+    // Under a tight cap, active GPU writes trigger LRU eviction & tail defrag without dropping live bindings.
+    dh::configure(dh::Options{true, 8ull << 20});
+    Heap h(16);
+    std::vector<uint32_t> words(16 * dh::kSlotDwords, 0u);
+    FakeDevice dev;
+    // Place 8 x 1 MiB buffers, then drop alternating slots to fragment the 8 MiB arena, then add a 4 MiB buffer.
+    for (uint32_t i = 0; i < 8u; ++i) {
+        const uint64_t va = 0x10000000ull + uint64_t{i} * 0x01000000ull;
+        put_buffer(words, i, va, 1u << 20);
+        dev.resources.push_back({100u + i, va, 1u << 20, 0});
+    }
+    const uint64_t big_va = 0x40000000ull;
+    put_buffer(words, 8u, big_va, 4u << 20);
+    dev.resources.push_back({200u, big_va, 4u << 20, 0});
+    HeapWords source(h.heap, words);
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    for (uint32_t i = 0; i < 8u; ++i) state.note_gpu_write(100u + i);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(copies.size() == 8u);
+
+    // Forget alternating buffers (101, 103, 105, 107) -> 4 MiB free in 4 fragmented 1 MiB holes!
+    const uint32_t gone[] = {101u, 103u, 105u, 107u};
+    state.forget(gone);
+    // Write the 4 MiB buffer 200: contiguous allocation fails -> tail defrag reclaims tail entries cleanly!
+    state.note_gpu_write(200u);
+    state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    bool placed_big = false;
+    for (const auto& c : copies) {
+        if (c.resource_id == 200u && c.bytes == (4u << 20)) placed_big = true;
+    }
+    CHECK(placed_big);
+    const std::string r = state.report_json();
+    CHECK(contains(r, "\"tail_defrags\": 1"));
+    dh::configure(dh::Options{});
 }
 
 }  // namespace
@@ -841,6 +902,7 @@ int main() {
     test_raw_va_in_place_guest_memory_coherency();
     test_mesh_output_128mib_clamp_stats_and_flat_interpolation();
     test_texture_budget_native_vs_browser_defaults();
+    test_wave15_dyn_heap_768mib_default_and_tail_defrag();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

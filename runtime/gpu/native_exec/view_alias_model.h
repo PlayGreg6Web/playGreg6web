@@ -558,7 +558,7 @@ struct StorageVarDecl {
     size_t name_tok_idx = 0;
 };
 
-inline bool is_ro_to_atomic_array_match(std::string_view src_norm, std::string_view dst_norm) noexcept {
+inline bool is_plain_to_atomic_array_match(std::string_view src_norm, std::string_view dst_norm) noexcept {
     return (src_norm == "array<u32>" && dst_norm == "array<atomic<u32>>") ||
            (src_norm == "array<i32>" && dst_norm == "array<atomic<i32>>");
 }
@@ -569,9 +569,12 @@ inline bool is_ro_to_atomic_array_match(std::string_view src_norm, std::string_v
 // directly through a compatible `read_write` storage buffer bound to the exact same byte range.
 // Strict safety invariants:
 //  - exact normalized WGSL type match (`array<u32>` == `array<u32>`), preferred over atomic fallback;
-//  - OR read-only `array<u32>` / `array<i32>` merged into `read_write` `array<atomic<u32>>` /
-//    `array<atomic<i32>>` by rewriting `arrayLength(&src)` -> `arrayLength(&dst)` and indexed reads
-//    `src[<balanced-expr>]` -> `atomicLoad(&dst[<balanced-expr>])` (rejecting any other syntactic use);
+//  - OR read-only or read_write `array<u32>` / `array<i32>` merged into `read_write`
+//    `array<atomic<u32>>` / `array<atomic<i32>>` by rewriting `arrayLength(&src)` -> `arrayLength(&dst)`,
+//    indexed reads `src[<balanced-expr>]` -> `atomicLoad(&dst[<balanced-expr>])`, and (for `read_write`
+//    sources only) standalone plain assignments `src[<balanced-expr>] = <rhs>;` ->
+//    `atomicStore(&dst[<balanced-expr>], <rhs>);` (safely rejecting compound ops `+=`, `<<=`, `++`,
+//    `&src[idx]`, and any other syntactic use);
 //  - destination must be `var<storage, read_write>`;
 //  - no lexical shadowing of `src` or `dst` names anywhere in the module;
 //  - `src` is never passed by pointer `&src` except inside `arrayLength(&src)`;
@@ -675,12 +678,18 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
         size_t cand_idx = 0;
         const detail::StorageVarDecl* src_decl = nullptr;
         const detail::StorageVarDecl* dst_decl = nullptr;
-        bool atomic_load = false;
+        bool atomic_access = false;
+        bool allow_atomic_store = false;
     };
     struct RenameTarget {
         std::string dst;
-        bool atomic_load = false;
+        bool atomic_access = false;
+        bool allow_atomic_store = false;
     };
+    std::unordered_set<uint64_t> cand_src_keys;
+    cand_src_keys.reserve(candidates.size());
+    for (const AliasMergeCandidate& c : candidates) cand_src_keys.insert(gb_key(c.src_group, c.src_binding));
+
     std::vector<ActiveMerge> active;
     std::unordered_set<uint64_t> used_as_dst;
     std::unordered_map<std::string, RenameTarget> rename_map;
@@ -693,26 +702,29 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
         if (sit == decls.end()) continue;
         const detail::StorageVarDecl& sd = sit->second;
         if (c.from_twin && !sd.is_read_write) continue;
-        if (!c.from_twin && sd.is_read_write) continue;
         const detail::StorageVarDecl* chosen = nullptr;
         bool chosen_atomic = false;
-        // Prefer exact normalized type match first (cheaper plain load/store than atomicLoad).
+        // Prefer exact normalized type match first (cheaper plain load/store than atomicLoad/atomicStore).
         for (const auto& [dg, db] : c.dst_candidates) {
-            const auto dit = decls.find(gb_key(dg, db));
+            const uint64_t dk = gb_key(dg, db);
+            if (cand_src_keys.count(dk)) continue;
+            const auto dit = decls.find(dk);
             if (dit == decls.end()) continue;
             const detail::StorageVarDecl& dd = dit->second;
             if (!dd.is_read_write || dd.name == sd.name || dd.norm_type != sd.norm_type) continue;
             chosen = &dd;
             break;
         }
-        // Fallback for read-only `array<u32>` / `array<i32>` -> `read_write` `array<atomic<u32|i32>>`.
-        if (!chosen && !c.from_twin && !sd.is_read_write) {
+        // Fallback for both read-only and read_write `array<u32|i32>` -> `read_write` `array<atomic<u32|i32>>`.
+        if (!chosen) {
             for (const auto& [dg, db] : c.dst_candidates) {
-                const auto dit = decls.find(gb_key(dg, db));
+                const uint64_t dk = gb_key(dg, db);
+                if (cand_src_keys.count(dk)) continue;
+                const auto dit = decls.find(dk);
                 if (dit == decls.end()) continue;
                 const detail::StorageVarDecl& dd = dit->second;
                 if (!dd.is_read_write || dd.name == sd.name) continue;
-                if (!detail::is_ro_to_atomic_array_match(sd.norm_type, dd.norm_type)) continue;
+                if (!detail::is_plain_to_atomic_array_match(sd.norm_type, dd.norm_type)) continue;
                 chosen = &dd;
                 chosen_atomic = true;
                 break;
@@ -720,9 +732,10 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
         }
         if (!chosen) continue;
         if (rename_map.count(sd.name)) continue;
-        active.push_back({ci, &sd, chosen, chosen_atomic});
+        const bool allow_store = chosen_atomic && sd.is_read_write;
+        active.push_back({ci, &sd, chosen, chosen_atomic, allow_store});
         used_as_dst.insert(gb_key(chosen->group, chosen->binding));
-        rename_map.emplace(sd.name, RenameTarget{chosen->name, chosen_atomic});
+        rename_map.emplace(sd.name, RenameTarget{chosen->name, chosen_atomic, allow_store});
         if (!sd.is_read_write) ro_rename_names.insert(sd.name);
         protected_names.insert(sd.name);
         protected_names.insert(chosen->name);
@@ -765,13 +778,61 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
         }
         return nt;
     };
+    auto is_plain_assign_after = [&](size_t close_idx) -> bool {
+        return close_idx + 1 < nt && tok_is(close_idx + 1, "=") && !(close_idx + 2 < nt && tok_is(close_idx + 2, "="));
+    };
+    auto is_unsupported_mutator_after = [&](size_t close_idx) -> bool {
+        if (close_idx + 1 >= nt) return false;
+        const std::string_view t1 = tok_sv(close_idx + 1);
+        if (t1 == ".") return true;
+        if (close_idx + 2 < nt) {
+            const std::string_view t2 = tok_sv(close_idx + 2);
+            if (t2 == "=" && (t1 == "+" || t1 == "-" || t1 == "*" || t1 == "/" || t1 == "%" || t1 == "&" ||
+                              t1 == "|" || t1 == "^")) {
+                return true;
+            }
+            if ((t1 == "+" && t2 == "+") || (t1 == "-" && t2 == "-")) return true;
+        }
+        if (close_idx + 3 < nt && tok_is(close_idx + 3, "=")) {
+            const std::string_view t2 = tok_sv(close_idx + 2);
+            if ((t1 == "<" && t2 == "<") || (t1 == ">" && t2 == ">")) return true;
+        }
+        return false;
+    };
+    auto find_assign_stmt_semi = [&](size_t rhs_start) -> size_t {
+        size_t cur = rhs_start;
+        int pd = 0, bd = 0, cd = 0;
+        while (cur < nt) {
+            const std::string_view s = tok_sv(cur);
+            if (pd == 0 && bd == 0 && cd == 0) {
+                if (s == ";") return cur > rhs_start ? cur : nt;
+                if (s == "{" || s == "}" || s == ")" || s == "]") return nt;
+                if (s == "=") {
+                    const bool prev_cmp =
+                        cur > rhs_start && (tok_is(cur - 1, "=") || tok_is(cur - 1, "!") || tok_is(cur - 1, "<") ||
+                                            tok_is(cur - 1, ">"));
+                    const bool next_eq = cur + 1 < nt && tok_is(cur + 1, "=");
+                    if (!prev_cmp && !next_eq) return nt;
+                }
+            }
+            if (s == "(") ++pd;
+            else if (s == ")") { if (--pd < 0) return nt; }
+            else if (s == "[") ++bd;
+            else if (s == "]") { if (--bd < 0) return nt; }
+            else if (s == "{") ++cd;
+            else if (s == "}") { if (--cd < 0) return nt; }
+            ++cur;
+        }
+        return nt;
+    };
 
-    // Shadowing, address-of, and atomic-load syntax safety pass across all tokens.
+    // Shadowing, address-of, and atomic-load/atomic-store syntax safety pass across all tokens.
     int paren_depth = 0;
     bool in_fn_params = false;
     bool in_struct_body = false;
     int struct_brace_depth = 0;
     std::unordered_set<size_t> struct_field_toks;
+    std::unordered_map<size_t, std::pair<size_t, size_t>> atomic_stores;  // ident_tok -> {close_bracket_tok, semi_tok}
     for (size_t t = 0; t < nt; ++t) {
         const std::string_view sv = tok_sv(t);
         if (tok_is(t, "fn")) {
@@ -829,9 +890,11 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
             return res;
         }
         const bool unary_amp = t > 0 && tok_is(t - 1, "&") && is_unary_amp(t - 1);
-        // Reject `&src_name` (or `&(src_name...)`) for read-only -> read_write merges outside
-        // `arrayLength((&src_name))` to prevent `ptr<storage, ..., read_write>` vs `read` mismatches.
-        if (ro_rename_names.count(id)) {
+        const auto rit = rename_map.find(id);
+        const bool guard_amp = ro_rename_names.count(id) != 0 || (rit != rename_map.end() && rit->second.atomic_access);
+        // Reject `&src_name` (or `&(src_name...)`) for read-only -> read_write or atomic-mapped merges
+        // outside `arrayLength((&src_name))` to prevent pointer type/access mismatches.
+        if (guard_amp) {
             if (unary_amp) {
                 if (!is_array_length_arg(t)) return res;
             } else if (t > 0 && tok_is(t - 1, "(")) {
@@ -840,20 +903,25 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
                 if (lp > 0 && tok_is(lp - 1, "&") && is_unary_amp(lp - 1)) return res;
             }
         }
-        // For atomic-load merges (`array<u32|i32>` -> `array<atomic<u32|i32>>`), every use of `src`
-        // MUST be either `arrayLength(&src)` or an indexed read `src[<balanced-expr>]`.
-        const auto rit = rename_map.find(id);
-        if (rit != rename_map.end() && rit->second.atomic_load && !unary_amp) {
+        // For atomic-mapped merges (`array<u32|i32>` -> `array<atomic<u32|i32>>`), every use of `src`
+        // MUST be `arrayLength(&src)`, an indexed read `src[<balanced-expr>]`, or (for `read_write`
+        // sources) a standalone plain assignment statement `src[<balanced-expr>] = <rhs>;`.
+        if (rit != rename_map.end() && rit->second.atomic_access && !unary_amp) {
             if (t + 1 >= nt || !tok_is(t + 1, "[")) return res;
             const size_t close = find_matching_bracket(t + 1);
             if (close >= nt || close == t + 2) return res;
-            if (close + 1 < nt && tok_is(close + 1, "=") && !(close + 2 < nt && tok_is(close + 2, "="))) {
-                return res;
+            if (is_unsupported_mutator_after(close)) return res;
+            if (is_plain_assign_after(close)) {
+                if (!rit->second.allow_atomic_store) return res;
+                if (t == 0 || !(tok_is(t - 1, ";") || tok_is(t - 1, "{") || tok_is(t - 1, "}"))) return res;
+                const size_t semi = find_assign_stmt_semi(close + 2);
+                if (semi >= nt) return res;
+                atomic_stores.emplace(t, std::make_pair(close, semi));
             }
         }
     }
 
-    // Collect sorted non-overlapping byte replacements: removed src decls + identifier / atomicLoad rewrites.
+    // Collect sorted non-overlapping byte replacements: removed src decls + identifier / atomicLoad / atomicStore rewrites.
     struct Edit {
         size_t start = 0;
         size_t end = 0;
@@ -879,8 +947,14 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
         const auto rit = rename_map.find(std::string(tok_sv(t)));
         if (rit == rename_map.end()) continue;
         const bool unary_amp = t > 0 && tok_is(t - 1, "&") && is_unary_amp(t - 1);
-        if (!rit->second.atomic_load || unary_amp) {
+        if (!rit->second.atomic_access || unary_amp) {
             edits.push_back({toks[t].start, toks[t].end, rit->second.dst});
+        } else if (auto sit = atomic_stores.find(t); sit != atomic_stores.end()) {
+            const size_t close = sit->second.first;
+            const size_t semi = sit->second.second;
+            edits.push_back({toks[t].start, toks[t].end, "atomicStore(&" + rit->second.dst});
+            edits.push_back({toks[close].end, toks[close + 1].end, ", "});
+            edits.push_back({toks[semi].start, toks[semi].start, ")"});
         } else {
             const size_t close = find_matching_bracket(t + 1);
             if (close >= nt) return WgslAliasRewriteResult{};
@@ -888,7 +962,7 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
             edits.push_back({toks[close].end, toks[close].end, ")"});
         }
     }
-    std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) {
+    std::stable_sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) {
         return a.start != b.start ? a.start < b.start : a.end < b.end;
     });
     res.wgsl.reserve(src.size() + edits.size() * 16 + 64);

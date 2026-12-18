@@ -577,6 +577,8 @@ std::string NativeExecutor::stats_json() const {
     num("storage_alias_cache_miss_overlap", st.storage_alias_cache_miss_overlap);
     num("storage_alias_cache_miss_untracked", st.storage_alias_cache_miss_untracked);
     j += "\"storage_alias_top\": " + alias_scratch_contents_for(impl_.get()).histogram().json(16) + ", ";
+    j += "\"alias_spec_pipe\": " +
+         alias_spec_pipe_cache_for<wgpu::ComputePipeline, wgpu::Buffer>(impl_.get()).json() + ", ";
     j += "\"storage_tex_dummies\": " + storage_tex_dummies_for(impl_.get()).json(16) + ", ";
     num("alias_scratch_live_count", st.alias_scratch_live_count);
     num("alias_scratch_live_mb", st.alias_scratch_live_bytes / (1ull << 20));

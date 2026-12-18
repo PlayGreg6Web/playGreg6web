@@ -1127,7 +1127,9 @@ public:
     // #663: with `submission_batch`, the flush's collect of the OS write bits (os::WriteBatch) is handed
     // to the caller and lasts for the rest of the submission (the bound-texture takes of the append
     // phase are then served from it, see texture_watch_index_).
-    void flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch = nullptr);
+    using FlushChunkFn = void (*)(void*, CommandEncoder&);
+    void flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch = nullptr,
+                           FlushChunkFn chunk_flush = nullptr, void* chunk_flush_ctx = nullptr);
     // Device-loss re-upload (gpu/device_loss_reupload.h): its counters, and the bytes reset per flush (tests).
     device_loss_reupload::Stats device_loss_reupload_stats();
     void set_device_loss_reupload_budget(uint64_t bytes);

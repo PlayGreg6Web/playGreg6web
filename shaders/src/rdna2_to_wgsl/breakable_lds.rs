@@ -15,10 +15,12 @@ use std::collections::BTreeSet;
 use naga::{BinaryOperator, Expression, Handle, LocalVariable, Statement, UnaryOperator};
 
 use crate::rdna2::{Rdna2Detail, Rdna2Instruction, SENDMSG_ID_GS_ALLOC_REQ, sendmsg_id};
-use crate::rdna2_cfg::{BlockId, ControlFlowGraph, StructuredNode};
+use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, StructuredNode};
 
 use super::control_flow::CfLocals;
+use super::dpp::is_dpp_src0;
 use super::exec_dataflow::{ExecCfgAnalysis, ExecFlowState, refine_branch_edge};
+use super::exec_predication::is_exec_masked_side_effect_inst;
 use super::ir_state::{IrEmitter, LdsAccessKind};
 use super::isa_helpers::{DsLdsOp, ds_lds_op, ds_signed_atomic_op};
 
@@ -563,4 +565,172 @@ impl IrEmitter {
             }
         }
     }
+}
+
+/// Returns `true` iff `inst` is a cross-lane wave operation that requires workgroup-uniform
+/// control flow for lossless `pg6_wave_lds` emulation (`DPP16`/`DPP8`, `v_permlane*`,
+/// `ds_swizzle`/`ds_permute`/`ds_bpermute`, `v_readfirstlane_b32`, or non-spill `v_readlane_b32`).
+fn is_uniform_wave_op(inst: &Rdna2Instruction, lane_spill_vgprs: &BTreeSet<u8>) -> bool {
+    if inst.truncated {
+        return false;
+    }
+    match inst.detail {
+        Rdna2Detail::Vop1 { op, src0, .. } => is_dpp_src0(src0) || op == 0x02,
+        Rdna2Detail::Vop2 { src0, .. } | Rdna2Detail::Vopc { src0, .. } => is_dpp_src0(src0),
+        Rdna2Detail::Vop3 { op, src0, .. } => match op {
+            0x362 | 0x377 | 0x378 => true,
+            0x360 => {
+                // Non-spill `v_readlane_b32`: VGPR not written via `v_writelane_b32`.
+                (256..=511)
+                    .contains(&src0)
+                    .then(|| (src0 - 256) as u8)
+                    .is_some_and(|v| !lane_spill_vgprs.contains(&v))
+            }
+            _ => false,
+        },
+        Rdna2Detail::Ds { op, .. } => matches!(
+            ds_lds_op(op),
+            Some(DsLdsOp::Swizzle | DsLdsOp::Permute | DsLdsOp::BPermute)
+        ),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `then_branch` of a top-level compute `StructuredNode::If { cond: ExecNz,
+/// else_branch: None }` can be safely flattened in-place at `cf_depth == 0` (with
+/// `exec_known_one = false`) so enclosed wave reductions (`DPP16`/`v_permlane*`/`v_readlane`)
+/// execute in workgroup-uniform control flow via `pg6_wave_lds` + `workgroupBarrier()`.
+pub(super) fn can_flatten_uniform_exec_nz(
+    then_branch: &StructuredNode,
+    cfg: &ControlFlowGraph,
+    insts: &[Rdna2Instruction],
+    lane_spill_vgprs: &BTreeSet<u8>,
+) -> bool {
+    fn check_block(
+        id: BlockId,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+        lane_spill_vgprs: &BTreeSet<u8>,
+        count_wave_ops: bool,
+        has_wave_op: &mut bool,
+    ) -> bool {
+        let Some(block) = cfg.blocks.get(id) else {
+            return false;
+        };
+        let mut widened_exec = false;
+        for idx in block.instr_range.clone() {
+            let Some(inst) = insts.get(idx) else {
+                continue;
+            };
+            if count_wave_ops && is_uniform_wave_op(inst, lane_spill_vgprs) {
+                *has_wave_op = true;
+            }
+            match inst.detail {
+                // Scalar stores, sendmsg, and exports are not EXEC-predicated per lane.
+                Rdna2Detail::Smem { op, .. } if (0x10..=0x17).contains(&op) => return false,
+                Rdna2Detail::Sopp { op: 0x10 | 0x11, .. } | Rdna2Detail::Exp { .. } => {
+                    return false;
+                }
+                // `s_or_saveexec_b32/b64` or `s_mov exec, const` widens EXEC beyond active lanes.
+                Rdna2Detail::Sop1 {
+                    op: 0x26 | 0x27, ..
+                } => widened_exec = true,
+                Rdna2Detail::Sop1 {
+                    op: 0x03 | 0x04,
+                    sdst: 126,
+                    ssrc0,
+                    ..
+                } => {
+                    widened_exec = ssrc0 >= 128;
+                }
+                Rdna2Detail::Sop2 {
+                    op: 0x0E | 0x0F,
+                    sdst: 126,
+                    ..
+                } => widened_exec = true,
+                _ => {
+                    if widened_exec && is_exec_masked_side_effect_inst(inst) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // Any `s_or_saveexec` widening must be restored before leaving the block.
+        !widened_exec
+    }
+
+    fn walk(
+        node: &StructuredNode,
+        cfg: &ControlFlowGraph,
+        insts: &[Rdna2Instruction],
+        lane_spill_vgprs: &BTreeSet<u8>,
+        loop_depth: u32,
+        uniform_top: bool,
+        has_wave_op: &mut bool,
+    ) -> bool {
+        match node {
+            StructuredNode::Block(id) => check_block(
+                *id,
+                cfg,
+                insts,
+                lane_spill_vgprs,
+                uniform_top,
+                has_wave_op,
+            ),
+            StructuredNode::Seq(nodes) => nodes.iter().all(|n| {
+                walk(
+                    n,
+                    cfg,
+                    insts,
+                    lane_spill_vgprs,
+                    loop_depth,
+                    uniform_top,
+                    has_wave_op,
+                )
+            }),
+            StructuredNode::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let child_uniform =
+                    uniform_top && *cond == BranchKind::Execnz && else_branch.is_none();
+                let ok_then = walk(
+                    then_branch,
+                    cfg,
+                    insts,
+                    lane_spill_vgprs,
+                    loop_depth,
+                    child_uniform,
+                    has_wave_op,
+                );
+                let ok_else = else_branch.as_deref().is_none_or(|e| {
+                    walk(e, cfg, insts, lane_spill_vgprs, loop_depth, false, has_wave_op)
+                });
+                ok_then && ok_else
+            }
+            // Never flatten a top-level `Execnz` containing a `Loop`: inactive lanes (`exec == 0`)
+            // entering a flattened loop can stall or diverge on loop-exit predicates / barriers
+            // (`DXGI_ERROR_DEVICE_HUNG`). One-shot `Breakable` blocks remain safe if loop-free.
+            StructuredNode::Loop { .. } => false,
+            StructuredNode::Breakable { body } => walk(
+                body,
+                cfg,
+                insts,
+                lane_spill_vgprs,
+                loop_depth + 1,
+                false,
+                has_wave_op,
+            ),
+            StructuredNode::Break | StructuredNode::Continue => loop_depth > 0,
+            StructuredNode::Return
+            | StructuredNode::SetSel(_)
+            | StructuredNode::IfSel { .. }
+            | StructuredNode::Dispatch { .. } => false,
+        }
+    }
+
+    let mut has_wave_op = false;
+    walk(then_branch, cfg, insts, lane_spill_vgprs, 0, true, &mut has_wave_op) && has_wave_op
 }

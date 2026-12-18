@@ -15,11 +15,20 @@ bool NativeExecutor::Impl::journaled_opcode(uint16_t op) {
 
 void NativeExecutor::Impl::journal_init_budget() {
     journal_budget = options.recovery_journal_bytes;
+    if (journal_budget == ExecutorOptions::kDefaultRecoveryJournalBytes) {
+        if (const char* v = std::getenv("PG6_RECOVERY_JOURNAL_MB"); v && *v && v[0] != '-') {
+            char* end = nullptr;
+            const unsigned long long mb = std::strtoull(v, &end, 10);
+            if (end != v && *end == '\0') {
+                journal_budget = static_cast<uint64_t>(mb) << 20;
+            }
+        }
+    }
     if (options.recovery_journal_auto && journal_budget == ExecutorOptions::kDefaultRecoveryJournalBytes) {
         const uint64_t avail = playgta6::os::available_physical_bytes();
-        // Browser-parity host RAM cap: never auto-inflate above kDefaultRecoveryJournalBytes (512 MiB);
+        // Browser-parity host RAM cap: never auto-inflate above kDefaultRecoveryJournalBytes (128 MiB);
         // scale down smoothly on low-RAM machines while keeping explicit overrides untouched.
-        journal_budget = std::clamp<uint64_t>(avail / 16, uint64_t{256} << 20, journal_budget);
+        journal_budget = std::clamp<uint64_t>(avail / 16, uint64_t{64} << 20, journal_budget);
     }
     stats.journal_budget = journal_budget;
     journal_cap = options.recovery_journal_cap_mb << 20;

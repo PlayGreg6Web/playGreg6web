@@ -86,11 +86,14 @@ pub(super) fn is_exec_run_gateable_inst(
     match &inst.detail {
         Rdna2Detail::Vop1 { op, src0, .. } => !is_dpp_src0(*src0) && *op != 0x02,
         Rdna2Detail::Vop2 { op, src0, .. } => !is_dpp_src0(*src0) && !vop2_is_co_ci(*op),
-        Rdna2Detail::Vop3 { op, sdst, .. } => {
+        Rdna2Detail::Vop3 { op, src0, sdst, .. } => {
             if *op <= 0xFF || sdst.is_some() {
                 return false;
             }
             if (0x100..=0x13F).contains(op) && vop2_is_co_ci((*op - 0x100) as u8) {
+                return false;
+            }
+            if matches!(*op, 0x365 | 0x366) && matches!(*src0, 126 | 127) {
                 return false;
             }
             !matches!(*op, 0x182 | 0x360 | 0x361 | 0x377 | 0x378)

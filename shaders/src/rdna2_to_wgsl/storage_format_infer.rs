@@ -894,9 +894,10 @@ fn step_instruction(state: &mut RegClassState, inst: &Rdna2Instruction) {
 }
 
 use super::tsharp_dims::{
-    SlotEvidence, analyze_hdr_float_store_vdata, inst_writes_vgpr, is_const_literal_vgpr_def,
-    is_splatted_1ch_d16_store, is_splatted_1ch_store, is_sw_rgb9e5_pack_vdata, resolve_slot_format,
+    SlotEvidence, classify_xyzw_store_splat, inst_writes_vgpr, is_const_literal_vgpr_def,
+    is_splatted_1ch_d16_store, is_sw_rgb9e5_pack_vdata, resolve_slot_format,
 };
+use super::tsharp_hdr_infer::analyze_hdr_float_store_vdata;
 
 /// Detect self-preserving predicated select (`v_cndmask_b32 vdst, vdst, src1, cond` or
 /// `v_cndmask_b32 vdst, src0, vdst, cond`) where the non-self arm has a clean non-conflict class
@@ -1389,12 +1390,14 @@ pub(super) fn resolve_storage_tex_formats(
                 let comp_cnt = eff_mask.count_ones();
                 let data_vgprs = if *d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
                 if layout.is_store {
-                    let splatted_1ch = if *d16 {
-                        is_splatted_1ch_d16_store(active, block.instr_range.start, inst_idx, *vdata, eff_mask)
+                    let (splatted_1ch, padded_2ch) = if *d16 {
+                        (is_splatted_1ch_d16_store(active, block.instr_range.start, inst_idx, *vdata, eff_mask), false)
+                    } else if eff_mask == 0x1 {
+                        (true, false)
+                    } else if eff_mask == 0xF {
+                        classify_xyzw_store_splat(active, block.instr_range.start, inst_idx, *vdata)
                     } else {
-                        eff_mask == 0x1
-                            || (eff_mask == 0xF
-                                && is_splatted_1ch_store(active, block.instr_range.start, inst_idx, *vdata))
+                        (false, false)
                     };
                     let sw_rgb9e5_splat = !*d16
                         && eff_mask == 0xF
@@ -1420,6 +1423,7 @@ pub(super) fn resolve_storage_tex_formats(
                             if (eff_mask & 0xC) != 0 { ev.d16_wide_count = ev.d16_wide_count.saturating_add(1); }
                         }
                         if splatted_1ch { ev.splatted_1ch_count = ev.splatted_1ch_count.saturating_add(1); }
+                        if padded_2ch { ev.padded_2ch_count = ev.padded_2ch_count.saturating_add(1); }
                         if dyn_f32_splat { ev.has_dyn_f32_splat = true; }
                         if hdr_float_vdata { ev.has_hdr_float_vdata = true; }
                         if sdr_unorm8_scale { ev.has_sdr_unorm8_scale = true; }

@@ -24,7 +24,7 @@ uint64_t Device::relocated_storage_dedicated_bytes() const {
 }
 
 size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& out) {
-    if (cur_present < kStorageColdIdlePresents ||
+    if (cur_present < reloc_policy::kColdReclaimIdlePresents ||
         storage_dedicated_bytes_.load(std::memory_order_relaxed) <= kStorageColdSoftBudgetBytes) {
         return 0;
     }
@@ -39,8 +39,8 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
 
     std::array<StorageLru::Node*, kStorageColdMaxVictimsPerPresent> victims{};
     const size_t victim_count = storage_relocation_lru_.select_cold_dedicated(
-        cur_present, kStorageColdIdlePresents, kStorageColdSoftBudgetBytes, kStorageColdTargetBudgetBytes,
-        victims.data(), victims.size(),
+        cur_present, reloc_policy::kColdReclaimIdlePresents, kStorageColdSoftBudgetBytes,
+        kStorageColdTargetBudgetBytes, victims.data(), victims.size(),
         [this](const StorageLru::Node& n) {
             const uint32_t id = n.entry->buffer_id;
             return !bridge_->is_resource_used_in_frame(id) && !bridge_->is_resource_recorded(id);
@@ -102,15 +102,14 @@ size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& 
 }
 
 size_t Device::evict_non_wide_dedicated_for_soft_bytes_locked(uint64_t present, uint64_t need, CommandEncoder& enc) {
-    auto non_wide_bytes = [&]() {
-        return storage_relocation_bytes_ - std::min(storage_relocation_bytes_, storage_wide_bytes_);
-    };
-    if (!reloc_policy::over_soft_bytes(non_wide_bytes(), need)) {
+    // Enforce soft byte cap across ALL relocated storage bytes (including wide homes), while
+    // protecting wide homes used in the current or previous present from soft eviction.
+    if (!reloc_policy::over_soft_bytes(storage_relocation_bytes_, need)) {
         return 0;
     }
     std::array<StorageLru::Node*, reloc_policy::kSoftDedicatedByteEvictCap> victims{};
     size_t victim_count = 0;
-    uint64_t projected = non_wide_bytes();
+    uint64_t projected = storage_relocation_bytes_;
     constexpr size_t kMaxScan = reloc_policy::kSoftDedicatedByteEvictCap * 8u;
     size_t scanned = 0;
     for (StorageLru::Node* n = storage_relocation_lru_.dedicated_front();
@@ -120,8 +119,11 @@ size_t Device::evict_non_wide_dedicated_for_soft_bytes_locked(uint64_t present, 
         if (!reloc_policy::can_evict_soft_home(present, n->last_used_present)) {
             break;  // dedicated list is oldest-first; remaining nodes are from current frame
         }
-        if (n->entry == nullptr || n->entry->wide) {
+        if (n->entry == nullptr) {
             continue;
+        }
+        if (n->entry->wide && !reloc_policy::can_evict_soft_wide_home(present, n->last_used_present)) {
+            continue;  // never evict wide homes touched in the current or previous present
         }
         victims[victim_count++] = n;
         projected -= std::min(projected, n->slot_capacity);
@@ -134,7 +136,7 @@ size_t Device::evict_non_wide_dedicated_for_soft_bytes_locked(uint64_t present, 
     for (size_t i = 0; i < victim_count; ++i) {
         RelocatedStorage* entry = victims[i]->entry;
         const auto it = storage_relocations_.find(RelocatedStorageKey{entry->va, entry->size, entry->dedicated});
-        if (it == storage_relocations_.end() || !it->second.dedicated || it->second.wide) {
+        if (it == storage_relocations_.end() || !it->second.dedicated) {
             continue;
         }
         const uint32_t old_id = it->second.buffer_id;
@@ -150,6 +152,10 @@ size_t Device::evict_non_wide_dedicated_for_soft_bytes_locked(uint64_t present, 
                                               reloc_policy::EvictReason::SoftBytes);
         storage_relocation_lru_.erase(&it->second.lru_node);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
+        if (it->second.wide) {
+            storage_wide_bytes_ -= std::min(storage_wide_bytes_, it->second.slot_capacity);
+            wide_storage::erase_wide_key(storage_wide_keys_, it->first);
+        }
         const uint64_t hkey = storage_home_key(old_id, it->second.offset);
         storage_home_index_.erase(hkey);
         storage_home_spans_.erase(hkey);

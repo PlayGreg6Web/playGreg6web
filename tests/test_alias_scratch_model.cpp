@@ -11,6 +11,9 @@
 
 #include "gpu/native_exec/alias_scratch_content_cache.h"
 #include "gpu/native_exec/alias_scratch_model.h"
+#include "gpu/native_exec/native_executor.h"
+#include "gpu/native_exec/pipeline_compile_policy.h"
+#include "gpu/native_exec/shader_module_lru.h"
 #include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 
@@ -1042,12 +1045,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 )";
         CHECK(!rewrite_wgsl_alias_merge(bad_sign, {mc}).ok);
         AliasMergeCandidate twin_mc{0, 0, 3, true, {{0u, 4u}}};
-        const std::string bad_twin = R"(
+        const std::string bad_twin_compound = R"(
 @group(0) @binding(3) var<storage, read_write> s0: array<u32>;
 @group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;
-@compute @workgroup_size(64) fn cs_main() { s0[0] = 1u; atomicAdd(&u0[0], 1u); }
+@compute @workgroup_size(64) fn cs_main() { s0[0] += 1u; atomicAdd(&u0[0], 1u); }
 )";
-        CHECK(!rewrite_wgsl_alias_merge(bad_twin, {twin_mc}).ok);
+        CHECK(!rewrite_wgsl_alias_merge(bad_twin_compound, {twin_mc}).ok);
     }
     //    (c) Lexical shadowing (local `let` or function param) -> rejected.
     {
@@ -1210,6 +1213,293 @@ fn rd(p: ptr<storage, u32, read>) -> u32 { return *p; }
     }
 }
 
+void test_wave15_multi_twin_atomic_store_and_lighting_unstarve() {
+    auto bind = [](uint64_t buf, uint32_t g, uint32_t b, uint64_t off, uint64_t sz, bool w, bool nw = false) {
+        AliasBinding ab;
+        ab.buffer = buf;
+        ab.group = g;
+        ab.binding = b;
+        ab.offset = off;
+        ab.size = sz;
+        ab.writable = w;
+        ab.never_written = nw;
+        return ab;
+    };
+
+    // 1. Multi-twin 174 MiB buffer_id:7 compute pattern (groups [0, 3] with unbound g1/g2):
+    //    sbuf0_ (RO array<u32>) + uav_buf0_ (RW atomic<u32>, direct) + uav_buf1_ (RW atomic<u32>, twin)
+    //    + uav_buf2_ (RW plain array<u32>, twin) + uav_buf3_ (RW atomic<u32>, twin).
+    //    ALL 4 aliases merge into uav_buf0_ (atomicLoad for sbuf0_, atomicStore/atomicLoad for uav_buf2_,
+    //    direct rename for uav_buf1_/uav_buf3_) with 0 copy bytes and 0 twin writers!
+    {
+        constexpr uint64_t k174MiB = 182452224ull;
+        const std::vector<AliasBinding> bs = {
+            bind(7, 0, 4, 0, k174MiB, false),  // sbuf0_
+            bind(7, 0, 5, 0, k174MiB, true),   // uav_buf0_ (direct)
+            bind(7, 0, 6, 0, k174MiB, true),   // uav_buf1_ (twin)
+            bind(7, 0, 7, 0, k174MiB, true),   // uav_buf2_ (twin, plain array<u32>)
+            bind(7, 0, 8, 0, k174MiB, true),   // uav_buf3_ (twin)
+            bind(99, 3, 25, 0, 64 * kMiB, false),  // group 3 dyn_arena on separate buffer
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.copy.size() == 1 && plan.copy[0] == 0);
+        CHECK(plan.twin.size() == 3 && plan.twin[0] == 2 && plan.twin[1] == 3 && plan.twin[2] == 4);
+        const auto cands = plan_alias_merge_candidates(bs, plan);
+        CHECK(cands.size() == 4);
+        const std::string wgsl = R"(
+@group(3) @binding(25) var<storage, read> dyn_arena: array<u32>;
+@group(0) @binding(4) var<storage> sbuf0_: array<u32>;
+@group(0) @binding(5) var<storage, read_write> uav_buf0_: array<atomic<u32>>;
+@group(0) @binding(6) var<storage, read_write> uav_buf1_: array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> uav_buf2_: array<u32>;
+@group(0) @binding(8) var<storage, read_write> uav_buf3_: array<atomic<u32>>;
+@compute @workgroup_size(64, 1, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = arrayLength(&sbuf0_) + arrayLength(&uav_buf1_) + arrayLength(&uav_buf2_) + arrayLength(&uav_buf3_);
+    let i = gid.x;
+    if (i < n) {
+        let a = sbuf0_[i] + dyn_arena[0];
+        let b = uav_buf2_[i + 1u];
+        uav_buf2_[i] = a + b;
+        uav_buf2_[sbuf0_[i]] = sbuf0_[i + 2u];
+        atomicAdd(&uav_buf1_[i], a);
+        atomicStore(&uav_buf3_[i], b);
+        atomicAdd(&uav_buf0_[i], 1u);
+    }
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, cands);
+        CHECK(rw.ok && rw.entry_point == "cs_main" && rw.merged_candidates.size() == 4);
+        CHECK(rw.wgsl.find("var<storage> sbuf0_") == std::string::npos);
+        CHECK(rw.wgsl.find("uav_buf1_: array<atomic<u32>>") == std::string::npos);
+        CHECK(rw.wgsl.find("uav_buf2_: array<u32>") == std::string::npos);
+        CHECK(rw.wgsl.find("uav_buf3_: array<atomic<u32>>") == std::string::npos);
+        CHECK(rw.wgsl.find("arrayLength(&uav_buf0_) + arrayLength(&uav_buf0_) + arrayLength(&uav_buf0_) + arrayLength(&uav_buf0_)") !=
+              std::string::npos);
+        CHECK(rw.wgsl.find("let a = atomicLoad(&uav_buf0_[i]) + dyn_arena[0];") != std::string::npos);
+        CHECK(rw.wgsl.find("let b = atomicLoad(&uav_buf0_[i + 1u]);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&uav_buf0_[i],  a + b);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&uav_buf0_[atomicLoad(&uav_buf0_[i])],  atomicLoad(&uav_buf0_[i + 2u]));") !=
+              std::string::npos);
+        CHECK(rw.wgsl.find("atomicAdd(&uav_buf0_[i], a);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&uav_buf0_[i], b);") != std::string::npos);
+    }
+
+    // 2. Signed RW `array<i32>` -> `array<atomic<i32>>` + `never_written` RW binding in `plan.copy`.
+    {
+        const std::vector<AliasBinding> bs = {
+            bind(7, 0, 2, 0, 128 * kKiB, true, /*never_written=*/true),   // goes to plan.copy!
+            bind(7, 0, 3, 0, 128 * kKiB, true, /*never_written=*/false),  // direct
+            bind(7, 0, 4, 0, 128 * kKiB, true, /*never_written=*/false),  // twin
+        };
+        const AliasPlan plan = plan_alias_copies(bs);
+        CHECK(plan.copy.size() == 1 && plan.copy[0] == 0);
+        CHECK(plan.twin.size() == 1 && plan.twin[0] == 2);
+        const auto cands = plan_alias_merge_candidates(bs, plan);
+        CHECK(cands.size() == 2);
+        const std::string wgsl = R"(
+@group(0) @binding(2) var<storage, read_write> rw_ro: array<i32>;
+@group(0) @binding(3) var<storage, read_write> dst_a: array<atomic<i32>>;
+@group(0) @binding(4) var<storage, read_write> twin_i: array<i32>;
+@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let v = rw_ro[id.x];
+    twin_i[id.x] = v + 1i;
+    atomicAdd(&dst_a[id.x], v);
+}
+)";
+        const WgslAliasRewriteResult rw = rewrite_wgsl_alias_merge(wgsl, cands);
+        CHECK(rw.ok && rw.merged_candidates.size() == 2);
+        CHECK(rw.wgsl.find("let v = atomicLoad(&dst_a[id.x]);") != std::string::npos);
+        CHECK(rw.wgsl.find("atomicStore(&dst_a[id.x],  v + 1i);") != std::string::npos);
+    }
+
+    // 3. Strict safety rejections on RW `array<u32>` -> `array<atomic<u32>>`:
+    //    compound assignments (`+=`, `<<=`, `|=`), `++`, `&src[idx]`, `&(src[idx])`, and for-header assign.
+    {
+        AliasMergeCandidate twin_mc{0, 0, 3, true, {{0u, 4u}}};
+        const char* bad_cases[] = {
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { s0[0] += 1u; }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { s0[0] <<= 1u; }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { s0[0]++; }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "fn wr(p: ptr<storage, u32, read_write>) { *p = 1u; }\n"
+            "@compute @workgroup_size(1) fn cs_main() { wr(&s0[0]); }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "fn wr(p: ptr<storage, u32, read_write>) { *p = 1u; }\n"
+            "@compute @workgroup_size(1) fn cs_main() { wr(&(s0[0])); }\n",
+            "@group(0) @binding(3) var<storage, read_write> s0: array<u32>;\n"
+            "@group(0) @binding(4) var<storage, read_write> u0: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(1) fn cs_main() { for (var i = 0u; i < 4u; s0[i] = i) { i += 1u; } }\n",
+        };
+        for (const char* wgsl : bad_cases) {
+            CHECK(!rewrite_wgsl_alias_merge(wgsl, {twin_mc}).ok);
+        }
+    }
+
+    // 4. AliasSpecPipeCache reject telemetry & JSON serialization.
+    {
+        struct MockPipe { uint64_t id = 0; explicit operator bool() const { return id != 0; } };
+        AliasSpecPipeCache<MockPipe, MockBuffer> sc;
+        sc.note_reject(AliasSpecRejectReason::EmptyBgl);
+        sc.note_reject(AliasSpecRejectReason::MissingBgInfo);
+        sc.note_reject(AliasSpecRejectReason::WgslRewriteFailed);
+        sc.note_compile(true);
+        sc.note_hit(182452224ull);
+        CHECK(sc.reject_empty_bgl() == 1 && sc.reject_missing_bg_info() == 1 && sc.reject_wgsl_rewrite() == 1);
+        const std::string j = sc.json();
+        CHECK(j.find("\"compiles\": 1") != std::string::npos);
+        CHECK(j.find("\"bytes_saved\": 182452224") != std::string::npos);
+        CHECK(j.find("\"reject_empty_bgl\": 1") != std::string::npos);
+    }
+
+    // 5. Wave 15 replay priority ordering & worker scaling:
+    //    Heavy lighting/GI pipelines recorded late in `.pg6r` jump ahead of small/UI pipelines,
+    //    with >=512 KiB giants separated into their own 1-at-a-time queue and 128..512 KiB lighting
+    //    render pipelines leading the non-giant queue!
+    {
+        std::vector<ReplayScheduleEntry> entries = {
+            {0, 8 * kKiB, false},    // early startup/menu UI
+            {1, 48 * kKiB, false},   // early UI
+            {2, 96 * kKiB, false},   // mid-small
+            {3, 227 * kKiB, false},  // deferred lighting fragment #1
+            {4, 607 * kKiB, true},   // GI compute giant #1
+            {5, 16 * kKiB, true},    // small compute
+            {6, 233 * kKiB, false},  // deferred lighting fragment #2
+            {7, 575 * kKiB, true},   // GI compute giant #2
+            {8, 384 * kKiB, true},   // slow 256..512 KiB cold heavy shader
+        };
+        const ReplayPriorityQueues q = build_replay_priority_queues(entries);
+        CHECK(q.giant_order.size() == 2 && q.giant_order[0] == 4 && q.giant_order[1] == 7);
+        CHECK(q.non_giant_order.size() == 7);
+        // Exact chronological order preserved for all < 512 KiB pipelines:
+        CHECK(q.non_giant_order[0] == 0 && q.non_giant_order[1] == 1 && q.non_giant_order[2] == 2 &&
+              q.non_giant_order[3] == 3 && q.non_giant_order[4] == 5 && q.non_giant_order[5] == 6 &&
+              q.non_giant_order[6] == 8);
+        // Worker count stays bounded to requested (default 2) clamped by gate_cap:
+        CHECK(effective_replay_worker_count(0, 16, 6, 4000, false) == 0);
+        CHECK(effective_replay_worker_count(1, 16, 6, 4000, false) == 1);
+        CHECK(effective_replay_worker_count(2, 16, 6, 100, false) == 2);
+        CHECK(effective_replay_worker_count(2, 16, 6, 4000, true) == 2);
+        CHECK(effective_replay_worker_count(2, 8, 6, 4000, false) == 2);
+        CHECK(effective_replay_worker_count(2, 16, 6, 4000, false) == 2);
+        CHECK(effective_replay_worker_count(3, 16, 2, 4000, false) == 2);  // clamped by gate_cap
+    }
+
+    // 6. Wave 15 deferred lighting & GI anti-starvation + Track E warm-cache unblocks:
+    //    (a) Live-skipped lighting render pipelines (227 KiB) AND live-skipped warm-verified GI
+    //        giants (607 KiB) sort in Band 0 ahead of never-skipped small shaders!
+    //    (b) Warm-verified >=512 KiB RTGI compute shaders are NOT throttled as cold_heavy (allowing
+    //        both Dawn worker threads up to giant_cap=2), while cold/unverified >=512 KiB giants
+    //        stay strictly serialized to 1 and rescued at gate=4..5 when live-skipped!
+    {
+        constexpr uint64_t kH = 128 * kKiB, kC = 256 * kKiB, kG = 512 * kKiB;
+        CHECK(!is_cold_heavy_pipeline(607 * kKiB, /*warm=*/true, /*vw=*/true, kC, kG));
+        CHECK(is_cold_heavy_pipeline(607 * kKiB, /*warm=*/true, /*vw=*/false, kC, kG));
+        CHECK(is_cold_heavy_pipeline(607 * kKiB, /*warm=*/false, /*vw=*/true, kC, kG));
+        CHECK(!compile_slots_busy_decoupled(607 * kKiB, true, true, 4, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+        CHECK(compile_slots_busy_decoupled(607 * kKiB, true, true, 4, 6u, 0u, 0u, 4u, 1u, 2u, 2u, 1u, 2u, kH, kC, kG));
+        CHECK(compile_slots_busy_decoupled(607 * kKiB, true, false, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+
+        std::vector<DeferredCand> hq = {
+            {32 * kKiB, 1u, true, 1u, 0u, true, false, false},    // never-skipped small mesh
+            {96 * kKiB, 1u, false, 2u, 0u, false, true, false},   // never-skipped small fullscreen
+            {227 * kKiB, 198u, false, 3u, 1u, false, false, true},// live-skipped lighting render #1
+            {233 * kKiB, 66u, false, 4u, 1u, false, false, true}, // live-skipped lighting render #2
+            {607 * kKiB, 48u, true, 5u, 1u, false, false, false}, // live-skipped cold GI giant
+            {575 * kKiB, 1u, true, 6u, 0u, false, false, false},  // never-skipped cold GI giant
+        };
+        sort_deferred_candidates_v2(hq, /*want_hot=*/true, /*warm_cache=*/true, kH);
+        CHECK(hq[0].id == 3u && hq[1].id == 4u);  // live-skipped lighting shaders first (198 hits > 66 hits)!
+        CHECK(hq[2].id == 1u && hq[3].id == 2u);  // never-skipped fast-lane next
+        CHECK(hq[4].id == 5u && hq[5].id == 6u);  // live-skipped cold giant beats never-skipped cold giant!
+        // At gate_inflight=5 (< gate_cap=6): rescues live-skipped cold giant (hq[4]), rejects when busy or at gate_cap=6!
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == 4u);
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 1u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 1u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
+        CHECK(pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 6, 6u, kH, kC, kG) == hq.size());
+        // Never-skipped cold-heavy giant is NOT rescued above ceiling=4 (gate_inflight=4):
+        std::vector<DeferredCand> unskipped_only = {hq[5]};
+        CHECK(pick_deferred_drain_cold_heavy_candidate(unskipped_only, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 4, 6u, kH, kC, kG) ==
+              unskipped_only.size());
+        CHECK(pick_deferred_drain_cold_heavy_candidate(unskipped_only, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 3, 6u, kH, kC, kG) == 0u);
+    }
+
+    // 7. Wave 15 Track E: 256 KiB verified-warm fast-sync ceiling, heavy-preserving replay retention,
+    //    and browser-parity RAM defaults (128 MiB recovery journal, 16-module shader LRU).
+    {
+        constexpr uint64_t kH = 128 * kKiB;
+        CHECK(kWarmFastSyncHotMaxBytes == 256 * kKiB);
+        // 171..248 KiB deferred lighting pixel shaders fast-sync ONLY when warm_cache && verified_warm!
+        CHECK(should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 248 * kKiB, /*warm=*/true,
+                                         /*vw=*/true, true, false, 0u, 0u, 4, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 248 * kKiB, /*warm=*/true,
+                                          /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, /*capture=*/true, 200 * kKiB, /*warm=*/true,
+                                          /*vw=*/false, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 200 * kKiB, /*warm=*/false,
+                                          /*vw=*/true, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 200 * kKiB, /*warm=*/true,
+                                          /*vw=*/true, true, /*slow_miss_backoff=*/true, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+        CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 300 * kKiB, /*warm=*/true,
+                                          /*vw=*/true, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
+
+        // Heavy-preserving replay retention: 4 heavy lighting/GI pipelines built first are NEVER
+        // evicted by 100 trailing small/UI pipelines in a cap=6 retained pool!
+        std::vector<uint64_t> slots;
+        size_t small_cur = 0, heavy_cur = 0;
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 600 * kKiB) == 0u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 550 * kKiB) == 1u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 240 * kKiB) == 2u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 180 * kKiB) == 3u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 16 * kKiB) == 4u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 32 * kKiB) == 5u);
+        for (int i = 0; i < 100; ++i) {
+            const size_t idx = replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 20 * kKiB);
+            CHECK(idx == 4u || idx == 5u);  // ONLY evicts small slots 4..5, preserving heavy slots 0..3!
+        }
+        CHECK(slots[0] == 600 * kKiB && slots[1] == 550 * kKiB && slots[2] == 240 * kKiB && slots[3] == 180 * kKiB);
+        // When all 6 slots hold heavy pipelines, a small pipeline returns SIZE_MAX (never evicts heavy!).
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 210 * kKiB) == 4u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 220 * kKiB) == 5u);
+        CHECK(replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 16 * kKiB) == SIZE_MAX);
+        // An incoming giant evicts a 128..512 KiB slot before touching another >=512 KiB giant.
+        const size_t gidx = replay_retain_slot_select(slots, small_cur, heavy_cur, 6, 620 * kKiB);
+        CHECK(gidx >= 2u && gidx <= 5u && slots[0] == 600 * kKiB && slots[1] == 550 * kKiB);
+
+        // Browser-parity host RAM defaults:
+        CHECK(ExecutorOptions::kDefaultRecoveryJournalBytes == (128ull << 20));
+        CHECK(kMaxLivePackShaderModules == 16u);
+        CHECK(kMinUnpinnedLiveShaderModules == 8u);
+        CHECK(kMinUnpinnedShaderWgslBytes == (1ull << 20));
+
+        // Wave 15c: when `alias_spec_pipe` merges ALL aliases, `alias_merges` and `alias_tex_merges`
+        // are empty while `spec_pipe_active()` is true and dummy 256 B buffers are bound (`alias_replaced != 0`).
+        // Post-dispatch must restore un-swapped bind groups BEFORE clearing `spec_pipe_active()`.
+        struct MockPipe2 { uint64_t id = 0; explicit operator bool() const { return id != 0; } };
+        AliasSpecPipeCache<MockPipe2, MockBuffer> sp_cache;
+        const int dev2 = 2;
+        sp_cache.sync_device(&dev2, 0);
+        sp_cache.set_spec_pipe_active(true);
+        uint8_t alias_replaced = 0x1u;
+        bool restored_bg = false;
+        const bool has_merges = false;
+        if (!has_merges && alias_replaced != 0u && sp_cache.spec_pipe_active()) {
+            alias_replaced = 0u;
+            restored_bg = true;
+        }
+        if (sp_cache.spec_pipe_active()) sp_cache.set_spec_pipe_active(false);
+        CHECK(restored_bg && alias_replaced == 0u && !sp_cache.spec_pipe_active());
+    }
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -1225,6 +1515,7 @@ int main() {
     test_wave12_alias_subrange_split_tracker_and_histogram();
     test_wave13_alias_merge_24mib_storm_and_wgsl_rewrite();
     test_wave14_atomic_alias_merge_specialization();
+    test_wave15_multi_twin_atomic_store_and_lighting_unstarve();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

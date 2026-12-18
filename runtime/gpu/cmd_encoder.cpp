@@ -177,6 +177,41 @@ void CommandEncoder::clear_and_trim(size_t floor) {
     }
 }
 
+void CommandEncoder::clear_and_trim_burst(size_t steady_floor, size_t burst_threshold, size_t burst_retain) {
+    if (capacity_ > burst_threshold) {
+        const size_t target = (size_ <= steady_floor) ? steady_floor : std::max(steady_floor, burst_retain);
+        reset_and_shrink(target);
+        return;
+    }
+    clear_and_trim(steady_floor);
+}
+
+void CommandEncoder::shrink_tail_to_fit(size_t min_retain_bytes) noexcept {
+    if (data_ == nullptr || capacity_ == 0) {
+        return;
+    }
+    const size_t wanted = std::max(size_, min_retain_bytes);
+    if (wanted == 0) {
+        reset_and_shrink(0);
+        return;
+    }
+    constexpr size_t kAlign = kMinCapacity;
+    const size_t target = (wanted <= std::numeric_limits<size_t>::max() - (kAlign - 1u))
+                              ? ((wanted + (kAlign - 1u)) & ~(kAlign - 1u))
+                              : wanted;
+    if (target >= capacity_) {
+        return;
+    }
+    void* shrunk = std::realloc(data_, target);
+    if (shrunk != nullptr) {
+        data_ = static_cast<uint8_t*>(shrunk);
+        note_capacity(capacity_, target);
+        capacity_ = target;
+        clear_recent_peak_ = 0;
+        clear_low_streak_ = 0;
+    }
+}
+
 void CommandEncoder::write_buffer_merging(uint32_t id, uint32_t dst_offset, const void* data, uint32_t data_len,
                                           const std::source_location& loc) {
     if (data != nullptr && data_len != 0 && merge_at_ < size_ &&
@@ -236,11 +271,20 @@ void CommandEncoder::grow_for(size_t required_capacity) {
     }
     constexpr size_t kMaxSize = std::numeric_limits<size_t>::max();
     constexpr size_t kMaxPow2 = (kMaxSize >> 1) + 1u;
-    size_t target = std::max(required_capacity, kMinCapacity);
-    if (capacity_ > 0 && capacity_ <= kMaxSize / 2u) {
-        target = std::max(target, capacity_ * 2u);
+    size_t new_cap = 0;
+    if (capacity_ >= kLargeGrowThreshold || required_capacity > kLargeGrowThreshold) {
+        const size_t half = capacity_ / 2u;
+        const size_t grown = (capacity_ <= kMaxSize - half) ? (capacity_ + half) : kMaxSize;
+        const size_t target = std::max(required_capacity, grown);
+        const size_t q = kLargeGrowQuantum;
+        new_cap = (target <= kMaxSize - (q - 1u)) ? ((target + (q - 1u)) & ~(q - 1u)) : target;
+    } else {
+        size_t target = std::max(required_capacity, kMinCapacity);
+        if (capacity_ > 0 && capacity_ <= kMaxSize / 2u) {
+            target = std::max(target, capacity_ * 2u);
+        }
+        new_cap = (target <= kMaxPow2) ? std::bit_ceil(target) : required_capacity;
     }
-    const size_t new_cap = (target <= kMaxPow2) ? std::bit_ceil(target) : required_capacity;
     void* new_mem = std::realloc(data_, new_cap);
     if (new_mem == nullptr) [[unlikely]] {
         std::abort();

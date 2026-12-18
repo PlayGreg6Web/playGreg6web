@@ -889,13 +889,12 @@ void NativeExecutor::Impl::pump_deferred() {
                                            : effective_cold_huge_cap_for_cache(allow_cold_heavy, gate_cap, warm_cache);
         size_t ch_built = cands.size();
         if (want_hot || allow_cold_heavy) {
-            const size_t ch_idx = pick_cold_heavy_lane_candidate(cands, warm_cache, ps.lanes.cold_heavy_count(),
-                                                                 g_gate.inflight(), gate_cap, kColdDeferHugeBytes, kGiantShaderBytes);
-            if (ch_idx < cands.size() && !slots_busy_for_exec(*this, ps, cands[ch_idx].bytes, warm_cache,
-                                                              cands[ch_idx].verified_warm, pipe_cap, giant_cap, huge_cap)) {
-                build_deferred(cands[ch_idx].compute, cands[ch_idx].id);
-                ch_built = ch_idx;
-            }
+            ps.ensure_lanes(*this);
+            const size_t ch_idx = pick_deferred_drain_cold_heavy_candidate(
+                cands, want_hot, warm_cache, ps.lanes.cold_heavy_count(), g_giant_compiles_inflight.load(std::memory_order_relaxed),
+                giant_cap, g_huge_compiles_inflight.load(std::memory_order_relaxed), huge_cap, pipe_cap, async_pipes_inflight_count(),
+                g_gate.inflight(), gate_cap, kHugeShaderBytes, kColdDeferHugeBytes, kGiantShaderBytes);
+            if (ch_idx < cands.size()) { build_deferred(cands[ch_idx].compute, cands[ch_idx].id); ch_built = ch_idx; }
         }
         for (size_t ci = 0; ci < cands.size(); ++ci) {
             if (ci == ch_built) continue;
@@ -923,17 +922,17 @@ bool NativeExecutor::Impl::await_pipe(const AsyncSlot& slot) {
     PipeStarvationTracker& tracker = starvation_tracker_for(this);
     tracker.begin_frame(stats.present_packets);
     if (instance && now_ns() - gate_events_ns >= 2000000ull) {
-        gate_events_ns = now_ns();
-        instance.ProcessEvents();
-        if (!g_in_pump_deferred &&
-            (g_gate.ended() != deferred_seen_ended || shader_workers.completed() != deferred_seen_completed))
-            pump_deferred();
+        gate_events_ns = now_ns(); instance.ProcessEvents();
+        if (!g_in_pump_deferred && (g_gate.ended() != deferred_seen_ended || shader_workers.completed() != deferred_seen_completed)) pump_deferred();
     }
     if (slot.deferred) {
         const uint64_t dk = deferred_slot_track_key(slot.deferred_compute, slot.deferred_id);
-        if (tracker.is_recent_settle_fail(dk, stats.present_packets, g_gate.ended(), shader_workers.completed()) ||
-            !settle_budgeted(slot))
+        if (tracker.is_recent_settle_fail(dk, stats.present_packets, g_gate.ended(), shader_workers.completed())) {
+            auto& dm = slot.deferred_compute ? deferred_compute : deferred_render;
+            if (auto dit = dm.find(slot.deferred_id); dit != dm.end() && dit->second.hot_hits < UINT32_MAX) ++dit->second.hot_hits;
             return false;
+        }
+        if (!settle_budgeted(slot)) return false;
     }
     if (!slot.pending) return true;  // already built synchronously or failed: resolve() hands out nothing
     auto& ps = policy_state_for(this);

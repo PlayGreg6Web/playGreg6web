@@ -23,6 +23,10 @@ public:
     // consecutive clears where size <= capacity / 4 (#2419).
     static constexpr size_t kClearAutoTrimFloor = size_t{512} << 10;
     static constexpr uint8_t kClearAutoTrimStreak = 8u;
+    // Above kLargeGrowThreshold, grow by 1.5x aligned to kLargeGrowQuantum instead of 2x bit_ceil
+    // so multi-hundred-MiB load bursts do not overshoot by 256-512 MiB.
+    static constexpr size_t kLargeGrowThreshold = size_t{16} << 20;
+    static constexpr size_t kLargeGrowQuantum = size_t{4} << 20;
     // Largest WriteTexture data per packet: write_texture splits bigger uploads into layer / block-row
     // bands. The browser's packet ring (1-4 MiB) cannot take a packet larger than itself; the rest of
     // that batch then goes by postMessage, out of ring order, and a later ring batch (a DestroyResource
@@ -57,6 +61,13 @@ public:
     // cleared and over `floor`, keeps 2x that recording (at least `floor`). A steady recording stays within
     // 2x of its size by doubling, so it is never trimmed and never regrows.
     void clear_and_trim(size_t floor);
+    // Burst-aware clear_and_trim: when capacity exceeds `burst_threshold` (e.g. > 2 MiB from a load
+    // burst), immediately shrinks down to `steady_floor` (if used <= steady_floor) or `burst_retain`
+    // (e.g. 256 KiB); otherwise delegates to clear_and_trim(steady_floor) for zero-alloc steady state.
+    void clear_and_trim_burst(size_t steady_floor, size_t burst_threshold, size_t burst_retain);
+    // Reclaims unused tail capacity while preserving all recorded bytes [0, size_) intact (safe on
+    // closed command lists that may be re-executed before Reset).
+    void shrink_tail_to_fit(size_t min_retain_bytes = kMinCapacity) noexcept;
     void append_raw(const void* bytes, size_t byte_size);
 
     void nop() { write_empty_packet(GpuOpcode::Nop); }

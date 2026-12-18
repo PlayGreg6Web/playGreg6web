@@ -414,7 +414,7 @@ struct Options {
     bool present_pacing = true;  // O36: --no-present-pacing turns it off (benchmarks)
     bool dynamic_descriptors = true;   // --dynamic-descriptors / --no-dynamic-descriptors (default on)
     bool dynamic_descriptors_explicit = false;
-    uint32_t dynamic_descriptors_mb = 2048;  // --dynamic-descriptors-mb N (lazy-grown 4x512 MiB cap, 0 = bridge default)
+    uint32_t dynamic_descriptors_mb = 0;  // --dynamic-descriptors-mb N (0 = bridge default 768 MiB)
     bool dynamic_descriptors_mb_explicit = false;
     uint32_t gpu_budget_mb = 0;  // --gpu-budget-mb N (0 = native 3 GiB / 60% VRAM default; 768 MiB under --browser-profile)
     bool browser_profile = false;  // --browser-profile / PG6_BROWSER_PROFILE=1: browser-fitting values for the knobs in guest/browser_profile.h

@@ -87,7 +87,13 @@ public:
     uint64_t dedicated_bytes() const noexcept { return dedicated_bytes_; }
 
     // Links `n` (not linked) at the back as bound at `present`.
+    // Guard against duplicate push on an already-linked node so intrusive links can never cycle.
     void push_back(Node* n, Entry* entry, uint64_t present, uint64_t slot_capacity, bool dedicated) {
+        if (n == nullptr) return;
+        if (n->group_ != nullptr) {
+            touch(n, present);
+            return;
+        }
         n->entry = entry;
         n->slot_capacity = slot_capacity;
         n->dedicated = dedicated;
@@ -95,6 +101,8 @@ public:
     }
     // A bind: `n` moves to the back with this present.
     void touch(Node* n, uint64_t present) {
+        if (n == nullptr || n->group_ == nullptr) return;
+        if (present < n->last_used_present) present = n->last_used_present;
         if (n == tail_ && n->last_used_present == present) [[likely]] {
             return;
         }
@@ -383,6 +391,7 @@ private:
     }
 
     void unlink(Node* n) {
+        if (n == nullptr || n->group_ == nullptr) return;
         if (boundary_ != nullptr && (n == boundary_ || n->seq_ < boundary_->seq_)) {
             boundary_ = boundary_->next_;  // one node before it left the window: the next one moves in
         }

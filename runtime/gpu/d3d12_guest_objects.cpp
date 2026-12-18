@@ -2167,9 +2167,27 @@ void Device::MemorySlotSource::note(uint32_t kind, uint32_t status, uint64_t add
         os::log(std::string("d3d12_xs: root table ") + kKinds[kind] + " slot at " + hex(address) + " read from descriptor memory: " + bridge::decode_status_name(static_cast<bridge::DecodeStatus>(status)) + " (bound as null; first of its kind)");
     }
 }
+namespace {
+uint32_t linear_tsharp_pitch(const gfx10::ImageResource& img, uint32_t fmt, uint32_t w) noexcept {
+    if (img.sw_mode != 0u || (img.type != gfx10::ImageType::Tex1D && img.type != gfx10::ImageType::Tex2D) || img.depth <= 1u) return 0u;
+    const DxgiFormatLayout pl = dxgi_format_layout(fmt);
+    if (!pl.known || pl.block_width == 0u || pl.block_bytes == 0u) return 0u;
+    const uint64_t pb = uint64_t{(gfx10::image_linear_pitch_texels(img) + pl.block_width - 1u) / pl.block_width} * pl.block_bytes;
+    const uint64_t tb = uint64_t{(w + pl.block_width - 1u) / pl.block_width} * pl.block_bytes;
+    return (pb >= tb && pb <= uint64_t{0xFFFFFFFFu}) ? static_cast<uint32_t>(pb) : 0u;
+}
+void sync_linear_tsharp_pitch(Device& dev, const uint32_t words[bridge::kViewSlotBytes / 4], const d3d::ViewDescriptor& v, d3d::DescriptorRangeType range) {
+    if (range == d3d::DescriptorRangeType::Cbv || v.resource_id == 0u || v.dimension == d3d::ViewDimension::Buffer ||
+        ((words[3] >> 20) & 0x1Fu) != 0u || (words[4] & 0x3FFFu) == 0u || gfx10::classify_slot(words) != gfx10::SlotContent::Image) return;
+    const gfx10::ImageResource img = gfx10::decode_image(words);
+    if (const uint32_t pb = linear_tsharp_pitch(img, v.format != 0u ? v.format : gfx10::dxgi_format(img.format, img.dst_sel), img.width); pb != 0u)
+        dev.set_tracked_texture_row_pitch(v.resource_id, pb);
+}
+}  // namespace
 d3d::ViewDescriptor Device::MemorySlotSource::view_existing(const d3d::DescriptorHeap& heap, uint32_t index, d3d::DescriptorRangeType range) const {
     uint32_t words[bridge::kViewSlotBytes / 4] = {}; d3d::ViewDescriptor v;
-    if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(heap.desc().cpu_address + uint64_t{index} * heap.increment(), words, bridge::kViewSlotBytes)) (void)bridge::decode_view_words(*device_.bridge_, words, range, &v);
+    if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(heap.desc().cpu_address + uint64_t{index} * heap.increment(), words, bridge::kViewSlotBytes) &&
+        bridge::decode_view_words(*device_.bridge_, words, range, &v) == bridge::DecodeStatus::Ok) sync_linear_tsharp_pitch(device_, words, v, range);
     return v;
 }
 
@@ -2181,26 +2199,7 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
     bridge::DecodeStatus status = bridge::DecodeStatus::NotDescriptor;
     if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(address, words, bridge::kViewSlotBytes)) {
         status = bridge::decode_view_words(*device_.bridge_, words, range, &v);
-        auto linear_tsharp_pitch = [&](const gfx10::ImageResource& img, uint32_t fmt, uint32_t w) -> uint32_t {
-            if (img.sw_mode != 0u || (img.type != gfx10::ImageType::Tex1D && img.type != gfx10::ImageType::Tex2D) ||
-                img.depth <= 1u) return 0u;
-            const DxgiFormatLayout pl = dxgi_format_layout(fmt);
-            if (!pl.known || pl.block_width == 0u || pl.block_bytes == 0u) return 0u;
-            const uint32_t pt = gfx10::image_linear_pitch_texels(img);
-            const uint64_t pb = uint64_t{(pt + pl.block_width - 1u) / pl.block_width} * pl.block_bytes;
-            const uint64_t tb = uint64_t{(w + pl.block_width - 1u) / pl.block_width} * pl.block_bytes;
-            return (pb >= tb && pb <= uint64_t{0xFFFFFFFFu}) ? static_cast<uint32_t>(pb) : 0u;
-        };
-        if (status == bridge::DecodeStatus::Ok && range != d3d::DescriptorRangeType::Cbv && v.resource_id != 0u &&
-            v.dimension != d3d::ViewDimension::Buffer &&
-            ((words[3] >> 20) & 0x1Fu) == 0u && (words[4] & 0x3FFFu) != 0u &&
-            gfx10::classify_slot(words) == gfx10::SlotContent::Image) {
-            const gfx10::ImageResource img = gfx10::decode_image(words);
-            const uint32_t fmt = v.format != 0u ? v.format : gfx10::dxgi_format(img.format, img.dst_sel);
-            if (const uint32_t pb = linear_tsharp_pitch(img, fmt, img.width); pb != 0u) {
-                device_.set_tracked_texture_row_pitch(v.resource_id, pb);
-            }
-        }
+        if (status == bridge::DecodeStatus::Ok) sync_linear_tsharp_pitch(device_, words, v, range);
         if (range != d3d::DescriptorRangeType::Cbv && gfx10::classify_slot(words) == gfx10::SlotContent::Buffer &&
             (status == bridge::DecodeStatus::UnresolvedAddress ||
              (status == bridge::DecodeStatus::Ok && v.dimension == d3d::ViewDimension::Buffer &&
@@ -2261,6 +2260,7 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                     device_.ensure_address_texture(img.base, dxgi_format, width, height, depth, mip_levels, d3d12_layout,
                                                    dim, range == d3d::DescriptorRangeType::Uav, false, explicit_pitch) != 0) {
                     status = bridge::decode_view_words(*device_.bridge_, words, range, &v);
+                    if (status == bridge::DecodeStatus::Ok && explicit_pitch != 0u) device_.set_tracked_texture_row_pitch(v.resource_id, explicit_pitch);
                 }
             }
         }

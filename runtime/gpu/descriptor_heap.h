@@ -1336,20 +1336,25 @@ struct CachedBindGroup {
     const DescriptorSlotSource* built_source = nullptr;
     std::vector<uint8_t> built_words;
     std::vector<std::pair<uint32_t, uint64_t>> table_bases;
-    // Heap-indexed entries: (plan entry index, GPU handle of the slot read, its generation at the
-    // build); handle 0 when the index fell outside the heap.
     struct HeapSlot {
         uint32_t entry = 0;
         uint64_t gpu_handle = 0;
         uint64_t generation = 0;
     };
     std::vector<HeapSlot> heap_slots;
+    // Snapshot of CBV/root inputs for execute-time re-evaluation of CBV-driven HeapIndexed entries.
+    struct CbvRefreshArg { uint32_t param = 0; uint32_t count = 0; uint64_t val = 0; uint8_t kind = 0; };
+    struct CbvHeapRefresh {
+        bool active = false;
+        uint64_t res_heap = 0, smp_heap = 0;
+        std::vector<CbvRefreshArg> args;
+        std::vector<uint32_t> consts;
+        void clear() noexcept { active = false; res_heap = smp_heap = 0; args.clear(); consts.clear(); }
+    };
+    CbvHeapRefresh cbv_heap_refresh;
 };
 
-// Re-reads the memory-backed table entries of `group` (built for `plan`) through `source`: true
-// when the windows' words changed since the build (or `force_rebuild` is true), in which case the
-// table entries and built_words are rebuilt (other entries are kept). Heaps are looked up again by
-// their handles.
+// Re-reads memory-backed tables and CBV-driven HeapIndexed entries of `group` via `source`; returns true if rebuilt.
 bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
                            const DescriptorSlotSource& source,
                            const BindGroupPlan& plan,
@@ -1360,10 +1365,7 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
                            const SlotWindowBatch* batch = nullptr,
                            size_t batch_begin = 0,
                            size_t batch_end = 0);
-// Appends to `batch` the slot windows refresh_table_entries(heaps, source, plan, ..., group) reads,
-// in its order (sized in batch->bytes, unread); returns how many. refresh_table_entries given the
-// batch takes a window from [batch_begin, batch_end) when its heap, first slot and count match the
-// next one there, and reads any other itself (a heap looked up differently meanwhile costs a read).
+// Appends to `batch` the slot windows refresh_table_entries reads in order; returns how many.
 size_t list_table_reads(const DescriptorHeapRegistry& heaps,
                         const DescriptorSlotSource& source,
                         const BindGroupPlan& plan,
@@ -1435,15 +1437,7 @@ public:
     // Records only the bridge-populated ids (`relocations` and `view_ids`) of `group` after
     // `get_or_build` has already recorded `group.entries`.
     void note_group_bridge_ids(const CachedBindGroup& group);
-    // Bounds the cache between recordings (O36). Keys carry root-view GPU addresses and table base
-    // indices, which ring allocators change per draw, so without a bound the cache (and the WebGPU
-    // bind groups behind it) grows for the whole run. When more than `max_entries` are cached, drops
-    // the entries the current epoch did not use, then everything if still above the bound; the gpu
-    // ids of dropped entries go to `retired`. Then starts a new epoch. Only call it when no open
-    // recording references the entries (command-list Reset). Returns the number dropped.
-    // `trim_over` (default: max_entries) is the size above which the entries the epoch did not use are
-    // dropped; the clear-everything fallback still only triggers above `max_entries`. A lower trim_over
-    // under process-wide pressure shrinks idle caches without thrashing the ones in use.
+    // Bounds cache between recordings (O36); drops unused entries above trim_over, then LRU above max_entries.
     size_t end_epoch(size_t max_entries, std::vector<uint32_t>* retired, size_t trim_over = SIZE_MAX);
     uint64_t epoch() const noexcept { return epoch_; }
     // Tables in heaps the source reads come from descriptor memory (nullptr: registry only).
@@ -1515,6 +1509,7 @@ private:
         std::vector<uint8_t> built_words;
         std::vector<std::pair<uint32_t, uint64_t>> table_bases;
         std::vector<CachedBindGroup::HeapSlot> heap_slots;
+        CachedBindGroup::CbvHeapRefresh cbv_heap_refresh;
         uint32_t null_entries = 0;
         uint64_t heap_index_misses = 0;
         uint64_t cb_index_misses = 0;

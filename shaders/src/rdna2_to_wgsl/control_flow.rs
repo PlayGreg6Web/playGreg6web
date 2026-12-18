@@ -14,8 +14,8 @@ use crate::rdna2_cfg::{
 };
 
 use super::breakable_lds::{
-    MAX_FLAG_BREAKABLE_SITES, classify_lds_hazard_access, count_local_breaks,
-    find_ngg_alloc_handshake_barriers, node_has_lds_access,
+    MAX_FLAG_BREAKABLE_SITES, can_flatten_uniform_exec_nz, classify_lds_hazard_access,
+    count_local_breaks, find_ngg_alloc_handshake_barriers, node_has_lds_access,
 };
 use super::dpp::is_dpp_src0;
 use super::exec_dataflow::{
@@ -636,11 +636,14 @@ impl IrEmitter {
         ngg_handshake_barriers: &BTreeSet<usize>,
         exec_cfg: &ExecCfgAnalysis,
         exec_state: &mut ExecFlowState,
+        flattened_exec: bool,
     ) {
         let Some(block) = cfg.blocks.get(id) else {
             return;
         };
-        *exec_state = exec_state.combine_sound(exec_cfg.block_in(id));
+        if !flattened_exec {
+            *exec_state = exec_state.combine_sound(exec_cfg.block_in(id));
+        }
         self.sync_exec_state(*exec_state);
 
         let mut idx = block.instr_range.start;
@@ -799,6 +802,7 @@ impl IrEmitter {
             budget: shared_budget,
             sel,
             ngg_handshake_barriers: &ngg_handshake_barriers,
+            flattened_exec: false,
         };
         let exec_cfg = ExecCfgAnalysis::analyze(
             cfg,
@@ -874,6 +878,7 @@ impl IrEmitter {
                     locals.ngg_handshake_barriers,
                     exec_cfg,
                     exec_state,
+                    locals.flattened_exec,
                 );
             }
             StructuredNode::Seq(nodes) => {
@@ -897,6 +902,38 @@ impl IrEmitter {
                 else_branch,
                 ..
             } => {
+                if *cond == BranchKind::Execnz
+                    && else_branch.is_none()
+                    && self.stage == ShaderStage::Compute
+                    && !self.in_nonuniform_cf()
+                    && !self.subgroups_active()
+                    && self.exec_local.is_some()
+                {
+                    let lane_spill_vgprs: BTreeSet<u8> =
+                        self.vgpr_lane_slots.keys().copied().collect();
+                    if can_flatten_uniform_exec_nz(then_branch, cfg, insts, &lane_spill_vgprs) {
+                        // On RDNA2, `s_cbranch_execz` only skips when ALL 64 lanes have EXEC==0;
+                        // vector ops inside are already lane-predicated by `exec_mask != 0u`.
+                        // Flattening at `cf_depth == 0` preserves WGSL §16.4 workgroup uniformity
+                        // so enclosed `pg6_wave_lds` reductions execute losslessly.
+                        exec_state.exec_known_one = false;
+                        exec_state.sgpr_known_one_mask = 0;
+                        self.sync_exec_state(*exec_state);
+                        let flat_locals = CfLocals {
+                            flattened_exec: true,
+                            ..locals
+                        };
+                        self.lower_structured_with_budget(
+                            then_branch,
+                            cfg,
+                            insts,
+                            flat_locals,
+                            exec_cfg,
+                            exec_state,
+                        );
+                        return;
+                    }
+                }
                 let condition = self.branch_condition(*cond);
                 let entry_state = *exec_state;
                 let subgroups_active = self.subgroups_active();
@@ -1235,6 +1272,7 @@ impl IrEmitter {
                         &no_ngg_barriers,
                         exec_cfg,
                         &mut case_state,
+                        false,
                     );
                     if s.body_terminated() {
                         return;
@@ -1379,4 +1417,7 @@ pub(super) struct CfLocals<'a> {
     pub(super) sel: Option<Handle<LocalVariable>>,
     /// GFX10.3 NGG `MSG_GS_ALLOC_REQ` dummy-export handshake `s_barrier` instruction indices.
     pub(super) ngg_handshake_barriers: &'a BTreeSet<usize>,
+    /// `true` inside a flattened top-level `Execnz` wave-reduction subtree where `exec_mask` may
+    /// be `0u` on inactive lanes (disables `exec_cfg.block_in` known-1 assumption).
+    pub(super) flattened_exec: bool,
 }

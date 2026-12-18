@@ -62,10 +62,13 @@ class DescriptorSlotSource;
 
 namespace playgta6::gpu::dyn_heap {
 
+inline constexpr uint64_t kDefaultArenaBytes = 768ull << 20;
+
 struct Options {
     bool enabled = false;
-    // Budget across 4 WebGPU <= 512 MiB arenas (2048 MiB total; arenas 1..3 stay 256 B until needed).
-    uint64_t arena_bytes = 2048ull << 20;
+    // Browser-parity default budget across WebGPU <= 512 MiB arenas (768 MiB = 512 + 256 MiB;
+    // arenas 2..3 stay 256 B unless raised via dynamic_descriptors_mb / PG6_DYN_HEAP_ARENA_MB).
+    uint64_t arena_bytes = kDefaultArenaBytes;
 };
 // Boot option `dynamic_descriptors` (and `dynamic_descriptors_mb`), process-wide.
 void configure(const Options& options);

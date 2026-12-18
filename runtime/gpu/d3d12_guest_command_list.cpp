@@ -1933,12 +1933,17 @@ void execute_command_list_span(Device& device, CommandQueue& queue, std::span<co
             if (!reuse) {
                 return;
             }
-            // Bounded: an encoder past kRetain (a load-time burst of uploads) gives its memory back.
-            constexpr size_t kRetain = size_t{32} << 20;
+            // Bounded: trim excess thread-local slots and promptly release burst capacities > 2 MiB
+            // down to steady-state 256 KiB (keeping <= 256 KiB zero-alloc for hot frame lists).
+            constexpr size_t kPartSteadyRetain = size_t{256} << 10;
+            constexpr size_t kPartBurstTrimThreshold = size_t{2} << 20;
+            constexpr size_t kMaxRetainedParts = 8u;
+            if (parts.size() > kMaxRetainedParts) {
+                parts.resize(kMaxRetainedParts);
+                parts.shrink_to_fit();
+            }
             for (CommandEncoder& e : parts) {
-                if (e.capacity() > kRetain) {
-                    e.reset_and_shrink(kRetain);
-                }
+                e.clear_and_trim_burst(kPartSteadyRetain, kPartBurstTrimThreshold, kPartSteadyRetain);
             }
             t_parts_busy = false;
         }
@@ -1978,24 +1983,67 @@ void execute_command_list_span(Device& device, CommandQueue& queue, std::span<co
     for (CommandList* list : resolved) {
         queue.note_blocking_readback_seq(list->issue_readbacks());  // G66: numbered before any signal
     }
+    constexpr size_t kPartSteadyRetain = size_t{256} << 10;
+    constexpr size_t kEarlyFlushBytes = size_t{8} << 20;
+    const auto flush_chunk_cb = [](void* ctx, CommandEncoder& enc) {
+        if (enc.empty()) return;
+        auto* dev = static_cast<Device*>(ctx);
+        const os::ThreadSpan sub_span(os::SpanKind::D3dSubmit);
+        dev->submit_parts({{enc.data(), enc.size()}});
+        enc.reset_and_shrink(kPartSteadyRetain);
+    };
     // #663: the flush's collect of the OS write bits stays in force for the append below (ends with
     // the submission), so the bound-texture takes there read stamps instead of calling the OS each.
     std::optional<os::WriteBatch> write_batch;
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dFlush);
-        device.flush_cpu_buffers(parts[0], &write_batch);
+        device.flush_cpu_buffers(parts[0], &write_batch, flush_chunk_cb, &device);
     }
+    if (parts[0].size() >= kEarlyFlushBytes) {
+        flush_chunk_cb(&device, parts[0]);
+    }
+    size_t batch_start = 0;
+    size_t pending_part_bytes = parts[0].size();
+    const auto flush_list_batch = [&](size_t from, size_t to, bool include_parts0) {
+        const size_t n = to - from;
+        const size_t base = include_parts0 ? 1u : 0u;
+        ordered.clear();
+        ordered.reserve(base + 2u * n);
+        ring_laps.assign(base + 2u * n, RingLapRange{});
+        gpu::ro_pack_reuse::PartSegments segments(reuse, base + 2u * n);
+        if (include_parts0) ordered.emplace_back(parts[0].data(), parts[0].size());
+        for (size_t k = from; k < to; ++k) {
+            ring_laps[ordered.size()] = resolved[k]->bridge_state().ring_laps();
+            ordered.emplace_back(parts[1 + k].data(), parts[1 + k].size());
+            segments.set(ordered.size(), &resolved[k]->bridge_state().ro_pack_segments());
+            ordered.emplace_back(resolved[k]->encoder().data(), resolved[k]->encoder().size());
+        }
+        {
+            const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
+            device.submit_parts(ordered, ring_laps, segments.view());
+        }
+        if (include_parts0 && parts[0].capacity() > (size_t{2} << 20)) parts[0].reset_and_shrink(kPartSteadyRetain);
+        else if (include_parts0) parts[0].clear();
+        for (size_t k = from; k < to; ++k) {
+            if (parts[1 + k].capacity() > (size_t{2} << 20)) parts[1 + k].reset_and_shrink(kPartSteadyRetain);
+            else parts[1 + k].clear();
+        }
+    };
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dAppend);
         for (size_t i = 0; i < resolved.size(); ++i) {
             resolved[i]->append_submission(parts[i + 1], &state_diags);
-        }
-    }
-    if (gpu::bind_group_trace::enabled()) {
-        for (size_t i = 0; i < resolved.size(); ++i) {
-            gpu::bind_group_trace::check_execute({parts[i + 1].data(), parts[i + 1].size()},
-                                                 {resolved[i]->encoder().data(), resolved[i]->encoder().size()},
-                                                 resolved[i]->bridge_state().executions());
+            if (gpu::bind_group_trace::enabled()) {
+                gpu::bind_group_trace::check_execute({parts[i + 1].data(), parts[i + 1].size()},
+                                                     {resolved[i]->encoder().data(), resolved[i]->encoder().size()},
+                                                     resolved[i]->bridge_state().executions());
+            }
+            pending_part_bytes += parts[i + 1].size();
+            if (i + 1 < resolved.size() && pending_part_bytes >= kEarlyFlushBytes * 2u) {
+                flush_list_batch(batch_start, i + 1, batch_start == 0);
+                batch_start = i + 1;
+                pending_part_bytes = 0;
+            }
         }
     }
     if (gpu::bind_group_create_log::enabled()) [[unlikely]] {
@@ -2004,20 +2052,7 @@ void execute_command_list_span(Device& device, CommandQueue& queue, std::span<co
     write_batch.reset();
     // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave directly.
     // A list's root-constant ring laps go with its first part, so a span split lands before both.
-    ordered.reserve(1 + 2 * resolved.size());
-    ring_laps.assign(1 + 2 * resolved.size(), RingLapRange{});
-    gpu::ro_pack_reuse::PartSegments segments(reuse, 1 + 2 * resolved.size());  // list streams' cached ro_pack copies
-    ordered.emplace_back(parts[0].data(), parts[0].size());
-    for (size_t i = 0; i < resolved.size(); ++i) {
-        ring_laps[ordered.size()] = resolved[i]->bridge_state().ring_laps();
-        ordered.emplace_back(parts[1 + i].data(), parts[1 + i].size());
-        segments.set(ordered.size(), &resolved[i]->bridge_state().ro_pack_segments());
-        ordered.emplace_back(resolved[i]->encoder().data(), resolved[i]->encoder().size());
-    }
-    {
-        const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
-        device.submit_parts(ordered, ring_laps, segments.view());
-    }
+    flush_list_batch(batch_start, resolved.size(), batch_start == 0);
     device.end_submission();  // after the submit: its texture writes are in the executor's stream
     for (CommandList* list : resolved) {
         list->mark_submitted();
@@ -2114,10 +2149,12 @@ void CommandList::reset(PipelineState* initial_state) {
     if (QueueWaitGate* gate = device_->queue_waits(); gate != nullptr && gate->any_held()) {
         gate->flush_referencing(static_cast<const com::ComObject*>(this));  // a held execute reads this list
     }
-    // A list keeps its encoder and per-recording vectors between recordings; one burst (a load-time
-    // upload or spike) would leave them at peak capacity forever (#2419). Trim excess above 4x recent
-    // recording size and floor while keeping steady-state recording zero-alloc.
-    encoder_.clear_and_trim(bridge::prune::kListEncoderByteFloor);
+    // Trim burst encoder capacity > 2 MiB down to steady-state 256 KiB (or 64 KiB floor) on Reset
+    // while keeping <= 2 MiB hot frame lists 100% zero-alloc (#2419).
+    constexpr size_t kListBurstTrimThreshold = size_t{2} << 20;
+    constexpr size_t kListBurstRetainBytes = size_t{256} << 10;
+    encoder_.clear_and_trim_burst(bridge::prune::kListEncoderByteFloor, kListBurstTrimThreshold,
+                                  kListBurstRetainBytes);
     bridge::prune::clear_and_trim_vector(deferred_, bridge::prune::kCmdListEntryFloor);
     bridge::prune::clear_and_trim_vector(immediate_writes_, bridge::prune::kCmdListEntryFloor);
     bridge::prune::clear_and_trim_vector(readbacks_, bridge::prune::kCmdListEntryFloor);
@@ -2152,6 +2189,9 @@ HResult CommandList::Close() {
     }
     emit_compute_texture_readbacks();
     bridge_.Close();
+    if (encoder_.capacity() > (size_t{2} << 20) && encoder_.capacity() - encoder_.size() >= (size_t{1} << 20)) {
+        encoder_.shrink_tail_to_fit(size_t{256} << 10);
+    }
     open_ = false;
     return kSOk;
 }
@@ -3421,7 +3461,7 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
     wr.tex.height = h;
     wr.tex.depth_or_layers = d;
     wr.tex.bytes_per_row = fp.RowPitch;
-    wr.tex.rows_per_image = rows_per_slice;
+    wr.tex.rows_per_image = (d > 1u) ? rows_per_slice : rows;
     if (aux.deferred_meta.size() < deferred_.size()) {
         aux.deferred_meta.resize(deferred_.size());
     }

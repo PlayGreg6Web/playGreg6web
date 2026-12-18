@@ -4099,8 +4099,8 @@ void test_compile_cap_model() {
     CHECK(!compile_slots_busy_decoupled(16u * 1024u, true, false, 6, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(!compile_slots_busy_decoupled(320u * 1024u, true, true, 7, 6u, 1u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
     CHECK(compile_slots_busy_decoupled(16u * 1024u, true, false, 8, 6u, 0u, 1u, 4u, 4u, 1u, 2u, 1u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
-    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
+    CHECK(!compile_slots_busy_decoupled(600u * 1024u, true, true, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG));
+    CHECK(compile_slots_busy_decoupled(600u * 1024u, true, false, 1, 6u, 0u, 1u, 4u, 1u, 1u, 2u, 1u, 2u, kH, kC, kG) && compile_slots_busy_decoupled(600u * 1024u, true, false, 4, 6u, 0u, 0u, 4u, 1u, 0u, 2u, 0u, 2u, kH, kC, kG));
     CHECK(!prewarm_has_compile_headroom_decoupled(4, 6u, 4, 16, 1u) && prewarm_has_compile_headroom_decoupled(5, 6u, 21, 16, 0u) && !prewarm_has_compile_headroom_decoupled(6, 6u, 6, 16, 0u));
     // Wave 14: loading drain cap, anti-starvation cold-heavy lane promotion, sort priority, capture budgets, replay gate.
     CHECK(effective_deferred_drain_pipe_cap(6u, 2u, false, false, false) == 5u &&
@@ -4120,7 +4120,10 @@ void test_compile_cap_model() {
         CHECK(hq[0].id == 10u && hq[1].id == 22u && hq[2].id == 21u && hq[3].id == 20u);
         CHECK(pick_cold_heavy_lane_candidate(hq, true, 0u, 0, 6u, kC, kG) == 1u &&
               pick_cold_heavy_lane_candidate(hq, true, 1u, 0, 6u, kC, kG) == hq.size() &&
-              pick_cold_heavy_lane_candidate(hq, true, 0u, 4, 6u, kC, kG) == hq.size());
+              pick_cold_heavy_lane_candidate(hq, true, 0u, 4, 6u, kC, kG) == hq.size() &&
+              pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 0u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == 1u &&
+              pick_deferred_drain_cold_heavy_candidate(hq, true, true, 0u, 1u, 2u, 0u, 2u, 4u, 1u, 5, 6u, kH, kC, kG) == hq.size());
+        CHECK(effective_replay_worker_count(2u, 8u, 6u, 4000u, false) == 2u && effective_replay_worker_count(2u, 16u, 6u, 4000u, true) == 2u);
         std::vector<DeferredCand> cq = {{600u * 1024u, 0u, false, 30u, 0u, false, false, false},
                                         {600u * 1024u, 0u, false, 31u, 0u, false, true, false}};
         sort_deferred_candidates_v2(cq, /*want_hot=*/false, /*warm_cache=*/true, kH);
