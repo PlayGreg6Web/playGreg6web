@@ -340,10 +340,15 @@ void NativeExecutor::Impl::replay_worker(ReplayRun& run) {
         if (sched) {
             const size_t g_total = sched->queues.giant_order.size();
             const size_t ng_total = sched->queues.non_giant_order.size();
-            if (sched->giant_next.load(std::memory_order_relaxed) < g_total) {
+            // Let fast/medium lighting & world pipelines (128..256 KiB lighting + top <128 KiB world)
+            // warm up first before dedicating a worker to 30-45s cold >=512 KiB giant DXC compiles,
+            // and never start a replay giant while the title has pending compiles.
+            const size_t giant_unlock_after = std::min(ng_total, size_t{512});
+            if (sched->non_giant_next.load(std::memory_order_relaxed) >= giant_unlock_after &&
+                sched->giant_next.load(std::memory_order_relaxed) < g_total &&
+                g_compile_pending.load(std::memory_order_relaxed) == 0u) {
                 const uint32_t cap = g_gate.cap();
-                if (replay_can_acquire_gate_slot(g_gate.inflight(), cap,
-                                                 g_compile_pending.load(std::memory_order_relaxed), /*is_giant=*/true,
+                if (replay_can_acquire_gate_slot(g_gate.inflight(), cap, 0u, /*is_giant=*/true,
                                                  g_giant_compiles_inflight.load(std::memory_order_relaxed)) &&
                     try_acquire_capped_slot(g_giant_compiles_inflight, kMaxGiantCompilesInflight)) {
                     if (g_gate.try_begin()) {

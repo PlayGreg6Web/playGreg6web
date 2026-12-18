@@ -1374,13 +1374,15 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             {5, 16 * kKiB, true},    // small compute
             {6, 233 * kKiB, false},  // deferred lighting fragment #2
             {7, 575 * kKiB, true},   // GI compute giant #2
+            {8, 384 * kKiB, true},   // slow 256..512 KiB cold heavy shader
         };
         const ReplayPriorityQueues q = build_replay_priority_queues(entries);
         CHECK(q.giant_order.size() == 2 && q.giant_order[0] == 4 && q.giant_order[1] == 7);
-        CHECK(q.non_giant_order.size() == 6);
-        CHECK(q.non_giant_order[0] == 3 && q.non_giant_order[1] == 6);  // 128..512 KiB lighting first!
+        CHECK(q.non_giant_order.size() == 7);
+        CHECK(q.non_giant_order[0] == 3 && q.non_giant_order[1] == 6);  // 128..256 KiB lighting first!
         CHECK(q.non_giant_order[2] == 2);                               // 64..128 KiB next
-        CHECK(q.non_giant_order[3] == 0 && q.non_giant_order[4] == 1 && q.non_giant_order[5] == 5);  // <64 KiB last
+        CHECK(q.non_giant_order[3] == 0 && q.non_giant_order[4] == 1 && q.non_giant_order[5] == 5);  // <64 KiB next
+        CHECK(q.non_giant_order[6] == 8);                               // 256..512 KiB slow-heavy last!
         // Worker scaling: scales 2->3 on 8-core, 2->4 on 16-core for large files; preserves 0/1/WARP/cap!
         CHECK(effective_replay_worker_count(0, 16, 6, 4000, false) == 0);
         CHECK(effective_replay_worker_count(1, 16, 6, 4000, false) == 1);

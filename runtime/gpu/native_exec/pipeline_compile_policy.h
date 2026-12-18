@@ -873,21 +873,25 @@ inline ReplayPriorityQueues build_replay_priority_queues(
     const std::vector<ReplayScheduleEntry>& entries,
     uint64_t huge_bytes = 128u * 1024u,
     uint64_t giant_bytes = 512u * 1024u,
-    uint64_t small_priority_bytes = 64u * 1024u) {
+    uint64_t small_priority_bytes = 64u * 1024u,
+    uint64_t slow_heavy_bytes = 256u * 1024u) {
     ReplayPriorityQueues q;
-    std::vector<size_t> med_heavy;
+    std::vector<size_t> lighting_med;
     std::vector<size_t> mid_small;
     std::vector<size_t> tiny;
+    std::vector<size_t> slow_heavy;
     for (const ReplayScheduleEntry& e : entries) {
         if (e.total_bytes >= giant_bytes) q.giant_order.push_back(e.record_index);
-        else if (e.total_bytes >= huge_bytes) med_heavy.push_back(e.record_index);
+        else if (e.total_bytes >= slow_heavy_bytes) slow_heavy.push_back(e.record_index);
+        else if (e.total_bytes >= huge_bytes) lighting_med.push_back(e.record_index);
         else if (e.total_bytes >= small_priority_bytes) mid_small.push_back(e.record_index);
         else tiny.push_back(e.record_index);
     }
-    q.non_giant_order.reserve(med_heavy.size() + mid_small.size() + tiny.size());
-    q.non_giant_order.insert(q.non_giant_order.end(), med_heavy.begin(), med_heavy.end());
+    q.non_giant_order.reserve(lighting_med.size() + mid_small.size() + tiny.size() + slow_heavy.size());
+    q.non_giant_order.insert(q.non_giant_order.end(), lighting_med.begin(), lighting_med.end());
     q.non_giant_order.insert(q.non_giant_order.end(), mid_small.begin(), mid_small.end());
     q.non_giant_order.insert(q.non_giant_order.end(), tiny.begin(), tiny.end());
+    q.non_giant_order.insert(q.non_giant_order.end(), slow_heavy.begin(), slow_heavy.end());
     return q;
 }
 
