@@ -226,6 +226,183 @@ void test_candidate_prioritization_and_sampler_canon() {
     EXPECT_EQ(cs_cmp.compare, 7u);
 }
 
+void test_wave16_depth2darray_1d_lut_and_active_hints() {
+    // 1. Depth2dArray: true depth shadow maps (render attachments, mip_count==1, low resource_id)
+    // must unconditionally outrank FloatDepthTwin streamed color arrays (high resource_id, mipmapped,
+    // even if active_draw_hint is set on a color array).
+    std::vector<TexBankCandidate> depth_cands;
+    // 5 high-resource_id FloatDepthTwin color arrays (is_true_depth = false).
+    for (uint32_t i = 0; i < 5u; ++i) {
+        TexBankCandidate c{};
+        c.candidate_idx = i;
+        c.first_heap_slot = i;
+        c.resource_id = 130000u + i;
+        c.width = 1024u;
+        c.height = 1024u;
+        c.mip_count = 9u;
+        c.heap_ref_count = 2u;
+        c.has_content = true;
+        c.is_asset = true;
+        c.active_draw_hint = (i == 4u);
+        c.is_true_depth = false;
+        depth_cands.push_back(c);
+    }
+    // 3 real render-attachment depth shadow maps (tex 8958/8955/8994: is_asset=false, mip_count=1).
+    for (uint32_t i = 0; i < 3u; ++i) {
+        TexBankCandidate c{};
+        c.candidate_idx = 5u + i;
+        c.first_heap_slot = 100u + i;
+        c.resource_id = 8955u + i * 3u;
+        c.width = 1024u;
+        c.height = 1024u;
+        c.mip_count = 1u;
+        c.heap_ref_count = 1u;
+        c.has_content = true;
+        c.is_asset = false;
+        c.active_draw_hint = false;
+        c.is_true_depth = true;
+        depth_cands.push_back(c);
+    }
+    std::vector<uint32_t> out;
+    select_tex_bank_candidates(depth_cands, 4u, &out, BankKind::Depth2dArray);
+    EXPECT_EQ(out.size(), 4u);
+    // Slots 0..2 MUST be all 3 true depth shadow maps (descending resource_id: 7, 6, 5).
+    EXPECT_EQ(out[0], 7u);
+    EXPECT_EQ(out[1], 6u);
+    EXPECT_EQ(out[2], 5u);
+    // Remaining slot 3 goes to the active_draw_hint FloatDepthTwin candidate (idx 4).
+    EXPECT_EQ(out[3], 4u);
+    EXPECT_TRUE(compute_tex_bank_priority(depth_cands[5], BankKind::Depth2dArray) >
+                compute_tex_bank_priority(depth_cands[4], BankKind::Depth2dArray));
+    // In a color bank (Tex2d), is_true_depth must NOT get the +2000 boost over color assets.
+    EXPECT_TRUE(compute_tex_bank_priority(depth_cands[0], BankKind::Tex2d) >
+                compute_tex_bank_priority(depth_cands[5], BankKind::Tex2d));
+
+    // 2. Tex2d: active-draw textures win first (tie-broken by active_draw_refs), followed by
+    // populated height==1 1D/LUT textures (no -250 penalty), beating idle high-resource_id assets.
+    std::vector<TexBankCandidate> color_cands;
+    // 0..3: idle background streamed 2D assets with very high resource_ids (146900..146903).
+    for (uint32_t i = 0; i < 4u; ++i) {
+        TexBankCandidate c{};
+        c.candidate_idx = i;
+        c.first_heap_slot = i;
+        c.resource_id = 146900u + i;
+        c.width = 1024u;
+        c.height = 1024u;
+        c.mip_count = 10u;
+        c.has_content = true;
+        c.is_asset = true;
+        color_cands.push_back(c);
+    }
+    // 4: RTGI 1D/LUT (256x1, low startup resource_id, mip_count==1).
+    {
+        TexBankCandidate c{};
+        c.candidate_idx = 4u;
+        c.first_heap_slot = 50u;
+        c.resource_id = 500u;
+        c.width = 256u;
+        c.height = 1u;
+        c.mip_count = 1u;
+        c.has_content = true;
+        c.is_asset = true;
+        color_cands.push_back(c);
+    }
+    // 5: GPU-computed 1D/LUT (32x1, is_asset=false, has_content=true).
+    {
+        TexBankCandidate c{};
+        c.candidate_idx = 5u;
+        c.first_heap_slot = 51u;
+        c.resource_id = 600u;
+        c.width = 32u;
+        c.height = 1u;
+        c.mip_count = 1u;
+        c.has_content = true;
+        c.is_asset = false;
+        color_cands.push_back(c);
+    }
+    // 6: Empty unpopulated 256x1 placeholder (has_content=false) must NOT beat real assets.
+    {
+        TexBankCandidate c{};
+        c.candidate_idx = 6u;
+        c.first_heap_slot = 52u;
+        c.resource_id = 150000u;
+        c.width = 256u;
+        c.height = 1u;
+        c.mip_count = 1u;
+        c.has_content = false;
+        c.is_asset = true;
+        color_cands.push_back(c);
+    }
+    // 7: Active-draw character fabric (low resource_id, bound by 43 draws).
+    {
+        TexBankCandidate c{};
+        c.candidate_idx = 7u;
+        c.first_heap_slot = 60u;
+        c.resource_id = 87600u;
+        c.width = 512u;
+        c.height = 512u;
+        c.mip_count = 9u;
+        c.has_content = true;
+        c.is_asset = true;
+        c.active_draw_hint = true;
+        c.active_draw_refs = 43u;
+        color_cands.push_back(c);
+    }
+    // 8: Active-draw prop texture (higher resource_id, bound by only 2 draws -> loses tie to idx 7).
+    {
+        TexBankCandidate c{};
+        c.candidate_idx = 8u;
+        c.first_heap_slot = 61u;
+        c.resource_id = 140000u;
+        c.width = 512u;
+        c.height = 512u;
+        c.mip_count = 9u;
+        c.has_content = true;
+        c.is_asset = true;
+        c.active_draw_hint = true;
+        c.active_draw_refs = 2u;
+        color_cands.push_back(c);
+    }
+    select_tex_bank_candidates(color_cands, 5u, &out, BankKind::Tex2d);
+    EXPECT_EQ(out.size(), 5u);
+    EXPECT_EQ(out[0], 7u);  // active draw, 43 refs
+    EXPECT_EQ(out[1], 8u);  // active draw, 2 refs
+    EXPECT_EQ(out[2], 4u);  // populated 256x1 LUT (score 900)
+    EXPECT_EQ(out[3], 5u);  // populated 32x1 LUT (score 800)
+    EXPECT_EQ(out[4], 3u);  // highest-resource_id idle asset (score 750)
+
+    // 3. ActiveFrameTexTracker: 2-frame rolling retention, cached BG reuse, stable steady-state epoch.
+    ActiveFrameTexTracker tracker;
+    const int dev1 = 1;
+    const int dev2 = 2;
+    tracker.ensure_device(&dev1);
+    tracker.begin_bind_group(10u, 1u);
+    tracker.note_bind_group_sampled_texture(10u, 87601u, 1u);
+    const uint64_t ep1 = tracker.epoch();
+    EXPECT_EQ(tracker.active_refs(87601u, 1u), 1u);
+    // Repeated use in the same frame increments refs without bumping epoch.
+    tracker.note_sampled_texture(87601u, 1u);
+    EXPECT_EQ(tracker.active_refs(87601u, 1u), 2u);
+    EXPECT_EQ(tracker.epoch(), ep1);
+    // At the start of frame 2 (before frame-2 G-buffer draws), frame-1 textures remain active.
+    EXPECT_EQ(tracker.active_refs(87601u, 2u), 2u);
+    // Reusing cached BG 10 on frame 2 rolls frame once and does NOT double-bump epoch for known tex.
+    tracker.note_bind_group_used(10u, 2u);
+    const uint64_t ep2 = tracker.epoch();
+    EXPECT_EQ(ep2, ep1 + 1u);
+    EXPECT_EQ(tracker.active_refs(87601u, 2u), 3u);  // 1 in frame 2 + 2 in frame 1
+    // Introducing a genuinely new active texture on frame 2 bumps epoch immediately.
+    tracker.note_sampled_texture(99001u, 2u);
+    EXPECT_EQ(tracker.epoch(), ep2 + 1u);
+    EXPECT_EQ(tracker.active_refs(99001u, 2u), 1u);
+    // Advancing to frame 4 expires frame 2 textures.
+    EXPECT_EQ(tracker.active_refs(87601u, 4u), 0u);
+    // Device change resets all tracked hints.
+    tracker.ensure_device(&dev2);
+    EXPECT_EQ(tracker.active_refs(87601u, 2u), 0u);
+    EXPECT_EQ(tracker.epoch(), 0u);
+}
+
 void test_adaptive_bgl_caps() {
     struct MockLe {
         uint8_t kind;
@@ -507,6 +684,7 @@ int main() {
     test_tsharp_and_ssharp_hashers();
     test_registry_lifecycle();
     test_candidate_prioritization_and_sampler_canon();
+    test_wave16_depth2darray_1d_lut_and_active_hints();
     test_adaptive_bgl_caps();
     test_stage_reflection_and_prewarm_roundtrip();
     test_bind_group_cache_scans_heaps();

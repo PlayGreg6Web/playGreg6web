@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace playgta6::gpu::tex_bank_heap {
@@ -647,27 +648,167 @@ struct TexBankCandidate {
     uint32_t heap_ref_count = 1;
     bool has_content = false;      // uploaded / copied / GPU-writable (not an empty placeholder)
     bool is_asset = false;         // sampled asset (non-RT/storage)
-    bool active_draw_hint = false; // also referenced by this draw / bind group
+    bool active_draw_hint = false; // also referenced by this draw / active-frame bind group
+    bool is_true_depth = false;    // native depth texture (ViewMode::DepthOnly), not FloatDepthTwin color array
+    uint32_t active_draw_refs = 0; // current/previous-frame draw bind count (tie-breaks among active textures)
+};
+
+// Bounded 2-frame rolling tracker of textures directly bound as sampled textures by draws
+// (both newly created bind groups and cached bind groups reused across frames).
+// Pure C++ (zero Dawn dependency) so `tex_bank_pack.h` and GPU-free unit tests share exact logic.
+class ActiveFrameTexTracker {
+public:
+    static constexpr size_t kMaxTrackedBindGroups = 4096u;
+    static constexpr size_t kMaxFrameTextures = 4096u;
+    static constexpr size_t kMaxTexturesPerBindGroup = 48u;
+
+    void reset() {
+        device_ptr_ = nullptr;
+        cur_frame_ = UINT64_MAX;
+        prev_frame_ = UINT64_MAX;
+        hint_epoch_ = 0u;
+        cur_tex_refs_.clear();
+        prev_tex_refs_.clear();
+        bg_texs_.clear();
+    }
+
+    void ensure_device(const void* device_ptr) {
+        if (device_ptr != device_ptr_) {
+            reset();
+            device_ptr_ = device_ptr;
+        }
+    }
+
+    void advance_frame(uint64_t frame_count) {
+        if (frame_count == cur_frame_) return;
+        if (cur_frame_ != UINT64_MAX && frame_count == cur_frame_ + 1u) {
+            prev_tex_refs_.swap(cur_tex_refs_);
+            cur_tex_refs_.clear();
+            prev_frame_ = cur_frame_;
+        } else {
+            prev_tex_refs_.clear();
+            cur_tex_refs_.clear();
+            prev_frame_ = UINT64_MAX;
+        }
+        cur_frame_ = frame_count;
+        ++hint_epoch_;
+    }
+
+    void note_sampled_texture(uint32_t resource_id, uint64_t frame_count) {
+        if (resource_id == 0u) return;
+        advance_frame(frame_count);
+        if (auto it = cur_tex_refs_.find(resource_id); it != cur_tex_refs_.end()) {
+            ++it->second;
+            return;
+        }
+        if (cur_tex_refs_.size() >= kMaxFrameTextures) return;
+        cur_tex_refs_.emplace(resource_id, 1u);
+        if (prev_tex_refs_.find(resource_id) == prev_tex_refs_.end()) {
+            ++hint_epoch_;
+        }
+    }
+
+    void begin_bind_group(uint32_t bg_id, uint64_t frame_count) {
+        advance_frame(frame_count);
+        if (bg_id == 0u) return;
+        if (auto it = bg_texs_.find(bg_id); it != bg_texs_.end()) {
+            it->second.clear();
+        }
+    }
+
+    void note_bind_group_sampled_texture(uint32_t bg_id, uint32_t resource_id, uint64_t frame_count) {
+        if (resource_id == 0u) return;
+        note_sampled_texture(resource_id, frame_count);
+        if (bg_id == 0u) return;
+        auto it = bg_texs_.find(bg_id);
+        if (it == bg_texs_.end()) {
+            if (bg_texs_.size() >= kMaxTrackedBindGroups) bg_texs_.clear();
+            it = bg_texs_.emplace(bg_id, std::vector<uint32_t>{}).first;
+        }
+        auto& vec = it->second;
+        if (vec.size() >= kMaxTexturesPerBindGroup) return;
+        if (std::find(vec.begin(), vec.end(), resource_id) == vec.end()) {
+            vec.push_back(resource_id);
+        }
+    }
+
+    void note_bind_group_used(uint32_t bg_id, uint64_t frame_count) {
+        advance_frame(frame_count);
+        if (bg_id == 0u) return;
+        auto it = bg_texs_.find(bg_id);
+        if (it == bg_texs_.end()) return;
+        for (uint32_t rid : it->second) {
+            note_sampled_texture(rid, frame_count);
+        }
+    }
+
+    uint32_t active_refs(uint32_t resource_id, uint64_t frame_count) const noexcept {
+        if (resource_id == 0u) return 0u;
+        uint32_t refs = 0u;
+        if (frame_count == cur_frame_) {
+            if (auto it = cur_tex_refs_.find(resource_id); it != cur_tex_refs_.end()) refs += it->second;
+            if (prev_frame_ != UINT64_MAX && frame_count == prev_frame_ + 1u) {
+                if (auto it = prev_tex_refs_.find(resource_id); it != prev_tex_refs_.end()) refs += it->second;
+            }
+        } else if (cur_frame_ != UINT64_MAX && frame_count == cur_frame_ + 1u) {
+            if (auto it = cur_tex_refs_.find(resource_id); it != cur_tex_refs_.end()) refs += it->second;
+        }
+        return refs;
+    }
+
+    uint64_t epoch() const noexcept { return hint_epoch_; }
+
+private:
+    const void* device_ptr_ = nullptr;
+    uint64_t cur_frame_ = UINT64_MAX;
+    uint64_t prev_frame_ = UINT64_MAX;
+    uint64_t hint_epoch_ = 0u;
+    std::unordered_map<uint32_t, uint32_t> cur_tex_refs_;
+    std::unordered_map<uint32_t, uint32_t> prev_tex_refs_;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> bg_texs_;
 };
 
 // Deterministic priority score for selecting up to K textures when a placed heap holds > K
-// unique 2D textures. Higher score wins.
-inline uint32_t compute_tex_bank_priority(const TexBankCandidate& c) noexcept {
+// unique textures. Higher score wins.
+// - In `Depth2dArray` (and default `BankKind::None` when `is_true_depth` is set), true depth
+//   shadow maps unconditionally outrank `FloatDepthTwin` color arrays (+2000), and streamed
+//   color arrays do not receive `is_asset`/`mip_count > 1` bonuses in depth banks.
+// - In color banks (`Tex2d`/`Tex2dArray`/`CubeArray`), populated 1D/LUT textures (`height == 1`
+//   with `width >= 16`, or `width == 1` with `height >= 16`, e.g. RTGI `pg6_tb_2d_ld(..., vec2(x,0), 0)`)
+//   are never penalized for `height < 16` or `mip_count == 1`, outranking idle background assets
+//   while still yielding to `active_draw_hint` textures.
+inline uint32_t compute_tex_bank_priority(const TexBankCandidate& c,
+                                          BankKind bank_kind = BankKind::None) noexcept {
     uint32_t score = 0u;
+    if (bank_kind == BankKind::Depth2dArray) {
+        if (c.is_true_depth) score += 2000u;
+        if (c.active_draw_hint) score += 800u;
+        if (c.has_content) score += 400u;
+        if (c.width >= 64u || c.height >= 64u) score += 100u;
+        return score;
+    }
+    if (bank_kind == BankKind::None && c.is_true_depth) score += 2000u;
     if (c.active_draw_hint) score += 800u;
     if (c.has_content) score += 400u;
-    if (c.is_asset && c.width >= 16u && c.height >= 16u) score += 200u;
+    const bool is_1d_lut =
+        (c.height == 1u && c.width >= 16u) || (c.width == 1u && c.height >= 16u);
+    if (is_1d_lut && c.has_content) {
+        score += 400u;
+    } else {
+        if (c.is_asset && c.width >= 16u && c.height >= 16u) score += 200u;
+        if (c.mip_count > 1u) score += 50u;
+    }
     if (c.width >= 64u || c.height >= 64u) score += 100u;
-    if (c.mip_count > 1u) score += 50u;
     return score;
 }
 
 // Orders candidate indices for packing into `capacity` bank slots.
 // When `candidates.size() <= capacity`, preserves stable discovery order (all fit, 0 evictions).
-// When `candidates.size() > capacity`, selects the top `capacity` by priority, ref count,
-// recency (`resource_id` desc), and lowest `first_heap_slot` (deterministic tie-break).
+// When `candidates.size() > capacity`, selects the top `capacity` by priority, active draw refs,
+// heap ref count, recency (`resource_id` desc), and lowest `first_heap_slot` (deterministic tie-break).
 inline void select_tex_bank_candidates(const std::vector<TexBankCandidate>& candidates, uint32_t capacity,
-                                       std::vector<uint32_t>* out_order) {
+                                       std::vector<uint32_t>* out_order,
+                                       BankKind bank_kind = BankKind::None) {
     out_order->clear();
     if (capacity == 0u || candidates.empty()) return;
     const size_t n = candidates.size();
@@ -681,9 +822,10 @@ inline void select_tex_bank_candidates(const std::vector<TexBankCandidate>& cand
     auto cmp = [&](size_t a, size_t b) noexcept {
         const TexBankCandidate& ca = candidates[a];
         const TexBankCandidate& cb = candidates[b];
-        const uint32_t sa = compute_tex_bank_priority(ca);
-        const uint32_t sb = compute_tex_bank_priority(cb);
+        const uint32_t sa = compute_tex_bank_priority(ca, bank_kind);
+        const uint32_t sb = compute_tex_bank_priority(cb, bank_kind);
         if (sa != sb) return sa > sb;
+        if (ca.active_draw_refs != cb.active_draw_refs) return ca.active_draw_refs > cb.active_draw_refs;
         if (ca.heap_ref_count != cb.heap_ref_count) return ca.heap_ref_count > cb.heap_ref_count;
         if (ca.resource_id != cb.resource_id) return ca.resource_id > cb.resource_id;
         return ca.first_heap_slot < cb.first_heap_slot;
