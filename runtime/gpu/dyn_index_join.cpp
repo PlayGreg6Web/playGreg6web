@@ -1,4 +1,5 @@
 #include "gpu/dyn_index_join.h"
+#include "gpu/cbv_slot_read.h"
 
 #include <array>
 #include <atomic>
@@ -296,6 +297,8 @@ Pool<JoinedChain>& joined_pool() {
 struct AtomicCounters {
     std::atomic<uint64_t> joined{0}, join_failed{0}, resolved{0}, frames{0};
     std::atomic<uint64_t> fallback[static_cast<size_t>(Fallback::Count)] = {};
+    std::atomic<uint64_t> cbv_fail[static_cast<size_t>(cbv_slot_read::CbvFailReason::Count)] = {};
+    std::atomic<uint64_t> refresh_resolved{0};
     std::atomic<uint64_t> frame_resolved{0}, frame_unresolved{0};
     std::atomic<uint64_t> last_frame_resolved{0}, last_frame_unresolved{0}, max_frame_resolved{0};
 };
@@ -480,18 +483,22 @@ Counters counters() {
 
 void reset_counters() {
     AtomicCounters& a = g_counters();
-    for (std::atomic<uint64_t>* v : {&a.joined, &a.join_failed, &a.resolved, &a.frames, &a.frame_resolved,
-                                     &a.frame_unresolved, &a.last_frame_resolved, &a.last_frame_unresolved,
-                                     &a.max_frame_resolved}) {
+    for (std::atomic<uint64_t>* v : {&a.joined, &a.join_failed, &a.resolved, &a.frames, &a.refresh_resolved,
+                                     &a.frame_resolved, &a.frame_unresolved, &a.last_frame_resolved,
+                                     &a.last_frame_unresolved, &a.max_frame_resolved}) {
         v->store(0, std::memory_order_relaxed);
     }
     for (std::atomic<uint64_t>& v : a.fallback) {
+        v.store(0, std::memory_order_relaxed);
+    }
+    for (std::atomic<uint64_t>& v : a.cbv_fail) {
         v.store(0, std::memory_order_relaxed);
     }
 }
 
 std::string report_json() {
     const Counters c = counters();
+    const AtomicCounters& a = g_counters();
     std::ostringstream o;
     o << "{\"enabled\": " << (enabled() ? "true" : "false") << ", \"joined\": " << c.joined
       << ", \"join_failed\": " << c.join_failed << ", \"resolved\": " << c.resolved
@@ -504,9 +511,48 @@ std::string report_json() {
         }
     }
     o << "}, \"frames\": " << c.frames << ", \"last_frame\": {\"resolved\": " << c.last_frame_resolved
-      << ", \"unresolved\": " << c.last_frame_unresolved << "}, \"max_frame_resolved\": " << c.max_frame_resolved
-      << "}";
+      << ", \"unresolved\": " << c.last_frame_unresolved << "}, \"max_frame_resolved\": " << c.max_frame_resolved;
+    const uint64_t rr = a.refresh_resolved.load(std::memory_order_relaxed);
+    if (rr != 0) {
+        o << ", \"refresh_resolved\": " << rr;
+    }
+    bool any_reason = false;
+    for (size_t i = 1; i < static_cast<size_t>(cbv_slot_read::CbvFailReason::Count); ++i) {
+        if (a.cbv_fail[i].load(std::memory_order_relaxed) != 0) {
+            any_reason = true;
+            break;
+        }
+    }
+    if (any_reason) {
+        o << ", \"cbv_unavailable_reasons\": {";
+        bool rfirst = true;
+        for (size_t i = 1; i < static_cast<size_t>(cbv_slot_read::CbvFailReason::Count); ++i) {
+            const uint64_t n = a.cbv_fail[i].load(std::memory_order_relaxed);
+            if (n != 0) {
+                o << (rfirst ? "" : ", ") << '"'
+                  << cbv_slot_read::cbv_fail_reason_name(static_cast<cbv_slot_read::CbvFailReason>(i)) << "\": " << n;
+                rfirst = false;
+            }
+        }
+        o << "}";
+    }
+    o << "}";
     return o.str();
 }
 
 }  // namespace playgta6::gpu::dyn_index
+
+namespace playgta6::gpu::cbv_slot_read {
+
+void note_cbv_unavailable_reason(CbvFailReason reason) noexcept {
+    const size_t idx = static_cast<size_t>(reason);
+    if (idx < static_cast<size_t>(CbvFailReason::Count)) {
+        dyn_index::g_counters().cbv_fail[idx].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void note_refresh_resolved(uint64_t count) noexcept {
+    dyn_index::g_counters().refresh_resolved.fetch_add(count, std::memory_order_relaxed);
+}
+
+}  // namespace playgta6::gpu::cbv_slot_read
