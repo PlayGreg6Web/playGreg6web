@@ -710,7 +710,11 @@ pub(super) fn can_flatten_uniform_exec_nz(
                 });
                 ok_then && ok_else
             }
-            StructuredNode::Loop { body } | StructuredNode::Breakable { body } => walk(
+            // Never flatten a top-level `Execnz` containing a `Loop`: inactive lanes (`exec == 0`)
+            // entering a flattened loop can stall or diverge on loop-exit predicates / barriers
+            // (`DXGI_ERROR_DEVICE_HUNG`). One-shot `Breakable` blocks remain safe if loop-free.
+            StructuredNode::Loop { .. } => false,
+            StructuredNode::Breakable { body } => walk(
                 body,
                 cfg,
                 insts,

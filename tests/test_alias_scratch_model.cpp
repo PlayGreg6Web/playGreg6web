@@ -1379,9 +1379,10 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const ReplayPriorityQueues q = build_replay_priority_queues(entries);
         CHECK(q.giant_order.size() == 2 && q.giant_order[0] == 4 && q.giant_order[1] == 7);
         CHECK(q.non_giant_order.size() == 7);
-        CHECK(q.non_giant_order[0] == 3 && q.non_giant_order[1] == 6);  // 128..256 KiB lighting first!
-        CHECK(q.non_giant_order[2] == 2);                               // 64..128 KiB next
-        CHECK(q.non_giant_order[3] == 0 && q.non_giant_order[4] == 1 && q.non_giant_order[5] == 5);  // <64 KiB next
+        // 4 fast (<128 KiB: 64..128 KiB first, then <64 KiB) interleaved with 1 lighting (128..256 KiB):
+        CHECK(q.non_giant_order[0] == 2);                               // 64..128 KiB first
+        CHECK(q.non_giant_order[1] == 0 && q.non_giant_order[2] == 1 && q.non_giant_order[3] == 5);  // <64 KiB next (4 fast batch)
+        CHECK(q.non_giant_order[4] == 3 && q.non_giant_order[5] == 6);  // 128..256 KiB lighting interleaved next!
         CHECK(q.non_giant_order[6] == 8);                               // 256..512 KiB slow-heavy last!
         // Worker scaling: scales 2->3 on 8-core, 2->4 on 16-core for large files; preserves 0/1/WARP/cap!
         CHECK(effective_replay_worker_count(0, 16, 6, 4000, false) == 0);

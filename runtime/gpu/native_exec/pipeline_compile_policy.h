@@ -887,10 +887,20 @@ inline ReplayPriorityQueues build_replay_priority_queues(
         else if (e.total_bytes >= small_priority_bytes) mid_small.push_back(e.record_index);
         else tiny.push_back(e.record_index);
     }
-    q.non_giant_order.reserve(lighting_med.size() + mid_small.size() + tiny.size() + slow_heavy.size());
-    q.non_giant_order.insert(q.non_giant_order.end(), lighting_med.begin(), lighting_med.end());
-    q.non_giant_order.insert(q.non_giant_order.end(), mid_small.begin(), mid_small.end());
-    q.non_giant_order.insert(q.non_giant_order.end(), tiny.begin(), tiny.end());
+    // Interleave 4 fast (<128 KiB: 64..128 KiB skinning/world first, then <64 KiB) : 1 lighting
+    // (128..256 KiB) so fast skinning/character/world pipelines (e.g. 109 KiB 4-bone skinning CS)
+    // are never starved behind hundreds of cold 128..256 KiB shaders, while deferred lighting
+    // shaders still warm up steadily ahead of the 256..512 KiB slow-heavy tail.
+    std::vector<size_t> fast;
+    fast.reserve(mid_small.size() + tiny.size());
+    fast.insert(fast.end(), mid_small.begin(), mid_small.end());
+    fast.insert(fast.end(), tiny.begin(), tiny.end());
+    q.non_giant_order.reserve(lighting_med.size() + fast.size() + slow_heavy.size());
+    size_t fi = 0, li = 0;
+    while (fi < fast.size() || li < lighting_med.size()) {
+        for (size_t k = 0; k < 4u && fi < fast.size(); ++k) q.non_giant_order.push_back(fast[fi++]);
+        if (li < lighting_med.size()) q.non_giant_order.push_back(lighting_med[li++]);
+    }
     q.non_giant_order.insert(q.non_giant_order.end(), slow_heavy.begin(), slow_heavy.end());
     return q;
 }

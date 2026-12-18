@@ -754,12 +754,13 @@ impl IrEmitter {
                 base: buf_ptr,
                 index: base_dword,
             });
-            let four = s.lit_u32(4);
-            let is_sub = s.emit_bin(BinaryOperator::Less, stride_e, four);
+            let one = s.lit_u32(1);
+            let two = s.lit_u32(2);
+            let is_s1_outer = s.emit_bin(BinaryOperator::Equal, stride_e, one);
+            let is_s2_outer = s.emit_bin(BinaryOperator::Equal, stride_e, two);
+            let is_sub = s.emit_bin(BinaryOperator::InclusiveOr, is_s1_outer, is_s2_outer);
             let sub_arm = s.lower_nested(|s2| {
-                let one = s2.lit_u32(1);
-                let is_s1 = s2.emit_bin(BinaryOperator::Equal, stride_e, one);
-                let two = s2.lit_u32(2);
+                let is_s1 = is_s1_outer;
                 let three = s2.lit_u32(3);
                 let addr_mask = s2.emit_select(is_s1, three, two);
                 let mask_ff = s2.lit_u32(0xFF);
