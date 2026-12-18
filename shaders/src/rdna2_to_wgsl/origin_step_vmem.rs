@@ -5,8 +5,8 @@ use crate::rdna2::{Rdna2Detail, Rdna2Instruction};
 
 use super::super::isa_helpers::{
     DsLdsOp, ResourceKey, StorageBufOpKind, StorageDispatch, checked_descriptor_sgpr,
-    checked_vgpr_reg, ds_lds_op, mimg_addr_layout, mtbuf_load_components, mtbuf_storage_op,
-    mubuf_is_atomic, mubuf_load_components, mubuf_storage_op,
+    checked_vgpr_reg, ds_lds_op, mimg_addr_layout_including_resinfo, mtbuf_load_components,
+    mtbuf_storage_op, mubuf_is_atomic, mubuf_load_components, mubuf_storage_op,
 };
 use super::super::origin_analysis_cbv2::Cbv2Pool;
 use super::super::origin_lattice::*;
@@ -53,7 +53,7 @@ pub(super) fn step_vmem(
             glc,
             ..
         } => {
-            if let Some(layout) = mimg_addr_layout(*op) {
+            if let Some(layout) = mimg_addr_layout_including_resinfo(*op) {
                 if !layout.is_store || (layout.is_atomic && *glc) {
                     let eff_mask = if *dmask == 0 { 0xF } else { *dmask };
                     let comp_cnt = if layout.is_gather4 {
@@ -299,7 +299,7 @@ pub(super) fn step_vmem(
                             max_elems,
                             shift,
                             idx_shifted_by_2,
-                        } if (((layout.is_store || layout.is_load)
+                        } if (((layout.is_store || layout.is_load || layout.is_resinfo)
                             && (2..=MAX_BOUNDED_CBV_HEAP_ELEMS).contains(&max_elems))
                             || (!layout.is_get_lod && max_elems == 2))
                             && shift < 32 =>
@@ -422,7 +422,7 @@ pub(super) fn step_vmem(
                             }
                         }
                     }
-                    if !layout.is_load && !layout.is_store {
+                    if !layout.is_load && !layout.is_store && !layout.is_resinfo {
                         let samp_sgpr_opt = checked_descriptor_sgpr(*ssamp, 4);
                         let samp_origin = samp_sgpr_opt.map_or(SgprOrigin::Unknown, |samp_sgpr| {
                             resolve_vsharp_origin(&state.origins, samp_sgpr)

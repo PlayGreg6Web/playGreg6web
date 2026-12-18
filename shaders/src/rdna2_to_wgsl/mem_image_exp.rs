@@ -661,6 +661,10 @@ impl IrEmitter {
             && let Some(&(global, td, _)) = self.tex_globals.get(&key)
         {
             Some(ResinfoTarget::Sampled { global, dim: td })
+        } else if let Some(&key) = self.inst_tex_keys.get(&inst_idx)
+            && let Some(&(global, td, _)) = self.storage_tex_globals.get(&key)
+        {
+            Some(ResinfoTarget::Storage { global, dim: td })
         } else if let Some(&key) = self.inst_storage_tex_keys.get(&inst_idx)
             && let Some(&(global, td, _)) = self.storage_tex_globals.get(&key)
         {

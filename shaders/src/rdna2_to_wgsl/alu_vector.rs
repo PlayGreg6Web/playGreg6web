@@ -309,6 +309,46 @@ impl IrEmitter {
                 self.store_vgpr_f32(vdst, out);
                 true
             }
+            // v_movreld_b32 vdst, src0: relative VGPR write `v[vdst + M0[7:0]] = src0`.
+            0x42 => {
+                let val = self.read_src_f32(src0, literal, false, false);
+                if self.m0_local.is_none() {
+                    self.store_vgpr_f32(vdst, val);
+                    return true;
+                }
+                let vgpr_regs: Vec<u8> = self
+                    .vgpr_locals
+                    .keys()
+                    .copied()
+                    .filter(|&r| r >= vdst)
+                    .collect();
+                if vgpr_regs.is_empty() {
+                    return true;
+                }
+                let m0 = self.load_m0();
+                let mask255 = self.lit_u32(0xFF);
+                let m0_lo = self.emit_bin(BinaryOperator::And, m0, mask255);
+                let base_lit = self.lit_u32(u32::from(vdst));
+                let selector = self.emit_bin(BinaryOperator::Add, m0_lo, base_lit);
+                let mut cases = Vec::with_capacity(vgpr_regs.len() + 1);
+                for reg in vgpr_regs {
+                    let body = self.lower_nested(|s| {
+                        s.store_vgpr_f32(reg, val);
+                    });
+                    cases.push(SwitchCase {
+                        value: SwitchValue::U32(u32::from(reg)),
+                        body,
+                        fall_through: false,
+                    });
+                }
+                cases.push(SwitchCase {
+                    value: SwitchValue::Default,
+                    body: naga::Block::new(),
+                    fall_through: false,
+                });
+                self.push_stmt(Statement::Switch { selector, cases });
+                true
+            }
             // v_movrels_b32 vdst, vsrc0: relative VGPR read `v[vdst] = v[(vsrc0 + M0) & 0xFF]`.
             0x43 => {
                 if !(256..=511).contains(&src0) {
@@ -3083,7 +3123,7 @@ impl IrEmitter {
                     if self.subgroups_active()
                         || use_workgroup_lane
                         || exec_wave_ballot
-                        || (src0 <= 105 && self.is_wave_bitmask_ssrc(src0 as u8, false))
+                        || (src0 <= 107 && self.is_wave_bitmask_ssrc(src0 as u8, false))
                     {
                         lane
                     } else {

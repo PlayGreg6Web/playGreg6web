@@ -426,7 +426,7 @@ pub(super) fn classify_swappc_vgpr_reads(
                 vdata,
                 ..
             } => {
-                if let Some(layout) = mimg_addr_layout(*op) {
+                if let Some(layout) = mimg_addr_layout_including_resinfo(*op) {
                     let eff_mask = if *dmask == 0 { 0xF } else { *dmask };
                     let comp_cnt = if layout.is_gather4 {
                         4
@@ -441,7 +441,7 @@ pub(super) fn classify_swappc_vgpr_reads(
                     };
                     let addr_vgprs =
                         mimg_effective_addr_vgpr_count(layout, *dim, tex_dim, *a16);
-                    let addr_kind = if layout.is_load || layout.is_store {
+                    let addr_kind = if layout.is_load || layout.is_store || layout.is_resinfo {
                         ReadKind::Uint
                     } else {
                         ReadKind::Float
@@ -1231,6 +1231,7 @@ pub(super) struct MimgAddrLayout {
     pub(super) is_store: bool,
     pub(super) is_atomic: bool,
     pub(super) is_get_lod: bool,
+    pub(super) is_resinfo: bool,
 }
 
 pub(super) fn build_mimg_sample_layout(
@@ -1305,6 +1306,7 @@ pub(super) fn build_mimg_sample_layout(
         is_store: false,
         is_atomic: false,
         is_get_lod: false,
+        is_resinfo: false,
     }
 }
 
@@ -1325,6 +1327,7 @@ pub(super) fn mimg_addr_layout(op: u8) -> Option<MimgAddrLayout> {
         is_store: false,
         is_atomic: false,
         is_get_lod: false,
+        is_resinfo: false,
     };
     match op {
         // image_load / image_load_pck / image_load_pck_sgn: (x, y)
@@ -1429,6 +1432,18 @@ pub(super) fn mimg_addr_layout(op: u8) -> Option<MimgAddrLayout> {
     }
 }
 
+/// Like [`mimg_addr_layout`], also returning the 1-VGPR mip-level layout for `image_get_resinfo` (`0x0E`).
+pub(super) fn mimg_addr_layout_including_resinfo(op: u8) -> Option<MimgAddrLayout> {
+    if op == 0x0E {
+        return Some(MimgAddrLayout {
+            total_vgprs: 1, offset_off: None, bias_off: None, compare_off: None, grad_off: None,
+            uv_off: 0, lod_off: Some(0), clamp_off: None, is_zero_lod: false, is_gather4: false,
+            is_load: false, is_store: false, is_atomic: false, is_get_lod: false, is_resinfo: true,
+        });
+    }
+    mimg_addr_layout(op)
+}
+
 /// Compute the effective number of MIMG address VGPRs read by `layout` for `(dim, tex_dim, a16)`.
 ///
 /// For `image_load*` / `image_store*` with `a16 == true`, GFX10.3 packs 16-bit integer
@@ -1443,6 +1458,9 @@ pub(super) fn mimg_effective_addr_vgpr_count(
     tex_dim: TexDim,
     a16: bool,
 ) -> u8 {
+    if layout.is_resinfo {
+        return 1;
+    }
     if a16 && (layout.is_load || layout.is_store) {
         let base_16_comps: u8 = match dim & 0x7 {
             0 => 1,             // 1D: x
