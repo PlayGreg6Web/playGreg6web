@@ -11,8 +11,10 @@
 #include <vector>
 
 #include "gpu/native_exec/compile_cap_model.h"
+#include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/journal_queue_model.h"
 #include "gpu/native_exec/live_pump.h"
+#include "gpu/native_exec/native_executor.h"
 #include "gpu/native_exec/pipeline_compile_policy.h"
 #include "gpu/native_exec/pipeline_replay_model.h"
 #include "gpu/pipeline_prewarm.h"
@@ -849,6 +851,174 @@ void test_wave13_hard_compile_gate_and_prewarm() {
     }
 }
 
+void test_wave16_prewarm_unstarve_replay_and_tdr_split() {
+    // (1) Unstarved prewarm under active LivePump backlog (8..32 queued batches):
+    // old low_backlog(2) stalled at 0 built; low_backlog(32) + busy_burst=2 drains smoothly while
+    // leaving 32/64 slots for the guest, pauses immediately above 32 queued, and refunds Lost skips
+    // without burning busy_interval_ms or g_busy_builds.
+    {
+        using namespace playgta6::gpu;
+        Shared sh;
+        sh.gate = false;
+        LivePumpOptions opt;
+        opt.max_queued_batches = 64;
+        Pump pump(opt);
+        CHECK(start(pump, sh));
+        // 1 batch stuck in execute() + 12 queued batches: !idle(), !low_backlog(2), low_backlog(32).
+        for (uint8_t i = 0; i < 13; ++i) submit_byte(pump, i);
+        CHECK(wait_until([&] { return sh.entered_execute.load() == 1 && pump.stats().queued_now == 12; }));
+        CHECK(!pump.idle());
+        CHECK(!pump.low_backlog(2));
+        CHECK(pump.low_backlog(32));
+
+        PipelinePrewarm src;
+        for (uint8_t i = 1; i <= 16; ++i) {
+            std::vector<uint8_t> det(24, i);
+            src.note_title_pipeline_full(kPrewarmKindCompute, 2000ull + i, 0, det);
+        }
+        const std::vector<uint8_t> warm = src.save_warm_list();
+        pipeline_prewarm().reset();
+        CHECK(pipeline_prewarm().load_warm_list(warm.data(), warm.size(), nullptr));
+
+        std::atomic<uint32_t> built{0};
+        std::atomic<uint32_t> lost{0};
+        PrewarmBuilder b;
+        b.ready = [] { return true; };
+        b.build = [](uint32_t, uint64_t, uint64_t) { return true; };
+        b.build_pipeline = [&](uint32_t, uint32_t, uint64_t k0, uint64_t, const std::vector<uint8_t>&) {
+            // First 8 entries simulate title_first Lost skips; last 8 are real builds.
+            if (k0 <= 2008ull) {
+                lost.fetch_add(1u);
+                return PrewarmBuild::Lost;
+            }
+            built.fetch_add(1u);
+            return PrewarmBuild::Built;
+        };
+        b.may_build = [&] { return pump.idle(); };
+        b.may_build_busy = [&] { return pump.low_backlog(32); };
+        b.busy_interval_ms = 20;
+        b.busy_burst = 0;  // auto -> 2 when build_pipeline is set
+
+        const auto t0 = std::chrono::steady_clock::now();
+        prewarm_host_start(b);
+        prewarm_host_wait();
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(lost.load() == 8u);
+        CHECK(built.load() == 8u);
+        // 8 Lost skips refunded (0 intervals) + 8 Built at burst=2 (3 intervals = ~60 ms).
+        CHECK(elapsed_ms < 450);
+        // Only actual Built tasks count in busy_builds, not Lost skips.
+        CHECK(prewarm_host_report_json().find("\"busy_builds\": 8,") != std::string::npos);
+
+        // Backlog > 32 pauses prewarm immediately so guest submit thread never hits backpressure.
+        for (uint8_t i = 0; i < 22; ++i) submit_byte(pump, static_cast<uint8_t>(20 + i));
+        CHECK(pump.stats().queued_now == 34);
+        CHECK(!pump.low_backlog(32));
+        pipeline_prewarm().reset();
+        CHECK(pipeline_prewarm().load_warm_list(warm.data(), warm.size(), nullptr));
+        std::atomic<uint32_t> built_high{0};
+        std::atomic<int> busy_polls{0};
+        b.build_pipeline = [&](uint32_t, uint32_t, uint64_t, uint64_t, const std::vector<uint8_t>&) {
+            built_high.fetch_add(1u);
+            return PrewarmBuild::Built;
+        };
+        b.may_build_busy = [&] {
+            busy_polls.fetch_add(1);
+            return pump.low_backlog(32);
+        };
+        prewarm_host_start(b);
+        CHECK(wait_until([&] { return busy_polls.load() >= 3; }));
+        CHECK(built_high.load() == 0u);  // strictly paused above 32 queued
+        sh.gate = true;
+        pump.flush();
+        prewarm_host_wait();
+        CHECK(built_high.load() == 16u);  // drains cleanly once backlog clears
+        pump.stop();
+        pipeline_prewarm().reset();
+    }
+
+    // (2) Replay lighting-compute interleaving + 1-worker giant pacing:
+    // First 256 chronological entries stay untouched (menu/skinning/early world), then >= 128 KiB
+    // compute lighting shaders (P2187/P2359) interleave 1-in-4 ahead of trailing graphics materials,
+    // and 1-thread replay paces 1 giant (>= 512 KiB) per 8 real non-giants without monopolizing.
+    {
+        constexpr uint64_t kHuge = 128u * 1024u;
+        constexpr size_t kTotal = 320u;
+        std::vector<size_t> base(kTotal);
+        std::vector<uint64_t> bytes(kTotal, 40u * 1024u);
+        std::vector<uint8_t> is_cs(kTotal, 0u);
+        for (size_t i = 0; i < kTotal; ++i) base[i] = i;
+        // Put 8 heavy compute lighting shaders at the very end (312..319).
+        for (size_t i = 312; i < 320; ++i) {
+            bytes[i] = 220u * 1024u;
+            is_cs[i] = 1u;
+        }
+        const std::vector<size_t> order = interleave_replay_lighting_compute(base, bytes, is_cs, kHuge);
+        CHECK(order.size() == kTotal);
+        // Chronological prefix [0..255] is preserved verbatim.
+        for (size_t i = 0; i < kReplayChronoPrefix; ++i) CHECK(order[i] == i);
+        // Right after prefix: 3 other (256,257,258), then 1st lighting compute (312), then 259,260,261, then 313.
+        CHECK(order[256] == 256u && order[257] == 257u && order[258] == 258u && order[259] == 312u);
+        CHECK(order[260] == 259u && order[261] == 260u && order[262] == 261u && order[263] == 313u);
+
+        // Giant turn gating: locked before 256, open at 256 when cooldown==0 & huge_inflight==0,
+        // blocked during cooldown or active huge compile, and open once non-giants finish.
+        CHECK(!replay_giant_turn_ready(100u, 1000u, 0u, 20u, 0u, 0u));
+        CHECK(replay_giant_turn_ready(256u, 1000u, 0u, 20u, 0u, 0u));
+        CHECK(!replay_giant_turn_ready(256u, 1000u, 0u, 20u, 8u, 0u));  // cooldown protects non-giants on 1 worker
+        CHECK(!replay_giant_turn_ready(256u, 1000u, 0u, 20u, 0u, 1u));  // active huge/giant compile blocks stacking
+        CHECK(replay_giant_turn_ready(1000u, 1000u, 5u, 20u, 8u, 0u));  // non-giants done -> drain remaining giants
+        CHECK(!replay_giant_turn_ready(1000u, 1000u, 20u, 20u, 0u, 0u));
+    }
+
+    // (3) Safe non-zero submit_max_dispatches default (192) + inline copy/group-count TDR weight:
+    {
+        const ExecutorOptions defaults;
+        CHECK(defaults.submit_max_dispatches == ExecutorOptions::kDefaultSubmitMaxDispatches);
+        CHECK(defaults.submit_max_dispatches == 192u);
+        constexpr uint64_t ms = 1000000ull;
+
+        // Explicit 0 disables dispatch splitting completely.
+        CHECK(effective_submit_dispatch_weight(0u, 5000u, 500u, 512ull << 20, 4000000u) == 0u);
+        CHECK(submit_split_trigger(250 * ms, 0, 1000 * ms, 0, 512, 0, 256, 0, 0u,
+                                   effective_submit_dispatch_weight(0u, 5000u, 500u, 512ull << 20, 4000000u)) ==
+              SubmitSplit::None);
+
+        // Small (1,1,1) dispatches with zero inline copies match exact direct dispatch count (preserves opt=3 tests).
+        CHECK(effective_submit_dispatch_weight(3u, 2u, 0u, 0u, 1u) == 2u);
+        CHECK(effective_submit_dispatch_weight(3u, 3u, 0u, 0u, 1u) == 3u);
+
+        // 2,358-dispatch frame (live-94 TDR case) splits into 12 bounded submits of <= 192 dispatches.
+        uint64_t sub_direct = 0, splits = 0, max_in_sub = 0;
+        for (uint32_t d = 0; d < 2358u; ++d) {
+            ++sub_direct;
+            const uint64_t w = effective_submit_dispatch_weight(defaults.submit_max_dispatches, sub_direct, 0u, 0u, 64u);
+            if (submit_split_trigger(250 * ms, 0, 1000 * ms, 0, 512, 0, 256, 0, defaults.submit_max_dispatches, w) ==
+                SubmitSplit::CountDispatches) {
+                max_in_sub = std::max(max_in_sub, sub_direct);
+                ++splits;
+                sub_direct = 0;
+            }
+        }
+        CHECK(splits == 12u && max_in_sub == 192u && sub_direct == 2358u - 12u * 192u);
+
+        // Large inline alias/twin copy volume (48 MiB across 8 copies) triggers CountDispatches even at 10 title dispatches.
+        const uint64_t w_copy =
+            effective_submit_dispatch_weight(defaults.submit_max_dispatches, 10u, 8u, 48ull << 20, 64u);
+        CHECK(w_copy >= defaults.submit_max_dispatches);
+        CHECK(submit_split_trigger(250 * ms, 0, 1000 * ms, 0, 512, 0, 256, 0, defaults.submit_max_dispatches, w_copy) ==
+              SubmitSplit::CountDispatches);
+
+        // Single massive workgroup dispatch (1,048,576 groups = 4x quantum -> +256 weight) splits promptly at pass boundary.
+        const uint64_t w_groups =
+            effective_submit_dispatch_weight(defaults.submit_max_dispatches, 1u, 0u, 0u, 1048576u);
+        CHECK(w_groups >= defaults.submit_max_dispatches);
+        CHECK(submit_split_trigger(250 * ms, 0, 1000 * ms, 0, 512, 0, 256, 0, defaults.submit_max_dispatches, w_groups) ==
+              SubmitSplit::CountDispatches);
+    }
+}
+
 int main() {
     test_order_and_threads();
     test_backpressure_blocks_and_counts();
@@ -867,6 +1037,7 @@ int main() {
     test_replay_cross_pack_fallback_and_filter();
     test_wave12_zero_skip_warm_pipeline_scheduling();
     test_wave13_hard_compile_gate_and_prewarm();
+    test_wave16_prewarm_unstarve_replay_and_tdr_split();
     if (g_failures == 0) std::printf("test_live_pump: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

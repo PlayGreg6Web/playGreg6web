@@ -163,13 +163,14 @@ struct ExecutorOptions {
     // unsplittable submit; with this limit the budgets can split inside it. Render passes are never split here.
     uint32_t compute_pass_max_dispatches = 128;
     // Count-based submit cuts (--submit-max-passes / --submit-max-indirect / --submit-max-dispatches, 0 = off): the open
-    // submit is submitted at a pass boundary once it holds this many passes / indirect dispatches and draws / direct
-    // dispatches, whatever the GPU-time
-    // estimates say. The budgets above rest on measured averages, so a submit of thousands of small passes (pack9:
-    // ~3,250, estimated at 15 ms) that really runs over the ~2 s TDR is never cut by them.
+    // submit is submitted at a pass boundary once it holds this many passes / indirect dispatches and draws / effective
+    // compute dispatches (title direct + inline alias/twin copies + heavy-group weight), whatever the GPU-time
+    // estimates say. The budgets above rest on measured averages, so a submit of thousands of small passes or dispatches
+    // (2,358 dispatches running 4.06 s -> DXGI_ERROR_DEVICE_HUNG) that really runs over the ~2 s TDR is never cut by them.
+    static constexpr uint32_t kDefaultSubmitMaxDispatches = 192;
     uint32_t submit_max_passes = 512;
     uint32_t submit_max_indirect = 256;
-    uint32_t submit_max_dispatches = 0;
+    uint32_t submit_max_dispatches = kDefaultSubmitMaxDispatches;
     // Breadcrumbs (--breadcrumbs): every pass is submitted on its own, so the oldest incomplete submit of a device loss
     // is the first unfinished pass, and device_lost_breadcrumb names it (kind, timing key, its dispatches' shaders in
     // order). With --compute-pass-max-dispatches 1 that is a single dispatch. Off by default: a submit per pass is far
@@ -303,6 +304,83 @@ inline bool clamp_dispatch_groups(uint32_t* x, uint32_t* y, uint32_t* z) {
         *z = static_cast<uint32_t>(std::max<uint64_t>(1, kMaxDispatchGroups / (uint64_t{*x} * *y)));
     }
     return true;
+}
+
+// Effective dispatch weight for count-based TDR submit splitting (`submit_max_dispatches`).
+// Accounts for title direct dispatches, inline alias/twin copy dispatches, large inline copy
+// volume (2 MiB = 8 dispatch-equivalents), and heavy single-dispatch workgroup counts
+// (>= 262,144 groups adds 64 dispatch-equivalents per 262,144-group quantum) so submits
+// carrying heavy copy/compute loads cut at a pass boundary well under Windows' ~2 s TDR.
+// Returns 0 when `submit_max_dispatches == 0` (explicitly disabled).
+inline constexpr uint64_t kHeavyDispatchGroupQuantum = uint64_t{1} << 18;  // 262,144 workgroups
+inline constexpr uint64_t effective_submit_dispatch_weight(
+    uint32_t submit_max_dispatches, uint64_t direct_dispatches, uint64_t inline_copy_dispatches,
+    uint64_t inline_copy_bytes, uint64_t max_groups) noexcept {
+    if (submit_max_dispatches == 0u) return 0u;
+    uint64_t weight = direct_dispatches + inline_copy_dispatches;
+    weight += (inline_copy_bytes >> 21) * 8ull;
+    if (max_groups >= kHeavyDispatchGroupQuantum) {
+        weight += (max_groups / kHeavyDispatchGroupQuantum) * 64ull;
+    }
+    return weight;
+}
+
+// Wave 16 replay scheduling helpers:
+// Preserves exact chronological `.pg6r` order for the first `chrono_prefix` (< 512 KiB)
+// entries (menu/UI/character skinning/early world), then interleaves `other_stride` normal
+// entries : 1 heavy compute (`is_compute && total_bytes >= lighting_bytes`, e.g. 128..512 KiB
+// GI/lighting/froxel/volumetric/denoiser passes) so 1-thread replay warms lighting shaders
+// ahead of thousands of trailing graphics materials.
+inline constexpr size_t kReplayChronoPrefix = 256u;
+inline constexpr size_t kReplayOtherPerLightingCompute = 3u;
+inline constexpr size_t kReplayGiantUnlockAfter = 256u;
+inline constexpr size_t kReplayNonGiantsPerGiant = 8u;
+
+inline std::vector<size_t> interleave_replay_lighting_compute(
+    const std::vector<size_t>& non_giant_order, const std::vector<uint64_t>& record_bytes,
+    const std::vector<uint8_t>& record_is_compute, uint64_t lighting_bytes,
+    size_t chrono_prefix = kReplayChronoPrefix,
+    size_t other_stride = kReplayOtherPerLightingCompute) {
+    if (non_giant_order.size() <= chrono_prefix || other_stride == 0u) return non_giant_order;
+    std::vector<size_t> out;
+    out.reserve(non_giant_order.size());
+    out.insert(out.end(), non_giant_order.begin(),
+               non_giant_order.begin() + static_cast<std::ptrdiff_t>(chrono_prefix));
+    std::vector<size_t> lighting_cs;
+    std::vector<size_t> other;
+    other.reserve(non_giant_order.size() - chrono_prefix);
+    for (size_t k = chrono_prefix; k < non_giant_order.size(); ++k) {
+        const size_t idx = non_giant_order[k];
+        const bool is_lighting_cs =
+            idx < record_bytes.size() && idx < record_is_compute.size() &&
+            record_is_compute[idx] != 0u && record_bytes[idx] >= lighting_bytes;
+        if (is_lighting_cs) lighting_cs.push_back(idx);
+        else other.push_back(idx);
+    }
+    if (lighting_cs.empty()) return non_giant_order;
+    size_t oi = 0, li = 0;
+    while (oi < other.size() || li < lighting_cs.size()) {
+        for (size_t s = 0; s < other_stride && oi < other.size(); ++s) out.push_back(other[oi++]);
+        if (li < lighting_cs.size()) out.push_back(lighting_cs[li++]);
+    }
+    return out;
+}
+
+// True when a replay worker may pick a >= 512 KiB giant ahead of remaining non-giants:
+// unlocked once `non_giant_next >= min(non_giant_total, unlock_after)`, paced via
+// `non_giant_cooldown == 0` (so 1 worker interleaves 8 real non-giants per giant instead of
+// monopolizing the thread on consecutive giants), and blocked whenever another huge/giant
+// compile is already in flight.
+inline constexpr bool replay_giant_turn_ready(size_t non_giant_next, size_t non_giant_total,
+                                              size_t giant_next, size_t giant_total,
+                                              size_t non_giant_cooldown,
+                                              uint32_t huge_inflight,
+                                              size_t unlock_after = kReplayGiantUnlockAfter) noexcept {
+    if (giant_next >= giant_total) return false;
+    if (huge_inflight != 0u) return false;
+    const size_t threshold = non_giant_total < unlock_after ? non_giant_total : unlock_after;
+    if (non_giant_next < threshold) return false;
+    return non_giant_next >= non_giant_total || non_giant_cooldown == 0u;
 }
 
 // "DXGI_ERROR_DEVICE_HUNG" out of Dawn's device-loss message ("Device removed reason: <code> (0x...)", from
