@@ -1040,8 +1040,8 @@ public:
     // recently used home goes even if recent, #663 / #2419). Wide raw root homes (N2) have their own budget.
     static constexpr size_t kStorageRelocationSoftEntries = 512;
     static constexpr size_t kStorageRelocationHardEntries = 65536;
-    static constexpr uint64_t kRawRootWideBudgetBytes = uint64_t{768u} << 20;
-    static constexpr uint64_t kStorageRelocationHardBytes = (uint64_t{512u} << 20) + kRawRootWideBudgetBytes;
+    static constexpr uint64_t kRawRootWideBudgetBytes = uint64_t{384u} << 20;
+    static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{512u} << 20;
     reloc_policy::RelocPolicyStatsSnapshot reloc_policy_stats() const noexcept { return reloc_policy_stats_.snapshot(); }
     void reset_reloc_policy_stats() noexcept { reloc_policy_stats_.reset(); }
     // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
@@ -1050,7 +1050,7 @@ public:
     // eviction of oldest idle dedicated homes when above soft budget.
     static constexpr uint64_t kStorageColdSoftBudgetBytes = uint64_t{128u} << 20;
     static constexpr uint64_t kStorageColdTargetBudgetBytes = uint64_t{96u} << 20;
-    static constexpr uint64_t kStorageColdIdlePresents = 4;
+    static constexpr uint64_t kStorageColdIdlePresents = 2;
     static constexpr size_t kStorageColdMaxVictimsPerPresent = 256;
     uint64_t relocated_storage_bytes() const;
     uint64_t relocated_storage_dedicated_bytes() const;

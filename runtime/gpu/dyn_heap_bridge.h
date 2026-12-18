@@ -62,12 +62,12 @@ class DescriptorSlotSource;
 
 namespace playgta6::gpu::dyn_heap {
 
-inline constexpr uint64_t kDefaultArenaBytes = 768ull << 20;
+inline constexpr uint64_t kDefaultArenaBytes = 384ull << 20;
 
 struct Options {
     bool enabled = false;
-    // Browser-parity default budget across WebGPU <= 512 MiB arenas (768 MiB = 512 + 256 MiB;
-    // arenas 2..3 stay 256 B unless raised via dynamic_descriptors_mb / PG6_DYN_HEAP_ARENA_MB).
+    // Browser-parity default budget (384 MiB fits inside a single <= 512 MiB WebGPU arena 0;
+    // arenas 1..3 stay 256 B unless raised via dynamic_descriptors_mb / PG6_DYN_HEAP_ARENA_MB).
     uint64_t arena_bytes = kDefaultArenaBytes;
 };
 // Boot option `dynamic_descriptors` (and `dynamic_descriptors_mb`), process-wide.
@@ -81,6 +81,8 @@ inline constexpr uint64_t kGuestSmallHashChunkBytes = 4u << 10;
 inline constexpr uint64_t kGuestSmallSpanBytes = 64u << 10;
 inline constexpr uint64_t kMaxGuestRefreshScanBytesPerList = 8ull << 20;
 inline constexpr uint64_t kMinArenaBytes = 4ull << 20;
+// Consecutive under-utilized selections (want <= capacity / 2) before shrinking the arena on idle.
+inline constexpr uint32_t kArenaShrinkIdleSelections = 8;
 inline constexpr uint32_t kMaxPlacementsPerDispatch = 64;
 inline constexpr uint64_t kMaxPlacementBytesPerDispatch = 32ull << 20;
 inline constexpr uint32_t kMaxPlacementsPerDispatchDma = 512;
@@ -132,7 +134,7 @@ struct Counters {
     // Selection (the last one, and how often it ran) and arena sizing.
     uint64_t selections = 0, selected = 0, selected_bytes = 0, unwritten = 0, oversized = 0, over_budget = 0;
     uint64_t over_budget_bytes = 0, over_budget_small = 0;
-    uint64_t arena_grows = 0, tail_defrags = 0, full_resets = 0;
+    uint64_t arena_grows = 0, arena_shrinks = 0, tail_defrags = 0, full_resets = 0;
     // CPU uploads mirrored into the arena, copies dropped because their resource went away.
     uint64_t mirror_writes = 0, mirror_bytes = 0, copies_dropped = 0;
     // Raw-VA (heap_unmapped) descriptors and unwritten ID3D12Resource guest-RAM recovery.
@@ -221,6 +223,7 @@ private:
     bool plan_dirty_ = false;         // the arena has work: new selection, deferred placements, stale copies
     uint64_t selection_list_ = 0;
     uint64_t last_selection_serial_ = 0;
+    uint32_t shrink_idle_selections_ = 0;
     Plan plan_{};
     Counters counters_{};
     std::vector<uint64_t> selected_top_bytes_;

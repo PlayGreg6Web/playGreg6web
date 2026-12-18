@@ -1633,6 +1633,27 @@ void test_wave15_cmd_encoder_burst_trim_and_tail_shrink() {
     }
 }
 
+void test_wave16_rt_arena_128mib_default_and_st_spill_cap() {
+    namespace ra = playgta6::gpu::rt_arena;
+    namespace sp = playgta6::gpu::st_spill;
+    static_assert(ra::kDefaultBridgeArenaBytes == (128ull << 20));
+    static_assert(ra::kDefaultBridgePagesPerArena == 2048u);
+    static_assert(sp::kDefaultMaxPoolBytes == (128ull << 20));
+    const bridge::BridgeOptions def{};
+    CHECK(def.rt_arenas == ra::kArenaCount);
+    CHECK(def.rt_pages_per_arena == ra::kDefaultBridgePagesPerArena);
+    ra::Arena a(def.rt_arenas, def.rt_pages_per_arena);
+    CHECK(a.capacity_bytes() == (512ull << 20));
+    // Touch 1 page -> arena 0 only (128 MiB); touch 2049th page -> spills into arena 1 (256 MiB total).
+    CHECK(a.ensure_page(1u) == ra::Ensure::Uploaded);
+    CHECK(a.allocated_arena_bytes() == (128ull << 20));
+    for (uint64_t p = 2u; p <= ra::kDefaultBridgePagesPerArena + 1u; ++p) {
+        CHECK(a.ensure_page(p) == ra::Ensure::Uploaded);
+    }
+    CHECK(a.arenas_touched() == 2u);
+    CHECK(a.allocated_arena_bytes() == (256ull << 20));
+}
+
 }  // namespace
 
 int main() {
@@ -1653,6 +1674,7 @@ int main() {
     test_wave14_address_texture_cache_cap_and_cold_storage_reclaim();
     test_wave15_bink2_non256_linear_pitch_and_race_guard();
     test_wave15_cmd_encoder_burst_trim_and_tail_shrink();
+    test_wave16_rt_arena_128mib_default_and_st_spill_cap();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

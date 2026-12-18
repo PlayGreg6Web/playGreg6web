@@ -70,7 +70,7 @@ inline constexpr uint64_t kDefaultMaxEntryBytes = 128ull << 20;      // 128 MiB 
 inline constexpr uint64_t kDefaultInitialSlabBytes = 4ull << 20;     // 4 MiB initial pooled slab
 inline constexpr uint64_t kDefaultMaxSlabBytes = 128ull << 20;       // 128 MiB max single slab
 inline constexpr uint32_t kDefaultMaxPoolSlabs = 4;                  // bounded slab count
-inline constexpr uint64_t kDefaultMaxPoolBytes = 256ull << 20;       // 256 MiB total pooled cap
+inline constexpr uint64_t kDefaultMaxPoolBytes = 128ull << 20;       // 128 MiB total pooled cap (lossless; single 128 MiB slab still supported)
 
 inline constexpr size_t kMaxClearBindGroups = 256;
 inline constexpr size_t kMaxScatterBindGroups = 512;

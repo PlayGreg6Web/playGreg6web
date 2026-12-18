@@ -801,7 +801,7 @@ fn fs_main(in: FragIn) -> FragOut {
 
 void test_texture_budget_native_vs_browser_defaults() {
     CHECK(kDefaultMaxTextureBudgetBytes == (768ull << 20));
-    CHECK(kDefaultNativeMaxTextureBudgetBytes == (2560ull << 20));
+    CHECK(kDefaultNativeMaxTextureBudgetBytes == (1536ull << 20));
 
     const auto browser_def = resolve_texture_budget(0, nullptr, 0);
     CHECK(browser_def.bytes == (768ull << 20) && std::string(browser_def.source) == "default");
@@ -810,13 +810,13 @@ void test_texture_budget_native_vs_browser_defaults() {
     CHECK(browser_vram.bytes == (768ull << 20) && std::string(browser_vram.source) == "vram");
 
     const auto native_16g = resolve_texture_budget(0, nullptr, 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
-    CHECK(native_16g.bytes == (2560ull << 20) && std::string(native_16g.source) == "vram");
+    CHECK(native_16g.bytes == (1536ull << 20) && std::string(native_16g.source) == "vram");
 
     const auto native_2g = resolve_texture_budget(0, nullptr, 2ull << 30, kDefaultNativeMaxTextureBudgetBytes);
     CHECK(native_2g.bytes == (2ull << 30) / 10u * 6u && std::string(native_2g.source) == "vram");
 
     const auto native_unknown = resolve_texture_budget(0, nullptr, 0, kDefaultNativeMaxTextureBudgetBytes);
-    CHECK(native_unknown.bytes == (2560ull << 20) && std::string(native_unknown.source) == "default");
+    CHECK(native_unknown.bytes == (1536ull << 20) && std::string(native_unknown.source) == "default");
 
     const auto native_cli = resolve_texture_budget(4096, "cli", 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
     CHECK(native_cli.bytes == (4096ull << 20) && std::string(native_cli.source) == "cli");
@@ -836,14 +836,14 @@ void test_texture_budget_native_vs_browser_defaults() {
 }
 
 void test_wave15_dyn_heap_768mib_default_and_tail_defrag() {
-    // Default budget is 768 MiB (512 + 256 MiB across arenas 0..1), saving ~1.0 GiB VRAM vs 2048 MiB,
+    // Default budget is 384 MiB (single <= 512 MiB WebGPU arena 0; arenas 1..3 stay 256 B),
     // while still overridable by explicit Options (dynamic_descriptors_mb) up to 2048 MiB.
-    CHECK(dh::kDefaultArenaBytes == (768ull << 20));
+    CHECK(dh::kDefaultArenaBytes == (384ull << 20));
     CHECK(dh::Options{}.arena_bytes == dh::kDefaultArenaBytes);
     dh::configure(dh::Options{true, 1024ull << 20});
     CHECK(dh::options().arena_bytes == (1024ull << 20));
     dh::configure(dh::Options{true, dh::kDefaultArenaBytes});
-    CHECK(dh::options().arena_bytes == (768ull << 20));
+    CHECK(dh::options().arena_bytes == (384ull << 20));
 
     // Under a tight cap, active GPU writes trigger LRU eviction & tail defrag without dropping live bindings.
     dh::configure(dh::Options{true, 8ull << 20});
@@ -883,6 +883,49 @@ void test_wave15_dyn_heap_768mib_default_and_tail_defrag() {
     dh::configure(dh::Options{});
 }
 
+void test_wave16_dyn_heap_shrink_on_idle() {
+    dh::configure(dh::Options{true, 32ull << 20});
+    Heap h(16);
+    std::vector<uint32_t> words(16 * dh::kSlotDwords, 0u);
+    FakeDevice dev;
+    for (uint32_t i = 0; i < 10u; ++i) {
+        const uint64_t va = 0x20000000ull + uint64_t{i} * 0x01000000ull;
+        put_buffer(words, i, va, 1u << 20);
+        dev.resources.push_back({300u + i, va, 1u << 20, 0});
+    }
+    HeapWords source(h.heap, words);
+    dh::DeviceState state(dev.hooks());
+    CommandEncoder enc;
+    std::vector<dh::CopyOp> copies;
+    for (uint32_t i = 0; i < 10u; ++i) state.note_gpu_write(300u + i);
+    const dh::Bindings grown = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(grown.arena_bytes == (16ull << 20));  // 10 MiB + 25% slack -> 16 MiB
+
+    // Forget 9 of the 10 buffers (leaving 1 MiB -> want = 4 MiB <= 16 / 2).
+    const uint32_t gone[9] = {301u, 302u, 303u, 304u, 305u, 306u, 307u, 308u, 309u};
+    state.forget(gone);
+    // Hysteresis: stays 16 MiB for kArenaShrinkIdleSelections - 1 consecutive lists (zero thrash).
+    for (uint32_t s = 0; s + 1u < dh::kArenaShrinkIdleSelections; ++s) {
+        const dh::Bindings cur = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+        CHECK(cur.arena_bytes == (16ull << 20));
+        CHECK(contains(state.report_json(), "\"arena_shrinks\": 0"));
+    }
+    // On the kArenaShrinkIdleSelections-th idle list, arena shrinks cleanly to 4 MiB, retires old
+    // buffer, and re-copies the surviving buffer 300 into the shrunk arena with zero dropped bindings.
+    const size_t retired_before = dev.retired.size();
+    const dh::Bindings shrunk = state.prepare(h.heap, &source, state.next_serial(), false, enc, &copies);
+    CHECK(shrunk.arena_bytes == dh::kMinArenaBytes);
+    CHECK(shrunk.arena != grown.arena);
+    CHECK(dev.retired.size() == retired_before + 1u && dev.retired.back() == grown.arena);
+    bool recopied_live = false;
+    for (const auto& c : copies) {
+        if (c.resource_id == 300u && c.bytes == (1u << 20)) recopied_live = true;
+    }
+    CHECK(recopied_live);
+    CHECK(contains(state.report_json(), "\"arena_shrinks\": 1"));
+    dh::configure(dh::Options{});
+}
+
 }  // namespace
 
 int main() {
@@ -903,6 +946,7 @@ int main() {
     test_mesh_output_128mib_clamp_stats_and_flat_interpolation();
     test_texture_budget_native_vs_browser_defaults();
     test_wave15_dyn_heap_768mib_default_and_tail_defrag();
+    test_wave16_dyn_heap_shrink_on_idle();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_dyn_heap_bridge: %d failure(s)\n", g_failures);
         return 1;

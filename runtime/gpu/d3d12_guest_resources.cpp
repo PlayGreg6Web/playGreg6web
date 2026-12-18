@@ -2344,32 +2344,25 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
         const uint64_t limit = tb.budget_bytes / 100u * kLargeTexturePoolBudgetPercent;
         if (tb.budget_bytes != 0 && tb.used_bytes + incoming_bytes > limit) {
             const uint64_t over = tb.used_bytes + incoming_bytes - limit;
-            std::vector<uint32_t> ids;
-            std::vector<uint64_t> bytes;
+            std::vector<uint32_t> ids; std::vector<uint64_t> bytes;
             large_texture_pool().trim(UINT32_MAX, parked_large - std::min(parked_large, over), &ids, &bytes);
-            for (size_t i = 0; i < ids.size(); ++i) {
-                texture_budget().note_destroyed(bytes[i]);
-            }
+            for (uint64_t b : bytes) texture_budget().note_destroyed(b);
             bridge_->unregister_resources(ids);
-            for (const uint32_t id : ids) {
-                bridge_->destroy_or_defer_resource(id, drop);
-            }
+            for (const uint32_t id : ids) bridge_->destroy_or_defer_resource(id, drop);
         }
     }
     // A reclaim that found nothing evictable this frame is not repeated per texture create (#2419).
     if (const uint64_t reclaim_goal = texture_budget().bytes_to_reclaim(incoming_bytes);
         reclaim_goal != 0u && !texture_budget().reclaim_exhausted(cur_frame, incoming_bytes)) {
         constexpr uint32_t kLruReclaimMaxCandidates = 512u;
-        struct PlacedVictim {
-            uint32_t id = 0;
-            GpuCreateTexture2Payload create{};
-            bridge::TextureInfo info{};
-            uint32_t va_owner = 0;
-        };
-        // One bind-group invalidation pass for all victims (unregister_resources), not one per victim.
-        std::vector<uint32_t> victim_ids;
-        std::vector<uint32_t> address_victim_ids;
+        struct PlacedVictim { uint32_t id = 0; GpuCreateTexture2Payload create{}; bridge::TextureInfo info{}; uint32_t va_owner = 0; };
+        std::vector<uint32_t> victim_ids, address_victim_ids;
         std::vector<PlacedVictim> placed_victims;
+        struct ParkedSmall { uint32_t id; uint64_t bytes; SmallTextureShape shape; };
+        std::vector<ParkedSmall> parked_small;
+        const bool allow_small_park = gpu_texture_clear() && !texture_budget().over_hard_ceiling(incoming_bytes);
+        const uint64_t small_park_cap = texture_budget().stats().budget_bytes / 10u;
+        uint64_t small_parked_bytes = allow_small_park ? small_texture_pool().stats().parked_bytes : UINT64_MAX;
         bool capped = false;  // some pass stopped at kLruReclaimMaxCandidates, not at the LRU's end
         auto is_protected = [&](uint32_t id) -> bool {
             return !sorted_protected_ids.empty() &&
@@ -2439,6 +2432,7 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     if (victim_it != address_textures_.end() && victim_it->second.id == cand.resource_id) {
                         const uint32_t victim = victim_it->second.id;
                         const uint64_t victim_bytes = victim_it->second.budget_bytes;
+                        const SmallTextureShape victim_shape = victim_it->second.shape;
                         const uint64_t freed = victim_bytes != 0 ? victim_bytes : cand.bytes;
                         if (victim_it->second.counted_resident) {
                             address_texture_resident_bytes_ -= std::min(address_texture_resident_bytes_, victim_bytes);
@@ -2446,11 +2440,26 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                         note_address_texture_evicted(victim_it->first);
                         address_texture_keys_.erase(victim);
                         address_textures_.erase(victim_it);
-                        untrack_guest_texture(victim, victim_bytes);
-                        texture_budget().note_lru_evicted(victim, freed);
-                        victim_ids.push_back(victim);
-                        address_victim_ids.push_back(victim);
-                        reclaimed_bytes += freed;
+                        bool park_small = allow_small_park && victim_bytes != 0 && victim_bytes <= kSmallTextureMaxBytes &&
+                                          small_parked_bytes + victim_bytes <= small_park_cap;
+                        if (park_small) {
+                            std::shared_lock<std::shared_mutex> tl(tracked_textures_mutex_);
+                            const auto t = tracked_textures_.find(victim);
+                            park_small = t == tracked_textures_.end() ||
+                                         (t->second.host_floor == 0 && t->second.host_saved_bytes == 0 && t->second.recreate_submission == 0);
+                        }
+                        if (park_small) {
+                            untrack_guest_texture(victim, 0);
+                            small_parked_bytes += victim_bytes;
+                            victim_ids.push_back(victim);
+                            parked_small.push_back(ParkedSmall{victim, victim_bytes, victim_shape});
+                        } else {
+                            untrack_guest_texture(victim, victim_bytes);
+                            texture_budget().note_lru_evicted(victim, freed);
+                            victim_ids.push_back(victim);
+                            address_victim_ids.push_back(victim);
+                            reclaimed_bytes += freed;
+                        }
                         ++evicted;
                         continue;
                     }
@@ -2491,17 +2500,11 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                             }
                         }
                     }
-                    if (!can_evict_placed) {
-                        ++round_skipped;
-                        continue;
-                    }
+                    if (!can_evict_placed) { ++round_skipped; continue; }
                     if (!texture_budget().note_lru_evicted_to_pending(cand.resource_id, cand.bytes)) {
                         std::unique_lock<std::shared_mutex> tracked_lock(tracked_textures_mutex_);
-                        if (const auto tit = tracked_textures_.find(cand.resource_id); tit != tracked_textures_.end()) {
-                            tit->second.host_evicted = false;
-                        }
-                        ++round_skipped;
-                        continue;
+                        if (const auto tit = tracked_textures_.find(cand.resource_id); tit != tracked_textures_.end()) tit->second.host_evicted = false;
+                        ++round_skipped; continue;
                     }
                     const uint32_t va_owner = saved_info.gpu_va != 0 ? bridge_->texture_at(saved_info.gpu_va) : 0u;
                     victim_ids.push_back(cand.resource_id);
@@ -2509,53 +2512,26 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
                     reclaimed_bytes += cand.bytes;
                     ++evicted;
                 }
-                if (round_skipped == 0u) {
-                    break;
-                }
+                if (round_skipped == 0u) break;
             }
             capped = capped || evicted >= kLruReclaimMaxCandidates;
             return evicted;
         };
         auto is_critical_or_over_budget = [&]() -> bool {
-            if (texture_budget().current_pressure_tier() == BudgetPressureTier::Critical) {
-                return true;
-            }
+            if (texture_budget().current_pressure_tier() == BudgetPressureTier::Critical) return true;
             const TextureBudgetStats tb = texture_budget().stats();
-            return tb.budget_bytes != 0u &&
-                   (tb.used_bytes >= tb.budget_bytes || incoming_bytes >= tb.budget_bytes - tb.used_bytes);
+            return tb.budget_bytes != 0u && (tb.used_bytes >= tb.budget_bytes || incoming_bytes >= tb.budget_bytes - tb.used_bytes);
         };
-
-        // Pass 1 & retries: evict cold LRU textures (age >= kTextureLruDefaultProtectFrames) in up to
-        // 4 batches of 512 victims before touching same-frame unbound textures under Critical pressure.
         constexpr uint32_t kMaxCriticalBatches = 4u;
-        {
-            uint64_t cold_goal = reclaim_goal;
-            for (uint32_t batch = 0u; batch < kMaxCriticalBatches && cold_goal != 0u; ++batch) {
-                const size_t n = evict_pass(cold_goal, kTextureLruDefaultProtectFrames);
-                if (n == 0u) {
-                    break;
-                }
-                cold_goal = texture_budget().bytes_to_reclaim(incoming_bytes);
-                if (cold_goal == 0u || !is_critical_or_over_budget()) {
-                    break;
-                }
-            }
+        for (uint32_t batch = 0u, cold_done = 0u; batch < kMaxCriticalBatches && !cold_done; ++batch) {
+            const uint64_t cold_goal = texture_budget().bytes_to_reclaim(incoming_bytes);
+            if (cold_goal == 0u || evict_pass(cold_goal, kTextureLruDefaultProtectFrames) == 0u || !is_critical_or_over_budget()) cold_done = 1u;
         }
-
-        // Pass 3: during a single-frame 3D world-load burst, hundreds of descriptor-only address
-        // textures may be created on `cur_frame` without ever being bound to a draw. Only over the
-        // hard ceiling (kTextureHardCeilingPercent of the budget) fall back to `min_age_frames = 0`,
-        // still strictly protecting every in-frame / recorded-command-list / freshly materialized
-        // texture. Below it a same-frame texture is kept: the frame binds it again a few draws later,
-        // and evicting it there re-created and re-uploaded it every frame (#2419).
+        // Pass 3: over hard ceiling fall back to min_age_frames = 0 (still protecting in-frame/recorded).
         for (uint32_t batch = 0u; batch < kMaxCriticalBatches; ++batch) {
             const uint64_t remaining_goal = texture_budget().bytes_to_reclaim(incoming_bytes);
-            if (remaining_goal == 0u || !texture_budget().over_hard_ceiling(incoming_bytes)) {
-                break;
-            }
-            if (evict_pass(remaining_goal, /*min_age_frames=*/0u) == 0u) {
-                break;
-            }
+            if (remaining_goal == 0u || !texture_budget().over_hard_ceiling(incoming_bytes)) break;
+            if (evict_pass(remaining_goal, /*min_age_frames=*/0u) == 0u) break;
         }
 
         // A reclaim that walked the whole LRU and still missed its goal latches too: the next texture
@@ -2565,32 +2541,36 @@ void Device::reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur
         }
         if (!victim_ids.empty()) {
             if (address_teardown != nullptr) {
-                // Only the placed victims need the bridge under the lock: their re-parked create and
-                // DestroyResource are committed together (commit_evicted_textures_locked).
                 victim_ids.clear();
-                for (const PlacedVictim& pv : placed_victims) {
-                    victim_ids.push_back(pv.id);
-                }
-                address_teardown->insert(address_teardown->end(), address_victim_ids.begin(),
-                                         address_victim_ids.end());
+                for (const PlacedVictim& pv : placed_victims) victim_ids.push_back(pv.id);
+                for (const ParkedSmall& ps : parked_small) victim_ids.push_back(ps.id);
+                address_teardown->insert(address_teardown->end(), address_victim_ids.begin(), address_victim_ids.end());
             }
             bridge_->unregister_resources(victim_ids);
-            // Placed/committed textures stay alive as guest ID3D12Resource objects: restore their
-            // TextureInfo (preserving any aliased textures_by_va_ owner) now that all stale views
-            // and cached bind groups referencing the destroyed host texture have been invalidated.
+            if (!parked_small.empty()) {
+                std::vector<uint32_t> pe; std::vector<uint64_t> peb;
+                for (const ParkedSmall& ps : parked_small) {
+                    if (!small_texture_pool().release(ps.shape, ps.id, ps.bytes, &pe, &peb)) {
+                        texture_budget().note_lru_evicted(ps.id, ps.bytes);
+                        texture_budget().note_destroyed(ps.bytes);
+                        bridge_->destroy_or_defer_resource(ps.id, drop);
+                    }
+                }
+                if (!pe.empty()) {
+                    for (uint64_t b : peb) texture_budget().note_destroyed(b);
+                    bridge_->unregister_resources(pe);
+                    for (uint32_t id : pe) bridge_->destroy_or_defer_resource(id, drop);
+                }
+            }
             for (const PlacedVictim& pv : placed_victims) {
                 bridge_->register_texture(pv.id, pv.info);
                 if (pv.va_owner != 0 && pv.va_owner != pv.id) {
                     bridge::TextureInfo owner_info{};
-                    if (bridge_->texture_info(pv.va_owner, &owner_info)) {
-                        bridge_->register_texture(pv.va_owner, owner_info);
-                    }
+                    if (bridge_->texture_info(pv.va_owner, &owner_info)) bridge_->register_texture(pv.va_owner, owner_info);
                 }
             }
             if (address_teardown == nullptr) {
-                for (const uint32_t victim : address_victim_ids) {
-                    bridge_->destroy_or_defer_resource(victim, drop);
-                }
+                for (const uint32_t victim : address_victim_ids) bridge_->destroy_or_defer_resource(victim, drop);
             }
             evicted_placed.reserve(evicted_placed.size() + placed_victims.size());
             for (const PlacedVictim& pv : placed_victims) {
@@ -4612,17 +4592,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         return reloc_policy::over_hard_bound(storage_relocations_.size(), storage_relocation_bytes_, home_need,
                                              kHardMaxEntries, kHardMaxBytes);
     };
-    // Wide raw root regions have their own kRawRootWideBudgetBytes cap (managed by wide_storage above), so
-    // exclude them from the 512 MiB non-wide soft byte bound to avoid continuous soft_bytes thrashing.
-    const auto non_wide_bytes = [&] {
-        return storage_relocation_bytes_ - std::min(storage_relocation_bytes_, storage_wide_bytes_);
-    };
+    // Unified soft-cap accounting across wide + non-wide homes (cold wide homes >= kColdReclaimIdlePresents).
     for (auto sub_it : wide_ev.retire_subhomes) {
         destroy_dedicated(sub_it->second.buffer_id);
         erase_entry(sub_it, reloc_policy::EvictReason::SoftBytes);
     }
     if (wide_ev.reuse_victim != storage_relocations_.end()) {
-        // The settled wide region's buffer (same capacity) is handed to the new one.
         target_buf = wide_ev.reuse_victim->second.buffer_id;
         target_off = wide_ev.reuse_victim->second.offset;
         target_cap = wide_ev.reuse_victim->second.slot_capacity;
@@ -4633,14 +4608,12 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             destroy_dedicated(ev_it->second.buffer_id);
             erase_entry(ev_it, reloc_policy::EvictReason::SoftBytes);
         }
-    } else if ((!wide && reloc_policy::over_soft_bound(storage_relocations_.size(), non_wide_bytes(), home_need)) ||
+    } else if (reloc_policy::over_soft_bound(storage_relocations_.size(), storage_relocation_bytes_, home_need) ||
                over_hard_bound()) {
         const bool forced = over_hard_bound();
         const auto entry_of = [&](const StorageLru::Node& n) {
             return storage_relocations_.find(RelocatedStorageKey{n.entry->va, n.entry->size, n.entry->dedicated});
         };
-        // Oldest first, up to the first home still in use or kStorageReuseScan homes: the first settled
-        // home fitting [need, max_reuse_capacity(need)] is handed to the new range (gpu/storage_reuse_lru.h).
         auto reuse_it = storage_relocations_.end();
         size_t looked = 0;
         if (const StorageLru::Node* n = storage_relocation_lru_.find_reuse(
@@ -4652,8 +4625,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
         if (reuse_it != storage_relocations_.end()) {
             const uint64_t cand_dirty = dirty_tracker.lookup_dirty_end(
                 this, reuse_it->second.buffer_id, reuse_it->second.offset, reuse_it->second.slot_capacity);
-            if (reloc_policy::should_prefer_fresh_dedicated_home(dedicated, cand_dirty, write_len,
-                                                                 fresh_upload_bytes)) {
+            if (reloc_policy::should_prefer_fresh_dedicated_home(dedicated, cand_dirty, write_len, fresh_upload_bytes)) {
                 destroy_dedicated(reuse_it->second.buffer_id);
             } else {
                 target_buf = reuse_it->second.buffer_id;
@@ -4661,30 +4633,23 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                 target_cap = reuse_it->second.slot_capacity;
                 prior_dirty_end = cand_dirty;
             }
-            erase_entry(reuse_it, reloc_policy::classify_eviction(
-                                      forced, !wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need)));
+            erase_entry(reuse_it, reloc_policy::classify_eviction(forced, reloc_policy::over_soft_bytes(storage_relocation_bytes_, home_need)));
             dropped = true;
         }
-        // Past a hard bound LRU homes go until the new one fits; past soft entry/byte bounds any
-        // prior-frame home goes (dedicated defer-destroyed; unsettled shared slots dropped without
-        // free-list recycling so in-flight draws are never overwritten). Current-frame homes stay.
         size_t soft_evicts = 0;
         while (!storage_relocation_lru_.empty()) {
             const StorageLru::Node& front = *storage_relocation_lru_.front();
             const bool hard = over_hard_bound();
-            const bool soft_bytes = !hard && !wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need) &&
-                                    soft_evicts < reloc_policy::kSoftByteEvictCap;
-            const bool soft_entries = !hard && !wide && storage_relocations_.size() >= reloc_policy::soft_max_entries() &&
-                                      soft_evicts < reloc_policy::kSoftByteEvictCap;
-            const bool can_evict = hard || reloc_policy::can_evict_soft_home(present, front.last_used_present);
-            if (!hard && (!can_evict || (dropped && !soft_bytes && !soft_entries))) {
-                break;
-            }
+            const bool soft_bytes = !hard && reloc_policy::over_soft_bytes(storage_relocation_bytes_, home_need) && soft_evicts < reloc_policy::kSoftByteEvictCap;
+            const bool soft_entries = !hard && storage_relocations_.size() >= reloc_policy::soft_max_entries() && soft_evicts < reloc_policy::kSoftByteEvictCap;
+            const bool can_evict = hard || (front.entry != nullptr && front.entry->wide
+                                                ? reloc_policy::can_evict_soft_wide_home(present, front.last_used_present)
+                                                : reloc_policy::can_evict_soft_home(present, front.last_used_present));
+            if (!hard && (!can_evict || (dropped && !soft_bytes && !soft_entries))) break;
             const auto lru_it = entry_of(front);
             if (!lru_it->second.dedicated) {
                 if (hard || reloc_policy::can_recycle_shared_slot(present, front.last_used_present, kReuseAfterPresents)) {
-                    storage_relocation_free_.emplace(lru_it->second.slot_capacity,
-                                                     std::make_pair(lru_it->second.buffer_id, lru_it->second.offset));
+                    storage_relocation_free_.emplace(lru_it->second.slot_capacity, std::make_pair(lru_it->second.buffer_id, lru_it->second.offset));
                 }
             } else {
                 destroy_dedicated(lru_it->second.buffer_id);
@@ -4693,9 +4658,9 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             dropped = true;
             if (soft_bytes || soft_entries) ++soft_evicts;
         }
-        if (!wide && reloc_policy::over_soft_bytes(non_wide_bytes(), need)) {
-            evict_non_wide_dedicated_for_soft_bytes_locked(present, need, enc);
-        }
+    }
+    if (reloc_policy::over_soft_bytes(storage_relocation_bytes_, home_need)) {
+        evict_non_wide_dedicated_for_soft_bytes_locked(present, home_need, enc);
     }
 
     if (target_buf == 0 && !dedicated) {
@@ -5054,35 +5019,49 @@ Resource::~Resource() {
     CommandEncoder destroy_enc;
     {
         std::unique_lock<std::mutex> evict_lock;
-        if (evictable_placed_) {
-            evict_lock = device_->lock_texture_eviction();
-        }
-        if (texture_tracked_) {
-            device_->untrack_guest_texture(id_, budget_bytes_);
-            budget_bytes_ = 0;
-        } else {
-            // Drop used_ before pending_ (unregister_texture) so pending textures never spike host_used().
-            if (budget_bytes_ != 0) {
-                texture_budget().note_destroyed(budget_bytes_);
-                budget_bytes_ = 0;
+        if (evictable_placed_) evict_lock = device_->lock_texture_eviction();
+        bool parked = false;
+        if (gpu_texture_ && !is_buffer() && id_ != 0 && budget_bytes_ != 0 && gpu_texture_clear() &&
+            (desc_.Flags & ResourceFlags::DenyShaderResource) == 0 && !device_->gpu_object_pending(id_)) {
+            device_->state_bridge().advance_present_frame(device_->presents(), destroy_enc);
+            if (!device_->state_bridge().is_resource_used_in_frame(id_) && !device_->state_bridge().is_resource_recorded(id_)) {
+                bridge::TextureInfo ti{};
+                const TextureBudgetStats tb = texture_budget().stats();
+                const bool fit_small = budget_bytes_ <= kSmallTextureMaxBytes && (tb.budget_bytes == 0 || small_texture_pool().stats().parked_bytes + budget_bytes_ <= tb.budget_bytes / 10u);
+                const bool fit_large = budget_bytes_ > kSmallTextureMaxBytes && (tb.budget_bytes == 0 || tb.used_bytes < tb.budget_bytes / 100u * kLargeTexturePoolBudgetPercent);
+                TrackedTexture tt{};
+                const bool ok_track = !texture_tracked_ || !device_->tracked_texture_info(id_, &tt) || (!tt.host_evicted && tt.host_floor == 0 && tt.host_saved_bytes == 0 && tt.recreate_submission == 0);
+                if ((fit_small || fit_large) && ok_track && device_->state_bridge().texture_info(id_, &ti) &&
+                    ti.sample_count == 1u && !ti.swapchain && !ti.render_target && !ti.depth_stencil &&
+                    ((desc_.Flags & ResourceFlags::AllowUnorderedAccess) == 0 || ti.storage) && texture_pool_for(budget_bytes_).accepts(budget_bytes_)) {
+                    const SmallTextureShape sh{reinterpret_cast<uintptr_t>(device_.get()), static_cast<uint32_t>(ti.format), ti.width, ti.height, ti.depth_or_array_size, ti.mip_levels, static_cast<uint8_t>(ti.dimension), ti.storage};
+                    device_->state_bridge().unregister_resource(id_); device_->resource_states().unregister_resource(id_);
+                    std::vector<uint32_t> pe; std::vector<uint64_t> peb;
+                    if (texture_pool_for(budget_bytes_).release(sh, id_, budget_bytes_, &pe, &peb)) {
+                        parked = true;
+                        if (texture_tracked_) device_->untrack_guest_texture(id_, 0); else texture_budget().unregister_texture(id_);
+                        budget_bytes_ = 0;
+                        if (!pe.empty()) {
+                            for (uint64_t b : peb) texture_budget().note_destroyed(b);
+                            device_->state_bridge().unregister_resources(pe);
+                            for (uint32_t eid : pe) device_->state_bridge().destroy_or_defer_resource(eid, destroy_enc);
+                        }
+                    }
+                }
             }
-            if (id_ != 0 && !is_buffer()) {
-                texture_budget().unregister_texture(id_);
-            }
         }
-        if (id_ != 0) {
-            device_->state_bridge().unregister_resource(id_);
-            device_->resource_states().unregister_resource(id_);
-            if (is_buffer() || gpu_texture_) {
-                device_->state_bridge().advance_present_frame(device_->presents(), destroy_enc);
-                // Keep a still-deferred create if any unexecuted command list or in-frame command
-                // already references this id: emit_locked writes the create before the first reference
-                // and drops DestroyResource if the list is reset without executing.
-                if (device_->state_bridge().is_resource_used_in_frame(id_) ||
-                    device_->state_bridge().is_resource_recorded(id_)) {
-                    device_->state_bridge().defer_destroy_resource(id_);
-                } else if (!device_->release_deferred(id_)) {
-                    device_->state_bridge().destroy_or_defer_resource(id_, destroy_enc);
+        if (!parked) {
+            if (texture_tracked_) { device_->untrack_guest_texture(id_, budget_bytes_); budget_bytes_ = 0; }
+            else {
+                if (budget_bytes_ != 0) { texture_budget().note_destroyed(budget_bytes_); budget_bytes_ = 0; }
+                if (id_ != 0 && !is_buffer()) texture_budget().unregister_texture(id_);
+            }
+            if (id_ != 0) {
+                device_->state_bridge().unregister_resource(id_); device_->resource_states().unregister_resource(id_);
+                if (is_buffer() || gpu_texture_) {
+                    device_->state_bridge().advance_present_frame(device_->presents(), destroy_enc);
+                    if (device_->state_bridge().is_resource_used_in_frame(id_) || device_->state_bridge().is_resource_recorded(id_)) device_->state_bridge().defer_destroy_resource(id_);
+                    else if (!device_->release_deferred(id_)) device_->state_bridge().destroy_or_defer_resource(id_, destroy_enc);
                 }
             }
         }

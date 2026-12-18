@@ -1135,6 +1135,7 @@ bool NativeExecutor::Impl::prepare_dispatch(Encoder& e) {
     compute_pass_split_before(e);
     time_split_before(e, true);
     restore_compute_pipeline(e);
+    if (!e.cur_cpipe) { ++stats.dispatches_skipped; return false; }
     bind_compute_fit_dummies(e);
     if (!flush_binds_impl(e)) {
         ++stats.dispatches_skipped;
@@ -1397,6 +1398,7 @@ bool NativeExecutor::Impl::draw_allowed(Encoder& e) {
         if (e.view_dim_binds) note_view_dim_dummy(it->second.vs_hash, it->second.fs_hash);
         if (e.sample_type_binds) note_sample_type_hints(e, it->second, it->second.auto_meta.remap, false, &it->second);
     }
+    if (!e.cur_rpipe) { ++stats.draws_skipped; return false; }
     return true;
 }
 

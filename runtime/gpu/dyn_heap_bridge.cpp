@@ -668,9 +668,11 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         selection_plan_pending_ = true;
         plan_dirty_ = true;
     }
-    // Size the arena(s) to the selection (a quarter of slack for fragmentation), never shrinking.
+    // Size the arena(s) to the selection (a quarter of slack for fragmentation).
     // Arena 0 grows in powers of two up to 512 MiB; above 512 MiB, arenas 1..3 grow in 128 MiB
     // steps (640 -> 768 -> ...) up to `budget` so moderate overflows stay compact.
+    // When selection stays <= half capacity for kArenaShrinkIdleSelections consecutive selections,
+    // shrink cleanly (retiring old buffers and re-placing live bindings) to reclaim idle VRAM.
     const uint64_t need = total + total / 4u;
     uint64_t want = kMinArenaBytes;
     while (want < need && want < std::min(budget, kMaxSingleArenaBytes)) {
@@ -681,7 +683,17 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
         want = std::min(kMaxSingleArenaBytes + extra, budget);
     }
     want = std::min(want, budget);
-    if (want > arena_.capacity()) {
+    const bool grow = want > arena_.capacity();
+    bool shrink = false;
+    if (!grow && arena_.capacity() > kMinArenaBytes && want <= arena_.capacity() / 2u) {
+        if (++shrink_idle_selections_ >= kArenaShrinkIdleSelections) {
+            shrink = true;
+            shrink_idle_selections_ = 0;
+        }
+    } else {
+        shrink_idle_selections_ = 0;
+    }
+    if (grow || shrink) {
         const uint64_t old_cap[kArenaCount] = {arena_.arena_capacity(0), arena_.arena_capacity(1),
                                                arena_.arena_capacity(2), arena_.arena_capacity(3)};
         arena_.resize(want);
@@ -696,12 +708,17 @@ void DeviceState::select_locked(CommandEncoder& encoder) {
                 *buf_ids[i] = 0;
             }
         }
-        ++counters_.arena_grows;
+        if (grow) {
+            ++counters_.arena_grows;
+        } else {
+            ++counters_.arena_shrinks;
+        }
         defragged_for_selection_ = false;
         selection_plan_pending_ = !wanted_.empty();
         plan_dirty_ = !wanted_.empty();
         ranges_dirty_ = true;
         ensure_buffers_locked(buffers_.meta_bytes, encoder);
+        sync_mirror_locked();
     }
 }
 
@@ -796,6 +813,13 @@ Bindings DeviceState::prepare(const d3d12_state::DescriptorHeap* heap, const d3d
     if (selection_dirty_ && selection_list_ != list_serial) {
         selection_list_ = list_serial;
         select_locked(encoder);
+    } else if (shrink_idle_selections_ != 0u && selection_list_ != list_serial) {
+        selection_list_ = list_serial;
+        if (shrink_idle_selections_ + 1u >= kArenaShrinkIdleSelections) {
+            select_locked(encoder);
+        } else {
+            ++shrink_idle_selections_;
+        }
     }
     bool ranges_changed = false;
     if (plan_dirty_) {
@@ -1058,6 +1082,7 @@ std::string DeviceState::report_json() const {
       << ", \"unwritten\": " << c.unwritten << ", \"oversized\": " << c.oversized
       << ", \"over_budget\": " << c.over_budget << ", \"over_budget_bytes\": " << c.over_budget_bytes
       << ", \"over_budget_small\": " << c.over_budget_small << ", \"arena_grows\": " << c.arena_grows
+      << ", \"arena_shrinks\": " << c.arena_shrinks
       << ", \"tail_defrags\": " << c.tail_defrags << ", \"full_resets\": " << c.full_resets
       << ", \"mirror_writes\": " << c.mirror_writes << ", \"mirror_bytes\": " << c.mirror_bytes
       << ", \"copies_dropped\": " << c.copies_dropped << ", \"table_bases\": " << c.table_bases

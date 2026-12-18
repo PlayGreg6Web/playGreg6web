@@ -815,6 +815,7 @@ uint32_t StateBridgeDevice::mesh_output_group(const GroupLayoutRecord& group, Co
         emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
             dst.create_buffer(mesh_output_buffer_, GpuBufferUsage::Storage, kMeshOutputBytes);
         });
+        mesh_output_buffer_cached_.store(mesh_output_buffer_, std::memory_order_release);
     }
     uint32_t& id = mesh_output_groups_[group.id];
     if (id == 0) {
