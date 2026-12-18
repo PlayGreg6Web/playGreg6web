@@ -1669,12 +1669,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     const bool skip_streaming_hash =
         streaming_eligible && tt.ever_uploaded && tt.streaming_full_frames >= 3u &&
         active_dirty.fraction_dirty() >= 0.75f;
-    // Wave 15: snapshot actively updated 2D linear surfaces (frame 0 included, both translated-window
-    // and native shared-view paths, and even under skip_streaming_hash) into pooled sync_scratch so
-    // async CPU decoders (Bink2) cannot tear across 64-row bands or 64 KiB window slots between hash and emit.
-    const bool streaming_async_race_guard =
-        direct_2d_linear && blocks_y > kUploadBandRows && !verify_marks &&
-        (in_window ? (active_dirty.fraction_dirty() >= 0.25f) : (view && view->held()));
+    const bool streaming_race_active =
+        !tt.ever_uploaded || tt.streaming_full_frames > 0u || active_dirty.fraction_dirty() >= 0.75f;
+    const bool streaming_async_race_guard = direct_2d_linear && blocks_y > kUploadBandRows && !verify_marks &&
+        (in_window ? (streaming_race_active && active_dirty.fraction_dirty() >= 0.25f) : (view && view->held()));
     const uint64_t direct_row_stride = single_console_linear_direct
         ? console_linear_pitch
         : (single_strided_explicit_direct ? explicit_pitch : tight_row_bytes);
