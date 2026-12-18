@@ -871,37 +871,20 @@ struct ReplayPriorityQueues {
 
 inline ReplayPriorityQueues build_replay_priority_queues(
     const std::vector<ReplayScheduleEntry>& entries,
-    uint64_t huge_bytes = 128u * 1024u,
+    uint64_t /*huge_bytes*/ = 128u * 1024u,
     uint64_t giant_bytes = 512u * 1024u,
-    uint64_t small_priority_bytes = 64u * 1024u,
-    uint64_t slow_heavy_bytes = 256u * 1024u) {
+    uint64_t /*small_priority_bytes*/ = 64u * 1024u,
+    uint64_t /*slow_heavy_bytes*/ = 256u * 1024u) {
+    // Partition ONLY >= giant_bytes (512 KiB) into `giant_order` (drained 1-at-a-time once fast
+    // chronological pipelines warm up) and preserve exact chronological `.pg6r` order for every
+    // `< 512 KiB` pipeline so menu, character skinning (`0x638ccd2b73a7fe4e`), world mesh,
+    // G-buffer, and scene lighting pipelines compile in true execution order (~800+ ready hits).
     ReplayPriorityQueues q;
-    std::vector<size_t> lighting_med;
-    std::vector<size_t> mid_small;
-    std::vector<size_t> tiny;
-    std::vector<size_t> slow_heavy;
+    q.non_giant_order.reserve(entries.size());
     for (const ReplayScheduleEntry& e : entries) {
         if (e.total_bytes >= giant_bytes) q.giant_order.push_back(e.record_index);
-        else if (e.total_bytes >= slow_heavy_bytes) slow_heavy.push_back(e.record_index);
-        else if (e.total_bytes >= huge_bytes) lighting_med.push_back(e.record_index);
-        else if (e.total_bytes >= small_priority_bytes) mid_small.push_back(e.record_index);
-        else tiny.push_back(e.record_index);
+        else q.non_giant_order.push_back(e.record_index);
     }
-    // Interleave 4 fast (<128 KiB: 64..128 KiB skinning/world first, then <64 KiB) : 1 lighting
-    // (128..256 KiB) so fast skinning/character/world pipelines (e.g. 109 KiB 4-bone skinning CS)
-    // are never starved behind hundreds of cold 128..256 KiB shaders, while deferred lighting
-    // shaders still warm up steadily ahead of the 256..512 KiB slow-heavy tail.
-    std::vector<size_t> fast;
-    fast.reserve(mid_small.size() + tiny.size());
-    fast.insert(fast.end(), mid_small.begin(), mid_small.end());
-    fast.insert(fast.end(), tiny.begin(), tiny.end());
-    q.non_giant_order.reserve(lighting_med.size() + fast.size() + slow_heavy.size());
-    size_t fi = 0, li = 0;
-    while (fi < fast.size() || li < lighting_med.size()) {
-        for (size_t k = 0; k < 4u && fi < fast.size(); ++k) q.non_giant_order.push_back(fast[fi++]);
-        if (li < lighting_med.size()) q.non_giant_order.push_back(lighting_med[li++]);
-    }
-    q.non_giant_order.insert(q.non_giant_order.end(), slow_heavy.begin(), slow_heavy.end());
     return q;
 }
 
@@ -958,19 +941,14 @@ inline size_t replay_retain_slot_select(std::vector<uint64_t>& slot_bytes, size_
     return idx;
 }
 
-// Wave 15: Scales multi-thread replay workers to 3-4 on >= 8-core hosts for large replay files
-// (>= 256 records) while preserving 0/1-thread configs, WARP fallback-adapter budgets, and
-// strict `clamp_to_compile_cap` enforcement.
-inline constexpr uint32_t effective_replay_worker_count(uint32_t requested, uint32_t hw_threads,
-                                                        uint32_t gate_cap, size_t loaded_records,
-                                                        bool force_fallback_adapter) noexcept {
+// Keep background replay workers bounded to `requested` (default 2) clamped by `gate_cap`:
+// scaling replay to 4 threads alongside title compiles pushes Dawn to 8 simultaneous DXC compiles
+// (+15.6 GiB host RAM bursts and Dawn device lock contention) without speeding up cold compiles.
+inline constexpr uint32_t effective_replay_worker_count(uint32_t requested, uint32_t /*hw_threads*/,
+                                                        uint32_t gate_cap, size_t /*loaded_records*/,
+                                                        bool /*force_fallback_adapter*/) noexcept {
     if (requested == 0u) return 0u;
-    uint32_t target = requested;
-    if (!force_fallback_adapter && requested >= 2u && loaded_records >= 256u) {
-        if (hw_threads >= 16u && target < 4u) target = 4u;
-        else if (hw_threads >= 8u && target < 3u) target = 3u;
-    }
-    return clamp_to_compile_cap(target, gate_cap);
+    return clamp_to_compile_cap(requested, gate_cap);
 }
 
 // Wave 14: Replay worker compile-gate admission — enforces `hard_compile_gate_limit(gate_cap)` and

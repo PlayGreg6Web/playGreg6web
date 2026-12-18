@@ -809,11 +809,12 @@ void test_wave11_prior_frame_soft_caps_and_cold_reclaim() {
 }
 
 void test_wave15_wide_home_soft_cap_and_2present_cold_reclaim() {
-    // Pure policy checks: 2-present idle threshold protects current AND previous present for wide homes.
-    static_assert(rp::kColdReclaimIdlePresents == 2);
+    // Pure policy checks: 4-present idle threshold protects active scene wide homes without per-present thrash.
+    static_assert(rp::kColdReclaimIdlePresents == 4);
     CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/5));
     CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/4));
-    CHECK(rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/3));
+    CHECK(!rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/2));
+    CHECK(rp::can_evict_soft_wide_home(/*present=*/5, /*last_used_present=*/1));
 
     os::set_write_tracking(true);
     gw::reset_for_testing();
@@ -844,12 +845,14 @@ void test_wave15_wide_home_soft_cap_and_2present_cold_reclaim() {
         }
         CHECK(dev->relocated_storage_dedicated_bytes() == 40u * k4M);
 
-        // Advance only 1 present -> still protected (previous present): 0 reclaimed.
+        // Advance 3 presents -> still protected (< 4 idle presents): 0 reclaimed.
+        dev->on_frame_presented();
+        dev->on_frame_presented();
         dev->on_frame_presented();
         gpu::CommandEncoder reclaim_enc;
         CHECK(dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc) == 0u);
 
-        // Advance 1 more present (total 2 idle presents == kColdReclaimIdlePresents) -> reclaimed down to <= 96 MiB!
+        // Advance 1 more present (total 4 idle presents == kColdReclaimIdlePresents) -> reclaimed down to <= 96 MiB!
         dev->on_frame_presented();
         const size_t reclaimed = dev->reclaim_cold_storage_homes(dev->present_epoch(), reclaim_enc);
         CHECK(reclaimed >= 16u);

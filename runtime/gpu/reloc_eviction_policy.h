@@ -44,9 +44,9 @@ inline constexpr bool can_evict_soft_home(uint64_t present, uint64_t last_used_p
 }
 
 // Effective idle presents before reclaiming cold dedicated storage homes (both wide & non-wide):
-// protects homes used in the current AND previous present while reclaiming genuinely idle homes
-// twice as fast as the legacy 4-present wait.
-inline constexpr uint64_t kColdReclaimIdlePresents = 2;
+// 4 idle presents prevents per-present soft-eviction thrash on active scene buffers while still
+// reclaiming genuinely idle wide homes.
+inline constexpr uint64_t kColdReclaimIdlePresents = 4;
 
 // Wide storage homes count toward total `soft_max_bytes()` enforcement once idle for at least
 // `kColdReclaimIdlePresents` presents (never evicting homes used in the current or previous present).

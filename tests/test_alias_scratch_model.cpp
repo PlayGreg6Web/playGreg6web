@@ -1379,19 +1379,18 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const ReplayPriorityQueues q = build_replay_priority_queues(entries);
         CHECK(q.giant_order.size() == 2 && q.giant_order[0] == 4 && q.giant_order[1] == 7);
         CHECK(q.non_giant_order.size() == 7);
-        // 4 fast (<128 KiB: 64..128 KiB first, then <64 KiB) interleaved with 1 lighting (128..256 KiB):
-        CHECK(q.non_giant_order[0] == 2);                               // 64..128 KiB first
-        CHECK(q.non_giant_order[1] == 0 && q.non_giant_order[2] == 1 && q.non_giant_order[3] == 5);  // <64 KiB next (4 fast batch)
-        CHECK(q.non_giant_order[4] == 3 && q.non_giant_order[5] == 6);  // 128..256 KiB lighting interleaved next!
-        CHECK(q.non_giant_order[6] == 8);                               // 256..512 KiB slow-heavy last!
-        // Worker scaling: scales 2->3 on 8-core, 2->4 on 16-core for large files; preserves 0/1/WARP/cap!
+        // Exact chronological order preserved for all < 512 KiB pipelines:
+        CHECK(q.non_giant_order[0] == 0 && q.non_giant_order[1] == 1 && q.non_giant_order[2] == 2 &&
+              q.non_giant_order[3] == 3 && q.non_giant_order[4] == 5 && q.non_giant_order[5] == 6 &&
+              q.non_giant_order[6] == 8);
+        // Worker count stays bounded to requested (default 2) clamped by gate_cap:
         CHECK(effective_replay_worker_count(0, 16, 6, 4000, false) == 0);
         CHECK(effective_replay_worker_count(1, 16, 6, 4000, false) == 1);
-        CHECK(effective_replay_worker_count(2, 16, 6, 100, false) == 2);   // small test file untouched
-        CHECK(effective_replay_worker_count(2, 16, 6, 4000, true) == 2);   // WARP untouched
-        CHECK(effective_replay_worker_count(2, 8, 6, 4000, false) == 3);
-        CHECK(effective_replay_worker_count(2, 16, 6, 4000, false) == 4);
-        CHECK(effective_replay_worker_count(2, 16, 2, 4000, false) == 2);  // clamped by gate_cap
+        CHECK(effective_replay_worker_count(2, 16, 6, 100, false) == 2);
+        CHECK(effective_replay_worker_count(2, 16, 6, 4000, true) == 2);
+        CHECK(effective_replay_worker_count(2, 8, 6, 4000, false) == 2);
+        CHECK(effective_replay_worker_count(2, 16, 6, 4000, false) == 2);
+        CHECK(effective_replay_worker_count(3, 16, 2, 4000, false) == 2);  // clamped by gate_cap
     }
 
     // 6. Wave 15 deferred lighting & GI anti-starvation + Track E warm-cache unblocks:

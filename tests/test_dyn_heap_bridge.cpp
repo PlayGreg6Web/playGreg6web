@@ -801,7 +801,7 @@ fn fs_main(in: FragIn) -> FragOut {
 
 void test_texture_budget_native_vs_browser_defaults() {
     CHECK(kDefaultMaxTextureBudgetBytes == (768ull << 20));
-    CHECK(kDefaultNativeMaxTextureBudgetBytes == (1536ull << 20));
+    CHECK(kDefaultNativeMaxTextureBudgetBytes == (2560ull << 20));
 
     const auto browser_def = resolve_texture_budget(0, nullptr, 0);
     CHECK(browser_def.bytes == (768ull << 20) && std::string(browser_def.source) == "default");
@@ -810,25 +810,25 @@ void test_texture_budget_native_vs_browser_defaults() {
     CHECK(browser_vram.bytes == (768ull << 20) && std::string(browser_vram.source) == "vram");
 
     const auto native_16g = resolve_texture_budget(0, nullptr, 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
-    CHECK(native_16g.bytes == (1536ull << 20) && std::string(native_16g.source) == "vram");
+    CHECK(native_16g.bytes == (2560ull << 20) && std::string(native_16g.source) == "vram");
 
     const auto native_2g = resolve_texture_budget(0, nullptr, 2ull << 30, kDefaultNativeMaxTextureBudgetBytes);
     CHECK(native_2g.bytes == (2ull << 30) / 10u * 6u && std::string(native_2g.source) == "vram");
 
     const auto native_unknown = resolve_texture_budget(0, nullptr, 0, kDefaultNativeMaxTextureBudgetBytes);
-    CHECK(native_unknown.bytes == (1536ull << 20) && std::string(native_unknown.source) == "default");
+    CHECK(native_unknown.bytes == (2560ull << 20) && std::string(native_unknown.source) == "default");
 
     const auto native_cli = resolve_texture_budget(4096, "cli", 16ull << 30, kDefaultNativeMaxTextureBudgetBytes);
     CHECK(native_cli.bytes == (4096ull << 20) && std::string(native_cli.source) == "cli");
 
-    // Lossless cold-texture LRU reclaim under 1.5 GiB native ceiling: triggers at 80% (~1228 MiB)
-    // toward 68% (~1044 MiB) with ZERO mip capping (current_cap() == 0) while protecting active frames.
+    // Lossless cold-texture LRU reclaim under 2.5 GiB native ceiling: triggers at 80% (~2048 MiB)
+    // toward 68% (~1740 MiB) with ZERO mip capping (current_cap() == 0) while protecting active frames.
     TextureBudget tb;
     tb.set_budget_bytes(kDefaultNativeMaxTextureBudgetBytes);
-    tb.register_texture(1, 700ull << 20, /*frame=*/1, /*pinned=*/true, /*evictable=*/false);
-    tb.register_texture(2, 600ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
-    tb.register_texture(3, 300ull << 20, /*frame=*/4, /*pinned=*/false, /*evictable=*/true);
-    tb.note_created(1600ull << 20);
+    tb.register_texture(1, 1200ull << 20, /*frame=*/1, /*pinned=*/true, /*evictable=*/false);
+    tb.register_texture(2, 900ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    tb.register_texture(3, 500ull << 20, /*frame=*/4, /*pinned=*/false, /*evictable=*/true);
+    tb.note_created(2600ull << 20);
     CHECK(tb.current_cap() == 0u);  // strictly lossless: zero mip capping!
     CHECK(tb.bytes_to_reclaim() > 0u);
     const auto cands = tb.select_eviction_candidates(/*current_frame=*/5);

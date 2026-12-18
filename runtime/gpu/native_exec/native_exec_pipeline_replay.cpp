@@ -11,8 +11,8 @@ namespace {
 // Tint ASTs (2.67+ GiB) or retained pipelines (7+ GiB) in host RAM while prewarm/dyn_heap run.
 // Retain up to 512 pipelines per kind with heavy-first protection so >= 128 KiB lighting/GI
 // pipelines built first are never evicted by trailing small/UI pipelines before gameplay starts.
-constexpr size_t kReplayModuleLruMaxCount = 16;
-constexpr uint64_t kReplayModuleLruMaxWgslBytes = uint64_t{4} << 20;
+constexpr size_t kReplayModuleLruMaxCount = 32;
+constexpr uint64_t kReplayModuleLruMaxWgslBytes = uint64_t{8} << 20;
 constexpr uint64_t kReplayModuleLruMaxSingleBytes = uint64_t{2} << 20;
 constexpr size_t kReplayLayoutCacheMaxCount = 256;
 constexpr size_t kReplayRetainedPipeCap = 512;
