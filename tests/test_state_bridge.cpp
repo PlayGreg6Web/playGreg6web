@@ -10510,15 +10510,17 @@ void test_st_spill_group3_compositions_and_packets() {
     device.register_buffer(kBufInd, 0x600000ull, 64u);
 
     // Populate UAV descriptors in heap slots 0..3 and CBV in slot 6.
-    auto add_uav = [&](uint32_t tex, uint32_t slot, d3d::ViewDimension dim, pso::DxgiFormat fmt, uint32_t mip) {
-        d3d::ViewDesc vd{}; vd.dimension = dim; vd.format = static_cast<uint32_t>(fmt);
-        vd.first_mip = mip; vd.mip_levels = 1;
-        CHECK(heaps.create_unordered_access_view(tex, 0, &vd, uav_heap->cpu_handle(slot)) == d3d::Status::Ok);
+    struct UavInit { uint32_t tex, slot, dim; pso::DxgiFormat fmt; uint32_t mip; };
+    const UavInit uav_inits[] = {
+        {kTex2d, 0, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM, 1},
+        {kTex3d, 1, d3d::ViewDimension::Texture3D, pso::DxgiFormat::R32_UINT, 0},
+        {kTexLarge, 2, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM, 0},
+        {kTexSrgb, 3, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM_SRGB, 0},
     };
-    add_uav(kTex2d, 0, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM, 1);
-    add_uav(kTex3d, 1, d3d::ViewDimension::Texture3D, pso::DxgiFormat::R32_UINT, 0);
-    add_uav(kTexLarge, 2, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM, 0);
-    add_uav(kTexSrgb, 3, d3d::ViewDimension::Texture2D, pso::DxgiFormat::R8G8B8A8_UNORM_SRGB, 0);
+    for (const UavInit& ui : uav_inits) {
+        d3d::ViewDesc vd{}; vd.dimension = ui.dim; vd.format = static_cast<uint32_t>(ui.fmt); vd.first_mip = ui.mip; vd.mip_levels = 1;
+        CHECK(heaps.create_unordered_access_view(ui.tex, 0, &vd, uav_heap->cpu_handle(ui.slot)) == d3d::Status::Ok);
+    }
     d3d::ConstantBufferViewDesc cbv0{0x500000ull, 256u};
     CHECK(heaps.create_constant_buffer_view(&cbv0, uav_heap->cpu_handle(6)) == d3d::Status::Ok);
 
@@ -11135,7 +11137,7 @@ void test_w14_root_phase_cbv_and_heap_indexed_ro_buffer() {
         d3d::DescriptorRangeDesc r_cbv{}; r_cbv.range_type = d3d::DescriptorRangeType::Cbv; r_cbv.num_descriptors = 32;
         p_tbl.ranges = {r_cbv};
         d3d::RootParameterDesc p_rc{}; p_rc.parameter_type = d3d::RootParameterType::Constants32Bit;
-        p_rc.shader_register = 1; p_rc.num_32bit_values = 4;
+        p_rc.shader_register = 32; p_rc.num_32bit_values = 4;
         crs.parameters = {p_tbl, p_rc};
         d3d::RootSignature csig; CHECK(d3d::RootSignature::build(crs, &csig).ok());
 
@@ -11160,7 +11162,7 @@ void test_w14_root_phase_cbv_and_heap_indexed_ro_buffer() {
         ro_layout.ro_pack = true; ro_layout.ro_pack_visibility = GpuShaderStageBits::Compute;
         bridge::LayoutBinding ro_rc{}; ro_rc.entry = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
                                                                   static_cast<uint8_t>(GpuBufferBindingType::Uniform));
-        ro_rc.join = join(0, d3d::DescriptorRangeType::Cbv, 1, true); ro_rc.join.root_constants_dword_offset = 3u;
+        ro_rc.join = join(0, d3d::DescriptorRangeType::Cbv, 32, true); ro_rc.join.root_constants_dword_offset = 3u;
         ro_layout.ro_pack_entries.push_back(ro_rc);
         device.register_shader_module(kCsRo, 22); device.register_pipeline_layout(kCsRo, 0, ro_layout);
         auto ro_pso = device.create_compute_pipeline_state({0, kCsRo}, &csig);

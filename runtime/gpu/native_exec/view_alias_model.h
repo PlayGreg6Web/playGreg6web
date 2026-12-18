@@ -769,6 +769,9 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
     // Shadowing, address-of, and atomic-load syntax safety pass across all tokens.
     int paren_depth = 0;
     bool in_fn_params = false;
+    bool in_struct_body = false;
+    int struct_brace_depth = 0;
+    std::unordered_set<size_t> struct_field_toks;
     for (size_t t = 0; t < nt; ++t) {
         const std::string_view sv = tok_sv(t);
         if (tok_is(t, "fn")) {
@@ -776,6 +779,16 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
             if (t + 2 < nt && tok_is(t + 2, "(")) {
                 in_fn_params = true;
                 paren_depth = 0;
+            }
+        } else if (tok_is(t, "struct") && t + 2 < nt && tok_is(t + 2, "{")) {
+            in_struct_body = true;
+            struct_brace_depth = 0;
+        }
+        if (in_struct_body) {
+            if (sv == "{") ++struct_brace_depth;
+            else if (sv == "}") {
+                if (struct_brace_depth > 0) --struct_brace_depth;
+                if (struct_brace_depth == 0) in_struct_body = false;
             }
         }
         if (sv == "(") { ++paren_depth; }
@@ -788,6 +801,10 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
         if (!protected_names.count(id)) continue;
         if (decl_name_toks.count(t)) continue;
         if (t > 0 && tok_is(t - 1, ".")) continue;  // struct/vector member access, not storage var
+        if (in_struct_body && struct_brace_depth == 1 && t + 1 < nt && tok_is(t + 1, ":")) {
+            struct_field_toks.insert(t);
+            continue;  // struct member declaration, not a storage variable use
+        }
         // Reject shadowing by another declaration.
         if (t > 0) {
             const std::string_view prev = tok_sv(t - 1);
@@ -857,6 +874,7 @@ inline WgslAliasRewriteResult rewrite_wgsl_alias_merge(std::string_view src,
     for (size_t t = 0; t < nt; ++t) {
         if (toks[t].kind != detail::WgslTokKind::Ident) continue;
         if (in_removed(toks[t].start)) continue;
+        if (struct_field_toks.count(t)) continue;
         if (t > 0 && tok_is(t - 1, ".")) continue;  // never rewrite struct/vector member accesses
         const auto rit = rename_map.find(std::string(tok_sv(t)));
         if (rit == rename_map.end()) continue;
