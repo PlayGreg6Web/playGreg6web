@@ -2758,8 +2758,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         }
     }
     const bool over_count = address_textures_.size() >= kMaxAddressTextures;
-    const bool over_bytes =
-        !defer_this && chain_bytes != 0u && address_texture_resident_bytes_ + chain_bytes > kMaxAddressTextureBytes;
+    const bool over_bytes = !defer_this && chain_bytes != 0u && address_texture_bytes_stuck_epoch_ != cur_frame &&
+                            address_texture_resident_bytes_ + chain_bytes > kMaxAddressTextureBytes;
     if (over_count || over_bytes) {
         // Drop least recently used entries in one pass (count cap or 512 MiB resident byte cap).
         struct Candidate {
@@ -2815,7 +2815,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         victim_ids.reserve(max_evict);
         for (size_t v = 0; v < max_evict; ++v) {
             if (!over_count) {
-                if (address_texture_resident_bytes_ + chain_bytes <= kMaxAddressTextureBytes) break;
+                if (address_texture_resident_bytes_ + chain_bytes <= kAddressTextureBytesLowWater) break;
                 if (candidates[v].in_frame || !candidates[v].resident || candidates[v].pending) break;
             }
             const auto oldest = candidates[v].it;
@@ -2835,6 +2835,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             victims.push_back(victim);
             victim_ids.push_back(victim.id);
         }
+        if (!over_count && victim_ids.empty()) address_texture_bytes_stuck_epoch_ = cur_frame;
         if (!victim_ids.empty()) {
             bridge_->unregister_resources(victim_ids);
             std::vector<uint32_t> cancel_ids;
