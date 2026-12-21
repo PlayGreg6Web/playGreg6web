@@ -38,6 +38,13 @@ std::atomic<uint64_t> g_counters[static_cast<size_t>(HostCounter::kCount)] = {};
 
 std::mutex g_mutex;  // the tracker and the compile footprint
 std::mutex g_sample_mutex;  // one sample at a time (the mimalloc text buffer is shared)
+// The latest non-deep sample: host_memory_sample_periodic (the executor's pump thread) reuses one younger than
+// kPeriodicReuseMs instead of walking the address space again (the parity sampler takes one every second, and a walk of
+// a ~20 GiB process takes hundreds of ms on the pump, or waits that long on g_sample_mutex).
+constexpr uint64_t kPeriodicReuseMs = 2000;
+std::mutex g_last_mutex;
+HostMemorySample g_last_sample;
+bool g_have_last_sample = false;
 std::atomic<bool> g_burst_open{false};  // g_compile.is_open(), readable without the lock
 HostMemoryPeak g_peak;
 CompileFootprint g_compile;
@@ -803,11 +810,25 @@ HostMemorySample host_memory_sample(bool deep) {
     s.cost_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::steady_clock::now() - cost_t0)
                                           .count());
+    if (!deep) {
+        std::lock_guard<std::mutex> lock(g_last_mutex);
+        g_last_sample = s;
+        g_have_last_sample = true;
+    }
     return s;
 }
 
 void host_memory_sample_periodic() {
-    const HostMemorySample s = host_memory_sample(false);
+    HostMemorySample s;
+    bool reused = false;
+    {
+        std::lock_guard<std::mutex> lock(g_last_mutex);
+        if (g_have_last_sample && now_ms() - g_last_sample.t_ms < kPeriodicReuseMs) {
+            s = g_last_sample;
+            reused = true;
+        }
+    }
+    if (!reused) s = host_memory_sample(false);
     bool should_collect = false;
     bool take_deep = false;
     {
