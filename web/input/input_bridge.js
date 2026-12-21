@@ -352,87 +352,77 @@ export const CHROME_LEGAL_TERMS_SCROLL_HOLD_MS = 8500;
 export const CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS = 7500;
 export const CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS = 70000;
 
-export const CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS = Object.freeze([
-  // Stage 1 (Primary pass, 0..25420 ms): fresh (0, 0) -> full 8.5 s scroll + A on Row 0 (Privacy Policy) ->
-  // full 8.5 s scroll + A on Row 1 (Terms of Service) -> Row 2 (Confirm >) A + safe Row 2 Down clamp + A retry.
-  Object.freeze({ offsetMs: 0, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 450, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 900, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 1350, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 1800, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 2250, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({
-    offsetMs: 2700,
-    holdMs: CHROME_LEGAL_TERMS_SCROLL_HOLD_MS,
-    sticks: Object.freeze({ ry: -1.0 }),
-  }),
-  Object.freeze({ offsetMs: 11600, holdMs: 220, button: INPUT_BUTTONS.A }),
-  Object.freeze({ offsetMs: 12400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({
-    offsetMs: 13000,
-    holdMs: CHROME_LEGAL_TERMS_SCROLL_HOLD_MS,
-    sticks: Object.freeze({ ry: -1.0 }),
-  }),
-  Object.freeze({ offsetMs: 21900, holdMs: 220, button: INPUT_BUTTONS.A }),
-  Object.freeze({ offsetMs: 22700, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({ offsetMs: 23500, holdMs: 220, button: INPUT_BUTTONS.A }),
-  Object.freeze({ offsetMs: 24500, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({ offsetMs: 25200, holdMs: 220, button: INPUT_BUTTONS.A }),
+// The menus scroll a fixed distance per frame, so the hold a full scroll needs grows as the frame rate
+// drops: ~5.8 s at 45-60 FPS, ~14 s at the ~21-26 FPS of the current Chrome menus (#3404), where an 8.5 s
+// hold leaves Terms of Service short of the bottom, its checkbox stays off and Confirm > stays disabled.
+// Over-scrolling is harmless (the document stops at the bottom). 20 s covers down to ~17 FPS.
+export const CHROME_LEGAL_TERMS_SLOW_SCROLL_HOLD_MS = 20000;
 
-  // Stage 2 (Gray-code recovery A, 26400..39420 ms): Row 0 ONLY + full 7.5 s scroll -> Confirm >.
+// The 4-stage sequence for a given Stage 1 / recovery scroll hold; every other gap is fixed, so the
+// stages only move later when the holds grow.
+function buildLegalTermsFullScrollAcceptOffsets(scrollHoldMs, recoveryScrollHoldMs) {
+  const offsets = [];
+  const press = (offsetMs, button, holdMs = CHROME_MENU_FLOW_4_HOLD_MS) => {
+    offsets.push(Object.freeze({ offsetMs, holdMs, button }));
+  };
+  const scroll = (offsetMs, holdMs) => {
+    offsets.push(Object.freeze({ offsetMs, holdMs, sticks: Object.freeze({ ry: -1.0 }) }));
+    return offsetMs + holdMs + 400;  // the A that toggles the scrolled row
+  };
+  const upToRow0 = (base) => {
+    for (let i = 0; i < 6; i++) press(base + i * 450, INPUT_BUTTONS.DPAD_UP);
+  };
+  // Stage 1 (primary pass): fresh (0, 0) -> full scroll + A on Row 0 (Privacy Policy) -> full scroll + A
+  // on Row 1 (Terms of Service) -> Row 2 (Confirm >) A + safe Row 2 Down clamp + A retry.
+  upToRow0(0);
+  let a = scroll(2700, scrollHoldMs);
+  press(a, INPUT_BUTTONS.A, 220);
+  press(a + 800, INPUT_BUTTONS.DPAD_DOWN);
+  a = scroll(a + 1400, scrollHoldMs);
+  press(a, INPUT_BUTTONS.A, 220);
+  press(a + 800, INPUT_BUTTONS.DPAD_DOWN);
+  press(a + 1600, INPUT_BUTTONS.A, 220);
+  press(a + 2600, INPUT_BUTTONS.DPAD_DOWN);
+  press(a + 3300, INPUT_BUTTONS.A, 220);
+  // Stage 2 (Gray-code recovery A): Row 0 ONLY + full scroll -> Confirm >.
   // Resolves initial (1, 0) [now (0, 1) after Stage 1] -> (1, 1) -> Confirm >.
-  Object.freeze({ offsetMs: 26400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 26850, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 27300, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 27750, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 28200, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 28650, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({
-    offsetMs: 29100,
-    holdMs: CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS,
-    sticks: Object.freeze({ ry: -1.0 }),
-  }),
-  Object.freeze({ offsetMs: 37000, holdMs: 220, button: INPUT_BUTTONS.A }),
-  Object.freeze({ offsetMs: 37800, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({ offsetMs: 38400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({ offsetMs: 39200, holdMs: 220, button: INPUT_BUTTONS.A }),
-
-  // Stage 3 (Gray-code recovery B, 40400..53420 ms): Row 1 ONLY + full 7.5 s scroll -> Confirm >.
+  let base = a + 4500;
+  upToRow0(base);
+  a = scroll(base + 2700, recoveryScrollHoldMs);
+  press(a, INPUT_BUTTONS.A, 220);
+  press(a + 800, INPUT_BUTTONS.DPAD_DOWN);
+  press(a + 1400, INPUT_BUTTONS.DPAD_DOWN);
+  press(a + 2200, INPUT_BUTTONS.A, 220);
+  // Stage 3 (Gray-code recovery B): Row 1 ONLY + full scroll -> Confirm >.
   // Resolves initial (1, 1) [now (1, 0) after Stages 1-2] -> (1, 1) -> Confirm >.
-  Object.freeze({ offsetMs: 40400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 40850, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 41300, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 41750, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 42200, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 42650, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 43100, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({
-    offsetMs: 43700,
-    holdMs: CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS,
-    sticks: Object.freeze({ ry: -1.0 }),
-  }),
-  Object.freeze({ offsetMs: 51600, holdMs: 220, button: INPUT_BUTTONS.A }),
-  Object.freeze({ offsetMs: 52400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({ offsetMs: 53200, holdMs: 220, button: INPUT_BUTTONS.A }),
-
-  // Stage 4 (Gray-code recovery C, 54400..67420 ms): Row 0 ONLY + full 7.5 s scroll -> Confirm >.
+  base = a + 3400;
+  upToRow0(base);
+  press(base + 2700, INPUT_BUTTONS.DPAD_DOWN);
+  a = scroll(base + 3300, recoveryScrollHoldMs);
+  press(a, INPUT_BUTTONS.A, 220);
+  press(a + 800, INPUT_BUTTONS.DPAD_DOWN);
+  press(a + 1600, INPUT_BUTTONS.A, 220);
+  // Stage 4 (Gray-code recovery C): Row 0 ONLY + full scroll -> Confirm >.
   // Resolves initial (0, 1) [now (0, 1) after Stages 1-3] -> (1, 1) -> Confirm >.
-  Object.freeze({ offsetMs: 54400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 54850, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 55300, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 55750, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 56200, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({ offsetMs: 56650, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
-  Object.freeze({
-    offsetMs: 57100,
-    holdMs: CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS,
-    sticks: Object.freeze({ ry: -1.0 }),
-  }),
-  Object.freeze({ offsetMs: 65000, holdMs: 220, button: INPUT_BUTTONS.A }),
-  Object.freeze({ offsetMs: 65800, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({ offsetMs: 66400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
-  Object.freeze({ offsetMs: 67200, holdMs: 220, button: INPUT_BUTTONS.A }),
-]);
+  base = a + 2800;
+  upToRow0(base);
+  a = scroll(base + 2700, recoveryScrollHoldMs);
+  press(a, INPUT_BUTTONS.A, 220);
+  press(a + 800, INPUT_BUTTONS.DPAD_DOWN);
+  press(a + 1400, INPUT_BUTTONS.DPAD_DOWN);
+  press(a + 2200, INPUT_BUTTONS.A, 220);
+  return Object.freeze(offsets);
+}
+
+export const CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS = buildLegalTermsFullScrollAcceptOffsets(
+  CHROME_LEGAL_TERMS_SCROLL_HOLD_MS,
+  CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS
+);
+// chrome-to-ingame's single pass, sized for the slow menus (ends at 127920 ms instead of 67420 ms).
+export const CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS = buildLegalTermsFullScrollAcceptOffsets(
+  CHROME_LEGAL_TERMS_SLOW_SCROLL_HOLD_MS,
+  CHROME_LEGAL_TERMS_SLOW_SCROLL_HOLD_MS
+);
 
 function expandOffsetCycle(events, baseMs, offsets) {
   for (let i = 0; i < offsets.length; i++) {
@@ -542,20 +532,21 @@ function buildChromeToIngameEvents() {
   for (let round = 0; round < 9; round++) {
     expandOffsetCycle(events, 80000 + round * 14000, CHROME_MENU_FLOW_4_CYCLE_OFFSETS);
   }
-  // Phase 3 (210s..277.42s): Single 4-stage full-scroll + Gray-code CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS
-  // pass (8.5 s ry: -1.0 full scroll on Privacy Policy & Terms of Service + safe Row-2 Confirm > retry +
-  // parity-breaking single-row recovery stages) so every initial checkbox state advances cleanly past
-  // "Confirm >" into Loading Screen -> Main Menu without partial-scroll stalls or repeat-loop toggle-off.
-  expandOffsetCycle(events, 210000, CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS);
-  // Phase 4a (280s..340s): Main Menu -> Story Mode / New Game selection (spaced A every 4000 ms,
-  // holdMs: 220, 16 presses: 280000..340000 ms, never pressing B).
-  for (let atMs = 280000; atMs <= 340000; atMs += 4000) {
+  // Phase 3 (210s..337.92s): Single 4-stage full-scroll + Gray-code CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS
+  // pass (20 s ry: -1.0 full scroll on Privacy Policy & Terms of Service, enough for the ~21-26 FPS menus,
+  // + safe Row-2 Confirm > retry + parity-breaking single-row recovery stages) so every initial checkbox
+  // state advances cleanly past "Confirm >" into Loading Screen -> Main Menu without partial-scroll stalls
+  // or repeat-loop toggle-off.
+  expandOffsetCycle(events, 210000, CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS);
+  // Phase 4a (342s..402s): Main Menu -> Story Mode / New Game selection (spaced A every 4000 ms,
+  // holdMs: 220, 16 presses: 342000..402000 ms, never pressing B).
+  for (let atMs = 342000; atMs <= 402000; atMs += 4000) {
     events.push(Object.freeze({ atMs, holdMs: 220, button: INPUT_BUTTONS.A }));
   }
-  // Phase 4b (346s..420s): Gentle in-game movement & camera look sweeps interspersed with brief
-  // A confirms (completes cleanly at 418220 ms <= 420000 ms with all inputs released; never B).
+  // Phase 4b (408s..482s): Gentle in-game movement & camera look sweeps interspersed with brief
+  // A confirms (completes cleanly at 480220 ms <= 482000 ms with all inputs released; never B).
   for (let block = 0; block < 4; block++) {
-    const base = 346000 + block * 18000;
+    const base = 408000 + block * 18000;
     const strafeSign = block % 2 === 0 ? 1 : -1;
     events.push(Object.freeze({ atMs: base, holdMs: 220, button: INPUT_BUTTONS.A }));
     events.push(
@@ -588,7 +579,7 @@ function buildChromeToIngameEvents() {
     );
     events.push(Object.freeze({ atMs: base + 14000, holdMs: 220, button: INPUT_BUTTONS.A }));
   }
-  events.push(Object.freeze({ atMs: 418000, holdMs: 220, button: INPUT_BUTTONS.A }));
+  events.push(Object.freeze({ atMs: 480000, holdMs: 220, button: INPUT_BUTTONS.A }));
   return Object.freeze(events);
 }
 
@@ -675,10 +666,10 @@ function buildChromeMenuFlow2Events() {
 //   before warm LEGAL NOTICES so plain A never opens Row 0 Copyright) -> LEGAL NOTICES "Next >"
 //   (Phase 2: 9 rounds of 14 s _menu_cycle from 80000 ms through 206000 ms covering both warm and cold
 //   boots) -> ROCKSTAR GAMES LEGAL TERMS & POLICIES 2-checkbox + "Confirm >" accept (Phase 3: 4-stage
-//   full-scroll Gray-code CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS from 210000 ms through 277420 ms)
+//   full-scroll Gray-code CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS from 210000 ms through 337920 ms)
 //   -> Main Menu / Story Mode selection & gentle in-game movement/camera probes (Phase 4: spaced A every
-//   4000 ms through 340000 ms, then A + left-stick forward / right-stick look sweeps through 420000 ms;
-//   bounded, never B).
+//   4000 ms from 342000 ms through 402000 ms, then A + left-stick forward / right-stick look sweeps through
+//   482000 ms; bounded, never B).
 export const INPUT_SCRIPT_PRESETS = Object.freeze({
   'start-screen': Object.freeze({
     name: 'start-screen',

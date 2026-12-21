@@ -413,8 +413,8 @@ test('hardened chrome-to-ingame avoids Copyright Row 0 trap on warm boots (~80-1
   // Cold boot (~150s LEGAL NOTICES) still covered by Phase 2 round 5!
   assert.equal(player.sampleAt(150000).buttonsMask, INPUT_BUTTONS.DPAD_UP);
   assert.equal(player.sampleAt(156500).buttonsMask, INPUT_BUTTONS.A);
-  // Legal Terms scroll + checkboxes + Confirm > (210s..274s), Main Menu (280s..340s), In-Game (346s..418s).
+  // Legal Terms scroll + checkboxes + Confirm > (210s..338s), Main Menu (342s..402s), In-Game (408s..480s).
   assert.ok(player.sampleAt(212700).sticks.ry < -0.9);
-  assert.equal(player.sampleAt(280000).buttonsMask, INPUT_BUTTONS.A);
-  assert.ok(player.sampleAt(348500).sticks.ly > 0.8);
+  assert.equal(player.sampleAt(342000).buttonsMask, INPUT_BUTTONS.A);
+  assert.ok(player.sampleAt(410500).sticks.ly > 0.8);
 });

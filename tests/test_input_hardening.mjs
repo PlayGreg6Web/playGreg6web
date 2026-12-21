@@ -447,19 +447,19 @@ test('chrome-to-ingame drives SAB cleanly from FIRST_VISIBLE_FRAME through Bink/
   approxEqual(dv.getFloat32(INPUT_OFFSETS.RIGHT_STICK_Y, true), -1.0);
   assert.equal(dv.getUint32(INPUT_OFFSETS.SEQ, true) & 1, 0);
 
-  // 4) Phase 4a Main Menu A confirm at +280s (t = 320000 ms).
-  clock.advanceTo(320000);
+  // 4) Phase 4a Main Menu A confirm at +342s (t = 382000 ms).
+  clock.advanceTo(382000);
   assert.equal(dv.getUint32(INPUT_OFFSETS.BUTTONS, true), INPUT_BUTTONS.A);
 
-  // 5) Phase 4b 3D world forward walk + right-stick camera look sweep (+348.5s, +351.5s).
-  clock.advanceTo(388500);
+  // 5) Phase 4b 3D world forward walk + right-stick camera look sweep (+410.5s, +413.5s).
+  clock.advanceTo(450500);
   approxEqual(dv.getFloat32(INPUT_OFFSETS.LEFT_STICK_Y, true), 0.85);
-  clock.advanceTo(391500);
+  clock.advanceTo(453500);
   approxEqual(dv.getFloat32(INPUT_OFFSETS.RIGHT_STICK_X, true), 0.7);
   approxEqual(dv.getFloat32(INPUT_OFFSETS.RIGHT_STICK_Y, true), 0.15);
 
-  // 6) Clean completion after 418.22s (t = 459000 ms) with all inputs zeroed and zero pending timers.
-  clock.advanceTo(459000);
+  // 6) Clean completion after 480.22s (t = 521000 ms) with all inputs zeroed and zero pending timers.
+  clock.advanceTo(521000);
   assert.equal(bridge.getScriptState().active, false);
   assert.equal(dv.getUint32(INPUT_OFFSETS.BUTTONS, true), 0);
   assert.equal(dv.getFloat32(INPUT_OFFSETS.LEFT_STICK_Y, true), 0);
@@ -469,7 +469,7 @@ test('chrome-to-ingame drives SAB cleanly from FIRST_VISIBLE_FRAME through Bink/
 
   // Verify ScriptedInputPlayer never presses B anywhere in chrome-to-ingame.
   const player = new ScriptedInputPlayer('chrome-to-ingame');
-  for (let t = 0; t <= 420000; t += 100) {
+  for (let t = 0; t <= 482000; t += 100) {
     assert.equal(player.sampleAt(t).buttonsMask & INPUT_BUTTONS.B, 0);
   }
 
