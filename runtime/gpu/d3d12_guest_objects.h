@@ -1027,6 +1027,9 @@ public:
     static constexpr size_t kMaxAddressTextures = 4096;
     static constexpr size_t kAddressTextureEvictBatch = 64;
     static constexpr uint64_t kMaxAddressTextureBytes = uint64_t{512u} << 20;
+    // Over the byte cap, evict down to this mark in one scan (evicting just enough for one texture cost a
+    // full victim scan per new texture: world-load stalls past the title's 30 s hang watchdog, #3404).
+    static constexpr uint64_t kAddressTextureBytesLowWater = kMaxAddressTextureBytes - (kMaxAddressTextureBytes >> 3);
     size_t address_texture_count() const;
     uint64_t address_texture_resident_bytes() const;
     // Storage buffer views at unaligned offsets or address-only GPU VAs (G51): the bytes at [va, va + size)
@@ -1756,6 +1759,8 @@ private:
     std::unordered_map<AddressTextureKey, AddressTextureEntry, AddressTextureKeyHash> address_textures_;
     std::unordered_map<uint32_t, AddressTextureKey> address_texture_keys_;  // by id, as address_textures_
     uint64_t address_texture_tick_ = 0, address_texture_resident_bytes_ = 0;  // under address_textures_mutex_
+    // Present epoch whose byte-cap scan found nothing evictable: no rescan until the next present.
+    uint64_t address_texture_bytes_stuck_epoch_ = UINT64_MAX;  // under address_textures_mutex_
     // Key hashes of address textures dropped by the LRU (under address_textures_mutex_; cleared when
     // large): a later miss on one of them counts as a re-creation (small_texture_pool stats).
     std::unordered_set<uint64_t> evicted_address_keys_;

@@ -1276,13 +1276,24 @@ void test_wave14_address_texture_cache_cap_and_cold_storage_reclaim() {
         // 512 MiB resident address-texture byte cap: insert 72 x 8 MiB (576 MiB > 512 MiB) non-deferred
         // textures across presents and verify resident bytes stay strictly <= kMaxAddressTextureBytes.
         constexpr uint64_t kBigBase = dg::Device::kFakeGpuVaBase + 0x20000000ull;
+        uint64_t prev_resident = dev->address_texture_resident_bytes();
+        uint32_t evicting_inserts = 0;
         for (uint32_t i = 0; i < 72u; ++i) {
             dev->on_frame_presented();
             const uint32_t id = dev->ensure_address_texture(kBigBase + uint64_t{i} * 0x1000000ull, 28u, 1024u, 2048u,
                                                             1u, 1u, 0u, GpuTextureDimension::Dim2D, false, false);
             CHECK(id != 0u);
-            CHECK(dev->address_texture_resident_bytes() <= dg::Device::kMaxAddressTextureBytes);
+            const uint64_t resident = dev->address_texture_resident_bytes();
+            CHECK(resident <= dg::Device::kMaxAddressTextureBytes);
+            // An insert that evicts goes down to the low-water mark in one scan, not just enough for
+            // itself (which made every later insert pay a full victim scan).
+            if (resident < prev_resident) {
+                ++evicting_inserts;
+                CHECK(resident <= dg::Device::kAddressTextureBytesLowWater);
+            }
+            prev_resident = resident;
         }
+        CHECK(evicting_inserts == 1u);
     }
 
     com::reset_com_bridge();
