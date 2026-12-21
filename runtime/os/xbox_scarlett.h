@@ -419,6 +419,8 @@ struct XMemMemorySummary {
     uint64_t resident_page_bytes = 0;      // page_size summed over the three backed groups
     uint64_t store_bytes = 0;              // ... of which the parked stores
     uint64_t owned_block_bytes = 0;        // guest heap blocks created for XMemMapPhysicalPages(null)
+    uint64_t zero_page_reads = 0;          // #3423: reads of never-written pages, answered without a store
+    uint64_t zero_stores_dropped = 0;      // #3423: all-zero stores dropped as their page left its windows
 };
 XMemMemorySummary xmem_memory_summary();
 // #2419: the compact slabs (homes of compacted physical pages) for the browser's linear-memory map.

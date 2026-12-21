@@ -3739,6 +3739,8 @@ std::string build_report() {
         mb.xmem_pages_store = xm.store_bytes;
         mb.xmem_pages_unbacked = xm.pages_unbacked;
         mb.xmem_owned_blocks = xm.owned_block_bytes;
+        mb.xmem_zero_page_reads = xm.zero_page_reads;
+        mb.xmem_zero_stores_dropped = xm.zero_stores_dropped;
         if (const auto device = gpu::d3d12_xs_exports::current_device()) {
             const gpu::d3d12_guest::DeviceStats ds = device->stats();
             mb.shadow_covered = ds.shadow_bytes;

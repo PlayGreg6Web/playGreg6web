@@ -338,6 +338,10 @@ struct XMemState {
     uint64_t last_retired_frame_sweep_epoch = 0;
     uint64_t last_retired_frame_sweep_us = 0;
     uint64_t retired_stores_reclaimed = 0;
+    // #3423: reads of never-written physical pages answered with zeros (no store made for them),
+    // and all-zero stores dropped when their page left its last window slot.
+    uint64_t zero_page_reads = 0;
+    uint64_t zero_stores_dropped = 0;
     uint64_t retired_stores_since_segment_reclaim = 0;
     uint64_t retired_forced = 0;  // reused before every reader passed them (reclaim_forced_locked)
     // Over the compact-slab reclaim threshold (reclaim_over_limit_locked): slabs grown past it
@@ -602,6 +606,24 @@ void retire_store_locked(XMemState& st, uint64_t store_va, uint64_t source_slot)
     }
     ++st.retire_epoch;
     st.retired_stores.push_back({store_va, source_slot, st.retire_epoch, steady_microseconds(), 0});
+}
+
+// #3423: `page` just left its last window slot. If its bytes are an all-zero store (it was mapped
+// for the CPU but never written there, e.g. a buffer only the GPU fills), the store goes: the page
+// reads as zero again, like a page nobody touched, and gets a fresh store if it is mapped again.
+// Retired rather than freed, so a reader that still holds the slot's old host pointer keeps reading
+// zeros until it passed (collect_reclaimable_retired_stores_locked).
+void drop_zero_store_locked(XMemState& st, PhysicalPage& page, uint64_t slot) {
+    if (!page.window_slots.empty() || page.home_va != 0 || page.store_va == 0 || page.view != nullptr) {
+        return;
+    }
+    if (!xmem_lazy::is_all_zero_or_unmaterialized(static_cast<const uint8_t*>(host_of(page.store_va)),
+                                                  static_cast<size_t>(page.page_size))) {
+        return;
+    }
+    retire_store_locked(st, page.store_va, slot);
+    page.store_va = 0;
+    ++st.zero_stores_dropped;
 }
 
 void collect_reclaimable_retired_stores_locked(XMemState& st,
@@ -949,6 +971,7 @@ void unmap_slot_locked(XMemState& st, uint64_t va, bool keep_committed = false) 
             unmap_window_page(w, ps);
         }
         ++st.retire_epoch;
+        drop_zero_store_locked(st, page, w);
         return;
     }
     if (VirtualRegion* tr = st.region_containing_locked(va, ps); tr != nullptr && tr->translated) {
@@ -957,6 +980,7 @@ void unmap_slot_locked(XMemState& st, uint64_t va, bool keep_committed = false) 
         unmap_window_page(va, ps);
         xmem_windows::note_cpu_window_mapping(-static_cast<int64_t>(ps));
         ++st.retire_epoch;
+        drop_zero_store_locked(st, page, va);
         return;
     }
     if (VirtualRegion* pr = st.region_containing_locked(va, ps); pr != nullptr && pr->pool_view_deferred) {
@@ -4540,6 +4564,12 @@ bool xmem_read_mapped_page(uint64_t slot_va, uint32_t offset, void* out, size_t 
     if (uint64_t{offset} + len > page.page_size) {
         return false;
     }
+    if (page.view == nullptr && page.home_va == 0 && page.store_va == 0) {
+        // #3423: never written: zeros, without making a 64 KiB store just to read them.
+        std::memset(out, 0, len);
+        ++st.zero_page_reads;
+        return true;
+    }
     const uint8_t* bytes = page_bytes_locked(page);
     if (bytes == nullptr) {
         return false;
@@ -4677,6 +4707,8 @@ XMemMemorySummary xmem_memory_summary() {
     for (const auto& [base, block] : st.owned_blocks) {
         m.owned_block_bytes += block.size;
     }
+    m.zero_page_reads = st.zero_page_reads;
+    m.zero_stores_dropped = st.zero_stores_dropped;
     return m;
 }
 

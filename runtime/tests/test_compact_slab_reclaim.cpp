@@ -794,6 +794,77 @@ void test_over_limit_reuses_frames_an_active_reader_passed() {
 
 }  // namespace
 
+// 9. #3423: reading a never-written page of the deferred pool view (the GPU page table does it for
+//    streamed textures) returns zeros without making a 64 KiB store for the page; a written page
+//    still reads its bytes.
+void test_reading_an_untouched_pool_page_makes_no_store() {
+    using playgta6::os::scarlett::xmem_memory_summary;
+    using playgta6::os::scarlett::xmem_read_mapped_page;
+    DeferredPoolFixture fx;
+    CHECK(fx.init(16));
+    const uint64_t pool_va = arena().guest_address(fx.pool);
+    const auto before = xmem_memory_summary();
+    const uint64_t heap_before = playgta6::os::default_guest_heap().stats().live_bytes;
+
+    uint8_t buf[64];
+    std::memset(buf, 0xCC, sizeof(buf));
+    CHECK(xmem_read_mapped_page(pool_va + 3 * k64K, 4096, buf, sizeof(buf)));
+    CHECK(std::all_of(buf, buf + sizeof(buf), [](uint8_t b) { return b == 0; }));
+    const auto after = xmem_memory_summary();
+    CHECK(after.pages_unbacked == before.pages_unbacked);
+    CHECK(after.pages_in_store == before.pages_in_store);
+    CHECK(after.zero_page_reads == before.zero_page_reads + 1);
+    CHECK(playgta6::os::default_guest_heap().stats().live_bytes == heap_before);
+
+    const uint64_t slot = W + 32 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&slot, 1, &fx.pfn[3]) == 1);
+    const uint32_t tag = 0x3423A5A5u;
+    CHECK(gw::copy_to_guest(slot + 4096, &tag, sizeof(tag)));
+    unmap_run(slot, 1);
+    uint32_t got = 0;
+    CHECK(xmem_read_mapped_page(pool_va + 3 * k64K, 4096, &got, sizeof(got)));
+    CHECK(got == tag);
+    CHECK(xmem_memory_summary().zero_page_reads == before.zero_page_reads + 1);
+}
+
+// 10. #3423: a page mapped into the CPU window and never written there (a buffer only the GPU
+//     fills) drops its zeroed 64 KiB store when it leaves the window, and reads as zero when it is
+//     mapped again; a page written there keeps its store and its bytes.
+void test_unwritten_page_drops_its_zero_store_when_unmapped() {
+    using playgta6::os::scarlett::xmem_memory_summary;
+    DeferredPoolFixture fx;
+    CHECK(fx.init(16));
+    const uint64_t a = W + 64 * k64K;  // isolated slots: their pages live in stores, not slabs
+    const uint64_t b = W + 96 * k64K;
+    const auto before = xmem_memory_summary();
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&a, 1, &fx.pfn[0]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&b, 1, &fx.pfn[1]) == 1);
+    CHECK(xmem_memory_summary().pages_in_store == before.pages_in_store + 2);
+    const uint32_t tag = 0x5EED3423u;
+    CHECK(gw::copy_to_guest(b + 128, &tag, sizeof(tag)));
+
+    unmap_run(a, 1);
+    unmap_run(b, 1);
+    const auto after = xmem_memory_summary();
+    CHECK(after.pages_in_store == before.pages_in_store + 1);
+    CHECK(after.pages_unbacked == before.pages_unbacked - 1);
+    CHECK(after.zero_stores_dropped == before.zero_stores_dropped + 1);
+
+    // Mapped again (b at a's old slot, a at b's): a reads zeros, b its bytes.
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&b, 1, &fx.pfn[0]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&a, 1, &fx.pfn[1]) == 1);
+    uint32_t got_a = 0xFFFFFFFFu;
+    uint32_t got_b = 0;
+    CHECK(gw::copy_from_guest(&got_a, b + 128, sizeof(got_a)));
+    CHECK(gw::copy_from_guest(&got_b, a + 128, sizeof(got_b)));
+    CHECK(got_a == 0);
+    CHECK(got_b == tag);
+    unmap_run(a, 1);
+    unmap_run(b, 1);
+    CHECK(xmem_memory_summary().zero_stores_dropped == before.zero_stores_dropped + 2);
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+}
+
 int main() {
     std::printf("test_compact_slab_reclaim\n");
     test_8mib_slab_sizing_and_tight_padding();
@@ -804,6 +875,8 @@ int main() {
     test_single_scatter_call_long_run_moves_each_page_once();
     test_over_limit_grows_instead_of_reusing_frames_a_paused_reader_holds();
     test_over_limit_reuses_frames_an_active_reader_passed();
+    test_reading_an_untouched_pool_page_makes_no_store();
+    test_unwritten_page_drops_its_zero_store_when_unmapped();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_compact_slab_reclaim: %d failure(s)\n", g_failures);
         return 1;

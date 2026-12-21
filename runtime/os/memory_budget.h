@@ -47,6 +47,8 @@ struct MemoryBudgetInput {
     uint64_t xmem_pages_store = 0;
     uint64_t xmem_pages_unbacked = 0;
     uint64_t xmem_owned_blocks = 0;
+    uint64_t xmem_zero_page_reads = 0;      // #3423
+    uint64_t xmem_zero_stores_dropped = 0;  // #3423
     // GPU side
     uint64_t shadow_covered = 0;
     uint64_t shadow_resident = 0;
@@ -144,6 +146,8 @@ inline std::string memory_budget_json(const MemoryBudgetInput& in) {
                     ", \"pages_unbacked\": " + n(in.xmem_pages_unbacked) +
                     ", \"pages_not_backed_bytes\": " + n(t.xmem_pages_saved) +
                     ", \"owned_blocks\": " + n(in.xmem_owned_blocks) +
+                    ", \"zero_page_reads\": " + n(in.xmem_zero_page_reads) +
+                    ", \"zero_stores_dropped\": " + n(in.xmem_zero_stores_dropped) +
                     "}, \"host_shadow\": {\"covered\": " + n(in.shadow_covered) +
                     ", \"resident\": " + n(in.shadow_resident) + "}, \"gpu\": {\"textures\": " +
                     n(in.gpu_texture_bytes) + ", \"parked_textures\": " + n(in.gpu_parked_bytes) +
