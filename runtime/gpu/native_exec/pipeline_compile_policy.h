@@ -130,6 +130,17 @@ inline constexpr bool should_fast_sync_decoupled(
                                  gate_inflight, gate_cap, normal_pipe_budget_spent_ns);
 }
 
+// The hot fast lane's per-pipeline shader wait, capped at what is left of the frame's hot (or
+// capture) fast-sync budget, so one frame's failed waits add up to at most that budget instead of
+// N x kWarmSmallShaderWaitNs (stacked waits made 10-28 s frames that tripped the render-thread watchdog).
+inline constexpr uint64_t hot_fast_lane_wait_ns(bool capture_frame, uint64_t hot_fast_sync_spent_ns,
+                                                uint64_t capture_warm_spent_ns) noexcept {
+    const uint64_t budget = capture_frame ? kCaptureWarmFrameWaitMaxNs : kWarmHotFastSyncFrameBudgetNs;
+    const uint64_t spent = capture_frame ? capture_warm_spent_ns : hot_fast_sync_spent_ns;
+    const uint64_t per_pipe = capture_frame ? kCaptureWarmPipeWaitMaxNs : kWarmSmallShaderWaitNs;
+    return spent >= budget ? 0u : (budget - spent < per_pipe ? budget - spent : per_pipe);
+}
+
 // True once Dawn's persistent blob cache has proven >= 85% hits over >= 32 lookups.
 // On warm runs DXC does not execute on hits, so both Dawn async threads can drain giant/huge
 // pipelines concurrently without cold DXC E_OUTOFMEMORY spikes.

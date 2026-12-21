@@ -1451,6 +1451,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         CHECK(!should_fast_sync_decoupled(true, false, false, /*hot=*/true, false, 300 * kKiB, /*warm=*/true,
                                           /*vw=*/true, true, false, 0u, 0u, 0, 6u, 0u, 0u, 0u, 0u, kH));
 
+        // The hot fast lane's shader wait is capped by what is left of the frame's fast-sync budget,
+        // so failed waits cannot stack past 1.5 s (6 s on capture frames).
+        constexpr uint64_t kMs = 1000000ull;
+        CHECK(hot_fast_lane_wait_ns(false, 0u, 0u) == kWarmSmallShaderWaitNs);
+        CHECK(hot_fast_lane_wait_ns(false, 1200 * kMs, 0u) == 300 * kMs);
+        CHECK(hot_fast_lane_wait_ns(false, 1500 * kMs, 0u) == 0u);
+        CHECK(hot_fast_lane_wait_ns(false, 0u, 9000 * kMs) == kWarmSmallShaderWaitNs);
+        CHECK(hot_fast_lane_wait_ns(true, 9000 * kMs, 0u) == kCaptureWarmPipeWaitMaxNs);
+        CHECK(hot_fast_lane_wait_ns(true, 0u, 5500 * kMs) == 500 * kMs);
+        CHECK(hot_fast_lane_wait_ns(true, 0u, 6000 * kMs) == 0u);
+
         // Heavy-preserving replay retention: 4 heavy lighting/GI pipelines built first are NEVER
         // evicted by 100 trailing small/UI pipelines in a cap=6 retained pool!
         std::vector<uint64_t> slots;

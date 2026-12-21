@@ -723,11 +723,20 @@ bool NativeExecutor::Impl::settle_budgeted(const AsyncSlot& slot) {
     if (fast_hot_sync && total_bytes < kFastLaneSmallBytes) {
         auto queued_done = [&] { return (!a || !a->queued || shader_ready(a)) && (!b || !b->queued || shader_ready(b)); };
         if (!queued_done()) {
+            // Failed waits count against the hot fast-sync budget (as successful ones do), which
+            // turns the fast lane off for the rest of the frame once it is spent.
+            const uint64_t lane_wait = synthetic ? (capture_frame ? kCaptureWarmPipeWaitMaxNs : kWarmSmallShaderWaitNs)
+                                                 : hot_fast_lane_wait_ns(capture_frame, tracker.hot_fast_sync_spent_ns(), tracker.capture_warm_spent_ns());
+            if (lane_wait == 0u) return fail_settle();
             ++stats.shader_async_waits;
-            const bool ok = wait_shader_workers_pumping(queued_done, capture_frame ? kCaptureWarmPipeWaitMaxNs : kWarmSmallShaderWaitNs);
+            const bool ok = wait_shader_workers_pumping(queued_done, lane_wait);
             const uint64_t dt = now_ns() - t0;
             stats.shader_async_wait_ns += dt;
-            if (!ok) { charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, false, dt); return fail_settle(); }
+            if (!ok) {
+                if (synthetic) charge_wait_decision_classified(wd.mode, pipe_budget, tracker, priority_slot, false, dt);
+                else charge_fast_sync_dt(tracker, stats.present_packets, dt, total_bytes, true, capture_frame);
+                return fail_settle();
+            }
         }
         if (a && a->queued) account_worker_shader(*a);
         if (b && b->queued) account_worker_shader(*b);
