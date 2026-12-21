@@ -8,7 +8,10 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use super::wgsl_compact::{compact_wgsl_temp_names, strip_redundant_wgsl_zero_inits};
-use super::wgsl_minify::minify_wgsl_for_pack;
+use super::wgsl_minify::{
+    is_free_generated_ident, is_non_finite_float_token, minify_wgsl_for_pack,
+};
+use super::wgsl_roundtrip::{leading_directives_end, roundtrip_validate_wgsl};
 use super::{Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl};
 
 /// Parse and validate WGSL via Naga with baseline WebGPU capabilities (`Capabilities::empty()`).
@@ -596,4 +599,68 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     assert!(min.contains("continuing{"), "expected compact continuing block:\n{min}");
     assert!(min.contains("break if("), "expected compact break if:\n{min}");
     assert!(!min.contains("_pg6_pc0"), "expected _pg6_pc0 compacted in pack mode:\n{min}");
+}
+
+#[test]
+fn non_finite_float_tokens_match_in_any_case_with_suffixes() {
+    for t in [
+        "inf", "iNf", "inF", "iNF", "InF", "INF", "nan", "NaN", "nAN", "infinity", "Infinity",
+        "inff", "infh", "inflf", "nanf", "NaNh", "nanlf", "infinityf", "INFINITYLF",
+    ] {
+        assert!(is_non_finite_float_token(t), "{t} must be rejected");
+    }
+    for t in ["in", "nA", "info", "infx", "nana", "inff2", "a", "iN", "f", "lf", "nf"] {
+        assert!(!is_non_finite_float_token(t), "{t} is an ordinary identifier");
+    }
+}
+
+#[test]
+fn generated_local_names_skip_non_finite_float_tokens() {
+    // #3450: unoptimised (`--no-ir-opt`) stages have enough locals for the 3-letter names to reach
+    // `iNf` / `inF` / ..., which the post-emit check rejects as non-finite float tokens.
+    let module_idents = std::collections::HashSet::new();
+    let body_idents = std::collections::HashSet::new();
+    for c in ["inf", "iNf", "inF", "iNF", "InF", "NaN", "nAn"] {
+        assert!(!is_free_generated_ident(c, &module_idents, &body_idents), "{c}");
+    }
+    for c in ["a", "iNe", "inG", "Nb"] {
+        assert!(is_free_generated_ident(c, &module_idents, &body_idents), "{c}");
+    }
+}
+
+const RT_FRAGMENT_WITH_DIRECTIVE: &str = "// Translated from AMD RDNA2 (GFX10.3) by playgta6-shaders
+// hash: 0x0 | stage: fragment
+diagnostic(off, derivative_uniformity);
+
+@fragment
+fn main() -> @location(0) vec4<f32> {
+    return vec4<f32>(bitcast<f32>(pg6_load32(vec2<u32>(0u, 0u))));
+}
+";
+
+#[test]
+fn leading_directives_end_stops_at_the_first_declaration() {
+    let src = RT_FRAGMENT_WITH_DIRECTIVE;
+    let end = leading_directives_end(src);
+    assert!(src[..end].ends_with("diagnostic(off, derivative_uniformity);
+"));
+    assert!(src[end..].trim_start().starts_with("@fragment"));
+    assert_eq!(leading_directives_end("struct S { a: u32, }
+"), 0);
+    assert_eq!(leading_directives_end("// c
+enable f16;
+
+fn f() {}
+"), "// c
+enable f16;
+".len());
+}
+
+#[test]
+fn rt_prelude_round_trip_keeps_fragment_directives_first() {
+    // #3450: the RT prelude used to be prepended above the fragment stage's
+    // `diagnostic(off, derivative_uniformity);`, which Naga rejects ("global directive after
+    // declaration"); the runtimes insert it after the leading directives.
+    roundtrip_validate_wgsl(RT_FRAGMENT_WITH_DIRECTIVE, false, true)
+        .unwrap_or_else(|err| panic!("RT fragment round trip failed: {err}"));
 }

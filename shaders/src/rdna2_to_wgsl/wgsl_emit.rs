@@ -520,19 +520,7 @@ pub(super) fn validate_emitted_wgsl_structure_with_options(
                 i += 1;
             }
             let ident = &wgsl[start..i];
-            if ident.eq_ignore_ascii_case("nan")
-                || ident.eq_ignore_ascii_case("nanf")
-                || ident.eq_ignore_ascii_case("nanh")
-                || ident.eq_ignore_ascii_case("nanlf")
-                || ident.eq_ignore_ascii_case("inf")
-                || ident.eq_ignore_ascii_case("inff")
-                || ident.eq_ignore_ascii_case("infh")
-                || ident.eq_ignore_ascii_case("inflf")
-                || ident.eq_ignore_ascii_case("infinity")
-                || ident.eq_ignore_ascii_case("infinityf")
-                || ident.eq_ignore_ascii_case("infinityh")
-                || ident.eq_ignore_ascii_case("infinitylf")
-            {
+            if super::wgsl_minify::is_non_finite_float_token(ident) {
                 return Err(Rdna2TranslateError::WgslParse(format!(
                     "non-finite float token `{ident}` outside comments in emitted WGSL"
                 )));

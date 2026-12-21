@@ -267,8 +267,11 @@ fn roundtrip_validate_inner(
     };
     let combined: String;
     let parse_src = if rt_arena {
-        combined = format!("{RT_PRELUDE_V1}
-{wgsl_for_naga}");
+        // Like the runtimes (`maybe_inject_rt_bvh_prelude`, web/workers/rt_bvh_prelude.js), insert
+        // the prelude after the module's leading directives: a fragment stage's
+        // `diagnostic(off, derivative_uniformity);` must stay ahead of every declaration.
+        let (directives, body) = wgsl_for_naga.split_at(leading_directives_end(wgsl_for_naga));
+        combined = format!("{directives}{RT_PRELUDE_V1}\n{body}");
         &combined
     } else {
         wgsl_for_naga
@@ -279,4 +282,24 @@ fn roundtrip_validate_inner(
         .validate(&reparsed)
         .map_err(|err| Rdna2TranslateError::NagaValidation(err.emit_to_string(parse_src)))?;
     Ok(())
+}
+
+/// Byte offset just past the module's leading lines that are blank, `//` comments, or global
+/// directives (`enable`, `requires`, `diagnostic`); `0` when the module starts with a declaration.
+pub(super) fn leading_directives_end(wgsl: &str) -> usize {
+    let mut offset = 0;
+    let mut end = 0;
+    for line in wgsl.split_inclusive('\n') {
+        offset += line.len();
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") {
+            continue;
+        }
+        if t.starts_with("enable ") || t.starts_with("requires ") || t.starts_with("diagnostic") {
+            end = offset;
+            continue;
+        }
+        break;
+    }
+    end
 }

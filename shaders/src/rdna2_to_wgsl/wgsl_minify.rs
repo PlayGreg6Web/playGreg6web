@@ -431,6 +431,18 @@ fn is_wgsl_keyword_reserved_or_builtin(s: &str) -> bool {
     )
 }
 
+/// Returns `true` iff `s` spells a non-finite float token (`nan`, `inf`, `infinity`, optionally
+/// suffixed `f`/`h`/`lf`) in any letter case. The post-emit structural check rejects such
+/// identifiers, so a generated local name must never be one (`iNf`, `inF`, ... #3450).
+pub(super) fn is_non_finite_float_token(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let is_stem = |t: &str| matches!(t, "nan" | "inf" | "infinity");
+    is_stem(&lower)
+        || ["lf", "f", "h"]
+            .iter()
+            .any(|suffix| lower.strip_suffix(suffix).is_some_and(is_stem))
+}
+
 /// Advance `*i` past a WGSL numeric literal starting at `*i` (digit, or `.` followed by a digit).
 fn consume_wgsl_number(bytes: &[u8], i: &mut usize) {
     let len = bytes.len();
@@ -1004,6 +1016,19 @@ fn collect_fn_declared_locals(tokens: &[Token]) -> HashSet<String> {
 
 /// Compact eligible function-local `var`/`let` identifiers in a function body token stream into
 /// shortest valid non-colliding WGSL identifiers (`a..Z`, `a0..ZZ`, ...).
+/// `true` iff the generated local name `c` may be used: it collides with no module-scope or body
+/// identifier and is neither a WGSL keyword/reserved word/builtin nor a non-finite float token.
+pub(super) fn is_free_generated_ident(
+    c: &str,
+    module_idents: &HashSet<&str>,
+    body_non_dot_idents: &HashSet<String>,
+) -> bool {
+    !module_idents.contains(c)
+        && !body_non_dot_idents.contains(c)
+        && !is_wgsl_keyword_reserved_or_builtin(c)
+        && !is_non_finite_float_token(c)
+}
+
 fn compact_fn_local_idents(
     tokens: &mut [Token],
     declared_locals: &HashSet<String>,
@@ -1065,10 +1090,7 @@ fn compact_fn_local_idents(
         }
         let cand = loop {
             let c = ident_gen.next_ident();
-            if !module_idents.contains(c.as_str())
-                && !body_non_dot_idents.contains(&c)
-                && !is_wgsl_keyword_reserved_or_builtin(&c)
-            {
+            if is_free_generated_ident(&c, module_idents, &body_non_dot_idents) {
                 break c;
             }
         };
