@@ -940,6 +940,50 @@ class ReportAndBaselineTests(unittest.TestCase):
             self.assertIn("already exists", err)
 
 
+class OutDirServedByWebRootTests(unittest.TestCase):
+    def _args(self, fx, out_dir, *extra):
+        return ("--trust-build", "--exe", str(fx.exe), "--game-dir", str(fx.game_dir), "--out-dir", str(out_dir), *extra)
+
+    def test_out_dir_outside_web_root_fails_loudly_instead_of_smoke_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            elsewhere = fx.repo / "work" / "elsewhere-dist"
+            touch(elsewhere / "runtime.wasm", fx.base + 40)
+            code, _, err, _, session_calls = fx.run_cli(*self._args(fx, elsewhere), "--name", "unserved")
+            self.assertEqual(code, 2)
+            self.assertIn("not inside the served web root", err)
+            self.assertIn("--web-dir", err)
+            self.assertEqual(session_calls, [])
+
+    def test_out_dir_outside_web_root_dry_run_only_warns(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            elsewhere = fx.repo / "work" / "elsewhere-dist"
+            code, _, err, _, _ = fx.run_cli(*self._args(fx, elsewhere), "--dry-run", "--name", "unserved-dry")
+            self.assertEqual(code, 0, err)
+            self.assertIn("[warn]", err)
+            self.assertIn("smoke demo", err)
+
+    def test_out_dir_under_explicit_web_dir_is_accepted(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            web = fx.repo / "work" / "alt-web"
+            touch(web / "dist" / "runtime.wasm", fx.base + 40)
+            code, _, err, _, _ = fx.run_cli(
+                *self._args(fx, web / "dist", "--web-dir", str(web)), "--build-only", "--name", "served"
+            )
+            self.assertEqual(code, 0, err)
+            self.assertNotIn("not inside the served web root", err)
+
+    def test_default_out_dir_and_smoke_mode_are_unaffected(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            code, _, err, _, _ = fx.run_cli(*self._args(fx, fx.out_dir), "--build-only", "--name", "default-ok")
+            self.assertEqual(code, 0, err)
+            code, _, err, _, _ = fx.run_cli("--smoke", "--out-dir", str(fx.repo / "work" / "elsewhere-dist"), "--name", "s1")
+            self.assertEqual(code, 0, err)
+
+
 class ServerAndCdpLifecycleTests(unittest.TestCase):
     def test_wait_for_server_ready_validates_coop_coep_and_premature_exit(self):
         class GoodHandler(BaseHTTPRequestHandler):
@@ -1003,6 +1047,108 @@ class ServerAndCdpLifecycleTests(unittest.TestCase):
         with self.assertRaises(rbb.RunnerError) as ctx:
             rbb.wait_for_server_ready("127.0.0.1", rbb.find_free_port(), timeout_s=3.0, proc=DeadProc())
         self.assertIn("exited prematurely", str(ctx.exception))
+
+    @staticmethod
+    def _fake_conn_factory(script):
+        """HTTPConnection stand-in: `script` maps (call index, path) -> response tuple or exception."""
+        calls: list[tuple[str, float]] = []
+
+        class FakeResp:
+            def __init__(self, status, body, headers):
+                self.status = status
+                self._body = body
+                self._headers = headers
+
+            def read(self):
+                return self._body
+
+            def getheader(self, name):
+                return self._headers.get(name)
+
+        class FakeConn:
+            def __init__(self, host, port, timeout=None):
+                self.timeout = timeout
+                self.path = ""
+
+            def request(self, method, path):
+                self.path = path
+                calls.append((path, self.timeout))
+
+            def getresponse(self):
+                outcome = script(len(calls) - 1, self.path)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return FakeResp(*outcome)
+
+            def close(self):
+                pass
+
+        return FakeConn, calls
+
+    GOOD_HEADERS = {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+    }
+
+    def test_wait_for_server_ready_retries_slow_api_status_instead_of_using_root(self):
+        def script(idx, path):
+            if idx < 2:
+                return TimeoutError("timed out")
+            if path == "/api/status":
+                return (200, b'{"preferredShaderPackUrl": "/shaders/p.pack"}', self.GOOD_HEADERS)
+            return (200, b"<html>", self.GOOD_HEADERS)
+
+        fake, calls = self._fake_conn_factory(script)
+        sleeps: list[float] = []
+        with mock.patch.object(rbb.http.client, "HTTPConnection", fake):
+            ready = rbb.wait_for_server_ready("127.0.0.1", 1, timeout_s=30.0, sleep_fn=sleeps.append)
+        self.assertEqual(ready["path"], "/api/status")
+        self.assertEqual(ready["api_status"]["preferredShaderPackUrl"], "/shaders/p.pack")
+        self.assertNotIn("api_status_error", ready)
+        self.assertEqual([c[0] for c in calls], ["/api/status"] * 3)
+        self.assertTrue(all(c[1] == rbb.SERVER_STATUS_REQUEST_TIMEOUT_S for c in calls))
+        self.assertGreaterEqual(rbb.SERVER_STATUS_REQUEST_TIMEOUT_S, 5.0)
+        self.assertEqual(len(sleeps), 2)
+        self.assertLess(sleeps[0], sleeps[1])  # backoff grows
+
+    def test_wait_for_server_ready_refused_connections_do_not_burn_status_attempts(self):
+        def script(idx, path):
+            if idx < 6:
+                return ConnectionRefusedError("refused")
+            return (200, b"{}", self.GOOD_HEADERS)
+
+        fake, calls = self._fake_conn_factory(script)
+        with mock.patch.object(rbb.http.client, "HTTPConnection", fake):
+            ready = rbb.wait_for_server_ready("127.0.0.1", 1, timeout_s=30.0, sleep_fn=lambda s: None)
+        self.assertEqual(ready["path"], "/api/status")
+        self.assertEqual({c[0] for c in calls}, {"/api/status"})
+
+    def test_wait_for_server_ready_root_fallback_only_after_all_status_attempts_and_warns(self):
+        def script(idx, path):
+            if path == "/api/status":
+                return TimeoutError("timed out")
+            return (200, b"<html>", self.GOOD_HEADERS)
+
+        fake, calls = self._fake_conn_factory(script)
+        err = io.StringIO()
+        with mock.patch.object(rbb.http.client, "HTTPConnection", fake), redirect_stderr(err):
+            ready = rbb.wait_for_server_ready("127.0.0.1", 1, timeout_s=30.0, sleep_fn=lambda s: None)
+        self.assertEqual(ready["path"], "/")
+        self.assertEqual(ready["api_status"], {})
+        self.assertIn("timed out", ready["api_status_error"])
+        self.assertEqual([c[0] for c in calls], ["/api/status"] * rbb.SERVER_STATUS_ATTEMPTS + ["/api/status", "/"])
+        self.assertIn("[warn] /api/status never answered", err.getvalue())
+
+    def test_wait_for_server_ready_final_failure_message_is_clear(self):
+        fake, _ = self._fake_conn_factory(lambda idx, path: TimeoutError("timed out"))
+        with mock.patch.object(rbb.http.client, "HTTPConnection", fake):
+            with self.assertRaises(rbb.RunnerError) as ctx:
+                rbb.wait_for_server_ready("127.0.0.1", 1, timeout_s=0.3)
+        msg = str(ctx.exception)
+        self.assertIn("did not become ready", msg)
+        self.assertIn("timed out after 5.0s", msg)
+        self.assertIn("failed /api/status attempt", msg)
+        self.assertIn("busy", msg)
 
     def test_pure_python_cdp_websocket_client_handshake_events_and_ping_pong(self):
         """Exercise real TCP RFC 6455 handshake, masked frames, ping/pong, and CDP events."""

@@ -161,6 +161,8 @@ DEFAULT_VIEWPORT_HEIGHT = 720
 CANVAS_MIN_X = 410
 DEFAULT_POLL_INTERVAL_S = 0.5
 SERVER_READY_TIMEOUT_S = 15.0
+SERVER_STATUS_REQUEST_TIMEOUT_S = 5.0
+SERVER_STATUS_ATTEMPTS = 3
 CDP_READY_TIMEOUT_S = 15.0
 CDP_PROBE_TIMEOUT_S = 15.0
 HOLD_UNTIL_VISIBLE_CHOICES: tuple[str, ...] = ("auto", "on", "off")
@@ -2825,17 +2827,28 @@ def wait_for_server_ready(
     *,
     timeout_s: float = SERVER_READY_TIMEOUT_S,
     proc: Any = None,
+    request_timeout_s: float = SERVER_STATUS_REQUEST_TIMEOUT_S,
+    status_attempts: int = SERVER_STATUS_ATTEMPTS,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Poll `/api/status` (or `/`) until HTTP 200 with COOP/COEP headers is observed."""
+    """Poll `/api/status` until HTTP 200 with COOP/COEP headers is observed.
+
+    A slow `/api/status` (timeout / connection error) is retried with backoff rather than
+    replaced by `/`, because `/` carries no status JSON. `/` is only used after every
+    `/api/status` attempt failed, and the result then records `api_status_error`.
+    """
     deadline = time.monotonic() + timeout_s
     last_error = "no response"
+    status_failures = 0
+    status_error: str | None = None
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             raise RunnerError(f"serve_local.py exited prematurely with code {proc.returncode}")
-        for path in ("/api/status", "/"):
+        paths = ("/api/status", "/") if status_failures >= status_attempts else ("/api/status",)
+        for path in paths:
             conn: http.client.HTTPConnection | None = None
             try:
-                conn = http.client.HTTPConnection(host, port, timeout=1.5)
+                conn = http.client.HTTPConnection(host, port, timeout=request_timeout_s)
                 conn.request("GET", path)
                 resp = conn.getresponse()
                 body = resp.read()
@@ -2844,6 +2857,9 @@ def wait_for_server_ready(
                 if resp.status == 200:
                     if coop != "same-origin" or coep != "require-corp":
                         last_error = f"missing COOP/COEP headers (coop={coop!r}, coep={coep!r})"
+                        if path == "/api/status":
+                            status_failures += 1
+                            status_error = last_error
                         continue
                     api_status: dict[str, Any] = {}
                     if path == "/api/status":
@@ -2853,24 +2869,48 @@ def wait_for_server_ready(
                                 api_status = parsed
                         except json.JSONDecodeError:
                             pass
-                    return {
+                    ready: dict[str, Any] = {
                         "status_code": resp.status,
                         "path": path,
                         "coop": coop,
                         "coep": coep,
                         "api_status": api_status,
                     }
+                    if path != "/api/status":
+                        ready["api_status_error"] = sanitize_text(status_error or "no response")
+                        print(
+                            f"[warn] /api/status never answered after {status_failures} attempts "
+                            f"({ready['api_status_error']}); server status details are unavailable",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    return ready
                 last_error = f"GET {path} returned HTTP {resp.status}"
-            except OSError as exc:
+                if path == "/api/status":
+                    status_failures += 1
+                    status_error = last_error
+            except ConnectionRefusedError as exc:
+                # Server still starting up: not a slow-status failure, keep polling /api/status.
                 last_error = str(exc)
+            except OSError as exc:
+                last_error = f"GET {path} failed: {exc or type(exc).__name__}"
+                if isinstance(exc, TimeoutError):
+                    last_error = f"GET {path} timed out after {request_timeout_s:.1f}s"
+                if path == "/api/status":
+                    status_failures += 1
+                    status_error = last_error
             finally:
                 if conn is not None:
                     try:
                         conn.close()
                     except OSError:
                         pass
-        time.sleep(0.1)
-    raise RunnerError(f"local server did not become ready within {timeout_s:.1f}s ({sanitize_text(last_error)})")
+        sleep_fn(min(1.0, 0.1 * (2 ** min(status_failures, 4))))
+    raise RunnerError(
+        f"local server did not become ready within {timeout_s:.1f}s ({sanitize_text(last_error)}; "
+        f"{status_failures} failed /api/status attempt(s) with {request_timeout_s:.1f}s per request). "
+        "If the machine is busy, check the server log in the run directory and retry."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -9783,6 +9823,17 @@ def _run(
         pack_line = shader_pack_freshness.warning_line(shader_pack_info, "[run]")
         if pack_line:
             print(pack_line, file=sys.stderr, flush=True)
+
+    if not args.smoke and not out_dir.resolve().is_relative_to(web_dir.resolve()):
+        unserved = (
+            f"--out-dir {repo_relative_label(out_dir, repo)} is not inside the served web root "
+            f"{repo_relative_label(web_dir, repo)}, so the page cannot load runtime.wasm and the web app "
+            "would silently fall back to the smoke demo (pass --web-dir <dir containing --out-dir>, "
+            "or use an --out-dir under the web root)"
+        )
+        if not args.dry_run:
+            raise RunnerError(unserved)
+        print(f"[warn] {unserved}", file=sys.stderr, flush=True)
 
     if args.trust_build or args.smoke:
         plan = Plan()
