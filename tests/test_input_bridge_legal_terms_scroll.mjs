@@ -11,6 +11,8 @@ import {
   CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS,
   CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS,
   CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS,
+  CHROME_LEGAL_TERMS_SLOW_SCROLL_HOLD_MS,
+  CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS,
   INPUT_SCRIPT_PRESETS,
   INPUT_SCRIPT_START_TRIGGERS,
   ScriptedInputPlayer,
@@ -289,7 +291,7 @@ test('chrome-to-ingame Phase 3 advances cleanly past Confirm > from ALL 4 checkb
       ]) {
         const res = simulateLegalTermsScreen(player, {
           startMs: 209000,
-          endMs: 280000,
+          endMs: 342000,
           initialRow,
           initialChecked,
           requireFullScroll: mode.requireFullScroll,
@@ -301,14 +303,14 @@ test('chrome-to-ingame Phase 3 advances cleanly past Confirm > from ALL 4 checkb
           `chrome-to-ingame must pass Confirm > (${mode.name}, row=${initialRow}, init=${JSON.stringify(initialChecked)})`
         );
         assert.ok(
-          res.passedAtMs < 280000,
-          `must advance before Phase 4a at 280 s (passed at ${res.passedAtMs} ms)`
+          res.passedAtMs < 342000,
+          `must advance before Phase 4a at 342 s (passed at ${res.passedAtMs} ms)`
         );
-        // Fresh (0, 0) must pass immediately on Stage 1 (~233.5 s) without triggering recovery toggles.
+        // Fresh (0, 0) must pass immediately on Stage 1 (~256.5 s) without triggering recovery toggles.
         if (!initialChecked[0] && !initialChecked[1]) {
           assert.ok(
-            res.passedAtMs <= 234000,
-            `fresh (0,0) must pass on Stage 1 Confirm > (~233.5 s, got ${res.passedAtMs} ms)`
+            res.passedAtMs <= 257000,
+            `fresh (0,0) must pass on Stage 1 Confirm > (~256.5 s, got ${res.passedAtMs} ms)`
           );
           assert.equal(res.maxScroll[0], 1.0, 'Privacy Policy scrolled 100%');
           assert.equal(res.maxScroll[1], 1.0, 'Terms of Service scrolled 100%');
@@ -317,22 +319,68 @@ test('chrome-to-ingame Phase 3 advances cleanly past Confirm > from ALL 4 checkb
     }
   }
 
-  // Safe Row-2 Confirm > retry: if first Confirm > at 233.5 s is dropped on a frame hitch,
-  // 235.2 s retries Confirm > cleanly WITHOUT unchecking Row 0 or Row 1!
+  // Safe Row-2 Confirm > retry: if first Confirm > at 256.5 s is dropped on a frame hitch,
+  // 258.2 s retries Confirm > cleanly WITHOUT unchecking Row 0 or Row 1!
   const retryRes = simulateLegalTermsScreen(player, {
     startMs: 209000,
-    endMs: 240000,
+    endMs: 263000,
     initialRow: 0,
     initialChecked: [false, false],
     requireFullScroll: true,
     toggleCheckboxes: true,
-    dropConfirmAtMs: 233500,
+    dropConfirmAtMs: 256500,
   });
   assert.equal(retryRes.passed, true);
   assert.ok(
-    retryRes.passedAtMs >= 235180 && retryRes.passedAtMs <= 235450,
-    `Confirm > retry must succeed at ~235.2 s without unchecking (got ${retryRes.passedAtMs} ms)`
+    retryRes.passedAtMs >= 258180 && retryRes.passedAtMs <= 258450,
+    `Confirm > retry must succeed at ~258.2 s without unchecking (got ${retryRes.passedAtMs} ms)`
   );
+});
+
+test('slow-menu accept pass: the generated table keeps the 8.5 s / 7.5 s layout and 20 s holds survive ~21-26 FPS menus (#3404)', () => {
+  // The same sequence with only the scroll holds (and the steps after them) moved.
+  assert.equal(CHROME_LEGAL_TERMS_SLOW_SCROLL_HOLD_MS, 20000);
+  assert.equal(Object.isFrozen(CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS), true);
+  assert.equal(CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS.length, CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS.length);
+  for (let i = 0; i < CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS.length; i++) {
+    const fast = CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS[i];
+    const slow = CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS[i];
+    assert.equal(slow.button, fast.button, `step ${i} button`);
+    assert.deepEqual(slow.sticks, fast.sticks, `step ${i} sticks`);
+    assert.equal(slow.holdMs, fast.sticks ? CHROME_LEGAL_TERMS_SLOW_SCROLL_HOLD_MS : fast.holdMs, `step ${i} hold`);
+  }
+  assert.equal(CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS[47].offsetMs, 67200);
+  assert.equal(CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS[47].offsetMs, 127700);
+
+  // Scrolling advances per frame: at ~23 FPS (vs the 45-60 FPS calibration) it is ~0.45x as fast.
+  const slowRate = (0.15 / (900 * 0.95)) * 0.45;
+  const checkboxStates = [[false, false], [true, false], [false, true], [true, true]];
+  const runPass = (offsets, initialChecked) =>
+    simulateLegalTermsScreen(
+      new ScriptedInputPlayer({ name: 'legal-terms-pass', events: offsets.map((step) => ({
+        atMs: 1000 + step.offsetMs,
+        holdMs: step.holdMs,
+        ...(step.button !== undefined ? { button: step.button } : {}),
+        ...(step.sticks !== undefined ? { sticks: step.sticks } : {}),
+      })) }),
+      {
+        startMs: 0,
+        endMs: 1000 + offsets[offsets.length - 1].offsetMs + 2000,
+        initialRow: 0,
+        initialChecked,
+        requireFullScroll: true,
+        toggleCheckboxes: true,
+        scrollRatePerMsAtFull: slowRate,
+      }
+    );
+  // The 8.5 s / 7.5 s holds never finish a scroll at this rate, so Confirm > stays disabled.
+  for (const initialChecked of checkboxStates.slice(0, 3)) {
+    assert.equal(runPass(CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS, initialChecked).passed, false);
+  }
+  for (const initialChecked of checkboxStates) {
+    const res = runPass(CHROME_LEGAL_TERMS_SLOW_FULL_SCROLL_ACCEPT_OFFSETS, initialChecked);
+    assert.equal(res.passed, true, `20 s holds must pass Confirm > from ${JSON.stringify(initialChecked)}`);
+  }
 });
 
 test('chrome-menu-flow-5 and chrome-menu-flow-6 advance past Confirm > from all checkbox states and arbitrary mid-cycle arrivals', () => {
