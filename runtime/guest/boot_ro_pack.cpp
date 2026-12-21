@@ -49,7 +49,9 @@ void configure_ro_pack(const BootConfig& config) {
     const char* mb = std::getenv("PG6_RO_PACK_REUSE_MB");
     gpu::ro_pack_reuse::set_store_mb(mb != nullptr ? static_cast<uint32_t>(std::strtoul(mb, nullptr, 10))
                                                    : config.ro_pack_reuse_mb);
-    gpu::reloc_policy::set_soft_max_bytes(uint64_t{config.storage_reloc_cap_mb} << 20);
+    const char* reloc_mb = std::getenv("PG6_STORAGE_RELOC_CAP_MB");  // the native harness reads no boot-options.json
+    gpu::reloc_policy::set_soft_max_bytes(
+        uint64_t{reloc_mb != nullptr ? static_cast<uint32_t>(std::strtoul(reloc_mb, nullptr, 10)) : config.storage_reloc_cap_mb} << 20);
     gpu::reloc_policy::set_soft_max_entries(config.storage_reloc_max_entries);
 }
 

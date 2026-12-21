@@ -1,7 +1,7 @@
 #pragma once
 // ro_pack boot options (#2419): `ro_pack_uncapped`, `ro_pack_reuse` and `ro_pack_reuse_mb` of the boot
 // options JSON and their env overrides (PG6_RO_PACK_UNCAPPED, PG6_RO_PACK_REUSE, PG6_RO_PACK_REUSE_MB),
-// and the storage relocation cache's soft bounds (`storage_reloc_cap_mb`, `storage_reloc_max_entries`),
+// and the storage relocation cache's soft bounds (`storage_reloc_cap_mb` or env PG6_STORAGE_RELOC_CAP_MB, `storage_reloc_max_entries`),
 // kept out of boot.cpp.
 
 #include <string_view>
