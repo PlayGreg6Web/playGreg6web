@@ -4487,8 +4487,10 @@ void test_pipeline_replay_model() {
     mc.shift = 4;
 
     ReplayRecorder rec;
+    CHECK(!rec.has_pack_module(0x1234));
     CHECK(rec.note(r, {mp, mt}));
     CHECK(!rec.note(r, {mp, mt}));  // the same descriptor again
+    CHECK(rec.has_pack_module(0x1234) && !rec.has_pack_module(0x99));  // created pack stages only
     CHECK(rec.take_dirty() && !rec.take_dirty());
     const ReplayFile f = rec.snapshot(0xabc);
     CHECK(f.records.size() == 1 && f.modules.size() == 2);
@@ -4514,12 +4516,14 @@ void test_pipeline_replay_model() {
     CHECK(decode_replay_file(bytes.data(), bytes.size(), 0xabc, &loaded, &err));
     next.load(std::move(loaded));
     CHECK(next.loaded_count() == 1);
+    CHECK(next.has_pack_module(0x1234) && !next.has_pack_module(0x99));  // compiled by the run that wrote the file
     ReplayPipeline lp;
     std::vector<ReplayModule> lm;
     CHECK(next.loaded_record(0, &lp, &lm) && encode_replay_pipeline(lp) == enc && lm.size() == 2);
     CHECK(lm[0].kind == kReplayModulePack && lm[1].text == mt.text);
     next.mark_loaded(0, 2);
     CHECK(next.note(c, {mc}));
+    CHECK(next.has_pack_module(0x99));
     CHECK(next.snapshot(0xabc).records.size() == 2);  // the unreached render record is kept, after this run's
     CHECK(next.snapshot(0xabc).records[0] == cenc);
     CHECK(next.note(r, {mp, mt}));

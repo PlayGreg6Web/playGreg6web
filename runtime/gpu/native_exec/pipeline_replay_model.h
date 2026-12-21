@@ -598,6 +598,7 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         for (ReplayModule& m : f.modules) {
             if (m.kind == kReplayModuleText) text_bytes_ += m.text.size();
+            else pack_hashes_.insert(m.pack_hash);
             modules_.try_emplace(m.key, std::move(m));
         }
         for (auto& rec : f.records) {
@@ -619,6 +620,8 @@ public:
             ++hits_;
             if (loaded_state_[it->second] == 2) ++ready_hits_;
         }
+        for (const ReplayModule& m : modules)
+            if (m.kind == kReplayModulePack) pack_hashes_.insert(m.pack_hash);
         if (order_.size() >= kReplayMaxRecords || rec.size() > kReplayMaxRecordBytes) return false;
         for (const ReplayModule& m : modules) {
             if (modules_.count(m.key)) continue;
@@ -631,6 +634,13 @@ public:
         order_.push_back(std::move(rec));
         dirty_ = true;
         return true;
+    }
+
+    // True when a pipeline built from shader pack entry `pack_hash` was created, in this run or in the run that
+    // wrote the loaded file (only successful creations are noted): Dawn's blob cache then holds that compile.
+    bool has_pack_module(uint64_t pack_hash) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return pack_hashes_.count(pack_hash) != 0;
     }
 
     size_t loaded_count() const {
@@ -707,6 +717,7 @@ private:
     std::unordered_map<uint64_t, size_t> loaded_index_;
     std::vector<std::vector<uint8_t>> order_;
     std::unordered_set<uint64_t> seen_;
+    std::unordered_set<uint64_t> pack_hashes_;  // pack entries of loaded and noted pipelines
     size_t text_bytes_ = 0;
     uint64_t hits_ = 0;
     uint64_t ready_hits_ = 0;

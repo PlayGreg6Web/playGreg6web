@@ -22,6 +22,7 @@ struct ExecPipelinePolicyState {
     PendingPipeMetaTable pending_meta;
     WarmProvenanceCache warm_provenance;
     ExecLaneCounters lanes;
+    const NativeExecutor::Impl* owner = nullptr;
     uint64_t last_pump_present = UINT64_MAX;
     void ensure_lanes(const NativeExecutor::Impl& s) {
         if (lanes.ensure(s.device.Get(), s.stats.recoveries, &g_compile_pending)) {
@@ -34,7 +35,9 @@ thread_local bool g_building_hot_deferred = false, g_in_pump_deferred = false, g
 
 ExecPipelinePolicyState& policy_state_for(const NativeExecutor::Impl* impl) {
     if (g_policy_states.size() >= 64 && g_policy_states.find(impl) == g_policy_states.end()) g_policy_states.clear();
-    return g_policy_states[impl];
+    ExecPipelinePolicyState& ps = g_policy_states[impl];
+    ps.owner = impl;
+    return ps;
 }
 PipeStarvationTracker& starvation_tracker_for(const NativeExecutor::Impl* impl) { return policy_state_for(impl).tracker; }
 void note_hot_deferred_dirty(const NativeExecutor::Impl* impl) { policy_state_for(impl).hot_summary.dirty = true; }
@@ -46,8 +49,16 @@ bool is_blob_cache_warm(const NativeExecutor::Impl* impl) {
         return std::pair<uint64_t, uint64_t>{bs.hits, bs.misses};
     });
 }
+// A stage is verified warm once a pipeline built from it was created, in this run or in the run that wrote
+// the loaded pipeline replay file: Dawn's blob cache then holds its compile. The warm list alone is no proof:
+// it also lists pipelines the title asked for that never finished compiling (TitleFirst / QueuedUnbuilt), e.g.
+// giants still deferred when that run ended, and trusting it let several such cold giants past the 1-slot
+// cold-heavy lane at once on the next boot. Without a replay recorder (--pipeline-replay off) the warm list
+// is the only evidence there is.
 bool stages_verified_warm(ExecPipelinePolicyState& ps, uint64_t h0, uint64_t h1) {
-    return ps.warm_provenance.check(h0, is_hash_in_warm_list) && ps.warm_provenance.check(h1, is_hash_in_warm_list);
+    const ReplayRecorder* rec = ps.owner ? ps.owner->replay_rec.get() : nullptr;
+    const auto compiled = [rec](uint64_t h) { return rec ? rec->has_pack_module(h) : is_hash_in_warm_list(h); };
+    return ps.warm_provenance.check(h0, compiled) && ps.warm_provenance.check(h1, compiled);
 }
 uint64_t shader_wgsl_bytes(const ShaderRef& s) noexcept { return !s ? 0u : (s->worker_code_bytes ? s->worker_code_bytes : s->code.size()); }
 bool capture_frame_now(const NativeExecutor::Impl& s) noexcept {
